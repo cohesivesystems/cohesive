@@ -20,6 +20,7 @@ public sealed class PostgresRankedCandidateTests
         var statement = Compile("public", projectConstant);
         Assert.Equal(correlated, statement.Text.Contains("ranked_candidate", StringComparison.Ordinal));
         Assert.Contains("LIMIT", statement.Text);
+        Assert.Equal(correlated ? 2 : 3, statement.Text.Split("ORDER BY").Length - 1);
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]

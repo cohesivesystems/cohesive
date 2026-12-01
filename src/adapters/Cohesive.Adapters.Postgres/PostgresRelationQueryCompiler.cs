@@ -1504,7 +1504,10 @@ public sealed partial class PostgresRelationQueryCompiler
                 // B-tree ordering is ASC NULLS LAST / DESC NULLS FIRST.
                 if (ranked is not null && IsRequiredNonNull(compiled.Contract) && compiled.PresenceDependencies.IsDefaultOrEmpty)
                     nulls = direction == SqlSortDirection.Ascending ? SqlNullPlacement.Last : SqlNullPlacement.First;
-                builder.OrderBy(compiled.Expression, direction, nulls);
+                // The immediate Page orders by these same projected keys. Sorting here
+                // too can make PostgreSQL cost the entire candidate set before the limit.
+                if (ranked is null)
+                    builder.OrderBy(compiled.Expression, direction, nulls);
                 orderings.Add(new(keyAlias, direction, nulls, compiled));
             }
             RequireStableOrdering(orderings, order.Id);
