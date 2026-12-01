@@ -66,7 +66,7 @@ public sealed class PostgresRelationQueryCompilerTests
         }
     }
 
-    sealed class NativePostgresFactAttribute : FactAttribute
+    internal sealed class NativePostgresFactAttribute : FactAttribute
     {
         public NativePostgresFactAttribute()
         {
