@@ -1,0 +1,99 @@
+using Cohesive.Adapters.Postgres;
+using Cohesive.Relations.Authoring;
+using Cohesive.Relations.IR;
+using Npgsql;
+
+namespace Cohesive.Tests.Postgres;
+
+public sealed class PostgresGroupedAllTests
+{
+    record Item(int Id, int ZoneId, int Rank, bool Ready);
+    record Row(int Id, int Rank);
+    record Decision(bool Accepted);
+    record Zone(int Id);
+
+    static PostgresPersistenceBindings Mappings(string schema) =>
+        PostgresPersistenceBindings.Define(new("test"), db =>
+            db.ReadTable<Item>("items", t => t.Identity(r => r.Id, new(ordering: PostgresRelationQueryOrderingCapability.Exact |
+                    PostgresRelationQueryOrderingCapability.StableUnique))
+                .Column(r => r.Rank, new(ordering: PostgresRelationQueryOrderingCapability.Exact))
+                .Column(r => r.Ready, column: "can_ship"), schema));
+
+    [Fact]
+    public void RejectsUnsupportedGroupingFunctionsAndMissingSourceMappings()
+    {
+        var q = RelationQuery.Expression();
+        var rows = q.Source<Item>();
+        var grouped = rows.GroupBy(r => r.ZoneId);
+        Assert.Throws<ArgumentException>(() => grouped.Where(g => g.Any(i => i.Ready)));
+        var parameter = q.Parameter<int>("zone");
+        var request = rows.Where(r => r.ZoneId == parameter.Value)
+            .Select(r => new Row(r.Id, r.Rank)).BuildArrayQuery(new("items"), new("Items"), parameter);
+        var empty = PostgresPersistenceBindings.Define(new("test"), _ => { });
+        Assert.Throws<InvalidOperationException>(() => empty.Prepare(request));
+        var catalog = Mappings("public");
+        Assert.Same(catalog.Prepare(request), catalog.Prepare(request));
+        Assert.Throws<InvalidOperationException>(() => catalog.ReadTable<Row>("late", t => t.Identity(r => r.Id)));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task MixedGroupsEmptyInputAndOrderedTiesUseTheSameFrozenMapping()
+    {
+        var schema = "group_all_" + Guid.NewGuid().ToString("N");
+        var mappings = Mappings(schema);
+        var q = RelationQuery.Expression();
+        var limit = q.Parameter<int>("threshold");
+        var items = q.Source<Item>().Where(r => r.Id >= limit.Value);
+        var page = items.GroupBy(r => new { r.Id, r.Rank })
+            .Where(g => g.All(r => r.Ready))
+            .Select(g => new Row(g.Key.Id, g.Key.Rank))
+            .OrderByDescending(r => r.Rank).ThenBy(r => r.Id).Take(2)
+            .BuildArrayQuery(new("by-zone"), new("Zones"), limit);
+        var zones = items.GroupBy(r => r.ZoneId)
+            .Where(g => g.All(r => r.Ready)).Select(g => new Zone(g.Key))
+            .BuildArrayQuery(new("zones"), new("Zones"), limit);
+        var all = items.Aggregate<Decision>(g => g.All(r => r.Accepted, r => r.Ready))
+            .BuildArrayQuery(new("overall"), new("Overall"), limit);
+
+        await using var db = new NpgsqlConnection(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING"));
+        await db.OpenAsync();
+        await using var tx = await db.BeginTransactionAsync();
+        await using var setup = db.CreateCommand();
+        setup.CommandText = $"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.items (id int PRIMARY KEY, zone_id int, rank int, can_ship boolean);
+            INSERT INTO {schema}.items VALUES (1,1,9,true),(2,1,9,false),(3,4,2,true),(4,3,2,true),(5,5,1,true);
+            """;
+        await setup.ExecuteNonQueryAsync();
+
+        NpgsqlCommand Command(PostgresRelationQueryCompiledArtifact artifact, int threshold)
+        {
+            var sql = artifact.Bind(new Dictionary<QueryParameterId, ObservationValue>
+                { [limit.Id] = ObservationValue.FromInt64(threshold) });
+            var cmd = db.CreateCommand();
+            cmd.CommandText = sql.Text;
+            foreach (var p in sql.Parameters) cmd.Parameters.AddWithValue(p.Value!);
+            return cmd;
+        }
+
+        await using (var cmd = Command(mappings.Prepare(page), 0))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            var ids = new List<int>();
+            while (await reader.ReadAsync()) ids.Add(reader.GetInt32(reader.GetOrdinal("Id")));
+            Assert.Equal([1, 3], ids);
+        }
+        await using (var cmd = Command(mappings.Prepare(zones), 0))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            var ids = new List<int>();
+            while (await reader.ReadAsync()) ids.Add(reader.GetInt32(0));
+            Assert.Equal([3, 4, 5], ids.Order());
+        }
+        foreach (var (threshold, expected) in new[] { (0, false), (3, true), (100, true) })
+        {
+            await using var cmd = Command(mappings.Prepare(all), threshold);
+            Assert.Equal(expected, await cmd.ExecuteScalarAsync());
+        }
+    }
+}

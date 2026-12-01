@@ -135,7 +135,10 @@ public sealed partial class RelationQueryExpressionAuthoring
         ArgumentNullException.ThrowIfNull(parameter);
         if (!ReferenceEquals(parameter.Owner, this))
             throw new ArgumentException("The invocation parameter belongs to another query session.", nameof(parameter));
-        var authored = BuildQuery(id, name, Rows(rows));
+        RelationQueryExpressionResult output = structural.HasAggregateAncestry(rows.Node.Id)
+            ? new RelationQueryExpressionAggregationResult<TRow>(this, structural.Aggregation(rows.Node), RequireShape(rows.Binding))
+            : Rows(rows);
+        var authored = BuildQuery(id, name, output);
         var request = new RelationQueryCompilationRequest(authored.CreateDocument(), ShapeDocuments, CreateRelationshipCatalogDocument());
         if (request.DefinitionDocument.Definition.Body.Parameters.Length != 1
             || request.DefinitionDocument.Definition.Body.Parameters[0].Id != parameter.Id)
