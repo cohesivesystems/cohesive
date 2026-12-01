@@ -140,6 +140,7 @@ public sealed class PostgresRelationQueryTargetProfileTests
             ExprCapabilities.ForBinary(BinaryOperator.And),
             ExprCapabilities.ForBinary(BinaryOperator.Or),
             ExprCapabilities.ForAggregate(AggregateOperator.Count),
+            ExprCapabilities.ForAggregate(AggregateOperator.All),
             ExprCapabilities.ForAggregate(AggregateOperator.Sum),
             ExprCapabilities.ForAggregate(AggregateOperator.Min),
             ExprCapabilities.ForAggregate(AggregateOperator.Max),
