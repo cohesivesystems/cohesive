@@ -452,3 +452,9 @@ identities. It uses the existing canonical checkpoint serialization and content 
 are rejected; missing or null policy fields are not canonical v8 checkpoints. No implicit upgrade is provided.
 Target capability admission still runs independently: matching the retained policy does not make an
 unqualified host capable of satisfying it.
+
+### Publish a complete query value per input
+
+`Materialization.DefinePerInput(id, query)` prepares an independently replaceable value for each input of a typed query. An obligatory source-field equality to the invocation parameter supplies a route automatically when that source occurs once and feeds only the filter. Register remaining single-owner source shapes with `Route<TSource>((image, side, ct) => ...)`. Preparation rejects uncovered sources and a reader prepared for a different query.
+
+Bind an input enumerator and an idempotent whole-value replacement with `Prepare(reader, enumerate, replace)`. Rebuild into an empty generation. For each committed change, supply complete before/after images to `ApplyAsync`; a move refreshes both keys, and an empty result replaces the previous value. The host owns the consistent source cut, old/new lookup snapshots, serialization or generation fencing, target writes, retries, and checkpoint advancement. Source changes that may affect arbitrarily many keys require a different routing strategy.
