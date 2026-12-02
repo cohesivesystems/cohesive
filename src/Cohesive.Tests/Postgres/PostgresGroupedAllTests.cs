@@ -37,6 +37,41 @@ public sealed class PostgresGroupedAllTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task TypedReaderBindsGroupedOrderedPageAndEnforcesBothBudgets()
+    {
+        await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "typed_page_" + Guid.NewGuid().ToString("N");
+        await using var setup = source.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.items (id int PRIMARY KEY, zone_id int, rank int, can_ship boolean);
+            INSERT INTO {schema}.items VALUES (4,1,2,true),(3,1,2,true),(2,1,8,false),(1,1,9,true);
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var q = RelationQuery.Expression();
+            var minimum = q.Parameter<int>("minimum");
+            var rows = q.Source<Item>().Where(r => r.Id >= minimum.Value)
+                .GroupBy(r => new { r.Id, r.Rank }).Where(g => g.All(r => r.Ready))
+                .Select(g => new Row(g.Key.Id, g.Key.Rank));
+            var page = rows.OrderByDescending(r => r.Rank).ThenBy(r => r.Id).Take(2)
+                .BuildArrayQuery(new("ranked"), new("Ranked"), minimum);
+            var persistence = Mappings(schema).Bind(source, "test");
+            var reader = persistence.Query(page, maximumRows: 2, maximumBytes: 16);
+            Assert.Equal([new Row(1, 9), new Row(3, 2)], await reader.ReadAsync(1));
+            Assert.Equal([new Row(3, 2), new Row(4, 2)], await reader.ReadAsync(2));
+            Assert.Empty(await reader.ReadAsync(5));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => persistence.Query(page, 1, 16).ReadAsync(1));
+            await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => persistence.Query(page, 2, 15).ReadAsync(1));
+        }
+        finally
+        {
+            await using var cleanup = source.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task MixedGroupsEmptyInputAndOrderedTiesUseTheSameFrozenMapping()
     {
         var schema = "group_all_" + Guid.NewGuid().ToString("N");

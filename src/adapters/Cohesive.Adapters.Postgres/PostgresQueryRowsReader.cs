@@ -36,13 +36,13 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     readonly ObservationLayout? ordinalLayout;
     readonly GraphShapeId outputShape;
 
-    /// <summary>Prepares a bounded reader for an unpaged query-row artifact and its exact database binding.</summary>
+    /// <summary>Prepares a bounded reader for a query-row or aggregate artifact and its exact database binding.</summary>
     /// <param name="artifact">Validated native artifact prepared by the PostgreSQL compiler.</param>
     /// <param name="runtime">Explicit database affinity and caller-owned data source.</param>
     /// <param name="maximumRows">Complete-result bound, between one and Int32.MaxValue minus one.</param>
     /// <param name="maximumBytes">Positive budget for all retrieved scalar values, including presence columns; excludes object overhead.</param>
     /// <exception cref="ArgumentNullException">Artifact or runtime is null.</exception>
-    /// <exception cref="ArgumentException">Database affinity differs, scalar decoding is unsupported, or the artifact is not an unpaged query-row branch.</exception>
+    /// <exception cref="ArgumentException">Database affinity differs, scalar decoding is unsupported, or the artifact requires keyset or attributed page execution.</exception>
     /// <exception cref="NotSupportedException">A result field requires temporal policy.</exception>
     /// <exception cref="ArgumentOutOfRangeException">A result bound is not positive, or the row bound cannot accommodate an overflow row.</exception>
     public PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
@@ -57,9 +57,11 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         ArgumentNullException.ThrowIfNull(runtime);
         if (artifact.StorageBinding.Database != runtime.Database)
             throw new ArgumentException("The native artifact and runtime must name the same database.", nameof(runtime));
-        if (artifact.Branch.Kind != RelationQueryNativeResultKind.QueryRows || artifact.Paging is not null
+        if (artifact.Branch.Kind is not (RelationQueryNativeResultKind.QueryRows or RelationQueryNativeResultKind.QueryAggregation)
+            || artifact.Paging is { Kind: PostgresRelationQueryPagingKind.Keyset }
+            || (artifact.Paging is not null && !artifact.Contributors.IsEmpty)
             || !artifact.SuppliedFields.IsEmpty || !artifact.Invariants.IsEmpty || artifact.RelationKey is not null)
-            throw new ArgumentException("This reader requires an unpaged query-row branch without supplied roots or relation invariants.", nameof(artifact));
+            throw new ArgumentException("This reader requires query rows or aggregate values without supplied roots, relation invariants, keyset paging or attributed paging.", nameof(artifact));
         if (maximumRows <= 0 || maximumRows == int.MaxValue) throw new ArgumentOutOfRangeException(nameof(maximumRows));
         if (maximumBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maximumBytes));
         this.artifact = artifact;
@@ -169,6 +171,10 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         var bound = ImmutableArray.CreateBuilder<PostgresNpgsqlParameter>(statement.Parameters.Length + 1);
         for (var index = 0; index < statement.Parameters.Length; index++)
             bound.Add(new(statement.Parameters[index].Value ?? DBNull.Value, parameterTypes[index], IsArray: false));
+        // A compiled page already has its own LIMIT and final ORDER BY. Execute that statement
+        // directly so an outer SELECT cannot discard the promised order. The decoder enforces both budgets.
+        if (artifact.Paging is not null)
+            return new(statement.Text, bound.ToImmutable(), resultTypes, maximumBytes, maximumRows, PermitTemporalValues: false);
         bound.Add(new(maximumRows + 1, PostgresRelationQueryScalarType.Int32, IsArray: false));
         return new PostgresNpgsqlCommand(
             $"SELECT {(attributed ? attributedProjection : projection)} FROM ({statement.Text}) AS bounded_result LIMIT ${bound.Count.ToString(CultureInfo.InvariantCulture)}",
