@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Cohesive.Authoring;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Compilation;
@@ -15,7 +16,9 @@ public sealed class PerInputMaterialization<TInput, TResult> where TInput : notn
 {
     internal delegate ValueTask<TInput> RouteImage(object image, MaterializationImageSide side, CancellationToken ct);
     readonly Dictionary<QualifiedShapeId, RouteImage> routes = [];
+    readonly Dictionary<QualifiedShapeId, FieldPath> keyFields = [];
     readonly HashSet<QualifiedShapeId> sources;
+    readonly string fingerprint;
     readonly RelationQuery<TInput, TResult> query;
 
     internal PerInputMaterialization(MaterializationId id, RelationQuery<TInput, TResult> query)
@@ -27,6 +30,7 @@ public sealed class PerInputMaterialization<TInput, TResult> where TInput : notn
         if (!compiled.IsSuccessful)
             throw new ArgumentException(string.Join("; ", compiled.Diagnostics), nameof(query));
         var plan = compiled.Plan!;
+        fingerprint = plan.Provenance.DefinitionFingerprint.Value;
         if (!plan.InputContract.Traversals.IsEmpty || !plan.InputContract.Expansions.IsEmpty
             || !plan.InputContract.TemporalCapabilities.IsEmpty)
             throw new NotSupportedException("Per-input publication requires ordinary source dependencies without traversal, expansion or temporal acquisition.");
@@ -41,6 +45,7 @@ public sealed class PerInputMaterialization<TInput, TResult> where TInput : notn
             if (uses is not [FilterQueryNode filter]) continue;
             var path = InputField(filter.Predicate, source.Binding, query.Parameter.Value);
             if (path is null) continue;
+            keyFields.Add(source.Shape, path.Value);
             var decode = ObservationMaterializer.PrepareJsonValue<TInput>();
             routes.Add(source.Shape, (row, _, _) =>
             {
@@ -64,6 +69,29 @@ public sealed class PerInputMaterialization<TInput, TResult> where TInput : notn
         _ => null
     };
 
+    /// <summary>Declare the owning input field once for typed image routing and physical change capture.</summary>
+    public PerInputMaterialization<TInput, TResult> Route<TSource>(Expression<Func<TSource, TInput>> key)
+        where TSource : class
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        if (key.Body is not MemberExpression member || member.Expression != key.Parameters[0])
+            throw new ArgumentException("A stored key route must select one direct member.", nameof(key));
+        var read = key.Compile();
+        Route<TSource>((row, _, _) => ValueTask.FromResult(read(row)));
+        keyFields.Add(PublicationSource<TSource>.Shape, FieldPath.FromField(member.Member.Name));
+        return this;
+    }
+
+    /// <summary>Bind the query, generation target and baseline keys for a controlled index.</summary>
+    public PerInputIndexBinding<TInput, TResult> PrepareIndex(IRelationQueryReader<TInput, TResult> reader,
+        Func<CancellationToken, IAsyncEnumerable<TInput>> inputs, IPerInputIndexTarget<TInput, TResult> target)
+    {
+        ArgumentNullException.ThrowIfNull(inputs);
+        ArgumentNullException.ThrowIfNull(target);
+        ValidateReader(reader);
+        return new(Id, fingerprint, reader, inputs, target, new(keyFields), new(sources));
+    }
+
     /// <summary>Register a typed route for a convention-mapped query source whose input key cannot be inferred.</summary>
     public PerInputMaterialization<TInput, TResult> Route<TSource>(
         Func<TSource, MaterializationImageSide, CancellationToken, ValueTask<TInput>> resolve) where TSource : class
@@ -83,12 +111,18 @@ public sealed class PerInputMaterialization<TInput, TResult> where TInput : notn
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(enumerate);
         ArgumentNullException.ThrowIfNull(replace);
+        ValidateReader(reader);
+        return new(new(routes), reader, enumerate, replace);
+    }
+
+    void ValidateReader(IRelationQueryReader<TInput, TResult> reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
         if (!ReferenceEquals(reader.Definition, query))
             throw new ArgumentException("Publication requires the reader prepared from its declared query.", nameof(reader));
         var missing = sources.Except(routes.Keys).OrderBy(s => s.ToString(), StringComparer.Ordinal).ToArray();
         if (missing.Length != 0)
             throw new InvalidOperationException($"Missing publication routes: {string.Join(", ", missing)}.");
-        return new(new(routes), reader, enumerate, replace);
     }
 }
 
