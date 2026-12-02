@@ -584,3 +584,14 @@ Use `PostgresAsyncRowsOptions` to override these bounds, polling, the schedule n
 Baseline, repair and keyed refresh constrain every physical source scan to the declared partition before joining. Changing that scope through a storage override fails at binding.
 Default slot names include the connected database identity because slots share a cluster namespace. Reuse requires a permanent logical pgoutput slot owned by the current database. Supply deployment-owned credentials and a stable position key. When adopting an existing
 deployment, preserve its storage identifiers and slot incarnation, or bootstrap a new schedule and checkpoint set with a full resync.
+
+### Ordered pages with grouped eligibility
+
+For a paged, ordered projection of candidate fields, the compiler can evaluate eligibility
+with a correlated `EXISTS`. Each grouping must retain a non-null, stable unique candidate
+key. The final grouping must produce at most one row per candidate, even after joins.
+Derived outputs, unsupported join shapes and exact contributor requests use the ordinary
+relational lowering. The rewrite keeps filters and aggregates inside the eligibility check
+and applies the requested page after it. With a compatible priority index, PostgreSQL can
+visit candidates in rank order and stop once it has filled the page. PostgreSQL still
+chooses the physical access path from the indexes and statistics.

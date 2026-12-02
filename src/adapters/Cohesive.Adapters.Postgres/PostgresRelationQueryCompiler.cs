@@ -19,7 +19,7 @@ namespace Cohesive.Adapters.Postgres;
 /// <summary>
 /// Compiles exact demand-scoped canonical relation/query branches to parameterized PostgreSQL SQL.
 /// </summary>
-public sealed class PostgresRelationQueryCompiler
+public sealed partial class PostgresRelationQueryCompiler
 {
     const string CompilerProfileSetting = "compilerProfile";
 
@@ -800,7 +800,7 @@ public sealed class PostgresRelationQueryCompiler
         public IReadOnlySet<RelationQueryInputId> SelectedInputs { get; }
     }
 
-    sealed class BranchCompiler
+    sealed partial class BranchCompiler
     {
         const string SuppliedPrefix = "supplied:";
         const string ParameterPrefix = "parameter:";
@@ -1479,7 +1479,8 @@ public sealed class PostgresRelationQueryCompiler
 
         Scope CompileOrder(RelationQueryExecutionNode execution, OrderQueryNode order)
         {
-            var input = CompileUnaryInput(execution);
+            var ranked = TryCompileRankedCandidates(execution);
+            var input = ranked ?? CompileUnaryInput(execution);
             var alias = RelationAlias("ordered_rows");
             var environment = CreateEnvironment(input, alias);
             var builder = new SqlSelectBuilder(input.Query, alias);
@@ -1499,7 +1500,14 @@ public sealed class PostgresRelationQueryCompiler
                 var nulls = definition.NullPlacement == QueryNullPlacement.First
                     ? SqlNullPlacement.First
                     : SqlNullPlacement.Last;
-                builder.OrderBy(compiled.Expression, direction, nulls);
+                // A non-null key has no observable null placement. PostgreSQL's default
+                // B-tree ordering is ASC NULLS LAST / DESC NULLS FIRST.
+                if (ranked is not null && IsRequiredNonNull(compiled.Contract) && compiled.PresenceDependencies.IsDefaultOrEmpty)
+                    nulls = direction == SqlSortDirection.Ascending ? SqlNullPlacement.Last : SqlNullPlacement.First;
+                // The immediate Page orders by these same projected keys. Sorting here
+                // too can make PostgreSQL cost the entire candidate set before the limit.
+                if (ranked is null)
+                    builder.OrderBy(compiled.Expression, direction, nulls);
                 orderings.Add(new(keyAlias, direction, nulls, compiled));
             }
             RequireStableOrdering(orderings, order.Id);
@@ -2496,17 +2504,26 @@ public sealed class PostgresRelationQueryCompiler
                 var equalityLeft = CompileExpression(binary.Left, site, environment, requireNonNull: false);
                 var equalityRight = CompileExpression(binary.Right, site, environment, requireNonNull: false);
                 RequireCompatibleNullEquality(equalityLeft, equalityRight, node);
-                (equalityLeft, equalityRight) = PrepareComparison(
-                    equalityLeft,
-                    equalityRight,
-                    node,
-                    ordering: false);
-                return new(SqlExpression.Binary(
-                        binary.Operator == BinaryOperator.Eq
-                            ? SqlBinaryOperator.IsNotDistinctFrom
-                            : SqlBinaryOperator.IsDistinctFrom,
-                        equalityLeft.Expression,
-                        equalityRight.Expression),
+                var nonNull = compilingRankedEligibility && IsRequiredNonNull(leftContract) && IsRequiredNonNull(rightContract)
+                    && equalityLeft.PresenceDependencies.IsDefaultOrEmpty && equalityRight.PresenceDependencies.IsDefaultOrEmpty;
+                var (leftKey, rightKey) = PrepareComparison(equalityLeft, equalityRight, node, ordering: false);
+                var op = binary.Operator == BinaryOperator.Eq
+                    ? (nonNull ? SqlBinaryOperator.Equal : SqlBinaryOperator.IsNotDistinctFrom)
+                    : (nonNull ? SqlBinaryOperator.NotEqual : SqlBinaryOperator.IsDistinctFrom);
+                var comparison = SqlExpression.Binary(op, leftKey.Expression, rightKey.Expression);
+                // PostgreSQL's built-in default collation is deterministic: text equality
+                // compares bytes. Ordinary indexes can serve these predicates. For joins
+                // expose both collations so either side can use its bound index.
+                if (op == SqlBinaryOperator.Equal && leftKey.Text?.Equality == PostgresRelationQueryTextEqualitySemantics.Ordinal
+                    && binary.Left is FieldExpr && binary.Right is FieldExpr or ParameterExpr or LiteralExpr)
+                {
+                    var databaseEquality = SqlExpression.Binary(SqlBinaryOperator.Equal,
+                        SqlExpression.Collate(equalityLeft.Expression, "default"),
+                        SqlExpression.Collate(equalityRight.Expression, "default"));
+                    comparison = binary.Right is FieldExpr
+                        ? SqlExpression.Binary(SqlBinaryOperator.And, comparison, databaseEquality) : databaseEquality;
+                }
+                return new(comparison,
                     RequireKnown(site, node, "equality result"),
                     PostgresRelationQueryValueEncoding.Boolean, null,
                     PostgresRelationQueryOrderingCapability.None, null, null, null,
