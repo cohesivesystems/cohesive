@@ -68,6 +68,12 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
                 $"Grouping key type '{key.ReturnType}' does not match target field type '{typeof(TTarget)}'.",
                 nameof(key));
         }
+        return Group(owner.ResolveSelectorPath(target), key, bindings, assignmentSourceReference);
+    }
+
+    internal RelationQueryExpressionAggregateBuilder<TResult> Group(FieldPath target, LambdaExpression key,
+        IReadOnlyList<RelationQueryExpressionValueBinding> bindings, string? assignmentSourceReference = null)
+    {
         var reference = assignmentSourceReference ?? $"{sourceReference}/groupings/{groupings.Count}";
         RelationQueryExpressionAuthoring.RequireCarrierIndependentKey(key, "grouping", reference + "/key");
         var handles = owner.RequireBindings(key, bindings);
@@ -76,7 +82,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
             .LowerValue(key, handles, reference + "/key")
             .RequireValue();
         groupings.Add(new(
-            owner.ResolveSelectorPath(target),
+            target,
             lowered.Value,
             assignmentSource: RelationQueryExpressionAuthoring.Source(reference, "Expression-authored grouping."),
             keySource: lowered.Source));

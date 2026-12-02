@@ -595,3 +595,19 @@ relational lowering. The rewrite keeps filters and aggregates inside the eligibi
 and applies the requested page after it. With a compatible priority index, PostgreSQL can
 visit candidates in rank order and stop once it has filled the page. PostgreSQL still
 chooses the physical access path from the indexes and statistics.
+
+### Preparing queries over existing tables and views
+
+Use `PostgresPersistenceBindings.Define` to register read-only shapes alongside entity mappings.
+`ReadTable<T>` uses the default CLR shape, the public schema and snake_case names for top-level
+fields. Its shape overload accepts an imported CLR mapping. Declare the identity once. Use
+`Column` for physical name overrides, text semantics, ordering guarantees and numeric evidence.
+Native `Prepare(query)` selects the demanded inputs and fields for each direct row-array query,
+uses the existing placement and compilation diagnostics, and caches preparation by request.
+Read table declarations do not create tables or verify their contents.
+
+Grouped `Where(g => g.All(row => predicate))` accepts a scalar key or a constructor key and
+projects `g.Key` or its members with `Select`. A group exists only when it contains input rows.
+A global `Aggregate` with `All` returns true on empty input. PostgreSQL uses BOOL_AND on a
+required Boolean and supplies true when the aggregate input is empty. Ordering and tie-breakers
+lower into one order node. A positive `Take` uses the existing stable paging requirements.

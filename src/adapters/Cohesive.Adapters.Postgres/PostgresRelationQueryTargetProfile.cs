@@ -261,6 +261,7 @@ public static class PostgresRelationQueryTargetProfile
                     ExactNumericAggregateDomainBoundary
                 ],
             RelationQueryLogicalCapabilityKind.AggregateGrouping
+                or RelationQueryLogicalCapabilityKind.AllAggregate
                 or RelationQueryLogicalCapabilityKind.MinimumAggregate
                 or RelationQueryLogicalCapabilityKind.MaximumAggregate
                 =>
@@ -377,7 +378,8 @@ public static class PostgresRelationQueryTargetProfile
             ];
         }
 
-        if (expression == ExprCapabilities.ForAggregate(AggregateOperator.Min)
+        if (expression == ExprCapabilities.ForAggregate(AggregateOperator.All)
+            || expression == ExprCapabilities.ForAggregate(AggregateOperator.Min)
             || expression == ExprCapabilities.ForAggregate(AggregateOperator.Max))
         {
             return
@@ -533,6 +535,7 @@ public static class PostgresRelationQueryTargetProfile
         RelationQueryLogicalCapabilityKind.AggregateGrouping,
         RelationQueryLogicalCapabilityKind.AggregateFilter,
         RelationQueryLogicalCapabilityKind.CountAggregate,
+        RelationQueryLogicalCapabilityKind.AllAggregate,
         RelationQueryLogicalCapabilityKind.SumAggregate,
         RelationQueryLogicalCapabilityKind.MinimumAggregate,
         RelationQueryLogicalCapabilityKind.MaximumAggregate,
@@ -635,6 +638,7 @@ public static class PostgresRelationQueryTargetProfile
     static ImmutableArray<AggregateOperator> SupportedAggregateOperators =>
     [
         AggregateOperator.Count,
+        AggregateOperator.All,
         AggregateOperator.Sum,
         AggregateOperator.Min,
         AggregateOperator.Max,

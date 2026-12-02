@@ -1787,6 +1787,10 @@ public sealed partial class PostgresRelationQueryCompiler
                     null,
                     null,
                     assignment.Definition.Id),
+                AggregateOperator.All => new(
+                    SqlExpression.Coalesce(SqlExpression.Aggregate(SqlAggregateFunction.BooleanAnd, value!.Value.Expression, filter),
+                        SqlExpression.Constant(true)), resultContract, PostgresRelationQueryValueEncoding.Boolean,
+                    null, PostgresRelationQueryOrderingCapability.None, null, null, assignment.Definition.Id),
                 AggregateOperator.Sum => CompileSum(value!.Value, filter, resultContract, assignment.Definition.Id, node),
                 AggregateOperator.Min => CompileNullableAggregate(
                     SqlAggregateFunction.Minimum, value!.Value, filter, resultContract,

@@ -188,6 +188,18 @@ public sealed class RelationQueryExpressionBoundNode<TNode, TValue> : RelationQu
         Node = node;
     }
 
+    /// <summary>Groups rows by a scalar or constructor key for a grouped All filter.</summary>
+    public RelationQueryGroups<TNode, TValue, TKey> GroupBy<TKey>(Expression<Func<TValue, TKey>> key)
+        where TKey : notnull => new(this, key);
+
+    /// <summary>Starts a stable ordering using an ascending primary key.</summary>
+    public RelationQueryOrderedRows<TNode, TValue> OrderBy<TKey>(Expression<Func<TValue, TKey>> key) =>
+        new(this, [Binding.Owner.Ordering(key, Binding, QuerySortDirection.Ascending, QueryNullPlacement.First)]);
+
+    /// <summary>Starts a stable ordering using a descending primary key.</summary>
+    public RelationQueryOrderedRows<TNode, TValue> OrderByDescending<TKey>(Expression<Func<TValue, TKey>> key) =>
+        new(this, [Binding.Owner.Ordering(key, Binding, QuerySortDirection.Descending)]);
+
     /// <summary>Filters this focused branch through its owning authoring session.</summary>
     /// <param name="predicate">Canonical expression over the focused row.</param>
     /// <returns>The filtered branch.</returns>
