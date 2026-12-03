@@ -37,6 +37,40 @@ public sealed class PostgresGroupedAllTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task LeftFocusPreservesMatchMultiplicityAndUnmatchedRows()
+    {
+        await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "join_focus_" + Guid.NewGuid().ToString("N");
+        await using var setup = source.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.items (id int PRIMARY KEY, zone_id int, rank int, can_ship boolean);
+            INSERT INTO {schema}.items VALUES (1,1,7,true),(2,1,7,false),(3,2,4,false);
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var q = RelationQuery.Expression();
+            var minimum = q.Parameter<int>("minimum");
+            var left = q.Source<Item>().Where(i => i.Id >= minimum.Value);
+            var right = q.Source<Item>().Where(i => i.ZoneId == 1);
+            var inner = left.Join(right, (l,r) => l.ZoneId == r.ZoneId).Left;
+            var outer = left.LeftJoin(right, (l,r) => l.ZoneId == r.ZoneId).Left;
+            var bindings = Mappings(schema).Bind(source, "test");
+            var innerRows = bindings.Query(inner.Select(i => new Row(i.Id,i.Rank))
+                .BuildArrayQuery(new("inner"), new("Inner"), minimum), 10, 100);
+            var outerRows = bindings.Query(outer.Select(i => new Row(i.Id,i.Rank))
+                .BuildArrayQuery(new("outer"), new("Outer"), minimum), 10, 100);
+            Assert.Equal([2,2], (await innerRows.ReadAsync(2)).Select(i => i.Id).Order());
+            Assert.Equal([2,2,3], (await outerRows.ReadAsync(2)).Select(i => i.Id).Order());
+        }
+        finally
+        {
+            await using var cleanup = source.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task TypedReaderBindsGroupedOrderedPageAndEnforcesBothBudgets()
     {
         await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
