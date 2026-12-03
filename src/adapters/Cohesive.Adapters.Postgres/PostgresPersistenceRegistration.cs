@@ -80,8 +80,16 @@ public sealed partial class PostgresPersistenceRegistration
     public PostgresQueryReader<TInput, TResult> Query<TInput, TResult>(RelationQuery<TInput, TResult> query,
         int maximumRows, long maximumBytes)
     {
+        return Query(query, maximumRows, maximumBytes, PostgresNpgsqlTemporalSemantics.Unsupported);
+    }
+
+    /// <summary>Prepare typed PostgreSQL rows whose time values follow the explicitly declared provider semantics.</summary>
+    public PostgresQueryReader<TInput, TResult> Query<TInput, TResult>(RelationQuery<TInput, TResult> query,
+        int maximumRows, long maximumBytes, PostgresNpgsqlTemporalSemantics temporalSemantics)
+    {
         ArgumentNullException.ThrowIfNull(query);
-        var rows = Prepare(query.CompilationRequest, maximumRows, maximumBytes);
+        var rows = new PostgresQueryRowsReader(bindings.Prepare(query.CompilationRequest), runtime, maximumRows, maximumBytes,
+            temporalSemantics);
         return new(this, query, rows.Artifact, rows);
     }
 

@@ -80,4 +80,7 @@
   <ItemGroup>
     <ProjectReference Include="../Cohesive.Simulation.Transitions/Cohesive.Simulation.Transitions.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Npgsql.DisableDateTimeInfinityConversions" Value="true" />
+  </ItemGroup>
 </Project>

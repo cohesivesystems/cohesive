@@ -36,12 +36,17 @@ public sealed partial class PostgresPersistenceRegistration
 
     /// <summary>Execute sequential local operations on a single connection. Commit only after the callback succeeds.</summary>
     /// <remarks>The host owns authorization. Exceptions and cancellation propagate. Callbacks are never retried.</remarks>
-    public async Task<TResult> InTransactionAsync<TResult>(Func<PostgresLocalTransaction, Task<TResult>> action,
-        CancellationToken cancellationToken = default)
+    public Task<TResult> InTransactionAsync<TResult>(Func<PostgresLocalTransaction, Task<TResult>> action,
+        CancellationToken cancellationToken = default) =>
+        InTransactionAsync(System.Data.IsolationLevel.Unspecified, action, cancellationToken);
+
+    /// <summary>Execute prepared reads or transitions with an explicit PostgreSQL transaction isolation level.</summary>
+    public async Task<TResult> InTransactionAsync<TResult>(System.Data.IsolationLevel isolationLevel,
+        Func<PostgresLocalTransaction, Task<TResult>> action, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(action);
         await using var connection = await runtime.DataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(isolationLevel,cancellationToken).ConfigureAwait(false);
         var scope = new PostgresLocalTransaction(this, transaction);
         try
         {

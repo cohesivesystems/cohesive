@@ -12,7 +12,7 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
-/// <summary>Executes one compiled native query-row branch and reconstructs its canonical non-temporal scalar fields.</summary>
+/// <summary>Executes one compiled native query-row branch and reconstructs its canonical scalar fields.</summary>
 /// <remarks>Prepared once, safe for concurrent calls. Each call owns its parameters, connection, command and
 /// result budget. The caller owns the data source. This is native statement execution, not a complete canonical
 /// evaluation outcome or a paging API. It preserves outer-join absence separately from SQL null.</remarks>
@@ -22,6 +22,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     readonly PostgresNpgsqlRuntimeBinding runtime;
     readonly int maximumRows;
     readonly long maximumBytes;
+    readonly bool permitTemporalValues;
     readonly PostgresRelationQueryScalarType[] scalarTypes;
     readonly PostgresRelationQueryScalarType?[] parameterTypes;
     readonly ImmutableArray<PostgresRelationQueryScalarType> resultTypes;
@@ -50,8 +51,15 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         : this(artifact, runtime, maximumRows, maximumBytes,
             (command, token) => PostgresNpgsqlExecution.ExecuteAsync(runtime.DataSource, command, token)) { }
 
+    /// <summary>Prepare a typed row reader using the caller's exact PostgreSQL temporal policy.</summary>
+    public PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
+        int maximumRows, long maximumBytes, PostgresNpgsqlTemporalSemantics temporalSemantics)
+        : this(artifact, runtime, maximumRows, maximumBytes,
+            (command, token) => PostgresNpgsqlExecution.ExecuteAsync(runtime.DataSource, command, token), temporalSemantics) { }
+
     internal PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
-        int maximumRows, long maximumBytes, PostgresNpgsqlCommandExecutor executeCommand)
+        int maximumRows, long maximumBytes, PostgresNpgsqlCommandExecutor executeCommand,
+        PostgresNpgsqlTemporalSemantics temporalSemantics = PostgresNpgsqlTemporalSemantics.Unsupported)
     {
         ArgumentNullException.ThrowIfNull(artifact);
         ArgumentNullException.ThrowIfNull(runtime);
@@ -71,8 +79,11 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         scalarTypes = artifact.ResultFields.Select(field =>
             PostgresRelationQueryScalarCatalog.TryFromSemanticType(field.ValueContract.Type, out var scalar)
                 ? scalar : throw new ArgumentException("A result field has no exact PostgreSQL scalar decoder.", nameof(artifact))).ToArray();
-        if (scalarTypes.Any(PostgresNpgsqlExecution.IsTemporal))
-            throw new NotSupportedException("This native row reader does not admit temporal fields; use the source reader with explicit temporal policy.");
+        if (!Enum.IsDefined(temporalSemantics)) throw new ArgumentOutOfRangeException(nameof(temporalSemantics));
+        permitTemporalValues = temporalSemantics != PostgresNpgsqlTemporalSemantics.Unsupported;
+        if (permitTemporalValues) PostgresNpgsqlExecution.RequireExactTemporalSemantics(temporalSemantics);
+        if (!permitTemporalValues && scalarTypes.Any(PostgresNpgsqlExecution.IsTemporal))
+            throw new NotSupportedException("Temporal row fields require an explicit PostgreSQL temporal policy.");
         this.executeCommand = executeCommand ?? throw new ArgumentNullException(nameof(executeCommand));
         parameterTypes = ParameterTypes(artifact);
         var presenceIndex = artifact.PresenceBindings.Select((binding, index) => (binding.Binding, Ordinal: scalarTypes.Length + index))
@@ -80,7 +91,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         presenceOrdinals = artifact.ResultFields.Select(field => field.PresenceDependencies
             .Select(binding => presenceIndex[binding]).ToArray()).ToArray();
         contributorTypes = artifact.Contributors.Select(contributor => artifact.StorageBinding.ResolveTable(contributor.PlacementBinding).Identity!.ScalarType).ToArray();
-        if (contributorTypes.Any(PostgresNpgsqlExecution.IsTemporal))
+        if (!permitTemporalValues && contributorTypes.Any(PostgresNpgsqlExecution.IsTemporal))
             throw new NotSupportedException("Contributor identities require an explicit temporal policy.");
         contributorPresence = artifact.Contributors.Select(contributor => presenceIndex.GetValueOrDefault(contributor.Binding, -1)).ToArray();
         resultTypes = [.. scalarTypes, .. Enumerable.Repeat(PostgresRelationQueryScalarType.Boolean, artifact.PresenceBindings.Length), .. contributorTypes];
@@ -180,11 +191,11 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         // A compiled page already has its own LIMIT and final ORDER BY. Execute that statement
         // directly so an outer SELECT cannot discard the promised order. The decoder enforces both budgets.
         if (artifact.Paging is not null)
-            return new(statement.Text, bound.ToImmutable(), resultTypes, maximumBytes, maximumRows, PermitTemporalValues: false);
+            return new(statement.Text, bound.ToImmutable(), resultTypes, maximumBytes, maximumRows, PermitTemporalValues: permitTemporalValues);
         bound.Add(new(maximumRows + 1, PostgresRelationQueryScalarType.Int32, IsArray: false));
         return new PostgresNpgsqlCommand(
             $"SELECT {(attributed ? attributedProjection : projection)} FROM ({statement.Text}) AS bounded_result LIMIT ${bound.Count.ToString(CultureInfo.InvariantCulture)}",
-            bound.MoveToImmutable(), attributed ? attributedTypes : resultTypes, maximumBytes, maximumRows, PermitTemporalValues: false);
+            bound.MoveToImmutable(), attributed ? attributedTypes : resultTypes, maximumBytes, maximumRows, PermitTemporalValues: permitTemporalValues);
     }
 
     /// <summary>Executes a bounded statement directly into validated ordinal values with exact source contributors.</summary>
