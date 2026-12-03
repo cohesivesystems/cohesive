@@ -28,6 +28,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
     readonly MaterializationIndexSyncAdmissionResource resource;
     readonly MaterializationIndexSyncAdmissionLimits limits;
     bool configured;
+    bool includeReplicatedWrites;
 
     /// <summary>Bind the database, definition and target. A shared gate can reserve target capacity across indexes.</summary>
     public PostgresPerInputIndex(NpgsqlDataSource database, PerInputIndexBinding<string, TResult> binding,
@@ -45,6 +46,16 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(binding.Target.Id.Value));
         schema = "cpi_" + Convert.ToHexStringLower(hash.AsSpan(0, 16));
         lease = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(hash);
+    }
+
+    /// <summary>Enroll this publication's row and truncate triggers for both ordinary and logical
+    /// replication apply sessions on every watched table. Enrollment persists on the database;
+    /// omitting this option on reattach preserves existing trigger settings.</summary>
+    public PostgresPerInputIndex<TResult> IncludeReplicatedWrites()
+    {
+        if (configured) throw new InvalidOperationException("Configure replication capture before initialization.");
+        includeReplicatedWrites = true;
+        return this;
     }
 
     /// <summary>Capture the declared direct key from both physical row images in the writer's transaction.</summary>
@@ -192,9 +203,14 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             CREATE TRIGGER {schema}_truncate BEFORE TRUNCATE ON {table}
             FOR EACH STATEMENT EXECUTE FUNCTION {schema}.capture_{number}();
             """ : "";
+        var enrollment = includeReplicatedWrites ? $"""
+            ALTER TABLE {table} ENABLE ALWAYS TRIGGER {schema}_capture;
+            ALTER TABLE {table} ENABLE ALWAYS TRIGGER {schema}_truncate;
+            """ : "";
         await using var cmd = new NpgsqlCommand($"""
             CREATE OR REPLACE FUNCTION {schema}.capture_{number}() RETURNS trigger LANGUAGE plpgsql AS {literal};
             {triggerDdl}
+            {enrollment}
             """, conn, tx);
         await cmd.ExecuteNonQueryAsync(ct);
     }

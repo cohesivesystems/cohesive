@@ -121,6 +121,43 @@ public sealed class HostedPerInputIndexTests
     }
 
     [NativeFact]
+    public async Task ReplicatedWritesEnrollOnlyThisPublicationsTriggersAcrossReattach()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = "s_" + Guid.NewGuid().ToString("N");
+        await using var setup = db.CreateCommand($"CREATE TABLE {table}(location text PRIMARY KEY,units int NOT NULL); "
+            + $"INSERT INTO {table} VALUES('A',1); CREATE FUNCTION {table}_ordinary() RETURNS trigger LANGUAGE plpgsql "
+            + "AS $$ BEGIN RAISE EXCEPTION 'ordinary trigger reached in replica session'; END $$; "
+            + $"CREATE TRIGGER ordinary AFTER UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION {table}_ordinary()");
+        await setup.ExecuteNonQueryAsync();
+        var reader = new Reader(db, table);
+        var target = new Target();
+        var localOnly = new Target();
+        PostgresPerInputIndex<Row[]> Build(Target t) =>
+            new PostgresPerInputIndex<Row[]>(db, Materialization.DefinePerInput(new("pages"), reader.Definition)
+                .PrepareIndex(reader, reader.Keys, t)).Watch<Stock>(new("public", table));
+        using var existing = Build(target);
+        using var second = Build(localOnly);
+        await existing.InitializeAsync();
+        await second.InitializeAsync();
+        using var enrolled = Build(target).IncludeReplicatedWrites();
+        await enrolled.InitializeAsync();
+        Assert.Throws<InvalidOperationException>(() => enrolled.IncludeReplicatedWrites());
+        using var restarted = Build(target);
+        await restarted.InitializeAsync();
+        await using var apply = db.CreateCommand($"BEGIN; SET LOCAL session_replication_role=replica; UPDATE {table} SET units=2; COMMIT");
+        await apply.ExecuteNonQueryAsync();
+        Assert.True(await restarted.RunOnceAsync());
+        Assert.Equal(2, Assert.Single(target.Values[("g1","A")]).Units);
+        Assert.False(await second.RunOnceAsync());
+        await using var truncate = db.CreateCommand($"BEGIN; SET LOCAL session_replication_role=replica; TRUNCATE {table}; COMMIT");
+        await truncate.ExecuteNonQueryAsync();
+        Assert.True(await restarted.RunOnceAsync());
+        Assert.Empty(target.Values[("g1","A")]);
+        Assert.False(await second.RunOnceAsync());
+    }
+
+    [NativeFact]
     public async Task OppositeMovesEnqueueTheirKeysInTheSameOrder()
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
