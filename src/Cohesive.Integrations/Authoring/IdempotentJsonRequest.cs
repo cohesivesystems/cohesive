@@ -16,18 +16,26 @@ public sealed class IdempotentJsonRequest<TInput,TResult>
     readonly string submissionPath;
     readonly string lookupPrefix;
     readonly JsonSerializerOptions? json;
+    readonly HttpStatusCode? terminalStatus;
+    readonly Func<HttpResponseMessage,CancellationToken,Task<TResult>> readSuccess;
+    readonly Func<HttpResponseMessage,CancellationToken,Task<TResult>>? readFailure;
 
     /// <summary>The exact semantic Request realized by this binding.</summary>
     public RequestContractReference Definition { get; }
 
     internal IdempotentJsonRequest(RequestContractReference definition, HttpClient client, string submissionPath,
-        string lookupPrefix, JsonSerializerOptions? json)
+        string lookupPrefix, JsonSerializerOptions? json,
+        Func<HttpResponseMessage,CancellationToken,Task<TResult>> readSuccess,
+        HttpStatusCode? terminalStatus = null, Func<HttpResponseMessage,CancellationToken,Task<TResult>>? readFailure = null)
     {
         Definition = definition;
         this.client = client;
         this.submissionPath = RelativePath(submissionPath);
         this.lookupPrefix = RelativePath(lookupPrefix).TrimEnd('/') + "/";
         this.json = json;
+        this.readSuccess = readSuccess;
+        this.terminalStatus = terminalStatus;
+        this.readFailure = readFailure;
     }
 
     static string RelativePath(string path)
@@ -49,20 +57,31 @@ public sealed class IdempotentJsonRequest<TInput,TResult>
             throw new ArgumentException("The key must be a usable HTTP header value and lookup path segment.",nameof(key));
         using var lookup = await client.GetAsync(lookupPrefix + Uri.EscapeDataString(key), cancellationToken);
         if (lookup.StatusCode == HttpStatusCode.OK)
-            return await Receipt(lookup,cancellationToken);
+            return await readSuccess(lookup,cancellationToken);
+        if (lookup.StatusCode == terminalStatus && readFailure is not null)
+            return await readFailure(lookup,cancellationToken);
         if (lookup.StatusCode != HttpStatusCode.NotFound)
             throw Unexpected("lookup",lookup.StatusCode);
         using var send = new HttpRequestMessage(HttpMethod.Post,submissionPath) {Content=JsonContent.Create(input,options:json)};
         send.Headers.Add("Idempotency-Key",key);
         using var response = await client.SendAsync(send,cancellationToken);
+        if (response.StatusCode == terminalStatus && readFailure is not null)
+            return await readFailure(response,cancellationToken);
         if (response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.Created))
             throw Unexpected("submission",response.StatusCode);
-        return await Receipt(response,cancellationToken);
+        return await readSuccess(response,cancellationToken);
     }
-
-    async Task<TResult> Receipt(HttpResponseMessage response,CancellationToken ct) =>
-        await response.Content.ReadFromJsonAsync<TResult>(json,ct) ?? throw new JsonException("Provider returned a null receipt.");
 
     static HttpRequestException Unexpected(string operation,HttpStatusCode status) =>
         new($"Unexpected idempotent Request {operation} status {(int)status}.",null,status);
+}
+
+/// <summary>A provider's terminal business decision, returned after submission or receipt reconciliation.</summary>
+public abstract record ProviderDecision<TResult,TFailure>
+{
+    private ProviderDecision() { }
+    /// <summary>The provider accepted the request and returned its typed receipt.</summary>
+    public sealed record Accepted(TResult Receipt) : ProviderDecision<TResult,TFailure>;
+    /// <summary>The provider retained the declared unsuccessful outcome.</summary>
+    public sealed record Rejected(TFailure Reason) : ProviderDecision<TResult,TFailure>;
 }

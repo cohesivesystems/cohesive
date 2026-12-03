@@ -875,3 +875,10 @@ errors and unreadable replies leave recovery to the caller. A restarted host can
 with the same persisted key. The provider must preserve key identity across the recovery horizon.
 A caller that owns multiple intents must prevent reuse of a key with a different payload. The
 host remains responsible for committing the receipt together with its local business effect.
+
+A provider can also retain a terminal business failure. Declare its payload with
+`Failure<Decline>("declined")`, then bind the physical protocol with
+`BindIdempotentJson<Decline>(client, "authorizations", "authorizations/by-key", "declined", HttpStatusCode.UnprocessableEntity)`.
+Either submit or lookup can return the declared failure. Pattern matching the resulting
+`ProviderDecision<Receipt, Decline>` gives the application the typed receipt or reason.
+Other HTTP errors and unreadable outcomes propagate for reconciliation.
