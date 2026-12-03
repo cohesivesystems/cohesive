@@ -55,6 +55,7 @@ public sealed class PostgresLocalTransactionTests
                 await using var update = new NpgsqlCommand($"UPDATE {table} SET units=7 WHERE id='a' AND tenant='scope'", connection, tx);
                 await update.ExecuteNonQueryAsync();
                 Assert.Equal(7, Assert.Single(await read.ReadAsync(tx, "a")).Units);
+                Assert.Empty(await read.ReadAsync(tx, "missing"));
                 Assert.Equal(5, Assert.Single(await read.ReadAsync("a")).Units);
                 await tx.RollbackAsync();
             }
