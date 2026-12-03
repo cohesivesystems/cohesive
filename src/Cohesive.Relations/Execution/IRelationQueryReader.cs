@@ -58,3 +58,12 @@ public interface IRelationQueryRowsReader
         IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
         CancellationToken cancellationToken = default);
 }
+
+
+/// <summary>Invoke a prepared parameterless row query without supplying a placeholder.</summary>
+public static class ParameterlessRelationQueryReader
+{
+    /// <summary>Read the complete parameterless result with the reader's declared consistency and bounds.</summary>
+    public static Task<TResult> ReadAsync<TResult>(this IRelationQueryReader<Unit, TResult> reader,
+        CancellationToken cancellationToken = default) => reader.ReadAsync(Unit.Value, cancellationToken);
+}

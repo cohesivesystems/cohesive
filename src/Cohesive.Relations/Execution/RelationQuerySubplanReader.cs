@@ -109,11 +109,11 @@ public sealed class RelationQuerySubplanReader<TInput, TResult> : IRelationQuery
         this.placement = placement;
         var residual = plan.Remainder.Plan!;
         var originalParameters = plan.Original.Plan!.Definition.Body.Parameters;
-        if (originalParameters.Length != 1 || originalParameters[0].Id != definition.Parameter)
-            throw new ArgumentException("Typed subplan execution requires one declared parameter.", nameof(plan));
+        if (definition.InvocationParameter is { } parameter ? originalParameters.Length != 1 || originalParameters[0].Id != parameter : !originalParameters.IsEmpty)
+            throw new ArgumentException("Typed subplan invocation differs from its declared parameters.", nameof(plan));
         foreach (var prepared in new[] { plan.Prefix.Plan!, residual })
             if (!prepared.Definition.Body.Parameters.SequenceEqual(originalParameters)
-                || prepared.InputContract.Parameters.Any(parameter => parameter.Definition.Id != definition.Parameter))
+                || prepared.InputContract.Parameters.Any(parameter => parameter.Definition.Id != definition.InvocationParameter))
                 throw new ArgumentException("Derived parameter contracts must match the original declaration.", nameof(plan));
         prefixUsesParameter = !plan.Prefix.Plan!.InputContract.Parameters.IsEmpty;
         parameterInputs = residual.InputContract.Parameters.Select(parameter => parameter.Input.Id).ToHashSet();
@@ -154,7 +154,7 @@ public sealed class RelationQuerySubplanReader<TInput, TResult> : IRelationQuery
         }
         cutGraph = plan.Prefix.Request.ShapeDocuments.Single(document => document.Graph.Id == plan.Cut.ResultShape.GraphId).Graph;
         cutShape = cutGraph.GetShape(plan.Cut.ResultShape);
-        remainderResult = new(plan.Remainder.Request, definition.Parameter, definition.AssembleResult);
+        remainderResult = new(plan.Remainder.Request, definition.InvocationParameter, definition.AssembleResult);
     }
 
     /// <inheritdoc />
@@ -175,10 +175,14 @@ public sealed class RelationQuerySubplanReader<TInput, TResult> : IRelationQuery
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var value = ObservationValue.FromObject(input);
-        var evaluation = Plan.Remainder.Request.Evaluate(evaluationId).Set(Definition.Parameter, value).Build();
+        var invocation = Plan.Remainder.Request.Evaluate(evaluationId);
         var parameters = new Dictionary<QueryParameterId, ObservationValue>();
-        if (prefixUsesParameter) parameters.Add(Definition.Parameter, value);
+        foreach (var argument in Definition.BindParameters(input))
+        {
+            invocation.Set(argument.Key, argument.Value);
+            if (prefixUsesParameter) parameters.Add(argument.Key, argument.Value);
+        }
+        var evaluation = invocation.Build();
         var rows = await prefix.ReadAsync(parameters, cancellationToken).ConfigureAwait(false);
         if (rows.IsDefault || rows.Length > maximumPrefixRows)
             throw new InvalidOperationException("Native subplan exceeded the remaining rowset bound.");

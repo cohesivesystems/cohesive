@@ -137,8 +137,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
         var transaction = scope.Borrow(registration);
         var execute = PostgresNpgsqlExecution.CreateTransactionExecutor(transaction.Connection!, transaction);
         return Definition.AssembleResult(await rows.ReadValuesAsync(
-            new Dictionary<Cohesive.Relations.IR.QueryParameterId, ObservationValue>
-            { [Definition.Parameter] = ObservationValue.FromObject(input) }, execute, cancellationToken).ConfigureAwait(false));
+            Definition.BindParameters(input), execute, cancellationToken).ConfigureAwait(false));
     }
 
     /// <summary>Executes the bounded native query and materializes its declared result.</summary>
@@ -147,8 +146,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// <returns>The query's typed result, including its declared empty-result policy.</returns>
     /// <remarks>No compilation or retry occurs here. Provider, validation and result-projection failures propagate.</remarks>
     public async Task<TResult> ReadAsync(TInput input, CancellationToken cancellationToken = default) =>
-        Definition.AssembleResult(await rows.ReadAsync(new Dictionary<Cohesive.Relations.IR.QueryParameterId, ObservationValue>
-        { [Definition.Parameter] = ObservationValue.FromObject(input) }, cancellationToken).ConfigureAwait(false));
+        Definition.AssembleResult(await rows.ReadAsync(Definition.BindParameters(input), cancellationToken).ConfigureAwait(false));
 }
 
 /// <summary>Registration failed to prepare a query, retaining exact compiler diagnostics.</summary>

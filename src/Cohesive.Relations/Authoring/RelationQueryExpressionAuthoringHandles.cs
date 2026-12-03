@@ -420,6 +420,10 @@ public sealed class RelationQueryExpressionBoundNode<TNode, TValue> : RelationQu
         Binding.Owner.BuildArrayQuery(id, name, this, parameter);
 
 
+    /// <summary>Capture all rows from a query with no invocation parameters.</summary>
+    public RelationQuery<Unit, TValue[]> BuildArrayQuery(QueryId id, QueryName name) =>
+        Binding.Owner.BuildArrayQuery(id, name, this);
+
     /// <summary>Structural handle for the canonical logical node.</summary>
     public RelationQueryNodeHandle<TNode> Node { get; }
 

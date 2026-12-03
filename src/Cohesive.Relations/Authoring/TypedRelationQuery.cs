@@ -15,11 +15,11 @@ public sealed class RelationQuery<TInput, TResult>
 {
     readonly Func<ImmutableArray<ObservationValue>, TResult> project;
 
-    internal RelationQuery(RelationQueryCompilationRequest request, QueryParameterId parameter,
+    internal RelationQuery(RelationQueryCompilationRequest request, QueryParameterId? parameter,
         Func<ImmutableArray<ObservationValue>, TResult> project, bool isDirectRowArray = false)
     {
         CompilationRequest = request;
-        Parameter = parameter;
+        InvocationParameter = parameter;
         this.project = project;
         IsDirectRowArray = isDirectRowArray;
     }
@@ -30,7 +30,15 @@ public sealed class RelationQuery<TInput, TResult>
     /// <summary>Exact canonical query, shapes and relationships captured at authoring completion.</summary>
     public RelationQueryCompilationRequest CompilationRequest { get; }
     /// <summary>Canonical identity of the typed invocation parameter.</summary>
-    public QueryParameterId Parameter { get; }
+    public QueryParameterId Parameter => InvocationParameter ?? throw new InvalidOperationException("This query has no invocation parameter.");
+
+    /// <summary>Canonical invocation parameter, or null for a query with no parameters.</summary>
+    public QueryParameterId? InvocationParameter { get; }
+
+    /// <summary>Bind a typed invocation to exactly the canonical parameters declared by this query.</summary>
+    public IReadOnlyDictionary<QueryParameterId, ObservationValue> BindParameters(TInput input) =>
+        InvocationParameter is { } parameter ? new Dictionary<QueryParameterId, ObservationValue>
+            { [parameter] = ObservationValue.FromObject(input) } : ImmutableDictionary<QueryParameterId, ObservationValue>.Empty;
 
     /// <summary>Projects complete canonical rows into the declared local result.</summary>
     /// <param name="rows">Complete rows from this query; adapters retain missing-field semantics until this boundary.</param>
@@ -135,16 +143,29 @@ public sealed partial class RelationQueryExpressionAuthoring
         ArgumentNullException.ThrowIfNull(parameter);
         if (!ReferenceEquals(parameter.Owner, this))
             throw new ArgumentException("The invocation parameter belongs to another query session.", nameof(parameter));
+        return CaptureRows<TNode, TRow, TInput, TResult>(id, name, rows, parameter.Id, result, isDirectRowArray);
+    }
+
+    internal RelationQuery<Unit, TRow[]> BuildArrayQuery<TNode, TRow>(
+        QueryId id, QueryName name, RelationQueryExpressionBoundNode<TNode, TRow> rows)
+        where TNode : LogicalQueryNode where TRow : notnull =>
+        CaptureRows<TNode, TRow, Unit, TRow[]>(id, name, rows, null, static values => values, true);
+
+    RelationQuery<TInput, TResult> CaptureRows<TNode, TRow, TInput, TResult>(
+        QueryId id, QueryName name, RelationQueryExpressionBoundNode<TNode, TRow> rows, QueryParameterId? parameter,
+        Func<TRow[], TResult> result, bool isDirectRowArray)
+        where TNode : LogicalQueryNode where TRow : notnull
+    {
         RelationQueryExpressionResult output = structural.HasAggregateAncestry(rows.Node.Id)
             ? new RelationQueryExpressionAggregationResult<TRow>(this, structural.Aggregation(rows.Node), RequireShape(rows.Binding))
             : Rows(rows);
         var authored = BuildQuery(id, name, output);
         var request = new RelationQueryCompilationRequest(authored.CreateDocument(), ShapeDocuments, CreateRelationshipCatalogDocument());
-        if (request.DefinitionDocument.Definition.Body.Parameters.Length != 1
-            || request.DefinitionDocument.Definition.Body.Parameters[0].Id != parameter.Id)
-            throw new ArgumentException("The typed row query requires exactly one invocation parameter.", nameof(parameter));
+        var declared = request.DefinitionDocument.Definition.Body.Parameters;
+        if (parameter is { } supplied ? declared.Length != 1 || declared[0].Id != supplied : !declared.IsEmpty)
+            throw new ArgumentException("The supplied invocation must match the declared query parameters.", nameof(parameter));
         var materialize = ObservationMaterializer.PrepareJsonValue<TRow>();
-        return new(request, parameter.Id, values =>
+        return new(request, parameter, values =>
         {
             var typed = new TRow[values.Length];
             for (var index = 0; index < typed.Length; index++)

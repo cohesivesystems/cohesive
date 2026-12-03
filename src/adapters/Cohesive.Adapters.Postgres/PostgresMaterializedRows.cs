@@ -20,8 +20,7 @@ public sealed partial class PostgresPersistenceRegistration
         if (!query.IsDirectRowArray)
             throw new NotSupportedException("Materialized lookups require a direct row array. Use BuildArrayQuery or Queries.Array.");
         var artifact = bindings.Prepare(query.CompilationRequest);
-        var statement = artifact.Bind(new Dictionary<Cohesive.Relations.IR.QueryParameterId, ObservationValue>
-            { [query.Parameter] = ObservationValue.FromObject(input) });
+        var statement = artifact.Bind(query.BindParameters(input));
         return new(runtime.DataSource, schema, table, artifact, statement, query.AssembleResult);
     }
 }
