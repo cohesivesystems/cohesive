@@ -18,6 +18,26 @@ public sealed class EntityMachineBindingTests
     static readonly TenderState Offered = Unlinked with { LoadId = "load-1" };
     static readonly TenderState Pending = Offered with { Accepted = true, PendingReceipt = true };
 
+    [Fact]
+    public void CheckoutLocationsDoNotChangeMachineBoundShapeIdentity()
+    {
+        static EntityDefinition Bind(string file, int line, string target)
+        {
+            var machine = new MachineBuilder("dispatch", "1")
+                .State("ready", file, line).State("packed", file, line + 1).Initial("ready").Final("packed")
+                .Edge("pack", "ready", "packed", action: target, sourceFile: file, sourceLine: line + 2).Build();
+            Assert.NotNull(machine.Document.Metadata.SourceMap);
+            return new MachineDiscriminatorBinding<TenderState, string>(machine, state => state.Note)
+                .Map("ready", "ready").Map("packed", "packed").Bind(ObjectEntityDefinition.For<TenderState>());
+        }
+
+        var first = Bind("/first/Orders.cs", 10, "packed");
+        var second = Bind("/second/Orders.cs", 900, "packed");
+        Assert.Equal(first.StateShape.QualifiedId, second.StateShape.QualifiedId);
+        Assert.Equal(first.Machine!.Machine.Reference, second.Machine!.Machine.Reference);
+        Assert.NotEqual(first.StateShape.QualifiedId, Bind("/first/Orders.cs", 10, "ready").StateShape.QualifiedId);
+    }
+
     [Theory]
     [InlineData("ready", "", "pack")]
     [InlineData("packed", "", "again")]
