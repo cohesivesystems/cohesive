@@ -11,6 +11,10 @@ namespace Cohesive.Storage.Materialization;
 /// <summary>Entry point for deterministic C# authoring of canonical materialization definitions.</summary>
 public static class Materialization
 {
+    /// <summary>Publishes the complete value of a typed query separately for each invocation key.</summary>
+    public static PerInputMaterialization<TInput, TResult> DefinePerInput<TInput, TResult>(
+        MaterializationId id, RelationQuery<TInput, TResult> query) where TInput : notnull => new(id, query);
+
     /// <summary>Materializes the complete output of an admitted typed rooted relation.</summary>
     /// <typeparam name="TResult">Nested result observation type.</typeparam>
     /// <param name="id">Stable materialization identity.</param>
