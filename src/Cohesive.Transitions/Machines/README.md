@@ -22,14 +22,14 @@ var entity = new MachinePredicateBinding<TenderState, SendResult>(machine.Defini
 ```
 
 The returned entity's shape carries the `cohesive.entity.machine/v1` annotation. It contains the exact
-machine document and lowered observation-only predicates (plus assignments for discriminator bindings).
+machine reference, definition and lowered observation-only predicates (plus assignments for discriminator bindings).
 `EntityDefinition.Machine` is a decoded projection of that annotation. A second binding is rejected,
 including a second revision of the same lifecycle. Bind before publishing a graph-backed shape.
 
 `TransitionAuthoring.Create` carries that authority from the shape into the canonical Transition IR.
 Compilation derives links from it; a bound transition needs no external link catalog, and optional
 catalog arguments cannot override the entity's authority. Serialization retains the predicates and
-exact machine reference. Service, process, and ASP.NET registration and entity state preparation check
+exact machine reference. The embedded shape omits the machine source map. Standalone machine documents retain file and line diagnostics, so rebuilding the same machine in another checkout preserves entity shape identity. Existing persisted publications with a path-sensitive shape identity require a one-time checked rebuild. Service, process, and ASP.NET registration and entity state preparation check
 that the transition/evidence and entity retain the same binding.
 
 Every successful control-flow path must execute exactly one movement, or the operation must explicitly
