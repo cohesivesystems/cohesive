@@ -47,6 +47,34 @@ public sealed class IdempotentJsonRequestTests
     }
 
     [Fact]
+    public async Task RepeatableQueryRecomputesAfterLostReplyWithoutRequestingAnExternalReceipt()
+    {
+        var count = 0;
+        using var client = new HttpClient(new Transport(r =>
+        {
+            Assert.Equal(HttpMethod.Post,r.Method);
+            Assert.Equal("/predict",r.RequestUri!.AbsolutePath);
+            if (++count==1) throw new HttpRequestException("reply lost");
+            return new(HttpStatusCode.OK){Content=JsonContent.Create(new Receipt("score-v3"))};
+        })){BaseAddress=new("https://predict.test")};
+        var request=new Partner().Reserve.BindRepeatableJsonQuery(client,"predict");
+        var input=new Intent("immutable-v3-snapshot");
+        await Assert.ThrowsAsync<HttpRequestException>(()=>request.ExecuteAsync(input));
+        Assert.Equal(new Receipt("score-v3"),await request.ExecuteAsync(input));
+        Assert.Equal(2,count);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Accepted)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task RepeatableQueryOnlyReturnsACompletedProviderResult(HttpStatusCode status)
+    {
+        using var client=new HttpClient(new Transport(_=>new(status))){BaseAddress=new("https://predict.test")};
+        var request=new Partner().Reserve.BindRepeatableJsonQuery(client,"predict");
+        Assert.Equal(status,(await Assert.ThrowsAsync<HttpRequestException>(()=>request.ExecuteAsync(new("v3")))).StatusCode);
+    }
+
+    [Fact]
     public void RejectsAnUnknownFailureOrAnAmbiguousLookupStatusAtBinding()
     {
         using var client=new HttpClient(){BaseAddress=new("https://partner.test")};
