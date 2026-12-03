@@ -13,20 +13,34 @@ public sealed class PostgresReplicaWriter<T> where T : notnull
 {
     readonly DomainEntity<T> entity;
     readonly PostgresEntityRepositoryMapping mapping;
-    readonly string partition;
+    readonly string? partition;
     readonly string upsert;
     readonly string delete;
 
     /// <summary>Checks the mapping and prepares SQL once for this subscriber partition.</summary>
     public PostgresReplicaWriter(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping, string partition)
+        : this(entity, mapping)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(partition);
+        this.partition = partition;
+    }
+
+    /// <summary>Creates a writer for a globally keyed replica whose partition key is its identity.</summary>
+    public static PostgresReplicaWriter<T> ForIdentityPartition(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping)
+    {
+        ArgumentNullException.ThrowIfNull(mapping);
+        if (mapping.IdentityField != mapping.PartitionField)
+            throw new ArgumentException("A globally keyed replica requires its identity as the partition field.", nameof(mapping));
+        return new(entity, mapping);
+    }
+
+    private PostgresReplicaWriter(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping)
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(mapping);
-        ArgumentException.ThrowIfNullOrWhiteSpace(partition);
         PostgresEntityRepository.ValidateMapping(entity.Definition, mapping);
         this.entity = entity;
         this.mapping = mapping;
-        this.partition = partition;
         var dialect = PostgresSqlDialect.Instance;
         var table = mapping.Table.ToSql(dialect);
         var id = mapping.FieldByName[mapping.IdentityField].Column.ToSql(dialect);
@@ -49,7 +63,7 @@ public sealed class PostgresReplicaWriter<T> where T : notnull
         var observed = ObservationValue.FromObject(image);
         var id = observed.GetProperty(mapping.IdentityField).GetRequiredString();
         var state = entity.Definition.CreateState(id, observed.Fields!);
-        if (state.Observation.GetField(mapping.PartitionField).GetRequiredString() != partition)
+        if (partition is not null && state.Observation.GetField(mapping.PartitionField).GetRequiredString() != partition)
             throw new ArgumentException("Replica image belongs to a different partition.", nameof(image));
         await using var command = Command(transaction, upsert);
         foreach (var field in mapping.Fields)
@@ -68,7 +82,7 @@ public sealed class PostgresReplicaWriter<T> where T : notnull
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         await using var command = Command(transaction, delete);
-        command.Parameters.AddWithValue(partition);
+        command.Parameters.AddWithValue(partition ?? id);
         command.Parameters.AddWithValue(id);
         await ApplyAsync(command, cancellationToken).ConfigureAwait(false);
     }

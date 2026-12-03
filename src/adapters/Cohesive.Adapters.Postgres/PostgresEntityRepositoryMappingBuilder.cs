@@ -74,6 +74,14 @@ public sealed class PostgresEntityRepositoryMappingBuilder<T> where T : notnull
         return this;
     }
 
+    /// <summary>Uses the mapped identity as the partition key for a globally keyed table.</summary>
+    public PostgresEntityRepositoryMappingBuilder<T> PartitionByIdentity()
+    {
+        if (partition is not null) throw new InvalidOperationException("Partition is already selected.");
+        partition = identity ?? throw new InvalidOperationException("Select an identity before PartitionByIdentity.");
+        return this;
+    }
+
     /// <summary>Snapshots the declaration and validates complete canonical coverage and repository invariants.</summary>
     /// <param name="versionColumn">Physical observation-version column.</param>
     /// <param name="maximumBatchItems">Positive batch admission bound.</param>
