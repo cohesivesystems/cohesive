@@ -150,7 +150,7 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
     public IdempotentJsonRequest<TInput,TResult> BindIdempotentJson(HttpClient client, string submitPath,
         string lookupPrefix, System.Text.Json.JsonSerializerOptions? json = null)
     {
-        return Bind<TResult>(client,submitPath,lookupPrefix,json,(message,ct)=>Read<TResult>(message,json,ct));
+        return Bind<TResult>(client,submitPath,lookupPrefix ?? throw new ArgumentNullException(nameof(lookupPrefix)),json,(message,ct)=>Read<TResult>(message,json,ct));
     }
 
     /// <summary>Map one declared typed business failure on both submit and lookup. Other error responses remain unresolved.</summary>
@@ -158,20 +158,44 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
         HttpClient client, string submitPath, string lookupPrefix, string failureName, HttpStatusCode failureStatus,
         JsonSerializerOptions? json = null)
     {
-        if (!failures.Any(f => f.Name == failureName && f.Payload == typeof(TFailure)))
-            throw new ArgumentException("Declare the named failure with the matching payload before binding.", nameof(failureName));
-        if ((int)failureStatus is < 400 or >= 500 || failureStatus is HttpStatusCode.NotFound or HttpStatusCode.RequestTimeout
-            or HttpStatusCode.TooManyRequests)
-            throw new ArgumentException("Use a terminal client-error status distinct from missing, timeout or throttling.",nameof(failureStatus));
+        RequireTerminalFailure<TFailure>(failureName, failureStatus);
+        ArgumentNullException.ThrowIfNull(lookupPrefix);
         return Bind<ProviderDecision<TResult,TFailure>>(client,submitPath,lookupPrefix,json,
             async (message,ct)=>new ProviderDecision<TResult,TFailure>.Accepted(await Read<TResult>(message,json,ct)),
             failureStatus, async (message,ct)=>new ProviderDecision<TResult,TFailure>.Rejected(await Read<TFailure>(message,json,ct)));
     }
 
+    /// <summary>Recover a lost receipt by repeating a POST with its original key. A declared empty error response represents a fixed failure.</summary>
+    public IdempotentJsonRequest<TInput,ProviderDecision<TResult,TFailure>> BindIdempotentPost<TFailure>(
+        HttpClient client, string submitPath, string failureName, HttpStatusCode failureStatus, TFailure emptyFailure,
+        JsonSerializerOptions? json = null) where TFailure : notnull
+    {
+        RequireTerminalFailure<TFailure>(failureName, failureStatus);
+        ArgumentNullException.ThrowIfNull(emptyFailure);
+        return Bind<ProviderDecision<TResult,TFailure>>(client, submitPath, null, json,
+            async (message, ct) => new ProviderDecision<TResult,TFailure>.Accepted(await Read<TResult>(message, json, ct)),
+            failureStatus, async (message, ct) =>
+            {
+                var stream = await message.Content.ReadAsStreamAsync(ct);
+                if (await stream.ReadAsync(new byte[1], ct) != 0)
+                    throw new JsonException("Expected an empty terminal provider response.");
+                return new ProviderDecision<TResult,TFailure>.Rejected(emptyFailure);
+            });
+    }
+
+    void RequireTerminalFailure<TFailure>(string failureName, HttpStatusCode failureStatus)
+    {
+        if (!failures.Any(f => f.Name == failureName && f.Payload == typeof(TFailure)))
+            throw new ArgumentException("Declare the named failure with the matching payload before binding.", nameof(failureName));
+        if ((int)failureStatus is < 400 or >= 500 || failureStatus is HttpStatusCode.NotFound or HttpStatusCode.RequestTimeout
+            or HttpStatusCode.TooManyRequests)
+            throw new ArgumentException("Use a terminal client-error status distinct from missing, timeout or throttling.",nameof(failureStatus));
+    }
+
     static async Task<T> Read<T>(HttpResponseMessage message, JsonSerializerOptions? json, CancellationToken ct) =>
         await message.Content.ReadFromJsonAsync<T>(json,ct) ?? throw new JsonException("Provider returned a null outcome.");
 
-    IdempotentJsonRequest<TInput,TDecision> Bind<TDecision>(HttpClient client, string submitPath, string lookupPrefix,
+    IdempotentJsonRequest<TInput,TDecision> Bind<TDecision>(HttpClient client, string submitPath, string? lookupPrefix,
         JsonSerializerOptions? json, Func<HttpResponseMessage,CancellationToken,Task<TDecision>> success,
         HttpStatusCode? status = null, Func<HttpResponseMessage,CancellationToken,Task<TDecision>>? failure = null)
     {

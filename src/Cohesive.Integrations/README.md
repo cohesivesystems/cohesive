@@ -888,3 +888,5 @@ For a deterministic external computation such as inference on an immutable featu
 Recompute with the same input to reconcile an ambiguous reply. The provider must have no externally visible
 business side effects from duplicate calls. The application owns revision selection, concurrent calls, stale-result
 suppression and local result retention. A non-200 response or invalid JSON cannot become a successful score.
+
+When the provider replays a keyed POST and exposes a status-only terminal failure, bind the request with `BindIdempotentPost(client, "replacements", "no-stock", HttpStatusCode.UnprocessableEntity, new ReplacementFailure("NoStock"))`. The model declares `Failure<ReplacementFailure>("no-stock")` with the portable record `ReplacementFailure(string Reason)`. A retry sends the original key and payload again. A successful receipt is decoded as JSON and the named failure requires an empty response. The host retains the key across restart.

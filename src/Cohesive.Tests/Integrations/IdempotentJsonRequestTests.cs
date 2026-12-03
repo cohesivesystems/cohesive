@@ -46,6 +46,41 @@ public sealed class IdempotentJsonRequestTests
         Assert.Equal(retained ? 0 : 1,submits);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.OK)]
+    [InlineData(HttpStatusCode.UnprocessableEntity)]
+    public async Task SamePostRecoversAfterLostReply(HttpStatusCode status)
+    {
+        int attempts = 0;
+        using var client = new HttpClient(new Transport(request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("stable", Assert.Single(request.Headers.GetValues("Idempotency-Key")));
+            if (++attempts == 1) throw new HttpRequestException("lost after commit");
+            return status == HttpStatusCode.OK
+                ? new(status) { Content = JsonContent.Create(new Receipt("original")) } : new(status);
+        })) { BaseAddress = new("https://partner.test") };
+        var binding = new Partner().Reserve.Failure<Decline>("empty")
+            .BindIdempotentPost(client, "replacements", "empty", HttpStatusCode.UnprocessableEntity, new Decline("NoStock"));
+        await Assert.ThrowsAsync<HttpRequestException>(() => binding.ExecuteAsync("stable", new("widget")));
+        var decision = await binding.ExecuteAsync("stable", new("widget"));
+        if (status == HttpStatusCode.OK)
+            Assert.Equal(new Receipt("original"), Assert.IsType<ProviderDecision<Receipt,Decline>.Accepted>(decision).Receipt);
+        else
+            Assert.Equal(new Decline("NoStock"), Assert.IsType<ProviderDecision<Receipt,Decline>.Rejected>(decision).Reason);
+        Assert.Equal(2, attempts);
+    }
+
+    [Fact]
+    public async Task UnexpectedBodyCannotBecomeAStatusOnlyFailure()
+    {
+        using var client = new HttpClient(new Transport(_ => new(HttpStatusCode.UnprocessableEntity)
+            { Content = new StringContent("unexpected") })) { BaseAddress = new("https://partner.test") };
+        var binding = new Partner().Reserve.Failure<Decline>("empty")
+            .BindIdempotentPost(client, "replace", "empty", HttpStatusCode.UnprocessableEntity, new Decline("NoStock"));
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(() => binding.ExecuteAsync("key", new("widget")));
+    }
+
     [Fact]
     public async Task RepeatableQueryRecomputesAfterLostReplyWithoutRequestingAnExternalReceipt()
     {

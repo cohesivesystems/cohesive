@@ -5,16 +5,16 @@ using Cohesive.Execution;
 
 namespace Cohesive.Integrations.Authoring;
 
-/// <summary>Physical binding for a declared Request whose HTTP provider supports exact replay and lookup by key.</summary>
+/// <summary>Physical binding for a declared Request whose HTTP provider supports exact keyed replay.</summary>
 /// <remarks>The caller durably binds one key to one immutable intent before invocation. Independent clients must use
-/// disjoint key namespaces. Each invocation looks up the original outcome before submitting a missing intent.
+/// disjoint key namespaces. When a lookup route is bound, each invocation looks up the original outcome before submitting a missing intent.
 /// Transport failures and unexpected replies propagate. A later invocation can use the original key after a crash.
 /// The host owns scheduling, retention of the local receipt and atomic advancement of application state.</remarks>
 public sealed class IdempotentJsonRequest<TInput,TResult>
 {
     readonly HttpClient client;
     readonly string submissionPath;
-    readonly string lookupPrefix;
+    readonly string? lookupPrefix;
     readonly JsonSerializerOptions? json;
     readonly HttpStatusCode? terminalStatus;
     readonly Func<HttpResponseMessage,CancellationToken,Task<TResult>> readSuccess;
@@ -24,14 +24,14 @@ public sealed class IdempotentJsonRequest<TInput,TResult>
     public RequestContractReference Definition { get; }
 
     internal IdempotentJsonRequest(RequestContractReference definition, HttpClient client, string submissionPath,
-        string lookupPrefix, JsonSerializerOptions? json,
+        string? lookupPrefix, JsonSerializerOptions? json,
         Func<HttpResponseMessage,CancellationToken,Task<TResult>> readSuccess,
         HttpStatusCode? terminalStatus = null, Func<HttpResponseMessage,CancellationToken,Task<TResult>>? readFailure = null)
     {
         Definition = definition;
         this.client = client;
         this.submissionPath = ProviderJsonPath.RequireRelative(submissionPath);
-        this.lookupPrefix = ProviderJsonPath.RequireRelative(lookupPrefix).TrimEnd('/') + "/";
+        this.lookupPrefix = lookupPrefix is null ? null : ProviderJsonPath.RequireRelative(lookupPrefix).TrimEnd('/') + "/";
         this.json = json;
         this.readSuccess = readSuccess;
         this.terminalStatus = terminalStatus;
@@ -46,13 +46,16 @@ public sealed class IdempotentJsonRequest<TInput,TResult>
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
         if (key is "." or ".." || key.Any(char.IsControl))
             throw new ArgumentException("The key must be a usable HTTP header value and lookup path segment.",nameof(key));
-        using var lookup = await client.GetAsync(lookupPrefix + Uri.EscapeDataString(key), cancellationToken);
-        if (lookup.StatusCode == HttpStatusCode.OK)
-            return await readSuccess(lookup,cancellationToken);
-        if (lookup.StatusCode == terminalStatus && readFailure is not null)
-            return await readFailure(lookup,cancellationToken);
-        if (lookup.StatusCode != HttpStatusCode.NotFound)
-            throw Unexpected("lookup",lookup.StatusCode);
+        if (lookupPrefix is not null)
+        {
+            using var lookup = await client.GetAsync(lookupPrefix + Uri.EscapeDataString(key), cancellationToken);
+            if (lookup.StatusCode == HttpStatusCode.OK)
+                return await readSuccess(lookup,cancellationToken);
+            if (lookup.StatusCode == terminalStatus && readFailure is not null)
+                return await readFailure(lookup,cancellationToken);
+            if (lookup.StatusCode != HttpStatusCode.NotFound)
+                throw Unexpected("lookup",lookup.StatusCode);
+        }
         using var send = new HttpRequestMessage(HttpMethod.Post,submissionPath) {Content=JsonContent.Create(input,options:json)};
         send.Headers.Add("Idempotency-Key",key);
         using var response = await client.SendAsync(send,cancellationToken);
