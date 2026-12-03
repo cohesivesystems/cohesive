@@ -1,0 +1,68 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Cohesive.Execution;
+
+namespace Cohesive.Integrations.Authoring;
+
+/// <summary>Physical binding for a declared Request whose HTTP provider supports exact replay and lookup by key.</summary>
+/// <remarks>The caller durably binds one key to one immutable intent before invocation. Independent clients must use
+/// disjoint key namespaces. Each invocation looks up the original outcome before submitting a missing intent.
+/// Transport failures and unexpected replies propagate. A later invocation can use the original key after a crash.
+/// The host owns scheduling, retention of the local receipt and atomic advancement of application state.</remarks>
+public sealed class IdempotentJsonRequest<TInput,TResult>
+{
+    readonly HttpClient client;
+    readonly string submissionPath;
+    readonly string lookupPrefix;
+    readonly JsonSerializerOptions? json;
+
+    /// <summary>The exact semantic Request realized by this binding.</summary>
+    public RequestContractReference Definition { get; }
+
+    internal IdempotentJsonRequest(RequestContractReference definition, HttpClient client, string submissionPath,
+        string lookupPrefix, JsonSerializerOptions? json)
+    {
+        Definition = definition;
+        this.client = client;
+        this.submissionPath = RelativePath(submissionPath);
+        this.lookupPrefix = RelativePath(lookupPrefix).TrimEnd('/') + "/";
+        this.json = json;
+    }
+
+    static string RelativePath(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        if (!Uri.TryCreate(path, UriKind.Relative, out _) || path.StartsWith("//",StringComparison.Ordinal) ||
+            path.Contains('\\') || path.IndexOfAny(['?','#']) >= 0)
+            throw new ArgumentException("Declare a relative HTTP path without query or fragment.",nameof(path));
+        return path;
+    }
+
+    /// <summary>Read an existing receipt or submit exactly one request with the supplied durable identity.</summary>
+    /// <remarks>The provider must answer lookup with 200 or 404 and submission with 200 or 201. A 404 must
+    /// mean this provider can safely accept the original key. Missing, null or malformed receipts cannot advance the caller.</remarks>
+    public async Task<TResult> ExecuteAsync(string key, TInput input, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        if (key is "." or ".." || key.Any(char.IsControl))
+            throw new ArgumentException("The key must be a usable HTTP header value and lookup path segment.",nameof(key));
+        using var lookup = await client.GetAsync(lookupPrefix + Uri.EscapeDataString(key), cancellationToken);
+        if (lookup.StatusCode == HttpStatusCode.OK)
+            return await Receipt(lookup,cancellationToken);
+        if (lookup.StatusCode != HttpStatusCode.NotFound)
+            throw Unexpected("lookup",lookup.StatusCode);
+        using var send = new HttpRequestMessage(HttpMethod.Post,submissionPath) {Content=JsonContent.Create(input,options:json)};
+        send.Headers.Add("Idempotency-Key",key);
+        using var response = await client.SendAsync(send,cancellationToken);
+        if (response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.Created))
+            throw Unexpected("submission",response.StatusCode);
+        return await Receipt(response,cancellationToken);
+    }
+
+    async Task<TResult> Receipt(HttpResponseMessage response,CancellationToken ct) =>
+        await response.Content.ReadFromJsonAsync<TResult>(json,ct) ?? throw new JsonException("Provider returned a null receipt.");
+
+    static HttpRequestException Unexpected(string operation,HttpStatusCode status) =>
+        new($"Unexpected idempotent Request {operation} status {(int)status}.",null,status);
+}

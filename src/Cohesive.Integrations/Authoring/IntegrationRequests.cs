@@ -129,6 +129,18 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
         return this;
     }
 
+    /// <summary>Realize the declared stable-identity recovery policy with a JSON submit endpoint and keyed lookup.</summary>
+    public IdempotentJsonRequest<TInput,TResult> BindIdempotentJson(HttpClient client, string submitPath,
+        string lookupPrefix, System.Text.Json.JsonSerializerOptions? json = null)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        if (client.BaseAddress is null) throw new ArgumentException("Supply the provider base address.", nameof(client));
+        var definition = Lower().Request;
+        var binding = new IdempotentJsonRequest<TInput,TResult>(definition,client,submitPath,lookupPrefix,json);
+        Owner.Freeze();
+        return binding;
+    }
+
     internal override (RequestContractReference Request, ImmutableArray<ExecutionDefinitionDocument> Documents) Lower()
     {
         if (recovery is null) throw new InvalidOperationException($"Request '{Name}' needs an explicit recovery policy.");
