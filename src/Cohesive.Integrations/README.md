@@ -890,3 +890,10 @@ business side effects from duplicate calls. The application owns revision select
 suppression and local result retention. A non-200 response or invalid JSON cannot become a successful score.
 
 When the provider replays a keyed POST and exposes a status-only terminal failure, bind the request with `BindIdempotentPost(client, "replacements", "no-stock", HttpStatusCode.UnprocessableEntity, new ReplacementFailure("NoStock"))`. The model declares `Failure<ReplacementFailure>("no-stock")` with the portable record `ReplacementFailure(string Reason)`. A retry sends the original key and payload again. A successful receipt is decoded as JSON and the named failure requires an empty response. The host retains the key across restart.
+
+For a provider calculation whose answer can vary between calls, declare the Request with
+`Request<Prompt>("sample").Result<Answer>("answer").SingleAttempt(responseHorizon)`.
+Bind the provider's typed SDK method with `BindSingleAttempt(client.SampleAsync)`.
+Each explicit invocation makes one attempt. Configure the provider client with retries disabled.
+Cancellation before dispatch skips the call, and a lost reply propagates to the caller; the host decides
+whether a new proposal is appropriate. The surrounding service owns the declared response horizon.
