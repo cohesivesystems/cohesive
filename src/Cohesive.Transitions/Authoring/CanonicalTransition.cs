@@ -90,7 +90,7 @@ public static class TransitionAuthoringIdentities
 /// <typeparam name="TEntity">CLR entity authoring type whose fields supplied the observation selectors.</typeparam>
 /// <typeparam name="TInput">CLR type projected into the portable invocation-input contract.</typeparam>
 /// <typeparam name="TOutcome">CLR type projected into the portable outcome contract.</typeparam>
-public sealed class Transition<TEntity, TInput, TOutcome>
+public sealed class Transition<TEntity, TInput, TOutcome> : IExecutionDefinitionModel
     where TEntity : notnull
 {
     internal Transition(
