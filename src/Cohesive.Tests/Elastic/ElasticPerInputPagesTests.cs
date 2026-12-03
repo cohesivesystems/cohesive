@@ -15,6 +15,33 @@ public sealed class ElasticPerInputPagesTests
         }
     }
 
+    public sealed record WarehousePage(string Location, int[] Items);
+
+    [NativeFact]
+    public async Task ProjectsWarehouseDocumentAndReadsTheActiveGeneration()
+    {
+        var client = new ElasticsearchClient(new Uri(Environment.GetEnvironmentVariable("COHESIVE_ELASTIC_TEST_URL")!));
+        var alias = "warehouse-" + Guid.NewGuid().ToString("N");
+        var target = new ElasticPerInputDocuments<int[], WarehousePage>(client, alias, (key, rows) => new(key, rows));
+        var first = new MaterializationGenerationId("one");
+        var next = new MaterializationGenerationId("two");
+        await Assert.ThrowsAsync<ElasticMaterializationTransportException>(() => target.ReadAsync("A"));
+        await target.EnsureGenerationAsync(first, default);
+        await target.ReplaceAsync(first, "A", [3, 2], default);
+        await target.PromoteAsync(null, first, default);
+        var external = await client.GetAsync<WarehousePage>(alias, "A");
+        Assert.Equal("A", external.Source!.Location);
+        Assert.Equal([3, 2], external.Source.Items);
+        Assert.Null(await target.ReadAsync("unknown"));
+        await target.EnsureGenerationAsync(next, default);
+        await target.ReplaceAsync(next, "A", [1], default);
+        var before = await target.ReadAsync("A");
+        Assert.Equal([3, 2], before!.Items);
+        await target.PromoteAsync(first, next, default);
+        var after = await target.ReadAsync("A");
+        Assert.Equal([1], after!.Items);
+    }
+
     [NativeFact]
     public async Task EmptyGenerationCutoverReplaysAndRejectsStalePublisher()
     {
