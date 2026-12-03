@@ -49,6 +49,16 @@ public sealed class PostgresLocalTransactionTests
                     PRIMARY KEY(tenant,id));
                 INSERT INTO {table} VALUES('a','scope',5,0),('b','scope',0,0),('a','other',30,0);
                 """)) await setup.ExecuteNonQueryAsync();
+            await using (var connection = await database.OpenConnectionAsync())
+            await using (var tx = await connection.BeginTransactionAsync())
+            {
+                await using var update = new NpgsqlCommand($"UPDATE {table} SET units=7 WHERE id='a' AND tenant='scope'", connection, tx);
+                await update.ExecuteNonQueryAsync();
+                Assert.Equal(7, Assert.Single(await read.ReadAsync(tx, "a")).Units);
+                Assert.Equal(5, Assert.Single(await read.ReadAsync("a")).Units);
+                await tx.RollbackAsync();
+            }
+            Assert.Equal(5, Assert.Single(await read.ReadAsync("a")).Units);
             PostgresLocalTransaction? captured = null;
             async Task<bool> Transfer(PostgresLocalTransaction tx, bool abort)
             {

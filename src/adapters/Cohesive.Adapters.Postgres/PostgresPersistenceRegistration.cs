@@ -1,3 +1,4 @@
+using Npgsql;
 using Cohesive.Storage;
 using Cohesive.Model;
 using Cohesive.Transitions.Model;
@@ -139,11 +140,19 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// <summary>Prepared artifact, retained for inspection and provenance.</summary>
     public PostgresRelationQueryCompiledArtifact Artifact { get; }
     /// <summary>Execute the same bounded typed query inside the registration's current local transaction.</summary>
-    public async Task<TResult> ReadAsync(PostgresLocalTransaction scope, TInput input, CancellationToken cancellationToken = default)
+    public Task<TResult> ReadAsync(PostgresLocalTransaction scope, TInput input, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        var transaction = scope.Borrow(registration);
-        var execute = PostgresNpgsqlExecution.CreateTransactionExecutor(transaction.Connection!, transaction);
+        return ReadAsync(scope.Borrow(registration), input, cancellationToken);
+    }
+
+    /// <summary>Read using the snapshot of an active caller-owned transaction on the mapped database.</summary>
+    /// <remarks>The caller selects the database and owns transaction lifetime, commit and rollback.</remarks>
+    public async Task<TResult> ReadAsync(NpgsqlTransaction transaction, TInput input, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(transaction);
+        var connection = transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active.");
+        var execute = PostgresNpgsqlExecution.CreateTransactionExecutor(connection, transaction);
         return Definition.AssembleResult(await rows.ReadValuesAsync(
             Definition.BindParameters(input), execute, cancellationToken).ConfigureAwait(false));
     }
