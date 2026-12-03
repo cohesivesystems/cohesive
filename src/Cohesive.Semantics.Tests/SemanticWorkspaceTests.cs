@@ -21,6 +21,21 @@ public sealed class SemanticWorkspaceTests : IDisposable
     }
 
     [Fact]
+    public void ExportIgnoresDictionaryEnumerationOrderAndRetainsSequencesAndNumberTokens()
+    {
+        string Export(string json) => SemanticWorkspaceExport.CreateDocuments(root, ["source.cs"], "sdk",
+            _ => [JsonSerializer.Deserialize<JsonElement>(json)]);
+        var a = Export("""{"id":"line","data":{"b":1.00,"a":[2,1]}}""");
+        var b = Export("""{"data":{"a":[2,1],"b":1.00},"id":"line"}""");
+        Assert.Equal(a, b);
+        using var bundle = JsonDocument.Parse(a);
+        var data = bundle.RootElement.GetProperty("documents")[0].GetProperty("data");
+        Assert.Equal("1.00", data.GetProperty("b").GetRawText());
+        Assert.Equal(2, data.GetProperty("a")[0].GetInt32());
+        Assert.NotEqual(a, Export("""{"id":"line","data":{"b":1.00,"a":[1,2]}}"""));
+    }
+
+    [Fact]
     public void UnmappedCompilerLocationsDoNotAllocatePerConstruct()
     {
         _ = ExecutionSourceLocation.FromCompiler("/build/source.cs", 2);
