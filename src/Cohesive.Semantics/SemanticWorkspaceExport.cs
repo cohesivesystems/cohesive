@@ -162,7 +162,13 @@ public static class SemanticWorkspaceExport
         if (lowered.Count > MaximumDefinitions || lowered.Any(d => d.ValueKind != JsonValueKind.Object))
             throw new InvalidOperationException($"A bundle supports at most {MaximumDefinitions} document objects.");
         // Byte ordering is only export determinism, not a parallel semantic identity authority.
-        var documents = lowered.OrderBy(d => d.GetRawText(), StringComparer.Ordinal).ToImmutableArray();
+        // Dictionary enumeration can vary between exporter processes. Normalize before
+        // sorting the documents while preserving numeric tokens and authored array order.
+        var documents = lowered
+            .Select(d => CanonicalJsonWriter.GetCanonicalSequenceText(d, CanonicalJsonSequenceProfile.PreserveLexical))
+            .Order(StringComparer.Ordinal)
+            .Select(text => JsonSerializer.Deserialize<JsonElement>(text))
+            .ToImmutableArray();
         var after = Capture(root, before.Keys);
         if (!before.SequenceEqual(after))
             throw new IOException("Declared inputs changed during lowering. Rebuild before exporting.");
