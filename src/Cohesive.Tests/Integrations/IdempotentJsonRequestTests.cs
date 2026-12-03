@@ -1,0 +1,75 @@
+using System.Net;
+using System.Net.Http.Json;
+using Cohesive.Integrations.Authoring;
+
+namespace Cohesive.Tests.Integrations;
+
+public sealed class IdempotentJsonRequestTests
+{
+    public sealed record Intent(string Sku);
+    public sealed record Receipt(string Reference);
+    sealed class Partner : IntegrationModel<Intent>
+    {
+        public RequestHandle<Intent, Receipt> Reserve { get; }
+        public Partner(bool declareRecovery = true) : base("test/partner","1")
+        {
+            Reserve = Request<Intent>("reserve").Result<Receipt>("reserved");
+            if (declareRecovery) Reserve.Recovery(Recovery("policy").StableRequestIdentity()
+                .ReusePriorDisposition().ReconcileAmbiguousOutcomes().RetainEvidenceFor(TimeSpan.FromDays(1)));
+        }
+    }
+
+    sealed class Transport(Func<HttpRequestMessage,HttpResponseMessage> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct) =>
+            Task.FromResult(send(request));
+    }
+
+    [Fact]
+    public async Task ANewBindingRecoversTheOriginalCommitByItsEscapedKey()
+    {
+        var committed = false;
+        var posts = 0;
+        using var client = new HttpClient(new Transport(r =>
+        {
+            if(r.Method == HttpMethod.Get)
+            {
+                Assert.Equal("/by-key/one%2Ftwo",r.RequestUri!.AbsolutePath);
+                return committed ? new(HttpStatusCode.OK){Content=JsonContent.Create(new Receipt("original"))}
+                    : new(HttpStatusCode.NotFound);
+            }
+            Assert.Equal("/reserve",r.RequestUri!.AbsolutePath);
+            Assert.Equal("one/two",Assert.Single(r.Headers.GetValues("Idempotency-Key")));
+            posts++;
+            committed=true;
+            throw new HttpRequestException("connection closed after provider commit");
+        })){BaseAddress=new("https://partner.test")};
+        var first = new Partner().Reserve.BindIdempotentJson(client,"reserve","by-key");
+        await Assert.ThrowsAsync<HttpRequestException>(()=>first.ExecuteAsync("one/two",new("widget")));
+        var restarted = new Partner().Reserve.BindIdempotentJson(client,"reserve","by-key");
+        Assert.Equal(new Receipt("original"),await restarted.ExecuteAsync("one/two",new("widget")));
+        Assert.Equal(1,posts);
+        Assert.Equal(first.Definition,restarted.Definition);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.Accepted)]
+    public async Task UnknownLookupOutcomeCannotStartAnotherRequest(HttpStatusCode status)
+    {
+        using var client=new HttpClient(new Transport(r=>{
+            Assert.Equal(HttpMethod.Get,r.Method);
+            return new(status);
+        })){BaseAddress=new("https://partner.test")};
+        var request=new Partner().Reserve.BindIdempotentJson(client,"reserve","by-key");
+        var error=await Assert.ThrowsAsync<HttpRequestException>(()=>request.ExecuteAsync("stable",new("x")));
+        Assert.Equal(status,error.StatusCode);
+    }
+
+    [Fact]
+    public void MissingRecoveryPolicyFailsBeforeTheFirstRequest()
+    {
+        using var client=new HttpClient(){BaseAddress=new("https://partner.test")};
+        Assert.Throws<InvalidOperationException>(()=>new Partner(false).Reserve.BindIdempotentJson(client,"reserve","lookup"));
+    }
+}

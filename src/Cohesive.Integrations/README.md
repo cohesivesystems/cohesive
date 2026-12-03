@@ -858,3 +858,20 @@ Cached group snapshots remove repeated group-snapshot allocation but do not remo
 Replay returns one small `IntegrationLifecycleResult` class; it is not a
 zero-allocation API. The group regression ceiling is now 64 bytes/call, allowing object-layout headroom
 while ruling out an additional snapshot, and is exercised with zero and 1,000 other members.
+
+### Outbound HTTP requests with stable identity
+
+A declared Request with stable retry identity, ambiguity reconciliation, duplicate-result reuse
+and a retention horizon can bind to an HTTP provider with keyed lookup and idempotent JSON POST.
+
+```csharp
+var reservation = model.Reserve.BindIdempotentJson(partnerClient, "reservations", "reservations/by-key");
+var receipt = await reservation.ExecuteAsync(stored.ProviderKey, stored.Intent, ct);
+```
+
+The host persists an immutable key and payload before the first call. Lookup returning 200 reuses
+the original typed receipt. A 404 permits a single POST with that key. Other statuses, connection
+errors and unreadable replies leave recovery to the caller. A restarted host can invoke the binding
+with the same persisted key. The provider must preserve key identity across the recovery horizon.
+A caller that owns multiple intents must prevent reuse of a key with a different payload. The
+host remains responsible for committing the receipt together with its local business effect.
