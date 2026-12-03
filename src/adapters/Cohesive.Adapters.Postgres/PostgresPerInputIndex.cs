@@ -1,0 +1,302 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Cohesive.Adapters.Sql;
+using Cohesive.Control;
+using Cohesive.Storage.Materialization;
+using Microsoft.Extensions.Hosting;
+using Npgsql;
+
+namespace Cohesive.Adapters.Postgres;
+
+/// <summary>Committed operating point and acknowledged baseline progress.</summary>
+public sealed record PerInputIndexStatus(int Active, int? Building, long Completed, int PagesPerSecond);
+
+/// <summary>Hosts a per-input publication with a PostgreSQL transactional change feed and a generation-aware target.
+/// Configure each source as watched or fixed for this workload. A watched source must have its input key in
+/// both row images. Cross-table lookups at a later database snapshot cannot provide this guarantee.</summary>
+public sealed class PostgresPerInputIndex<TResult> : BackgroundService
+{
+    readonly NpgsqlDataSource db;
+    readonly PerInputIndexBinding<string, TResult> binding;
+    readonly SortedDictionary<string, (string Table, string Column)?> sources = new(StringComparer.Ordinal);
+    readonly string schema;
+    readonly long lease;
+    readonly TimeSpan idleInterval;
+    readonly MaterializationIndexSyncAdmissionGate admission;
+    readonly MaterializationIndexSyncAdmissionResource resource;
+    readonly MaterializationIndexSyncAdmissionLimits limits;
+    bool configured;
+
+    /// <summary>Bind the database, definition and target. A shared gate can reserve target capacity across indexes.</summary>
+    public PostgresPerInputIndex(NpgsqlDataSource database, PerInputIndexBinding<string, TResult> binding,
+        TimeSpan? idleInterval = null, MaterializationIndexSyncAdmissionGate? admission = null,
+        MaterializationIndexSyncAdmissionLimits? limits = null, string? targetResource = null)
+    {
+        db = database ?? throw new ArgumentNullException(nameof(database));
+        this.binding = binding ?? throw new ArgumentNullException(nameof(binding));
+        this.admission = admission ?? new();
+        this.limits = limits ?? new(totalMaximum: 2, realtimeMaximum: 2, rebuildMaximum: 1, realtimeReservation: 1);
+        resource = new(ControlStageKind.Target, targetResource ?? binding.Target.Id.Value);
+        this.idleInterval = idleInterval ?? TimeSpan.FromMilliseconds(10);
+        if (this.idleInterval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(idleInterval));
+        // One exclusive namespace per physical target in this database. Definition drift is checked inside it.
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(binding.Target.Id.Value));
+        schema = "cpi_" + Convert.ToHexStringLower(hash.AsSpan(0, 16));
+        lease = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(hash);
+    }
+
+    /// <summary>Capture the declared direct key from both physical row images in the writer's transaction.</summary>
+    public PostgresPerInputIndex<TResult> Watch<TSource>(SqlQualifiedTable table, string? keyColumn = null) where TSource : class
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        if (table.SchemaName is null) throw new ArgumentException("Use a schema-qualified source table.", nameof(table));
+        var member = binding.DirectKey<TSource>();
+        string column = keyColumn ?? JsonNamingPolicy.SnakeCaseLower.ConvertName(member);
+        var dialect = PostgresSqlDialect.Instance;
+        var physical = table.ToSql(dialect);
+        if (sources.Values.Any(s => s?.Table == physical))
+            throw new ArgumentException("Each physical change table must be bound once.", nameof(table));
+        Register<TSource>((physical, new SqlQualifiedTable(column).ToSql(dialect)));
+        return this;
+    }
+
+    /// <summary>Declare a relation source invariant for the entire indexed workload.</summary>
+    public PostgresPerInputIndex<TResult> Fixed<TSource>() where TSource : class
+    {
+        Register<TSource>(null);
+        return this;
+    }
+
+    void Register<TSource>((string, string)? feed) where TSource : class
+    {
+        if (configured) throw new InvalidOperationException("The running publication's source bindings are frozen.");
+        if (!sources.TryAdd(binding.Source<TSource>().ToString(), feed))
+            throw new ArgumentException($"Duplicate source policy for {typeof(TSource)}.");
+    }
+
+    static MaterializationGenerationId Generation(int ordinal) =>
+        new("g" + ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+    /// <summary>Install capture before the initial scan. Startup waits for a complete baseline and successful cutover.
+    /// A restart attaches to its retained state. Only this publication may own the target namespace.</summary>
+    public override async Task StartAsync(CancellationToken ct)
+    {
+        await InitializeAsync(ct);
+        await base.StartAsync(ct);
+    }
+
+    /// <summary>Idempotently install capture, validate retained configuration and finish first publication.</summary>
+    public async Task InitializeAsync(CancellationToken ct = default)
+    {
+        if (sources.Count != binding.SourceCount || sources.Values.All(s => s is null))
+            throw new InvalidOperationException("Bind every query source as watched or fixed, with at least one watched source.");
+        configured = true;
+        var config = JsonSerializer.Serialize(new { id = binding.Id.Value, binding.Fingerprint,
+            sources = sources.Select(x => new { shape = x.Key, table = x.Value?.Table, column = x.Value?.Column }) });
+        await using (var conn = await db.OpenConnectionAsync(ct))
+        await using (var tx = await conn.BeginTransactionAsync(ct))
+        {
+            await using var admission = new NpgsqlCommand("SELECT pg_advisory_xact_lock($1)", conn, tx);
+            admission.Parameters.AddWithValue(lease);
+            await admission.ExecuteNonQueryAsync(ct);
+            await using var ddl = new NpgsqlCommand($"""
+                CREATE SCHEMA IF NOT EXISTS {schema};
+                CREATE TABLE IF NOT EXISTS {schema}.control (
+                    singleton boolean PRIMARY KEY CHECK(singleton), config text NOT NULL, active integer NOT NULL,
+                    building integer, completed bigint NOT NULL, rate integer NOT NULL, due timestamptz NOT NULL,
+                    promoting boolean NOT NULL DEFAULT false);
+                CREATE TABLE IF NOT EXISTS {schema}.baseline (key text COLLATE "C" PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS {schema}.dirty (key text COLLATE "C" PRIMARY KEY, queued timestamptz NOT NULL);
+                """, conn, tx);
+            await ddl.ExecuteNonQueryAsync(ct);
+            await using var inspect = new NpgsqlCommand($"SELECT config FROM {schema}.control FOR UPDATE", conn, tx);
+            if (await inspect.ExecuteScalarAsync(ct) is string pinned)
+            {
+                if (pinned != config) throw new InvalidOperationException("Retained index definition or physical source bindings differ.");
+            }
+            else
+            {
+                var sequence = 0;
+                foreach (var feed in sources.Values.OfType<(string Table, string Column)>())
+                    await InstallTrigger(conn, tx, feed.Table, feed.Column, sequence++, ct);
+                await using var insert = new NpgsqlCommand($"""
+                    INSERT INTO {schema}.control VALUES(true,$1,0,1,0,0,'-infinity')
+                    """, conn, tx);
+                insert.Parameters.AddWithValue(config);
+                await insert.ExecuteNonQueryAsync(ct);
+                await StartGeneration(conn, 1, ct);
+            }
+            await tx.CommitAsync(ct);
+        }
+        while ((await StatusAsync(ct)).Active == 0) await RunOnceAsync(ct);
+    }
+
+    async Task InstallTrigger(NpgsqlConnection conn, NpgsqlTransaction tx, string table, string column, int number, CancellationToken ct)
+    {
+        // Check the key column before installing capture, including when the source is empty.
+        await using var check = new NpgsqlCommand($"SELECT {column} FROM {table} LIMIT 0", conn, tx);
+        await using (var reader = await check.ExecuteReaderAsync(ct))
+            if (reader.GetFieldType(0) != typeof(string)) throw new ArgumentException("A watched index key must be a text column.");
+        var body = $"""
+            BEGIN
+                IF TG_OP = 'TRUNCATE' THEN
+                    INSERT INTO {schema}.dirty SELECT DISTINCT {column},statement_timestamp() FROM {table}
+                    ON CONFLICT (key) DO UPDATE SET key=excluded.key;
+                    RETURN NULL;
+                END IF;
+                IF TG_OP <> 'INSERT' THEN
+                    INSERT INTO {schema}.dirty VALUES (OLD.{column},clock_timestamp()) ON CONFLICT (key) DO UPDATE SET key=excluded.key;
+                END IF;
+                IF TG_OP <> 'DELETE' THEN
+                    INSERT INTO {schema}.dirty VALUES (NEW.{column},clock_timestamp()) ON CONFLICT (key) DO UPDATE SET key=excluded.key;
+                END IF;
+                RETURN NULL;
+            END
+            """;
+        // Use a quoted SQL literal for the function body even when a quoted identifier contains a dollar delimiter.
+        var literal = "E'" + body.Replace("\\", "\\\\").Replace("'", "''") + "'";
+        await using var cmd = new NpgsqlCommand($"""
+            CREATE FUNCTION {schema}.capture_{number}() RETURNS trigger LANGUAGE plpgsql AS {literal};
+            CREATE TRIGGER {schema}_capture AFTER INSERT OR UPDATE OR DELETE ON {table}
+            FOR EACH ROW EXECUTE FUNCTION {schema}.capture_{number}();
+            CREATE TRIGGER {schema}_truncate BEFORE TRUNCATE ON {table}
+            FOR EACH STATEMENT EXECUTE FUNCTION {schema}.capture_{number}();
+            """, conn, tx);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    async Task StartGeneration(NpgsqlConnection conn, int generation, CancellationToken ct)
+    {
+        await binding.Target.EnsureGenerationAsync(Generation(generation), ct);
+        await using var copy = await conn.BeginBinaryImportAsync($"COPY {schema}.baseline(key) FROM STDIN (FORMAT BINARY)", ct);
+        await foreach (var input in binding.Inputs(ct).WithCancellation(ct))
+        {
+            await copy.StartRowAsync(ct);
+            await copy.WriteAsync(input, NpgsqlTypes.NpgsqlDbType.Text, ct);
+        }
+        await copy.CompleteAsync(ct);
+    }
+
+    /// <summary>Begin a new isolated generation at the specified rate; returns false when a rebuild is in progress.</summary>
+    public async Task<bool> BeginAsync(int pagesPerSecond, CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pagesPerSecond);
+        await using var conn = await db.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await using var command = new NpgsqlCommand($"""
+            UPDATE {schema}.control SET building=active+1,completed=0,rate=$1,due='-infinity'
+            WHERE building IS NULL RETURNING building
+            """, conn, tx);
+        command.Parameters.AddWithValue(pagesPerSecond);
+        if (await command.ExecuteScalarAsync(ct) is not int generation) return false;
+        await StartGeneration(conn, generation, ct);
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
+    /// <summary>Zero pauses baseline admissions; foreground work continues. Acknowledgment waits for in-flight work.</summary>
+    public async Task<bool> SetRateAsync(int pagesPerSecond, CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(pagesPerSecond);
+        await using var cmd = db.CreateCommand($"UPDATE {schema}.control SET rate=$1,due='-infinity' WHERE active>0 AND building IS NOT NULL AND NOT promoting");
+        cmd.Parameters.AddWithValue(pagesPerSecond);
+        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+    }
+
+    /// <summary>Read the last committed operating point and baseline checkpoint.</summary>
+    public async Task<PerInputIndexStatus> StatusAsync(CancellationToken ct = default)
+    {
+        await using var cmd = db.CreateCommand($"SELECT active,building,completed,rate FROM {schema}.control");
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        if (!await r.ReadAsync(ct)) throw new InvalidOperationException("Index has not been initialized.");
+        return new(r.GetInt32(0), r.IsDBNull(1) ? null : r.GetInt32(1), r.GetInt64(2), r.GetInt32(3));
+    }
+
+    /// <inheritdoc />
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+            if (!await RunOnceAsync(ct)) await Task.Delay(idleInterval, ct);
+    }
+
+    /// <summary>Apply a bounded scheduling step. Serialize all target writes with the same durable control row.
+    /// A failed external call rolls back its claimed keys; an acknowledged replacement can safely replay.</summary>
+    public async Task<bool> RunOnceAsync(CancellationToken ct = default)
+    {
+        await using var conn = await db.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await using var state = new NpgsqlCommand($"SELECT active,building,active=0 OR (rate>0 AND due<=clock_timestamp()),promoting FROM {schema}.control FOR UPDATE", conn, tx);
+        int active;
+        int? building;
+        bool due, promoting;
+        await using (var r = await state.ExecuteReaderAsync(ct))
+        {
+            if (!await r.ReadAsync(ct)) throw new InvalidOperationException("Index has not been initialized.");
+            active = r.GetInt32(0);
+            building = r.IsDBNull(1) ? null : r.GetInt32(1);
+            due = r.GetBoolean(2);
+            promoting = r.GetBoolean(3);
+        }
+
+        // Lock a dirty row before reading the source. Concurrent writers must re-enqueue after deletion.
+        // The trigger upsert also takes a row lock, so a writer cannot slip an uncommitted change past the claim.
+        var live = await Claim("dirty", "queued,key");
+        if (live is not null)
+        {
+            using var permit = await admission.AcquireAsync(resource, MaterializationIndexSyncWorkloadKind.Realtime, limits, ct);
+            var result = await binding.Reader.ReadAsync(live, ct);
+            if (active != 0) await binding.Target.ReplaceAsync(Generation(active), live, result, ct);
+            if (building.HasValue) await binding.Target.ReplaceAsync(Generation(building.Value), live, result, ct);
+        }
+        var worked = live is not null;
+        if (building is int next && due)
+        {
+            if (await Claim("baseline", "key") is string key)
+            {
+                using var permit = await admission.AcquireAsync(resource, MaterializationIndexSyncWorkloadKind.Rebuild, limits, ct);
+                var result = await binding.Reader.ReadAsync(key, ct);
+                await binding.Target.ReplaceAsync(Generation(next), key, result, ct);
+                await Execute($"UPDATE {schema}.control SET completed=completed+1,due=clock_timestamp()+interval '1 second'/greatest(rate,1)");
+            }
+            else if (live is null)
+            {
+                // Prevent source commits between the final queue check and alias exchange. One lock order for all publications.
+                var tables = sources.Values.OfType<(string Table, string Column)>().Select(f => f.Table).Order(StringComparer.Ordinal);
+                await Execute($"LOCK TABLE {string.Join(",", tables)} IN SHARE MODE");
+                await using var pending = new NpgsqlCommand($"SELECT EXISTS(SELECT FROM {schema}.dirty)", conn, tx);
+                if (await pending.ExecuteScalarAsync(ct) is false)
+                {
+                    if (!promoting)
+                    {
+                        // Persist intent first. Once external cutover can occur, pause must not acknowledge.
+                        await Execute($"UPDATE {schema}.control SET promoting=true");
+                    }
+                    else
+                    {
+                        await binding.Target.PromoteAsync(active == 0 ? null : Generation(active), Generation(next), ct);
+                        await Execute($"UPDATE {schema}.control SET active=building,building=NULL,rate=0,promoting=false");
+                    }
+                }
+            }
+            worked = true;
+        }
+        await tx.CommitAsync(ct);
+        return worked;
+
+        async Task<string?> Claim(string table, string order)
+        {
+            await using var cmd = new NpgsqlCommand($"""
+                DELETE FROM {schema}.{table} WHERE key=(SELECT key FROM {schema}.{table} ORDER BY {order}
+                    LIMIT 1 FOR UPDATE) RETURNING key
+                """, conn, tx);
+            return await cmd.ExecuteScalarAsync(ct) as string;
+        }
+
+        async Task Execute(string sql)
+        {
+            await using var cmd = new NpgsqlCommand(sql, conn, tx);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+    }
+}
