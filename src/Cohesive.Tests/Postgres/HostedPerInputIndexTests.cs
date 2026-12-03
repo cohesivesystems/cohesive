@@ -121,6 +121,71 @@ public sealed class HostedPerInputIndexTests
     }
 
     [NativeFact]
+    public async Task OppositeMovesEnqueueTheirKeysInTheSameOrder()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var parent = "p_" + Guid.NewGuid().ToString("N");
+        var leaf = "l_" + Guid.NewGuid().ToString("N");
+        await using var setup = db.CreateCommand($"CREATE TABLE {parent}(location text, units int); "
+            + $"INSERT INTO {parent} VALUES ('A',1),('C',2); CREATE TABLE {leaf}(id int PRIMARY KEY,parent_location text); "
+            + $"INSERT INTO {leaf} VALUES(1,'A'),(2,'C')");
+        await setup.ExecuteNonQueryAsync();
+        var q = RelationQuery.Expression();
+        var location = q.Parameter<string>("location");
+        var stocks = q.Source<Stock>().Where(s => s.Location == location.Value);
+        var query = stocks.Join(q.Source<Detail>(), (s,d) => s.Location == d.ParentLocation)
+            .Select((s,d) => new Row(s.Units)).BuildArrayQuery(new("test/opposite"), new("Rows"), location);
+        var reader = new Reader(db, parent, query);
+        var target = new Target();
+        using var worker = new PostgresPerInputIndex<Row[]>(db, Materialization.DefinePerInput(new("pages"), query)
+            .PrepareIndex(reader, reader.Keys, target)).Fixed<Stock>()
+            .WatchThrough<Detail, Stock>(new("public", leaf), new("public", parent));
+        await worker.InitializeAsync();
+        target.Values.Clear();
+
+        // Pause writer one immediately before it queues C. Writer two will then either
+        // hold C while waiting for A (old order), or wait on A before touching C.
+        await using var one = await db.OpenConnectionAsync();
+        await using var two = await db.OpenConnectionAsync();
+        await using var gate = await db.OpenConnectionAsync();
+        var dirtySchema = await new NpgsqlCommand($"SELECT n.nspname FROM pg_trigger t "
+            + $"JOIN pg_proc p ON p.oid=t.tgfoid JOIN pg_namespace n ON n.oid=p.pronamespace "
+            + $"WHERE t.tgrelid='{leaf}'::regclass AND (t.tgtype::int & 1)=1", gate).ExecuteScalarAsync();
+        var key = one.ProcessID;
+        await using var install = new NpgsqlCommand($"""
+            CREATE FUNCTION {dirtySchema}.pause_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF pg_backend_pid()={one.ProcessID} AND NEW.key='C' THEN
+                    PERFORM pg_advisory_xact_lock({key});
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER pause BEFORE INSERT ON {dirtySchema}.dirty
+                FOR EACH ROW EXECUTE FUNCTION {dirtySchema}.pause_writer();
+            SELECT pg_advisory_lock({key});
+            """, gate);
+        await install.ExecuteNonQueryAsync();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        async Task WaitUntilBlocked(int pid)
+        {
+            await using var check = db.CreateCommand($"SELECT cardinality(pg_blocking_pids({pid}))>0");
+            while (await check.ExecuteScalarAsync(deadline.Token) is false)
+                await Task.Delay(10, deadline.Token);
+        }
+        await using var forward = new NpgsqlCommand($"UPDATE {leaf} SET parent_location='C' WHERE id=1", one);
+        await using var reverse = new NpgsqlCommand($"UPDATE {leaf} SET parent_location='A' WHERE id=2", two);
+        var first = forward.ExecuteNonQueryAsync(deadline.Token);
+        await WaitUntilBlocked(one.ProcessID);
+        var second = reverse.ExecuteNonQueryAsync(deadline.Token);
+        try { await WaitUntilBlocked(two.ProcessID); }
+        finally { await new NpgsqlCommand($"SELECT pg_advisory_unlock({key})", gate).ExecuteNonQueryAsync(); }
+        var changed = await Task.WhenAll(first, second);
+        Assert.Equal([1, 1], changed);
+        while (await worker.RunOnceAsync(deadline.Token)) { }
+        Assert.Equal(["A","C"], target.Values.Keys.Select(k => k.Item2).Order());
+    }
+
+    [NativeFact]
     public async Task RetainsPausedCheckpointAndReplaysAcknowledgedEffectsAcrossWorkerRestart()
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);

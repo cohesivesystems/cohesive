@@ -135,15 +135,14 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
                 """, conn, tx);
             await ddl.ExecuteNonQueryAsync(ct);
             await using var inspect = new NpgsqlCommand($"SELECT config FROM {schema}.control FOR UPDATE", conn, tx);
-            if (await inspect.ExecuteScalarAsync(ct) is string pinned)
+            var pinned = await inspect.ExecuteScalarAsync(ct) as string;
+            if (pinned != null && pinned != config)
+                throw new InvalidOperationException("Retained index definition or physical source bindings differ.");
+            var sequence = 0;
+            foreach (var feed in sources.Values.OfType<Feed>())
+                await InstallTrigger(conn, tx, feed, sequence++, createTriggers: pinned == null, ct);
+            if (pinned == null)
             {
-                if (pinned != config) throw new InvalidOperationException("Retained index definition or physical source bindings differ.");
-            }
-            else
-            {
-                var sequence = 0;
-                foreach (var feed in sources.Values.OfType<Feed>())
-                    await InstallTrigger(conn, tx, feed, sequence++, ct);
                 await using var insert = new NpgsqlCommand($"""
                     INSERT INTO {schema}.control VALUES(true,$1,0,1,0,0,'-infinity')
                     """, conn, tx);
@@ -156,7 +155,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         while ((await StatusAsync(ct)).Active == 0) await RunOnceAsync(ct);
     }
 
-    async Task InstallTrigger(NpgsqlConnection conn, NpgsqlTransaction tx, Feed feed, int number, CancellationToken ct)
+    async Task InstallTrigger(NpgsqlConnection conn, NpgsqlTransaction tx, Feed feed, int number, bool createTriggers, CancellationToken ct)
     {
         var (table, column, parent) = feed;
         string Keys(string image) => parent == null
@@ -167,19 +166,18 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         await using var check = new NpgsqlCommand($"{allKeys} LIMIT 0", conn, tx);
         await using (var reader = await check.ExecuteReaderAsync(ct))
             if (reader.GetFieldType(0) != typeof(string)) throw new ArgumentException("A watched index key must be a text column.");
-        string Enqueue(string keys) => $"INSERT INTO {schema}.dirty SELECT DISTINCT page,statement_timestamp() FROM ({keys}) k "
+        string Enqueue(string keys) => $"INSERT INTO {schema}.dirty SELECT DISTINCT page COLLATE \"C\",statement_timestamp() FROM ({keys}) k "
             + (parent == null ? "" : "WHERE page IS NOT NULL ")
-            + "ORDER BY page ON CONFLICT (key) DO UPDATE SET key=excluded.key";
+            + "ORDER BY 1 ON CONFLICT (key) DO UPDATE SET key=excluded.key";
         var body = $"""
             BEGIN
                 IF TG_OP = 'TRUNCATE' THEN
                     {Enqueue(allKeys)};
-                    RETURN NULL;
-                END IF;
-                IF TG_OP <> 'INSERT' THEN
+                ELSIF TG_OP = 'UPDATE' THEN
+                    {Enqueue(Keys("OLD") + " UNION ALL " + Keys("NEW"))};
+                ELSIF TG_OP = 'DELETE' THEN
                     {Enqueue(Keys("OLD"))};
-                END IF;
-                IF TG_OP <> 'DELETE' THEN
+                ELSE
                     {Enqueue(Keys("NEW"))};
                 END IF;
                 RETURN NULL;
@@ -187,12 +185,16 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             """;
         // Use a quoted SQL literal for the function body even when a quoted identifier contains a dollar delimiter.
         var literal = "E'" + body.Replace("\\", "\\\\").Replace("'", "''") + "'";
-        await using var cmd = new NpgsqlCommand($"""
-            CREATE FUNCTION {schema}.capture_{number}() RETURNS trigger LANGUAGE plpgsql AS {literal};
+        // Refresh the function on reattach without resetting replica-trigger enablement.
+        var triggerDdl = createTriggers ? $"""
             CREATE TRIGGER {schema}_capture AFTER INSERT OR UPDATE OR DELETE ON {table}
             FOR EACH ROW EXECUTE FUNCTION {schema}.capture_{number}();
             CREATE TRIGGER {schema}_truncate BEFORE TRUNCATE ON {table}
             FOR EACH STATEMENT EXECUTE FUNCTION {schema}.capture_{number}();
+            """ : "";
+        await using var cmd = new NpgsqlCommand($"""
+            CREATE OR REPLACE FUNCTION {schema}.capture_{number}() RETURNS trigger LANGUAGE plpgsql AS {literal};
+            {triggerDdl}
             """, conn, tx);
         await cmd.ExecuteNonQueryAsync(ct);
     }
