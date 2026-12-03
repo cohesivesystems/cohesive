@@ -1,3 +1,4 @@
+using Cohesive.Relations.Model;
 using System.Linq.Expressions;
 using Cohesive.Authoring;
 using Cohesive.Relations.Authoring;
@@ -17,6 +18,7 @@ public sealed class PerInputMaterialization<TInput, TResult> where TInput : notn
     internal delegate ValueTask<TInput> RouteImage(object image, MaterializationImageSide side, CancellationToken ct);
     readonly Dictionary<QualifiedShapeId, RouteImage> routes = [];
     readonly Dictionary<QualifiedShapeId, FieldPath> keyFields = [];
+    readonly Dictionary<(QualifiedShapeId, QualifiedShapeId), PerInputJoinKey> joins = [];
     readonly HashSet<QualifiedShapeId> sources;
     readonly string fingerprint;
     readonly RelationQuery<TInput, TResult> query;
@@ -54,6 +56,28 @@ public sealed class PerInputMaterialization<TInput, TResult> where TInput : notn
                 return ValueTask.FromResult(decode(value) ?? throw new InvalidOperationException("Null publication key."));
             });
         }
+
+        // A leaf with any other use could affect a page without passing through this equality.
+        foreach (var leaf in plan.InputContract.Sources)
+        {
+            if (plan.InputContract.Sources.Count(s => s.Shape == leaf.Shape) != 1) continue;
+            var uses = nodes.Where(n => n.Inputs.Contains(leaf.Node)).ToArray();
+            if (uses is not [JoinQueryNode { Kind: JoinKind.Inner } join]
+                || !join.TryGetEquijoin(out var left, out var right)) continue;
+            var child = left.Binding == leaf.Binding ? left : right;
+            var parent = ReferenceEquals(child, left) ? right : left;
+            if (child.Binding != leaf.Binding) continue;
+            foreach (var owner in plan.InputContract.Sources.Where(s => s.Binding == parent.Binding))
+            {
+                if (!keyFields.TryGetValue(owner.Shape, out var key)
+                    || !key.TryGetDirectFieldName(out var page)
+                    || !parent.Path.TryGetDirectFieldName(out var parentId)
+                    || !child.Path.TryGetDirectFieldName(out var foreign)) continue;
+                var ownerFilter = nodes.OfType<FilterQueryNode>().Single(n => n.Inputs.Contains(owner.Node));
+                var other = join.Left == leaf.Node ? join.Right : join.Left;
+                if (other == ownerFilter.Id) joins.Add((leaf.Shape, owner.Shape), new(foreign, parentId, page));
+            }
+        }
     }
 
     /// <summary>Logical publication identity, scoped to its host-selected generation.</summary>
@@ -88,8 +112,8 @@ public sealed class PerInputMaterialization<TInput, TResult> where TInput : notn
     {
         ArgumentNullException.ThrowIfNull(inputs);
         ArgumentNullException.ThrowIfNull(target);
-        ValidateReader(reader);
-        return new(Id, fingerprint, reader, inputs, target, new(keyFields), new(sources));
+        ValidateReader(reader, requireImageRoutes: false);
+        return new(Id, fingerprint, reader, inputs, target, new(keyFields), new(sources), new(joins));
     }
 
     /// <summary>Register a typed route for a convention-mapped query source whose input key cannot be inferred.</summary>
@@ -115,11 +139,12 @@ public sealed class PerInputMaterialization<TInput, TResult> where TInput : notn
         return new(new(routes), reader, enumerate, replace);
     }
 
-    void ValidateReader(IRelationQueryReader<TInput, TResult> reader)
+    void ValidateReader(IRelationQueryReader<TInput, TResult> reader, bool requireImageRoutes = true)
     {
         ArgumentNullException.ThrowIfNull(reader);
         if (!ReferenceEquals(reader.Definition, query))
             throw new ArgumentException("Publication requires the reader prepared from its declared query.", nameof(reader));
+        if (!requireImageRoutes) return;
         var missing = sources.Except(routes.Keys).OrderBy(s => s.ToString(), StringComparer.Ordinal).ToArray();
         if (missing.Length != 0)
             throw new InvalidOperationException($"Missing publication routes: {string.Join(", ", missing)}.");

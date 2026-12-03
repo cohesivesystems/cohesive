@@ -280,7 +280,8 @@ public sealed record JoinQueryNode : LogicalQueryNode
     /// <summary>Predicate evaluated over the combined binding environment.</summary>
     public Expr Predicate { get; init; }
 
-    internal bool TryGetEquijoin(out FieldExpr left, out FieldExpr right)
+    /// <summary>Inspect a single equality between fields on distinct bindings.</summary>
+    public bool TryGetEquijoin(out FieldExpr left, out FieldExpr right)
     {
         if (Predicate is BinaryExpr
             {

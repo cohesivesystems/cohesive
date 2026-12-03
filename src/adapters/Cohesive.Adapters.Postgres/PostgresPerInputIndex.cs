@@ -13,13 +13,14 @@ namespace Cohesive.Adapters.Postgres;
 public sealed record PerInputIndexStatus(int Active, int? Building, long Completed, int PagesPerSecond);
 
 /// <summary>Hosts a per-input publication with a PostgreSQL transactional change feed and a generation-aware target.
-/// Configure each source as watched or fixed for this workload. A watched source must have its input key in
-/// both row images. Cross-table lookups at a later database snapshot cannot provide this guarantee.</summary>
+/// Configure each source as watched or fixed for this workload. Capture uses direct keys or a relation-derived inner join to a fixed parent in the writer transaction.</summary>
 public sealed class PostgresPerInputIndex<TResult> : BackgroundService
 {
     readonly NpgsqlDataSource db;
     readonly PerInputIndexBinding<string, TResult> binding;
-    readonly SortedDictionary<string, (string Table, string Column)?> sources = new(StringComparer.Ordinal);
+    sealed record Parent(string Shape, string Table, string Id, string Page);
+    sealed record Feed(string Table, string Column, Parent? Lookup = null);
+    readonly SortedDictionary<string, Feed?> sources = new(StringComparer.Ordinal);
     readonly string schema;
     readonly long lease;
     readonly TimeSpan idleInterval;
@@ -55,9 +56,25 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         string column = keyColumn ?? JsonNamingPolicy.SnakeCaseLower.ConvertName(member);
         var dialect = PostgresSqlDialect.Instance;
         var physical = table.ToSql(dialect);
-        if (sources.Values.Any(s => s?.Table == physical))
-            throw new ArgumentException("Each physical change table must be bound once.", nameof(table));
-        Register<TSource>((physical, new SqlQualifiedTable(column).ToSql(dialect)));
+        Register<TSource>(new(physical, new SqlQualifiedTable(column).ToSql(dialect)));
+        return this;
+    }
+
+    /// <summary>Capture both images through an immutable parent relation. Column overrides name physical
+    /// columns only; the query determines the join and routing fields. The lookup may return multiple keys.</summary>
+    public PostgresPerInputIndex<TResult> WatchThrough<TSource, TParent>(SqlQualifiedTable table,
+        SqlQualifiedTable parent, string? foreignKeyColumn = null, string? parentKeyColumn = null,
+        string? pageKeyColumn = null) where TSource : class where TParent : class
+    {
+        if (table?.SchemaName is null || parent?.SchemaName is null)
+            throw new ArgumentException("Use schema-qualified source and parent relations.");
+        var join = binding.JoinKey<TSource, TParent>();
+        var dialect = PostgresSqlDialect.Instance;
+        string Column(string? physical, string member) =>
+            new SqlQualifiedTable(physical ?? JsonNamingPolicy.SnakeCaseLower.ConvertName(member)).ToSql(dialect);
+        Register<TSource>(new(table.ToSql(dialect), Column(foreignKeyColumn, join.ForeignKey),
+            new(binding.Source<TParent>().ToString(), parent.ToSql(dialect), Column(parentKeyColumn, join.ParentKey),
+                Column(pageKeyColumn, join.PageKey))));
         return this;
     }
 
@@ -68,9 +85,11 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         return this;
     }
 
-    void Register<TSource>((string, string)? feed) where TSource : class
+    void Register<TSource>(Feed? feed) where TSource : class
     {
         if (configured) throw new InvalidOperationException("The running publication's source bindings are frozen.");
+        if (feed != null && sources.Values.Any(s => s?.Table == feed.Table))
+            throw new ArgumentException("Each physical change table must be bound once.");
         if (!sources.TryAdd(binding.Source<TSource>().ToString(), feed))
             throw new ArgumentException($"Duplicate source policy for {typeof(TSource)}.");
     }
@@ -91,9 +110,14 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
     {
         if (sources.Count != binding.SourceCount || sources.Values.All(s => s is null))
             throw new InvalidOperationException("Bind every query source as watched or fixed, with at least one watched source.");
+        foreach (var source in sources.Values)
+            if (source?.Lookup is { } parent && sources[parent.Shape] != null)
+                throw new InvalidOperationException("A joined capture requires a fixed lookup parent.");
         configured = true;
         var config = JsonSerializer.Serialize(new { id = binding.Id.Value, binding.Fingerprint,
             sources = sources.Select(x => new { shape = x.Key, table = x.Value?.Table, column = x.Value?.Column }) });
+        if (sources.Values.Any(s => s?.Lookup != null))
+            config = JsonSerializer.Serialize(new { directConfiguration = config, joinedSources = sources.Values.Where(s => s?.Lookup != null) });
         await using (var conn = await db.OpenConnectionAsync(ct))
         await using (var tx = await conn.BeginTransactionAsync(ct))
         {
@@ -118,8 +142,8 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             else
             {
                 var sequence = 0;
-                foreach (var feed in sources.Values.OfType<(string Table, string Column)>())
-                    await InstallTrigger(conn, tx, feed.Table, feed.Column, sequence++, ct);
+                foreach (var feed in sources.Values.OfType<Feed>())
+                    await InstallTrigger(conn, tx, feed, sequence++, ct);
                 await using var insert = new NpgsqlCommand($"""
                     INSERT INTO {schema}.control VALUES(true,$1,0,1,0,0,'-infinity')
                     """, conn, tx);
@@ -132,24 +156,31 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         while ((await StatusAsync(ct)).Active == 0) await RunOnceAsync(ct);
     }
 
-    async Task InstallTrigger(NpgsqlConnection conn, NpgsqlTransaction tx, string table, string column, int number, CancellationToken ct)
+    async Task InstallTrigger(NpgsqlConnection conn, NpgsqlTransaction tx, Feed feed, int number, CancellationToken ct)
     {
-        // Check the key column before installing capture, including when the source is empty.
-        await using var check = new NpgsqlCommand($"SELECT {column} FROM {table} LIMIT 0", conn, tx);
+        var (table, column, parent) = feed;
+        string Keys(string image) => parent == null
+            ? $"SELECT {image}.{column} AS page"
+            : $"SELECT p.{parent.Page} AS page FROM {parent.Table} p WHERE p.{parent.Id}={image}.{column}";
+        var allKeys = parent == null ? $"SELECT {column} AS page FROM {table}"
+            : $"SELECT p.{parent.Page} AS page FROM {table} c JOIN {parent.Table} p ON p.{parent.Id}=c.{column}";
+        await using var check = new NpgsqlCommand($"{allKeys} LIMIT 0", conn, tx);
         await using (var reader = await check.ExecuteReaderAsync(ct))
             if (reader.GetFieldType(0) != typeof(string)) throw new ArgumentException("A watched index key must be a text column.");
+        string Enqueue(string keys) => $"INSERT INTO {schema}.dirty SELECT DISTINCT page,statement_timestamp() FROM ({keys}) k "
+            + (parent == null ? "" : "WHERE page IS NOT NULL ")
+            + "ORDER BY page ON CONFLICT (key) DO UPDATE SET key=excluded.key";
         var body = $"""
             BEGIN
                 IF TG_OP = 'TRUNCATE' THEN
-                    INSERT INTO {schema}.dirty SELECT DISTINCT {column},statement_timestamp() FROM {table}
-                    ON CONFLICT (key) DO UPDATE SET key=excluded.key;
+                    {Enqueue(allKeys)};
                     RETURN NULL;
                 END IF;
                 IF TG_OP <> 'INSERT' THEN
-                    INSERT INTO {schema}.dirty VALUES (OLD.{column},clock_timestamp()) ON CONFLICT (key) DO UPDATE SET key=excluded.key;
+                    {Enqueue(Keys("OLD"))};
                 END IF;
                 IF TG_OP <> 'DELETE' THEN
-                    INSERT INTO {schema}.dirty VALUES (NEW.{column},clock_timestamp()) ON CONFLICT (key) DO UPDATE SET key=excluded.key;
+                    {Enqueue(Keys("NEW"))};
                 END IF;
                 RETURN NULL;
             END
@@ -262,7 +293,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             else if (live is null)
             {
                 // Prevent source commits between the final queue check and alias exchange. One lock order for all publications.
-                var tables = sources.Values.OfType<(string Table, string Column)>().Select(f => f.Table).Order(StringComparer.Ordinal);
+                var tables = sources.Values.OfType<Feed>().Select(f => f.Table).Order(StringComparer.Ordinal);
                 await Execute($"LOCK TABLE {string.Join(",", tables)} IN SHARE MODE");
                 await using var pending = new NpgsqlCommand($"SELECT EXISTS(SELECT FROM {schema}.dirty)", conn, tx);
                 if (await pending.ExecuteScalarAsync(ct) is false)

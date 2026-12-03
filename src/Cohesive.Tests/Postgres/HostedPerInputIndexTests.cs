@@ -13,9 +13,9 @@ public sealed class HostedPerInputIndexTests
     public sealed record Stock(string Location, int Units);
     public sealed record Row(int Units);
 
-    sealed class Reader(NpgsqlDataSource db, string table) : IRelationQueryReader<string, Row[]>
+    sealed class Reader(NpgsqlDataSource db, string table, RelationQuery<string, Row[]>? query = null) : IRelationQueryReader<string, Row[]>
     {
-        public RelationQuery<string, Row[]> Definition { get; } = Query();
+        public RelationQuery<string, Row[]> Definition { get; } = query ?? Query();
         public RelationQueryConsistency Consistency => RelationQueryConsistency.SingleSnapshot;
         static RelationQuery<string, Row[]> Query()
         {
@@ -79,6 +79,45 @@ public sealed class HostedPerInputIndexTests
             if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")))
                 Skip = "Requires a disposable PostgreSQL database.";
         }
+    }
+
+    public sealed record Detail(string ParentLocation);
+
+    [NativeFact]
+    public async Task CapturesOldAndNewParentsAndDiscardsRolledBackWrites()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var parent = "p_" + Guid.NewGuid().ToString("N");
+        var leaf = "l_" + Guid.NewGuid().ToString("N");
+        await using var setup = db.CreateCommand($"CREATE TABLE {parent}(location text, units int); "
+            + $"INSERT INTO {parent} VALUES ('A',1),('B',2),('U',3); CREATE TABLE {leaf}(parent_location text)");
+        await setup.ExecuteNonQueryAsync();
+        var q = RelationQuery.Expression();
+        var location = q.Parameter<string>("location");
+        var stocks = q.Source<Stock>().Where(s => s.Location == location.Value);
+        var details = q.Source<Detail>();
+        var query = stocks.Join(details, (s,d) => s.Location == d.ParentLocation)
+            .Select((s,d) => new Row(s.Units)).BuildArrayQuery(new("test/join"), new("Rows"), location);
+        var reader = new Reader(db, parent, query);
+        var target = new Target();
+        var binding = Materialization.DefinePerInput(new("pages"), query).PrepareIndex(reader, reader.Keys, target);
+        Assert.Equal(new("ParentLocation","Location","Location"), binding.JoinKey<Detail, Stock>());
+        Assert.Throws<NotSupportedException>(() => binding.JoinKey<Stock, Detail>());
+        using var worker = new PostgresPerInputIndex<Row[]>(db, binding).Fixed<Stock>()
+            .WatchThrough<Detail, Stock>(new("public", leaf), new("public", parent));
+        await worker.InitializeAsync();
+        target.Values.Clear();
+        await using var change = db.CreateCommand($"INSERT INTO {leaf} VALUES ('A'); UPDATE {leaf} SET parent_location='B'");
+        await change.ExecuteNonQueryAsync();
+        await using var rollback = db.CreateCommand($"BEGIN; UPDATE {leaf} SET parent_location='U'; ROLLBACK");
+        await rollback.ExecuteNonQueryAsync();
+        while (await worker.RunOnceAsync()) { }
+        Assert.Equal(["A","B"], target.Values.Keys.Select(k => k.Item2).Order());
+        target.Values.Clear();
+        await using var truncate = db.CreateCommand($"TRUNCATE {leaf}");
+        await truncate.ExecuteNonQueryAsync();
+        while (await worker.RunOnceAsync()) { }
+        Assert.Equal("B", Assert.Single(target.Values.Keys).Item2);
     }
 
     [NativeFact]
