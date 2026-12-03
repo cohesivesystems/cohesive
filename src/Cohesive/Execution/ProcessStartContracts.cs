@@ -516,7 +516,7 @@ public sealed class ProcessStartReferenceEvaluator
     /// <paramref name="request"/> or <paramref name="evidence"/> is <see langword="null"/>.
     /// </exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="observedAtUtc"/> is not UTC or precedes trusted request issuance; replay evidence does not
+    /// <paramref name="observedAtUtc"/> is not UTC or precedes issuance for a command without a retained command receipt; replay evidence does not
     /// include the winning instance receipt and state; or indexed evidence does not actually match its lookup key.
     /// </exception>
     public ProcessStartDecision Evaluate(
@@ -527,19 +527,21 @@ public sealed class ProcessStartReferenceEvaluator
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(evidence);
         ExecutionObservationRequirements.RequireUtc(observedAtUtc, nameof(observedAtUtc));
-        if (observedAtUtc < request.Context.IssuedAtUtc)
-        {
-            throw new ArgumentException(
-                "Process-start observation cannot precede trusted request issuance.",
-                nameof(observedAtUtc));
-        }
-
         ValidateLookupEvidence(request, evidence);
+        // Only a retained command rebinds issuance to the winner. A concurrent delivery can have
+        // been observed earlier even though it acquired the registry lock second.
         if (evidence.SameCommandIdentity is { } sameCommand)
         {
             return sameCommand.Request == request
                 ? Replay(evidence, sameCommand)
                 : Conflict(ProcessStartDisposition.CommandIdentityConflict);
+        }
+
+        if (observedAtUtc < request.Context.IssuedAtUtc)
+        {
+            throw new ArgumentException(
+                "Process-start observation cannot precede trusted request issuance.",
+                nameof(observedAtUtc));
         }
 
         if (evidence.SameIdempotencyKey is { } sameIdempotency)
