@@ -1,4 +1,7 @@
 using System.Collections.Immutable;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
 using Cohesive.Execution;
 
 namespace Cohesive.Integrations.Authoring;
@@ -96,7 +99,7 @@ public abstract class IntegrationRequest
 /// <typeparam name="TResult">Successful result type.</typeparam>
 public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
 {
-    readonly List<Action<RequestProtocolOutcomeBuilder>> failures = [];
+    readonly List<(string Name, Type Payload, Action<RequestProtocolOutcomeBuilder> Lower)> failures = [];
     IntegrationRecovery? recovery;
     internal RequestHandle(IntegrationAuthoringContext owner, string name, string resultName) : base(owner, name, resultName) { }
 
@@ -110,7 +113,7 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
     {
         Owner.Mutable();
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        failures.Add(builder => builder.Failure<TFailure>(new(name), Owner.Schema<TFailure>()));
+        failures.Add((name,typeof(TFailure),builder => builder.Failure<TFailure>(new(name), Owner.Schema<TFailure>())));
         return this;
     }
 
@@ -133,10 +136,34 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
     public IdempotentJsonRequest<TInput,TResult> BindIdempotentJson(HttpClient client, string submitPath,
         string lookupPrefix, System.Text.Json.JsonSerializerOptions? json = null)
     {
+        return Bind<TResult>(client,submitPath,lookupPrefix,json,(message,ct)=>Read<TResult>(message,json,ct));
+    }
+
+    /// <summary>Map one declared typed business failure on both submit and lookup. Other error responses remain unresolved.</summary>
+    public IdempotentJsonRequest<TInput,ProviderDecision<TResult,TFailure>> BindIdempotentJson<TFailure>(
+        HttpClient client, string submitPath, string lookupPrefix, string failureName, HttpStatusCode failureStatus,
+        JsonSerializerOptions? json = null)
+    {
+        if (!failures.Any(f => f.Name == failureName && f.Payload == typeof(TFailure)))
+            throw new ArgumentException("Declare the named failure with the matching payload before binding.", nameof(failureName));
+        if ((int)failureStatus is < 400 or >= 500 || failureStatus is HttpStatusCode.NotFound or HttpStatusCode.RequestTimeout
+            or HttpStatusCode.TooManyRequests)
+            throw new ArgumentException("Use a terminal client-error status distinct from missing, timeout or throttling.",nameof(failureStatus));
+        return Bind<ProviderDecision<TResult,TFailure>>(client,submitPath,lookupPrefix,json,
+            async (message,ct)=>new ProviderDecision<TResult,TFailure>.Accepted(await Read<TResult>(message,json,ct)),
+            failureStatus, async (message,ct)=>new ProviderDecision<TResult,TFailure>.Rejected(await Read<TFailure>(message,json,ct)));
+    }
+
+    static async Task<T> Read<T>(HttpResponseMessage message, JsonSerializerOptions? json, CancellationToken ct) =>
+        await message.Content.ReadFromJsonAsync<T>(json,ct) ?? throw new JsonException("Provider returned a null outcome.");
+
+    IdempotentJsonRequest<TInput,TDecision> Bind<TDecision>(HttpClient client, string submitPath, string lookupPrefix,
+        JsonSerializerOptions? json, Func<HttpResponseMessage,CancellationToken,Task<TDecision>> success,
+        HttpStatusCode? status = null, Func<HttpResponseMessage,CancellationToken,Task<TDecision>>? failure = null)
+    {
         ArgumentNullException.ThrowIfNull(client);
         if (client.BaseAddress is null) throw new ArgumentException("Supply the provider base address.", nameof(client));
-        var definition = Lower().Request;
-        var binding = new IdempotentJsonRequest<TInput,TResult>(definition,client,submitPath,lookupPrefix,json);
+        var binding = new IdempotentJsonRequest<TInput,TDecision>(Lower().Request,client,submitPath,lookupPrefix,json,success,status,failure);
         Owner.Freeze();
         return binding;
     }
@@ -148,7 +175,7 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
             Owner.Identity("requests/" + Name), Owner.Revision, Owner.Schema<TInput>(), builder =>
             {
                 var result = builder.Result<TResult>(new(ResultName), Owner.Schema<TResult>());
-                foreach (var failure in failures) failure(builder);
+                foreach (var failure in failures) failure.Lower(builder);
                 return result;
             }, recovery.Lower(), Owner.Origin("requests/" + Name));
         if (!protocol.IsValid) throw new InvalidOperationException(string.Join("\n", protocol.Validation.Diagnostics.Select(d => d.Message)));

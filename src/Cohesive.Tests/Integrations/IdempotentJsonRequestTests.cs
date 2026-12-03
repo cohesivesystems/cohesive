@@ -25,6 +25,48 @@ public sealed class IdempotentJsonRequestTests
             Task.FromResult(send(request));
     }
 
+    public sealed record Decline(string Code);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReturnsDeclaredDeclineOnLookupOrSubmission(bool retained)
+    {
+        int submits = 0;
+        using var client = new HttpClient(new Transport(r =>
+        {
+            if (r.Method == HttpMethod.Get && !retained) return new(HttpStatusCode.NotFound);
+            if (r.Method == HttpMethod.Post) submits++;
+            return new(HttpStatusCode.UnprocessableEntity) {Content = JsonContent.Create(new Decline("declined"))};
+        })){BaseAddress=new("https://partner.test")};
+        var binding = new Partner().Reserve.Failure<Decline>("declined")
+            .BindIdempotentJson<Decline>(client,"reserve","lookup","declined",HttpStatusCode.UnprocessableEntity);
+        var result = await binding.ExecuteAsync("key",new("widget"));
+        Assert.Equal(new ProviderDecision<Receipt,Decline>.Rejected(new("declined")),result);
+        Assert.Equal(retained ? 0 : 1,submits);
+    }
+
+    [Fact]
+    public void RejectsAnUnknownFailureOrAnAmbiguousLookupStatusAtBinding()
+    {
+        using var client=new HttpClient(){BaseAddress=new("https://partner.test")};
+        var request = new Partner().Reserve.Failure<Decline>("declined");
+        Assert.Throws<ArgumentException>(() => request.BindIdempotentJson<Receipt>(client,"reserve","lookup","declined", HttpStatusCode.UnprocessableEntity));
+        Assert.Throws<ArgumentException>(() => request.BindIdempotentJson<Decline>(client,"reserve","lookup","unknown", HttpStatusCode.UnprocessableEntity));
+        Assert.Throws<ArgumentException>(() => request.BindIdempotentJson<Decline>(client,"reserve","lookup","declined", HttpStatusCode.NotFound));
+        Assert.Throws<ArgumentException>(() => request.BindIdempotentJson<Decline>(client,"reserve","lookup","declined", HttpStatusCode.ServiceUnavailable));
+    }
+
+    [Fact]
+    public async Task AnUnreadableTerminalReplyCannotBecomeADecline()
+    {
+        using var client = new HttpClient(new Transport(_ => new(HttpStatusCode.UnprocessableEntity)
+            { Content = new StringContent("null") })){BaseAddress=new("https://partner.test")};
+        var binding = new Partner().Reserve.Failure<Decline>("declined")
+            .BindIdempotentJson<Decline>(client,"reserve","lookup","declined",HttpStatusCode.UnprocessableEntity);
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(()=>binding.ExecuteAsync("key",new("widget")));
+    }
+
     [Fact]
     public async Task ANewBindingRecoversTheOriginalCommitByItsEscapedKey()
     {
