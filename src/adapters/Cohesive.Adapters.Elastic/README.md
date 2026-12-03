@@ -79,3 +79,15 @@ Tests pin the three-call boundary and reject eligibility/ownership changes after
 preparation. The optimization deliberately keeps native checks rather than caching
 retention or adding a freshness window. It does not promise read-your-writes or
 continuous comparison freshness.
+
+### Typed publication documents
+
+When a warehouse already consumes a defined document, use the input key and computed result to construct that public type. Generation creation, isolated replacement and alias promotion have the same behavior as the default page target.
+
+```csharp
+var target = new ElasticPerInputDocuments<Pick[], WarehousePage>(
+    client, "warehouse-pick-pages", (location, rows) => new(location, rows));
+WarehousePage? page = await target.ReadAsync(location, cancellationToken);
+```
+
+`ReadAsync` reads the active alias. A missing document returns null. A missing alias or unsuccessful Elasticsearch response reports a transport failure. The standard `ElasticPerInputPages<TRow>` target retains its existing document containing Rows.
