@@ -165,7 +165,9 @@ public sealed class TransitionProbeTests
         var transition = TransitionAuthoring.Create<Stock, string>(entity.Shape,
             new("inspect"), new("1"), t => t.Return(new("observed"), TransitionOutcomeDisposition.NoChange, "Observed"));
         var before = new Stock("sku", 1, 4, false);
-        var result = OfflineTransition.Prepare(transition).Execute(before, new("case"));
+        var runner = OfflineTransition.Prepare(transition);
+        Assert.True(runner.CanApply(before));
+        var result = runner.Execute(before, new("case"));
         Assert.True(result.Decision.IsAccepted);
         Assert.Equal(before, result.State);
         Assert.Equal("Observed", result.Outcome);
@@ -466,7 +468,9 @@ public sealed class TransitionProbeTests
             ObjectEntityDefinition.For<Stock>(new("stock")).Shape, new("decision"), new("1"),
             t => t.Return(new("outcome"), disposition, "authored"));
         var before = new Stock("sku", 7, 4, true);
-        var result = Cohesive.Transitions.Execution.OfflineTransition.Prepare(model).Execute(before, new(3, ""), new("case"));
+        var runner = Cohesive.Transitions.Execution.OfflineTransition.Prepare(model);
+        var result = runner.Execute(before, new(3, ""), new("case"));
+        Assert.Equal(result.Decision.IsAccepted, runner.CanApply(before, new(3, "")));
         Assert.Equal(kind, result.Decision.Kind);
         Assert.Equal(before, result.State);
         Assert.Equal("authored", result.Outcome);

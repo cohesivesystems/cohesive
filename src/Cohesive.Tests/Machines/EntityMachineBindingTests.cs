@@ -52,11 +52,14 @@ public sealed class EntityMachineBindingTests
             AssertInvalid(decision, TransitionExecutionDiagnosticCodes.MachineAdmissionAmbiguous);
             var error = Assert.Throws<InvalidOperationException>(() => offline.Execute(before, input, new("offline")));
             Assert.Contains(TransitionExecutionDiagnosticCodes.MachineAdmissionAmbiguous, error.Message);
+            var inspection = Assert.Throws<InvalidOperationException>(() => offline.CanApply(before, input));
+            Assert.Contains(TransitionExecutionDiagnosticCodes.MachineAdmissionAmbiguous, inspection.Message);
             return;
         }
         Assert.Equal(expectedEdge is null ? TransitionDecisionKind.AdmissionRejected : TransitionDecisionKind.Applied, decision.Kind);
         Assert.Equal(expectedEdge, decision.MachineMovements.SingleOrDefault()?.Edge.Value);
         var result = offline.Execute(before, input, new("offline"));
+        Assert.Equal(result.Decision.IsAccepted, offline.CanApply(before, input));
         Assert.Equal(decision.Kind, result.Decision.Kind);
         Assert.Equal(expectedEdge is not null, result.Decision.IsAccepted);
         Assert.Equal(expectedEdge, result.Decision.MachineMovements.SingleOrDefault()?.Edge.Value);
