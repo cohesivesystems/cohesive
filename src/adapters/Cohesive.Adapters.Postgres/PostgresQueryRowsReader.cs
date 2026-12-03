@@ -148,10 +148,16 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     public async Task<ImmutableArray<ObservationValue>> ReadAsync(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
         CancellationToken cancellationToken = default)
     {
+        return await ReadValuesAsync(parameters, executeCommand, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<ImmutableArray<ObservationValue>> ReadValuesAsync(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
+        PostgresNpgsqlCommandExecutor execute, CancellationToken cancellationToken)
+    {
         if (!artifact.Contributors.IsEmpty)
             throw new InvalidOperationException("Use ReadRowsAsync to retain contributor-bearing query results.");
         var command = CreateCommand(parameters, cancellationToken);
-        var raw = await executeCommand(command, cancellationToken).ConfigureAwait(false);
+        var raw = await execute(command, cancellationToken).ConfigureAwait(false);
         if (raw.Rows.Length > maximumRows) throw new InvalidOperationException("Native query exceeded its complete-result row bound.");
         var result = ImmutableArray.CreateBuilder<ObservationValue>(raw.Rows.Length);
         foreach (var row in raw.Rows)

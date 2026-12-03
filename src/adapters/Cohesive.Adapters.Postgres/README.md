@@ -611,3 +611,21 @@ projects `g.Key` or its members with `Select`. A group exists only when it conta
 A global `Aggregate` with `All` returns true on empty input. PostgreSQL uses BOOL_AND on a
 required Boolean and supplies true when the aggregate input is empty. Ordering and tie-breakers
 lower into one order node. A positive `Take` uses the existing stable paging requirements.
+
+### Local transactions across mapped entities
+
+Prepare state-only transitions once using `storage.PrepareTransition(entity, transition)`.
+Inside `storage.InTransactionAsync(async tx => ...)`, call
+`prepared.ApplyAsync(tx, context, partition, id, input, invocation)`.
+The operation locks the existing row, executes the compiled model and saves the
+projected state with the original concurrency fence. A missing row returns null.
+A rejected decision preserves its observation version. A typed query can use
+`query.ReadAsync(tx, input)` to see preceding changes on that connection.
+
+All calls in the callback run sequentially. A successful callback requests commit,
+and an exception rolls back the entire unit. A rejected domain decision is a value,
+so throw if it must undo earlier changes. Results inside the callback are provisional.
+The host supplies authorization, the partition and any application-level replay policy.
+The scope belongs to one registration and expires when the callback returns.
+This realization is for existing state-authoritative entities without configured
+history, receipt or outbox attachments, and admits no emitted interactions.
