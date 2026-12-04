@@ -74,6 +74,14 @@ public sealed class PostgresEntityRepositoryMappingBuilder<T> where T : notnull
         return this;
     }
 
+    /// <summary>Uses the mapped identity as the partition key for a globally keyed table.</summary>
+    public PostgresEntityRepositoryMappingBuilder<T> PartitionByIdentity()
+    {
+        if (partition is not null) throw new InvalidOperationException("Partition is already selected.");
+        partition = identity ?? throw new InvalidOperationException("Select an identity before PartitionByIdentity.");
+        return this;
+    }
+
     /// <summary>Snapshots the declaration and validates complete canonical coverage and repository invariants.</summary>
     /// <param name="versionColumn">Physical observation-version column.</param>
     /// <param name="maximumBatchItems">Positive batch admission bound.</param>
@@ -89,6 +97,23 @@ public sealed class PostgresEntityRepositoryMappingBuilder<T> where T : notnull
             partition ?? throw new InvalidOperationException("Select a partition before Build."), versionColumn, maximumBatchItems);
         PostgresEntityRepository.ValidateMapping(definition, mapping);
         return mapping;
+    }
+
+    /// <summary>Builds a transaction-aware replica writer. Supply a scope for a separate partition field,
+    /// or omit it when the mapped identity is the partition key.</summary>
+    public PostgresReplicaWriter<T> BuildReplicaWriter(string? partition = null, string versionColumn = "observation_version")
+    {
+        var mapping = Build(versionColumn);
+        if (mapping.PartitionField == mapping.IdentityField)
+        {
+            if (partition is not null)
+                throw new ArgumentException("An identity-partitioned writer takes its scope from each row.", nameof(partition));
+        }
+        else
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(partition);
+        }
+        return new(definition, mapping, partition);
     }
 
     string Add(Expression<Func<T, object?>> selector, string column)
