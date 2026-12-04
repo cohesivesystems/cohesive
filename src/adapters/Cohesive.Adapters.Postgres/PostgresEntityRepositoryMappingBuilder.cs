@@ -99,6 +99,23 @@ public sealed class PostgresEntityRepositoryMappingBuilder<T> where T : notnull
         return mapping;
     }
 
+    /// <summary>Builds a transaction-aware replica writer. Supply a scope for a separate partition field,
+    /// or omit it when the mapped identity is the partition key.</summary>
+    public PostgresReplicaWriter<T> BuildReplicaWriter(string? partition = null, string versionColumn = "observation_version")
+    {
+        var mapping = Build(versionColumn);
+        if (mapping.PartitionField == mapping.IdentityField)
+        {
+            if (partition is not null)
+                throw new ArgumentException("An identity-partitioned writer takes its scope from each row.", nameof(partition));
+        }
+        else
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(partition);
+        }
+        return new(definition, mapping, partition);
+    }
+
     string Add(Expression<Func<T, object?>> selector, string column)
     {
         var path = FieldPath.Capture(selector);

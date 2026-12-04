@@ -8,10 +8,22 @@ public sealed class PostgresReplicaWriterTests
 {
     sealed record Line(string Id, string Tenant, int Units);
     static readonly DomainEntity<Line> Lines = new DomainModelBuilder().Entity<Line>("test/line");
-    static PostgresReplicaWriter<Line> Writer(string partition) => new(Lines,
+    static PostgresReplicaWriter<Line> Writer(string partition) =>
         PostgresEntityRepositoryMapping.For(Lines).Table("pg_temp", "lines")
             .Identity(x => x.Id, "line_id").Partition(x => x.Tenant, "tenant")
-            .Column(x => x.Units, "qty").Build(versionColumn: "revision"), partition);
+            .Column(x => x.Units, "qty").BuildReplicaWriter(partition, versionColumn: "revision");
+
+    [Fact]
+    public void BuilderRejectsMissingOrIncompatibleScopeAtSetup()
+    {
+        var scoped = PostgresEntityRepositoryMapping.For(Lines).Table("pg_temp", "lines")
+            .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant").Column(x => x.Units, "qty");
+        Assert.Throws<ArgumentNullException>(() => scoped.BuildReplicaWriter());
+        Assert.Throws<ArgumentException>(() => scoped.BuildReplicaWriter(" "));
+        var global = PostgresEntityRepositoryMapping.For(Lines).Table("pg_temp", "lines")
+            .Identity(x => x.Id, "id").PartitionByIdentity().Column(x => x.Tenant, "tenant").Column(x => x.Units, "qty");
+        Assert.Throws<ArgumentException>(() => global.BuildReplicaWriter("warehouse"));
+    }
 
     [Fact]
     public void GloballyKeyedWriterRequiresIdentityPartition()
@@ -28,9 +40,9 @@ public sealed class PostgresReplicaWriterTests
         await connection.OpenAsync();
         await using var create = new NpgsqlCommand("CREATE TEMP TABLE lines(id text PRIMARY KEY, tenant text, qty int, observation_version bigint)", connection);
         await create.ExecuteNonQueryAsync();
-        var mapping = PostgresEntityRepositoryMapping.For(Lines).Table("pg_temp", "lines")
-            .Identity(x => x.Id, "id").PartitionByIdentity().Column(x => x.Tenant, "tenant").Column(x => x.Units, "qty").Build();
-        var writer = PostgresReplicaWriter<Line>.ForIdentityPartition(Lines, mapping);
+        var writer = PostgresEntityRepositoryMapping.For(Lines).Table("pg_temp", "lines")
+            .Identity(x => x.Id, "id").PartitionByIdentity().Column(x => x.Tenant, "tenant").Column(x => x.Units, "qty")
+            .BuildReplicaWriter();
         await using var tx = await connection.BeginTransactionAsync();
         await writer.UpsertAsync(tx, new("x", "warehouse", 2));
         await writer.UpsertAsync(tx, new("y", "warehouse", 3));

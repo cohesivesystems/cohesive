@@ -1,5 +1,6 @@
 using Cohesive.Model;
 using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.Model;
 using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
@@ -11,7 +12,7 @@ namespace Cohesive.Adapters.Postgres;
 /// version, so the caller must claim the delivery identity before invoking the writer.</remarks>
 public sealed class PostgresReplicaWriter<T> where T : notnull
 {
-    readonly DomainEntity<T> entity;
+    readonly EntityDefinition definition;
     readonly PostgresEntityRepositoryMapping mapping;
     readonly string? partition;
     readonly string upsert;
@@ -19,10 +20,9 @@ public sealed class PostgresReplicaWriter<T> where T : notnull
 
     /// <summary>Checks the mapping and prepares SQL once for this subscriber partition.</summary>
     public PostgresReplicaWriter(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping, string partition)
-        : this(entity, mapping)
+        : this(entity?.Definition ?? throw new ArgumentNullException(nameof(entity)), mapping, partition)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(partition);
-        this.partition = partition;
     }
 
     /// <summary>Creates a writer for a globally keyed replica whose partition key is its identity.</summary>
@@ -31,15 +31,17 @@ public sealed class PostgresReplicaWriter<T> where T : notnull
         ArgumentNullException.ThrowIfNull(mapping);
         if (mapping.IdentityField != mapping.PartitionField)
             throw new ArgumentException("A globally keyed replica requires its identity as the partition field.", nameof(mapping));
-        return new(entity, mapping);
+        ArgumentNullException.ThrowIfNull(entity);
+        return new(entity.Definition, mapping, null);
     }
 
-    private PostgresReplicaWriter(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping)
+    internal PostgresReplicaWriter(EntityDefinition definition, PostgresEntityRepositoryMapping mapping, string? partition)
     {
-        ArgumentNullException.ThrowIfNull(entity);
+        ArgumentNullException.ThrowIfNull(definition);
         ArgumentNullException.ThrowIfNull(mapping);
-        PostgresEntityRepository.ValidateMapping(entity.Definition, mapping);
-        this.entity = entity;
+        PostgresEntityRepository.ValidateMapping(definition, mapping);
+        this.definition = definition;
+        this.partition = partition;
         this.mapping = mapping;
         var dialect = PostgresSqlDialect.Instance;
         var table = mapping.Table.ToSql(dialect);
@@ -62,7 +64,7 @@ public sealed class PostgresReplicaWriter<T> where T : notnull
         ArgumentNullException.ThrowIfNull(image);
         var observed = ObservationValue.FromObject(image);
         var id = observed.GetProperty(mapping.IdentityField).GetRequiredString();
-        var state = entity.Definition.CreateState(id, observed.Fields!);
+        var state = definition.CreateState(id, observed.Fields!);
         if (partition is not null && state.Observation.GetField(mapping.PartitionField).GetRequiredString() != partition)
             throw new ArgumentException("Replica image belongs to a different partition.", nameof(image));
         await using var command = Command(transaction, upsert);
