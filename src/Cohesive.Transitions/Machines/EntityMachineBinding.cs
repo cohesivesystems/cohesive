@@ -70,8 +70,15 @@ public sealed class EntityMachineBinding : IEquatable<EntityMachineBinding>
         ArgumentNullException.ThrowIfNull(entity);
         if (Read(entity.Shape) is not null) throw new InvalidOperationException("An entity already has an authoritative machine binding.");
         if (entity.ShapeGraph is not null) throw new NotSupportedException("Bind the lifecycle before publishing a graph-backed entity shape.");
+        // The enclosing shape is content-addressed. Source spans identify an authoring checkout,
+        // while the standalone machine document retains those spans for editors and diagnostics.
+        var metadata = Machine.Metadata;
+        var embedded = metadata.SourceMap is null ? Machine : new ExecutionDefinitionDocument(Machine.Kind,
+            new(metadata.DefinitionId, metadata.RevisionId, metadata.SchemaVersion, metadata.Fingerprint,
+                metadata.Provenance, metadata.DisplayName, metadata.Description, diagnostics: metadata.Diagnostics),
+            Machine.Definition, Machine.Extensions);
         var shape = entity.Shape with { Annotations = entity.Shape.Annotations.Add(Key,
-            AnnotationValue.FromObject(JsonSerializer.SerializeToElement(this, Json))) };
+            AnnotationValue.FromObject(JsonSerializer.SerializeToElement(new { Machine = embedded, States }, Json))) };
         return new(entity.Name, shape, entity.Invariants);
     }
 
