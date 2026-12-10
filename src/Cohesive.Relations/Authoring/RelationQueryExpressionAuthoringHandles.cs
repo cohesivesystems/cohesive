@@ -594,6 +594,10 @@ public sealed class RelationQueryExpressionJoinedNode<TLeft, TRight> where TLeft
     /// <summary>Canonical structural join for explicit graph authoring.</summary>
     public RelationQueryNodeHandle<JoinQueryNode> Node { get; }
 
+    /// <summary>Continues with the existing left row of each matching pair, preserving join multiplicity.</summary>
+    /// <remarks>For a left join this also retains the unmatched left rows. No new projection or CLR shape is introduced.</remarks>
+    public RelationQueryExpressionBoundNode<JoinQueryNode, TLeft> Left => new(Node, left);
+
     /// <summary>Projects both joined rows through their existing authoring session.</summary>
     /// <typeparam name="TResult">Projected row type.</typeparam>
     /// <param name="projection">Canonical expression over left and right bindings.</param>

@@ -213,6 +213,11 @@ var definition = demand
     .BuildArrayQuery(id: new("availability"), name: new("Availability"), parameter: orderId);
 ```
 
+Use `orders.Join(ticketTotals, (o, t) => o.Id == t.OrderId && o.Remaining == t.Units).Left`
+when the next operation needs the existing order row. The left row appears once per matching
+pair. A left outer join also retains an unmatched left row.
+
+
 This is expression authoring, not `IQueryable` or deferred backend execution. `BuildArrayQuery` captures a
 `RelationQuery<TInput, TRow[]>`; adapters still own compilation and execution. It returns an empty array
 for no complete rows and preserves declared ordering only. No allocation or throughput guarantee is
