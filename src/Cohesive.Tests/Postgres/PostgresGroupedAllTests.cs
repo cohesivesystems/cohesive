@@ -1,6 +1,7 @@
 using Cohesive.Adapters.Postgres;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.IR;
+using Cohesive.Relations.Execution;
 using Npgsql;
 
 namespace Cohesive.Tests.Postgres;
@@ -34,6 +35,44 @@ public sealed class PostgresGroupedAllTests
         var catalog = Mappings("public");
         Assert.Same(catalog.Prepare(request), catalog.Prepare(request));
         Assert.Throws<InvalidOperationException>(() => catalog.ReadTable<Row>("late", t => t.Identity(r => r.Id)));
+    }
+
+    [Fact]
+    public void ParameterlessCaptureRejectsAnInputDependentQuery()
+    {
+        var q = RelationQuery.Expression();
+        var minimum = q.Parameter<int>("minimum");
+        var rows = q.Source<Item>().Where(i => i.Id >= minimum.Value);
+        Assert.Throws<ArgumentException>(() => rows.BuildArrayQuery(new("all"), new("All")));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ReadsOrderedRowsWithoutAnInvocationParameter()
+    {
+        await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "no_input_" + Guid.NewGuid().ToString("N");
+        await using var setup = source.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.items (id int PRIMARY KEY, zone_id int, rank int, can_ship boolean);
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var q = RelationQuery.Expression();
+            var request = q.Source<Item>().Select(i => new Row(i.Id, i.Rank))
+                .OrderBy(i => i.Id).AsOrdered().BuildArrayQuery(new("all"), new("All"));
+            Assert.Null(request.InvocationParameter);
+            var reader = Mappings(schema).Bind(source, "test").Query(request, 2, 16);
+            Assert.Empty(await reader.ReadAsync());
+            await using var insert = source.CreateCommand($"INSERT INTO {schema}.items VALUES (7,1,9,true),(2,1,3,false)");
+            await insert.ExecuteNonQueryAsync();
+            Assert.Equal([new Row(2, 3), new Row(7, 9)], await reader.ReadAsync(CancellationToken.None));
+        }
+        finally
+        {
+            await using var cleanup = source.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]

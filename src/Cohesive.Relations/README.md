@@ -338,3 +338,11 @@ invocation identity; the default is operation-local. `EvaluateAsync` accepts the
 results. These overloads delegate to the existing evaluation builder and Supply admission; parameters, partial
 root evidence and explicit partitions use the full builder. Source identities, evaluator binding and resource
 limits are explicit, with cancellation checked before enumeration and between roots.
+
+### Reading a relation with no input
+
+For a whole collection, capture the rows with `rows.BuildArrayQuery(id, name)`.
+Prepare the query with the same row and byte bounds as a parameterized query.
+With `Cohesive.Relations.Execution` in scope, `await reader.ReadAsync(ct)` returns
+the complete typed array. An empty collection returns an empty array. Capture
+rejects a query that declares an invocation parameter when this overload is used.

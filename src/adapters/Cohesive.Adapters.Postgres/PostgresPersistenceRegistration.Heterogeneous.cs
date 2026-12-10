@@ -87,7 +87,9 @@ public sealed partial class PostgresPersistenceRegistration
         public async Task<TResult> ReadAsync(TInput input, CancellationToken cancellationToken = default)
         {
             var id = new RelationQueryEvaluationId(Guid.NewGuid().ToString("N"));
-            var evaluation = query.CompilationRequest.Evaluate(id).Set(query.Parameter, ObservationValue.FromObject(input)).Build();
+            var invocation = query.CompilationRequest.Evaluate(id);
+            foreach (var argument in query.BindParameters(input)) invocation.Set(argument.Key, argument.Value);
+            var evaluation = invocation.Build();
             var execution = await executor.ExecuteAsync(new(compilation.Plan!, physical.Plan!, realization, id,
                 parameters: evaluation.Parameters, capabilities: capabilities),
                 cancellationToken).ConfigureAwait(false);
