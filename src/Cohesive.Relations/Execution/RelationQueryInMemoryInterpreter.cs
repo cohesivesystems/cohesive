@@ -646,8 +646,13 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             leftKeys = [];
             // The pair evaluator owns gap activation and diagnostics. Index only when probing a key is
             // side-effect free, and keep the pair scan for joins too small to benefit from an index.
+            // Only a leading equality can prune pairs without skipping an earlier
+            // expression's diagnostics. The interpreter still tests the entire predicate.
+            var leading = node.Predicate;
+            while (leading is BinaryExpr { Operator: BinaryOperator.And } conjunction)
+                leading = conjunction.Left;
             if (left.Length < 2 || right.Length < 2 || directGapsByInput.Count != 0
-                || !node.TryGetEquijoin(out var leftField, out var rightField)
+                || !(node with { Predicate = leading }).TryGetEquijoin(out var leftField, out var rightField)
                 || !IsCapabilityAvailable(ExprCapabilities.ForBinary(BinaryOperator.Eq)))
                 return null;
 

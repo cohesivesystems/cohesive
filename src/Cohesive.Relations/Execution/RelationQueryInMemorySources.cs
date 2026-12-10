@@ -1,4 +1,5 @@
 using Cohesive.Authoring;
+using Cohesive.Relations.Diagnostics;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Linq.Expressions;
@@ -177,6 +178,40 @@ public sealed class RelationQueryInMemorySources
     static void ConfigurePlacement(RelationQueryPlacementInputBuilder binding, string field) =>
         binding.FieldsBySemanticPath()
             .Identity(FieldPath.FromField(field), RelationQueryPlacementBuilder.FrameworkIdentitySourceSelector);
+
+    internal RelationQueryRuntimeEvidence Snapshot(RelationQueryEvaluation invocation, CancellationToken cancellationToken)
+    {
+        if (sources.Count != plan.InputContract.Sources.Length)
+            throw new InvalidOperationException("Bind each query source before evaluation.");
+        var inputs = ImmutableArray.CreateBuilder<RelationQuerySourceEvidence>();
+        var fields = ImmutableArray.CreateBuilder<RelationQueryFieldEvidence>();
+        foreach (var source in plan.InputContract.Sources)
+        {
+            var rows = ImmutableArray.CreateBuilder<RelationQueryObservationOccurrence>();
+            foreach (var (id, value) in sources[source.Input.Id])
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var row = new RelationQueryObservationOccurrence(new($"local/{inputs.Count}/{rows.Count}"),
+                    source.Binding, source.Shape, id);
+                rows.Add(row);
+                foreach (var field in source.Fields)
+                {
+                    value.TryGetField(field.Input.Field.Path, out var item);
+                    fields.Add(item.Kind switch
+                    {
+                        ObservationValueKind.Undefined => new(field.Input.Id, row.Id, RelationQueryFieldEvidenceState.Missing),
+                        ObservationValueKind.Null => new(field.Input.Id, row.Id, RelationQueryFieldEvidenceState.Null),
+                        _ => new(field.Input.Id, row.Id, RelationQueryFieldEvidenceState.Value, item)
+                    });
+                }
+            }
+            inputs.Add(new(source.Input.Id, RelationQuerySourceEvidenceState.Provided, rows.ToImmutable()));
+        }
+        return new(invocation.Evaluation, plan, sources: inputs.ToImmutable(), fields: fields.ToImmutable(),
+            parameters: invocation.Parameters, capabilities: [.. plan.RequirementGraph.Inputs
+                .OfType<RelationQueryCapabilityInput>().Select(input =>
+                    new RelationQueryCapabilityEvidence(input.Id, RelationQueryCapabilityEvidenceState.Available))]);
+    }
 
     internal IRelationQueryEvaluator Build(RelationQueryCompilationRequest request)
     {
