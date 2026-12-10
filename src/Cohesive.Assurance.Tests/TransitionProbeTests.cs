@@ -82,7 +82,7 @@ public sealed class TransitionProbeTests
         var transition = TransitionAuthoring.Create<Stock, string>(entity.Shape, new("consume"), new("1"),
             t => t.Move(consume, (_, _) => "Unavailable").Return("Consumed"));
         var probe = TransitionAssurance.Prepare(transition);
-        var result = probe.Execute(new("sku", 1, 4, false), default, new("case"));
+        var result = probe.Execute(new("sku", 1, 4, false), new("case"));
         Assert.Equal("Consumed", result.Outcome);
         Assert.Equal(0, result.State.Available);
         Assert.Equal("consume", Assert.Single(result.Decision.MachineMovements).Edge.Value);
@@ -94,6 +94,10 @@ public sealed class TransitionProbeTests
         {
             Assert.Equal(template with { Available = c.State.Available, Quarantined = c.State.Quarantined }, c.State);
             var run = probe.Execute(c.State, Assert.Single(c.Commands.Inputs), new("case"));
+            var shorthand = probe.Execute(c.State, new("case"));
+            Assert.Equal(run.State, shorthand.State);
+            Assert.Equal(run.Outcome, shorthand.Outcome);
+            Assert.Equal(run.Decision.Kind, shorthand.Decision.Kind);
             Assert.Equal(c.State.Available == 1 && !c.State.Quarantined, run.Decision.IsAccepted);
         }
         Assert.Throws<InvalidOperationException>(() => probe.GenerateCases(template, new() { MaxCases = 3 }));
@@ -171,6 +175,12 @@ public sealed class TransitionProbeTests
         Assert.True(result.Decision.IsAccepted);
         Assert.Equal(before, result.State);
         Assert.Equal("Observed", result.Outcome);
+
+        var probe = TransitionAssurance.Prepare(transition);
+        var observed = probe.Execute(before, new("case"));
+        Assert.Equal(result.Decision.Kind, observed.Decision.Kind);
+        Assert.Equal(result.State, observed.State);
+        Assert.Equal(result.Outcome, observed.Outcome);
     }
 
     [Fact]

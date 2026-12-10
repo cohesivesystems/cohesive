@@ -49,6 +49,10 @@ foreach (var input in cases.Inputs)
 }
 ```
 
+For a parameterless transition (input type `Unit`), call `probe.Execute(before, new("cancel"))`.
+This is equivalent to `probe.Execute(before, default, new("cancel"))`. The caller still
+supplies the invocation identity. Commands with a payload require the explicit input.
+
 `Prepare` compiles once; `Execute` delegates to the existing reference interpreter and state
 projector. It preserves Applied, NoChange, AdmissionRejected and DomainRejected outcomes.
 Other decisions throw with interpreter diagnostics. Complete decision evidence remains available.
