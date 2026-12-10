@@ -82,7 +82,7 @@ public sealed partial class PostgresPersistenceRegistration
     {
         ArgumentNullException.ThrowIfNull(query);
         var rows = Prepare(query.CompilationRequest, maximumRows, maximumBytes);
-        return new(query, rows.Artifact, rows);
+        return new(this, query, rows.Artifact, rows);
     }
 
     /// <summary>Prepares a canonical row query, including a derived subplan, using native PostgreSQL compilation.</summary>
@@ -111,22 +111,36 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
 {
     /// <inheritdoc />
     public RelationQueryConsistency Consistency => RelationQueryConsistency.SingleSnapshot;
-    readonly IRelationQueryRowsReader rows;
+    readonly PostgresQueryRowsReader rows;
+    readonly PostgresPersistenceRegistration registration;
     /// <inheritdoc />
     public RelationQuery<TInput, TResult> Definition { get; }
     /// <summary>Retains the exact definition and execution artifacts produced together by registration.</summary>
+    /// <param name="registration">Registration owning the prepared query and its transaction scopes.</param>
     /// <param name="query">Canonical query authority and local result projection.</param>
     /// <param name="artifact">Native artifact compiled from that definition.</param>
     /// <param name="rows">Complete-row execution binding prepared for the artifact.</param>
-    internal PostgresQueryReader(RelationQuery<TInput, TResult> query, PostgresRelationQueryCompiledArtifact artifact,
-        IRelationQueryRowsReader rows)
+    internal PostgresQueryReader(PostgresPersistenceRegistration registration, RelationQuery<TInput, TResult> query, PostgresRelationQueryCompiledArtifact artifact,
+        PostgresQueryRowsReader rows)
     {
+        this.registration = registration;
         Definition = query;
         Artifact = artifact;
         this.rows = rows;
     }
     /// <summary>Prepared artifact, retained for inspection and provenance.</summary>
     public PostgresRelationQueryCompiledArtifact Artifact { get; }
+    /// <summary>Execute the same bounded typed query inside the registration's current local transaction.</summary>
+    public async Task<TResult> ReadAsync(PostgresLocalTransaction scope, TInput input, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        var transaction = scope.Borrow(registration);
+        var execute = PostgresNpgsqlExecution.CreateTransactionExecutor(transaction.Connection!, transaction);
+        return Definition.AssembleResult(await rows.ReadValuesAsync(
+            new Dictionary<Cohesive.Relations.IR.QueryParameterId, ObservationValue>
+            { [Definition.Parameter] = ObservationValue.FromObject(input) }, execute, cancellationToken).ConfigureAwait(false));
+    }
+
     /// <summary>Executes the bounded native query and materializes its declared result.</summary>
     /// <param name="input">Value for the declared canonical parameter.</param>
     /// <param name="cancellationToken">Cancellation for native IO.</param>
