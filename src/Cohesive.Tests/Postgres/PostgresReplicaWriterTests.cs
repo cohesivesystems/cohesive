@@ -8,10 +8,55 @@ public sealed class PostgresReplicaWriterTests
 {
     sealed record Line(string Id, string Tenant, int Units);
     static readonly DomainEntity<Line> Lines = new DomainModelBuilder().Entity<Line>("test/line");
-    static PostgresReplicaWriter<Line> Writer(string partition) => new(Lines,
+    static PostgresReplicaWriter<Line> Writer(string partition) =>
         PostgresEntityRepositoryMapping.For(Lines).Table("pg_temp", "lines")
             .Identity(x => x.Id, "line_id").Partition(x => x.Tenant, "tenant")
-            .Column(x => x.Units, "qty").Build(versionColumn: "revision"), partition);
+            .Column(x => x.Units, "qty").BuildReplicaWriter(partition, versionColumn: "revision");
+
+    [Fact]
+    public void BuilderRejectsMissingOrIncompatibleScopeAtSetup()
+    {
+        var scoped = PostgresEntityRepositoryMapping.For(Lines).Table("pg_temp", "lines")
+            .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant").Column(x => x.Units, "qty");
+        Assert.Throws<ArgumentNullException>(() => scoped.BuildReplicaWriter());
+        Assert.Throws<ArgumentException>(() => scoped.BuildReplicaWriter(" "));
+        var global = PostgresEntityRepositoryMapping.For(Lines).Table("pg_temp", "lines")
+            .Identity(x => x.Id, "id").PartitionByIdentity().Column(x => x.Tenant, "tenant").Column(x => x.Units, "qty");
+        Assert.Throws<ArgumentException>(() => global.BuildReplicaWriter("warehouse"));
+    }
+
+    [Fact]
+    public void GloballyKeyedWriterRequiresIdentityPartition()
+    {
+        var mapping = PostgresEntityRepositoryMapping.For(Lines).Table("pg_temp", "lines")
+            .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant").Column(x => x.Units, "qty").Build();
+        Assert.Throws<ArgumentException>(() => PostgresReplicaWriter<Line>.ForIdentityPartition(Lines, mapping));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task GloballyKeyedReplicaWritesMultipleIdentitiesWithoutAScopeColumn()
+    {
+        await using var connection = new NpgsqlConnection(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING"));
+        await connection.OpenAsync();
+        await using var create = new NpgsqlCommand("CREATE TEMP TABLE lines(id text PRIMARY KEY, tenant text, qty int, observation_version bigint)", connection);
+        await create.ExecuteNonQueryAsync();
+        var writer = PostgresEntityRepositoryMapping.For(Lines).Table("pg_temp", "lines")
+            .Identity(x => x.Id, "id").PartitionByIdentity().Column(x => x.Tenant, "tenant").Column(x => x.Units, "qty")
+            .BuildReplicaWriter();
+        await using var tx = await connection.BeginTransactionAsync();
+        await writer.UpsertAsync(tx, new("x", "warehouse", 2));
+        await writer.UpsertAsync(tx, new("y", "warehouse", 3));
+        await writer.UpsertAsync(tx, new("x", "warehouse", 4));
+        await writer.DeleteAsync(tx, "y");
+        await tx.CommitAsync();
+        await using var rows = new NpgsqlCommand("SELECT id, qty, observation_version FROM lines", connection);
+        await using var reader = await rows.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal("x", reader.GetString(0));
+        Assert.Equal(4, reader.GetInt32(1));
+        Assert.Equal(1L, reader.GetInt64(2));
+        Assert.False(await reader.ReadAsync());
+    }
 
     [Fact]
     public async Task RefusesWrongPartitionBeforeAnyDatabaseWrite()
