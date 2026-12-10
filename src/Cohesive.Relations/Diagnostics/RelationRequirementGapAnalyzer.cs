@@ -882,6 +882,15 @@ public static class RelationRequirementGapAnalyzer
                                     continue;
                                 }
                             }
+                            else if (observedReference?.State == RelationQueryFieldEvidenceState.Null
+                                     && contract.AcceptsNullReference(reference.Input)
+                                     && observedTraversal is { State: RelationQueryTraversalEvidenceState.Completed,
+                                         Completeness: RelationQueryEvidenceCompleteness.Complete, Results.Length: 0 })
+                            {
+                                AddTraversalGap(contract, owner, RelationRequirementGapCause.RelatedObservationNotFound,
+                                    observedTraversal, referenceValue: null);
+                                continue;
+                            }
                             else if (TryGetReferenceGapCause(observedReference, out var referenceCause))
                             {
                                 var blocked = Prepend(

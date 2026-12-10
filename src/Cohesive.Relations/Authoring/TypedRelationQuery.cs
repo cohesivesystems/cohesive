@@ -3,6 +3,7 @@ using System.Linq.Expressions;
 using Cohesive.Relations.Compilation;
 using Cohesive.Relations.IR;
 using Cohesive.Relations.Execution;
+using Cohesive.Relations.Diagnostics;
 
 namespace Cohesive.Relations.Authoring;
 
@@ -56,13 +57,15 @@ public sealed class RelationQuery<TInput, TResult>
         var compilation = localCompilation.Value;
         if (compilation.Plan is not { } plan)
             throw new InvalidOperationException(string.Join(", ", compilation.Diagnostics.Select(d => d.Message)));
+        if (!plan.InputContract.Traversals.IsDefaultOrEmpty)
+            throw new InvalidOperationException("Local row queries require source sets. Use a prepared DTO mapping for indexed relationship traversal.");
         var sources = new RelationQueryInMemorySources(plan, sourceTypes, maximumRows);
         configure(sources);
         var invocation = new RelationQueryEvaluationBuilder(CompilationRequest, new(Guid.NewGuid().ToString("N")));
         foreach (var (id, value) in BindParameters(input))
             invocation.Set(id, value);
         var evidence = sources.Snapshot(invocation.Build(), cancellationToken);
-        var result = RelationQueryInMemoryInterpreter.Default.Execute(new(plan, evidence), cancellationToken);
+        var result = RelationQueryInMemoryInterpreter.Default.Execute(new(plan, evidence, sources.GapPolicy ?? RelationRequirementGapPolicy.Conventional), cancellationToken);
         if (result.Status != RelationQueryExecutionStatus.Succeeded)
             throw new InvalidOperationException($"Local query {result.Status}: " + string.Join(", ", result.Diagnostics.Select(d => d.Message)));
         return AssembleComplete(result, maximumRows, long.MaxValue);

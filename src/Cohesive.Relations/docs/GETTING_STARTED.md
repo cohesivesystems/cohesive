@@ -87,12 +87,28 @@ public record LoadSummaryDto(string Id, string CustomerName, decimal Total);
 ```
 
 The evaluator matches each collection's exact CLR element type to one acquired input in the prepared relation
-and snapshots its rows. For roots and acquired inputs, it uses the shape's sole string identity field, or a
-string field named `Id` when no identity field is declared. Every identity must be unique and nonempty within
+and snapshots its rows. For roots and acquired inputs, it uses the shape's sole string identity field, or an
+unambiguous string field named `Id` or `id` when no identity field is declared. Every identity must be unique and nonempty within
 its input. The two-collection overload accepts either collection order. Use the configuration callback for
 a different number of collections or to choose identity fields with `Root(shape, identity)` and
-`Bind(shape, rows, identity)`. Use explicit placement for relationship lookups or multiple acquired inputs
-sharing a shape. The optional `maximumRows` argument limits each snapshot and local execution.
+`Bind(shape, rows, identity)`. The optional `maximumRows` argument limits each snapshot and local execution.
+
+### Indexed relationship traversal
+
+For a prepared DTO mapping, bind each forward, at-most-one target collection once. The evaluator
+indexes observation identities at preparation time and reads only the requested keys during execution.
+For example, given a mapping that traverses from loads to customers and equipment, use
+`mapping.CreateInMemoryEvaluator(customers, equipment)`. Repeated references share the target
+identity and retain distinct occurrences for each owner. Results follow canonical order. To present
+caller order, index a one-per-root result by load ID and select in input order.
+
+A nullable reference with an explicit null on an optional left traversal supplies a complete empty
+lookup. Missing or unreadable fields do not establish absence. To substitute null for optional outputs,
+configure `sources.WithRequirementGapPolicy(policy)` inside the evaluator callback. Keep application
+rules such as rejecting a non-null dangling equipment ID explicit. Use explicit placement for inverse
+lookups or multiple acquired inputs sharing a shape.
+
+[Compiling Load Search example and tests](../../Cohesive.Relations.Tests/TraversalMemoryTests.cs)
 
 The two-argument mapping call reads identities from the admitted observations. It supplies a complete root
 collection using the existing whole-source partition default and observes cancellation between inputs.

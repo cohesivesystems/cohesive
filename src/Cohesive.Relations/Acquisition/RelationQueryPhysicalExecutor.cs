@@ -1026,6 +1026,17 @@ public sealed class RelationQueryPhysicalExecutor
                         && computed.TryGetField(contract.Definition.SourceReference, out var computedReference)
                         ? computedReference
                         : null;
+                // An explicit null on an optional left edge proves there is no target.
+                // Missing or unreadable references still lack sufficient evidence.
+                if (observed?.State == RelationQuerySourceReadFieldState.Null
+                    && contract.AcceptsNullReference(referenceInput))
+                {
+                    traversalEvidence.Add(new(contract.Input.Id, owner.Occurrence.Id,
+                        RelationQueryTraversalEvidenceState.Completed,
+                        completeness: RelationQueryEvidenceCompleteness.Complete,
+                        evidenceReference: observed.EvidenceReference));
+                    continue;
+                }
                 if (reference is null)
                 {
                     traversalEvidence.Add(new(
