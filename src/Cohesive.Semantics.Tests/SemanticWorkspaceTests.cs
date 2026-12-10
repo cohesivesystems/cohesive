@@ -20,6 +20,27 @@ public sealed class SemanticWorkspaceTests : IDisposable
         File.WriteAllText(Path.Combine(root, "source.cs"), "authoring input");
     }
 
+    sealed record Declaration(ExecutionDefinitionDocument Document) : IExecutionDefinitionModel;
+    sealed class Declarations(Declaration a, Declaration b)
+    {
+        public Declaration Second => b;
+        public Declaration First => a;
+        public IExecutionDefinitionModel FirstAlias => a;
+        public object Unrelated => throw new Exception("Unrelated getter ran");
+        public Declaration this[int i] => throw new Exception("Indexer ran");
+        public static Declaration Static => throw new Exception("Static getter ran");
+    }
+
+    [Fact]
+    public void SelectedGroupExportsEveryTypedMemberOnce()
+    {
+        var a = Document("a", "first");
+        var b = Document("b", "second");
+        Assert.Equal(new[] { a, b }, SemanticWorkspaceExport.ExecutionMembers(new Declarations(new(a), new(b))));
+        Assert.Contains("Declarations.Second", Assert.Throws<InvalidOperationException>(() =>
+            SemanticWorkspaceExport.ExecutionMembers(new Declarations(new(a), null!))).Message);
+    }
+
     [Fact]
     public void ExportIgnoresDictionaryEnumerationOrderAndRetainsSequencesAndNumberTokens()
     {
