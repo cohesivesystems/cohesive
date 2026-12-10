@@ -417,6 +417,12 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Equal("b", Assert.Single(calls));
         Assert.Equal(2, page.Total);
         calls.Clear();
+        var exact = workspace.Check(snapshot, id: "b").Result;
+        Assert.Equal(1, exact.Total);
+        Assert.Equal("b", Assert.Single(calls));
+        calls.Clear();
+        Assert.Empty(workspace.Check(snapshot, id: "b", offset: 1).Result.Items);
+        Assert.Throws<KeyNotFoundException>(() => workspace.Check(snapshot, id: "B"));
         Assert.Throws<ArgumentOutOfRangeException>(() => workspace.Check(snapshot, diagnosticOffset: -1));
         Assert.Empty(calls);
     }
@@ -507,6 +513,8 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var tools = new DevelopmentTools(workspace, guide);
         // No export exists yet; the static guide is still available.
         Assert.Same(guide, tools.Learn());
+        Assert.NotEqual(guide.Version, tools.Learn("machine-replay").Version);
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("../AuthoringGuide.md"));
         Assert.Equal(9, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
         Export();
         var result = tools.Check(workspace.Describe().SnapshotId).Result.Items[0];
@@ -530,9 +538,29 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
         Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "references", "resolve", "workspace"], tools.Select(t => t.Name).Order());
         Assert.Contains(Cohesive.Api.ApiContractCompatibility.Policy, tools.Single(tool => tool.Name == "compatibility").Description);
+        foreach (var (topic, example) in new[]
+        {
+            ("postgres-transactions", "TransitionDecisionKind.Applied"),
+            ("machine-replay", "TransitionOutcomeDisposition.NoChange"),
+            ("query-export", "queries.Definition")
+        })
+        {
+            var lesson = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = topic },
+                cancellationToken: timeout.Token);
+            Assert.False(lesson.IsError ?? false);
+            var text = lesson.StructuredContent!.Value.GetProperty("content").GetString()!;
+            Assert.Contains(example, text);
+            Assert.InRange(text.Length, 1, 2400);
+        }
         var discovery = await client.CallToolAsync("workspace", cancellationToken: timeout.Token);
         Assert.False(discovery.IsError ?? false);
         var snapshot = discovery.StructuredContent!.Value.GetProperty("snapshotId").GetString()!;
+        var targeted = await client.CallToolAsync("check", new Dictionary<string, object?>
+            { ["expectedSnapshot"] = snapshot, ["id"] = "orders/cancel" }, cancellationToken: timeout.Token);
+        Assert.False(targeted.IsError ?? false);
+        var resultPage = targeted.StructuredContent!.Value.GetProperty("result");
+        Assert.Equal(1, resultPage.GetProperty("total").GetInt32());
+        Assert.Equal("orders/cancel", resultPage.GetProperty("items")[0].GetProperty("id").GetString());
         foreach (var tool in new[] { "resolve", "inspect", "check", "learn", "compare", "references", "impact" })
         {
             var arguments = new Dictionary<string, object?>();
@@ -622,6 +650,9 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var workspace = DevelopmentMcpServer.CreateDefaultWorkspace(root, Bundle);
         var snapshot = workspace.Describe();
         Assert.Equal(2, snapshot.Result.Total);
+        var candidate = Assert.Single(workspace.Resolve("query", snapshot.SnapshotId).Result.Items, x => x.Id == "query");
+        var selected = Assert.Single(workspace.Check(snapshot.SnapshotId, id: candidate.Id).Result.Items);
+        Assert.True(selected.IsValid && selected.DomainValidationAvailable);
         var edge = Assert.Single(workspace.References("query", snapshot.SnapshotId).Result.References.Items);
         Assert.True(edge.IsContentMatch);
         Assert.False(edge.IsExactMatch);

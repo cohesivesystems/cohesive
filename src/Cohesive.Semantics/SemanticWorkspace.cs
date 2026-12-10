@@ -121,8 +121,7 @@ public sealed class SemanticWorkspace
     public WorkspaceResult<WorkspaceInspection> Inspect(string id, string expectedSnapshot, string pointer = "", int offset = 0, int limit = 20, int sourceOffset = 0, int sourceLimit = 20)
         => Read(RequireSnapshot(expectedSnapshot), snapshot =>
         {
-            var document = snapshot.Documents.FirstOrDefault(d => d.Reference.DefinitionId.Value == id)
-                ?? throw new KeyNotFoundException($"Unknown definition '{id}'. Use resolve first.");
+            var document = FindDocument(snapshot, id);
             var json = document.Json;
             var selected = Select(json, pointer);
             var fits = Encoding.UTF8.GetByteCount(selected.GetRawText()) <= MaximumInspectionBytes;
@@ -220,6 +219,8 @@ public sealed class SemanticWorkspace
     /// <param name="offset">Zero-based definition offset.</param>
     /// <param name="limit">Number of definitions from 1 through 100.</param>
     /// <param name="diagnosticOffset">Offset into each definition's diagnostics; each page contains at most 20 diagnostics.</param>
+    /// <param name="id">Optional exact definition identity. Pagination applies within the selected scope.</param>
+    /// <exception cref="KeyNotFoundException">The requested definition was not exported.</exception>
     /// <returns>Validation evidence; unchanged declared sources are required before treating it as current.</returns>
     /// <exception cref="ArgumentException">The expected snapshot is empty.</exception>
     /// <exception cref="UnauthorizedAccessException">The bundle cannot be accessed.</exception>
@@ -228,11 +229,13 @@ public sealed class SemanticWorkspace
     /// <exception cref="IOException">The bundle cannot be read.</exception>
     /// <exception cref="JsonException">The bundle is invalid.</exception>
     /// <exception cref="ArgumentOutOfRangeException">Pagination is invalid.</exception>
-    public WorkspaceResult<WorkspacePage<WorkspaceCheck>> Check(string expectedSnapshot, int offset = 0, int limit = 20, int diagnosticOffset = 0)
+    public WorkspaceResult<WorkspacePage<WorkspaceCheck>> Check(string expectedSnapshot, int offset = 0, int limit = 20, int diagnosticOffset = 0, string? id = null)
         => Read(RequireSnapshot(expectedSnapshot), snapshot =>
         {
             ValidatePage(diagnosticOffset, DiagnosticPageSize);
-            var documents = Page(snapshot.Documents, offset, limit);
+            var documents = id is null
+                ? Page(snapshot.Documents, offset, limit)
+                : Page<WorkspaceDocument>([FindDocument(snapshot, id)], offset, limit);
             var checks = ImmutableArray.CreateBuilder<WorkspaceCheck>(documents.Items.Length);
             foreach (var document in documents.Items)
             {
@@ -476,6 +479,10 @@ public sealed class SemanticWorkspace
         }
         return element;
     }
+
+    static WorkspaceDocument FindDocument(Snapshot snapshot, string id) =>
+        snapshot.Documents.FirstOrDefault(d => d.Reference.DefinitionId.Value == id)
+        ?? throw new KeyNotFoundException($"Unknown definition '{id}'. Use resolve first.");
 
     sealed record Snapshot(WorkspaceBundle Bundle, ImmutableArray<WorkspaceDocument> Documents,
         string InputRevision, string? Fingerprint);

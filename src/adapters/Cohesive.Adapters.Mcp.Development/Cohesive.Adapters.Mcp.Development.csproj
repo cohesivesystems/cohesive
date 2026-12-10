@@ -13,5 +13,8 @@
     <ProjectReference Include="../../Cohesive.Semantics/Cohesive.Semantics.csproj" />
     <ProjectReference Include="../../Cohesive.Processes/Cohesive.Processes.csproj" />
     <EmbeddedResource Include="AuthoringGuide.md" LogicalName="AuthoringGuide.md" />
+    <EmbeddedResource Include="../Cohesive.Adapters.Postgres/postgres-transactions.md" LogicalName="postgres-transactions.md" />
+    <EmbeddedResource Include="../../Cohesive.Transitions/machine-replay.md" LogicalName="machine-replay.md" />
+    <EmbeddedResource Include="../../Cohesive.Relations/query-export.md" LogicalName="query-export.md" />
   </ItemGroup>
 </Project>

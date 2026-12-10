@@ -1,5 +1,7 @@
 # Cohesive.Relations
 
+Discover all registered queries and export their semantic IDs are covered in [query-export.md](query-export.md) at the package root. With development MCP use `learn(topic="query-export")`.
+
 ## Instance composition
 
 `QueryModel` optionally groups instance-owned typed queries. Its `Queries` property exposes the same

@@ -1,5 +1,7 @@
 # Cohesive.Adapters.Postgres
 
+Atomic updates across entities, PrepareTransition, InTransactionAsync, ApplyAsync and rollback are covered in [postgres-transactions.md](postgres-transactions.md) at the package root. With development MCP use `learn(topic="postgres-transactions")`.
+
 ## Instance composition
 
 `PostgresPersistenceBindings.Define(databaseId, configure)` accepts inline or extracted configuration through the existing native builder and freezes the result. `bindings.Entity(entity, mapping => mapping.Table(...).Identity(...).Partition(...))` removes the need for a parallel mapping-property catalog. `Mapping(entity)` exposes a declared immutable mapping and rejects a foreign entity authority. Runtime `Bind` still attaches a caller-owned Npgsql data source and shares the frozen mappings.

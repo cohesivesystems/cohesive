@@ -63,6 +63,9 @@ Client configuration syntax varies; the command and arguments above are the port
 
 ## Agent loop
 
+Use `check` with an optional exact `id` from `resolve` to validate only that definition. An unknown ID fails explicitly. Omit it for a full paged check. A scoped check says nothing about the rest of the workspace.
+Named topics use the installed server version even when a host overrides the default guide.
+
 1. Call `learn` with `{}` for versioned host guidance. It also works before an export exists.
 2. Call `workspace` and retain `snapshotId`. Check `changedInputs` and `limitations`.
 3. Call `resolve(query: "cancel", expectedSnapshot)` to find the owning definition.
@@ -93,13 +96,13 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 
 | Tool | Required arguments | Result / use |
 | --- | --- | --- |
-| `learn` | none | Versioned host guidance; no bundle required. |
+| `learn` | optional `topic` | Omit for host guidance. Use `postgres-transactions`, `machine-replay` or `query-export` for the server SDK’s packaged examples. |
 | `workspace` | none | Scope, current snapshot, declared-input freshness and subjects. |
 | `resolve` | `query`, `expectedSnapshot` | Matching identities; resolve ambiguity before inspecting. |
 | `inspect` | `id`, `expectedSnapshot` | Selected JSON, child pointers and source attribution; `pointer` defaults to the root. |
 | `references` | `id`, `expectedSnapshot` | Direct consumers with reference evidence and incomplete coverage. |
 | `impact` | `id`, `expectedSnapshot` | Bounded transitive consumers; optional `maxDepth` and `limit`. |
-| `check` | `expectedSnapshot` | Integrity and available domain validation; inspect `domainValidationAvailable` and diagnostics. |
+| `check` | `expectedSnapshot`, optional `id` | Integrity and available domain validation; inspect `domainValidationAvailable` and diagnostics. |
 | `compare` | `baselineSnapshot`, `expectedSnapshot` | Added, removed and changed document fingerprints. |
 | `compatibility` | `id`, `baselineSnapshot`, `expectedSnapshot` | Directional API wire findings; optional `direction`. |
 
