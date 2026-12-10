@@ -20,6 +20,53 @@ public sealed class PostgresGroupedAllTests
                 .Column(r => r.Rank, new(ordering: PostgresRelationQueryOrderingCapability.Exact))
                 .Column(r => r.Ready, column: "can_ship"), schema));
 
+    sealed record Confirmation(int Id,DateTimeOffset EffectiveAt);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ExactTimestampRowsDistinguishRepeatedCivilTimeAndRejectInfinity()
+    {
+        var q=RelationQuery.Expression();
+        var rows=q.Source<Confirmation>().OrderBy(r=>r.Id).AsOrdered().BuildArrayQuery(new("events"),new("Events"));
+        await using var source=NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema="confirmations_"+Guid.NewGuid().ToString("N");
+        await using var create=source.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.confirmations(id integer PRIMARY KEY,effective_at timestamptz NOT NULL CONSTRAINT finite_time CHECK (isfinite(effective_at)));
+            INSERT INTO {schema}.confirmations VALUES(1,'2026-11-01 01:30:00.123456-07'),(2,'2026-11-01 01:30:00.123456-08');
+            """);
+        await create.ExecuteNonQueryAsync();
+        try
+        {
+            var mappings=PostgresPersistenceBindings.Define(new("test"),db=>db.ReadTable<Confirmation>("confirmations",
+                t=>t.Identity(x=>x.Id,new(ordering:PostgresRelationQueryOrderingCapability.Exact |
+                    PostgresRelationQueryOrderingCapability.StableUnique))
+                    .Column(x=>x.EffectiveAt,new(temporalDomain:new("finite_time","confirmations DDL"))),schema));
+            var store=mappings.Bind(source,"test");
+            Assert.Throws<NotSupportedException>(()=>store.Query(rows,4,100));
+            var reader=store.Query(rows,4,100,PostgresNpgsqlTemporalSemantics.InfinityConversionsDisabledBeforeInitialization);
+            var result=await reader.ReadAsync();
+            Assert.Equal([DateTimeOffset.Parse("2026-11-01T08:30:00.123456Z"),DateTimeOffset.Parse("2026-11-01T09:30:00.123456Z")],
+                result.Select(x=>x.EffectiveAt));
+            await store.InTransactionAsync(System.Data.IsolationLevel.RepeatableRead, async tx =>
+            {
+                var before = await reader.ReadAsync(tx, default);
+                await using var advance=source.CreateCommand($"UPDATE {schema}.confirmations SET effective_at = effective_at + interval '1 hour' WHERE id=1");
+                await advance.ExecuteNonQueryAsync();
+                Assert.Equal(before,await reader.ReadAsync(tx,default));
+                return true;
+            });
+            Assert.Equal(result[0].EffectiveAt.AddHours(1),(await reader.ReadAsync())[0].EffectiveAt);
+            await using var invalid=source.CreateCommand($"ALTER TABLE {schema}.confirmations DROP CONSTRAINT finite_time; INSERT INTO {schema}.confirmations VALUES(3,'infinity')");
+            await invalid.ExecuteNonQueryAsync();
+            await Assert.ThrowsAsync<InvalidCastException>(()=>reader.ReadAsync());
+        }
+        finally
+        {
+            await using var cleanup=source.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
     [Fact]
     public void RejectsUnsupportedGroupingFunctionsAndMissingSourceMappings()
     {

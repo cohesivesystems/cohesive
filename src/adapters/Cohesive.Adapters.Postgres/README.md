@@ -629,3 +629,9 @@ The host supplies authorization, the partition and any application-level replay 
 The scope belongs to one registration and expires when the callback returns.
 This realization is for existing state-authoritative entities without configured
 history, receipt or outbox attachments, and admits no emitted interactions.
+
+Typed row queries can read finite dates and instants using the same temporal domain evidence as a source reader.
+When the host has disabled Npgsql infinity conversions at process startup, pass
+`PostgresNpgsqlTemporalSemantics.InfinityConversionsDisabledBeforeInitialization` to `Query`.
+Temporal values remain opt-in. Use `InTransactionAsync(IsolationLevel.RepeatableRead, ...)` to read
+several prepared relations at a single PostgreSQL snapshot, including during concurrent writer commits.
