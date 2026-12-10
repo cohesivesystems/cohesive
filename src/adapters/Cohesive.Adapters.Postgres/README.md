@@ -622,6 +622,8 @@ projected state with the original concurrency fence. A missing row returns null.
 A rejected decision preserves its observation version. A typed query can use
 `query.ReadAsync(tx, input)` to see preceding changes on that connection.
 
+An application with an existing Npgsql transaction can call `query.ReadAsync(transaction, input)` to share a snapshot with its own SQL. The application supplies the mapped database connection and owns commit or rollback.
+
 All calls in the callback run sequentially. A successful callback requests commit,
 and an exception rolls back the entire unit. A rejected domain decision is a value,
 so throw if it must undo earlier changes. Results inside the callback are provisional.
