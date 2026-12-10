@@ -566,7 +566,7 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         }
     }
 
-    static object ToPostgresValue(
+    internal static object ToPostgresValue(
         ObservationValue value,
         PostgresEntityRepositoryFieldBinding binding)
     {
