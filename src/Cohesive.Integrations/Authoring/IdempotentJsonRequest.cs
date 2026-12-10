@@ -30,21 +30,12 @@ public sealed class IdempotentJsonRequest<TInput,TResult>
     {
         Definition = definition;
         this.client = client;
-        this.submissionPath = RelativePath(submissionPath);
-        this.lookupPrefix = RelativePath(lookupPrefix).TrimEnd('/') + "/";
+        this.submissionPath = ProviderJsonPath.RequireRelative(submissionPath);
+        this.lookupPrefix = ProviderJsonPath.RequireRelative(lookupPrefix).TrimEnd('/') + "/";
         this.json = json;
         this.readSuccess = readSuccess;
         this.terminalStatus = terminalStatus;
         this.readFailure = readFailure;
-    }
-
-    static string RelativePath(string path)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        if (!Uri.TryCreate(path, UriKind.Relative, out _) || path.StartsWith("//",StringComparison.Ordinal) ||
-            path.Contains('\\') || path.IndexOfAny(['?','#']) >= 0)
-            throw new ArgumentException("Declare a relative HTTP path without query or fragment.",nameof(path));
-        return path;
     }
 
     /// <summary>Read an existing receipt or submit exactly one request with the supplied durable identity.</summary>
@@ -84,4 +75,16 @@ public abstract record ProviderDecision<TResult,TFailure>
     public sealed record Accepted(TResult Receipt) : ProviderDecision<TResult,TFailure>;
     /// <summary>The provider retained the declared unsuccessful outcome.</summary>
     public sealed record Rejected(TFailure Reason) : ProviderDecision<TResult,TFailure>;
+}
+
+internal static class ProviderJsonPath
+{
+    internal static string RequireRelative(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        if (!Uri.TryCreate(path, UriKind.Relative, out _) || path.StartsWith("//",StringComparison.Ordinal) ||
+            path.Contains('\\') || path.IndexOfAny(['?','#']) >= 0)
+            throw new ArgumentException("Declare a relative HTTP path without query or fragment.",nameof(path));
+        return path;
+    }
 }

@@ -132,6 +132,20 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
         return this;
     }
 
+    /// <summary>Bind a side-effect-free JSON computation. Repeating the same immutable input must reproduce its original outcome.</summary>
+    /// <remarks>The caller must pin all external model or dataset versions in the input or binding.
+    /// A repeatable computation reconciles a lost reply by recomputation. This binding is unsuitable for commands
+    /// that acquire resources, change external state or return time-dependent outcomes.</remarks>
+    public RepeatableJsonQuery<TInput,TResult> BindRepeatableJsonQuery(HttpClient client, string path,
+        JsonSerializerOptions? json = null)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        if (client.BaseAddress is null) throw new ArgumentException("Supply the provider base address.", nameof(client));
+        var binding = new RepeatableJsonQuery<TInput,TResult>(Lower().Request, client, path, json);
+        Owner.Freeze();
+        return binding;
+    }
+
     /// <summary>Realize the declared stable-identity recovery policy with a JSON submit endpoint and keyed lookup.</summary>
     public IdempotentJsonRequest<TInput,TResult> BindIdempotentJson(HttpClient client, string submitPath,
         string lookupPrefix, System.Text.Json.JsonSerializerOptions? json = null)

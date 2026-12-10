@@ -882,3 +882,9 @@ A provider can also retain a terminal business failure. Declare its payload with
 Either submit or lookup can return the declared failure. Pattern matching the resulting
 `ProviderDecision<Receipt, Decline>` gives the application the typed receipt or reason.
 Other HTTP errors and unreadable outcomes propagate for reconciliation.
+
+For a deterministic external computation such as inference on an immutable feature snapshot with a pinned model,
+`request.BindRepeatableJsonQuery(client, "predict")` binds the declared Request to a single JSON POST.
+Recompute with the same input to reconcile an ambiguous reply. The provider must have no externally visible
+business side effects from duplicate calls. The application owns revision selection, concurrent calls, stale-result
+suppression and local result retention. A non-200 response or invalid JSON cannot become a successful score.
