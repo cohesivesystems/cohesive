@@ -97,7 +97,7 @@ public sealed class TransitionProbeTests
             var shorthand = probe.Execute(c.State, new("case"));
             Assert.Equal(run.State, shorthand.State);
             Assert.Equal(run.Outcome, shorthand.Outcome);
-            Assert.Equal(run.Decision.Kind, shorthand.Decision.Kind);
+            Assert.Equivalent(run.Decision, shorthand.Decision, strict: true);
             Assert.Equal(c.State.Available == 1 && !c.State.Quarantined, run.Decision.IsAccepted);
         }
         Assert.Throws<InvalidOperationException>(() => probe.GenerateCases(template, new() { MaxCases = 3 }));
@@ -178,7 +178,7 @@ public sealed class TransitionProbeTests
 
         var probe = TransitionAssurance.Prepare(transition);
         var observed = probe.Execute(before, new("case"));
-        Assert.Equal(result.Decision.Kind, observed.Decision.Kind);
+        Assert.Equivalent(result.Decision, observed.Decision, strict: true);
         Assert.Equal(result.State, observed.State);
         Assert.Equal(result.Outcome, observed.Outcome);
     }
