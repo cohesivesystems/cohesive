@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using Cohesive.Execution;
 using Cohesive.Model;
+using Cohesive.Prelude;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Transitions.Compilation;
 using Cohesive.Transitions.Execution;
@@ -62,6 +63,15 @@ public sealed class TransitionInputGenerationException : NotSupportedException
 
 public static partial class TransitionAssurance
 {
+    /// <summary>Executes a parameterless command with the caller's invocation identity.</summary>
+    public static OfflineTransitionResult<TEntity, TOutcome> Execute<TEntity, TOutcome>(
+        this TransitionProbe<TEntity, Unit, TOutcome> probe, TEntity before, ActivationId invocation)
+        where TEntity : notnull
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        return probe.Execute(before, default, invocation);
+    }
+
     /// <summary>Compiles once for typed, offline probing of an existing entity transition.</summary>
     /// <param name="transition">Canonical production transition to reuse without rewriting its rules.</param>
     /// <returns>A reusable, non-committing typed runner and boundary-input proposer.</returns>
