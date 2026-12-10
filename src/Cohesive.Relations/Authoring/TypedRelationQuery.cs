@@ -15,10 +15,16 @@ public sealed class RelationQuery<TInput, TResult>
 {
     readonly Func<ImmutableArray<ObservationValue>, TResult> project;
 
+    readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
+    readonly Lazy<RelationQueryCompilationResult> localCompilation;
+
     internal RelationQuery(RelationQueryCompilationRequest request, QueryParameterId? parameter,
-        Func<ImmutableArray<ObservationValue>, TResult> project, bool isDirectRowArray = false)
+        Func<ImmutableArray<ObservationValue>, TResult> project, bool isDirectRowArray = false,
+        ImmutableDictionary<Type, QualifiedShapeId>? sourceTypes = null)
     {
+        this.sourceTypes = sourceTypes ?? ImmutableDictionary<Type, QualifiedShapeId>.Empty;
         CompilationRequest = request;
+        localCompilation = new(() => RelationQueryStaticCompiler.Compile(request));
         InvocationParameter = parameter;
         this.project = project;
         IsDirectRowArray = isDirectRowArray;
@@ -39,6 +45,28 @@ public sealed class RelationQuery<TInput, TResult>
     public IReadOnlyDictionary<QueryParameterId, ObservationValue> BindParameters(TInput input) =>
         InvocationParameter is { } parameter ? new Dictionary<QueryParameterId, ObservationValue>
             { [parameter] = ObservationValue.FromObject(input) } : ImmutableDictionary<QueryParameterId, ObservationValue>.Empty;
+
+    /// <summary>Evaluate a typed query over complete, bounded source collections with unique string identities.</summary>
+    public TResult EvaluateInMemory(TInput input, Action<RelationQueryInMemorySources> configure,
+        int maximumRows, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRows);
+        cancellationToken.ThrowIfCancellationRequested();
+        var compilation = localCompilation.Value;
+        if (compilation.Plan is not { } plan)
+            throw new InvalidOperationException(string.Join(", ", compilation.Diagnostics.Select(d => d.Message)));
+        var sources = new RelationQueryInMemorySources(plan, sourceTypes, maximumRows);
+        configure(sources);
+        var invocation = new RelationQueryEvaluationBuilder(CompilationRequest, new(Guid.NewGuid().ToString("N")));
+        foreach (var (id, value) in BindParameters(input))
+            invocation.Set(id, value);
+        var evidence = sources.Snapshot(invocation.Build(), cancellationToken);
+        var result = RelationQueryInMemoryInterpreter.Default.Execute(new(plan, evidence), cancellationToken);
+        if (result.Status != RelationQueryExecutionStatus.Succeeded)
+            throw new InvalidOperationException($"Local query {result.Status}: " + string.Join(", ", result.Diagnostics.Select(d => d.Message)));
+        return AssembleComplete(result, maximumRows, long.MaxValue);
+    }
 
     /// <summary>Projects complete canonical rows into the declared local result.</summary>
     /// <param name="rows">Complete rows from this query; adapters retain missing-field semantics until this boundary.</param>
@@ -62,7 +90,14 @@ public sealed class RelationQuery<TInput, TResult>
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBytes);
         if (!ReferenceEquals(outcome.Evaluation.Compilation, CompilationRequest))
             throw new ArgumentException("The outcome must belong to this exact query compilation request.", nameof(outcome));
-        if (!outcome.IsSuccessful || outcome.Result is not { QueryResults.Length: 1 } result
+        if (!outcome.IsSuccessful || outcome.Result is not { } result)
+            throw new InvalidOperationException("Typed projection requires a successful query outcome.");
+        return AssembleComplete(result, maximumRows, maximumBytes);
+    }
+
+    TResult AssembleComplete(RelationQueryExecutionResult result, int maximumRows, long maximumBytes)
+    {
+        if (result.QueryResults.Length != 1
             || result.QueryResults[0].State != RelationQueryExecutionOutputState.Complete
             || result.QueryResults[0].Rows.Any(row => !row.IsComplete))
             throw new InvalidOperationException("Typed projection requires a complete, unsuppressed query outcome.");
@@ -107,6 +142,9 @@ public sealed class RelationQuery<TInput, TResult>
 
 public sealed partial class RelationQueryExpressionAuthoring
 {
+    internal ImmutableDictionary<Type, QualifiedShapeId> SnapshotQueryTypes() =>
+        clrPaths.ToImmutableDictionary(entry => entry.Key, entry => entry.Value.Id);
+
     /// <summary>Captures a row query with a typed input and public result, without compiling or choosing a backend.</summary>
     /// <typeparam name="TNode">Canonical output node.</typeparam>
     /// <typeparam name="TRow">Inferred flat row projection type; may be anonymous.</typeparam>
@@ -171,7 +209,7 @@ public sealed partial class RelationQueryExpressionAuthoring
             for (var index = 0; index < typed.Length; index++)
                 typed[index] = materialize(values[index])!;
             return result(typed);
-        }, isDirectRowArray);
+        }, isDirectRowArray, SnapshotQueryTypes());
     }
 
     /// <summary>Filters a focused typed branch, retaining its binding for subsequent traversal or projection.</summary>

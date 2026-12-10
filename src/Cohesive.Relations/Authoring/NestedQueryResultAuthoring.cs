@@ -230,7 +230,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
             if (!ObservationValidator.TryValidateAgainstShape(result, shape.Document.Graph.GetShape(shape.Id.ShapeId), out _, shape.Document.Graph))
                 throw new InvalidOperationException("Nested result violates its declared output shape.");
             return materialize(result);
-        });
+        }, sourceTypes: author.SnapshotQueryTypes());
     }
 
     /// <summary>Declares one parameter-free rooted relation, retaining the same portable nested-result mappings.</summary>
