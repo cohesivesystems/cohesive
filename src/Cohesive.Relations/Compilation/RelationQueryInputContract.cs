@@ -188,6 +188,13 @@ public sealed record RelationQueryTraversalInputContract
     /// <summary>Maximum number of result observations yielded for each source observation.</summary>
     public RelationshipTraversalCardinality Cardinality => Input.Cardinality;
 
+    // Only a nullable forward reference on an optional left edge can prove absence
+    // without a read. Missing, unreadable and non-nullable fields remain gaps.
+    internal bool AcceptsNullReference(RelationQueryFieldInput? reference) =>
+        Input.Direction == RelationshipTraversalDirection.Forward && JoinKind == JoinKind.Left
+        && Requirement == QueryInputRequirement.Optional && Cardinality == RelationshipTraversalCardinality.AtMostOne
+        && reference?.ValueContract?.Nullability == FieldNullability.Nullable;
+
     /// <summary>Selected fields required from related observations.</summary>
     public ImmutableArray<RelationQueryFieldInputContract> Fields { get; }
 

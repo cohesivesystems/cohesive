@@ -306,6 +306,46 @@ public sealed class RelationRequirementGapAnalysisTests
     }
 
     [Fact]
+    public void Analyze_RepeatedTraversalGapsKeepSeparateOwnersAndReferences()
+    {
+        var plan = Compile();
+        var inputs = Inputs.For(plan);
+        var a = LoadOccurrence("load-a");
+        var b = LoadOccurrence("load-b");
+        var customer = CustomerOccurrence("customer-c");
+        var c = LoadOccurrence("load-c");
+        var result = RelationRequirementGapAnalyzer.Analyze(plan, Evidence(plan,
+            sources: [ProvidedSource(inputs, c, b, a)],
+            fields:
+            [
+                ValueField(inputs.LoadId, a, "load-a"),
+                ValueField(inputs.LoadId, b, "load-b"),
+                ValueField(inputs.LoadId, c, "load-c"),
+                ValueField(inputs.CustomerReference, a, "customer-a"),
+                ValueField(inputs.CustomerReference, b, "customer-b"),
+                ValueField(inputs.CustomerReference, c, "customer-c"),
+                ValueField(inputs.CustomerName, customer, "Acme")
+            ],
+            traversals:
+            [
+                CompletedTraversal(inputs, b, []),
+                CompletedTraversal(inputs, c, [customer]),
+                CompletedTraversal(inputs, a, [])
+            ]));
+
+        Assert.True(result.IsEvidenceValid);
+        Assert.Equal(2, result.Gaps.Length);
+        Assert.NotEqual(result.Gaps[0].Id, result.Gaps[1].Id);
+        foreach (var (owner, reference) in new[] { (a, "customer-a"), (b, "customer-b") })
+        {
+            var gap = Assert.Single(result.Gaps, item => item.Occurrence == owner);
+            Assert.Equal(RelationRequirementGapCause.RelatedObservationNotFound, gap.Cause);
+            Assert.Equal(ObservationValue.FromString(reference), gap.RelationshipContext?.ReferenceValue);
+            Assert.Contains(result.Decisions, decision => decision.Gap == gap.Id);
+        }
+    }
+
+    [Fact]
     public void Analyze_CompletedForwardTraversalRejectsResultThatDoesNotMatchScalarReference()
     {
         var plan = Compile();

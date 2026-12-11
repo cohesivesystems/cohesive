@@ -53,7 +53,7 @@ public sealed class RelationDtoMapping<TOutput> where TOutput : notnull
     /// <exception cref="InvalidOperationException">A binding is missing, repeated, lacks a default identity, or requires unsupported placement.</exception>
     /// <exception cref="NotSupportedException">A row cannot be represented as observation data.</exception>
     /// <remarks>Collections are matched by row type. Uses the sole string identity field on each input shape,
-    /// including the root, or a string field named Id when the shape declares no identity.
+    /// including the root, or an unambiguous string field named Id or id when the shape declares no identity.
     /// Use the configuration overload for custom keys or a different number of collections.</remarks>
     public IRelationQueryEvaluator CreateInMemoryEvaluator<TFirst, TSecond>(
         IEnumerable<TFirst> first, IEnumerable<TSecond> second,
@@ -72,18 +72,17 @@ public sealed class RelationDtoMapping<TOutput> where TOutput : notnull
     /// <exception cref="ArgumentNullException">The configuration callback is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The row limit is not positive.</exception>
     /// <exception cref="ArgumentException">A configured source or its rows violate their contract.</exception>
-    /// <exception cref="InvalidOperationException">A binding is missing, placement is invalid, or the plan requires relationship lookup.</exception>
+    /// <exception cref="InvalidOperationException">A binding is missing, placement is invalid, or a traversal requires unsupported placement.</exception>
     /// <remarks>The callback runs during preparation. Roots are supplied per invocation. By default the evaluator
-    /// uses the root shape's sole string identity field, or its string field named Id when no identity is declared.
-    /// Use explicit placement for relationship lookup or multiple acquired inputs sharing a shape.</remarks>
+    /// uses the root shape's sole string identity field, or its unambiguous string field named Id or id when no identity is declared.
+    /// Forward lookups use observation identities. Inverse lookups index scalar string references.
+    /// Use explicit placement for multiple acquired inputs sharing a shape.</remarks>
     public IRelationQueryEvaluator CreateInMemoryEvaluator(Action<RelationQueryInMemorySources> configure,
         int maximumRows = (int)RelationQueryEvaluator.DefaultMaximumRootRows)
     {
         ArgumentNullException.ThrowIfNull(configure);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRows);
         var plan = Compilation.Plan!;
-        if (!plan.InputContract.Traversals.IsDefaultOrEmpty)
-            throw new InvalidOperationException("In-memory collection bindings support source-set enumeration. Relationship traversal requires explicit lookup placement.");
         var sources = new RelationQueryInMemorySources(plan, sourceTypes, maximumRows);
         configure(sources);
         return sources.Build(CompilationRequest);

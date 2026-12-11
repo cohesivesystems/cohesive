@@ -219,7 +219,8 @@ sealed class RelationQueryEvidenceIndex
     readonly CompiledRelationQueryPlan plan;
     readonly IReadOnlyDictionary<RelationQueryInputId, RelationQueryRequirementInput> inputs;
     readonly IReadOnlyDictionary<RelationQueryInputId, RelationQuerySourceEvidence> sources;
-    readonly IReadOnlyDictionary<(RelationQueryInputId Input, RelationQueryOccurrenceId Owner), RelationQueryFieldEvidence> fields;
+    readonly IReadOnlyDictionary<(RelationQueryInputId Input, RelationQueryOccurrenceId Owner), RelationQueryFieldEvidence>? fields;
+    readonly Dictionary<RelationQueryInputId, Dictionary<RelationQueryOccurrenceId, RelationQueryFieldEvidence>>? validatedFields;
     readonly IReadOnlyDictionary<(RelationQueryInputId Input, RelationQueryOccurrenceId From), RelationQueryTraversalEvidence> traversals;
     readonly IReadOnlyDictionary<RelationQueryInputId, RelationQueryParameterEvidence> parameters;
     readonly IReadOnlyDictionary<QueryParameterId, RelationQueryParameterInput> parameterInputs;
@@ -227,6 +228,26 @@ sealed class RelationQueryEvidenceIndex
         (ValueBindingId Binding, QualifiedShapeId Shape),
         (ImmutableArray<RelationQueryFieldInput> Inputs, ImmutableArray<string> TopLevelNames)> bindingFields;
     readonly IReadOnlyDictionary<RelationQueryOccurrenceId, RelationQueryObservationOccurrence> occurrences;
+
+    internal RelationQueryEvidenceIndex(CompiledRelationQueryPlan plan, RelationQueryRuntimeEvidence evidence,
+        Dictionary<RelationQueryInputId, RelationQuerySourceEvidence> sources,
+        Dictionary<RelationQueryInputId, Dictionary<RelationQueryOccurrenceId, RelationQueryFieldEvidence>> validatedFields,
+        Dictionary<(RelationQueryInputId, RelationQueryOccurrenceId), RelationQueryTraversalEvidence> traversals,
+        Dictionary<RelationQueryInputId, RelationQueryParameterEvidence> parameters,
+        Dictionary<RelationQueryOccurrenceId, RelationQueryObservationOccurrence> occurrences)
+    {
+        this.plan = plan;
+        this.evidence = evidence;
+        var planIndex = RelationQueryCompiledPlanIndex.For(plan);
+        inputs = planIndex.Inputs;
+        bindingFields = planIndex.BindingFields;
+        parameterInputs = planIndex.ParameterInputs;
+        this.sources = sources;
+        this.validatedFields = validatedFields;
+        this.traversals = traversals;
+        this.parameters = parameters;
+        this.occurrences = new ReadOnlyDictionary<RelationQueryOccurrenceId, RelationQueryObservationOccurrence>(occurrences);
+    }
 
     /// <summary>Builds an index for runtime evidence already validated against the compiled plan.</summary>
     public RelationQueryEvidenceIndex(
@@ -416,7 +437,9 @@ sealed class RelationQueryEvidenceIndex
         RelationQueryInputId input,
         RelationQueryOccurrenceId owner)
     {
-        fields.TryGetValue((input, owner), out var field);
+        var field = validatedFields is null
+            ? fields!.GetValueOrDefault((input, owner))
+            : validatedFields.GetValueOrDefault(input)?.GetValueOrDefault(owner);
         return RelationQueryMaterializedValue.FromField(field);
     }
 
