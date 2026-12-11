@@ -580,3 +580,15 @@ Application registration cannot overlap explicit registration. Initial applicati
 or preparation failure is retained without automatic retry. Schema writes already completed by
 a provider are not rolled back across stores. Disposal releases process lifetimes; native clients
 remain DI-owned. Starting without mapping all registered bindings fails host admission.
+
+### Shared entity command responses
+
+```csharp
+var orders = bindings.Group("/orders/{id}", state => TypedResults.Ok(new OrderSummary(state.Id, state.Status)),
+    code => TypedResults.Conflict(new ErrorResponse(code)));
+orders.Command("Pack", "pack", transitions.Pack, "OrderNotPackable");
+orders.Command("Submit", "submit", transitions.Submit, outcome => ConflictCode(outcome));
+```
+
+Use `group.Transition(...)` for an individual input binding or a different success or rejection projection.
+Both forms use the ordinary transition declarations, preparation, route filters and repository concurrency handling.
