@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.IR;
@@ -24,6 +26,55 @@ public sealed class ServiceEphemeralProcessTests
 {
     static readonly ExecutionProvenance Provenance = new(new("tests"), new("tests/services/ephemeral"), DocumentOrigin.Generated);
     static readonly ValueContract Text = new(new ScalarTypeRef(ScalarTypeKind.String));
+
+    [JsonConverter(typeof(JsonStringEnumConverter<Status>))]
+    public enum Status { Submitted, Cancelled }
+    public sealed record Response(Status Status);
+
+    [Fact]
+    public async Task Typed_execution_preserves_wire_output_repeated_identity_and_denial_evidence()
+    {
+        var process = ProcessAuthoring.Create<Response, Response>(
+            new(new("enum-echo"), new("1"), new("return"), ProcessRecoveryPolicy.ContinueAttempt, Provenance),
+            builder => builder.Return(new("return"), builder.Input.Value));
+        var hosted = Service.Define(new("notes"), new("1"), Provenance)
+            .Require(new("notes.read")).Operation("echo").Run(process, _ => { })
+            .Build("notes", TimeSpan.FromSeconds(2), new IdentityServiceInvocationAuthorization("tenant", new("Tenant")));
+        var identity = new ProcessContinuationIdentity(new("instance/echo"), new("attempt/1"));
+        var input = new Response(Status.Cancelled);
+        var raw = await hosted.Runtime.ExecuteProcessAsync(Context(), "echo", identity, ObservationValue.FromObject(input));
+        var payload = Assert.IsType<ObservationValue>(raw.Outcome!.Decision.State.Terminal.Detail!.Value!.Value);
+        Assert.Equal("Cancelled", payload.GetProperty("Status").GetRequiredString());
+        Assert.Throws<JsonException>(() => raw.Outcome.Decision.State.Terminal.RequireOutput<int>());
+        var typed = await hosted.ExecuteAsync(Context(), identity, input);
+        Assert.Equal(raw.Kind, typed.Response.Kind);
+        Assert.Equal(raw.Outcome.Decision.State.Terminal.Detail, typed.Response.Outcome!.Decision.State.Terminal.Detail);
+        Assert.Equal(input, typed.RequireResult());
+        Assert.Equal(input, (await hosted.ExecuteAsync(Context(), identity, input)).RequireResult());
+        var denied = await hosted.ExecuteAsync(OperationContext.Create(), identity, input);
+        Assert.Equal(ApiResultKind.Forbidden, denied.Response.Kind);
+        Assert.NotEmpty(denied.Response.Diagnostics);
+        Assert.Throws<InvalidOperationException>(() => denied.RequireResult());
+        using var source = new CancellationTokenSource();
+        source.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await hosted.ExecuteAsync(Context().WithCancellationToken(source.Token), identity, input));
+    }
+
+    [Fact]
+    public void Missing_nonterminal_cancelled_and_incompatible_results_never_become_default_success()
+    {
+        var now = DateTimeOffset.UtcNow;
+        Assert.Throws<InvalidOperationException>(() => ExecutionTerminalOutcome.None.RequireOutput<int>());
+        Assert.Throws<OperationCanceledException>(() => new ExecutionTerminalOutcome(ExecutionTerminalOutcomeKind.Cancelled, now).RequireOutput<int>());
+        Assert.Throws<InvalidOperationException>(() => new ExecutionTerminalOutcome(ExecutionTerminalOutcomeKind.Completed, now).RequireOutput<int>());
+        Assert.Throws<InvalidOperationException>(() => new ExecutionTerminalOutcome(ExecutionTerminalOutcomeKind.Completed, now,
+            ExecutionStatusValue.Redacted(Text)).RequireOutput<string>());
+        var malformed = new ExecutionTerminalOutcome(ExecutionTerminalOutcomeKind.Completed, now,
+            ExecutionStatusValue.Disclose(PortableValue.Concrete(Text, ObservationValue.FromString("unexpected"))));
+        Assert.Throws<JsonException>(() => malformed.RequireOutput<Response>());
+        Assert.Throws<JsonException>(() => malformed.RequireOutput<Status>());
+    }
 
     [Fact]
     public async Task Prepared_typed_host_maps_its_exact_process_and_operation()

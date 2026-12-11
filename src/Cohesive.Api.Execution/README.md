@@ -505,3 +505,21 @@ not capability or identity evidence (`ElasticMaterializationReadBinding.BackendN
 entity transitions, using the existing authorization policy and canonical Transition interpreter without writes.
 See [transition discovery](Services/TRANSITION_DISCOVERY.md) for capability grants, visibility policy, input
 requirements, result semantics and execution rechecks.
+
+## Typed hosted execution
+
+Pass the same repositories to `declaration.Bind(process, orders, inventory, reservations)` or
+`declaration.PrepareProcess(process, orders, inventory, reservations)`. Both match exact observation
+contracts and reject duplicate or missing authorities during setup. Use the resolver overload for
+additional interaction contracts or native queries.
+
+```csharp
+var execution = await hosted.ExecuteAsync(context, new(new(operationId), new("attempt/1")), input);
+var result = execution.RequireResult();
+```
+
+The host supplies the declared operation. The caller supplies the instance and attempt. Inspect
+`execution.Response` for the original service kind, diagnostics, trace and decision before requiring
+success. Cancellation propagates. A missing, redacted or nonterminal result raises an invalid operation
+error. Incompatible JSON raises a decoding error. Record constructor requirements and enum converters
+apply. Reusing an identity does not itself make ephemeral side effects durable.
