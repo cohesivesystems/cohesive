@@ -87,7 +87,8 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
                 return null;
 
             var factory = propertyType == typeof(string) ? nameof(FromString)
-                : propertyType == typeof(decimal) ? nameof(FromDecimal) : null;
+                : propertyType == typeof(decimal) ? nameof(FromDecimal)
+                : propertyType == typeof(int) ? nameof(FromInt64) : null;
             if (factory is null)
                 return null;
 
@@ -95,7 +96,8 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
             var get = Expression.TryCatch(Expression.Property(instance, property.Property),
                 Expression.Catch(exception, Expression.Throw(Expression.New(wrapper, exception), propertyType)));
             steps.Add(Expression.Assign(Expression.ArrayAccess(values, Expression.Add(offset, Expression.Constant(ordinal))),
-                Expression.Call(typeof(ObservationValue), factory, Type.EmptyTypes, get)));
+                Expression.Call(typeof(ObservationValue), factory, Type.EmptyTypes,
+                    propertyType == typeof(int) ? Expression.Convert(get, typeof(long)) : get)));
         }
         return Expression.Lambda<ScalarProjection>(Expression.Block(typeof(void), steps), source, values, offset).Compile();
     }
