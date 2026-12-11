@@ -253,6 +253,15 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         string? assignmentSourceReference = null)
     {
         ArgumentNullException.ThrowIfNull(target);
+        return Value(owner.ResolveSelectorPath(target), typeof(TTarget), operation, value, valueBindings,
+            filter, filterBindings, assignmentSourceReference);
+    }
+
+    internal RelationQueryExpressionAggregateBuilder<TResult> Value(
+        FieldPath target, Type targetType, AggregateOperator operation, LambdaExpression value,
+        IReadOnlyList<RelationQueryExpressionValueBinding> valueBindings, LambdaExpression? filter = null,
+        IReadOnlyList<RelationQueryExpressionValueBinding>? filterBindings = null, string? assignmentSourceReference = null)
+    {
         if (!Enum.IsDefined(operation))
         {
             throw new ArgumentOutOfRangeException(nameof(operation), operation, "Unsupported aggregate operation.");
@@ -264,7 +273,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         }
 
         ArgumentNullException.ThrowIfNull(value);
-        ValidateValueAggregateTypes<TTarget>(operation, value.ReturnType, nameof(value));
+        ValidateValueAggregateTypes(operation, targetType, value.ReturnType, nameof(value));
         if ((filter is null) != (filterBindings is null))
         {
             throw new ArgumentException("A filter and its binding list must be supplied together.", nameof(filterBindings));
@@ -289,7 +298,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         }
 
         aggregates.Add(new(
-            owner.ResolveSelectorPath(target),
+            target,
             operation,
             loweredValue.Value,
             loweredFilter?.Value,
@@ -309,12 +318,12 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         }
     }
 
-    static void ValidateValueAggregateTypes<TTarget>(
+    static void ValidateValueAggregateTypes(
         AggregateOperator operation,
+        Type targetType,
         Type valueType,
         string parameterName)
     {
-        var targetType = typeof(TTarget);
         var valid = operation switch
         {
             AggregateOperator.Sum =>

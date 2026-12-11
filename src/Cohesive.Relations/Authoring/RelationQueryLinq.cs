@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Linq.Expressions;
+using System.Reflection;
 using Cohesive.Relations.IR;
 
 namespace Cohesive.Relations.Authoring;
@@ -39,6 +40,66 @@ public sealed class RelationQueryGroups<TNode, T, TKey>
     internal RelationQueryGroups(RelationQueryExpressionBoundNode<TNode, T> input, Expression<Func<T, TKey>> key) =>
         (this.input, this.key) = (input, key ?? throw new ArgumentNullException(nameof(key)));
 
+    /// <summary>Projects grouping keys and exact sums into an anonymous type or record.</summary>
+    /// <remarks>Project every key component and at least one Enumerable.Sum selector. Rename or reorder
+    /// fields in the constructor as needed. Unsupported expressions fail during authoring.</remarks>
+    public RelationQueryExpressionBoundNode<AggregateQueryNode, TResult> Select<TResult>(
+        Expression<Func<IGrouping<TKey, T>, TResult>> projection) where TResult : notnull
+    {
+        ArgumentNullException.ThrowIfNull(projection);
+        if (projection.Body is not NewExpression result)
+            throw new ArgumentException("Expected a constructor projection of group keys and sums.", nameof(projection));
+
+        var owner = input.Binding.Owner;
+        var fields = owner.ExpressionLowerer.ConstructorProjectionMembers(result, "group-by/select");
+        var keys = KeyComponents();
+        var projected = new HashSet<LambdaExpression>();
+        var group = projection.Parameters[0];
+        bool IsKey(Expression? value) => value is MemberExpression member && member.Expression == group
+            && member.Member.Name == nameof(IGrouping<TKey, T>.Key);
+
+        return owner.Aggregate<TNode, TResult>(input.Node, builder =>
+        {
+            for (var i = 0; i < fields.Length; i++)
+            {
+                var expression = result.Arguments[i];
+                var field = fields[i];
+                var target = owner.ResolveMemberPath(typeof(TResult), [field]);
+                if (expression is MethodCallExpression sum && sum.Method.DeclaringType == typeof(Enumerable)
+                    && sum.Method.Name == nameof(Enumerable.Sum) && sum.Arguments.Count == 2
+                    && sum.Arguments[0] == group && sum.Arguments[1] is LambdaExpression selector)
+                {
+                    builder.Value(target, field.PropertyType, AggregateOperator.Sum, selector, [input.Binding]);
+                    continue;
+                }
+
+                var wholeKey = IsKey(expression);
+                var component = expression is MemberExpression part && IsKey(part.Expression) ? part.Member : null;
+                if (!wholeKey && (component is null || !keys.Any(k => k.Member == component)))
+                    throw new ArgumentException($"Expected a group key or group.Sum(selector) for '{field.Name}'.", nameof(projection));
+                foreach (var keyPart in keys)
+                {
+                    if (!wholeKey && keyPart.Member != component) continue;
+                    var path = wholeKey && keyPart.Member is { } nested
+                        ? owner.ResolveMemberPath(typeof(TResult), [field, nested]) : target;
+                    builder.Group(path, keyPart.Selector, [input.Binding]);
+                    projected.Add(keyPart.Selector);
+                }
+            }
+            if (projected.Count != keys.Length)
+                throw new ArgumentException("The grouped projection must include every grouping key component.", nameof(projection));
+        });
+    }
+
+    (PropertyInfo? Member, LambdaExpression Selector)[] KeyComponents()
+    {
+        if (key.Body is not NewExpression constructed) return [(null, key)];
+        var members = input.Binding.Owner.ExpressionLowerer.ConstructorProjectionMembers(constructed, "group-by/key");
+        if (members.IsEmpty) throw new ArgumentException("A composite key must have at least one component.");
+        return members.Select((member, i) =>
+            ((PropertyInfo?)member, Expression.Lambda(constructed.Arguments[i], key.Parameters))).ToArray();
+    }
+
     /// <summary>Keeps keys of nonempty groups whose rows all satisfy the supplied predicate.</summary>
     public RelationQueryAcceptedGroups<T, TKey> Where(Expression<Func<IGrouping<TKey, T>, bool>> predicate)
     {
@@ -53,16 +114,12 @@ public sealed class RelationQueryGroups<TNode, T, TKey>
         var aggregate = owner.Aggregate<TNode, RelationQueryGroupDecision<TKey>>(input.Node, builder =>
         {
             var keyProperty = typeof(RelationQueryGroupDecision<TKey>).GetProperty(nameof(RelationQueryGroupDecision<TKey>.Key))!;
-            if (key.Body is NewExpression constructed)
+            foreach (var (member, selector) in KeyComponents())
             {
-                var members = owner.ExpressionLowerer.GroupKeyMembers(constructed);
-                if (members.IsEmpty) throw new ArgumentException("A composite key must have at least one component.");
-                for (var i = 0; i < members.Length; i++)
-                    builder.Group(owner.ResolveMemberPath(rowType, [keyProperty, members[i]]),
-                        Expression.Lambda(constructed.Arguments[i], key.Parameters), [input.Binding]);
+                var path = member is null ? owner.ResolveMemberPath(rowType, [keyProperty])
+                    : owner.ResolveMemberPath(rowType, [keyProperty, member]);
+                builder.Group(path, selector, [input.Binding]);
             }
-            else
-                builder.Group(r => r.Key, key, input.Binding);
             builder.Value(r => r.Accepted, AggregateOperator.All, test, [input.Binding]);
         });
         return new(aggregate.Where(r => r.Accepted));

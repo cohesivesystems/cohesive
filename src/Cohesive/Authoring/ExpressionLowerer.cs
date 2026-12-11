@@ -1555,9 +1555,9 @@ public sealed class ExpressionLowerer
         }
     }
 
-    internal ImmutableArray<PropertyInfo> GroupKeyMembers(NewExpression key)
+    internal ImmutableArray<PropertyInfo> ConstructorProjectionMembers(NewExpression projection, string sourceReference)
     {
-        try { return ResolveConstructorMembers(key, "group-by/key", "body"); }
+        try { return ResolveConstructorMembers(projection, sourceReference, "body"); }
         catch (LoweringFailure failure) { throw new ExpressionAuthoringException([failure.Diagnostic]); }
     }
 
