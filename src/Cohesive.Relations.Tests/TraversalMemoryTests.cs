@@ -329,6 +329,38 @@ public sealed class TraversalMemoryTests
         Assert.Equal(byId, canonical[2].Stops.Select(stop => stop.Id));
     }
 
+    [Fact]
+    public async Task CompiledReadsUseFieldNamesWhenTheAdmittedLayoutHasDifferentOrdinals()
+    {
+        var routes = Routes();
+        var load = new Load("load", "customer", null);
+        RelationQueryInMemorySources? bound = null;
+        var reference = await routes.MapInMemoryAsync(new[] { load }, sources =>
+        {
+            bound = sources;
+            sources.WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull)
+                .Bind(new[] { new Customer("customer", "Ada") }).BindChildren(new[] { new Stop("stop", "load", 4) });
+        });
+        Assert.True(reference.UsedDirectMapping);
+        Assert.NotNull(bound);
+        var shape = bound.RootShape;
+        var canonical = ObservationLayout.Create(shape);
+        var reordered = ObservationLayout.Create(shape, canonical.FieldIdentities.Reverse());
+        var named = Observation.Create(shape, ObservationValue.FromObject(load));
+        var slots = reordered.FieldIdentities.Select(name => named.Value.GetProperty(name)).ToArray();
+        var alternate = Observation.Create(shape, reordered, slots.AsSpan());
+        var kernel = RootedMappingKernel<Route>.For(routes.Plan)!;
+        foreach (var root in new[] { alternate, named })
+        {
+            Assert.True(kernel.TryMap([(load.Id, root)], bound, 100, default,
+                _ => throw new InvalidOperationException("Expected typed DTO construction."), null, out var rows));
+            var row = Assert.Single(rows);
+            Assert.Equal(load.Id, row.Id);
+            Assert.Equal("Ada", row.Customer);
+            Assert.Equal(new Item("stop", 4), Assert.Single(row.Stops));
+        }
+    }
+
     [Theory]
     [InlineData("missing")]
     [InlineData(nameof(Item.Id))]

@@ -9,8 +9,20 @@ namespace Cohesive.Relations.Execution;
 // Inputs have already passed canonical shape admission. No mutable CLR object is captured for replay.
 sealed class RootedMappingKernel<TResult> where TResult : class
 {
-    sealed record Edge(RelationQueryTraversalInputContract Contract, string Key);
-    readonly record struct Read(int Binding, string Field);
+    sealed record Edge(RelationQueryTraversalInputContract Contract, Read Key);
+
+    readonly record struct Read(int Binding, string Field, ObservationLayout Layout, int Ordinal)
+    {
+        internal ObservationValue Fetch(ObservationValue value)
+        {
+            if (value.Kind == ObservationValueKind.Null) return ObservationValue.Null;
+            // Ordinals are local to the layout instance. Other snapshots still resolve by wire name.
+            if (value.Fields is OrdinalObservationFields fields && ReferenceEquals(fields.Layout, Layout))
+                return fields.TryGetField(Ordinal, out var item) ? item : ObservationValue.Undefined;
+            return value.TryGetProperty(Field, out var other) ? other : ObservationValue.Undefined;
+        }
+    }
+
     readonly record struct Write(string Target, Read Read);
     sealed record Filter(Read Requested, Read Actual);
     static readonly WeakPreparationCache<CompiledRelationQueryPlan, RootedMappingKernel<TResult>?> cache = new();
@@ -65,11 +77,21 @@ sealed class RootedMappingKernel<TResult> where TResult : class
             || nodes.Skip(1).Where((n, i) => n.Inputs.Length != 1 || n.Inputs[0] != nodes[i].Id).Any())
             return null;
 
+        ObservationLayout LayoutFor(QualifiedShapeId shape)
+        {
+            var graph = plan.Provenance.ShapeDocuments.Single(document => document.Graph.Id == shape.GraphId).Graph;
+            return ObservationLayout.Create(new GraphShapeId(graph, shape.ShapeId));
+        }
+
         var bindings = new Dictionary<ValueBindingId, int> { [root.Binding] = 0 };
+        List<ObservationLayout> layouts = [LayoutFor(plan.InputContract.Sources[0].Shape)];
         List<Edge> edges = [];
         Filter? filter = null;
+
+        Read? BindRead(int binding, string name) => layouts[binding].TryGetOrdinal(name, out var ordinal)
+            ? new(binding, name, layouts[binding], ordinal) : null;
         Read? Field(Expr expr) => expr is FieldExpr { Binding: { } id } f && bindings.TryGetValue(id, out var slot)
-            && f.Path.TryGetDirectFieldName(out var name) ? new(slot, name) : null;
+            && f.Path.TryGetDirectFieldName(out var name) ? BindRead(slot, name) : null;
         for (var i = 1; i < nodes.Length - 1; i++)
         {
             if (nodes[i] is FilterQueryNode predicate)
@@ -96,8 +118,12 @@ sealed class RootedMappingKernel<TResult> where TResult : class
             if (contract.Definition.TargetKey is not ObservationIdentityRelationshipTargetKey
                 || !contract.Definition.SourceReference.TryGetDirectFieldName(out var key))
                 return null;
-            bindings.Add(contract.Result, bindings.Count);
-            edges.Add(new(contract, key));
+            var target = layouts.Count;
+            bindings.Add(contract.Result, target);
+            layouts.Add(LayoutFor(contract.ResultShape));
+            var keyBinding = traversal.Direction == RelationshipTraversalDirection.Inverse ? target : 0;
+            if (BindRead(keyBinding, key) is not { } keyRead) return null;
+            edges.Add(new(contract, keyRead));
         }
         if (edges.Count == 0 || edges[^1].Contract.Input.Requirement != QueryInputRequirement.Optional)
             return null;
@@ -169,7 +195,7 @@ sealed class RootedMappingKernel<TResult> where TResult : class
         foreach (var (_, value) in children)
         {
             token.ThrowIfCancellationRequested();
-            if (!value.TryGetProperty(inverse.Key, out var key) || key.String is not { } owner)
+            if (inverse.Key.Fetch(value).String is not { } owner)
                 return false;
             if (!byOwner.TryGetValue(owner, out var list)) byOwner.Add(owner, list = []);
             list.Add(value);
@@ -187,7 +213,8 @@ sealed class RootedMappingKernel<TResult> where TResult : class
             if (Get(row, identity).String != root.Id) return false;
             for (int i = 0; i < forwards.Length; i++)
             {
-                if (!root.Value.TryGetField(forwards[i].Key, out var key)) return false;
+                var key = forwards[i].Key.Fetch(row[0]);
+                if (key.Kind == ObservationValueKind.Undefined) return false;
                 if (key.Kind == ObservationValueKind.Null && allowNull[i]) row[i + 1] = ObservationValue.Null;
                 else if (key.Kind != ObservationValueKind.String || !indexes[i].TryGetValue(key.String!, out row[i + 1]))
                     return false;
@@ -342,6 +369,5 @@ sealed class RootedMappingKernel<TResult> where TResult : class
     }
 
     static ObservationValue Get(ObservationValue[] row, Read field) =>
-        row[field.Binding].Kind == ObservationValueKind.Null ? ObservationValue.Null
-        : row[field.Binding].TryGetProperty(field.Field, out var value) ? value : ObservationValue.Undefined;
+        field.Fetch(row[field.Binding]);
 }
