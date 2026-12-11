@@ -62,6 +62,7 @@ sealed record RootedDtoProjection<TResult>(
     {
         validate = null;
         if (!type.IsClass || type.IsAbstract || type.BaseType != typeof(object)
+            || typeof(System.Collections.IEnumerable).IsAssignableFrom(type)
             || typeof(IJsonOnDeserializing).IsAssignableFrom(type) || typeof(IJsonOnDeserialized).IsAssignableFrom(type)
             || CustomPolicy(type) || type.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
                 .Any(m => CustomPolicy(m))) return null;
@@ -132,8 +133,9 @@ sealed record RootedDtoProjection<TResult>(
     }
 
     static bool CustomPolicy(MemberInfo member, bool allowName = false) => member.CustomAttributes.Any(a =>
-        a.AttributeType.Namespace == typeof(JsonConverterAttribute).Namespace
-        && !(allowName && a.AttributeType == typeof(JsonPropertyNameAttribute)));
+        typeof(JsonConverterAttribute).IsAssignableFrom(a.AttributeType)
+        || (a.AttributeType.Namespace == typeof(JsonConverterAttribute).Namespace
+            && !(allowName && a.AttributeType == typeof(JsonPropertyNameAttribute))));
 
     static bool Admits(ObservationValue value, ObservationValueKind expected, ScalarTypeRef scalar, bool acceptsNull)
     {

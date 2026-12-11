@@ -298,6 +298,10 @@ public sealed class TraversalMemoryTests
 
     sealed record CustomRoute(string Id, [property: JsonIgnore] string Customer, IReadOnlyList<Item> Stops);
 
+    sealed class CustomReaderAttribute() : JsonConverterAttribute(typeof(JsonStringEnumConverter));
+
+    sealed record CustomMemberRoute(string Id, [property: CustomReader] string Customer, IReadOnlyList<Item> Stops);
+
     [Fact]
     public void TypedConstructionChecksScalarSlotsAndPreservesJsonNamesAndOwnedCollections()
     {
@@ -324,6 +328,7 @@ public sealed class TraversalMemoryTests
         Assert.Equal("L", first.LoadKey);
         Assert.Equal([new Item("S", 2)], first.Stops);
         Assert.NotSame(first.Stops, kernel.Construct(parent, [child]).Stops);
+        Assert.Null(RootedDtoProjection<CustomMemberRoute>.Prepare(graph, shape, nameof(Route.Stops), parentNames, childNames));
         Assert.Null(RootedDtoProjection<CustomRoute>.Prepare(graph, shape, nameof(Route.Stops), parentNames, childNames));
         Assert.Null(RootedDtoProjection<Route>.Prepare(graph, shape with { Constraints = [new RequiredConstraint()] },
             nameof(Route.Stops), parentNames, childNames));
