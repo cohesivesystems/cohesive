@@ -247,3 +247,9 @@ Use `learn(topic: "external-postgres")` to retrieve the writer schema and a runn
 .NET example that maps existing tables, joins rows, groups a sum and reads typed
 results. The topic works before a workspace export. Run the [example's PostgreSQL
 check](../../../eng/examples/external-postgres/verify.sh) with .NET 10 and Docker.
+
+When running the returned program against a pruned offline web-application feed,
+keep the host's existing `Microsoft.AspNetCore.App` framework reference in the
+console project. This supplies the shared framework dependencies that such a feed
+can omit. The example runs with the published adapter package alone when its full
+NuGet dependency closure is available.
