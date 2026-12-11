@@ -25,7 +25,10 @@ public static class Service
     /// <returns>The prepared finite binding phase.</returns>
     /// <exception cref="ServiceBindingValidationException">Repository authorities are missing or ambiguous, or service binding fails.</exception>
     public static ServiceProcessHostBuilder<TInput, TResult> Bind<TInput, TResult>(ExecutionDefinitionDocument declaration,
-        Process<TInput, TResult> process, ServiceDependencies dependencies, params IEntityRepository[] repositories)
+        Process<TInput, TResult> process, ServiceDependencies dependencies, params IEntityRepository[] repositories) =>
+        Bind(declaration, process, dependencies, ResolveRepositories(repositories));
+
+    internal static Func<ValueContract, IEntityRepository> ResolveRepositories(IEntityRepository[] repositories)
     {
         ArgumentNullException.ThrowIfNull(repositories);
         var selected = new Dictionary<ValueContract, IEntityRepository>();
@@ -35,8 +38,8 @@ public static class Service
             if (!selected.TryAdd(ValueContract.FromShape(repository.EntityDefinition.Shape), repository))
                 throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.RepositoryAmbiguous, "Multiple repositories claim the same entity observation.", "/bindings/repositories");
         }
-        return Bind(declaration, process, dependencies, observation => selected.TryGetValue(observation, out var repository)
-            ? repository : throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.RepositoryMissing, "No repository supplies the required entity observation.", "/bindings/repositories"));
+        return observation => selected.TryGetValue(observation, out var repository)
+            ? repository : throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.RepositoryMissing, "No repository supplies the required entity observation.", "/bindings/repositories");
     }
 
     /// <summary>Binds a separately declared service through the same exact dependency resolver as inline authoring.</summary>
@@ -133,6 +136,12 @@ public sealed class ServiceBuilder
         ArgumentNullException.ThrowIfNull(persistence);
         return Service.Bind(Build(), process, Dependencies, persistence.Repository, contracts, persistence);
     }
+
+    /// <summary>Prepares a declared process with the same exact repository matching as ephemeral binding.</summary>
+    /// <exception cref="ServiceBindingValidationException">A required authority is missing or ambiguous.</exception>
+    public PreparedServiceProcess PrepareProcess<TInput, TResult>(Process<TInput, TResult> process,
+        params IEntityRepository[] repositories) =>
+        PrepareProcess(process, Service.ResolveRepositories(repositories));
 
     /// <summary>Prepares one declared process and its generated dependencies without selecting an execution provider.</summary>
     /// <typeparam name="TInput">Process input.</typeparam><typeparam name="TResult">Process result.</typeparam>
