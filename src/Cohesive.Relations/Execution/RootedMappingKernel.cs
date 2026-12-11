@@ -151,9 +151,13 @@ sealed class RootedMappingKernel<TResult> where TResult : class
     }
 
     internal bool TryMap(List<(string Id, Observation Value)> roots, RelationQueryInMemorySources sources,
-        int limit, CancellationToken token, Func<ObservationValue, TResult> materialize, out TResult[] values)
+        int limit, CancellationToken token, Func<ObservationValue, TResult> materialize, string? childOrderField, out TResult[] values)
     {
         values = [];
+        var orderSlot = -1;
+        if (childOrderField is not null)
+            orderSlot = Array.FindIndex(childFields, field => field.Target == childOrderField);
+        if (childOrderField is not null && (orderSlot < 0 || typed is null)) return false;
         var children = sources.Snapshot(inverse.Contract.Input.Id);
         // Bound all potentially acquired occurrences, including one positive read allowance per stage.
         if (!sources.HasScopedChildren(inverse.Contract.Input.Id)
@@ -175,6 +179,7 @@ sealed class RootedMappingKernel<TResult> where TResult : class
         List<StagedRow>? staged = typed is null ? null : new(roots.Count);
         List<ObservationValue>? portable = typed is null ? new(roots.Count) : null;
         var row = new ObservationValue[forwards.Length + 2];
+        var childOrder = orderSlot < 0 ? null : new ChildOrderBuffer();
         foreach (var root in roots)
         {
             token.ThrowIfCancellationRequested();
@@ -201,20 +206,26 @@ sealed class RootedMappingKernel<TResult> where TResult : class
             var items = Array.Empty<ObservationValue[]>();
             if (byOwner.TryGetValue(root.Id, out var matches))
             {
-                var keys = new string[matches.Count];
+                var keys = childOrder is null ? new string[matches.Count] : null;
+                childOrder?.Begin(matches.Count);
                 items = new ObservationValue[matches.Count][];
                 for (var i = 0; i < matches.Count; i++)
                 {
                     token.ThrowIfCancellationRequested();
                     row[^1] = matches[i];
                     if (Get(row, childIdentity).String is not { } id || string.IsNullOrWhiteSpace(id)) return false;
-                    keys[i] = id;
+                    if (keys is not null) keys[i] = id;
                     items[i] = ReadFields(row, childFields);
                     if (typed is null ? HasUndefined(items[i]) : !typed.AcceptChild(items[i])) return false;
+                    if (childOrder is not null && !childOrder.TrySet(i, id, items[i][orderSlot])) return false;
                 }
-                Array.Sort(keys, items, StringComparer.Ordinal);
-                for (var i = 1; i < keys.Length; i++)
-                    if (keys[i] == keys[i - 1]) return false;
+                if (keys is not null)
+                {
+                    Array.Sort(keys, items, StringComparer.Ordinal);
+                    for (var i = 1; i < keys.Length; i++)
+                        if (keys[i] == keys[i - 1]) return false;
+                }
+                else childOrder!.Sort(items);
             }
 
             if (staged is not null) staged.Add(new(fields, items));
@@ -233,6 +244,75 @@ sealed class RootedMappingKernel<TResult> where TResult : class
             values[i] = staged is null ? materialize(portable![i]) : typed!.Construct(staged[i].Fields, staged[i].Items);
         }
         return true;
+    }
+
+    // Scratch is owned by one call and reused across parents. Duplicate identity checks span
+    // the entire group, since equal identities may have different numeric sort keys.
+    sealed class ChildOrderBuffer
+    {
+        const int SmallGroup = 16;
+        (long Number, string Id)[] keys = [];
+        HashSet<string>? identities;
+        bool large;
+
+        internal void Begin(int count)
+        {
+            if (keys.Length < count) keys = new (long, string)[count];
+            large = count > SmallGroup;
+            if (large)
+            {
+                identities ??= new(StringComparer.Ordinal);
+                identities.Clear();
+            }
+        }
+
+        internal bool TrySet(int i, string id, ObservationValue value)
+        {
+            if (!value.TryGetInt64(out var number)) return false;
+            if (large)
+            {
+                if (!identities!.Add(id)) return false;
+            }
+            else
+            {
+                for (var j = 0; j < i; j++)
+                    if (keys[j].Id == id) return false;
+            }
+            keys[i] = (number, id);
+            return true;
+        }
+
+        internal void Sort(ObservationValue[][] items)
+        {
+            if (large)
+            {
+                Array.Sort(keys, items, 0, items.Length, Comparer);
+                return;
+            }
+            for (var i = 1; i < items.Length; i++)
+            {
+                var key = keys[i];
+                var item = items[i];
+                var j = i;
+                while (j > 0 && Compare(keys[j - 1], key) > 0)
+                {
+                    keys[j] = keys[j - 1];
+                    items[j] = items[j - 1];
+                    j--;
+                }
+                keys[j] = key;
+                items[j] = item;
+            }
+        }
+
+        static int Compare((long Number, string Id) left, (long Number, string Id) right)
+        {
+            var numeric = left.Number.CompareTo(right.Number);
+            return numeric != 0 ? numeric : string.CompareOrdinal(left.Id, right.Id);
+        }
+
+        static readonly IComparer<(long Number, string Id)> Comparer =
+            Comparer<(long Number, string Id)>.Create(Compare);
     }
 
     ObservationValue BuildObservation(ObservationValue[] fields, ObservationValue[][] items)

@@ -288,6 +288,56 @@ public sealed class TraversalMemoryTests
         Assert.Equal(JsonSerializer.Serialize(routes.Materialize(detailed[0])), JsonSerializer.Serialize(mapped.Rows));
     }
 
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(true, 2)]
+    [InlineData(false, 65)]
+    [InlineData(true, 65)]
+    public async Task OrderedDtosUseInputAndNumericChildOrderOnBothPaths(bool direct, int count)
+    {
+        var routes = Routes();
+        Load[] roots = [new("z", "c", null), new("empty", "c", null), new("a", "c", null)];
+        var stops = Enumerable.Range(0, count).Reverse().Select(i =>
+            new Stop($"s{i}", "z", i == 0 ? int.MaxValue : i == 1 ? int.MinValue : i % 3))
+            .Append(new Stop("s0", "a", -1)).ToArray();
+        void Configure(RelationQueryInMemorySources sources)
+        {
+            if (direct) sources.WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull);
+            sources.Bind(new[] { new Customer("c", "Ada") }).BindChildren(stops);
+        }
+
+        var mapped = await routes.MapInInputOrderAsync(roots, Configure, nameof(Item.Sequence));
+        Assert.True(mapped.IsSuccessful);
+        Assert.Equal(direct, mapped.UsedDirectMapping);
+        Assert.Equal(roots.Select(root => root.Id), mapped.Rows.Select(route => route.Id));
+        var expected = stops.Where(stop => stop.LoadId == "z").OrderBy(stop => stop.Sequence)
+            .ThenBy(stop => stop.Id, StringComparer.Ordinal).Select(stop => new Item(stop.Id, stop.Sequence));
+        Assert.Equal(expected, mapped.Rows[0].Stops);
+        Assert.Empty(mapped.Rows[1].Stops);
+        Assert.Equal(new Item("s0", -1), Assert.Single(mapped.Rows[2].Stops));
+
+        var inputOnly = await routes.MapInInputOrderAsync(roots, Configure);
+        var byId = stops.Where(stop => stop.LoadId == "z").Select(stop => stop.Id).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(roots.Select(root => root.Id), inputOnly.Rows.Select(route => route.Id));
+        Assert.Equal(byId, inputOnly.Rows[0].Stops.Select(stop => stop.Id));
+        roots[0] = new("replaced", "c", null);
+        stops[0] = new("changed", "z", 0);
+        var detailed = await mapped.GetEvaluationAsync();
+        Assert.Equal(mapped.Evaluation, detailed.Evaluation.Evaluation);
+        var canonical = routes.Materialize(detailed);
+        Assert.Equal(new[] { "a", "empty", "z" }, canonical.Select(route => route.Id));
+        Assert.Equal(byId, canonical[2].Stops.Select(stop => stop.Id));
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData(nameof(Item.Id))]
+    public async Task InvalidChildOrderingIsRejectedEvenForAnEmptyBatch(string field)
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => Routes().MapInInputOrderAsync(
+            Array.Empty<Load>(), _ => throw new InvalidOperationException("Unexpected source enumeration."), field).AsTask());
+    }
+
     sealed class RenamedRoute
     {
         [JsonPropertyName(nameof(Route.Id))]
