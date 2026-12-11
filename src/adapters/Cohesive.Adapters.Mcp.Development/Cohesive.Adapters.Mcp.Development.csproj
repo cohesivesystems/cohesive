@@ -12,6 +12,8 @@
     <ProjectReference Include="../../Cohesive.Application/Cohesive.Application.csproj" />
     <ProjectReference Include="../../Cohesive.Semantics/Cohesive.Semantics.csproj" />
     <ProjectReference Include="../../Cohesive.Processes/Cohesive.Processes.csproj" />
+    <EmbeddedResource Include="../../../eng/examples/external-postgres/Program.cs" LogicalName="ExternalPostgres.cs" />
+    <EmbeddedResource Include="../../../eng/examples/external-postgres/writer.sql" LogicalName="writer.sql" />
     <EmbeddedResource Include="AuthoringGuide.md" LogicalName="AuthoringGuide.md" />
   </ItemGroup>
 </Project>

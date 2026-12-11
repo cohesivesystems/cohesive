@@ -22,7 +22,15 @@ public sealed record DevelopmentGuide(string Version, string Content);
 public static class DevelopmentMcpServer
 {
     static readonly string Version = typeof(DevelopmentMcpServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
-    static readonly DevelopmentGuide DefaultGuide = LoadGuide();
+    internal const string ExternalPostgresTopic = "external-postgres";
+    static readonly DevelopmentGuide DefaultGuide = new(Version, ReadResource("AuthoringGuide.md"));
+    internal static readonly DevelopmentGuide ExternalPostgresGuide = new(Version,
+        "Typed relation over externally owned PostgreSQL tables. The writer owns the DDL. " +
+        "ReadTable binds existing rows without creating or migrating tables. Set bounds for your actual workload.\n\n" +
+        "On a disposable PostgreSQL database, have its owner run:\n```sql\n" + ReadResource("writer.sql") + "```\n" +
+        "In a .NET 10 console project referencing Cohesive.Adapters.Postgres, use this Program.cs. " +
+        "Set METER_DATABASE to its Npgsql connection string and run dotnet run -- 7. " +
+        "Expected: [{\"MeterId\":1,\"Units\":5}].\n```csharp\n" + ReadResource("ExternalPostgres.cs") + "```");
 
     /// <summary>Creates the standalone server's conventional validator configuration.</summary>
     /// <param name="root">Repository root.</param>
@@ -71,7 +79,7 @@ public static class DevelopmentMcpServer
         return new()
         {
             ServerInfo = new() { Name = "cohesive-development", Version = Version },
-            ServerInstructions = "Use learn for host guidance without a snapshot. Call workspace for exported semantics and retain snapshotId. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
+            ServerInstructions = "Use learn for host guidance and runnable authoring examples without a snapshot. Call workspace for exported semantics and retain snapshotId. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
             ToolCollection =
             [
                 McpServerTool.Create(tools.Workspace), McpServerTool.Create(tools.Resolve),
@@ -107,9 +115,9 @@ public static class DevelopmentMcpServer
         return document.GetDefinition<ProcessDefinition>().GetDefinitionDependencies();
     }
 
-    static DevelopmentGuide LoadGuide()
+    static string ReadResource(string name)
     {
-        using var reader = new StreamReader(typeof(DevelopmentMcpServer).Assembly.GetManifestResourceStream("AuthoringGuide.md")!);
-        return new(Version, reader.ReadToEnd());
+        using var reader = new StreamReader(typeof(DevelopmentMcpServer).Assembly.GetManifestResourceStream(name)!);
+        return reader.ReadToEnd();
     }
 }

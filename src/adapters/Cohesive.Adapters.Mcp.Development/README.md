@@ -242,3 +242,8 @@ oversized content and reconstruct objects with numeric property names without mi
 `Cohesive.Semantics.WorkspaceInspectionReader.ReadAsync` provides bounded complete-value retrieval over an inspection
 callback. Pin the same document and `expectedSnapshot` in that callback; the reader follows all child pages and
 preserves JSON shape. It requires the updated inspection contract rather than guessing the shape of older responses.
+
+Use `learn(topic: "external-postgres")` to retrieve the writer schema and a runnable
+.NET example that maps existing tables, joins rows, groups a sum and reads typed
+results. The topic works before a workspace export. Run the [example's PostgreSQL
+check](../../../eng/examples/external-postgres/verify.sh) with .NET 10 and Docker.
