@@ -42,6 +42,52 @@ public sealed class TypedEntityApiBindingsTests
     public sealed record BodyOutcome(BodyCode Code);
 
     [Fact]
+    public async Task Grouped_commands_keep_typed_responses_route_filters_and_input_validation()
+    {
+        var repository = new InMemoryEntityOutboxRepository(Entity, partitionKeyFieldName: "Partition");
+        await repository.Upsert(OperationContext.Create(), new(Entity.CreateState("one", new Order("one", "local", "Draft")).Snapshot));
+        var builder = WebApplication.CreateBuilder();
+        builder.Services.AddRequestOperationContext();
+        await using var app = builder.Build();
+        app.UseRequestOperationContext();
+        var routes = app.MapGroup("").AddEndpointFilter(async (context, next) =>
+        {
+            context.HttpContext.Response.Headers["X-Group"] = "orders";
+            return await next(context);
+        });
+        routes.MapEntityApi<Order>(Entity, repository, "local", bindings =>
+        {
+            var group = bindings.Group("/orders/{id}/", state => TypedResults.Ok(state.Status),
+                code => TypedResults.Conflict(new Outcome(code)));
+            group.Command("Submit", "submit", NoInputSubmit, code => code.Code.ToString());
+            group.Command("Retry", "retry", NoInputSubmit, "retry-conflict");
+            group.Transition("Custom", "custom", SubmitTransition)
+                .FromBody().OnApplied((state, _) => TypedResults.Ok(state))
+                .OnRejected(outcome => TypedResults.Conflict(outcome));
+        });
+        var incomplete = new TypedEntityApiBindings<Order>(Entity, repository, "local");
+        incomplete.Group("/orders/{id}", state => TypedResults.Ok(state), code => TypedResults.Conflict(code))
+            .Transition("Pending", "pending", SubmitTransition);
+        Assert.Throws<InvalidOperationException>(() => incomplete.Map(app));
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        var ok = await client.PostAsync("/orders/one/submit", null);
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        Assert.Equal("Submitted", await ok.Content.ReadFromJsonAsync<string>());
+        Assert.Equal("orders", Assert.Single(ok.Headers.GetValues("X-Group")));
+        foreach (var (path, code) in new[] { ("submit", "NotDraft"), ("retry", "retry-conflict") })
+        {
+            var response = await client.PostAsync($"/orders/one/{path}", null);
+            Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+            Assert.Equal(new Outcome(code), await response.Content.ReadFromJsonAsync<Outcome>());
+        }
+        Assert.Equal(HttpStatusCode.NotFound, (await client.PostAsync("/orders/missing/submit", null)).StatusCode);
+        var bad = await client.PostAsync("/orders/one/custom", new StringContent("{", System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+    }
+
+    [Fact]
     public async Task Json_body_drives_typed_transition_and_declared_invalid_input_response()
     {
         var transition = TransitionAuthoring.Create<Order, Submit, BodyOutcome>(Entity.Shape,

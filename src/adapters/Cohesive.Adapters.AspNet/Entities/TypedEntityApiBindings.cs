@@ -147,6 +147,11 @@ public sealed class TypedEntityApiBindings<TEntity> where TEntity : notnull
         Create(Cohesive.Api.Api.Define().Entity<TEntity>().Command(name).Route("POST", route).Returns<TResponse>(ApiResultKind.Created).Build(),
             policy, initialize, identity, respond);
 
+    /// <summary>Shares an entity route prefix and typed responses across related transition endpoints.</summary>
+    public EntityTransitionGroup<TEntity, TResponse, TError> Group<TResponse, TError>(string prefix,
+        Func<TEntity, Ok<TResponse>> applied, Func<string, Conflict<TError>> conflict) =>
+        new(this, prefix, applied, conflict);
+
     /// <summary>Starts typed binding of a separately declared exact transition endpoint.</summary>
     /// <typeparam name="TInput">Canonical transition input type.</typeparam>
     /// <typeparam name="TOutcome">Canonical transition outcome type.</typeparam>
