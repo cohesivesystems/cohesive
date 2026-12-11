@@ -325,7 +325,7 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
 
     // Static compilation depends only on the exact immutable request, so evaluators that differ only in placement,
     // source readers or policy share it. Sharing the plan instance also lets an interpreter's per-plan realization
-    // cache apply across evaluators. Placement and physical planning remain evaluator-scoped.
+    // cache apply across evaluators. Custom placement and physical planning remain evaluator-scoped.
     static readonly ConditionalWeakTable<RelationQueryCompilationRequest, PreparationSlot<RelationQueryCompilationResult>>
         SharedCompilations = new();
 
@@ -410,6 +410,24 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
         this.interpreter = interpreter ?? RelationQueryInMemoryInterpreter.Default;
         physicalExecutor = new(sourceReaders, this.interpreter);
         this.requirementGapPolicy = requirementGapPolicy ?? RelationRequirementGapPolicy.Conventional;
+    }
+
+    // The fixed interpreter, placement and policy determine preparation. Never retain a reader,
+    // a source snapshot or a runtime gap policy here, even on the first invocation.
+    internal sealed class InMemoryPlan(RelationQueryCompilationRequest request,
+        RelationQuerySourcePlacement placement, RelationQueryPhysicalPlanningPolicy policy)
+    {
+        readonly PreparationCacheEntry preparation = new(request);
+        internal RelationQuerySourcePlacement Placement => placement;
+        internal long MaximumRows => policy.MaximumLocalRows;
+
+        internal RelationQueryEvaluator Bind(IEnumerable<IRelationQuerySourceReader> readers,
+            IRelationRequirementGapPolicy? gapPolicy)
+        {
+            var evaluator = new RelationQueryEvaluator(_ => placement, policy, readers, requirementGapPolicy: gapPolicy);
+            evaluator.preparations.Add(request, preparation);
+            return evaluator;
+        }
     }
 
     static RelationQuerySourcePlacement CreateSuppliedOnlyPlacement(

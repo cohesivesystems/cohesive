@@ -3,6 +3,7 @@ using Cohesive.Relations.Diagnostics;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Linq.Expressions;
+using System.Runtime.CompilerServices;
 using Cohesive.Model;
 using Cohesive.Relations.Acquisition;
 using Cohesive.Relations.Authoring;
@@ -33,11 +34,15 @@ public sealed class RelationQueryInMemorySources
             new(new("identity"), new PrimitiveRelationQueryCapability(RelationQueryPrimitiveCapabilityKind.ObservationIdentityRead))
         ]);
 
+    static readonly ConditionalWeakTable<RelationQueryCompilationRequest, DefaultPlacement> DefaultPlacements = new();
+
     readonly CompiledRelationQueryPlan plan;
     readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
     readonly int maximumRows;
     readonly RelationQueryPlacementBuilder placement;
     readonly Dictionary<RelationQueryInputId, ImmutableArray<(string Id, ObservationValue Value)>> sources = [];
+    readonly HashSet<RelationQueryInputId> ownerScopedInputs = [];
+    bool explicitPlacement;
     string? rootIdentityField;
     internal IRelationRequirementGapPolicy? GapPolicy { get; private set; }
 
@@ -87,6 +92,7 @@ public sealed class RelationQueryInMemorySources
         ArgumentNullException.ThrowIfNull(shape);
         var input = FindInput(shape.Id, root: true, nameof(shape));
         var field = IdentityField(shape, identity);
+        explicitPlacement = true;
         ConfigurePlacement(placement.Place(input.Source!, DeclareSource(input.Id), shape), field);
         rootIdentityField = field;
         return this;
@@ -183,6 +189,9 @@ public sealed class RelationQueryInMemorySources
                 throw new ArgumentException($"Source '{input.Node}' has duplicate identities.", nameof(rows));
             snapshot.Add((id, value));
         }
+        explicitPlacement |= shape is not null;
+        if (ownerScoped)
+            ownerScopedInputs.Add(input.Id);
         var source = DeclareSource(input.Id);
         if (ownerScoped)
             placement.Place(input.Traversal!, source).FieldsBySemanticPath().Identity("$owner-child/" + field);
@@ -300,7 +309,10 @@ public sealed class RelationQueryInMemorySources
             field = DefaultIdentityField(root);
             ConfigurePlacement(placement.Place(root.Source!, DeclareSource(root.Id)), field);
         }
-        var placed = placement.Build().RequireValue().Placement;
+        var prepared = explicitPlacement
+            ? Prepare(request)
+            : DefaultPlacements.GetValue(request, static _ => new()).Get(request, this);
+        var placed = prepared.Placement;
         var readers = placed.Bindings.Where(binding => sources.ContainsKey(binding.Input))
             .Select(binding =>
             {
@@ -313,11 +325,39 @@ public sealed class RelationQueryInMemorySources
                 return new MemoryReader(new(source.Id, source.ExecutionDomain, source.TargetProfile,
                     RelationQueryLogicalPartitionIdentity.WholeSource), binding, fields, sources[binding.Input]);
             }).ToArray();
+        return new BoundEvaluator(request, field, prepared.Bind(readers, GapPolicy));
+    }
+
+    RelationQueryEvaluator.InMemoryPlan Prepare(RelationQueryCompilationRequest request)
+    {
         var policy = new RelationQueryPhysicalPlanningPolicy(
             new($"{Convention}/max-{maximumRows.ToString(CultureInfo.InvariantCulture)}"), Convention,
             maximumBatchSize: maximumRows, maximumBufferedRows: maximumRows, maximumLocalRows: maximumRows,
             maximumFanOut: maximumRows, maximumReferenceKeysPerObservation: maximumRows, maximumConcurrency: 1);
-        return new BoundEvaluator(request, field, new RelationQueryEvaluator(_ => placed, policy, readers, requirementGapPolicy: GapPolicy));
+        return new(request, placement.Build().RequireValue().Placement, policy);
+    }
+
+    // The exact request fixes every default field and source. Only limits and owner-scoped
+    // identities vary. Retain one variant so differing budgets cannot grow a request's cache.
+    sealed class DefaultPlacement
+    {
+        RelationQueryEvaluator.InMemoryPlan? prepared;
+        ImmutableHashSet<RelationQueryInputId> ownerScoped = [];
+
+        internal RelationQueryEvaluator.InMemoryPlan Get(RelationQueryCompilationRequest request,
+            RelationQueryInMemorySources sources)
+        {
+            lock (this)
+            {
+                if (prepared is null || prepared.MaximumRows != sources.maximumRows
+                    || !ownerScoped.SetEquals(sources.ownerScopedInputs))
+                {
+                    prepared = sources.Prepare(request);
+                    ownerScoped = [.. sources.ownerScopedInputs];
+                }
+                return prepared;
+            }
+        }
     }
 
     internal sealed class BoundEvaluator(RelationQueryCompilationRequest request, string rootIdentityField,

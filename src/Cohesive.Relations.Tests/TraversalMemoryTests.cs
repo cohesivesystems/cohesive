@@ -143,9 +143,9 @@ public sealed class TraversalMemoryTests
     public sealed record Item(string Id, int Sequence);
     public sealed record Route(string Id, string Customer, IReadOnlyList<Item> Stops);
 
-    static RootedRelation<Route> Routes()
+    static RootedRelation<Route> Routes(RelationQueryExpressionAuthoring? author = null)
     {
-        var author = RelationQuery.Expression();
+        author ??= RelationQuery.Expression();
         var loads = author.Source<Load>();
         var customers = author.Traverse<Load, Customer>(loads, load => load.CustomerId,
             requirement: QueryInputRequirement.Required, relationshipId: new("Load.Customer"));
@@ -179,6 +179,50 @@ public sealed class TraversalMemoryTests
         Assert.Equal(new Item("1", 5), Assert.Single(result[1].Stops));
         Assert.Empty(result[2].Stops);
         Assert.Throws<ArgumentException>(() => Routes().Materialize(outcome));
+    }
+
+    [Fact]
+    public async Task ConcurrentSnapshotsShareOnlyPlanning()
+    {
+        var routes = Routes();
+        Load[] roots = [new("a", "c", null)];
+        var outcomes = await Task.WhenAll(Enumerable.Range(0, 12).Select(index => Task.Run(async () =>
+        {
+            Customer[] customers = [new("c", $"Customer {index}")];
+            Stop[] stops = [new("1", "a", index)];
+            var policy = new RelationRequirementGapPolicy(new($"test/snapshot-{index}"),
+                RelationRequirementGapPolicySource.Explicit, RelationRequirementGapPolicy.Conventional.Decide);
+            var outcome = await routes.EvaluateInMemoryAsync(roots, sources =>
+                sources.WithRequirementGapPolicy(policy).Bind(customers).BindChildren(stops));
+            Assert.Same(policy, outcome.PhysicalExecution!.Request.RequirementGapPolicy);
+            var row = Assert.Single(routes.Materialize(outcome));
+            Assert.Equal($"Customer {index}", row.Customer);
+            Assert.Equal(index, Assert.Single(row.Stops).Sequence);
+            return outcome;
+        })));
+        Assert.All(outcomes, outcome => Assert.Same(outcomes[0].PhysicalPlanning, outcome.PhysicalPlanning));
+    }
+
+    [Fact]
+    public async Task RowLimitsAndIdentityConventionsSelectFreshPlans()
+    {
+        var author = RelationQuery.Expression();
+        var routes = Routes(author);
+        Load[] roots = [new("a", "c", null)];
+        Customer[] customers = [new("c", "Ada")];
+        Stop[] stops = [new("1", "a", 1)];
+        var first = await routes.EvaluateInMemoryAsync(roots, s => s.Bind(customers).BindChildren(stops));
+        var limited = await routes.EvaluateInMemoryAsync(roots, s => s.Bind(customers).BindChildren(stops), 8);
+        Assert.NotSame(first.PhysicalPlanning, limited.PhysicalPlanning);
+        Assert.Equal(8, limited.PhysicalPlanning!.Plan!.Policy.MaximumLocalRows);
+        var global = await routes.EvaluateInMemoryAsync(roots, s => s.Bind(customers).Bind(stops), 8);
+        Assert.NotEqual(limited.Placement!.Fingerprint, global.Placement!.Fingerprint);
+        var explicitRoot = await routes.EvaluateInMemoryAsync(roots, s => s
+            .Root(author.Clr.Shape<Load>(), row => row.CustomerId)
+            .Bind(customers).Bind(stops), 8);
+        Assert.NotEqual(global.Placement.Fingerprint, explicitRoot.Placement!.Fingerprint);
+        Assert.Equal("c", Assert.Single(Assert.Single(explicitRoot.PhysicalExecution!.Evidence!.Sources)
+            .Occurrences).ObservationIdentity);
     }
 
     [Fact]
