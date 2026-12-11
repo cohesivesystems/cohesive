@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization;
 using Cohesive.Model;
 using Cohesive.Relations.Diagnostics;
+using Cohesive.Relations.Execution;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.IR;
 using Cohesive.Relations.Mapping;
@@ -179,6 +180,43 @@ public sealed class TraversalMemoryTests
         Assert.Equal(new Item("1", 5), Assert.Single(result[1].Stops));
         Assert.Empty(result[2].Stops);
         Assert.Throws<ArgumentException>(() => Routes().Materialize(outcome));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PreparedProjectionMatchesInterpreterWithOptionalChildrenAndRequiredGaps(bool hasCustomer)
+    {
+        var routes = Routes();
+        Load[] roots = [new("a", "c", null), new("b", "c", null)];
+        Customer[] customers = hasCustomer ? [new("c", "Ada")] : [];
+        Stop[] stops = [new("1", "a", 7), new("2", "a", 5)];
+        var outcome = await routes.EvaluateInMemoryAsync(roots, s => s.Bind(customers).BindChildren(stops));
+        var execution = outcome.PhysicalExecution!;
+        var expected = RelationQueryInMemoryInterpreter.Default.Execute(new(
+            execution.Request.Plan, execution.Evidence!, execution.Request.RequirementGapPolicy));
+        var actual = outcome.Result!;
+        Assert.Equal(expected.Status, actual.Status);
+        Assert.Equal(expected.Diagnostics.Select(d => d.Code), actual.Diagnostics.Select(d => d.Code));
+        if (expected.Relation is null)
+        {
+            Assert.False(hasCustomer);
+            Assert.Null(actual.Relation);
+            return;
+        }
+        Assert.Equal(expected.Relation.Rows.Length, actual.Relation!.Rows.Length);
+        if (hasCustomer)
+            Assert.NotEmpty(actual.Relation.Rows);
+        foreach (var (reference, row) in expected.Relation.Rows.Zip(actual.Relation.Rows))
+        {
+            Assert.Equal(reference.Value, row.Value);
+            Assert.Equal(reference.Identity, row.Identity);
+            Assert.Equal(reference.Root, row.Root);
+            Assert.Equal(reference.InputOccurrences.ToArray(), row.InputOccurrences.ToArray());
+            Assert.Equal(reference.UnresolvedGaps.ToArray(), row.UnresolvedGaps.ToArray());
+            if (hasCustomer && System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled)
+                Assert.IsAssignableFrom<IOrdinalObservationFieldReader>(row.Value.Fields);
+        }
     }
 
     [Fact]

@@ -205,18 +205,33 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                 Engine.NormalizeDiagnostics(analysis.Diagnostics.Concat(unsupportedDiagnostics)));
         }
 
-        return new Engine(request, analysis, cancellationToken, UseOrdinalProjection).Run();
+        return new Engine(request, analysis, cancellationToken, UseOrdinalProjection, UseCompiledProjection).Run();
     }
 
     static readonly ConditionalWeakTable<CompiledRelationQueryPlan,
         System.Collections.Concurrent.ConcurrentDictionary<QueryNodeId, (ObservationLayout Layout, int[] Slots)>> projectionLayouts = new();
 
+    internal static (ObservationLayout Layout, int[] Slots) ProjectionLayout(
+        CompiledRelationQueryPlan plan, RelationQueryExecutionNode execution, ProjectQueryNode node) =>
+        projectionLayouts.GetValue(plan, static _ => new()).GetOrAdd(node.Id, _ =>
+        {
+            var graph = plan.Provenance.ShapeDocuments.Single(document => document.Graph.Id == node.ResultShape.GraphId).Graph;
+            var boundLayout = ObservationLayout.Create(new(graph, node.ResultShape.ShapeId),
+                execution.ProjectionAssignments.Select(assignment => assignment.Definition.Target.Segments[0].Segment!)
+                    .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
+            return (boundLayout, execution.ProjectionAssignments.Select(assignment =>
+                boundLayout.GetOrdinal(assignment.Definition.Target.Segments[0].Segment!)).ToArray());
+        });
+
     // Experimental physical realization. The reference default remains unchanged.
     internal bool UseOrdinalProjection { get; init; }
+
+    internal bool UseCompiledProjection { get; init; }
 
     sealed class Engine : IRelationQueryExpressionRuntimeAvailability
     {
         readonly bool useOrdinalProjection;
+        readonly bool useCompiledProjection;
         readonly RelationQueryExecutionRequest request;
         readonly RelationRequirementGapAnalysisResult gapAnalysis;
         readonly CancellationToken cancellationToken;
@@ -250,8 +265,10 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             RelationQueryExecutionRequest request,
             RelationRequirementGapAnalysisResult gapAnalysis,
             CancellationToken cancellationToken,
-            bool useOrdinalProjection)
+            bool useOrdinalProjection,
+            bool useCompiledProjection)
         {
+            this.useCompiledProjection = useCompiledProjection;
             this.useOrdinalProjection = useOrdinalProjection;
             this.request = request;
             this.gapAnalysis = gapAnalysis;
@@ -1099,6 +1116,11 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             return expanded.ToImmutable();
         }
 
+        static ObservationValue OrdinalValue(ObservationLayout layout, ObservationValue[] values) =>
+            ObservationValue.FromOrdinalFields(new(layout,
+                System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(values),
+                values.Count(field => field.Kind != ObservationValueKind.Undefined)));
+
         ImmutableArray<RelationQueryRuntimeRow> ExecuteProject(
             RelationQueryExecutionNode execution,
             ProjectQueryNode node)
@@ -1108,17 +1130,14 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                 assignment.Definition.Target.TryGetDirectFieldName(out _));
             ObservationLayout? layout = null;
             int[]? assignmentOrdinals = null;
+            var compiled = useCompiledProjection && topLevelOnly && request.Plan.ExecutionSlice.RelationOutput?.Definition.Node == node.Id
+                ? CompiledFieldProjection.For(request.Plan)
+                : null;
+            if (compiled?.HasGaps(directGapsByInput.ContainsKey) == true)
+                compiled = null;
             if (useOrdinalProjection && topLevelOnly)
             {
-                var prepared = projectionLayouts.GetValue(request.Plan, static _ => new()).GetOrAdd(node.Id, _ =>
-                {
-                    var graph = request.Plan.Provenance.ShapeDocuments.Single(document => document.Graph.Id == node.ResultShape.GraphId).Graph;
-                    var boundLayout = ObservationLayout.Create(new(graph, node.ResultShape.ShapeId),
-                        execution.ProjectionAssignments.Select(assignment => assignment.Definition.Target.Segments[0].Segment!)
-                            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
-                    return (boundLayout, execution.ProjectionAssignments.Select(assignment =>
-                        boundLayout.GetOrdinal(assignment.Definition.Target.Segments[0].Segment!)).ToArray());
-                });
+                var prepared = ProjectionLayout(request.Plan, execution, node);
                 layout = prepared.Layout;
                 assignmentOrdinals = prepared.Slots;
             }
@@ -1126,6 +1145,17 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var value = RelationQueryObjectValues.Empty;
+                if (compiled is not null)
+                {
+                    var fields = new ObservationValue[compiled.Layout.Count];
+                    if (compiled.TryProject(row, fields))
+                    {
+                        projected.Add(row.WithOnlyBinding(node.ResultBinding,
+                            RelationQueryRuntimeBinding.FromComputed(node.ResultShape, OrdinalValue(compiled.Layout, fields))));
+                        continue;
+                    }
+                    // Discard partial writes and replay the whole row for gap attribution.
+                }
                 var ordinalValues = layout is null ? null : new ObservationValue[layout.Count];
                 var topLevelFields = topLevelOnly && layout is null
                     ? ImmutableSortedDictionary.CreateBuilder<string, ObservationValue>(StringComparer.Ordinal)
@@ -1159,9 +1189,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                 }
 
                 if (ordinalValues is not null)
-                    value = ObservationValue.FromOrdinalFields(new(layout!,
-                        System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(ordinalValues),
-                        ordinalValues.Count(field => field.Kind != ObservationValueKind.Undefined)));
+                    value = OrdinalValue(layout!, ordinalValues);
                 if (topLevelFields is not null)
                     value = ObservationValue.FromObject(topLevelFields.ToImmutable());
 

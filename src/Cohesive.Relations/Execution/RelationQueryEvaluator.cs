@@ -417,6 +417,7 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
     internal sealed class InMemoryPlan(RelationQueryCompilationRequest request,
         RelationQuerySourcePlacement placement, RelationQueryPhysicalPlanningPolicy policy)
     {
+        static readonly RelationQueryInMemoryInterpreter interpreter = new() { UseCompiledProjection = true };
         readonly PreparationCacheEntry preparation = new(request);
         internal RelationQuerySourcePlacement Placement => placement;
         internal long MaximumRows => policy.MaximumLocalRows;
@@ -424,7 +425,7 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
         internal RelationQueryEvaluator Bind(IEnumerable<IRelationQuerySourceReader> readers,
             IRelationRequirementGapPolicy? gapPolicy)
         {
-            var evaluator = new RelationQueryEvaluator(_ => placement, policy, readers, requirementGapPolicy: gapPolicy);
+            var evaluator = new RelationQueryEvaluator(_ => placement, policy, readers, interpreter, requirementGapPolicy: gapPolicy);
             evaluator.preparations.Add(request, preparation);
             return evaluator;
         }
