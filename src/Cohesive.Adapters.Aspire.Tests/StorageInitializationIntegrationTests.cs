@@ -347,6 +347,41 @@ public sealed partial class OrderStorageIntegrationTests
         finally { await using var drop = database.CreateCommand($"DROP TABLE IF EXISTS public.{table}"); await drop.ExecuteNonQueryAsync(); }
     }
 
+    [PostgresTheory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(int.MinValue)]
+    [InlineData(int.MaxValue)]
+    public async Task Declared_integer_default_is_used_on_insert_and_drift_is_never_repaired(int value)
+    {
+        await using var database = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable(ConnectionVariable)!);
+        var table = "defaults_" + Guid.NewGuid().ToString("N");
+        var entity = Model.Domain.Inventory;
+        var source = Model.Storage.Bindings.Mapping(entity);
+        var mapping = new PostgresEntityRepositoryMapping(new Cohesive.Adapters.Sql.SqlQualifiedTable("public", table),
+            source.Fields, source.IdentityField, source.PartitionField, source.VersionColumn.Value);
+        var bindings = PostgresPersistenceBindings.Define(new("isolated"), b => b.Entity(entity, mapping)
+            .Schema(PostgresSchemaInitialization.CreateIfMissing, s => s.Default(entity, x => x.Available, value)));
+        try
+        {
+            await bindings.PrepareSchemaAsync(database);
+            await using var insert = database.CreateCommand($"INSERT INTO public.{table} (sku, partition_key, observation_version) VALUES ('item','local',7) RETURNING available");
+            Assert.Equal(value, await insert.ExecuteScalarAsync());
+            foreach (var change in new[] { "DROP DEFAULT", "SET DEFAULT 42", "SET DEFAULT (1 - 1)" })
+            {
+                await using var alter = database.CreateCommand($"ALTER TABLE public.{table} ALTER COLUMN available {change}");
+                await alter.ExecuteNonQueryAsync();
+                foreach (var validate in new Func<Task>[] { () => bindings.ProductSchema!.ValidateAsync(database), () => bindings.PrepareSchemaAsync(database) })
+                {
+                    var drift = await Assert.ThrowsAsync<PostgresSchemaValidationException>(validate);
+                    Assert.Equal(PostgresSchemaDiagnosticCodes.DefaultMismatch, drift.Code);
+                    Assert.Equal("available", drift.Column);
+                }
+            }
+        }
+        finally { await using var drop = database.CreateCommand($"DROP TABLE IF EXISTS public.{table}"); await drop.ExecuteNonQueryAsync(); }
+    }
+
     [PostgresFact]
     public async Task Native_schema_additions_cannot_invalidate_projected_contract_before_admission()
     {

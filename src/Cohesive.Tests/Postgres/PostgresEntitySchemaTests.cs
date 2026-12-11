@@ -76,6 +76,24 @@ public sealed class PostgresEntitySchemaTests
     }
 
     [Fact]
+    public void Default_must_identify_one_direct_mapped_field()
+    {
+        var domain = new DomainModelBuilder();
+        var child = domain.Entity<Child>("schema/child");
+        var other = domain.Entity<Child>("schema/other");
+        var mapping = PostgresEntityRepositoryMapping.For(child).Table("public", "child")
+            .Identity(x => x.Id, "id").Partition(x => x.Partition, "tenant")
+            .Column(x => x.ParentId, "owner").Column(x => x.Quantity, "count").Build();
+        PostgresPersistenceBindings Define(Action<PostgresEntitySchemaBuilder> configure) =>
+            PostgresPersistenceBindings.Define(new("db"), b => b.Entity(child, mapping).Schema(configure: configure));
+
+        Assert.Contains("\"count\" integer NOT NULL DEFAULT 7", Define(s => s.Default(child, x => x.Quantity, 7)).ProductSchema!.CreateSql);
+        Assert.Throws<ArgumentException>(() => Define(s => s.Default(child, x => x.Quantity + 1, 7)));
+        Assert.Throws<ArgumentException>(() => Define(s => s.Default(other, x => x.Quantity, 7)));
+        Assert.Throws<ArgumentException>(() => Define(s => s.Default(child, x => x.Quantity, 7).Default(child, x => x.Quantity, 0)));
+    }
+
+    [Fact]
     public void Scalar_metadata_covers_every_type_and_preserves_text_aliases()
     {
         var types = Enum.GetValues<PostgresRelationQueryScalarType>();

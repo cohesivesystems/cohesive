@@ -9,7 +9,7 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
     internal const string PrimaryKey = "p";
     internal const string UniqueConstraint = "u";
 
-    internal sealed record Column(string Name, string Type, bool Required, string? Collation = null, string? Identity = null);
+    internal sealed record Column(string Name, string Type, bool Required, string? Collation = null, string? Identity = null, int? DefaultValue = null);
     internal sealed record Key(ImmutableArray<string> Columns, string Kind = "", bool NullsDistinct = false);
     internal sealed record Reference(ImmutableArray<string> Columns, string Target, ImmutableArray<string> TargetColumns, string DiagnosticColumn);
     internal sealed record Check(string Field, string Operator, string Literal);
@@ -29,8 +29,10 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
             var start = batch.BatchCommands.Count;
             Add("SELECT to_regclass($1) IS NOT NULL", table.Sql);
             Add("""
-                SELECT a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,c.collname,n.nspname,a.attidentity::text
+                SELECT a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,c.collname,n.nspname,a.attidentity::text,
+                    CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin,d.adrelid) END
                 FROM pg_attribute a LEFT JOIN pg_collation c ON c.oid=a.attcollation
+                LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
                 LEFT JOIN pg_namespace n ON n.oid=c.collnamespace
                 WHERE a.attrelid=to_regclass($1) AND a.attnum>0 AND NOT a.attisdropped
                 """, table.Sql);
@@ -83,14 +85,20 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                 continue;
             }
             await reader.NextResultAsync(token).ConfigureAwait(false);
-            var found = new Dictionary<string, (string Type, bool Required, string? Collation, string? Schema, string Identity)>();
+            var found = new Dictionary<string, (string Type, bool Required, string? Collation, string? Schema, string Identity, string? Default)>();
             while (await reader.ReadAsync(token).ConfigureAwait(false))
-                found.Add(reader.GetString(0), (reader.GetString(1), reader.GetBoolean(2), reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4), reader.GetString(5)));
+                found.Add(reader.GetString(0), (reader.GetString(1), reader.GetBoolean(2), reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4), reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6)));
             foreach (var column in table.Columns)
             {
                 if (!found.TryGetValue(column.Name, out var actual) || actual.Type != column.Type || actual.Required != column.Required
                     || column.Collation is { } collation && (actual.Collation != collation || actual.Schema != "pg_catalog"))
                     throw Failure(Diagnostic.ColumnMismatch, table.Sql, column.Name);
+                if (column.DefaultValue is int value)
+                {
+                    var literal = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    var expected = value < 0 ? $"'{literal}'::integer" : literal;
+                    if (actual.Default != expected) throw Failure(Diagnostic.DefaultMismatch, table.Sql, column.Name);
+                }
                 if (column.Identity is { } identity && actual.Identity != identity) throw Failure(Diagnostic.IdentityMismatch, table.Sql, column.Name);
             }
             if (found.Count != table.Columns.Length) throw Failure(Diagnostic.UndeclaredColumns, table.Sql);
@@ -145,6 +153,7 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
         internal string Remedy { get; }
         internal static readonly Diagnostic TableMissing = new(PostgresSchemaDiagnosticCodes.TableMissing, "Create the table with a reviewed migration or explicitly select CreateIfMissing for initial bootstrap.");
         internal static readonly Diagnostic ColumnMismatch = new(PostgresSchemaDiagnosticCodes.ColumnMismatch, "Migrate the column to its declared type, nullability and collation; creation does not repair existing columns.");
+        internal static readonly Diagnostic DefaultMismatch = new(PostgresSchemaDiagnosticCodes.DefaultMismatch, "Restore the declared constant default using a reviewed migration.");
         internal static readonly Diagnostic UndeclaredColumns = new(PostgresSchemaDiagnosticCodes.UndeclaredColumns, "Reconcile extra columns with the declared mapping using a reviewed migration.");
         internal static readonly Diagnostic KeyMismatch = new(PostgresSchemaDiagnosticCodes.KeyMismatch, "Restore the declared immediate primary/unique key and required NULL semantics; partial or deferred keys do not qualify.");
         internal static readonly Diagnostic IdentityMismatch = new(PostgresSchemaDiagnosticCodes.IdentityMismatch, "Restore the declared generated-always identity column using a reviewed migration.");
