@@ -18,6 +18,7 @@ public sealed class PostgresEntitySchemaBuilder
 {
     internal readonly List<RelationshipDefinition> References = [];
     internal readonly Dictionary<(QualifiedShapeId, string), string> Collations = [];
+    internal readonly Dictionary<(QualifiedShapeId, string), int> Defaults = [];
     internal sealed record CheckDeclaration(QualifiedShapeId Shape, string Field, SqlBinaryOperator Comparison, object Value);
     internal readonly List<CheckDeclaration> Checks = [];
     bool frozen;
@@ -60,12 +61,35 @@ public sealed class PostgresEntitySchemaBuilder
         ArgumentNullException.ThrowIfNull(entity);
         if (value is not string and not int || comparison is not (SqlBinaryOperator.Equal or SqlBinaryOperator.NotEqual or SqlBinaryOperator.GreaterThan or SqlBinaryOperator.GreaterThanOrEqual or SqlBinaryOperator.LessThan or SqlBinaryOperator.LessThanOrEqual))
             throw new ArgumentException("Checks require a text or Int32 value and a scalar comparison.");
-        ArgumentNullException.ThrowIfNull(field);
-        var boxed = Expression.Lambda<Func<T, object?>>(Expression.Convert(field.Body, typeof(object)), field.Parameters);
-        if (!FieldPath.Capture(boxed).TryGetDirectFieldName(out var name)) throw new ArgumentException("A direct field is required.", nameof(field));
+        var name = DirectField(field);
         if (value is string text) SqlUtf8.RequireText(text, nameof(value));
         Checks.Add(new(entity.Definition.StateShape.QualifiedId, name, comparison, value));
         return this;
+    }
+
+    /// <summary>Declares the PostgreSQL insert default for a mapped Int32 field.</summary>
+    /// <typeparam name="T">Entity type.</typeparam>
+    /// <param name="entity">Exact mapped entity.</param>
+    /// <param name="field">Direct field selector.</param>
+    /// <param name="value">Constant used when an insert omits the column.</param>
+    /// <returns>This builder.</returns>
+    public PostgresEntitySchemaBuilder Default<T>(DomainEntity<T> entity, Expression<Func<T, int>> field, int value)
+        where T : notnull
+    {
+        RequireMutable();
+        ArgumentNullException.ThrowIfNull(entity);
+        var name = DirectField(field);
+        if (!Defaults.TryAdd((entity.Definition.StateShape.QualifiedId, name), value))
+            throw new ArgumentException($"Default already declared for field {name}.", nameof(field));
+        return this;
+    }
+
+    static string DirectField<T, TValue>(Expression<Func<T, TValue>> field)
+    {
+        ArgumentNullException.ThrowIfNull(field);
+        var boxed = Expression.Lambda<Func<T, object?>>(Expression.Convert(field.Body, typeof(object)), field.Parameters);
+        if (!FieldPath.Capture(boxed).TryGetDirectFieldName(out var name)) throw new ArgumentException("A direct field is required.", nameof(field));
+        return name;
     }
 
     /// <summary>Attaches native collation to a mapped text column without repeating its physical name.</summary>
@@ -89,11 +113,11 @@ public sealed class PostgresEntitySchemaBuilder
 
 /// <summary>Inspectable desired product schema projected from canonical fields and native mappings.</summary>
 /// <remarks>Validates mapped columns, explicit collations, immediate partition/identity uniqueness and selected
-/// foreign keys and scalar checks. Additional native indexes/defaults are outside this contract. Creation never alters
+/// foreign keys and scalar checks. Undeclared native indexes/defaults are outside this contract. Creation never alters
 /// existing tables; incompatible schemas require a reviewed migration. Cyclic FK graphs require native migration.</remarks>
 public sealed class PostgresEntitySchema
 {
-    sealed record Column(string Name, string Type, bool Required, string? Collation);
+    sealed record Column(string Name, string Type, bool Required, string? Collation, int? DefaultValue = null);
     sealed record Table(QualifiedShapeId Shape, string Sql, ImmutableArray<Column> Columns, string Partition, string Identity);
     sealed record Reference(Table Source, string Field, Table Target);
     sealed record Check(Table Table, string Field, string Operator, string Value, bool Text)
@@ -127,7 +151,10 @@ public sealed class PostgresEntitySchema
                 builder.Collations.TryGetValue((shape, field.FieldName), out var collation);
                 if (collation is not null && field.ScalarType != PostgresRelationQueryScalarType.Text)
                     throw new ArgumentException($"Collation requires a text field: {field.FieldName}.");
-                columns.Add(new(field.Column.Value, PostgresRelationQueryScalarCatalog.SchemaTypeName(field.ScalarType), semantic.Nullability == FieldNullability.NonNullable, collation));
+                int? defaultValue = builder.Defaults.TryGetValue((shape, field.FieldName), out var value) ? value : null;
+                if (defaultValue.HasValue && field.ScalarType != PostgresRelationQueryScalarType.Int32)
+                    throw new ArgumentException($"Integer default requires an Int32 field: {field.FieldName}.");
+                columns.Add(new(field.Column.Value, PostgresRelationQueryScalarCatalog.SchemaTypeName(field.ScalarType), semantic.Nullability == FieldNullability.NonNullable, collation, defaultValue));
             }
             columns.Add(new(mapping.VersionColumn.Value, "bigint", true, null));
             if (mapping.PartitionField == mapping.IdentityField)
@@ -138,6 +165,9 @@ public sealed class PostgresEntitySchema
         foreach (var ((shape, field), _) in builder.Collations)
             if (!mappings.TryGetValue(shape, out var mapping) || !mapping.Mapping.FieldByName.ContainsKey(field))
                 throw new ArgumentException($"Collation addresses an unmapped entity field: {field}.");
+        foreach (var (shape, field) in builder.Defaults.Keys)
+            if (!mappings.TryGetValue(shape, out var mapping) || !mapping.Mapping.FieldByName.ContainsKey(field))
+                throw new ArgumentException($"Default addresses an unmapped entity field: {field}.");
         var refs = ImmutableArray.CreateBuilder<Reference>();
         var identities = new HashSet<RelationshipId>();
         foreach (var relationship in builder.References.OrderBy(x => x.Id.Value, StringComparer.Ordinal))
@@ -191,7 +221,8 @@ public sealed class PostgresEntitySchema
         foreach (var table in tables)
         {
             var clauses = table.Columns.Select(column => $"{Quote(column.Name)} {column.Type}" +
-                (column.Collation is { } collation ? $" COLLATE pg_catalog.{Quote(collation)}" : "") + (column.Required ? " NOT NULL" : "")).ToList();
+                (column.Collation is { } collation ? $" COLLATE pg_catalog.{Quote(collation)}" : "") + (column.Required ? " NOT NULL" : "")
+                + (column.DefaultValue is int value ? FormattableString.Invariant($" DEFAULT {value}") : "")).ToList();
             clauses.Add($"PRIMARY KEY ({Quote(table.Partition)}, {Quote(table.Identity)})");
             foreach (var reference in references.Where(x => x.Source == table))
                 clauses.Add($"FOREIGN KEY ({Quote(table.Partition)}, {Quote(reference.Field)}) REFERENCES {reference.Target.Sql} ({Quote(reference.Target.Partition)}, {Quote(reference.Target.Identity)})");
@@ -201,7 +232,7 @@ public sealed class PostgresEntitySchema
         }
         CreateSql = ddl.ToString();
         catalog = new([.. tables.Select(table => new PostgresCatalogSchema.Table(table.Sql,
-            [.. table.Columns.Select(column => new PostgresCatalogSchema.Column(column.Name, column.Type, column.Required, column.Collation))],
+            [.. table.Columns.Select(column => new PostgresCatalogSchema.Column(column.Name, column.Type, column.Required, column.Collation, DefaultValue: column.DefaultValue))],
             [new([table.Partition, table.Identity])],
             [.. references.Where(reference => reference.Source == table).Select(reference => new PostgresCatalogSchema.Reference(
                 [table.Partition, reference.Field], reference.Target.Sql, [reference.Target.Partition, reference.Target.Identity], reference.Field))],

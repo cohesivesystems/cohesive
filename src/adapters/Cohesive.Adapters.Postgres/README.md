@@ -313,10 +313,38 @@ partition/identity keys, validated non-deferrable selected FKs with NO ACTION se
 `PostgresSchemaValidationException` with a stable code and native table/column context. Existing objects are
 never altered to force a match. Missing tables use `postgres.schema.tableMissing`; existing tables with
 incompatible or missing columns use `postgres.schema.columnMismatch`, and check drift uses
-`postgres.schema.checkMismatch`. Additional undeclared CHECKs, defaults and native indexes remain explicit native SQL,
+`postgres.schema.checkMismatch`. Additional undeclared CHECKs, undeclared defaults and native indexes remain explicit native SQL,
 may be applied in `SchemaPreparation` afterward, and are outside generated validation. Do not interpret a
 successful projected-schema check as full native schema equivalence. Keep external migrations coordinated
 and revalidate after DDL changes; admission evidence does not lock schema against later changes.
+
+### Adding a counter to populated orders
+
+The old mapping has no cancellation counter. Map the new non-nullable Int32 field to
+`cancelled_units`, then declare its native insert default and constraint on the same entity.
+
+```csharp
+schema.Default(domain.Orders, order => order.CancelledUnits, 0)
+      .Check(domain.Orders, order => order.CancelledUnits, SqlBinaryOperator.GreaterThanOrEqual, 0);
+```
+
+For a fresh database, explicitly select `CreateIfMissing`. For a populated v1 database, stop old hosts
+(their exact column validation rejects v2), validate the v1 mapping and execute this reviewed step before
+starting the new host. A retry on an already-upgraded database starts with v2 validation.
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(71261591088300481);
+ALTER TABLE public.cohesive_orders ADD COLUMN IF NOT EXISTS cancelled_units integer NOT NULL
+    DEFAULT 0 CHECK (cancelled_units >= 0);
+COMMIT;
+```
+
+Always gate startup on v2 `ProductSchema.ValidateAsync(database)`. A skipped column addition alone
+does not prove compatibility. The validator checks the stored constant without evaluating its expression.
+A missing or different default reports `postgres.schema.defaultMismatch`. Existing values, including
+nonzero counters and observation versions, are preserved on retry. A mismatched existing column or
+constraint requires a separately reviewed correction. Native defaults apply to inserts that omit the column.
 
 Catalog validation submits one Npgsql batch per pass, with error barriers disabled, rather than awaiting
 one network exchange per table/key/reference. A native `SchemaPreparation` hook deliberately keeps admission
