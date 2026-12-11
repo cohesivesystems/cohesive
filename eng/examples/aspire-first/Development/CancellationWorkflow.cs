@@ -1,3 +1,4 @@
+using Cohesive.Adapters.Mcp.Development;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Cohesive.Semantics;
@@ -108,8 +109,8 @@ internal static class CancellationWorkflow
                 Require(result.IsError != true && result.StructuredContent is not null, tool + ": " + JsonSerializer.Serialize(result.Content));
                 return result.StructuredContent!.Value;
             }
-            async Task<WorkspaceResult<WorkspacePage<WorkspaceSubject>>> Workspace() =>
-                (await Call("workspace")).Deserialize<WorkspaceResult<WorkspacePage<WorkspaceSubject>>>(StrictDocumentJson.CreateOptions())!;
+            async Task<WorkspaceResult<WorkspacePage<WorkspaceIdentity>>> Workspace() =>
+                (await Call("workspace")).Deserialize<WorkspaceResult<WorkspacePage<WorkspaceIdentity>>>(StrictDocumentJson.CreateOptions())!;
             async Task<JsonElement> Compatibility(string id, string direction)
             {
                 var result = await Call("compatibility", new()

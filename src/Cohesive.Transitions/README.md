@@ -1,5 +1,7 @@
 # Cohesive.Transitions
 
+Machine coverage, retry branches and NoChange outcomes are covered in [machine-replay.md](machine-replay.md) at the package root. With development MCP use `learn(topic="machine-replay")`.
+
 ## Instance composition
 
 `DomainModel` offers optional instance authoring over `DomainModelBuilder`: declare entities in the derived constructor and use inherited `Definition`. First access freezes the builder and caches the exact immutable entity catalog; late additions fail. Explicit authoring uses no reflection discovery or virtual construction hook. Optional scoped discovery uses the same POCO shape projection.

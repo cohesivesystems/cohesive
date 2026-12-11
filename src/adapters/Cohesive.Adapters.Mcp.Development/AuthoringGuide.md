@@ -1,5 +1,8 @@
 # Cohesive development loop
 
+For a focused SDK example call `learn` with topic `postgres-transactions`, `machine-replay` or `query-export`.
+Use `check` with an exact exported id to limit validation to one definition.
+
 Author typed source through the domain's authoring API. Lowering produces canonical domain documents;
 these documents are derived artifacts and must not be edited. Inspect source references to locate the owner.
 

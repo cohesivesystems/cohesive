@@ -15,4 +15,7 @@
     <ProjectReference Include="..\..\Cohesive.Storage\Cohesive.Storage.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="postgres-transactions.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
 </Project>

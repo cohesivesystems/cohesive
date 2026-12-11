@@ -18,11 +18,26 @@ namespace Cohesive.Adapters.Mcp.Development;
 /// <param name="Content">Human-readable authoring and tool guidance.</param>
 public sealed record DevelopmentGuide(string Version, string Content);
 
+/// <summary>Compact identity returned by the workspace listing. Inspect the ID for full attribution.</summary>
+public sealed record WorkspaceIdentity(string Id, string Kind);
+
 /// <summary>Composable stdio hosting over an explicitly configured semantic workspace.</summary>
 public static class DevelopmentMcpServer
 {
-    static readonly string Version = typeof(DevelopmentMcpServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
-    static readonly DevelopmentGuide DefaultGuide = LoadGuide();
+    internal static readonly string Version = typeof(DevelopmentMcpServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
+    static readonly DevelopmentGuide DefaultGuide = LoadGuide("AuthoringGuide.md");
+
+    internal static DevelopmentGuide Topic(string topic) => topic switch
+    {
+        "postgres-transactions" => Transactions,
+        "machine-replay" => Replay,
+        "query-export" => QueryExport,
+        _ => throw new ArgumentException("Unknown SDK topic. Choose postgres-transactions, machine-replay or query-export.", nameof(topic))
+    };
+
+    static readonly DevelopmentGuide Transactions = LoadGuide("postgres-transactions.md");
+    static readonly DevelopmentGuide Replay = LoadGuide("machine-replay.md");
+    static readonly DevelopmentGuide QueryExport = LoadGuide("query-export.md");
 
     /// <summary>Creates the standalone server's conventional validator configuration.</summary>
     /// <param name="root">Repository root.</param>
@@ -71,10 +86,10 @@ public static class DevelopmentMcpServer
         return new()
         {
             ServerInfo = new() { Name = "cohesive-development", Version = Version },
-            ServerInstructions = "Use learn for host guidance without a snapshot. Call workspace for exported semantics and retain snapshotId. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
+            ServerInstructions = "Use sdk(query) for C# signatures and enum values. Use learn(topic) for focused SDK examples without a snapshot. Use check(id) for one definition. Call workspace for exported semantics and retain snapshotId. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
             ToolCollection =
             [
-                McpServerTool.Create(tools.Workspace), McpServerTool.Create(tools.Resolve),
+                McpServerTool.Create(tools.Sdk), McpServerTool.Create(tools.Workspace), McpServerTool.Create(tools.Resolve),
                 McpServerTool.Create(tools.Inspect), McpServerTool.Create(tools.Check),
                 McpServerTool.Create(tools.Compare), McpServerTool.Create(tools.Learn), McpServerTool.Create(tools.References), McpServerTool.Create(tools.Impact), McpServerTool.Create(tools.Compatibility)
             ]
@@ -107,9 +122,10 @@ public static class DevelopmentMcpServer
         return document.GetDefinition<ProcessDefinition>().GetDefinitionDependencies();
     }
 
-    static DevelopmentGuide LoadGuide()
+    static DevelopmentGuide LoadGuide(string resource)
     {
-        using var reader = new StreamReader(typeof(DevelopmentMcpServer).Assembly.GetManifestResourceStream("AuthoringGuide.md")!);
+        using var reader = new StreamReader(typeof(DevelopmentMcpServer).Assembly.GetManifestResourceStream(resource)
+            ?? throw new InvalidOperationException($"Missing SDK guide {resource}."));
         return new(Version, reader.ReadToEnd());
     }
 }

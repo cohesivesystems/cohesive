@@ -12,6 +12,15 @@
     <ProjectReference Include="../../Cohesive.Application/Cohesive.Application.csproj" />
     <ProjectReference Include="../../Cohesive.Semantics/Cohesive.Semantics.csproj" />
     <ProjectReference Include="../../Cohesive.Processes/Cohesive.Processes.csproj" />
+    <ProjectReference Include="../../../eng/SdkIndexGenerator/SdkIndexGenerator.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" PrivateAssets="all" />
+    <!-- Compiler-only inputs for the SDK index. The MCP host never opens a database. -->
+    <ProjectReference Include="../Cohesive.Adapters.Postgres/Cohesive.Adapters.Postgres.csproj" Private="false" PrivateAssets="all" ExcludeAssets="runtime" />
+    <ProjectReference Include="../../Cohesive.Transitions.Assurance/Cohesive.Transitions.Assurance.csproj" Private="false" PrivateAssets="all" ExcludeAssets="runtime" />
+    <ProjectReference Include="../../Cohesive.Simulation.Assurance/Cohesive.Simulation.Assurance.csproj" Private="false" PrivateAssets="all" ExcludeAssets="runtime" />
     <EmbeddedResource Include="AuthoringGuide.md" LogicalName="AuthoringGuide.md" />
+    <EmbeddedResource Include="../Cohesive.Adapters.Postgres/postgres-transactions.md" LogicalName="postgres-transactions.md" />
+    <EmbeddedResource Include="../../Cohesive.Transitions/machine-replay.md" LogicalName="machine-replay.md" />
+    <EmbeddedResource Include="../../Cohesive.Relations/query-export.md" LogicalName="query-export.md" />
   </ItemGroup>
 </Project>

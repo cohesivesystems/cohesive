@@ -10,10 +10,18 @@ namespace Cohesive.Adapters.Mcp.Development;
 // Transport projection only. Domain validators and canonical documents retain semantic authority.
 internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentGuide guide)
 {
+    [McpServerTool(Name = "sdk", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Look up public C# SDK signatures before writing reflection code. Exact short type, member or Type.Member, e.g. PostgresLocalTransition.ApplyAsync, PrepareTransition, TransitionOutcomeDisposition. Includes overloads and enum values. Server build, not project-specific. No snapshot. Page with nextOffset (limit 1-20).")]
+    public SdkMatches Sdk(string query, int offset = 0, int limit = 6)
+        => Invoke(() => SdkSignatures.Find(query, offset, limit));
+
     [McpServerTool(Name = "workspace", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Discover the exported semantic scope, exact snapshot, declared-source freshness, and definition identities. Start here; page with nextOffset.")]
-    public WorkspaceResult<WorkspacePage<WorkspaceSubject>> Workspace(int offset = 0, int limit = 20)
-        => Invoke(() => workspace.Describe(offset, limit));
+    [Description("Start here for snapshotId, freshness and compact id/kind pairs. Pass expectedSnapshot with nextOffset when paging. Use resolve for names, fingerprints and sources or inspect for one exact id.")]
+    public WorkspaceResult<WorkspacePage<WorkspaceIdentity>> Workspace(int offset = 0, int limit = 20, string? expectedSnapshot = null)
+    {
+        var discovery = Invoke(() => workspace.Describe(offset, limit, expectedSnapshot));
+        return ProjectPage(discovery, static subject => new WorkspaceIdentity(subject.Id, subject.Kind));
+    }
 
     [McpServerTool(Name = "resolve", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find definition identities by identity, display name or owning source reference. Returns all matching candidates; never silently chooses an ambiguous name.")]
@@ -26,17 +34,23 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Inspect(id, expectedSnapshot, pointer, offset, limit, sourceOffset, sourceLimit));
 
     [McpServerTool(Name = "check", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Validate exported documents with host-registered domain validators. Does not build source, prove runtime invariants, link external contracts, or validate target realization. Check changedInputs and domainValidationAvailable.")]
-    public WorkspaceResult<WorkspacePage<JsonElement>> Check(string expectedSnapshot, int offset = 0, int limit = 20, int diagnosticOffset = 0)
+    [Description("Validate one exported definition by exact id or omit id to page through all documents. Does not build source, prove runtime invariants, link external contracts, or validate target realization. Check changedInputs and domainValidationAvailable.")]
+    public WorkspaceResult<WorkspacePage<JsonElement>> Check(string expectedSnapshot, int offset = 0, int limit = 20, int diagnosticOffset = 0, string? id = null)
     {
-        var checkedWorkspace = Invoke(() => workspace.Check(expectedSnapshot, offset, limit, diagnosticOffset));
+        var checkedWorkspace = Invoke(() => workspace.Check(expectedSnapshot, offset, limit, diagnosticOffset, id));
         // .NET 10 schema inference cannot serialize default ImmutableArray constructor parameters
         // in DocumentDiagnosticEvidence. Preserve the existing diagnostic wire contract as JSON here;
         // do not introduce a second diagnostic model merely to accommodate transport schema inference.
-        var page = checkedWorkspace.Result;
-        return new(checkedWorkspace.SnapshotId, checkedWorkspace.InputRevision, checkedWorkspace.SemanticFingerprint,
-            checkedWorkspace.ChangedInputs, checkedWorkspace.Limitations,
-            new([.. page.Items.Select(item => JsonSerializer.SerializeToElement(item, DiagnosticOptions))], page.Total, page.NextOffset));
+        return ProjectPage(checkedWorkspace, static item => JsonSerializer.SerializeToElement(item, DiagnosticOptions));
+    }
+
+    static WorkspaceResult<WorkspacePage<TResult>> ProjectPage<T, TResult>(
+        WorkspaceResult<WorkspacePage<T>> workspacePage, Func<T, TResult> project)
+    {
+        var page = workspacePage.Result;
+        return new(workspacePage.SnapshotId, workspacePage.InputRevision, workspacePage.SemanticFingerprint,
+            workspacePage.ChangedInputs, workspacePage.Limitations,
+            new([.. page.Items.Select(project)], page.Total, page.NextOffset));
     }
 
     static readonly JsonSerializerOptions DiagnosticOptions = StrictDocumentJson.CreateOptions();
@@ -47,8 +61,8 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
     [McpServerTool(Name = "learn", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Read versioned authoring and inspection guidance supplied by this host. Static guidance requires no workspace snapshot or exported bundle; it does not claim project-version compatibility.")]
-    public DevelopmentGuide Learn() => guide;
+    [Description("Read a short SDK example by topic: postgres-transactions (atomic writes and rollback), machine-replay (NoChange and machine coverage), query-export (query discovery). Omit topic for host guidance. No snapshot required. Verify versions against the application.")]
+    public DevelopmentGuide Learn(string? topic = null) => topic is null ? guide : Invoke(() => DevelopmentMcpServer.Topic(topic));
 
     [McpServerTool(Name = "references", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find direct consumers of a definition identity in the expected snapshot. Expected is the authored exact reference; Available null means missing, and IsContentMatch verifies content; IsExactMatch also requires revision equality. Missing revisions are unknown, not stale. Review IncompleteDefinitions; this is not transitive impact or compatibility analysis.")]

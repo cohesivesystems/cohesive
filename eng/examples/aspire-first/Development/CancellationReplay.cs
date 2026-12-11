@@ -1,3 +1,4 @@
+using Cohesive.Adapters.Mcp.Development;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Cohesive.Semantics;
@@ -18,7 +19,7 @@ internal sealed record CancellationReplay(string Root, string Scratch, string Sn
 
     internal async Task RequireUnchangedAsync()
     {
-        var workspace = (await CallAsync("workspace")).Deserialize<WorkspaceResult<WorkspacePage<WorkspaceSubject>>>(StrictDocumentJson.CreateOptions())!;
+        var workspace = (await CallAsync("workspace")).Deserialize<WorkspaceResult<WorkspacePage<WorkspaceIdentity>>>(StrictDocumentJson.CreateOptions())!;
         if (workspace.SnapshotId != Snapshot || !workspace.ChangedInputs.IsEmpty)
             throw new InvalidOperationException("Source changed during conformance; rebuild and repeat qualification.");
     }

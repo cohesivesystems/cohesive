@@ -417,6 +417,12 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Equal("b", Assert.Single(calls));
         Assert.Equal(2, page.Total);
         calls.Clear();
+        var exact = workspace.Check(snapshot, id: "b").Result;
+        Assert.Equal(1, exact.Total);
+        Assert.Equal("b", Assert.Single(calls));
+        calls.Clear();
+        Assert.Empty(workspace.Check(snapshot, id: "b", offset: 1).Result.Items);
+        Assert.Throws<KeyNotFoundException>(() => workspace.Check(snapshot, id: "B"));
         Assert.Throws<ArgumentOutOfRangeException>(() => workspace.Check(snapshot, diagnosticOffset: -1));
         Assert.Empty(calls);
     }
@@ -507,11 +513,60 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var tools = new DevelopmentTools(workspace, guide);
         // No export exists yet; the static guide is still available.
         Assert.Same(guide, tools.Learn());
-        Assert.Equal(9, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
+        Assert.NotEqual(guide.Version, tools.Learn("machine-replay").Version);
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("../AuthoringGuide.md"));
+        Assert.Equal(10, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
         Export();
         var result = tools.Check(workspace.Describe().SnapshotId).Result.Items[0];
         Assert.False(result.GetProperty("isValid").GetBoolean());
         Assert.Contains("custom.failure", result.GetRawText());
+    }
+
+    [Fact]
+    public void SdkSignaturesCoverOverloadsEnumsAndPropertiesWithoutReadingTheWorkspace()
+    {
+        var tools = new DevelopmentTools(Open(), new("test", "test"));
+        var first = tools.Sdk("InTransactionAsync", limit: 1);
+        Assert.NotEmpty(first.ServerVersion);
+        Assert.Equal(1, first.Result.NextOffset);
+        var methods = tools.Sdk("intransactionasync").Result;
+        Assert.Contains(methods.Items, x => x.Signature.Contains("IsolationLevel isolationLevel"));
+        Assert.Equal(methods.Items[1], Assert.Single(tools.Sdk("InTransactionAsync", 1, 1).Result.Items));
+        Assert.Contains(tools.Sdk("TransitionOutcomeDisposition").Result.Items, x => x.Signature.StartsWith("DomainRejected ="));
+        Assert.Contains("TransitionDecisionKind Kind", Assert.Single(tools.Sdk("PostgresTransitionResult.Kind").Result.Items).Signature);
+        Assert.NotEmpty(tools.Sdk("TransitionAssurance.Prepare").Result.Items);
+        Assert.NotEmpty(tools.Sdk("Simulation.Define").Result.Items);
+        Assert.Empty(tools.Sdk("PostgresLocalTransaction.Borrow").Result.Items);
+        Assert.Empty(tools.Sdk("System.IO.File").Result.Items);
+        Assert.Null(tools.Sdk("InTransactionAsync", int.MaxValue).Result.NextOffset);
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Sdk(" "));
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Sdk("Prepare", limit: 21));
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Sdk("Prepare", offset: -1));
+    }
+
+    [Fact]
+    public void CompactDiscoveryPreservesOrderedPagesAndSnapshotEvidence()
+    {
+        Export([Document("b", "second"), Document("a", "first")]);
+        var workspace = Open();
+        var tools = new DevelopmentTools(workspace, new("test", "test"));
+        var full = workspace.Describe();
+        var first = tools.Workspace(limit: 1);
+        Assert.Equal(full.SnapshotId, first.SnapshotId);
+        Assert.Equal(full.InputRevision, first.InputRevision);
+        Assert.Equal(full.SemanticFingerprint, first.SemanticFingerprint);
+        Assert.Equal(full.Limitations.ToArray(), first.Limitations.ToArray());
+        Assert.Equal(2, first.Result.Total);
+        var next = Assert.IsType<int>(first.Result.NextOffset);
+        Assert.Equal(1, next);
+        var last = tools.Workspace(next, 1, first.SnapshotId);
+        Assert.Null(last.Result.NextOffset);
+        Assert.Equal(full.Result.Items.Select(item => (item.Id, item.Kind)),
+            first.Result.Items.Concat(last.Result.Items).Select(item => (item.Id, item.Kind)));
+        Assert.Equal(full.Result.Items[0], tools.Inspect("a", first.SnapshotId).Result.Subject);
+        Assert.Equal(full.Result.Items.ToArray(), tools.Resolve("same name", first.SnapshotId).Result.Items.ToArray());
+        Export([Document("c", "changed")]);
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Workspace(1, 1, first.SnapshotId));
     }
 
     [Fact]
@@ -528,11 +583,40 @@ public sealed class SemanticWorkspaceTests : IDisposable
                 Path.Combine(basePath, "Cohesive.Adapters.Mcp.Development.dll"), root, Bundle]
         }), cancellationToken: timeout.Token);
         var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
-        Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "references", "resolve", "workspace"], tools.Select(t => t.Name).Order());
+        Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "references", "resolve", "sdk", "workspace"], tools.Select(t => t.Name).Order());
         Assert.Contains(Cohesive.Api.ApiContractCompatibility.Policy, tools.Single(tool => tool.Name == "compatibility").Description);
+        foreach (var (topic, example) in new[]
+        {
+            ("postgres-transactions", "TransitionDecisionKind.Applied"),
+            ("machine-replay", "TransitionOutcomeDisposition.NoChange"),
+            ("query-export", "queries.Definition")
+        })
+        {
+            var lesson = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = topic },
+                cancellationToken: timeout.Token);
+            Assert.False(lesson.IsError ?? false);
+            var text = lesson.StructuredContent!.Value.GetProperty("content").GetString()!;
+            Assert.Contains(example, text);
+            Assert.InRange(text.Length, 1, 2400);
+        }
+        var lookup = await client.CallToolAsync("sdk", new Dictionary<string, object?>
+            { ["query"] = "PostgresLocalTransition.ApplyAsync" }, cancellationToken: timeout.Token);
+        Assert.False(lookup.IsError ?? false);
+        var signature = lookup.StructuredContent!.Value.GetProperty("result").GetProperty("items")[0];
+        Assert.Contains("PostgresTransitionResult<TEntity, TOutcome>?", signature.GetProperty("signature").GetString());
+        Assert.Contains("ActivationId invocation", signature.GetProperty("signature").GetString());
         var discovery = await client.CallToolAsync("workspace", cancellationToken: timeout.Token);
         Assert.False(discovery.IsError ?? false);
         var snapshot = discovery.StructuredContent!.Value.GetProperty("snapshotId").GetString()!;
+        var identity = discovery.StructuredContent.Value.GetProperty("result").GetProperty("items")[0];
+        Assert.Equal(["id", "kind"], identity.EnumerateObject().Select(property => property.Name).Order());
+        Assert.Equal("orders/cancel", identity.GetProperty("id").GetString());
+        var targeted = await client.CallToolAsync("check", new Dictionary<string, object?>
+            { ["expectedSnapshot"] = snapshot, ["id"] = "orders/cancel" }, cancellationToken: timeout.Token);
+        Assert.False(targeted.IsError ?? false);
+        var resultPage = targeted.StructuredContent!.Value.GetProperty("result");
+        Assert.Equal(1, resultPage.GetProperty("total").GetInt32());
+        Assert.Equal("orders/cancel", resultPage.GetProperty("items")[0].GetProperty("id").GetString());
         foreach (var tool in new[] { "resolve", "inspect", "check", "learn", "compare", "references", "impact" })
         {
             var arguments = new Dictionary<string, object?>();
@@ -622,6 +706,9 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var workspace = DevelopmentMcpServer.CreateDefaultWorkspace(root, Bundle);
         var snapshot = workspace.Describe();
         Assert.Equal(2, snapshot.Result.Total);
+        var candidate = Assert.Single(workspace.Resolve("query", snapshot.SnapshotId).Result.Items, x => x.Id == "query");
+        var selected = Assert.Single(workspace.Check(snapshot.SnapshotId, id: candidate.Id).Result.Items);
+        Assert.True(selected.IsValid && selected.DomainValidationAvailable);
         var edge = Assert.Single(workspace.References("query", snapshot.SnapshotId).Result.References.Items);
         Assert.True(edge.IsContentMatch);
         Assert.False(edge.IsExactMatch);
