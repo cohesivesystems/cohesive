@@ -40,15 +40,15 @@ public sealed class RelationQueryGroups<TNode, T, TKey>
     internal RelationQueryGroups(RelationQueryExpressionBoundNode<TNode, T> input, Expression<Func<T, TKey>> key) =>
         (this.input, this.key) = (input, key ?? throw new ArgumentNullException(nameof(key)));
 
-    /// <summary>Projects grouping keys and exact sums into an anonymous type or record.</summary>
-    /// <remarks>Project every key component and at least one Enumerable.Sum selector. Rename or reorder
+    /// <summary>Projects grouping keys and exact sums and all-members decisions into an anonymous type or record.</summary>
+    /// <remarks>Project every key component and Enumerable.Sum or Enumerable.All selectors. Rename or reorder
     /// fields in the constructor as needed. Unsupported expressions fail during authoring.</remarks>
     public RelationQueryExpressionBoundNode<AggregateQueryNode, TResult> Select<TResult>(
         Expression<Func<IGrouping<TKey, T>, TResult>> projection) where TResult : notnull
     {
         ArgumentNullException.ThrowIfNull(projection);
         if (projection.Body is not NewExpression result)
-            throw new ArgumentException("Expected a constructor projection of group keys and sums.", nameof(projection));
+            throw new ArgumentException("Expected a constructor projection of group keys and aggregates.", nameof(projection));
 
         var owner = input.Binding.Owner;
         var fields = owner.ExpressionLowerer.ConstructorProjectionMembers(result, "group-by/select");
@@ -65,18 +65,19 @@ public sealed class RelationQueryGroups<TNode, T, TKey>
                 var expression = result.Arguments[i];
                 var field = fields[i];
                 var target = owner.ResolveMemberPath(typeof(TResult), [field]);
-                if (expression is MethodCallExpression sum && sum.Method.DeclaringType == typeof(Enumerable)
-                    && sum.Method.Name == nameof(Enumerable.Sum) && sum.Arguments.Count == 2
-                    && sum.Arguments[0] == group && sum.Arguments[1] is LambdaExpression selector)
+                if (expression is MethodCallExpression call && call.Method.DeclaringType == typeof(Enumerable)
+                    && call.Method.Name is nameof(Enumerable.Sum) or nameof(Enumerable.All) && call.Arguments.Count == 2
+                    && call.Arguments[0] == group && call.Arguments[1] is LambdaExpression selector)
                 {
-                    builder.Value(target, field.PropertyType, AggregateOperator.Sum, selector, [input.Binding]);
+                    var operation = call.Method.Name == nameof(Enumerable.All) ? AggregateOperator.All : AggregateOperator.Sum;
+                    builder.Value(target, field.PropertyType, operation, selector, [input.Binding]);
                     continue;
                 }
 
                 var wholeKey = IsKey(expression);
                 var component = expression is MemberExpression part && IsKey(part.Expression) ? part.Member : null;
                 if (!wholeKey && (component is null || !keys.Any(k => k.Member == component)))
-                    throw new ArgumentException($"Expected a group key or group.Sum(selector) for '{field.Name}'.", nameof(projection));
+                    throw new ArgumentException($"Expected a group key, group.Sum(selector), or group.All(predicate) for '{field.Name}'.", nameof(projection));
                 foreach (var keyPart in keys)
                 {
                     if (!wholeKey && keyPart.Member != component) continue;

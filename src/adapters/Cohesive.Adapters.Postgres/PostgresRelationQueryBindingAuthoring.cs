@@ -421,7 +421,7 @@ public sealed class PostgresRelationQueryStorageBindingBuilder
         decisions.Add(Configuration(prefix + "tableName", declaration.TableName));
         decisions.Add(Configuration(prefix + "columnMappingConvention", convention));
         var fields = BuildFields(declaration, convention, consumedColumns, decisions);
-        var identity = BuildIdentity(declaration, convention, consumedColumns, decisions);
+        var identity = declaration.CompositeKey.IsDefault ? BuildIdentity(declaration, convention, consumedColumns, decisions) : null;
         var partition = BuildPartition(declaration, convention, consumedColumns, decisions);
         var references = BuildRelationshipReferences(
             declaration,
@@ -448,7 +448,7 @@ public sealed class PostgresRelationQueryStorageBindingBuilder
                 fields.Value,
                 references,
                 intervalValidities,
-                partition);
+                partition, declaration.CompositeKey);
         }
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException)
         {
@@ -1279,6 +1279,7 @@ public sealed class PostgresRelationQueryStorageBindingBuilder
         public Effective<PostgresRelationQueryColumnMappingConvention>? ColumnConvention { get; set; }
         public Dictionary<FieldPath, Effective<string>> Columns { get; } = [];
         public Dictionary<FieldPath, PostgresRelationQueryColumnOptions> ColumnOptions { get; } = [];
+        public ImmutableArray<string> CompositeKey { get; set; }
         public IdentityDeclaration? IdentityPath { get; set; }
         public PartitionDeclaration? PartitionPath { get; set; }
         public Dictionary<RelationQueryInputId, RelationshipReferenceDeclaration> RelationshipReferences { get; } = [];
@@ -1375,6 +1376,8 @@ public class PostgresRelationQueryTableBindingBuilder
             owner.Duplicate(declaration.Input, "column-options/" + semanticPath);
         return this;
     }
+
+    internal void CompositeKey(ImmutableArray<string> columns) => declaration.CompositeKey = columns;
 
     /// <summary>Declares the unique, non-null observation identity column.</summary>
     /// <param name="semanticPath">Semantic identity field path.</param>

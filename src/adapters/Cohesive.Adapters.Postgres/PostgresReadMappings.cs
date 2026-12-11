@@ -45,15 +45,20 @@ public sealed partial class PostgresPersistenceBindings
 
 internal sealed record PostgresReadColumn(string Name, PostgresRelationQueryColumnOptions? Options);
 
-internal sealed record PostgresReadTable(string Name, string Schema, FieldPath Identity,
+internal sealed record PostgresReadTable(string Name, string Schema, ImmutableArray<FieldPath> Key,
     ImmutableDictionary<FieldPath, PostgresReadColumn> Columns)
 {
     internal void Bind(PostgresRelationQueryStorageBindingBuilder binding, RelationQueryPlacedInput input) =>
         binding.Table(input, Name, table =>
         {
             table.Schema(Schema);
-            var identity = Columns[Identity];
-            table.Identity(Identity, identity.Name, identity.Options);
+            if (Key.Length == 1)
+            {
+                var identity = Columns[Key[0]];
+                table.Identity(Key[0], identity.Name, identity.Options);
+            }
+            else
+                table.CompositeKey([.. Key.Select(path => Columns[path].Name)]);
             foreach (var field in input.Fields)
             {
                 var path = field.Input.Field.Path;
@@ -75,7 +80,8 @@ public sealed class PostgresReadTableBuilder<T> where T : notnull
 {
     readonly ClrAuthoringShape<T> shape;
     readonly Dictionary<FieldPath, PostgresReadColumn> columns = [];
-    FieldPath? identity;
+    ImmutableArray<FieldPath> key;
+    PostgresRelationQueryColumnOptions? keyDefaults;
 
     internal PostgresReadTableBuilder(ClrAuthoringShape<T> shape) => this.shape = shape;
 
@@ -83,8 +89,16 @@ public sealed class PostgresReadTableBuilder<T> where T : notnull
     public PostgresReadTableBuilder<T> Identity<TValue>(Expression<Func<T, TValue>> field,
         PostgresRelationQueryColumnOptions? options = null, string? column = null)
     {
-        if (identity is not null) throw new ArgumentException("A read table has one identity.");
-        identity = Add(field, options, column);
+        if (!key.IsDefault) throw new ArgumentException("A read table has one identity.");
+        if (field.Body is not NewExpression)
+            key = [Add(field, options, column)];
+        else
+        {
+            if (column is not null || options?.Ordering.HasFlag(PostgresRelationQueryOrderingCapability.StableUnique) == true)
+                throw new ArgumentException("Use Column for a component override. Only the complete tuple is unique.", nameof(field));
+            key = shape.KeyFields(field);
+            keyDefaults = options;
+        }
         return this;
     }
 
@@ -105,8 +119,20 @@ public sealed class PostgresReadTableBuilder<T> where T : notnull
         return path;
     }
 
-    internal PostgresReadTable Build(string table, string schema) => new(
-        PostgresRelationQueryStorageBinding.RequireIdentifier(table, nameof(table)),
-        PostgresRelationQueryStorageBinding.RequireIdentifier(schema, nameof(schema)),
-        identity ?? throw new ArgumentException("Declare a read table identity."), columns.ToImmutableDictionary());
+    internal PostgresReadTable Build(string table, string schema)
+    {
+        if (key.IsDefault) throw new ArgumentException("Declare a read table identity.");
+        var effective = columns.ToImmutableDictionary().ToBuilder();
+        foreach (var path in key)
+        {
+            if (!effective.TryGetValue(path, out var mapped))
+                effective[path] = new(PostgresReadTable.DefaultColumn(path), keyDefaults);
+            else if (mapped.Options is null)
+                effective[path] = mapped with { Options = keyDefaults };
+        }
+        if (key.Select(path => effective[path].Name).Distinct(StringComparer.Ordinal).Count() != key.Length)
+            throw new ArgumentException("Composite key fields must select distinct PostgreSQL columns.");
+        return new(PostgresRelationQueryStorageBinding.RequireIdentifier(table, nameof(table)),
+            PostgresRelationQueryStorageBinding.RequireIdentifier(schema, nameof(schema)), key, effective.ToImmutable());
+    }
 }

@@ -2500,6 +2500,13 @@ public sealed partial class PostgresRelationQueryCompiler
             RelationQueryExpressionSiteAnalysis site,
             Environment environment)
         {
+            if (NullishGuard(binary) is { } guard)
+            {
+                var value = CompileField(guard.Path, guard.Binding, site, environment);
+                return new(binary.Operator == BinaryOperator.Eq ? SqlExpression.IsNull(value.Expression)
+                    : SqlExpression.IsNotNull(value.Expression), BooleanContract, PostgresRelationQueryValueEncoding.Boolean,
+                    null, PostgresRelationQueryOrderingCapability.None, null, null, null);
+            }
             var leftContract = Analyze(binary.Left, site, "left");
             var rightContract = Analyze(binary.Right, site, "right");
             var node = site.Node ?? branch.Node;
@@ -2618,6 +2625,12 @@ public sealed partial class PostgresRelationQueryCompiler
             };
         }
 
+        // coalesce(field, null) == null tests both native null and outer absence.
+        static FieldExpr? NullishGuard(Expr expression) => expression is BinaryExpr
+            { Operator: BinaryOperator.Eq or BinaryOperator.Ne, Right: ConstantExpr { Value.Kind: ObservationValueKind.Null },
+              Left: CallExpr { Function: ExprFunctionNames.Coalesce, Arguments: [FieldExpr field, ConstantExpr { Value.Kind: ObservationValueKind.Null }] } }
+            ? field : null;
+
         CompiledExpression CompileConditional(
             ConditionalExpr conditional,
             RelationQueryExpressionSiteAnalysis site,
@@ -2633,6 +2646,14 @@ public sealed partial class PostgresRelationQueryCompiler
                     "Conditional branches require the same exact PostgreSQL scalar encoding.", site.Node ?? branch.Node);
             }
 
+            if (NullishGuard(conditional.Test) is { Binding: { } binding })
+            {
+                // A non-null field proves its own containing row exists in this branch only.
+                if (((BinaryExpr)conditional.Test).Operator == BinaryOperator.Ne)
+                    whenTrue = DischargePresence(whenTrue, binding);
+                else
+                    whenFalse = DischargePresence(whenFalse, binding);
+            }
             if (!PresenceEqual(whenTrue.PresenceDependencies, whenFalse.PresenceDependencies))
             {
                 throw Fail(
@@ -2661,6 +2682,10 @@ public sealed partial class PostgresRelationQueryCompiler
                     : null,
                 IsNullTextConstant: whenTrue.IsNullTextConstant && whenFalse.IsNullTextConstant);
         }
+
+        static CompiledExpression DischargePresence(CompiledExpression value, ValueBindingId binding) =>
+            value.PresenceDependencies.IsDefaultOrEmpty ? value
+                : value with { PresenceDependencies = value.PresenceDependencies.Remove(binding) };
 
         static bool PresenceEqual(
             ImmutableArray<ValueBindingId> left,
@@ -2764,13 +2789,16 @@ public sealed partial class PostgresRelationQueryCompiler
                 .OrderBy(static binding => binding.Value, StringComparer.Ordinal)
         ];
 
+        static bool ExactNumber(PostgresRelationQueryValueEncoding encoding) => encoding is
+            PostgresRelationQueryValueEncoding.Int32 or PostgresRelationQueryValueEncoding.Int64 or PostgresRelationQueryValueEncoding.Numeric;
+
         (CompiledExpression Left, CompiledExpression Right) PrepareComparison(
             CompiledExpression left,
             CompiledExpression right,
             QueryNodeId node,
             bool ordering)
         {
-            if (left.Encoding != right.Encoding)
+            if (left.Encoding != right.Encoding && !(ExactNumber(left.Encoding) && ExactNumber(right.Encoding)))
             {
                 throw Fail(PostgresRelationQueryCompilationDiagnosticCodes.UnsupportedExpression,
                     "Compared operands do not share one exact PostgreSQL scalar encoding.", node);

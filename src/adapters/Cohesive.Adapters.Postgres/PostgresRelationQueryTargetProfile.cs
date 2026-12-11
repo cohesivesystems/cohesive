@@ -352,6 +352,7 @@ public static class PostgresRelationQueryTargetProfile
             yield return ExprCapabilities.ForAggregate(aggregate);
         }
 
+        yield return ExprCapabilities.ForFunction(ExprFunctionNames.Coalesce);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.EndsWith);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.StartsWith);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.TextContains);

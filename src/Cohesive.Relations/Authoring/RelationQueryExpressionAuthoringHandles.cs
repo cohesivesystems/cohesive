@@ -85,6 +85,19 @@ public abstract class RelationQueryExpressionValueBinding : ExpressionBinding
         Structural = structural;
     }
 
+    // A required non-null member is a portable witness for an outer row, even if its other members are null.
+    internal override FieldPath? RowPresenceWitness
+    {
+        get
+        {
+            if (Shape is not { } id) return null;
+            var member = Owner.Clr.GetShapeDocument(id).Graph.GetShape(id.ShapeId).Fields
+                .FirstOrDefault(f => f.Presence == FieldPresence.Required && f.Nullability == FieldNullability.NonNullable
+                    && f.Cardinality == FieldCardinality.Single && f.Type is ScalarTypeRef);
+            return member is null ? null : FieldPath.FromField(member.Name.Value);
+        }
+    }
+
     internal new RelationQueryExpressionAuthoring Owner => (RelationQueryExpressionAuthoring)base.Owner;
 
     /// <summary>Query-owned structural binding used by the Relations authoring core.</summary>

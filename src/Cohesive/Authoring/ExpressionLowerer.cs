@@ -333,7 +333,7 @@ public sealed class ExpressionLowerer
                     binding.Id,
                     binding.ClrType,
                     binding.MemberPathResolver,
-                    binding.UsesImportedMapping));
+                    binding.UsesImportedMapping) with { Input = binding });
         }
 
         return new(parameters, activeCurrentItem: null);
@@ -673,14 +673,21 @@ public sealed class ExpressionLowerer
                 suggestion: "Use a supported comparison, short-circuit Boolean operator, or arithmetic operator.")
         };
 
-        var left = Translate(binary.Left, scope, sourceReference, expressionPath + "/left");
+        // Int32 and Int64 widen exactly to decimal. Canonical numeric comparisons already
+        // compare those values exactly; an arbitrary conversion or arithmetic still needs its own proof.
+        Expression Operand(Expression value) => operation is BinaryOperator.Eq or BinaryOperator.Ne or
+            BinaryOperator.Gt or BinaryOperator.Ge or BinaryOperator.Lt or BinaryOperator.Le
+            && value is UnaryExpression { NodeType: ExpressionType.Convert, Type: var type, Operand: var integer, Method: { } method }
+            && type == typeof(decimal) && (integer.Type == typeof(int) || integer.Type == typeof(long))
+            && method.DeclaringType == typeof(decimal) && method.Name == "op_Implicit" ? integer : value;
+        var left = Translate(Operand(binary.Left), scope, sourceReference, expressionPath + "/left");
         var rightScope = binary.NodeType switch
         {
             ExpressionType.AndAlso => ApplyConditionFacts(binary.Left, whenTrue: true, scope),
             ExpressionType.OrElse => ApplyConditionFacts(binary.Left, whenTrue: false, scope),
             _ => scope
         };
-        var right = Translate(binary.Right, rightScope, sourceReference, expressionPath + "/right");
+        var right = Translate(Operand(binary.Right), rightScope, sourceReference, expressionPath + "/right");
         ValidateExactBinaryDomain(binary, expressionPath, sourceReference);
 
         return new BinaryExpr(
@@ -2397,6 +2404,17 @@ public sealed class ExpressionLowerer
 
         var left = StripExactConversions(binary.Left, sourceReference, expressionPath + "/left");
         var right = StripExactConversions(binary.Right, sourceReference, expressionPath + "/right");
+        var operand = left is ConstantExpression { Value: null } ? right
+            : right is ConstantExpression { Value: null } ? left : null;
+        if (operand is ParameterExpression row && scope.Parameters.TryGetValue(row, out var target)
+            && (binary.Method is null || IsCompilerGeneratedReferenceNullOperator(binary.Method, row.Type))
+            && target.Input?.RowPresenceWitness is { } witness)
+        {
+            var valueOrNull = Expr.Coalesce(Expr.Field(target.Binding, witness), Expr.Null());
+            expression = binary.NodeType == ExpressionType.Equal
+                ? Expr.Eq(valueOrNull, Expr.Null()) : Expr.Ne(valueOrNull, Expr.Null());
+            return true;
+        }
         var member = left is ConstantExpression { Value: null } ? right as MemberExpression
             : right is ConstantExpression { Value: null } ? left as MemberExpression
             : null;
@@ -3422,6 +3440,8 @@ public sealed class ExpressionLowerer
         ClrMemberPathResolver? MemberPathResolver,
         bool UsesImportedMapping)
     {
+        public ExpressionBinding? Input { get; init; }
+
         public static ParameterTarget ForBinding(
             ValueBindingId binding,
             Type rootType,
