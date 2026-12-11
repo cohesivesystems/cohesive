@@ -134,3 +134,26 @@ The portable input remains explicit: Unit is the existing singleton wire value `
 the shared CLR mapper to a closed singleton value contract. Other strings and null do not satisfy it.
 There is no application action enum, implicit nullable input or changed Unit serializer. Exact transition
 identity, revision, validation and input admission still apply after serialization.
+
+### Enum lifecycles and discovered handles
+
+```csharp
+var machine = Machine.Define("order.lifecycle", "1");
+var states = machine.EnumStates(OrderStatus.Draft, finals: [OrderStatus.Shipped]);
+var pack = machine.Action("pack");
+pack.Edge().From(states[OrderStatus.Submitted]).To(states[OrderStatus.Packed]);
+pack.Edge("pack-again").From(states[OrderStatus.Packed]).To(states[OrderStatus.Packed]);
+// Declare the other edges before binding the machine.
+var binding = states.Bind((Order order) => order.Status);
+```
+
+Enum member names identify machine states. Each state's assigned value uses the enum's serialized representation.
+Aliases and states without an enum mapping fail during setup. For a no-input action,
+`orders.OnAction(pack, (_, _) => false, true, revision: new("3"))` uses the entity name and action ID
+as the transition ID. Pass `id:` for another identity. Use the transition builder for additional guards or effects.
+
+Inside a domain constructor, `DiscoverHandles(DomainDiscovery.For<FulfillmentDomain>().WithMachine(binding))`
+initializes properties such as `public DomainEntity<Order> Orders { get; private set; } = null!;`.
+Each included entity has one public auto-property on the model. Discovery validates the entire selection
+before assigning properties. This opt-in setup uses reflection and closed generic methods. The explicit
+`Discover(catalog, select)` projection also supports selecting subsets and grouping handles.

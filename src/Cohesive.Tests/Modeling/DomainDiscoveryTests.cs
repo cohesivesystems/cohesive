@@ -8,6 +8,35 @@ namespace Cohesive.Tests.Modeling;
 
 public sealed class DomainDiscoveryTests
 {
+    sealed class PropertyDomain : DomainModel
+    {
+        public DomainEntity<Order> Orders { get; private set; } = null!;
+        public DomainEntity<Customer> Customers { get; private set; } = null!;
+        public PropertyDomain() : base("4") => DiscoverHandles(DomainDiscovery.For<Module>());
+    }
+
+    sealed class DuplicateProperties() : DomainModel("4")
+    {
+        public DomainEntity<Order>? First { get; private set; }
+        public DomainEntity<Order>? Second { get; private set; }
+        public void Register() => DiscoverHandles(DomainDiscovery.For<Module>());
+    }
+
+    [Fact]
+    public void Property_discovery_preserves_definition_ownership_and_rejects_duplicate_handles_atomically()
+    {
+        var first = new PropertyDomain();
+        var second = new PropertyDomain();
+        Assert.Equal("4", first.Definition.Version);
+        Assert.Contains(first.Definition.Entities, entity => ReferenceEquals(entity, first.Orders.Definition));
+        Assert.Contains(first.Definition.Entities, entity => ReferenceEquals(entity, first.Customers.Definition));
+        Assert.NotSame(first.Orders.Definition, second.Orders.Definition);
+        var duplicate = new DuplicateProperties();
+        Assert.Contains("Second", Assert.Throws<ArgumentException>(duplicate.Register).Message);
+        Assert.Null(duplicate.First);
+        Assert.Null(duplicate.Second);
+    }
+
     [Fact]
     public void Discovered_machine_is_shared_by_registration_and_typed_handles_only_in_the_selected_catalog()
     {
