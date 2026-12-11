@@ -42,12 +42,17 @@ public sealed class RelationQueryInMemorySources
     readonly RelationQueryPlacementBuilder placement;
     readonly Dictionary<RelationQueryInputId, ImmutableArray<(string Id, ObservationValue Value)>> sources = [];
     readonly HashSet<RelationQueryInputId> ownerScopedInputs = [];
+    readonly bool prepareScalarReaders;
     bool explicitPlacement;
     string? rootIdentityField;
+    internal GraphShapeId RootShape => GetGraphShape(new(plan.InputContract.Sources.Single(s => s.Role == RelationQuerySourceInputRole.RelationRoot), null));
+    internal bool UsesDefaultPlacement => !explicitPlacement;
+    internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input];
+    internal bool HasScopedChildren(RelationQueryInputId input) => ownerScopedInputs.Contains(input);
     internal IRelationRequirementGapPolicy? GapPolicy { get; private set; }
 
     internal RelationQueryInMemorySources(CompiledRelationQueryPlan plan,
-        ImmutableDictionary<Type, QualifiedShapeId> sourceTypes, int maximumRows)
+        ImmutableDictionary<Type, QualifiedShapeId> sourceTypes, int maximumRows, bool prepareScalarReaders = false)
     {
         foreach (var traversal in plan.InputContract.Traversals)
         {
@@ -59,6 +64,7 @@ public sealed class RelationQueryInMemorySources
         this.plan = plan;
         this.sourceTypes = sourceTypes;
         this.maximumRows = maximumRows;
+        this.prepareScalarReaders = prepareScalarReaders;
         placement = RelationQueryPlacement.For(plan);
     }
 
@@ -164,6 +170,7 @@ public sealed class RelationQueryInMemorySources
         if (sources.ContainsKey(input.Id))
             throw new InvalidOperationException($"Source '{input.Node}' is already configured.");
         var graphShape = GetGraphShape(input);
+        var admit = prepareScalarReaders ? RootedInputAdmission<T>.Prepare(graphShape) : null;
         var snapshot = ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>();
         var keys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var row in rows)
@@ -171,7 +178,7 @@ public sealed class RelationQueryInMemorySources
             if (snapshot.Count == maximumRows)
                 throw new ArgumentException($"Source '{input.Node}' exceeds its row limit of {maximumRows}.", nameof(rows));
             ArgumentNullException.ThrowIfNull(row);
-            var value = Observation.Create(graphShape, ObservationValue.FromObject(row)).Value;
+            var value = (admit is null ? Observation.Create(graphShape, ObservationValue.FromObject(row)) : admit(row)).Value;
             if (!value.TryGetProperty(field, out var key) || key.Kind != ObservationValueKind.String
                 || string.IsNullOrWhiteSpace(key.String))
                 throw new ArgumentException($"Source '{input.Node}' requires unique, nonempty string identities.", nameof(rows));
@@ -322,8 +329,12 @@ public sealed class RelationQueryInMemorySources
                     ? RelationQuerySourceReadFields.CreateSemantic(contract.Fields, binding)
                     : RelationQuerySourceReadFields.CreateInverse(contract.Fields, binding, binding.RelationshipKeys.Single())
                         .Sort(RelationQuerySourceReadField.CompareCanonical);
-                return new MemoryReader(new(source.Id, source.ExecutionDomain, source.TargetProfile,
-                    RelationQueryLogicalPartitionIdentity.WholeSource), binding, fields, sources[binding.Input]);
+                RelationQuerySourceReaderDescriptor descriptor = new(source.Id, source.ExecutionDomain,
+                    source.TargetProfile, RelationQueryLogicalPartitionIdentity.WholeSource);
+                var rows = sources[binding.Input];
+                return prepareScalarReaders
+                    ? (IRelationQuerySourceReader)new DeferredReader(descriptor, () => new MemoryReader(descriptor, binding, fields, rows))
+                    : new MemoryReader(descriptor, binding, fields, rows);
             }).ToArray();
         return new BoundEvaluator(request, field, prepared.Bind(readers, GapPolicy));
     }
@@ -388,6 +399,21 @@ public sealed class RelationQueryInMemorySources
                 }
             }
             return evaluator.EvaluateAsync(evaluation, cancellationToken);
+        }
+    }
+
+    // A mapped-only batch never needs the reader's canonical evidence projections.
+    sealed class DeferredReader(RelationQuerySourceReaderDescriptor descriptor, Func<MemoryReader> create)
+        : IRelationQuerySourceReader
+    {
+        readonly Lazy<MemoryReader> reader = new(create);
+        public RelationQuerySourceReaderDescriptor Descriptor => descriptor;
+
+        public ValueTask<RelationQuerySourceReadResult> ReadAsync(RelationQuerySourceReadRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return reader.Value.ReadAsync(request, cancellationToken);
         }
     }
 

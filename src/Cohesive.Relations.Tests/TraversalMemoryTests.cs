@@ -259,6 +259,75 @@ public sealed class TraversalMemoryTests
     }
 
     [Fact]
+    public async Task DirectMappingRetainsFrozenInputsCanonicalOrderAndOneDetailedEvaluation()
+    {
+        var routes = Routes();
+        Load[] loads = [new("z", "c", null), new("a", "c", null)];
+        Customer[] customers = [new("c", "Ada")];
+        Stop[] stops = [new("two", "z", 2), new("one", "z", 1), new("one", "a", 7)];
+        var configured = 0;
+        var mapped = await routes.MapInMemoryAsync(loads, sources =>
+        {
+            configured++;
+            sources.WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull)
+                .Bind(customers).BindChildren(stops);
+        });
+        Assert.True(mapped.UsedDirectMapping);
+        Assert.True(mapped.IsSuccessful);
+        loads[0] = new("replaced", "other", null);
+        customers[0] = new("other", "Eve");
+        stops[0] = new("different", "z", 99);
+        var detailed = await Task.WhenAll(Enumerable.Range(0, 8)
+            .Select(_ => Task.Run(mapped.GetEvaluationAsync)));
+        Assert.Equal(1, configured);
+        Assert.All(detailed, item => Assert.Same(detailed[0], item));
+        Assert.Equal(mapped.Evaluation, detailed[0].Evaluation.Evaluation);
+        Assert.True(detailed[0].IsSuccessful);
+        Assert.Equal(new[] { "a", "z" }, mapped.Rows.Select(r => r.Id));
+        Assert.Equal(new[] { "one", "two" }, mapped.Rows[1].Stops.Select(r => r.Id));
+        Assert.Equal(JsonSerializer.Serialize(routes.Materialize(detailed[0])), JsonSerializer.Serialize(mapped.Rows));
+    }
+
+    [Fact]
+    public async Task DirectMappingPreservesFailureBudgetsCancellationAndCustomPolicyCalls()
+    {
+        var routes = Routes();
+        Customer[] customers = [new("c", "Ada")];
+        Stop[] stops = [new("1", "a", 1)];
+        Load[] roots = [new("a", "missing", null)];
+        var calls = 0;
+        var custom = new RelationRequirementGapPolicy(new("tests/custom-rooted"),
+            RelationRequirementGapPolicySource.Explicit, (gap, impact) =>
+            {
+                calls++;
+                return RelationRequirementGapPolicy.OptionalNull.Decide(gap, impact);
+            });
+        foreach (var policy in new[] { RelationRequirementGapPolicy.OptionalNull, custom })
+        {
+            var mapped = await routes.MapInMemoryAsync(roots, s =>
+                s.WithRequirementGapPolicy(policy).Bind(customers).BindChildren(stops));
+            Assert.False(mapped.UsedDirectMapping);
+            Assert.False(mapped.IsSuccessful);
+            Assert.Empty(mapped.Rows);
+            var count = calls;
+            var detailed = await mapped.GetEvaluationAsync();
+            Assert.Same(detailed, await mapped.GetEvaluationAsync());
+            Assert.Contains(detailed.Result!.RequirementGapAnalysis.Gaps, g => g.Occurrence?.ObservationIdentity == "a");
+            Assert.Equal(count, calls);
+        }
+        Assert.True(calls > 0);
+        roots[0] = new("a", "c", null);
+        void Configure(RelationQueryInMemorySources s) =>
+            s.WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull).Bind(customers).BindChildren(stops);
+        var bounded = await routes.MapInMemoryAsync(roots, Configure, maximumRows: 1);
+        var reference = await routes.EvaluateInMemoryAsync(roots, Configure, maximumRows: 1);
+        Assert.False(bounded.UsedDirectMapping);
+        Assert.Equal(reference.Status, (await bounded.GetEvaluationAsync()).Status);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            routes.MapInMemoryAsync(roots, Configure, cancellationToken: new CancellationToken(true)).AsTask());
+    }
+
+    [Fact]
     public async Task ConcurrentSnapshotsShareOnlyPlanning()
     {
         var routes = Routes();
