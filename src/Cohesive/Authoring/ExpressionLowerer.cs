@@ -2402,6 +2402,11 @@ public sealed class ExpressionLowerer
         if (binary.NodeType is not (ExpressionType.Equal or ExpressionType.NotEqual))
             return false;
 
+        // A non-nullable value cannot participate in a row/member null guard.
+        // Leave numeric conversions to the exact comparison lowering below.
+        if (binary.Left.Type.IsValueType && Nullable.GetUnderlyingType(binary.Left.Type) is null)
+            return false;
+
         var left = StripExactConversions(binary.Left, sourceReference, expressionPath + "/left");
         var right = StripExactConversions(binary.Right, sourceReference, expressionPath + "/right");
         var operand = left is ConstantExpression { Value: null } ? right

@@ -76,7 +76,7 @@ public sealed class PostgresStockCoverageTests
             .BindRows(clr.Shape<Stock>(), new[] { Stocks[0], Stocks[0] with { Units = 99 } }, x => new { x.Location, x.Sku }), 20));
     }
 
-    static readonly Line[] Lines = [new(1, 1, 7, 1, 2), new(2, 1, 7, 1, 3), new(3, 1, 7, 2, 1)];
+    static readonly Line[] Lines = [new(1, 6, 7, 1, 2), new(2, 6, 7, 1, 3), new(3, 6, 7, 2, 1)];
     static readonly Stock[] Stocks = [new(7, 1, 4), new(8, 1, 100), new(8, 2, 100)];
 
     static RelationQuery<Cohesive.Prelude.Unit, Ticket[]> Coverage()
@@ -92,6 +92,7 @@ public sealed class PostgresStockCoverageTests
             .Select((d, l) => new { l.Ticket, l.Quantity, Covered = d.Required <= d.Available })
             .GroupBy(l => l.Ticket)
             .Select(g => new Ticket(g.Key, g.Sum(l => l.Quantity), g.All(l => l.Covered)))
+            .Where(t => t.Units == t.Id)
             .BuildArrayQuery(new("tickets"), new("Tickets"));
     }
 
@@ -100,8 +101,8 @@ public sealed class PostgresStockCoverageTests
     {
         var query = Coverage();
         foreach (var (stock, covered) in Scenarios())
-            Assert.Equal([new Ticket(1, 6, covered)], query.EvaluateInMemory(default, rows => rows
-                .BindRows(new ClrAuthoringContext().Shape<Line>(), Lines, l => l.Id)
+            Assert.Equal([new Ticket(6, 6, covered)], query.EvaluateInMemory(default, rows => rows
+                .BindRows(new ClrAuthoringContext().Shape<Line>(), Lines.Append(new Line(4, 9, 7, 1, 1)), l => l.Id)
                 .BindRows(new ClrAuthoringContext().Shape<Stock>(), stock, s => new { s.Location, s.Sku }), 20));
     }
 
@@ -121,7 +122,7 @@ public sealed class PostgresStockCoverageTests
             CREATE SCHEMA {schema};
             CREATE TABLE {schema}.line(id int primary key CHECK(id >= 0), ticket int not null, location int not null, sku int not null, quantity numeric(9,0) not null);
             CREATE TABLE {schema}.stock(site int not null, sku int not null, units integer not null, primary key(site,sku));
-            INSERT INTO {schema}.line VALUES (1,1,7,1,2),(2,1,7,1,3),(3,1,7,2,1);
+            INSERT INTO {schema}.line VALUES (1,6,7,1,2),(2,6,7,1,3),(3,6,7,2,1),(4,9,7,1,1);
             """);
         await setup.ExecuteNonQueryAsync();
         try
@@ -142,7 +143,7 @@ public sealed class PostgresStockCoverageTests
             {
                 await using var command = db.CreateCommand(update);
                 await command.ExecuteNonQueryAsync();
-                Assert.Equal([new Ticket(1,6,scenario.Covered)], await reader.ReadAsync());
+                Assert.Equal([new Ticket(6,6,scenario.Covered)], await reader.ReadAsync());
             }
         }
         finally
