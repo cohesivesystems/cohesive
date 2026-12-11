@@ -523,6 +523,31 @@ public sealed class SemanticWorkspaceTests : IDisposable
     }
 
     [Fact]
+    public void CompactDiscoveryPreservesOrderedPagesAndSnapshotEvidence()
+    {
+        Export([Document("b", "second"), Document("a", "first")]);
+        var workspace = Open();
+        var tools = new DevelopmentTools(workspace, new("test", "test"));
+        var full = workspace.Describe();
+        var first = tools.Workspace(limit: 1);
+        Assert.Equal(full.SnapshotId, first.SnapshotId);
+        Assert.Equal(full.InputRevision, first.InputRevision);
+        Assert.Equal(full.SemanticFingerprint, first.SemanticFingerprint);
+        Assert.Equal(full.Limitations.ToArray(), first.Limitations.ToArray());
+        Assert.Equal(2, first.Result.Total);
+        var next = Assert.IsType<int>(first.Result.NextOffset);
+        Assert.Equal(1, next);
+        var last = tools.Workspace(next, 1, first.SnapshotId);
+        Assert.Null(last.Result.NextOffset);
+        Assert.Equal(full.Result.Items.Select(item => (item.Id, item.Kind)),
+            first.Result.Items.Concat(last.Result.Items).Select(item => (item.Id, item.Kind)));
+        Assert.Equal(full.Result.Items[0], tools.Inspect("a", first.SnapshotId).Result.Subject);
+        Assert.Equal(full.Result.Items.ToArray(), tools.Resolve("same name", first.SnapshotId).Result.Items.ToArray());
+        Export([Document("c", "changed")]);
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Workspace(1, 1, first.SnapshotId));
+    }
+
+    [Fact]
     public async Task OfficialSdkClientCanDiscoverInspectCheckAndLearnOverStdio()
     {
         Export();
@@ -555,6 +580,9 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var discovery = await client.CallToolAsync("workspace", cancellationToken: timeout.Token);
         Assert.False(discovery.IsError ?? false);
         var snapshot = discovery.StructuredContent!.Value.GetProperty("snapshotId").GetString()!;
+        var identity = discovery.StructuredContent.Value.GetProperty("result").GetProperty("items")[0];
+        Assert.Equal(["id", "kind"], identity.EnumerateObject().Select(property => property.Name).Order());
+        Assert.Equal("orders/cancel", identity.GetProperty("id").GetString());
         var targeted = await client.CallToolAsync("check", new Dictionary<string, object?>
             { ["expectedSnapshot"] = snapshot, ["id"] = "orders/cancel" }, cancellationToken: timeout.Token);
         Assert.False(targeted.IsError ?? false);

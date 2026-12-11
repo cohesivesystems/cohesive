@@ -10,10 +10,15 @@ namespace Cohesive.Adapters.Mcp.Development;
 // Transport projection only. Domain validators and canonical documents retain semantic authority.
 internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentGuide guide)
 {
+    internal sealed record DefinitionIdentity(string Id, string Kind);
+
     [McpServerTool(Name = "workspace", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Discover the exported semantic scope, exact snapshot, declared-source freshness, and definition identities. Start here; page with nextOffset.")]
-    public WorkspaceResult<WorkspacePage<WorkspaceSubject>> Workspace(int offset = 0, int limit = 20)
-        => Invoke(() => workspace.Describe(offset, limit));
+    [Description("Start here for snapshotId, freshness and compact id/kind pairs. Pass expectedSnapshot with nextOffset when paging. Use resolve for names, fingerprints and sources or inspect for one exact id.")]
+    public WorkspaceResult<WorkspacePage<DefinitionIdentity>> Workspace(int offset = 0, int limit = 20, string? expectedSnapshot = null)
+    {
+        var discovery = Invoke(() => workspace.Describe(offset, limit, expectedSnapshot));
+        return ProjectPage(discovery, static subject => new DefinitionIdentity(subject.Id, subject.Kind));
+    }
 
     [McpServerTool(Name = "resolve", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find definition identities by identity, display name or owning source reference. Returns all matching candidates; never silently chooses an ambiguous name.")]
@@ -33,10 +38,16 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         // .NET 10 schema inference cannot serialize default ImmutableArray constructor parameters
         // in DocumentDiagnosticEvidence. Preserve the existing diagnostic wire contract as JSON here;
         // do not introduce a second diagnostic model merely to accommodate transport schema inference.
-        var page = checkedWorkspace.Result;
-        return new(checkedWorkspace.SnapshotId, checkedWorkspace.InputRevision, checkedWorkspace.SemanticFingerprint,
-            checkedWorkspace.ChangedInputs, checkedWorkspace.Limitations,
-            new([.. page.Items.Select(item => JsonSerializer.SerializeToElement(item, DiagnosticOptions))], page.Total, page.NextOffset));
+        return ProjectPage(checkedWorkspace, static item => JsonSerializer.SerializeToElement(item, DiagnosticOptions));
+    }
+
+    static WorkspaceResult<WorkspacePage<TResult>> ProjectPage<T, TResult>(
+        WorkspaceResult<WorkspacePage<T>> workspacePage, Func<T, TResult> project)
+    {
+        var page = workspacePage.Result;
+        return new(workspacePage.SnapshotId, workspacePage.InputRevision, workspacePage.SemanticFingerprint,
+            workspacePage.ChangedInputs, workspacePage.Limitations,
+            new([.. page.Items.Select(project)], page.Total, page.NextOffset));
     }
 
     static readonly JsonSerializerOptions DiagnosticOptions = StrictDocumentJson.CreateOptions();

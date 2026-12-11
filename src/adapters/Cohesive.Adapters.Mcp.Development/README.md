@@ -97,7 +97,7 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 | Tool | Required arguments | Result / use |
 | --- | --- | --- |
 | `learn` | optional `topic` | Omit for host guidance. Use `postgres-transactions`, `machine-replay` or `query-export` for the server SDK’s packaged examples. |
-| `workspace` | none | Scope, current snapshot, declared-input freshness and subjects. |
+| `workspace` | none | Scope, snapshot, declared-input freshness and compact `id`/`kind` pairs. Pass `expectedSnapshot` when paging. |
 | `resolve` | `query`, `expectedSnapshot` | Matching identities; resolve ambiguity before inspecting. |
 | `inspect` | `id`, `expectedSnapshot` | Selected JSON, child pointers and source attribution; `pointer` defaults to the root. |
 | `references` | `id`, `expectedSnapshot` | Direct consumers with reference evidence and incomplete coverage. |
@@ -117,6 +117,11 @@ Pass that to `resolve`, then use its returned identity with `inspect`:
 ```json
 {"id":"orders/cancel","expectedSnapshot":"<snapshotId>","pointer":"/definition"}
 ```
+
+For example, start with `workspace({"limit":5})`. For the next page, send the returned `nextOffset` as
+`offset` and the same `snapshotId` as `expectedSnapshot` to reject a changed export.
+Clients that previously read `displayName`, `fingerprint` or `source` from listing items can use
+`resolve` for detailed candidates or `inspect` for the exact ID (`result.subject`).
 
 Workspace operations return an envelope with `snapshotId`, `inputRevision`, `semanticFingerprint`,
 `changedInputs`, `limitations` and `result`. `learn` instead returns `version` and `content`.
