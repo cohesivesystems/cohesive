@@ -230,6 +230,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
         readonly IReadOnlyDictionary<ExprCapabilityId, RelationQueryCapabilityInput> capabilityInputs;
         readonly IReadOnlyDictionary<RelationQueryInputId, RelationQueryCapabilityEvidence> capabilityEvidence;
         readonly IReadOnlyDictionary<RelationRequirementGapId, RelationRequirementGap> gapsById;
+        ILookup<RelationQueryOccurrenceId?, int>? decisionOrdinalsByOccurrence;
         readonly IReadOnlyDictionary<RelationQueryInputId, ImmutableArray<RelationRequirementGap>> directGapsByInput;
         readonly IReadOnlyDictionary<RelationQueryInputId, ImmutableArray<RelationRequirementGap>> blockersByInput;
         readonly IReadOnlyDictionary<RelationQueryOccurrenceId, ImmutableArray<RelationQueryOccurrenceId>> occurrenceParents;
@@ -1772,6 +1773,36 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             }
         }
 
+        IEnumerable<RelationRequirementGapDecision> DecisionsForRow(RelationQueryRuntimeRow row)
+        {
+            // Null scopes apply to all rows. Canonical provenance contains each occurrence once.
+            // Restore analysis order when a row combines decisions from several occurrences.
+            var decisions = gapAnalysis.Decisions;
+            // A direct scan costs fewer probes for small decision sets or wide aggregate rows.
+            if (decisions.Length <= row.Provenance.Length + 1)
+            {
+                foreach (var decision in decisions)
+                {
+                    if (activeGaps.Contains(decision.Gap) && GapAppliesToRow(gapsById[decision.Gap], row))
+                        yield return decision;
+                }
+                yield break;
+            }
+
+            decisionOrdinalsByOccurrence ??= Enumerable.Range(0, decisions.Length)
+                .ToLookup(index => gapsById[decisions[index].Gap].Occurrence?.Id);
+            List<int> ordinals = [.. decisionOrdinalsByOccurrence[null]];
+            foreach (var occurrence in row.Provenance)
+                ordinals.AddRange(decisionOrdinalsByOccurrence[occurrence.Id]);
+            ordinals.Sort();
+            foreach (var ordinal in ordinals)
+            {
+                var decision = decisions[ordinal];
+                if (activeGaps.Contains(decision.Gap))
+                    yield return decision;
+            }
+        }
+
         PolicyApplication ApplyPolicy(
             ObservationValue value,
             RelationQueryRuntimeRow row,
@@ -1789,11 +1820,8 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             }
 
             var outputIds = outputs.Select(static output => output.Id).ToHashSet();
-            var applicable = gapAnalysis.Decisions
-                .Where(decision => activeGaps.Contains(decision.Gap)
-                    && outputIds.Contains(decision.Impact.Output.Id)
-                    && gapsById.TryGetValue(decision.Gap, out var gap)
-                    && GapAppliesToRow(gap, row))
+            var applicable = DecisionsForRow(row)
+                .Where(decision => outputIds.Contains(decision.Impact.Output.Id))
                 .GroupBy(static decision => decision.Impact.Output.Id)
                 .OrderBy(static group => group.Key.Value, StringComparer.Ordinal);
             var result = value;
@@ -2075,11 +2103,8 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             if (outputIds.Count == 0)
                 return false;
 
-            return gapAnalysis.Decisions.Any(decision =>
-                activeGaps.Contains(decision.Gap)
-                && outputIds.Contains(decision.Impact.Output.Id)
-                && gapsById.TryGetValue(decision.Gap, out var gap)
-                && GapAppliesToRow(gap, row)
+            return DecisionsForRow(row).Any(decision =>
+                outputIds.Contains(decision.Impact.Output.Id)
                 && decision.Disposition.Kind is
                     RelationRequirementGapDispositionKind.Unresolved
                     or RelationRequirementGapDispositionKind.SuppressOutput);
@@ -2541,9 +2566,17 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
 
         static bool GapAppliesToRow(
             RelationRequirementGap gap,
-            RelationQueryRuntimeRow row) =>
-            gap.Occurrence is null
-            || row.Provenance.Any(occurrence => occurrence.Id == gap.Occurrence.Id);
+            RelationQueryRuntimeRow row)
+        {
+            if (gap.Occurrence is not { } owner)
+                return true;
+            foreach (var occurrence in row.Provenance)
+            {
+                if (occurrence.Id == owner.Id)
+                    return true;
+            }
+            return false;
+        }
 
         bool HasGapForRoot(
             RelationQueryObservationOccurrence root,
