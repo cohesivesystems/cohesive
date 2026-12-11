@@ -346,3 +346,16 @@ Prepare the query with the same row and byte bounds as a parameterized query.
 With `Cohesive.Relations.Execution` in scope, `await reader.ReadAsync(ct)` returns
 the complete typed array. An empty collection returns an empty array. Capture
 rejects a query that declares an invocation parameter when this overload is used.
+
+## Grouped sums
+
+Project scalar or composite grouping keys and one or more exact sums into records or anonymous rows:
+
+```csharp
+var demand = lines.GroupBy(line => new { line.OrderId, line.Sku })
+    .Select(g => new { g.Key.OrderId, g.Key.Sku, Units = g.Sum(line => line.Quantity) });
+```
+
+Include every key component in the constructor (or project the entire key). Aliases and reordered
+fields are supported. Use a subsequent row projection to hide keys. The selector lowers to the
+same aggregate as explicit `Aggregate` authoring, with the same numeric and placement checks.

@@ -1,0 +1,55 @@
+using Cohesive.Relations.Authoring;
+using Cohesive.Relations.Serialization;
+
+namespace Cohesive.Relations.Tests;
+
+public sealed class GroupedSelectTests
+{
+    sealed record Line(string Id, string Order, string Sku, decimal Quantity, decimal Price);
+    sealed record Total(string Order, decimal Units);
+
+    [Fact]
+    public void ScalarKeyAndSumProduceTheExplicitAggregate()
+    {
+        var lines = RelationQuery.Expression().Source<Line>();
+        var actual = lines.GroupBy(l => l.Order).Select(g => new Total(g.Key, g.Sum(l => l.Quantity)))
+            .BuildArrayQuery(new("totals"), new("Totals"));
+        var other = RelationQuery.Expression().Source<Line>();
+        var explicitQuery = other.Aggregate<Total>(g => g.Group(t => t.Order, l => l.Order)
+                .Sum(t => t.Units, l => l.Quantity))
+            .BuildArrayQuery(new("totals"), new("Totals"));
+        Assert.Equal(RelationQueryJsonSerializer.Serialize(explicitQuery.CompilationRequest.DefinitionDocument),
+            RelationQueryJsonSerializer.Serialize(actual.CompilationRequest.DefinitionDocument));
+    }
+
+    [Fact]
+    public void AnonymousCompositeKeysAndMultipleSumsPreserveAliases()
+    {
+        var lines = RelationQuery.Expression().Source<Line>();
+        var query = lines.GroupBy(l => new { l.Order, Item = l.Sku })
+            .Select(g => new { Sku = g.Key.Item, Units = g.Sum(l => l.Quantity), g.Key.Order,
+                Cost = g.Sum(l => l.Quantity * l.Price) })
+            .BuildArrayQuery(new("demand"), new("Demand"));
+        var other = RelationQuery.Expression().Source<Line>();
+        var expected = other.GroupBy(l => new { l.Order, Item = l.Sku })
+            .Select(g => new { g.Key, Units = g.Sum(l => l.Quantity), Cost = g.Sum(l => l.Quantity * l.Price) })
+            .BuildArrayQuery(new("demand"), new("Demand"));
+        Line[] rows = [new("1", "A", "X", 1m, 3m), new("2", "A", "X", 2m, 4m), new("3", "A", "Y", 1m, 5m)];
+        var values = query.EvaluateInMemory(default, s => s.Bind(rows), 10);
+        Assert.Equal(2, values.Length);
+        Assert.Contains(new { Sku = "X", Units = 3m, Order = "A", Cost = 11m }, values);
+        Assert.Contains(new { Sku = "Y", Units = 1m, Order = "A", Cost = 5m }, values);
+        var nested = expected.EvaluateInMemory(default, s => s.Bind(rows), 10);
+        Assert.Equal(values.OrderBy(r => r.Sku), nested
+            .Select(r => new { Sku = r.Key.Item, r.Units, r.Key.Order, r.Cost }).OrderBy(r => r.Sku));
+    }
+
+    [Fact]
+    public void UnsupportedProjectionsFailDuringAuthoring()
+    {
+        var groups = RelationQuery.Expression().Source<Line>().GroupBy(l => new { l.Order, l.Sku });
+        Assert.Throws<ArgumentException>(() => groups.Select(g => new { g.Key.Order, Total = g.Sum(l => l.Quantity) }));
+        Assert.Throws<ArgumentException>(() => groups.Select(g => new { g.Key, Total = g.Count() }));
+        Assert.Throws<ArgumentException>(() => groups.Select(g => new { g.Key, Total = g.Sum(l => (double)l.Quantity) }));
+    }
+}
