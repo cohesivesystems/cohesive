@@ -97,16 +97,9 @@ sealed record RootedDtoProjection<TResult>(
             if (!DefaultClrTypeRefMapper.TryMapScalarTypeKind(target, out var kind) || kind != scalar.Kind
                 || (target != typeof(string) && target != typeof(int) && target != typeof(long) && target != typeof(bool))
                 || DefaultObservationValueConverterCache.GetStrict(target) is not { } read) return null;
-            var expected = kind switch
-            {
-                ScalarTypeKind.Bool => ObservationValueKind.Bool,
-                ScalarTypeKind.String => ObservationValueKind.String,
-                _ => ObservationValueKind.Int64
-            };
             var value = Expression.ArrayIndex(slots, Expression.Constant(index));
-            var check = Expression.Call(typeof(RootedDtoProjection<TResult>), nameof(Admits), null,
-                value, Expression.Constant(expected), Expression.Constant(scalar), Expression.Constant(field.Nullability == FieldNullability.Nullable && !target.IsValueType));
-            guard = Expression.AndAlso(guard, check);
+            var acceptsNull = field.Nullability == FieldNullability.Nullable && !target.IsValueType;
+            guard = Expression.AndAlso(guard, ScalarCheck(value, kind, acceptsNull));
             bindings.Add(property, Expression.Invoke(Expression.Constant(read), value));
         }
         if (scalarFields.Count != 0) return null;
@@ -137,16 +130,39 @@ sealed record RootedDtoProjection<TResult>(
         || (a.AttributeType.Namespace == typeof(JsonConverterAttribute).Namespace
             && !(allowName && a.AttributeType == typeof(JsonPropertyNameAttribute))));
 
-    static bool Admits(ObservationValue value, ObservationValueKind expected, ScalarTypeRef scalar, bool acceptsNull)
+    static Expression ScalarCheck(Expression value, ScalarTypeKind kind, bool acceptsNull)
     {
-        if (value.Kind == ObservationValueKind.Null) return acceptsNull;
-        if (value.Kind != expected) return false;
-        // A JSON round trip can replace unpaired UTF-16 surrogates. Defer such values to its exact contract.
-        if (value.Kind == ObservationValueKind.String
-            && value.String.AsSpan().IndexOfAnyInRange('\ud800', '\udfff') >= 0
-            && !IsWellFormed(value.String!)) return false;
-        return ObservationValidator.TryValidateAgainstType(value, scalar, out _);
+        var expected = kind switch
+        {
+            ScalarTypeKind.String => ObservationValueKind.String,
+            ScalarTypeKind.Bool => ObservationValueKind.Bool,
+            ScalarTypeKind.Int32 or ScalarTypeKind.Int64 => ObservationValueKind.Int64,
+            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+        };
+        var valueKind = Expression.Property(value, nameof(ObservationValue.Kind));
+        Expression check = Expression.Equal(valueKind, Expression.Constant(expected));
+        if (kind == ScalarTypeKind.Int32)
+        {
+            var number = Expression.Property(value, nameof(ObservationValue.Int64));
+            var inRange = Expression.AndAlso(
+                Expression.GreaterThanOrEqual(number, Expression.Constant((long)int.MinValue)),
+                Expression.LessThanOrEqual(number, Expression.Constant((long)int.MaxValue)));
+            check = Expression.AndAlso(check, inRange);
+        }
+        else if (kind == ScalarTypeKind.String)
+        {
+            var text = Expression.Property(value, nameof(ObservationValue.String));
+            check = Expression.AndAlso(check,
+                Expression.Call(typeof(RootedDtoProjection<TResult>), nameof(IsJsonSafeString), null, text));
+        }
+        return acceptsNull
+            ? Expression.OrElse(Expression.Equal(valueKind, Expression.Constant(ObservationValueKind.Null)), check)
+            : check;
     }
+
+    // Defer unpaired surrogates to the JSON materializer, which can replace them.
+    static bool IsJsonSafeString(string text) =>
+        text.AsSpan().IndexOfAnyInRange('\ud800', '\udfff') < 0 || IsWellFormed(text);
 
     static bool IsWellFormed(ReadOnlySpan<char> text)
     {

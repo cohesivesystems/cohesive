@@ -402,6 +402,10 @@ public sealed class TraversalMemoryTests
         Assert.True(kernel.AcceptChild(child));
         Assert.False(kernel.AcceptParent([ObservationValue.Null, parent[1]]));
         Assert.False(kernel.AcceptParent([ObservationValue.Undefined, parent[1]]));
+        Assert.True(kernel.AcceptChild([ObservationValue.FromInt64(int.MinValue), child[1]]));
+        Assert.True(kernel.AcceptChild([ObservationValue.FromInt64(int.MaxValue), child[1]]));
+        Assert.False(kernel.AcceptChild([ObservationValue.FromInt64((long)int.MinValue - 1), child[1]]));
+        Assert.False(kernel.AcceptChild([ObservationValue.FromInt64((long)int.MaxValue + 1), child[1]]));
         Assert.False(kernel.AcceptChild([ObservationValue.FromInt64(long.MaxValue), child[1]]));
         Assert.False(kernel.AcceptChild([ObservationValue.FromString("2"), child[1]]));
         Assert.False(kernel.AcceptChild([child[0], ObservationValue.FromString("\uD800")]));
