@@ -10,14 +10,17 @@ namespace Cohesive.Adapters.Mcp.Development;
 // Transport projection only. Domain validators and canonical documents retain semantic authority.
 internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentGuide guide)
 {
-    internal sealed record DefinitionIdentity(string Id, string Kind);
+    [McpServerTool(Name = "sdk", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Look up public C# SDK signatures before writing reflection code. Exact short type, member or Type.Member, e.g. PostgresLocalTransition.ApplyAsync, PrepareTransition, TransitionOutcomeDisposition. Includes overloads and enum values. Server build, not project-specific. No snapshot. Page with nextOffset (limit 1-20).")]
+    public SdkMatches Sdk(string query, int offset = 0, int limit = 6)
+        => Invoke(() => SdkSignatures.Find(query, offset, limit));
 
     [McpServerTool(Name = "workspace", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Start here for snapshotId, freshness and compact id/kind pairs. Pass expectedSnapshot with nextOffset when paging. Use resolve for names, fingerprints and sources or inspect for one exact id.")]
-    public WorkspaceResult<WorkspacePage<DefinitionIdentity>> Workspace(int offset = 0, int limit = 20, string? expectedSnapshot = null)
+    public WorkspaceResult<WorkspacePage<WorkspaceIdentity>> Workspace(int offset = 0, int limit = 20, string? expectedSnapshot = null)
     {
         var discovery = Invoke(() => workspace.Describe(offset, limit, expectedSnapshot));
-        return ProjectPage(discovery, static subject => new DefinitionIdentity(subject.Id, subject.Kind));
+        return ProjectPage(discovery, static subject => new WorkspaceIdentity(subject.Id, subject.Kind));
     }
 
     [McpServerTool(Name = "resolve", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]

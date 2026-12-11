@@ -48,7 +48,7 @@ Launch the compiled DLL directly so build output cannot contaminate stdio. The s
 to stdout. Usage errors go to stderr. The project is configured to pack as a .NET tool named `cohesive-mcp`; this quickstart uses a source build and does not assume a published tool version.
 The repository root and export location are selected by the launching host, not by tool calls.
 
-After connecting, confirm that `tools/list` exposes the nine tools below. In a client, ask:
+After connecting, confirm that `tools/list` exposes the ten tools below. In a client, ask:
 
 > Use the Cohesive tools to inspect `orders/cancel`. Explain its rule and owning source, then describe how
 > you would validate a change. Do not edit the exported JSON.
@@ -91,11 +91,12 @@ The example remains an executable fixture, rather than a dependency of the serve
 
 ## Tool reference
 
-All nine tools are read-only. Editing, building, exporting and running application tests happen through the
+All ten tools are read-only. Editing, building, exporting and running application tests happen through the
 agent's ordinary development tools. `expectedSnapshot` must be the exact ID returned by `workspace`.
 
 | Tool | Required arguments | Result / use |
 | --- | --- | --- |
+| `sdk` | `query` | Public C# signatures for a short type, member or `Type.Member`. No snapshot required. |
 | `learn` | optional `topic` | Omit for host guidance. Use `postgres-transactions`, `machine-replay` or `query-export` for the server SDK’s packaged examples. |
 | `workspace` | none | Scope, snapshot, declared-input freshness and compact `id`/`kind` pairs. Pass `expectedSnapshot` when paging. |
 | `resolve` | `query`, `expectedSnapshot` | Matching identities; resolve ambiguity before inspecting. |
@@ -105,6 +106,18 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 | `check` | `expectedSnapshot`, optional `id` | Integrity and available domain validation; inspect `domainValidationAvailable` and diagnostics. |
 | `compare` | `baselineSnapshot`, `expectedSnapshot` | Added, removed and changed document fingerprints. |
 | `compatibility` | `id`, `baselineSnapshot`, `expectedSnapshot` | Directional API wire findings; optional `direction`. |
+
+Use `sdk({"query":"PostgresLocalTransition.ApplyAsync"})` to find parameter names, argument order and
+the nullable return type. Follow with `sdk({"query":"PostgresTransitionResult"})` for its properties or
+`sdk({"query":"TransitionOutcomeDisposition"})` for enum members. Names match exactly, ignoring case.
+Omit namespaces, type arguments and parentheses. All matching declaring types and overloads are paged
+in ordinal order (default 6, limit 1–20). Pass `nextOffset` as `offset` to continue.
+
+Roslyn captures public ordinary methods, named properties and fields declared by the server's Cohesive
+references, including PostgreSQL, Transitions, Assurance and Simulation. The catalog excludes constructors,
+operators, inherited members and common record boilerplate. An empty page can mean a package is outside
+this build. Check `serverVersion` against the project's dependencies. The server never loads application
+assemblies for lookup. Use `resolve` for application definitions.
 
 For example, after substituting the returned snapshot:
 

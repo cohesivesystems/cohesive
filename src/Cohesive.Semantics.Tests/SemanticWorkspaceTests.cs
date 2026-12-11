@@ -515,11 +515,33 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Same(guide, tools.Learn());
         Assert.NotEqual(guide.Version, tools.Learn("machine-replay").Version);
         Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("../AuthoringGuide.md"));
-        Assert.Equal(9, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
+        Assert.Equal(10, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
         Export();
         var result = tools.Check(workspace.Describe().SnapshotId).Result.Items[0];
         Assert.False(result.GetProperty("isValid").GetBoolean());
         Assert.Contains("custom.failure", result.GetRawText());
+    }
+
+    [Fact]
+    public void SdkSignaturesCoverOverloadsEnumsAndPropertiesWithoutReadingTheWorkspace()
+    {
+        var tools = new DevelopmentTools(Open(), new("test", "test"));
+        var first = tools.Sdk("InTransactionAsync", limit: 1);
+        Assert.NotEmpty(first.ServerVersion);
+        Assert.Equal(1, first.Result.NextOffset);
+        var methods = tools.Sdk("intransactionasync").Result;
+        Assert.Contains(methods.Items, x => x.Signature.Contains("IsolationLevel isolationLevel"));
+        Assert.Equal(methods.Items[1], Assert.Single(tools.Sdk("InTransactionAsync", 1, 1).Result.Items));
+        Assert.Contains(tools.Sdk("TransitionOutcomeDisposition").Result.Items, x => x.Signature.StartsWith("DomainRejected ="));
+        Assert.Contains("TransitionDecisionKind Kind", Assert.Single(tools.Sdk("PostgresTransitionResult.Kind").Result.Items).Signature);
+        Assert.NotEmpty(tools.Sdk("TransitionAssurance.Prepare").Result.Items);
+        Assert.NotEmpty(tools.Sdk("Simulation.Define").Result.Items);
+        Assert.Empty(tools.Sdk("PostgresLocalTransaction.Borrow").Result.Items);
+        Assert.Empty(tools.Sdk("System.IO.File").Result.Items);
+        Assert.Null(tools.Sdk("InTransactionAsync", int.MaxValue).Result.NextOffset);
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Sdk(" "));
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Sdk("Prepare", limit: 21));
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Sdk("Prepare", offset: -1));
     }
 
     [Fact]
@@ -561,7 +583,7 @@ public sealed class SemanticWorkspaceTests : IDisposable
                 Path.Combine(basePath, "Cohesive.Adapters.Mcp.Development.dll"), root, Bundle]
         }), cancellationToken: timeout.Token);
         var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
-        Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "references", "resolve", "workspace"], tools.Select(t => t.Name).Order());
+        Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "references", "resolve", "sdk", "workspace"], tools.Select(t => t.Name).Order());
         Assert.Contains(Cohesive.Api.ApiContractCompatibility.Policy, tools.Single(tool => tool.Name == "compatibility").Description);
         foreach (var (topic, example) in new[]
         {
@@ -577,6 +599,12 @@ public sealed class SemanticWorkspaceTests : IDisposable
             Assert.Contains(example, text);
             Assert.InRange(text.Length, 1, 2400);
         }
+        var lookup = await client.CallToolAsync("sdk", new Dictionary<string, object?>
+            { ["query"] = "PostgresLocalTransition.ApplyAsync" }, cancellationToken: timeout.Token);
+        Assert.False(lookup.IsError ?? false);
+        var signature = lookup.StructuredContent!.Value.GetProperty("result").GetProperty("items")[0];
+        Assert.Contains("PostgresTransitionResult<TEntity, TOutcome>?", signature.GetProperty("signature").GetString());
+        Assert.Contains("ActivationId invocation", signature.GetProperty("signature").GetString());
         var discovery = await client.CallToolAsync("workspace", cancellationToken: timeout.Token);
         Assert.False(discovery.IsError ?? false);
         var snapshot = discovery.StructuredContent!.Value.GetProperty("snapshotId").GetString()!;
