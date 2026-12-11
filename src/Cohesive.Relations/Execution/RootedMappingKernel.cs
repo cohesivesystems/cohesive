@@ -184,23 +184,14 @@ sealed class RootedMappingKernel<TResult> where TResult : class
         if (childOrderField is not null)
             orderSlot = Array.FindIndex(childFields, field => field.Target == childOrderField);
         if (childOrderField is not null && (orderSlot < 0 || typed is null)) return false;
-        var children = sources.Snapshot(inverse.Contract.Input.Id);
+        token.ThrowIfCancellationRequested();
+        var children = sources.BoundChildren(inverse.Contract.Input.Id);
         // Bound all potentially acquired occurrences, including one positive read allowance per stage.
-        if (!sources.HasScopedChildren(inverse.Contract.Input.Id)
-            || (long)roots.Count * (forwards.Length + 1) + children.Length + forwards.Length + 1 > limit)
+        if (children is null
+            || (long)roots.Count * (forwards.Length + 1) + children.Count + forwards.Length + 1 > limit)
             return false;
         var indexes = forwards.Select(edge => sources.Snapshot(edge.Contract.Input.Id)
             .ToDictionary(row => row.Id, row => row.Value, StringComparer.Ordinal)).ToArray();
-        var byOwner = new Dictionary<string, List<ObservationValue>>(StringComparer.Ordinal);
-        foreach (var (_, value) in children)
-        {
-            token.ThrowIfCancellationRequested();
-            if (inverse.Key.Fetch(value).String is not { } owner)
-                return false;
-            if (!byOwner.TryGetValue(owner, out var list)) byOwner.Add(owner, list = []);
-            list.Add(value);
-        }
-
         // No DTO constructor or setter runs until every root has passed admission.
         List<StagedRow>? staged = typed is null ? null : new(roots.Count);
         List<ObservationValue>? portable = typed is null ? new(roots.Count) : null;
@@ -231,15 +222,15 @@ sealed class RootedMappingKernel<TResult> where TResult : class
             var fields = ReadFields(row, parentFields);
             if (typed is null ? HasUndefined(fields) : !typed.AcceptParent(fields)) return false;
             var items = Array.Empty<ObservationValue[]>();
-            if (byOwner.TryGetValue(root.Id, out var matches))
+            if (children.TryGetGroup(root.Id, out var position, out var count))
             {
-                var keys = childOrder is null ? new string[matches.Count] : null;
-                childOrder?.Begin(matches.Count);
-                items = new ObservationValue[matches.Count][];
-                for (var i = 0; i < matches.Count; i++)
+                var keys = childOrder is null ? new string[count] : null;
+                childOrder?.Begin(count);
+                items = new ObservationValue[count][];
+                for (var i = 0; i < count; i++)
                 {
                     token.ThrowIfCancellationRequested();
-                    row[^1] = matches[i];
+                    row[^1] = children.ReadNext(ref position);
                     if (Get(row, childIdentity).String is not { } id || string.IsNullOrWhiteSpace(id)) return false;
                     if (keys is not null) keys[i] = id;
                     items[i] = ReadFields(row, childFields);

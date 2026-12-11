@@ -499,6 +499,50 @@ public sealed class TraversalMemoryTests
             .Occurrences).ObservationIdentity);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    [InlineData(9)]
+    public async Task MappingRejectsDuplicateChildEvenOutsideTheRootBatch(int distinctCount)
+    {
+        var stops = Enumerable.Range(0, distinctCount).Select(i => new Stop($"s{i}", "other", i))
+            .Append(new Stop("s0", "other", -1));
+        await Assert.ThrowsAsync<ArgumentException>(() => Routes().MapInMemoryAsync(Array.Empty<Load>(),
+            sources => sources.BindChildren(stops)).AsTask());
+    }
+
+    [Fact]
+    public async Task IndexedChildrenRetainCanonicalEvidenceIdentitiesAndAdmissionOrder()
+    {
+        var routes = Routes();
+        Load[] roots = [new("a", "c", null), new("a:", "c", null)];
+        Stop[] stops = [new(":x", "a", 4), new("x", "a:", 1), new("x", "a", 2)];
+        RelationQueryInMemorySources? bound = null;
+        var enumerations = 0;
+        IEnumerable<Stop> ReadStops()
+        {
+            enumerations++;
+            foreach (var stop in stops) yield return stop;
+        }
+
+        var mapped = await routes.MapInInputOrderAsync(roots, sources =>
+        {
+            bound = sources;
+            sources.WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull)
+                .Bind(new[] { new Customer("c", "Ada") }).BindChildren(ReadStops());
+        }, nameof(Item.Sequence));
+        Assert.True(mapped.UsedDirectMapping);
+        Assert.Equal(new[] { new Item("x", 2), new Item(":x", 4) }, mapped.Rows[0].Stops);
+        Assert.Equal(new Item("x", 1), Assert.Single(mapped.Rows[1].Stops));
+        stops[0] = new("changed", "other", 99);
+        var inverse = routes.Plan.InputContract.Traversals.Single(t => t.Input.Direction == RelationshipTraversalDirection.Inverse);
+        Assert.Equal(new[] { "1:a:x", "2:a:x", "1:ax" }, bound!.Snapshot(inverse.Input.Id).Select(row => row.Id));
+        var detailed = routes.Materialize(await mapped.GetEvaluationAsync());
+        Assert.Equal(new[] { new Item(":x", 4), new Item("x", 2) }, detailed[0].Stops);
+        Assert.Equal(new Item("x", 1), Assert.Single(detailed[1].Stops));
+        Assert.Equal(1, enumerations);
+    }
+
     [Fact]
     public async Task DuplicateChildWithinOwnerIsRejected()
     {

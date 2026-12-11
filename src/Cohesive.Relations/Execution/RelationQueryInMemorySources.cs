@@ -40,15 +40,15 @@ public sealed class RelationQueryInMemorySources
     readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
     readonly int maximumRows;
     readonly RelationQueryPlacementBuilder placement;
-    readonly Dictionary<RelationQueryInputId, ImmutableArray<(string Id, ObservationValue Value)>> sources = [];
+    readonly Dictionary<RelationQueryInputId, BoundSource> sources = [];
     readonly HashSet<RelationQueryInputId> ownerScopedInputs = [];
     readonly bool prepareScalarReaders;
     bool explicitPlacement;
     string? rootIdentityField;
     internal GraphShapeId RootShape => GetGraphShape(new(plan.InputContract.Sources.Single(s => s.Role == RelationQuerySourceInputRole.RelationRoot), null));
     internal bool UsesDefaultPlacement => !explicitPlacement;
-    internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input];
-    internal bool HasScopedChildren(RelationQueryInputId input) => ownerScopedInputs.Contains(input);
+    internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input].EvidenceRows();
+    internal OwnerScopedChildIndex? BoundChildren(RelationQueryInputId input) => sources[input].Children;
     internal IRelationRequirementGapPolicy? GapPolicy { get; private set; }
 
     internal RelationQueryInMemorySources(CompiledRelationQueryPlan plan,
@@ -171,11 +171,14 @@ public sealed class RelationQueryInMemorySources
             throw new InvalidOperationException($"Source '{input.Node}' is already configured.");
         var graphShape = GetGraphShape(input);
         var admit = prepareScalarReaders ? RootedInputAdmission<T>.Prepare(graphShape) : null;
-        var snapshot = ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>();
-        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var children = ownerScoped && prepareScalarReaders
+            ? new OwnerScopedChildIndex(rows.TryGetNonEnumeratedCount(out var size) ? Math.Min(size, maximumRows) : 0)
+            : null;
+        var snapshot = children is null ? ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>() : null;
+        var keys = children is null ? new HashSet<string>(StringComparer.Ordinal) : null;
         foreach (var row in rows)
         {
-            if (snapshot.Count == maximumRows)
+            if ((children?.Count ?? snapshot!.Count) == maximumRows)
                 throw new ArgumentException($"Source '{input.Node}' exceeds its row limit of {maximumRows}.", nameof(rows));
             ArgumentNullException.ThrowIfNull(row);
             var value = (admit is null ? Observation.Create(graphShape, ObservationValue.FromObject(row)) : admit(row)).Value;
@@ -188,13 +191,18 @@ public sealed class RelationQueryInMemorySources
                 if (!value.TryGetField(inverse.Definition.SourceReference, out var owner)
                     || owner.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(owner.String))
                     throw new ArgumentException($"Inverse source '{input.Node}' requires a scalar string reference.", nameof(rows));
-                // Length-prefix the owner so arbitrary separators in either ID remain unambiguous.
+                if (children is not null)
+                {
+                    if (!children.TryAdd(owner.String, id, value))
+                        throw new ArgumentException($"Source '{input.Node}' has duplicate identities.", nameof(rows));
+                    continue;
+                }
                 if (ownerScoped)
-                    id = string.Create(CultureInfo.InvariantCulture, $"{owner.String.Length}:{owner.String}{id}");
+                    id = OwnerScopedChildIndex.EvidenceIdentity(owner.String, id);
             }
-            if (!keys.Add(id))
+            if (!keys!.Add(id))
                 throw new ArgumentException($"Source '{input.Node}' has duplicate identities.", nameof(rows));
-            snapshot.Add((id, value));
+            snapshot!.Add((id, value));
         }
         explicitPlacement |= shape is not null;
         if (ownerScoped)
@@ -206,8 +214,13 @@ public sealed class RelationQueryInMemorySources
             ConfigurePlacement(shape is null ? placement.Place(set, source) : placement.Place(set, source, shape), field);
         else
             ConfigurePlacement(shape is null ? placement.Place(input.Traversal!, source) : placement.Place(input.Traversal!, source, shape), field);
-        sources.Add(input.Id, snapshot.ToImmutable());
+        sources.Add(input.Id, new(snapshot?.ToImmutable() ?? [], children));
         return this;
+    }
+
+    readonly record struct BoundSource(ImmutableArray<(string Id, ObservationValue Value)> Rows, OwnerScopedChildIndex? Children)
+    {
+        internal ImmutableArray<(string Id, ObservationValue Value)> EvidenceRows() => Children?.EvidenceRows() ?? Rows;
     }
 
     readonly record struct MemoryInput(RelationQuerySourceInputContract? Source, RelationQueryTraversalInputContract? Traversal)
@@ -280,7 +293,7 @@ public sealed class RelationQueryInMemorySources
         foreach (var source in plan.InputContract.Sources)
         {
             var rows = ImmutableArray.CreateBuilder<RelationQueryObservationOccurrence>();
-            foreach (var (id, value) in sources[source.Input.Id])
+            foreach (var (id, value) in Snapshot(source.Input.Id))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var row = new RelationQueryObservationOccurrence(new($"local/{inputs.Count}/{rows.Count}"),
@@ -331,10 +344,10 @@ public sealed class RelationQueryInMemorySources
                         .Sort(RelationQuerySourceReadField.CompareCanonical);
                 RelationQuerySourceReaderDescriptor descriptor = new(source.Id, source.ExecutionDomain,
                     source.TargetProfile, RelationQueryLogicalPartitionIdentity.WholeSource);
-                var rows = sources[binding.Input];
+                var snapshot = sources[binding.Input];
                 return prepareScalarReaders
-                    ? (IRelationQuerySourceReader)new DeferredReader(descriptor, () => new MemoryReader(descriptor, binding, fields, rows))
-                    : new MemoryReader(descriptor, binding, fields, rows);
+                    ? (IRelationQuerySourceReader)new DeferredReader(descriptor, () => new MemoryReader(descriptor, binding, fields, snapshot.EvidenceRows()))
+                    : new MemoryReader(descriptor, binding, fields, snapshot.EvidenceRows());
             }).ToArray();
         return new BoundEvaluator(request, field, prepared.Bind(readers, GapPolicy));
     }
