@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cohesive.Model;
 using Cohesive.Relations.Diagnostics;
@@ -73,7 +74,20 @@ public sealed class TraversalMemoryTests
                     : RelationRequirementGapPolicy.Conventional.Decide(gap, impact));
         var evaluator = mapping.CreateInMemoryEvaluator(s => s.WithRequirementGapPolicy(policy)
             .Bind(new[] { new Customer("c", "Ada") }).Bind(Array.Empty<Equipment>()));
-        var rows = await mapping.MapAsync(evaluator, new[] { new Load("z", "c", null) });
+        Load[] loads = [new("z", "c", null)];
+        var rows = await mapping.MapAsync(evaluator, loads);
+        var outcome = await mapping.EvaluateAsync(evaluator, loads, load => load.Id);
+        var physical = outcome.PhysicalExecution!;
+        var request = new RelationQueryExecutionRequest(physical.Request.Plan, physical.Evidence!, policy);
+        var reference = RelationQueryInMemoryInterpreter.Default.Execute(request);
+        var indexed = new RelationQueryInMemoryInterpreter { ReuseValidatedEvidence = true }.Execute(request);
+        Assert.Equal(reference.Diagnostics.ToArray(), indexed.Diagnostics.ToArray());
+        Assert.Equal(JsonSerializer.Serialize(reference.RequirementGapAnalysis.Decisions),
+            JsonSerializer.Serialize(indexed.RequirementGapAnalysis.Decisions));
+        var referenceRow = Assert.Single(reference.Relation!.Rows);
+        var indexedRow = Assert.Single(indexed.Relation!.Rows);
+        Assert.Equal(referenceRow.Value, indexedRow.Value);
+        Assert.Equal(referenceRow.InputOccurrences.ToArray(), indexedRow.InputOccurrences.ToArray());
         Assert.Equal(new Result("z", "Ada", null), Assert.Single(rows));
         var missing = await mapping.EvaluateAsync(evaluator, new[] { new Load("z", "missing", null) }, l => l.Id);
         Assert.False(missing.IsSuccessful);
@@ -197,7 +211,10 @@ public sealed class TraversalMemoryTests
             execution.Request.Plan, execution.Evidence!, execution.Request.RequirementGapPolicy));
         var actual = outcome.Result!;
         Assert.Equal(expected.Status, actual.Status);
-        Assert.Equal(expected.Diagnostics.Select(d => d.Code), actual.Diagnostics.Select(d => d.Code));
+        Assert.Equal(expected.Diagnostics.ToArray(), actual.Diagnostics.ToArray());
+        Assert.Equal(expected.RequirementGapAnalysis.Gaps.Select(g => g.Id), actual.RequirementGapAnalysis.Gaps.Select(g => g.Id));
+        Assert.Equal(JsonSerializer.Serialize(expected.RequirementGapAnalysis.Decisions),
+            JsonSerializer.Serialize(actual.RequirementGapAnalysis.Decisions));
         if (expected.Relation is null)
         {
             Assert.False(hasCustomer);
@@ -217,6 +234,28 @@ public sealed class TraversalMemoryTests
             if (hasCustomer && System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled)
                 Assert.IsAssignableFrom<IOrdinalObservationFieldReader>(row.Value.Fields);
         }
+    }
+
+    [Fact]
+    public async Task ReusedIndexMatchesReferenceWithOmittedFieldsAndPartialEvidence()
+    {
+        var routes = Routes();
+        Load[] roots = [new("a", "c", null)];
+        var outcome = await routes.EvaluateInMemoryAsync(roots,
+            s => s.Bind(new[] { new Customer("c", "Ada") }).BindChildren(Array.Empty<Stop>()));
+        var execution = outcome.PhysicalExecution!;
+        var plan = execution.Request.Plan;
+        var complete = execution.Evidence!;
+        var partial = new RelationQueryRuntimeEvidence(complete.Evaluation, plan,
+            RelationQueryEvidenceCompleteness.Partial, complete.Sources, [], complete.Traversals);
+        var request = new RelationQueryExecutionRequest(plan, partial, execution.Request.RequirementGapPolicy);
+        var reference = RelationQueryInMemoryInterpreter.Default.Execute(request);
+        var actual = new RelationQueryInMemoryInterpreter { ReuseValidatedEvidence = true }.Execute(request);
+        Assert.False(actual.RequirementGapAnalysis.IsConclusive);
+        Assert.Equal(reference.Status, actual.Status);
+        Assert.Equal(reference.Diagnostics.ToArray(), actual.Diagnostics.ToArray());
+        Assert.Equal(reference.RequirementGapAnalysis.Gaps.Select(g => g.Id), actual.RequirementGapAnalysis.Gaps.Select(g => g.Id));
+        Assert.Equal(reference.Relation?.Rows.Select(r => r.Value), actual.Relation?.Rows.Select(r => r.Value));
     }
 
     [Fact]

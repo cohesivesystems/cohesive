@@ -175,10 +175,11 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
         CancellationToken cancellationToken)
     {
 
-        var analysis = RelationRequirementGapAnalyzer.Analyze(
-            request.Plan,
-            request.Evidence,
-            request.RequirementGapPolicy);
+        RelationQueryEvidenceIndex? validatedIndex = null;
+        var analysis = ReuseValidatedEvidence
+            ? RelationRequirementGapAnalyzer.AnalyzeForExecution(
+                request.Plan, request.Evidence, request.RequirementGapPolicy, out validatedIndex)
+            : RelationRequirementGapAnalyzer.Analyze(request.Plan, request.Evidence, request.RequirementGapPolicy);
         if (!analysis.IsEvidenceValid)
         {
             return new(
@@ -205,7 +206,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                 Engine.NormalizeDiagnostics(analysis.Diagnostics.Concat(unsupportedDiagnostics)));
         }
 
-        return new Engine(request, analysis, cancellationToken, UseOrdinalProjection, UseCompiledProjection).Run();
+        return new Engine(request, analysis, cancellationToken, UseOrdinalProjection, UseCompiledProjection, validatedIndex).Run();
     }
 
     static readonly ConditionalWeakTable<CompiledRelationQueryPlan,
@@ -225,6 +226,8 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
 
     // Experimental physical realization. The reference default remains unchanged.
     internal bool UseOrdinalProjection { get; init; }
+
+    internal bool ReuseValidatedEvidence { get; init; }
 
     internal bool UseCompiledProjection { get; init; }
 
@@ -266,7 +269,8 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             RelationRequirementGapAnalysisResult gapAnalysis,
             CancellationToken cancellationToken,
             bool useOrdinalProjection,
-            bool useCompiledProjection)
+            bool useCompiledProjection,
+            RelationQueryEvidenceIndex? validatedIndex)
         {
             this.useCompiledProjection = useCompiledProjection;
             this.useOrdinalProjection = useOrdinalProjection;
@@ -274,7 +278,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             this.gapAnalysis = gapAnalysis;
             this.cancellationToken = cancellationToken;
             var planIndex = RelationQueryCompiledPlanIndex.For(request.Plan);
-            evidence = new(request.Plan, request.Evidence);
+            evidence = validatedIndex ?? new(request.Plan, request.Evidence);
             shapeResolver = new(
                 [.. request.Plan.Provenance.ShapeDocuments.Select(static document => document.Graph)]);
             parameters = evidence.CreateEffectiveParameterValues();

@@ -417,7 +417,11 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
     internal sealed class InMemoryPlan(RelationQueryCompilationRequest request,
         RelationQuerySourcePlacement placement, RelationQueryPhysicalPlanningPolicy policy)
     {
-        static readonly RelationQueryInMemoryInterpreter interpreter = new() { UseCompiledProjection = true };
+        static readonly RelationQueryInMemoryInterpreter interpreter = new()
+        {
+            UseCompiledProjection = true,
+            ReuseValidatedEvidence = true
+        };
         readonly PreparationCacheEntry preparation = new(request);
         internal RelationQuerySourcePlacement Placement => placement;
         internal long MaximumRows => policy.MaximumLocalRows;

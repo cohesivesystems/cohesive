@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using Cohesive.Relations.Compilation;
+using Cohesive.Relations.Execution;
 using Cohesive.Relations.IR;
 using Cohesive.Relations.Model;
 
@@ -47,7 +48,11 @@ public static class RelationRequirementGapAnalyzer
     public static RelationRequirementGapAnalysisResult Analyze(
         CompiledRelationQueryPlan plan,
         RelationQueryRuntimeEvidence evidence,
-        IRelationRequirementGapPolicy? policy = null)
+        IRelationRequirementGapPolicy? policy = null) =>
+        CreateAnalysis(plan, evidence, policy).Run();
+
+    static Analysis CreateAnalysis(CompiledRelationQueryPlan plan, RelationQueryRuntimeEvidence evidence,
+        IRelationRequirementGapPolicy? policy)
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(evidence);
@@ -65,7 +70,17 @@ public static class RelationRequirementGapAnalyzer
                 "Unsupported relation requirement gap policy source.");
         }
 
-        return new Analysis(plan, evidence, selectedPolicy).Run();
+        return new Analysis(plan, evidence, selectedPolicy);
+    }
+
+    internal static RelationRequirementGapAnalysisResult AnalyzeForExecution(CompiledRelationQueryPlan plan,
+        RelationQueryRuntimeEvidence evidence, IRelationRequirementGapPolicy policy,
+        out RelationQueryEvidenceIndex? index)
+    {
+        var analysis = CreateAnalysis(plan, evidence, policy);
+        var result = analysis.Run();
+        index = result.IsEvidenceValid ? analysis.CreateExecutionIndex() : null;
+        return result;
     }
 
     sealed class Analysis
@@ -137,6 +152,11 @@ public static class RelationRequirementGapAnalyzer
                 : evidence.OccurrenceEntryCount);
             collectionOccurrences = new(evidence.CollectionOccurrences.Length);
         }
+
+        // A validation pass that skipped prepared source fragments holds only a partial index.
+        // Keep the interpreter's full-snapshot index in that case.
+        public RelationQueryEvidenceIndex? CreateExecutionIndex() => usePreparedScope ? null
+            : new(plan, evidence, sources, fields, traversals, parameters, occurrences);
 
         public RelationRequirementGapAnalysisResult Run()
         {
