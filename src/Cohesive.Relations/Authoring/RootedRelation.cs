@@ -103,8 +103,9 @@ public sealed class RootedRelation<TResult> where TResult : class
         var id = new RelationQueryEvaluationId(Guid.NewGuid().ToString("N"));
         var identityField = evaluator.RequireRootIdentityField(Definition, nameof(configure));
         var admit = RootedInputAdmission<TRoot>.Prepare(sources.RootShape);
-        List<(string Id, Observation Value)> snapshot = [];
-        HashSet<string> identities = new(StringComparer.Ordinal);
+        var capacity = roots.TryGetNonEnumeratedCount(out var count) ? Math.Min(count, maximumRows) : 0;
+        List<(string Id, Observation Value)> snapshot = new(capacity);
+        HashSet<string> identities = new(capacity, StringComparer.Ordinal);
         foreach (var row in roots)
         {
             cancellationToken.ThrowIfCancellationRequested();
