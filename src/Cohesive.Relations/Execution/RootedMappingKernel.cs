@@ -7,13 +7,13 @@ namespace Cohesive.Relations.Execution;
 
 // A physical projection compiled from direct root-owned lookups and one terminal child collection.
 // Inputs have already passed canonical shape admission. No mutable CLR object is captured for replay.
-sealed class RootedMappingKernel
+sealed class RootedMappingKernel<TResult> where TResult : class
 {
     sealed record Edge(RelationQueryTraversalInputContract Contract, string Key);
     readonly record struct Read(int Binding, string Field);
     readonly record struct Write(string Target, Read Read);
     sealed record Filter(Read Requested, Read Actual);
-    static readonly WeakPreparationCache<CompiledRelationQueryPlan, RootedMappingKernel?> cache = new();
+    static readonly WeakPreparationCache<CompiledRelationQueryPlan, RootedMappingKernel<TResult>?> cache = new();
 
     readonly Edge[] forwards;
     readonly Edge inverse;
@@ -26,6 +26,9 @@ sealed class RootedMappingKernel
     readonly bool[] allowNull;
     readonly ShapeGraph graph;
     readonly Shape shape;
+    readonly RootedDtoProjection<TResult>? typed;
+    internal bool UsesTypedConstruction => typed is not null;
+    readonly record struct StagedRow(ObservationValue[] Fields, ObservationValue[][] Items);
 
     RootedMappingKernel(Edge[] forwards, Edge inverse, Filter? filter, Read identity, Read childIdentity,
         Write[] parentFields, Write[] childFields, string collection, bool[] allowNull, ShapeGraph graph, Shape shape)
@@ -41,11 +44,13 @@ sealed class RootedMappingKernel
         this.allowNull = allowNull;
         this.graph = graph;
         this.shape = shape;
+        typed = RootedDtoProjection<TResult>.Prepare(graph, shape, collection,
+            [.. parentFields.Select(f => f.Target)], [.. childFields.Select(f => f.Target)]);
     }
 
-    internal static RootedMappingKernel? For(CompiledRelationQueryPlan plan) => cache.Get(plan, Compile);
+    internal static RootedMappingKernel<TResult>? For(CompiledRelationQueryPlan plan) => cache.Get(plan, Compile);
 
-    static RootedMappingKernel? Compile(CompiledRelationQueryPlan plan)
+    static RootedMappingKernel<TResult>? Compile(CompiledRelationQueryPlan plan)
     {
         if (plan.Definition is not RelationDefinition { Assembly: { Collections.Length: 1 } assembly }
             || plan.ExecutionSlice.RelationOutput is not { KeySite: null, Invariants.IsEmpty: true } terminal
@@ -146,7 +151,7 @@ sealed class RootedMappingKernel
     }
 
     internal bool TryMap(List<(string Id, Observation Value)> roots, RelationQueryInMemorySources sources,
-        int limit, CancellationToken token, out ObservationValue[] values)
+        int limit, CancellationToken token, Func<ObservationValue, TResult> materialize, out TResult[] values)
     {
         values = [];
         var children = sources.Snapshot(inverse.Contract.Input.Id);
@@ -166,7 +171,9 @@ sealed class RootedMappingKernel
             list.Add(value);
         }
 
-        List<ObservationValue> output = new(roots.Count);
+        // No DTO constructor or setter runs until every root has passed admission.
+        List<StagedRow>? staged = typed is null ? null : new(roots.Count);
+        List<ObservationValue>? portable = typed is null ? new(roots.Count) : null;
         var row = new ObservationValue[forwards.Length + 2];
         foreach (var root in roots)
         {
@@ -189,42 +196,72 @@ sealed class RootedMappingKernel
                 if (requested.Kind != ObservationValueKind.Null && !requested.Equals(actual)) continue;
             }
 
-            var parent = Project(row, parentFields);
-            if (parent is null) return false;
-            var items = new SortedDictionary<string, ObservationValue>(StringComparer.Ordinal);
+            var fields = ReadFields(row, parentFields);
+            if (typed is null ? HasUndefined(fields) : !typed.AcceptParent(fields)) return false;
+            var items = Array.Empty<ObservationValue[]>();
             if (byOwner.TryGetValue(root.Id, out var matches))
             {
-                foreach (var match in matches)
+                var keys = new string[matches.Count];
+                items = new ObservationValue[matches.Count][];
+                for (var i = 0; i < matches.Count; i++)
                 {
                     token.ThrowIfCancellationRequested();
-                    row[^1] = match;
-                    if (Get(row, childIdentity).String is not { } id || string.IsNullOrWhiteSpace(id)
-                        || Project(row, childFields) is not { } fields || !items.TryAdd(id, ObservationValue.FromObject(fields)))
-                        return false;
+                    row[^1] = matches[i];
+                    if (Get(row, childIdentity).String is not { } id || string.IsNullOrWhiteSpace(id)) return false;
+                    keys[i] = id;
+                    items[i] = ReadFields(row, childFields);
+                    if (typed is null ? HasUndefined(items[i]) : !typed.AcceptChild(items[i])) return false;
                 }
+                Array.Sort(keys, items, StringComparer.Ordinal);
+                for (var i = 1; i < keys.Length; i++)
+                    if (keys[i] == keys[i - 1]) return false;
             }
-            parent.Add(collection, ObservationValue.FromArray([.. items.Values]));
-            var nested = ObservationValue.FromObject(parent);
-            if (!ObservationValidator.TryValidateAgainstShape(nested, shape, out _, graph)) return false;
-            output.Add(nested);
+
+            if (staged is not null) staged.Add(new(fields, items));
+            else
+            {
+                var nested = BuildObservation(fields, items);
+                if (!ObservationValidator.TryValidateAgainstShape(nested, shape, out _, graph)) return false;
+                portable!.Add(nested);
+            }
         }
-        values = output.ToArray();
+
+        values = new TResult[staged?.Count ?? portable!.Count];
+        for (var i = 0; i < values.Length; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            values[i] = staged is null ? materialize(portable![i]) : typed!.Construct(staged[i].Fields, staged[i].Items);
+        }
         return true;
+    }
+
+    ObservationValue BuildObservation(ObservationValue[] fields, ObservationValue[][] items)
+    {
+        var parent = NamedFields(parentFields, fields);
+        var children = new ObservationValue[items.Length];
+        for (var i = 0; i < items.Length; i++)
+            children[i] = ObservationValue.FromObject(NamedFields(childFields, items[i]));
+        parent.Add(collection, ObservationValue.FromArray([.. children]));
+        return ObservationValue.FromObject(parent);
+    }
+
+    static Dictionary<string, ObservationValue> NamedFields(Write[] writes, ObservationValue[] values)
+    {
+        var fields = new Dictionary<string, ObservationValue>(writes.Length, StringComparer.Ordinal);
+        for (var i = 0; i < writes.Length; i++) fields.Add(writes[i].Target, values[i]);
+        return fields;
+    }
+
+    static bool HasUndefined(ObservationValue[] values) => Array.Exists(values, static v => v.Kind == ObservationValueKind.Undefined);
+
+    static ObservationValue[] ReadFields(ObservationValue[] row, Write[] writes)
+    {
+        var values = new ObservationValue[writes.Length];
+        for (var i = 0; i < writes.Length; i++) values[i] = Get(row, writes[i].Read);
+        return values;
     }
 
     static ObservationValue Get(ObservationValue[] row, Read field) =>
         row[field.Binding].Kind == ObservationValueKind.Null ? ObservationValue.Null
         : row[field.Binding].TryGetProperty(field.Field, out var value) ? value : ObservationValue.Undefined;
-
-    static Dictionary<string, ObservationValue>? Project(ObservationValue[] row, Write[] writes)
-    {
-        var fields = new Dictionary<string, ObservationValue>(writes.Length, StringComparer.Ordinal);
-        foreach (var write in writes)
-        {
-            var value = Get(row, write.Read);
-            if (value.Kind == ObservationValueKind.Undefined) return null;
-            fields.Add(write.Target, value);
-        }
-        return fields;
-    }
 }

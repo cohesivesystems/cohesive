@@ -288,6 +288,47 @@ public sealed class TraversalMemoryTests
         Assert.Equal(JsonSerializer.Serialize(routes.Materialize(detailed[0])), JsonSerializer.Serialize(mapped.Rows));
     }
 
+    sealed class RenamedRoute
+    {
+        [JsonPropertyName(nameof(Route.Id))]
+        public required string LoadKey { get; init; }
+        public string? Customer { get; init; }
+        public IReadOnlyList<Item> Stops { get; init; } = [];
+    }
+
+    sealed record CustomRoute(string Id, [property: JsonIgnore] string Customer, IReadOnlyList<Item> Stops);
+
+    [Fact]
+    public void TypedConstructionChecksScalarSlotsAndPreservesJsonNamesAndOwnedCollections()
+    {
+        var routes = Routes();
+        Assert.True(RootedMappingKernel<Route>.For(routes.Plan)!.UsesTypedConstruction);
+        var assembly = ((RelationDefinition)routes.Plan.Definition).Assembly!;
+        var graph = routes.Plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == assembly.Shape.GraphId).Graph;
+        var shape = graph.GetShape(assembly.Shape.ShapeId);
+        string[] parentNames = [nameof(Route.Customer), nameof(Route.Id)];
+        string[] childNames = [nameof(Item.Sequence), nameof(Item.Id)];
+        var kernel = RootedDtoProjection<RenamedRoute>.Prepare(graph, shape, nameof(Route.Stops), parentNames, childNames);
+        Assert.NotNull(kernel);
+        ObservationValue[] parent = [ObservationValue.FromString("Ada"), ObservationValue.FromString("L")];
+        ObservationValue[] child = [ObservationValue.FromInt64(2), ObservationValue.FromString("S")];
+        Assert.True(kernel.AcceptParent(parent));
+        Assert.True(kernel.AcceptChild(child));
+        Assert.False(kernel.AcceptParent([ObservationValue.Null, parent[1]]));
+        Assert.False(kernel.AcceptParent([ObservationValue.Undefined, parent[1]]));
+        Assert.False(kernel.AcceptChild([ObservationValue.FromInt64(long.MaxValue), child[1]]));
+        Assert.False(kernel.AcceptChild([ObservationValue.FromString("2"), child[1]]));
+        Assert.False(kernel.AcceptChild([child[0], ObservationValue.FromString("\uD800")]));
+        Assert.True(kernel.AcceptChild([child[0], ObservationValue.FromString("🚚")]));
+        var first = kernel.Construct(parent, [child]);
+        Assert.Equal("L", first.LoadKey);
+        Assert.Equal([new Item("S", 2)], first.Stops);
+        Assert.NotSame(first.Stops, kernel.Construct(parent, [child]).Stops);
+        Assert.Null(RootedDtoProjection<CustomRoute>.Prepare(graph, shape, nameof(Route.Stops), parentNames, childNames));
+        Assert.Null(RootedDtoProjection<Route>.Prepare(graph, shape with { Constraints = [new RequiredConstraint()] },
+            nameof(Route.Stops), parentNames, childNames));
+    }
+
     [Fact]
     public async Task DirectMappingPreservesFailureBudgetsCancellationAndCustomPolicyCalls()
     {

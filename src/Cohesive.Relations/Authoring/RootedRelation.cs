@@ -102,15 +102,9 @@ public sealed class RootedRelation<TResult> where TResult : class
             && !RelationQueryTelemetryRuntime.IsSourceReadEnabled
             && !RelationQueryTelemetryRuntime.IsInterpretationEnabled
             && !RelationQueryTelemetryRuntime.IsDtoMappingEnabled
-            && RootedMappingKernel.For(Plan) is { } kernel
-            && kernel.TryMap(snapshot, sources, maximumRows, cancellationToken, out var values))
+            && RootedMappingKernel<TResult>.For(Plan) is { } kernel
+            && kernel.TryMap(snapshot, sources, maximumRows, cancellationToken, ToDto, out var rows))
         {
-            var rows = new TResult[values.Length];
-            for (var i = 0; i < rows.Length; i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                rows[i] = ToDto(values[i]);
-            }
             return new(rows, id, () => Evaluate(CancellationToken.None));
         }
 
