@@ -1,3 +1,4 @@
+using Cohesive.Adapters.Postgres.Services;
 using Cohesive.Adapters.Marten;
 using Marten;
 using JasperFx.Events;
@@ -93,6 +94,48 @@ public sealed partial class OrderStorageIntegrationTests
             }
         }
         finally { await using var drop = database.CreateCommand($"DROP TABLE public.{table}"); await drop.ExecuteNonQueryAsync(); }
+    }
+
+    [PostgresFact]
+    public async Task Convention_mappings_round_trip_three_related_rows_with_shared_receipts()
+    {
+        await using var database = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable(ConnectionVariable)!);
+        var bindings = Model.Storage.Bindings;
+        await bindings.PrepareSchemaAsync(database);
+        var receipts = await bindings.PrepareReceiptsAsync(database);
+        Assert.NotNull(receipts);
+        var storage = bindings.Bind(database, authority: "test/fulfillment").ForServices(receipts);
+        var orders = storage.Repository(Model.Domain.Orders);
+        var inventory = storage.Repository(Model.Domain.Inventory);
+        var reservations = storage.Repository(Model.Domain.Reservations);
+        var context = OperationContext.Create();
+        var key = Guid.NewGuid().ToString("D");
+        const string partition = FulfillmentStoragePolicy.LocalPartition;
+        var read = new EntityReadOptions(partitionKey: partition);
+        var order = new Order(key, partition);
+        var item = new InventoryItem(key, partition, 7);
+        var reservation = new Reservation(key, partition, key, key, 3);
+        try
+        {
+            await orders.Upsert(context, order);
+            await inventory.Upsert(context, item);
+            await reservations.Upsert(context, reservation);
+            Assert.Equal(order, await orders.TryGetEntity(context, key, read));
+            Assert.Equal(item, await inventory.TryGetEntity(context, key, read));
+            Assert.Equal(reservation, await reservations.TryGetEntity(context, key, read));
+            foreach (var repository in new IEntityRepository[] { orders, inventory, reservations })
+                Assert.True(repository.TransitionOperationCapabilities.SupportsAtomicStateAndReceipt);
+        }
+        finally
+        {
+            await using var cleanup = database.CreateCommand("""
+                DELETE FROM cohesive_reservations WHERE reservation_id = @key;
+                DELETE FROM cohesive_inventory WHERE sku = @key;
+                DELETE FROM cohesive_orders WHERE order_id = @key;
+                """);
+            cleanup.Parameters.AddWithValue("key", key);
+            await cleanup.ExecuteNonQueryAsync();
+        }
     }
 
     [PostgresFact]

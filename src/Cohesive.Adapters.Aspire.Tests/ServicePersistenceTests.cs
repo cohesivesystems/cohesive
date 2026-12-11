@@ -11,6 +11,35 @@ namespace Cohesive.Adapters.Aspire.Tests;
 public sealed class ServicePersistenceTests
 {
     [Fact]
+    public void Fulfillment_conventions_preserve_every_explicit_column_and_key()
+    {
+        var domain = TestModels.Fulfillment().Domain;
+        var actual = new FulfillmentPostgresMappings(domain);
+        var orders = PostgresEntityRepositoryMapping.For(domain.Orders)
+            .Table("public", "cohesive_orders").Identity(x => x.Id, "order_id")
+            .Partition(x => x.Partition, "partition_key").Column(x => x.Status, "status").Build();
+        var reservations = PostgresEntityRepositoryMapping.For(domain.Reservations)
+            .Table("public", "cohesive_reservations").Identity(x => x.Id, "reservation_id")
+            .Partition(x => x.Partition, "partition_key").Column(x => x.OrderId, "order_id")
+            .Column(x => x.Sku, "sku").Column(x => x.Quantity, "quantity").Column(x => x.Released, "released").Build();
+        var inventory = PostgresEntityRepositoryMapping.For(domain.Inventory)
+            .Table("public", "cohesive_inventory").Identity(x => x.Sku, "sku")
+            .Partition(x => x.Partition, "partition_key").Column(x => x.Available, "available").Build();
+        Compare(orders, actual.Orders);
+        Compare(reservations, actual.Reservations);
+        Compare(inventory, actual.Inventory);
+
+        static void Compare(PostgresEntityRepositoryMapping expected, PostgresEntityRepositoryMapping derived)
+        {
+            Assert.Equal(expected.Table, derived.Table);
+            Assert.Equal(expected.IdentityField, derived.IdentityField);
+            Assert.Equal(expected.PartitionField, derived.PartitionField);
+            Assert.Equal(expected.VersionColumn, derived.VersionColumn);
+            Assert.Equal(expected.Fields.OrderBy(f => f.FieldName), derived.Fields.OrderBy(f => f.FieldName));
+        }
+    }
+
+    [Fact]
     public void Default_and_explicit_authority_are_pinned_for_native_and_composed_storage()
     {
         var model = TestModels.Fulfillment();

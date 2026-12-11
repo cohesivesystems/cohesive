@@ -637,3 +637,17 @@ When the host has disabled Npgsql infinity conversions at process startup, pass
 `PostgresNpgsqlTemporalSemantics.InfinityConversionsDisabledBeforeInitialization` to `Query`.
 Temporal values remain opt-in. Use `InTransactionAsync(IsolationLevel.RepeatableRead, ...)` to read
 several prepared relations at a single PostgreSQL snapshot, including during concurrent writer commits.
+
+## Convention-based entity columns
+
+```csharp
+var tables = new PostgresEntityMappingConvention(JsonNamingPolicy.SnakeCaseLower, partitionColumn: "partition_key");
+var orders = tables.For(domain.Orders, "public", "cohesive_orders").Identity(x => x.Id, "order_id").Build();
+```
+
+The naming policy receives canonical serialized field names. Defaults use exact `id` and `partition`
+fields. Override either in the policy or use `Identity`, `Partition` and `Column` on an individual table.
+Build checks scalar encodings, complete coverage and collisions including the version column. Keep
+collations, foreign keys, checks and schema initialization in the storage declaration. No migration is inferred.
+Declare `TransitionReceipts` there, then share `registration.ForServices(await bindings.PrepareReceiptsAsync(database))`
+across typed repository lookups. The registration retains the host's explicit authority.
