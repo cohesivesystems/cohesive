@@ -233,7 +233,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
         ILookup<RelationQueryOccurrenceId?, int>? decisionOrdinalsByOccurrence;
         readonly IReadOnlyDictionary<RelationQueryInputId, ImmutableArray<RelationRequirementGap>> directGapsByInput;
         readonly IReadOnlyDictionary<RelationQueryInputId, ImmutableArray<RelationRequirementGap>> blockersByInput;
-        readonly IReadOnlyDictionary<RelationQueryOccurrenceId, ImmutableArray<RelationQueryOccurrenceId>> occurrenceParents;
+        ILookup<RelationQueryOccurrenceId, RelationQueryOccurrenceId>? occurrenceParents;
         readonly IReadOnlyDictionary<QueryNodeId, RelationQueryExecutionNode> nodes;
         readonly Dictionary<QueryNodeId, ImmutableArray<RelationQueryRuntimeRow>> results = [];
         readonly HashSet<QueryNodeId> incompleteNodes = [];
@@ -284,18 +284,6 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                         .Select(static item => item.Gap)
                         .DistinctBy(static gap => gap.Id)
                         .OrderBy(static gap => gap.Id.Value, StringComparer.Ordinal)
-                        .ToImmutableArray());
-            occurrenceParents = request.Evidence.Traversals
-                .SelectMany(static traversal => traversal.Results.Select(result => (
-                    Child: result.Id,
-                    Parent: traversal.From)))
-                .GroupBy(static relation => relation.Child)
-                .ToDictionary(
-                    static group => group.Key,
-                    static group => group
-                        .Select(static relation => relation.Parent)
-                        .Distinct()
-                        .OrderBy(static parent => parent.Value, StringComparer.Ordinal)
                         .ToImmutableArray());
             nodes = planIndex.Nodes;
             rootPartitioned = request.Plan.Definition is Cohesive.Relations.IR.RelationDefinition
@@ -1616,6 +1604,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
         {
             var sourceRows = results[terminal.Definition.Node];
             List<RelationQueryOutputRow> outputRows = [];
+            var outputIds = PolicyOutputs(terminal.Outputs);
             var anyRowSuppressed = false;
             foreach (var row in sourceRows)
             {
@@ -1624,7 +1613,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                     continue;
 
                 ActivateTerminalFields(row, terminal.Binding, terminal.Fields);
-                var policy = ApplyPolicy(value, row, terminal.Outputs);
+                var policy = ApplyPolicy(value, row, outputIds);
                 if (policy.SuppressRow)
                 {
                     anyRowSuppressed = true;
@@ -1699,6 +1688,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             foreach (var terminal in terminals)
             {
                 List<RelationQueryOutputRow> outputRows = [];
+                var outputIds = PolicyOutputs(terminal.Outputs);
                 var anyRowSuppressed = false;
                 foreach (var row in results[terminal.Definition.Input])
                 {
@@ -1707,7 +1697,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                         continue;
 
                     ActivateTerminalFields(row, terminal.Binding, terminal.Fields);
-                    var policy = ApplyPolicy(value, row, terminal.Outputs);
+                    var policy = ApplyPolicy(value, row, outputIds);
                     if (policy.SuppressRow)
                     {
                         anyRowSuppressed = true;
@@ -1803,12 +1793,15 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             }
         }
 
+        HashSet<RelationQueryOutputId>? PolicyOutputs(ImmutableArray<RelationQueryOutputReference> outputs) =>
+            gapAnalysis.Decisions.IsEmpty ? null : outputs.Select(static output => output.Id).ToHashSet();
+
         PolicyApplication ApplyPolicy(
             ObservationValue value,
             RelationQueryRuntimeRow row,
-            ImmutableArray<RelationQueryOutputReference> outputs)
+            HashSet<RelationQueryOutputId>? outputIds)
         {
-            if (activeGaps.Count == 0)
+            if (outputIds is null || activeGaps.Count == 0)
             {
                 return new(
                     value,
@@ -1819,7 +1812,6 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                     BindingValueChanged: false);
             }
 
-            var outputIds = outputs.Select(static output => output.Id).ToHashSet();
             var applicable = DecisionsForRow(row)
                 .Where(decision => outputIds.Contains(decision.Impact.Output.Id))
                 .GroupBy(static decision => decision.Impact.Output.Id)
@@ -2750,14 +2742,17 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             if (occurrence == root)
                 return true;
 
+            // Only a missing required output needs the ancestry of a gap on another occurrence.
+            occurrenceParents ??= request.Evidence.Traversals
+                .SelectMany(static traversal => traversal.Results,
+                    static (traversal, result) => (Child: result.Id, Parent: traversal.From))
+                .ToLookup(static edge => edge.Child, static edge => edge.Parent);
             HashSet<RelationQueryOccurrenceId> visited = [occurrence];
             Queue<RelationQueryOccurrenceId> pending = new();
             pending.Enqueue(occurrence);
             while (pending.TryDequeue(out var current))
             {
-                if (!occurrenceParents.TryGetValue(current, out var parents))
-                    continue;
-                foreach (var parent in parents)
+                foreach (var parent in occurrenceParents[current])
                 {
                     if (parent == root)
                         return true;
