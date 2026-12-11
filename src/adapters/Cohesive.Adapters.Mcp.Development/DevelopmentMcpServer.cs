@@ -30,7 +30,7 @@ public static class DevelopmentMcpServer
         "On a disposable PostgreSQL database, have its owner run:\n```sql\n" + ReadResource("writer.sql") + "```\n" +
         "In a .NET 10 console project referencing Cohesive.Adapters.Postgres, use this Program.cs. " +
         "Set METER_DATABASE to its Npgsql connection string and run dotnet run -- 7. " +
-        "Expected: [{\"MeterId\":1,\"Units\":5}].\n```csharp\n" + ReadResource("ExternalPostgres.cs") + "```");
+        "Expected: [{\"MeterId\":1}].\n```csharp\n" + ReadResource("ExternalPostgres.cs") + "```");
 
     /// <summary>Creates the standalone server's conventional validator configuration.</summary>
     /// <param name="root">Repository root.</param>

@@ -21,9 +21,16 @@ check() {
         exit 1
     fi
 }
-check 7 '[{"MeterId":1,"Units":5}]'
-check 8 '[{"MeterId":2,"Units":11}]'
+# Meter 1 meets both thresholds. Meter 2 exceeds one only after summing its
+# readings. Meter 3 has a missing rule, even for zero units. Meter 5 is silent.
+check 7 '[{"MeterId":1}]'
+check 8 '[{"MeterId":4}]'
 check 9 '[]'
-"${writer[@]}" -c 'UPDATE reading SET units=7 WHERE id=2'
-check 7 '[{"MeterId":1,"Units":9}]'
+"${writer[@]}" -c "INSERT INTO channel_rule VALUES ('spare', 0)"
+check 7 '[{"MeterId":1},{"MeterId":3}]'
+"${writer[@]}" -c "UPDATE channel_rule SET maximum=6 WHERE channel='power'"
+check 7 '[{"MeterId":1},{"MeterId":2},{"MeterId":3}]'
+"${writer[@]}" -c "DELETE FROM channel_rule WHERE channel='heat'"
+check 7 '[{"MeterId":3}]'
+check 8 '[]'
 echo 'External PostgreSQL relation checks passed.'
