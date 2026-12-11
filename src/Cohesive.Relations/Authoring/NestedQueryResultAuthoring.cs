@@ -250,12 +250,12 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         if (!validation.IsValid)
             throw new ArgumentException(string.Join("; ", validation.Diagnostics.Select(diagnostic =>
                 $"{diagnostic.Code} at {diagnostic.Location}: {diagnostic.Message}")), nameof(id));
-        var compilation = RelationQueryStaticCompiler.Compile(request);
+        var compilation = RelationQueryEvaluator.CompileRequest(request);
         if (!compilation.IsSuccessful)
             throw new ArgumentException(string.Join("; ", compilation.Diagnostics.Select(diagnostic =>
                 $"{diagnostic.Code} at {diagnostic.Location}: {diagnostic.Message}")), nameof(id));
         built = true;
-        return new(request);
+        return new(compilation, author.SnapshotSourceTypes(compilation.Plan!));
     }
 
     /// <summary>Build a flat, parameter-free projection with a single declared root key.

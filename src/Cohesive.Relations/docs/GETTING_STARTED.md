@@ -105,8 +105,25 @@ caller order, index a one-per-root result by load ID and select in input order.
 A nullable reference with an explicit null on an optional left traversal supplies a complete empty
 lookup. Missing or unreadable fields do not establish absence. To substitute null for optional outputs,
 configure `sources.WithRequirementGapPolicy(policy)` inside the evaluator callback. Keep application
-rules such as rejecting a non-null dangling equipment ID explicit. Use explicit placement for inverse
-lookups or multiple acquired inputs sharing a shape.
+rules such as rejecting a non-null dangling equipment ID explicit. Use explicit placement for multiple
+acquired inputs sharing a shape.
+
+For nested results, declare the inverse edge with `TraverseInverse` and its children with
+`Collection` before calling `BuildRelation`. A finite snapshot can then supply both directions.
+
+```csharp
+var outcome = await routes.EvaluateInMemoryAsync(loads, sources => sources
+    .Bind(customers)
+    .BindChildren(stops));
+if (outcome.IsSuccessful)
+    return routes.Materialize(outcome);
+```
+
+Inverse indexes use the declared scalar string reference. Use `Bind` for globally unique child
+identities. Use `BindChildren` for an ordinary string `Id` or `id` unique only within each owner.
+The owner and child key identify a physical row while the projected child keeps its original ID.
+A left traversal with no matching children yields an empty collection. Assembly follows canonical
+identity order. Apply any additional presentation ordering after assembly.
 
 [Compiling Load Search example and tests](../../Cohesive.Relations.Tests/TraversalMemoryTests.cs)
 

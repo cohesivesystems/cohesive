@@ -138,4 +138,72 @@ public sealed class TraversalMemoryTests
         var error = Assert.Throws<ArgumentException>(() => mapping.CreateInMemoryEvaluator(s => s.Bind(Array.Empty<Customer>())));
         Assert.Contains("exactly one acquired", error.Message);
     }
+
+    public sealed record Stop(string Id, string LoadId, int Sequence);
+    public sealed record Item(string Id, int Sequence);
+    public sealed record Route(string Id, string Customer, IReadOnlyList<Item> Stops);
+
+    static RootedRelation<Route> Routes()
+    {
+        var author = RelationQuery.Expression();
+        var loads = author.Source<Load>();
+        var customers = author.Traverse<Load, Customer>(loads, load => load.CustomerId,
+            requirement: QueryInputRequirement.Required, relationshipId: new("Load.Customer"));
+        var parent = author.Relationship<Stop, Load>(stop => stop.LoadId, id: new("Stop.Load"));
+        var stops = author.TraverseInverse(customers.Node, loads.Binding, parent,
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        return author.SingleOrDefault<Route>().From(stops, loads, load => load.Id)
+            .Identity(result => result.Id)
+            .Field(result => result.Customer, customers, customer => customer.Name)
+            .Collection(result => result.Stops, stops, stop => stop.Id, item => item.Id,
+                child => child.Field(item => item.Sequence, stops, stop => stop.Sequence))
+            .BuildRelation(new("Route"));
+    }
+
+    [Fact]
+    public async Task InverseLookupRetainsLocalIdsAndEmptyOwners()
+    {
+        var routes = Routes();
+        Load[] roots = [new("b", "c", null), new("a", "c", null), new("empty", "c", null)];
+        Stop[] stops = [new("1", "b", 5), new("1", "a", 4), new("2", "a", 3), new("3", "outside", 9)];
+        var outcome = await routes.EvaluateInMemoryAsync(roots, sources =>
+            sources.Bind(new[] { new Customer("c", "Ada") }).BindChildren(stops));
+        Assert.True(outcome.IsSuccessful, string.Join(Environment.NewLine, outcome.Diagnostics.Select(d => d.Message)
+            .Concat(outcome.PhysicalPlanning?.Diagnostics.Select(d => d.Message) ?? [])
+            .Concat(outcome.PhysicalExecution?.Diagnostics.Select(d => d.Message) ?? [])
+            .Concat(outcome.Result?.Diagnostics.Select(d => d.Message) ?? [])));
+        var result = routes.Materialize(outcome);
+        Assert.Equal(new[] { "a", "b", "empty" }, result.Select(row => row.Id));
+        Assert.All(result, row => Assert.Equal("Ada", row.Customer));
+        Assert.Equal(new Item[] { new("1", 4), new("2", 3) }, result[0].Stops);
+        Assert.Equal(new Item("1", 5), Assert.Single(result[1].Stops));
+        Assert.Empty(result[2].Stops);
+        Assert.Throws<ArgumentException>(() => Routes().Materialize(outcome));
+    }
+
+    [Fact]
+    public async Task DuplicateChildWithinOwnerIsRejected()
+    {
+        var routes = Routes();
+        Stop[] duplicate = [new("1", "a", 1), new("1", "a", 2)];
+        await Assert.ThrowsAsync<ArgumentException>(() => routes.EvaluateInMemoryAsync(Array.Empty<Load>(),
+            sources => sources.BindChildren(duplicate)).AsTask());
+    }
+
+    [Fact]
+    public async Task InverseLookupHonorsLimitsCancellationAndGlobalIds()
+    {
+        var routes = Routes();
+        Load[] roots = [new("a", "c", null)];
+        Customer[] customers = [new("c", "Ada")];
+        Stop[] stops = [new("1", "a", 1), new("2", "a", 2)];
+        var outcome = await routes.EvaluateInMemoryAsync(roots, s => s.Bind(customers).Bind(stops));
+        Assert.Equal(2, Assert.Single(routes.Materialize(outcome)).Stops.Count);
+        await Assert.ThrowsAsync<ArgumentException>(() => routes.EvaluateInMemoryAsync(roots,
+            s => s.Bind(customers).BindChildren(stops), maximumRows: 1).AsTask());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => routes.EvaluateInMemoryAsync(roots,
+            s => s.Bind(customers).BindChildren(stops), cancellationToken: new(canceled: true)).AsTask());
+        var empty = await routes.EvaluateInMemoryAsync(Array.Empty<Load>(), s => s.Bind(customers).BindChildren(stops));
+        Assert.Empty(routes.Materialize(empty));
+    }
 }

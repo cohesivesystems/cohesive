@@ -112,6 +112,35 @@ public sealed record RelationQuerySourceReadField
 /// <summary>Shared projection from compiled semantic field contracts and placement selectors to reader fields.</summary>
 static class RelationQuerySourceReadFields
 {
+    internal static ImmutableArray<RelationQuerySourceReadField> CreateInverse(
+        ImmutableArray<RelationQueryFieldInputContract> contracts,
+        RelationQuerySourcePlacementBinding binding,
+        RelationQueryRelationshipKeyBinding relationshipKey)
+    {
+        var fields = RelationQuerySourceReadFields.CreateSemantic(contracts, binding).ToBuilder();
+        var combined = fields
+            .Select((field, index) => (field, index))
+            .FirstOrDefault(candidate => candidate.field.SemanticPath == relationshipKey.SemanticPath
+                && string.Equals(candidate.field.SourceSelector, relationshipKey.SourceSelector, StringComparison.Ordinal));
+        if (combined.field is not null)
+        {
+            fields[combined.index] = new(
+                combined.field.Input,
+                combined.field.SemanticPath,
+                combined.field.SourceSelector,
+                RelationQuerySourceReadFieldPurpose.SemanticInputAndCorrelation);
+        }
+        else
+        {
+            fields.Add(new(
+                input: null,
+                relationshipKey.SemanticPath,
+                relationshipKey.SourceSelector,
+                RelationQuerySourceReadFieldPurpose.Correlation));
+        }
+        return [.. fields];
+    }
+
     /// <summary>Creates exact semantic source-read selections for one placed binding.</summary>
     /// <param name="contracts">Compiled fields required from the binding.</param>
     /// <param name="binding">Exact placement containing physical selectors for those fields.</param>

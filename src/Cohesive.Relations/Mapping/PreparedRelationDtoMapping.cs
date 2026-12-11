@@ -75,8 +75,8 @@ public sealed class RelationDtoMapping<TOutput> where TOutput : notnull
     /// <exception cref="InvalidOperationException">A binding is missing, placement is invalid, or a traversal requires unsupported placement.</exception>
     /// <remarks>The callback runs during preparation. Roots are supplied per invocation. By default the evaluator
     /// uses the root shape's sole string identity field, or its unambiguous string field named Id or id when no identity is declared.
-    /// Forward, at-most-one relationships use indexed observation identities. Use explicit placement for
-    /// inverse relationships or multiple acquired inputs sharing a shape.</remarks>
+    /// Forward lookups use observation identities. Inverse lookups index scalar string references.
+    /// Use explicit placement for multiple acquired inputs sharing a shape.</remarks>
     public IRelationQueryEvaluator CreateInMemoryEvaluator(Action<RelationQueryInMemorySources> configure,
         int maximumRows = (int)RelationQueryEvaluator.DefaultMaximumRootRows)
     {

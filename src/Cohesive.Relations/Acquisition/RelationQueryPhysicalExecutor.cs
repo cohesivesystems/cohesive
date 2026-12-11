@@ -1214,7 +1214,7 @@ public sealed class RelationQueryPhysicalExecutor
             var source = sources[binding.Source];
             var stage = RequireStage(binding.Id, RelationQueryPhysicalStageKind.BatchedPredicateLookup);
             var relationshipKey = binding.RelationshipKeys.Single(key => key.Input == contract.Input.Id);
-            var fields = CreateInverseFields(contract.Fields, binding, relationshipKey);
+            var fields = RelationQuerySourceReadFields.CreateInverse(contract.Fields, binding, relationshipKey);
             if (SelectReachableOwners(contract, stage, out var owners) is { } reachabilityFailure)
                 return reachabilityFailure;
             List<OwnerKeys> active = [];
@@ -1870,35 +1870,6 @@ public sealed class RelationQueryPhysicalExecutor
                     constraint,
                     "Unsupported source-read constraint.")
             };
-
-        ImmutableArray<RelationQuerySourceReadField> CreateInverseFields(
-            ImmutableArray<RelationQueryFieldInputContract> contracts,
-            RelationQuerySourcePlacementBinding binding,
-            RelationQueryRelationshipKeyBinding relationshipKey)
-        {
-            var fields = RelationQuerySourceReadFields.CreateSemantic(contracts, binding).ToBuilder();
-            var combined = fields
-                .Select((field, index) => (field, index))
-                .FirstOrDefault(candidate => candidate.field.SemanticPath == relationshipKey.SemanticPath
-                    && string.Equals(candidate.field.SourceSelector, relationshipKey.SourceSelector, StringComparison.Ordinal));
-            if (combined.field is not null)
-            {
-                fields[combined.index] = new(
-                    combined.field.Input,
-                    combined.field.SemanticPath,
-                    combined.field.SourceSelector,
-                    RelationQuerySourceReadFieldPurpose.SemanticInputAndCorrelation);
-            }
-            else
-            {
-                fields.Add(new(
-                    input: null,
-                    relationshipKey.SemanticPath,
-                    relationshipKey.SourceSelector,
-                    RelationQuerySourceReadFieldPurpose.Correlation));
-            }
-            return [.. fields];
-        }
 
         static RelationQueryReferenceKeyExtractionState ExtractCorrelationKeys(
             RelationQuerySourceReadObservation row,

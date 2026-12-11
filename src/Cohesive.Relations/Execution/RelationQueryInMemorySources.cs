@@ -25,6 +25,7 @@ public sealed class RelationQueryInMemorySources
         [RelationQueryDocument.CurrentSchemaVersion],
         [RelationQueryCompilationProvenance.CurrentCompilerProfile],
         [
+            new(new("predicate"), new PrimitiveRelationQueryCapability(RelationQueryPrimitiveCapabilityKind.BatchedPredicateLookup)),
             new(new("lookup"), new PrimitiveRelationQueryCapability(RelationQueryPrimitiveCapabilityKind.BatchedKeyLookup)),
             new(new("reference"), new PrimitiveRelationQueryCapability(RelationQueryPrimitiveCapabilityKind.RelationshipReferenceRead)),
             new(new("enumerate"), new PrimitiveRelationQueryCapability(RelationQueryPrimitiveCapabilityKind.CompleteSetEnumeration)),
@@ -45,10 +46,10 @@ public sealed class RelationQueryInMemorySources
     {
         foreach (var traversal in plan.InputContract.Traversals)
         {
-            if (traversal.Input.Direction != RelationshipTraversalDirection.Forward
-                || traversal.Cardinality != RelationshipTraversalCardinality.AtMostOne
+            if ((traversal.Input.Direction == RelationshipTraversalDirection.Forward
+                 && traversal.Cardinality != RelationshipTraversalCardinality.AtMostOne)
                 || traversal.Definition.TargetKey is not ObservationIdentityRelationshipTargetKey)
-                throw new InvalidOperationException($"Traversal '{traversal.Input.Traversal}' requires explicit placement. In-memory lookup supports forward, at-most-one observation identities.");
+                throw new InvalidOperationException($"Traversal '{traversal.Input.Traversal}' requires explicit placement. In-memory lookup requires observation identity targets and at most one target per forward reference.");
         }
         this.plan = plan;
         this.sourceTypes = sourceTypes;
@@ -131,8 +132,28 @@ public sealed class RelationQueryInMemorySources
         return Bind(input, rows, DefaultIdentityField(input));
     }
 
+    /// <summary>Indexes inverse children by the declared reference and a child ID unique within each owner.</summary>
+    /// <typeparam name="T">Exact authored child row type.</typeparam>
+    /// <param name="rows">Finite snapshot with a single nonempty string owner reference per row.</param>
+    /// <returns>This configuration builder.</returns>
+    /// <exception cref="ArgumentNullException">The collection or a row is null.</exception>
+    /// <exception cref="ArgumentException">The shape declares a global identity or does not select one inverse traversal, a key is invalid or repeated within an owner, or the row limit is exceeded.</exception>
+    /// <exception cref="InvalidOperationException">The source is already bound or lacks a default string identity.</exception>
+    public RelationQueryInMemorySources BindChildren<T>(IEnumerable<T> rows) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        if (!sourceTypes.TryGetValue(typeof(T), out var shape))
+            throw new ArgumentException($"Unknown child type '{typeof(T)}'.", nameof(rows));
+        var input = FindInput(shape, root: false, nameof(rows));
+        if (input.Traversal?.Input.Direction != RelationshipTraversalDirection.Inverse)
+            throw new ArgumentException("Owner-scoped identities require an inverse relationship.", nameof(rows));
+        if (GetGraphShape(input).Graph.GetShape(input.Shape).Fields.Any(field => field.Role == FieldRole.Identity))
+            throw new ArgumentException("Use Bind for a declared global observation identity.", nameof(rows));
+        return Bind(input, rows, DefaultIdentityField(input), ownerScoped: true);
+    }
+
     RelationQueryInMemorySources Bind<T>(MemoryInput input, IEnumerable<T> rows, string field,
-        ClrAuthoringShape<T>? shape = null) where T : notnull
+        ClrAuthoringShape<T>? shape = null, bool ownerScoped = false) where T : notnull
     {
         if (sources.ContainsKey(input.Id))
             throw new InvalidOperationException($"Source '{input.Node}' is already configured.");
@@ -146,12 +167,26 @@ public sealed class RelationQueryInMemorySources
             ArgumentNullException.ThrowIfNull(row);
             var value = Observation.Create(graphShape, ObservationValue.FromObject(row)).Value;
             if (!value.TryGetProperty(field, out var key) || key.Kind != ObservationValueKind.String
-                || string.IsNullOrWhiteSpace(key.String) || !keys.Add(key.String))
+                || string.IsNullOrWhiteSpace(key.String))
                 throw new ArgumentException($"Source '{input.Node}' requires unique, nonempty string identities.", nameof(rows));
-            snapshot.Add((key.String, value));
+            var id = key.String;
+            if (input.Traversal is { Input.Direction: RelationshipTraversalDirection.Inverse } inverse)
+            {
+                if (!value.TryGetField(inverse.Definition.SourceReference, out var owner)
+                    || owner.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(owner.String))
+                    throw new ArgumentException($"Inverse source '{input.Node}' requires a scalar string reference.", nameof(rows));
+                // Length-prefix the owner so arbitrary separators in either ID remain unambiguous.
+                if (ownerScoped)
+                    id = string.Create(CultureInfo.InvariantCulture, $"{owner.String.Length}:{owner.String}{id}");
+            }
+            if (!keys.Add(id))
+                throw new ArgumentException($"Source '{input.Node}' has duplicate identities.", nameof(rows));
+            snapshot.Add((id, value));
         }
         var source = DeclareSource(input.Id);
-        if (input.Source is { } set)
+        if (ownerScoped)
+            placement.Place(input.Traversal!, source).FieldsBySemanticPath().Identity("$owner-child/" + field);
+        else if (input.Source is { } set)
             ConfigurePlacement(shape is null ? placement.Place(set, source) : placement.Place(set, source, shape), field);
         else
             ConfigurePlacement(shape is null ? placement.Place(input.Traversal!, source) : placement.Place(input.Traversal!, source, shape), field);
@@ -254,7 +289,7 @@ public sealed class RelationQueryInMemorySources
                     new RelationQueryCapabilityEvidence(input.Id, RelationQueryCapabilityEvidenceState.Available))]);
     }
 
-    internal IRelationQueryEvaluator Build(RelationQueryCompilationRequest request)
+    internal BoundEvaluator Build(RelationQueryCompilationRequest request)
     {
         if (sources.Count != plan.InputContract.Sources.Length + plan.InputContract.Traversals.Length - 1)
             throw new InvalidOperationException("Bind each acquired source before creating the evaluator.");
@@ -271,7 +306,10 @@ public sealed class RelationQueryInMemorySources
             {
                 var source = placed.SourceInstances.Single(candidate => candidate.Id == binding.Source);
                 var contract = Inputs.Single(input => input.Id == binding.Input);
-                var fields = RelationQuerySourceReadFields.CreateSemantic(contract.Fields, binding);
+                var fields = binding.RelationshipKeys.IsEmpty
+                    ? RelationQuerySourceReadFields.CreateSemantic(contract.Fields, binding)
+                    : RelationQuerySourceReadFields.CreateInverse(contract.Fields, binding, binding.RelationshipKeys.Single())
+                        .Sort(RelationQuerySourceReadField.CompareCanonical);
                 return new MemoryReader(new(source.Id, source.ExecutionDomain, source.TargetProfile,
                     RelationQueryLogicalPartitionIdentity.WholeSource), binding, fields, sources[binding.Input]);
             }).ToArray();
@@ -319,9 +357,15 @@ public sealed class RelationQueryInMemorySources
     {
         readonly RelationQuerySourceReadResult? result = binding.Acquisition == RelationQuerySourceAcquisitionKind.BoundedEnumeration
             ? Project(binding, fields, rows) : null;
-        readonly Dictionary<string, RelationQuerySourceReadObservation>? index = binding.Acquisition == RelationQuerySourceAcquisitionKind.BoundedLookup
+        readonly Dictionary<string, RelationQuerySourceReadObservation>? index = binding.Acquisition == RelationQuerySourceAcquisitionKind.BoundedLookup && binding.RelationshipKeys.IsEmpty
             ? Project(binding, fields, rows).Observations.ToDictionary(row => row.Identity, StringComparer.Ordinal)
             : null;
+
+        readonly ILookup<string, RelationQuerySourceReadObservation>? children = binding.RelationshipKeys.IsEmpty
+            ? null
+            : Project(binding, fields, rows).Observations.ToLookup(
+                row => row.Fields.Single(f => f.Field.Purpose != RelationQuerySourceReadFieldPurpose.SemanticInput).Value!.Value.String!,
+                StringComparer.Ordinal);
 
         public RelationQuerySourceReaderDescriptor Descriptor => descriptor;
 
@@ -332,6 +376,24 @@ public sealed class RelationQueryInMemorySources
             if (request.Source != descriptor.Source || request.Shape != binding.Shape || request.PlacementBinding != binding.Id
                 || !request.Fields.SequenceEqual(fields))
                 throw new InvalidOperationException("An in-memory source requires its exact placement and field selection.");
+            if (children is not null && request.Constraint is RelationQueryRelationshipKeyBatchLookup batch
+                && batch.RelationshipReference == binding.RelationshipKeys[0].SemanticPath
+                && batch.SourceSelector == binding.RelationshipKeys[0].SourceSelector)
+            {
+                var matches = ImmutableArray.CreateBuilder<RelationQuerySourceReadObservation>();
+                foreach (var owner in batch.Keys)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    foreach (var child in children[owner])
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (matches.Count == request.MaximumBufferedRows)
+                            return ValueTask.FromResult(new RelationQuerySourceReadResult(RelationQuerySourceReadState.Inconclusive));
+                        matches.Add(child);
+                    }
+                }
+                return ValueTask.FromResult(new RelationQuerySourceReadResult(RelationQuerySourceReadState.Complete, matches.ToImmutable()));
+            }
             if (index is not null && request.Constraint is RelationQueryIdentityBatchLookup lookup)
             {
                 var found = ImmutableArray.CreateBuilder<RelationQuerySourceReadObservation>();

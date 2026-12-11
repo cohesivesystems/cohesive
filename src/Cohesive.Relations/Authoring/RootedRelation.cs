@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Cohesive.Model.Serialization;
 using Cohesive.Relations.Compilation;
 using Cohesive.Relations.Execution;
@@ -12,7 +13,79 @@ namespace Cohesive.Relations.Authoring;
 /// neither path owns a second set of joins, filters or field mappings.</remarks>
 public sealed class RootedRelation<TResult> where TResult : class
 {
-    internal RootedRelation(RelationQueryCompilationRequest definition) => Definition = definition;
+    readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
+    readonly Lazy<Func<ObservationValue, TResult?>> materializer = new(ObservationMaterializer.PrepareJsonValue<TResult>);
+
+    internal RootedRelation(RelationQueryCompilationResult compilation, ImmutableDictionary<Type, QualifiedShapeId> sourceTypes)
+    {
+        Definition = compilation.Request;
+        Plan = compilation.Plan!;
+        this.sourceTypes = sourceTypes;
+    }
+
+    /// <summary>Validated plan retained from nested result authoring.</summary>
+    public CompiledRelationQueryPlan Plan { get; }
+
+    /// <summary>Evaluates a finite root batch using indexed snapshots of related collections.</summary>
+    /// <typeparam name="TRoot">Root row type matching the declared source.</typeparam>
+    /// <param name="roots">Complete roots with distinct string identities.</param>
+    /// <param name="configure">Binds acquired sources and optionally configures identity and gap policy.</param>
+    /// <param name="maximumRows">Positive snapshot and execution bound.</param>
+    /// <param name="cancellationToken">Cancels root admission and execution.</param>
+    /// <returns>The canonical outcome with evidence and diagnostics, including unsuccessful evaluations.</returns>
+    /// <exception cref="ArgumentNullException">Roots or the callback are null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The bound is not positive.</exception>
+    /// <exception cref="ArgumentException">A row, identity or binding is invalid.</exception>
+    /// <exception cref="InvalidOperationException">Placement is unsupported or a required collection is unbound.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation was requested.</exception>
+    public ValueTask<RelationQueryEvaluationOutcome> EvaluateInMemoryAsync<TRoot>(
+        IEnumerable<TRoot> roots, Action<RelationQueryInMemorySources> configure,
+        int maximumRows = (int)RelationQueryEvaluator.DefaultMaximumRootRows,
+        CancellationToken cancellationToken = default) where TRoot : notnull
+    {
+        ArgumentNullException.ThrowIfNull(roots);
+        ArgumentNullException.ThrowIfNull(configure);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRows);
+        cancellationToken.ThrowIfCancellationRequested();
+        var sources = new RelationQueryInMemorySources(Plan, sourceTypes, maximumRows);
+        configure(sources);
+        var evaluator = sources.Build(Definition);
+        var field = evaluator.RequireRootIdentityField(Definition, nameof(configure));
+        var evaluation = new RelationQueryEvaluationBuilder(Definition, new(Guid.NewGuid().ToString("N")))
+            .SupplyByIdentityField(roots, field, cancellationToken).Build();
+        return evaluator.EvaluateAsync(evaluation, cancellationToken);
+    }
+
+    /// <summary>Assembles one typed nested result per represented root in canonical order.</summary>
+    /// <param name="outcome">Successful evaluation of this exact definition.</param>
+    /// <param name="cancellationToken">Cancels assembly between rows.</param>
+    /// <returns>Owned results, excluding roots removed by relation filters.</returns>
+    /// <exception cref="ArgumentNullException">The outcome is null.</exception>
+    /// <exception cref="ArgumentException">The outcome belongs to another definition.</exception>
+    /// <exception cref="InvalidOperationException">Evaluation failed or assembled values violate the result contract.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation was requested.</exception>
+    public TResult[] Materialize(RelationQueryEvaluationOutcome outcome, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(outcome);
+        if (!ReferenceEquals(Definition, outcome.Evaluation.Compilation))
+            throw new ArgumentException("The evaluation belongs to a different relation.", nameof(outcome));
+        if (!outcome.IsSuccessful || outcome.Result?.Relation is not { } relation)
+            throw new InvalidOperationException("Nested materialization requires successful relation evaluation.");
+        var assembly = ((RelationDefinition)Definition.DefinitionDocument.Definition).Assembly!;
+        var rows = NestedQueryResultAssembler.AssembleRoots(assembly, relation.Rows, cancellationToken);
+        var graph = Definition.ShapeDocuments.Single(snapshot => snapshot.Graph.Id == assembly.Shape.GraphId).Graph;
+        var shape = graph.GetShape(assembly.Shape.ShapeId);
+        var results = new TResult[rows.Length];
+        for (var i = 0; i < rows.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!ObservationValidator.TryValidateAgainstShape(rows[i].Value, shape, out _, graph))
+                throw new InvalidOperationException("Nested result violates the relation's declared output shape.");
+            results[i] = materializer.Value(rows[i].Value)
+                ?? throw new InvalidOperationException("A nested relation result cannot be null.");
+        }
+        return results;
+    }
 
     /// <summary>Canonical parameter-free relation, shape snapshots and relationships used for hydration.</summary>
     public RelationQueryCompilationRequest Definition { get; }
