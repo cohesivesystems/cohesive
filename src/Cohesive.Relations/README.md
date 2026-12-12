@@ -388,9 +388,20 @@ Since groups are unordered, an intermediate prefix can exceed that width if the
 group total fits. An empty sum is zero. Integer sums need no decimal range
 declaration. Decimal aggregates retain their existing evidence requirements.
 
-A grouped filter accepts one Sum and/or one All and exposes the group key to
-the following projection. For additional aggregates, use grouped Select first
-and then filter the projected fields.
+A grouped filter and the following projection share one distinct `Sum` and
+one distinct `All`. The projection can request a total the filter did not use.
+
+```csharp
+var usage = channels.GroupBy(c => c.Device)
+    .Where(g => g.All(c => c.Units <= c.Quota))
+    .Select(g => new { Device = g.Key, Total = g.Sum(c => c.Units) });
+```
+
+Both measures belong to one aggregate node before the filter. Repeating
+a selector in both clauses reuses its value. The declared numeric width
+still applies at that node, so choose a width that also fits rejected groups.
+For multiple distinct sums or checks, use grouped `Select` first and filter
+the projected fields.
 
 ### Grouped stock coverage
 

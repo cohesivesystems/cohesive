@@ -54,6 +54,20 @@ public sealed class PostgresIntegerSumTests
             .BuildArrayQuery(new("coverage"), new("Coverage"));
     }
 
+    static RelationQuery<Unit, Amount[]> StockedTickets()
+    {
+        var q = RelationQuery.Expression();
+        return q.Source<Line>()
+            .GroupBy(l => new { l.Ticket, l.Sku })
+            .Select(g => new { g.Key.Ticket, g.Key.Sku, Required = g.Sum(l => (long)l.Quantity) })
+            .LeftJoin(q.Source<Stock>(), (d, s) => d.Sku == s.Sku)
+            .Select((d, s) => new { d.Ticket, d.Required, Covered = d.Required <= (s == null ? 0L : (long)s.Units) })
+            .GroupBy(d => d.Ticket)
+            .Where(g => g.All(d => d.Covered))
+            .Select(g => new Amount(g.Key, g.Sum(d => d.Required)))
+            .BuildArrayQuery(new("stocked"), new("Stocked"));
+    }
+
     static RelationQuery<Unit, Amount[]> Widened() => RelationQuery.Expression().Source<Stock>()
         .Select(s => new Amount(s.Sku, checked((long)s.Units)))
         .BuildArrayQuery(new("wide"), new("Wide"));
@@ -83,6 +97,9 @@ public sealed class PostgresIntegerSumTests
             s => s.BindRows(clr.Shape<Line>(), Lines, l => l.Id), 20).OrderBy(t => t.Ticket));
         Assert.Equal([new Amount(1, int.MinValue), new Amount(2, int.MaxValue)], Widened().EvaluateInMemory(default,
             s => s.BindRows(clr.Shape<Stock>(), new Stock[] { new(1, int.MinValue), new(2, int.MaxValue) }, b => b.Sku), 20)
+            .OrderBy(t => t.Ticket));
+        Assert.Equal([new Amount(10, 6), new Amount(30, 1)], StockedTickets().EvaluateInMemory(default,
+            s => s.BindRows(clr.Shape<Line>(), Lines, l => l.Id).BindRows(clr.Shape<Stock>(), Stocks, b => b.Sku), 20)
             .OrderBy(t => t.Ticket));
         Assert.Equal([new Ready(10)], ExplicitCoverage().EvaluateInMemory(default,
             s => s.BindRows(clr.Shape<Line>(), Lines, l => l.Id).BindRows(clr.Shape<Stock>(), Stocks, b => b.Sku), 20));
@@ -145,6 +162,8 @@ public sealed class PostgresIntegerSumTests
             Assert.Equal(Expected, (await bindings.Query(Totals(), 20, 1024).ReadAsync()).OrderBy(t => t.Ticket));
             Assert.Equal([new Ready(10)], await bindings.Query(Eligible(), 20, 1024).ReadAsync());
             Assert.Equal([new Ready(10)], await bindings.Query(ExplicitCoverage(), 20, 1024).ReadAsync());
+            Assert.Equal([new Amount(10, 6), new Amount(30, 1)],
+                (await bindings.Query(StockedTickets(), 20, 1024).ReadAsync()).OrderBy(t => t.Ticket));
             await using var bounds = db.CreateCommand($"UPDATE {schema}.stock SET units=CASE WHEN sku=1 THEN -2147483648 ELSE 2147483647 END");
             await bounds.ExecuteNonQueryAsync();
             Assert.Equal([new Amount(1, int.MinValue), new Amount(2, int.MaxValue)],
