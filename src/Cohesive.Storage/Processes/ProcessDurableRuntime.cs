@@ -1356,6 +1356,9 @@ public sealed partial class ProcessDurableRuntime
 
     ImmutableArray<DocumentValidationDiagnostic> ValidateCapabilities(CompiledProcessPlan plan)
     {
+        if (plan.Options.AtomicScope == ProcessAtomicScopeDemand.WholeDefinition)
+            return [Error(ProcessDurableRuntimeDiagnosticCodes.StoreCapabilityInsufficient,
+                "A durable checkpoint cannot make separate participant operations atomic.", "/atomicScope")];
         var capabilities = store.Capabilities;
         if (capabilities.SupportsAtomicAggregateCommit
             && capabilities.SupportsCompareAndSwap
