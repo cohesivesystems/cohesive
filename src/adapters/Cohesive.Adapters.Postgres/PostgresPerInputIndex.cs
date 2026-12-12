@@ -27,6 +27,10 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
     readonly MaterializationIndexSyncAdmissionGate admission;
     readonly MaterializationIndexSyncAdmissionResource resource;
     readonly MaterializationIndexSyncAdmissionLimits limits;
+    bool initialized;
+    bool OnDemand => retryWhen != null;
+    Func<Exception, bool>? retryWhen;
+    TimeSpan retryDelay;
     bool configured;
     bool includeReplicatedWrites;
 
@@ -46,6 +50,21 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(binding.Target.Id.Value));
         schema = "cpi_" + Convert.ToHexStringLower(hash.AsSpan(0, 16));
         lease = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(hash);
+    }
+
+    /// <summary>Install capture at startup but leave first publication to RequestPublicationAsync.
+    /// Reads must use the source until StatusAsync reports a nonzero Active generation.
+    /// The hosted loop retries only failures explicitly classified as transient by the caller.</summary>
+    public PostgresPerInputIndex<TResult> PublishOnDemand(Func<Exception, bool> retryWhen, TimeSpan? retryDelay = null)
+    {
+        if (configured) throw new InvalidOperationException("Configure publication before initialization.");
+        ArgumentNullException.ThrowIfNull(retryWhen);
+        var delay = retryDelay ?? TimeSpan.FromSeconds(1);
+        if (delay <= TimeSpan.Zero || delay.TotalMilliseconds > uint.MaxValue - 1)
+            throw new ArgumentOutOfRangeException(nameof(retryDelay));
+        this.retryWhen = retryWhen;
+        this.retryDelay = delay;
+        return this;
     }
 
     /// <summary>Enroll this publication's row and truncate triggers for both ordinary and logical
@@ -108,7 +127,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
     static MaterializationGenerationId Generation(int ordinal) =>
         new("g" + ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
-    /// <summary>Install capture before the initial scan. Startup waits for a complete baseline and successful cutover.
+    /// <summary>Install capture before the initial scan. By default startup waits for a complete baseline and successful cutover.
     /// A restart attaches to its retained state. Only this publication may own the target namespace.</summary>
     public override async Task StartAsync(CancellationToken ct)
     {
@@ -116,7 +135,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         await base.StartAsync(ct);
     }
 
-    /// <summary>Idempotently install capture, validate retained configuration and finish first publication.</summary>
+    /// <summary>Idempotently install capture, validate retained configuration and finish first publication unless on demand.</summary>
     public async Task InitializeAsync(CancellationToken ct = default)
     {
         if (sources.Count != binding.SourceCount || sources.Values.All(s => s is null))
@@ -129,6 +148,8 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             sources = sources.Select(x => new { shape = x.Key, table = x.Value?.Table, column = x.Value?.Column }) });
         if (sources.Values.Any(s => s?.Lookup != null))
             config = JsonSerializer.Serialize(new { directConfiguration = config, joinedSources = sources.Values.Where(s => s?.Lookup != null) });
+        if (OnDemand)
+            config = JsonSerializer.Serialize(new { definition = config, onDemand = true });
         await using (var conn = await db.OpenConnectionAsync(ct))
         await using (var tx = await conn.BeginTransactionAsync(ct))
         {
@@ -141,6 +162,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
                     singleton boolean PRIMARY KEY CHECK(singleton), config text NOT NULL, active integer NOT NULL,
                     building integer, completed bigint NOT NULL, rate integer NOT NULL, due timestamptz NOT NULL,
                     promoting boolean NOT NULL DEFAULT false);
+                ALTER TABLE {schema}.control ADD COLUMN IF NOT EXISTS preparing boolean NOT NULL DEFAULT false;
                 CREATE TABLE IF NOT EXISTS {schema}.baseline (key text COLLATE "C" PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS {schema}.dirty (key text COLLATE "C" PRIMARY KEY, queued timestamptz NOT NULL);
                 """, conn, tx);
@@ -155,14 +177,18 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             if (pinned == null)
             {
                 await using var insert = new NpgsqlCommand($"""
-                    INSERT INTO {schema}.control VALUES(true,$1,0,1,0,0,'-infinity')
+                    INSERT INTO {schema}.control(singleton,config,active,building,completed,rate,due)
+                    VALUES(true,$1,0,CASE WHEN $2 THEN NULL ELSE 1 END,0,0,'-infinity')
                     """, conn, tx);
                 insert.Parameters.AddWithValue(config);
+                insert.Parameters.AddWithValue(OnDemand);
                 await insert.ExecuteNonQueryAsync(ct);
-                await StartGeneration(conn, 1, ct);
+                if (!OnDemand) await StartGeneration(conn, 1, ct);
             }
             await tx.CommitAsync(ct);
         }
+        initialized = true;
+        if (OnDemand) return;
         while ((await StatusAsync(ct)).Active == 0) await RunOnceAsync(ct);
     }
 
@@ -227,6 +253,18 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         await copy.CompleteAsync(ct);
     }
 
+    /// <summary>Durably request the first generation without contacting the target or enumerating inputs.
+    /// Repeated calls during or after publication are no-ops. Use BeginAsync for a later rebuild.</summary>
+    public async Task RequestPublicationAsync(CancellationToken ct = default)
+    {
+        if (!OnDemand || !initialized)
+            throw new InvalidOperationException("Initialize the index with PublishOnDemand before requesting publication.");
+        await using var cmd = db.CreateCommand($"""
+            UPDATE {schema}.control SET building=1, preparing=true WHERE active=0 AND building IS NULL
+            """);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     /// <summary>Begin a new isolated generation at the specified rate; returns false when a rebuild is in progress.</summary>
     public async Task<bool> BeginAsync(int pagesPerSecond, CancellationToken ct = default)
     {
@@ -235,7 +273,7 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
         await using var tx = await conn.BeginTransactionAsync(ct);
         await using var command = new NpgsqlCommand($"""
             UPDATE {schema}.control SET building=active+1,completed=0,rate=$1,due='-infinity'
-            WHERE building IS NULL RETURNING building
+            WHERE active>0 AND building IS NULL RETURNING building
             """, conn, tx);
         command.Parameters.AddWithValue(pagesPerSecond);
         if (await command.ExecuteScalarAsync(ct) is not int generation) return false;
@@ -266,7 +304,17 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
-            if (!await RunOnceAsync(ct)) await Task.Delay(idleInterval, ct);
+        {
+            try
+            {
+                if (!await RunOnceAsync(ct)) await Task.Delay(idleInterval, ct);
+            }
+            catch (Exception error) when (!ct.IsCancellationRequested && retryWhen?.Invoke(error) == true)
+            {
+                // The failed step rolled back its claims. Retry against the same durable generation.
+                await Task.Delay(retryDelay, ct);
+            }
+        }
     }
 
     /// <summary>Apply a bounded scheduling step. Serialize all target writes with the same durable control row.
@@ -275,10 +323,10 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
     {
         await using var conn = await db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
-        await using var state = new NpgsqlCommand($"SELECT active,building,active=0 OR (rate>0 AND due<=clock_timestamp()),promoting FROM {schema}.control FOR UPDATE", conn, tx);
+        await using var state = new NpgsqlCommand($"SELECT active,building,active=0 OR (rate>0 AND due<=clock_timestamp()),promoting,preparing FROM {schema}.control FOR UPDATE", conn, tx);
         int active;
         int? building;
-        bool due, promoting;
+        bool due, promoting, preparing;
         await using (var r = await state.ExecuteReaderAsync(ct))
         {
             if (!await r.ReadAsync(ct)) throw new InvalidOperationException("Index has not been initialized.");
@@ -286,6 +334,15 @@ public sealed class PostgresPerInputIndex<TResult> : BackgroundService
             building = r.IsDBNull(1) ? null : r.GetInt32(1);
             due = r.GetBoolean(2);
             promoting = r.GetBoolean(3);
+            preparing = r.GetBoolean(4);
+        }
+        if (active == 0 && building is null) return false;
+        if (preparing)
+        {
+            await StartGeneration(conn, building ?? throw new InvalidOperationException("Missing generation to prepare."), ct);
+            await Execute($"UPDATE {schema}.control SET preparing=false");
+            await tx.CommitAsync(ct);
+            return true;
         }
 
         // Lock a dirty row before reading the source. Concurrent writers must re-enqueue after deletion.
