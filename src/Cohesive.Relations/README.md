@@ -360,6 +360,31 @@ Include every key component in the constructor (or project the entire key). Alia
 fields are supported. Use a subsequent row projection to hide keys. The selector lowers to the
 same aggregate as explicit `Aggregate` authoring, with the same numeric and placement checks.
 
+### Integer totals and grouped predicates
+
+Widen the selector to sum Int32 fields into Int64. The next group can sum those
+totals directly. For example, given a quota per device and channel, keep devices
+whose total matches the expected reading and whose channels all stay within quota.
+
+```csharp
+var channels = readings.GroupBy(r => new { r.Device, r.Channel, r.Expected, r.Quota })
+    .Select(g => new { g.Key.Device, g.Key.Channel, g.Key.Expected, g.Key.Quota,
+        Units = g.Sum(r => (long)r.Units) });
+var devices = channels.GroupBy(c => new { c.Device, c.Expected })
+    .Where(g => g.Sum(c => c.Units) == g.Key.Expected && g.All(c => c.Units <= c.Quota))
+    .Select(g => new { g.Key.Device });
+```
+
+In memory and on PostgreSQL, Int32 and Int64 sums accumulate exactly and check
+the result width at each group boundary. A total outside the declared range fails.
+Since groups are unordered, an intermediate prefix can exceed that width if the
+group total fits. An empty sum is zero. Integer sums need no decimal range
+declaration. Decimal aggregates retain their existing evidence requirements.
+
+A grouped filter accepts one Sum and/or one All and exposes the group key to
+the following projection. For additional aggregates, use grouped Select first
+and then filter the projected fields.
+
 ### Grouped stock coverage
 
 A grouped projection can return the key, `g.Sum(x => x.Quantity)` and

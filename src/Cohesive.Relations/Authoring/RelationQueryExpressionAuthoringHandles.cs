@@ -201,7 +201,7 @@ public sealed class RelationQueryExpressionBoundNode<TNode, TValue> : RelationQu
         Node = node;
     }
 
-    /// <summary>Groups rows by a scalar or constructor key for a grouped All filter.</summary>
+    /// <summary>Groups rows by a scalar or constructor key for grouped projections and aggregate predicates.</summary>
     public RelationQueryGroups<TNode, TValue, TKey> GroupBy<TKey>(Expression<Func<TValue, TKey>> key)
         where TKey : notnull => new(this, key);
 

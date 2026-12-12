@@ -673,13 +673,20 @@ public sealed class ExpressionLowerer
                 suggestion: "Use a supported comparison, short-circuit Boolean operator, or arithmetic operator.")
         };
 
-        // Int32 and Int64 widen exactly to decimal. Canonical numeric comparisons already
-        // compare those values exactly; an arbitrary conversion or arithmetic still needs its own proof.
-        Expression Operand(Expression value) => operation is BinaryOperator.Eq or BinaryOperator.Ne or
-            BinaryOperator.Gt or BinaryOperator.Ge or BinaryOperator.Lt or BinaryOperator.Le
-            && value is UnaryExpression { NodeType: ExpressionType.Convert, Type: var type, Operand: var integer, Method: { } method }
-            && type == typeof(decimal) && (integer.Type == typeof(int) || integer.Type == typeof(long))
-            && method.DeclaringType == typeof(decimal) && method.Name == "op_Implicit" ? integer : value;
+        // Canonical comparisons compare exact numbers directly. Keep conversions elsewhere
+        // (especially arithmetic and assignment) subject to their own overflow rules.
+        Expression Operand(Expression value)
+        {
+            if (operation is not (BinaryOperator.Eq or BinaryOperator.Ne or BinaryOperator.Gt
+                or BinaryOperator.Ge or BinaryOperator.Lt or BinaryOperator.Le)
+                || value is not UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked } cast)
+                return value;
+            if (cast.Method is null && cast.Type == typeof(long) && cast.Operand.Type == typeof(int))
+                return cast.Operand;
+            return cast.Type == typeof(decimal) && (cast.Operand.Type == typeof(int) || cast.Operand.Type == typeof(long))
+                && cast.Method?.DeclaringType == typeof(decimal) && cast.Method.Name == "op_Implicit"
+                ? cast.Operand : value;
+        }
         var left = Translate(Operand(binary.Left), scope, sourceReference, expressionPath + "/left");
         var rightScope = binary.NodeType switch
         {

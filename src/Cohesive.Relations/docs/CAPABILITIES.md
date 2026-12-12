@@ -113,7 +113,7 @@ changes without regenerating this artifact.
 - Capability evidence: 136
 - Definition schemas: `relation-query/v1`
 - Compiler profiles: `relation-query-static/v1`
-- Full-profile SHA-256: `e535b5b8b67c35b8b6d6328d7bb85e5a1c74a320f111d05925b9626ff5716333`
+- Full-profile SHA-256: `9a586ab6545811ff9cbedfd82968ccc934fc79e8a640985668aa912c8ab0e5fd`
 - Families: boundary validation=12, expression=26, guarantee=23, logical=43, primitive=6, structural=13, temporal=13
 
 - Logical semantics: `AggregateFilter`, `AggregateGrouping`, `Aggregation`, `AllAggregate`, `AlwaysPresentBinding`, `AscendingOrdering`, `AtMostOneRelationshipTraversal`, `AverageAggregate`, `CountAggregate`, `DescendingOrdering`, `DistinctRows`, `Filter`, `ForwardRelationshipTraversal`, `InnerJoin`, `InverseRelationshipTraversal`, `Join`, `KeysetPaging`, `LeftOuterJoin`, `ManyPerRootRelationOutput`, `ManyRelationshipTraversal`, `MaximumAggregate`, `MayBeAbsentBinding`, `MinimumAggregate`, `NullsFirst`, `NullsLast`, `OffsetPaging`, `OnePerRootRelationOutput`, `OptionalRelationshipTraversal`, `Ordering`, `Projection`, `ProjectionAssignment`, `QueryAggregationResult`, `QueryRowsResult`, `RelationInvariant`, `RelationOutputIdentity`, `RelationshipTraversal`, `RequiredRelationshipTraversal`, `SetRelationOutput`, `Source`, `StableTieOrdering`, `SumAggregate`, `TemporalJoin`, `ZeroOrOnePerRootRelationOutput`

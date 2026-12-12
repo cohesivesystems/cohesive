@@ -1757,7 +1757,7 @@ public sealed partial class PostgresRelationQueryCompiler
                     environment,
                     requireNonNull);
                 if (requireNonNull
-                    && !IsRequiredNonNull(Analyze(assignment.Definition.Value!, valueSite, "aggregate-value")))
+                    && !IsRequiredNonNull(Analyze(assignment.Definition.Value!, valueSite, "aggregate-value", environment)))
                 {
                     throw Fail(PostgresRelationQueryCompilationDiagnosticCodes.GuaranteeUnavailable,
                         "PostgreSQL value aggregates cannot preserve canonical semantics for null or missing operands.",
@@ -1813,10 +1813,24 @@ public sealed partial class PostgresRelationQueryCompiler
             QueryNodeId node)
         {
             RequireNumeric(value, node, "sum operand");
-            if (ResolveEncoding(contract, node) != PostgresRelationQueryValueEncoding.Numeric)
+            var result = ResolveEncoding(contract, node);
+            if ((value.Encoding, result) is
+                (PostgresRelationQueryValueEncoding.Int32, PostgresRelationQueryValueEncoding.Int32 or PostgresRelationQueryValueEncoding.Int64)
+                or (PostgresRelationQueryValueEncoding.Int64, PostgresRelationQueryValueEncoding.Int64))
+            {
+                // Accumulate exactly regardless of row order. Cast at each group boundary, including
+                // intermediate totals consumed by another aggregate, so out-of-range groups fail.
+                var exact = SqlExpression.Intrinsic(PostgresSqlDialect.NumericCast, value.Expression);
+                var total = SqlExpression.Aggregate(SqlAggregateFunction.Sum, exact, filter);
+                var cast = result == PostgresRelationQueryValueEncoding.Int64
+                    ? PostgresSqlDialect.Int64Cast : PostgresSqlDialect.Int32Cast;
+                return new(SqlExpression.Intrinsic(cast, SqlExpression.Coalesce(total, SqlExpression.Constant(0m))),
+                    contract, result, null, PostgresRelationQueryOrderingCapability.None, null, null, assignment);
+            }
+            if (result != PostgresRelationQueryValueEncoding.Numeric)
             {
                 throw Fail(PostgresRelationQueryCompilationDiagnosticCodes.AggregateUnsupported,
-                    "Canonical sum must expose the exact decimal result domain.", node);
+                    "Sum requires matching exact numeric types or Int32 widened to Int64.", node);
             }
 
             RequireDecimalAggregateEvidence(
@@ -2392,7 +2406,7 @@ public sealed partial class PostgresRelationQueryCompiler
                     "One PostgreSQL scalar cannot distinguish semantic Undefined from explicit Null for an optional nullable expression.",
                     site.Node ?? branch.Node);
             }
-            if (requireNonNull && !IsRequiredNonNull(Analyze(expression, site, "required-value")))
+            if (requireNonNull && !IsRequiredNonNull(Analyze(expression, site, "required-value", environment)))
             {
                 throw Fail(PostgresRelationQueryCompilationDiagnosticCodes.GuaranteeUnavailable,
                     "Expression may be missing or null where exact PostgreSQL lowering requires a value.",
@@ -2507,8 +2521,8 @@ public sealed partial class PostgresRelationQueryCompiler
                     : SqlExpression.IsNotNull(value.Expression), BooleanContract, PostgresRelationQueryValueEncoding.Boolean,
                     null, PostgresRelationQueryOrderingCapability.None, null, null, null);
             }
-            var leftContract = Analyze(binary.Left, site, "left");
-            var rightContract = Analyze(binary.Right, site, "right");
+            var leftContract = Analyze(binary.Left, site, "left", environment);
+            var rightContract = Analyze(binary.Right, site, "right", environment);
             var node = site.Node ?? branch.Node;
             if (binary.Operator is BinaryOperator.Eq or BinaryOperator.Ne)
             {
@@ -2988,7 +3002,8 @@ public sealed partial class PostgresRelationQueryCompiler
         ValueContract Analyze(
             Expr expression,
             RelationQueryExpressionSiteAnalysis site,
-            string operand)
+            string operand,
+            Environment? environment = null)
         {
             var parent = site.Analysis.Site;
             var analysis = ExprAnalyzer.Analyze(
@@ -3004,6 +3019,14 @@ public sealed partial class PostgresRelationQueryCompiler
             {
                 return result;
             }
+
+            // Nested group keys may be opaque in the expression-only scope. Use the exact
+            // projected scalar from this SQL branch only if no outer join can null-extend it.
+            if (analysis.IsValid && environment is not null && expression is FieldExpr field
+                && field.Path.Segments.Length > 1
+                && environment.Values.TryGetValue(ResolveFieldRoot(field.Path, field.Binding, site), out var projected)
+                && projected.Assignment is not null && projected.PresenceDependencies.IsDefaultOrEmpty)
+                return projected.Contract;
 
             throw Fail(PostgresRelationQueryCompilationDiagnosticCodes.UnsupportedExpression,
                 $"The {operand} expression has no valid known value contract for exact PostgreSQL lowering.",

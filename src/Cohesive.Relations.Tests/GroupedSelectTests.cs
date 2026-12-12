@@ -44,6 +44,31 @@ public sealed class GroupedSelectTests
             .Select(r => new { Sku = r.Key.Item, r.Units, r.Key.Order, r.Cost }).OrderBy(r => r.Sku));
     }
 
+    sealed record Counted(string Id, int Batch, int Count);
+    sealed record BatchKey(int Batch);
+
+    [Fact]
+    public void SumOnlyPredicateUsesTheDeclaredWidthAndProjectsTheKey()
+    {
+        var query = RelationQuery.Expression().Source<Counted>().GroupBy(x => x.Batch)
+            .Where(g => g.Sum(x => checked((long)x.Count)) > int.MaxValue)
+            .Select(g => new BatchKey(g.Key))
+            .BuildArrayQuery(new("passes"), new("Passes"));
+        Counted[] values = [new("A", 2, int.MaxValue), new("B", 2, 1), new("C", 1, int.MaxValue)];
+        Assert.Equal([new BatchKey(2)], query.EvaluateInMemory(default, s => s.Bind(values), 10));
+        Assert.Empty(query.EvaluateInMemory(default, s => s.Bind(Array.Empty<Counted>()), 10));
+    }
+
+    [Fact]
+    public void GroupedPredicatesRejectUnsupportedTermsAtSetup()
+    {
+        var groups = RelationQuery.Expression().Source<Counted>().GroupBy(x => x.Batch);
+        Assert.Throws<ArgumentException>(() => groups.Where(g => g.Sum(x => (double)x.Count) > 1));
+        Assert.Throws<ArgumentException>(() => groups.Where(g => g.Sum(x => x.Count) > g.Sum(x => x.Batch)));
+        Assert.Throws<ArgumentException>(() => groups.Where(g => g.All(x => x.Count > 0))
+            .Select(g => new BatchKey(g.First().Batch)));
+    }
+
     [Fact]
     public void UnsupportedProjectionsFailDuringAuthoring()
     {

@@ -51,7 +51,7 @@ public static class PostgresRelationQueryTargetProfile
     public static RelationQueryOperatingBoundaryId HomogeneousTemporalDomainBoundary { get; } = new(
         "postgres/boundary/homogeneous-temporal-domain");
 
-    /// <summary>Boundary requiring explicit exact numeric aggregate-domain evidence.</summary>
+    /// <summary>Boundary requiring exact accumulation and representable aggregate results.</summary>
     public static RelationQueryOperatingBoundaryId ExactNumericAggregateDomainBoundary { get; } = new(
         "postgres/boundary/exact-numeric-aggregate-domain");
 
@@ -132,7 +132,7 @@ public static class PostgresRelationQueryTargetProfile
             new(
                 ExactNumericAggregateDomainBoundary,
                 RelationQueryOperatingBoundaryKind.ExactNumericAggregateDomain,
-                description: "Persisted binding evidence proves exact canonical decimal aggregate intermediates and results."),
+                description: "Integer sums use exact accumulation and checked results. Decimal aggregates require persisted range evidence."),
             new(
                 ExactTemporalDomainBoundary,
                 RelationQueryOperatingBoundaryKind.ExactTemporalDomain,
