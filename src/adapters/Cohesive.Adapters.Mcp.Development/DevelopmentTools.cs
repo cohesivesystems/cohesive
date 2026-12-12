@@ -30,6 +30,9 @@ internal sealed record WorkspaceDiscovery(
                 DevelopmentMcpServer.ExternalPostgresTopic),
             Entry(TransitionDefinitionDocuments.Kind.Value,
                 "Transition Assurance for offline execution and generated cases. Simulation for generated inputs."),
+            Entry(Cohesive.Execution.InteractionContractDocuments.Kind.Value,
+                "External HTTP integrations: IntegrationModel, BindIdempotentJson, keyed recovery and typed rejections.",
+                DevelopmentMcpServer.ProviderTopic),
             Entry(ProcessDefinitionDocuments.Kind.Value,
                 "Typed process composition and durable execution with a configured adapter.")
         ], inventory.Page.Items, inventory.Page.Total, inventory.Page.NextOffset);
@@ -92,12 +95,13 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
     [McpServerTool(Name = "learn", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Look up a runnable typed relation for externally owned PostgreSQL tables, ReadTable mappings, joins and grouped sums with topic=external-postgres. Omit topic for host guidance. No snapshot required.")]
+    [Description("Look up a runnable typed relation for externally owned PostgreSQL tables, ReadTable mappings, joins and grouped sums with topic=external-postgres. For external HTTP providers, idempotent requests and terminal rejections use topic=provider-requests. Omit topic for host guidance. No snapshot required.")]
     public DevelopmentGuide Learn(string? topic = null) => topic switch
     {
         null => guide,
         DevelopmentMcpServer.ExternalPostgresTopic => DevelopmentMcpServer.ExternalPostgresGuide,
-        _ => throw new McpException($"Unknown learn topic '{topic}'. Available: {DevelopmentMcpServer.ExternalPostgresTopic}.")
+        DevelopmentMcpServer.ProviderTopic => DevelopmentMcpServer.ProviderGuide,
+        _ => throw new McpException($"Unknown learn topic '{topic}'. Available: {DevelopmentMcpServer.ExternalPostgresTopic}, {DevelopmentMcpServer.ProviderTopic}.")
     };
 
     [McpServerTool(Name = "references", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]

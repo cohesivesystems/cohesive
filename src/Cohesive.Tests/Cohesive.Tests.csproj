@@ -79,6 +79,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Cohesive.Simulation.Transitions/Cohesive.Simulation.Transitions.csproj" />
+    <ProjectReference Include="..\adapters\Cohesive.Adapters.Postgres.Integrations\Cohesive.Adapters.Postgres.Integrations.csproj" />
   </ItemGroup>
   <ItemGroup>
     <RuntimeHostConfigurationOption Include="Npgsql.DisableDateTimeInfinityConversions" Value="true" />
