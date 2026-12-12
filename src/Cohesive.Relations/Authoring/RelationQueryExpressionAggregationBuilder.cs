@@ -274,11 +274,6 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
 
         ArgumentNullException.ThrowIfNull(value);
         ValidateValueAggregateTypes(operation, targetType, value.ReturnType, nameof(value));
-        // The assignment's Int64 target carries the exact widening through the canonical plan.
-        if (operation == AggregateOperator.Sum && targetType == typeof(long)
-            && value.Body is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked,
-                Method: null, Operand: var operand } && operand.Type == typeof(int))
-            value = Expression.Lambda(operand, value.Parameters);
         if ((filter is null) != (filterBindings is null))
         {
             throw new ArgumentException("A filter and its binding list must be supplied together.", nameof(filterBindings));

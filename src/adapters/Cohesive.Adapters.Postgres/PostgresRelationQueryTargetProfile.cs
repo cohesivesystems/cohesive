@@ -353,6 +353,7 @@ public static class PostgresRelationQueryTargetProfile
         }
 
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.Coalesce);
+        yield return ExprCapabilities.ForFunction(ExprFunctionNames.WidenInt64);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.EndsWith);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.StartsWith);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.TextContains);
@@ -404,6 +405,7 @@ public static class PostgresRelationQueryTargetProfile
         }
         if (expression == ExprCapabilities.ForUnary(UnaryOperator.Not)
             || expression == ExprCapabilities.Conditional
+            || expression == ExprCapabilities.ForFunction(ExprFunctionNames.WidenInt64)
             || expression == ExprCapabilities.ForFunction(ExprFunctionNames.EndsWith)
             || expression == ExprCapabilities.ForFunction(ExprFunctionNames.StartsWith)
             || expression == ExprCapabilities.ForFunction(ExprFunctionNames.TextContains)

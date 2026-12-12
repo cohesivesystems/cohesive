@@ -39,6 +39,25 @@ public sealed class PostgresIntegerSumTests
             .BuildArrayQuery(new("eligible"), new("Eligible"));
     }
 
+    static RelationQuery<Unit, Ready[]> ExplicitCoverage()
+    {
+        var q = RelationQuery.Expression();
+        return q.Source<Line>()
+            .GroupBy(l => new { l.Ticket, l.Sku, l.Expected })
+            .Select(g => new { g.Key.Ticket, g.Key.Sku, g.Key.Expected, Required = g.Sum(l => (long)l.Quantity) })
+            .LeftJoin(q.Source<Stock>(), (d, s) => d.Sku == s.Sku)
+            .Select((d, s) => new { d.Ticket, d.Expected, d.Required,
+                Covered = d.Required <= (s == null ? 0L : (long)s.Units) })
+            .GroupBy(d => new { d.Ticket, d.Expected })
+            .Where(g => g.Sum(d => d.Required) == g.Key.Expected && g.All(d => d.Covered))
+            .Select(g => new Ready(g.Key.Ticket))
+            .BuildArrayQuery(new("coverage"), new("Coverage"));
+    }
+
+    static RelationQuery<Unit, Amount[]> Widened() => RelationQuery.Expression().Source<Stock>()
+        .Select(s => new Amount(s.Sku, checked((long)s.Units)))
+        .BuildArrayQuery(new("wide"), new("Wide"));
+
     static RelationQuery<Unit, Amount[]> Totals() => RelationQuery.Expression().Source<Line>()
         .GroupBy(l => new { l.Ticket, l.Sku })
         .Select(g => new { g.Key.Ticket, g.Key.Sku, Units = g.Sum(l => (long)l.Quantity) })
@@ -62,6 +81,11 @@ public sealed class PostgresIntegerSumTests
         var clr = new ClrAuthoringContext();
         Assert.Equal(Expected, Totals().EvaluateInMemory(default,
             s => s.BindRows(clr.Shape<Line>(), Lines, l => l.Id), 20).OrderBy(t => t.Ticket));
+        Assert.Equal([new Amount(1, int.MinValue), new Amount(2, int.MaxValue)], Widened().EvaluateInMemory(default,
+            s => s.BindRows(clr.Shape<Stock>(), new Stock[] { new(1, int.MinValue), new(2, int.MaxValue) }, b => b.Sku), 20)
+            .OrderBy(t => t.Ticket));
+        Assert.Equal([new Ready(10)], ExplicitCoverage().EvaluateInMemory(default,
+            s => s.BindRows(clr.Shape<Line>(), Lines, l => l.Id).BindRows(clr.Shape<Stock>(), Stocks, b => b.Sku), 20));
         Assert.Equal([new Ready(10)], Eligible().EvaluateInMemory(default, s => s.BindRows(clr.Shape<Line>(), Lines, l => l.Id)
             .BindRows(clr.Shape<Stock>(), Stocks, stock => stock.Sku), 20));
     }
@@ -120,6 +144,11 @@ public sealed class PostgresIntegerSumTests
             }).Bind(db, "test");
             Assert.Equal(Expected, (await bindings.Query(Totals(), 20, 1024).ReadAsync()).OrderBy(t => t.Ticket));
             Assert.Equal([new Ready(10)], await bindings.Query(Eligible(), 20, 1024).ReadAsync());
+            Assert.Equal([new Ready(10)], await bindings.Query(ExplicitCoverage(), 20, 1024).ReadAsync());
+            await using var bounds = db.CreateCommand($"UPDATE {schema}.stock SET units=CASE WHEN sku=1 THEN -2147483648 ELSE 2147483647 END");
+            await bounds.ExecuteNonQueryAsync();
+            Assert.Equal([new Amount(1, int.MinValue), new Amount(2, int.MaxValue)],
+                (await bindings.Query(Widened(), 20, 1024).ReadAsync()).OrderBy(t => t.Ticket));
             var balances = bindings.Query(Balances(), 20, 1024);
             Assert.Equal([new Amount(1, long.MaxValue)], await balances.ReadAsync());
             await using var remove = db.CreateCommand($"DELETE FROM {schema}.balances WHERE id=3");

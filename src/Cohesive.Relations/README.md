@@ -375,6 +375,13 @@ var devices = channels.GroupBy(c => new { c.Device, c.Expected })
     .Select(g => new { g.Key.Device });
 ```
 
+Built-in integer widening also works in projections and guarded left joins.
+For example, `required <= (stock == null ? 0L : (long)stock.Units)` keeps the
+comparison in the relation. Byte and Int16 values use the portable Int32 domain.
+Widening into Int64 uses the explicit `widenInt64` capability, including inside
+a conditional. Both checked and unchecked widening preserve the value. Narrowing,
+lifted numeric conversions and user-defined conversions remain unsupported.
+
 In memory and on PostgreSQL, Int32 and Int64 sums accumulate exactly and check
 the result width at each group boundary. A total outside the declared range fails.
 Since groups are unordered, an intermediate prefix can exceed that width if the

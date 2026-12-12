@@ -2385,6 +2385,8 @@ public sealed partial class PostgresRelationQueryCompiler
                 UnaryExpr { Operator: UnaryOperator.Not } unary => CompileNot(unary, site, environment),
                 BinaryExpr binary => CompileBinary(binary, site, environment),
                 ConditionalExpr conditional => CompileConditional(conditional, site, environment),
+                CallExpr { Function: ExprFunctionNames.WidenInt64, Arguments: [var operand] }
+                    => CompileWidenInt64(operand, site, environment),
                 CallExpr call when string.Equals(call.Function, ExprFunctionNames.EndsWith, StringComparison.Ordinal)
                                    && call.Arguments.Length == 2 => CompileEndsWith(call, site, environment),
                 CallExpr call when string.Equals(call.Function, ExprFunctionNames.StartsWith, StringComparison.Ordinal)
@@ -2493,6 +2495,27 @@ public sealed partial class PostgresRelationQueryCompiler
                     : null,
                 IsNullTextConstant: encoding == PostgresRelationQueryValueEncoding.Text
                                     && value.Kind == ObservationValueKind.Null);
+        }
+
+        CompiledExpression CompileWidenInt64(Expr operand, RelationQueryExpressionSiteAnalysis site, Environment environment)
+        {
+            // A required column on the optional side of a left join is present only in the
+            // guarded branch. Carry its presence witnesses through the cast for CompileConditional.
+            var value = CompileExpression(operand, site, environment, requireNonNull: false);
+            if (!IsRequiredNonNull(value.Contract))
+                throw Fail(PostgresRelationQueryCompilationDiagnosticCodes.GuaranteeUnavailable,
+                    "widenInt64 requires a non-null integer.", site.Node ?? branch.Node);
+            if (value.Encoding == PostgresRelationQueryValueEncoding.Int64)
+                return value;
+            if (value.Encoding != PostgresRelationQueryValueEncoding.Int32)
+                throw Fail(PostgresRelationQueryCompilationDiagnosticCodes.UnsupportedExpression,
+                    "widenInt64 requires an exact integer operand.", site.Node ?? branch.Node);
+            return value with
+            {
+                Expression = SqlExpression.Intrinsic(PostgresSqlDialect.Int64Cast, value.Expression),
+                Contract = new(new ScalarTypeRef(ScalarTypeKind.Int64)),
+                Encoding = PostgresRelationQueryValueEncoding.Int64
+            };
         }
 
         CompiledExpression CompileNot(

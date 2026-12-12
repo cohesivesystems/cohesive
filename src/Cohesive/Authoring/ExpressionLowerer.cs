@@ -526,6 +526,10 @@ public sealed class ExpressionLowerer
         string sourceReference,
         string expressionPath)
     {
+        if (IsIntegerWidening(unary))
+            return Expr.Call(ExprFunctionNames.WidenInt64,
+                Translate(unary.Operand, scope, sourceReference, expressionPath + "/operand"));
+
         if (unary.NodeType == ExpressionType.ArrayLength)
         {
             throw Fail(
@@ -673,16 +677,13 @@ public sealed class ExpressionLowerer
                 suggestion: "Use a supported comparison, short-circuit Boolean operator, or arithmetic operator.")
         };
 
-        // Canonical comparisons compare exact numbers directly. Keep conversions elsewhere
-        // (especially arithmetic and assignment) subject to their own overflow rules.
+        // Decimal operator conversions remain specific to exact numeric comparisons.
         Expression Operand(Expression value)
         {
             if (operation is not (BinaryOperator.Eq or BinaryOperator.Ne or BinaryOperator.Gt
                 or BinaryOperator.Ge or BinaryOperator.Lt or BinaryOperator.Le)
                 || value is not UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked } cast)
                 return value;
-            if (cast.Method is null && cast.Type == typeof(long) && cast.Operand.Type == typeof(int))
-                return cast.Operand;
             return cast.Type == typeof(decimal) && (cast.Operand.Type == typeof(int) || cast.Operand.Type == typeof(long))
                 && cast.Method?.DeclaringType == typeof(decimal) && cast.Method.Name == "op_Implicit"
                 ? cast.Operand : value;
@@ -2473,7 +2474,12 @@ public sealed class ExpressionLowerer
         while (current is UnaryExpression unary
                && unary.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked or ExpressionType.TypeAs)
         {
-            if (!IsExactErasableConversion(unary.Operand.Type, unary.Type))
+            if (IsIntegerWidening(unary))
+            {
+                if (unary.Type == typeof(long))
+                    break; // TranslateUnary preserves the distinct portable Int64 result.
+            }
+            else if (!IsExactErasableConversion(unary.Operand.Type, unary.Type))
             {
                 throw Fail(
                     ExpressionDiagnosticCodes.ConversionUnsupported,
@@ -2486,6 +2492,19 @@ public sealed class ExpressionLowerer
             current = unary.Operand;
         }
         return current;
+    }
+
+    // Byte and Int16 already map to portable Int32. Int64 requires a distinct result contract.
+    // Never erase lifted/user-defined casts or reinterpret a narrowing conversion as a range check.
+    static bool IsIntegerWidening(UnaryExpression cast)
+    {
+        if (cast.Method is not null || cast.NodeType is not (ExpressionType.Convert or ExpressionType.ConvertChecked))
+            return false;
+        var source = cast.Operand.Type;
+        var target = cast.Type;
+        return source == typeof(byte) && (target == typeof(short) || target == typeof(int) || target == typeof(long))
+            || source == typeof(short) && (target == typeof(int) || target == typeof(long))
+            || source == typeof(int) && target == typeof(long);
     }
 
     static bool IsExactErasableConversion(Type source, Type target)
