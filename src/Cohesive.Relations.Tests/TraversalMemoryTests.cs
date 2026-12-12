@@ -288,6 +288,88 @@ public sealed class TraversalMemoryTests
         Assert.Equal(JsonSerializer.Serialize(routes.Materialize(detailed[0])), JsonSerializer.Serialize(mapped.Rows));
     }
 
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(true, 2)]
+    [InlineData(false, 65)]
+    [InlineData(true, 65)]
+    public async Task OrderedDtosUseInputAndNumericChildOrderOnBothPaths(bool direct, int count)
+    {
+        var routes = Routes();
+        Load[] roots = [new("z", "c", null), new("empty", "c", null), new("a", "c", null)];
+        var stops = Enumerable.Range(0, count).Reverse().Select(i =>
+            new Stop($"s{i}", "z", i == 0 ? int.MaxValue : i == 1 ? int.MinValue : i % 3))
+            .Append(new Stop("s0", "a", -1)).ToArray();
+        void Configure(RelationQueryInMemorySources sources)
+        {
+            if (direct) sources.WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull);
+            sources.Bind(new[] { new Customer("c", "Ada") }).BindChildren(stops);
+        }
+
+        var mapped = await routes.MapInInputOrderAsync(roots, Configure, nameof(Item.Sequence));
+        Assert.True(mapped.IsSuccessful);
+        Assert.Equal(direct, mapped.UsedDirectMapping);
+        Assert.Equal(roots.Select(root => root.Id), mapped.Rows.Select(route => route.Id));
+        var expected = stops.Where(stop => stop.LoadId == "z").OrderBy(stop => stop.Sequence)
+            .ThenBy(stop => stop.Id, StringComparer.Ordinal).Select(stop => new Item(stop.Id, stop.Sequence));
+        Assert.Equal(expected, mapped.Rows[0].Stops);
+        Assert.Empty(mapped.Rows[1].Stops);
+        Assert.Equal(new Item("s0", -1), Assert.Single(mapped.Rows[2].Stops));
+
+        var inputOnly = await routes.MapInInputOrderAsync(roots, Configure);
+        var byId = stops.Where(stop => stop.LoadId == "z").Select(stop => stop.Id).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(roots.Select(root => root.Id), inputOnly.Rows.Select(route => route.Id));
+        Assert.Equal(byId, inputOnly.Rows[0].Stops.Select(stop => stop.Id));
+        roots[0] = new("replaced", "c", null);
+        stops[0] = new("changed", "z", 0);
+        var detailed = await mapped.GetEvaluationAsync();
+        Assert.Equal(mapped.Evaluation, detailed.Evaluation.Evaluation);
+        var canonical = routes.Materialize(detailed);
+        Assert.Equal(new[] { "a", "empty", "z" }, canonical.Select(route => route.Id));
+        Assert.Equal(byId, canonical[2].Stops.Select(stop => stop.Id));
+    }
+
+    [Fact]
+    public async Task CompiledReadsUseFieldNamesWhenTheAdmittedLayoutHasDifferentOrdinals()
+    {
+        var routes = Routes();
+        var load = new Load("load", "customer", null);
+        RelationQueryInMemorySources? bound = null;
+        var reference = await routes.MapInMemoryAsync(new[] { load }, sources =>
+        {
+            bound = sources;
+            sources.WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull)
+                .Bind(new[] { new Customer("customer", "Ada") }).BindChildren(new[] { new Stop("stop", "load", 4) });
+        });
+        Assert.True(reference.UsedDirectMapping);
+        Assert.NotNull(bound);
+        var shape = bound.RootShape;
+        var canonical = ObservationLayout.Create(shape);
+        var reordered = ObservationLayout.Create(shape, canonical.FieldIdentities.Reverse());
+        var named = Observation.Create(shape, ObservationValue.FromObject(load));
+        var slots = reordered.FieldIdentities.Select(name => named.Value.GetProperty(name)).ToArray();
+        var alternate = Observation.Create(shape, reordered, slots.AsSpan());
+        var kernel = RootedMappingKernel<Route>.For(routes.Plan)!;
+        foreach (var root in new[] { alternate, named })
+        {
+            Assert.True(kernel.TryMap([(load.Id, root)], bound, 100, default,
+                _ => throw new InvalidOperationException("Expected typed DTO construction."), null, out var rows));
+            var row = Assert.Single(rows);
+            Assert.Equal(load.Id, row.Id);
+            Assert.Equal("Ada", row.Customer);
+            Assert.Equal(new Item("stop", 4), Assert.Single(row.Stops));
+        }
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData(nameof(Item.Id))]
+    public async Task InvalidChildOrderingIsRejectedEvenForAnEmptyBatch(string field)
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => Routes().MapInInputOrderAsync(
+            Array.Empty<Load>(), _ => throw new InvalidOperationException("Unexpected source enumeration."), field).AsTask());
+    }
+
     sealed class RenamedRoute
     {
         [JsonPropertyName(nameof(Route.Id))]
@@ -320,6 +402,10 @@ public sealed class TraversalMemoryTests
         Assert.True(kernel.AcceptChild(child));
         Assert.False(kernel.AcceptParent([ObservationValue.Null, parent[1]]));
         Assert.False(kernel.AcceptParent([ObservationValue.Undefined, parent[1]]));
+        Assert.True(kernel.AcceptChild([ObservationValue.FromInt64(int.MinValue), child[1]]));
+        Assert.True(kernel.AcceptChild([ObservationValue.FromInt64(int.MaxValue), child[1]]));
+        Assert.False(kernel.AcceptChild([ObservationValue.FromInt64((long)int.MinValue - 1), child[1]]));
+        Assert.False(kernel.AcceptChild([ObservationValue.FromInt64((long)int.MaxValue + 1), child[1]]));
         Assert.False(kernel.AcceptChild([ObservationValue.FromInt64(long.MaxValue), child[1]]));
         Assert.False(kernel.AcceptChild([ObservationValue.FromString("2"), child[1]]));
         Assert.False(kernel.AcceptChild([child[0], ObservationValue.FromString("\uD800")]));
@@ -415,6 +501,50 @@ public sealed class TraversalMemoryTests
         Assert.NotEqual(global.Placement.Fingerprint, explicitRoot.Placement!.Fingerprint);
         Assert.Equal("c", Assert.Single(Assert.Single(explicitRoot.PhysicalExecution!.Evidence!.Sources)
             .Occurrences).ObservationIdentity);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    [InlineData(9)]
+    public async Task MappingRejectsDuplicateChildEvenOutsideTheRootBatch(int distinctCount)
+    {
+        var stops = Enumerable.Range(0, distinctCount).Select(i => new Stop($"s{i}", "other", i))
+            .Append(new Stop("s0", "other", -1));
+        await Assert.ThrowsAsync<ArgumentException>(() => Routes().MapInMemoryAsync(Array.Empty<Load>(),
+            sources => sources.BindChildren(stops)).AsTask());
+    }
+
+    [Fact]
+    public async Task IndexedChildrenRetainCanonicalEvidenceIdentitiesAndAdmissionOrder()
+    {
+        var routes = Routes();
+        Load[] roots = [new("a", "c", null), new("a:", "c", null)];
+        Stop[] stops = [new(":x", "a", 4), new("x", "a:", 1), new("x", "a", 2)];
+        RelationQueryInMemorySources? bound = null;
+        var enumerations = 0;
+        IEnumerable<Stop> ReadStops()
+        {
+            enumerations++;
+            foreach (var stop in stops) yield return stop;
+        }
+
+        var mapped = await routes.MapInInputOrderAsync(roots, sources =>
+        {
+            bound = sources;
+            sources.WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull)
+                .Bind(new[] { new Customer("c", "Ada") }).BindChildren(ReadStops());
+        }, nameof(Item.Sequence));
+        Assert.True(mapped.UsedDirectMapping);
+        Assert.Equal(new[] { new Item("x", 2), new Item(":x", 4) }, mapped.Rows[0].Stops);
+        Assert.Equal(new Item("x", 1), Assert.Single(mapped.Rows[1].Stops));
+        stops[0] = new("changed", "other", 99);
+        var inverse = routes.Plan.InputContract.Traversals.Single(t => t.Input.Direction == RelationshipTraversalDirection.Inverse);
+        Assert.Equal(new[] { "1:a:x", "2:a:x", "1:ax" }, bound!.Snapshot(inverse.Input.Id).Select(row => row.Id));
+        var detailed = routes.Materialize(await mapped.GetEvaluationAsync());
+        Assert.Equal(new[] { new Item(":x", 4), new Item("x", 2) }, detailed[0].Stops);
+        Assert.Equal(new Item("x", 1), Assert.Single(detailed[1].Stops));
+        Assert.Equal(1, enumerations);
     }
 
     [Fact]
