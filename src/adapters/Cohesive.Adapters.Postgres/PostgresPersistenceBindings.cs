@@ -232,7 +232,13 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
         {
             var placed = builder.Place(input, source);
             if (readTables.TryGetValue(input.Shape, out var read))
-                placed.Identity(read.Identity, read.Columns[read.Identity].Name).FieldsBySemanticPath();
+            {
+                if (read.Key.Length == 1)
+                    placed.Identity(read.Key[0], read.Columns[read.Key[0]].Name);
+                else
+                    placed.Identity("tuple/v1:" + System.Text.Json.JsonSerializer.Serialize(read.Key.Select(path => read.Columns[path].Name)));
+                placed.FieldsBySemanticPath();
+            }
             else
                 Place(placed, input.Shape);
         }

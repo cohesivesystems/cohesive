@@ -634,6 +634,25 @@ Native `Prepare(query)` selects the demanded inputs and fields for each direct r
 uses the existing placement and compilation diagnostics, and caches preparation by request.
 Read table declarations do not create tables or verify their contents.
 
+For a group of existing tables, configure local defaults in one callback.
+
+```csharp
+storage.ReadTables(tables =>
+{
+    tables.UseOrdinalTextEquality();
+    tables.Table<SiteMeter>().Identity(m => m.MeterId).Column(m => m.MeterId, column: "code");
+    tables.Table<SiteRule>().Identity(r => new { r.Site, r.MeterId });
+}, schema: "telemetry");
+```
+
+Table names default to snake_case CLR names, here `site_meter` and `site_rule`. Pass
+`Table<SiteRule>("limits", schema: "shared")` for a physical override. The group defaults to
+`public`. Ordinal text equality opts top-level string fields into C collation for equality only.
+Individual text settings override the group. Other groups and entity mappings are unaffected.
+For both scalar and composite keys, declare `Identity` and per-field `Column` in either order.
+A scalar key cannot have conflicting explicit names or options. Composite key defaults admit
+individual component overrides. Repeated column declarations fail at setup.
+
 Grouped `Where(g => g.All(row => predicate))` accepts a scalar key or a constructor key and
 projects `g.Key` or its members with `Select`. A group exists only when it contains input rows.
 A global `Aggregate` with `All` returns true on empty input. PostgreSQL uses BOOL_AND on a

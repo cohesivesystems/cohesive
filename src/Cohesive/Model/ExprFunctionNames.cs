@@ -57,6 +57,9 @@ public static class ExprFunctionNames
     /// <summary>Parses signed ASCII integer text into a required non-null Int64, rejecting overflow.</summary>
     public const string ParseInt64 = "parseInt64";
 
+    /// <summary>Preserve an exact non-null portable integer as an Int64.</summary>
+    public const string WidenInt64 = "widenInt64";
+
     /// <summary>Returns the sole collection item; fails on empty or ambiguous collections rather than choosing by position.</summary>
     public const string Single = "single";
 

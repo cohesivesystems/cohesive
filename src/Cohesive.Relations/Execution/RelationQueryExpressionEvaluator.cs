@@ -337,6 +337,7 @@ sealed class RelationQueryExpressionEvaluator
             ExprFunctionNames.ParseDecimal,
             ExprFunctionNames.ParseInt32,
             ExprFunctionNames.ParseInt64,
+            ExprFunctionNames.WidenInt64,
             ExprFunctionNames.Single,
             ExprFunctionNames.ElementAt,
             ExprFunctionNames.Contains,
@@ -597,6 +598,8 @@ sealed class RelationQueryExpressionEvaluator
 
         return call.Function switch
         {
+            ExprFunctionNames.WidenInt64 => Evaluate(call.Arguments[0], context) is { Kind: ObservationValueKind.Int64 } value
+                ? value : throw InvalidOperand("widenInt64 requires an integer."),
             ExprFunctionNames.ParseDecimal => EvaluateParseDecimal(call, context),
             ExprFunctionNames.ParseInt32 or ExprFunctionNames.ParseInt64 => EvaluateParseInteger(call, context),
             ExprFunctionNames.Single => EvaluateSingle(call, context),

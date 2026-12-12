@@ -51,7 +51,7 @@ public static class PostgresRelationQueryTargetProfile
     public static RelationQueryOperatingBoundaryId HomogeneousTemporalDomainBoundary { get; } = new(
         "postgres/boundary/homogeneous-temporal-domain");
 
-    /// <summary>Boundary requiring explicit exact numeric aggregate-domain evidence.</summary>
+    /// <summary>Boundary requiring exact accumulation and representable aggregate results.</summary>
     public static RelationQueryOperatingBoundaryId ExactNumericAggregateDomainBoundary { get; } = new(
         "postgres/boundary/exact-numeric-aggregate-domain");
 
@@ -132,7 +132,7 @@ public static class PostgresRelationQueryTargetProfile
             new(
                 ExactNumericAggregateDomainBoundary,
                 RelationQueryOperatingBoundaryKind.ExactNumericAggregateDomain,
-                description: "Persisted binding evidence proves exact canonical decimal aggregate intermediates and results."),
+                description: "Integer sums use exact accumulation and checked results. Decimal aggregates require persisted range evidence."),
             new(
                 ExactTemporalDomainBoundary,
                 RelationQueryOperatingBoundaryKind.ExactTemporalDomain,
@@ -352,6 +352,8 @@ public static class PostgresRelationQueryTargetProfile
             yield return ExprCapabilities.ForAggregate(aggregate);
         }
 
+        yield return ExprCapabilities.ForFunction(ExprFunctionNames.Coalesce);
+        yield return ExprCapabilities.ForFunction(ExprFunctionNames.WidenInt64);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.EndsWith);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.StartsWith);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.TextContains);
@@ -403,6 +405,7 @@ public static class PostgresRelationQueryTargetProfile
         }
         if (expression == ExprCapabilities.ForUnary(UnaryOperator.Not)
             || expression == ExprCapabilities.Conditional
+            || expression == ExprCapabilities.ForFunction(ExprFunctionNames.WidenInt64)
             || expression == ExprCapabilities.ForFunction(ExprFunctionNames.EndsWith)
             || expression == ExprCapabilities.ForFunction(ExprFunctionNames.StartsWith)
             || expression == ExprCapabilities.ForFunction(ExprFunctionNames.TextContains)

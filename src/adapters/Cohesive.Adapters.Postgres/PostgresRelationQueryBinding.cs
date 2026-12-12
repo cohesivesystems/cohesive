@@ -953,6 +953,7 @@ public sealed record PostgresRelationQueryTableBinding
     /// <paramref name="schemaName"/> or <paramref name="tableName"/> is <see langword="null"/>.
     /// </exception>
     /// <exception cref="ArgumentException">An identity, name, or collection is invalid or repeated.</exception>
+    /// <param name="compositeKey">Ordered columns jointly identifying direct rows.</param>
     public PostgresRelationQueryTableBinding(
         RelationQuerySourceInstanceId source,
         RelationQuerySourcePlacementBindingId placementBinding,
@@ -964,7 +965,8 @@ public sealed record PostgresRelationQueryTableBinding
         ImmutableArray<PostgresRelationQueryFieldBinding> fields,
         ImmutableArray<PostgresRelationQueryRelationshipReferenceBinding> relationshipReferences = default,
         ImmutableArray<PostgresRelationQueryIntervalValidityBinding> intervalValidities = default,
-        PostgresRelationQueryPartitionBinding? partition = null)
+        PostgresRelationQueryPartitionBinding? partition = null,
+        ImmutableArray<string> compositeKey = default)
     {
         if (string.IsNullOrWhiteSpace(source.Value) || string.IsNullOrWhiteSpace(placementBinding.Value)
             || string.IsNullOrWhiteSpace(input.Value))
@@ -979,6 +981,10 @@ public sealed record PostgresRelationQueryTableBinding
         Shape = shape;
         SchemaName = PostgresRelationQueryStorageBinding.RequireIdentifier(schemaName, nameof(schemaName));
         TableName = PostgresRelationQueryStorageBinding.RequireIdentifier(tableName, nameof(tableName));
+        CompositeKey = compositeKey.IsDefault ? [] : compositeKey;
+        if (!CompositeKey.IsEmpty && (identity is not null || CompositeKey.Length < 2 ||
+            CompositeKey.Select(name => PostgresRelationQueryStorageBinding.RequireIdentifier(name, nameof(compositeKey))).Distinct().Count() != CompositeKey.Length))
+            throw new ArgumentException("A composite read key requires distinct columns and no scalar observation identity.", nameof(compositeKey));
         Identity = identity;
         Fields = Normalize(fields, static field => field.Input.Value, nameof(fields));
         RelationshipReferences = Normalize(
@@ -1033,6 +1039,9 @@ public sealed record PostgresRelationQueryTableBinding
 
     /// <summary>Observation identity column, or <see langword="null"/>.</summary>
     public PostgresRelationQueryIdentityBinding? Identity { get; }
+
+    /// <summary>Ordered columns jointly identifying a read row. Individual components need not be unique.</summary>
+    public ImmutableArray<string> CompositeKey { get; }
 
     /// <summary>Exact demanded field-column bindings.</summary>
     public ImmutableArray<PostgresRelationQueryFieldBinding> Fields { get; }
@@ -1490,6 +1499,12 @@ static class PostgresRelationQueryBindingFingerprinter
         Append(canonical, table.SchemaName);
         Append(canonical, table.TableName);
         AppendIdentity(canonical, table.Identity);
+        if (!table.CompositeKey.IsDefaultOrEmpty)
+        {
+            Append(canonical, "composite-key");
+            Append(canonical, table.CompositeKey.Length);
+            foreach (var column in table.CompositeKey) Append(canonical, column);
+        }
         AppendPartition(canonical, table.Partition);
         Append(canonical, table.Fields.Length);
         foreach (var field in table.Fields)

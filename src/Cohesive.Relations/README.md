@@ -359,3 +359,51 @@ var demand = lines.GroupBy(line => new { line.OrderId, line.Sku })
 Include every key component in the constructor (or project the entire key). Aliases and reordered
 fields are supported. Use a subsequent row projection to hide keys. The selector lowers to the
 same aggregate as explicit `Aggregate` authoring, with the same numeric and placement checks.
+
+### Integer totals and grouped predicates
+
+Widen the selector to sum Int32 fields into Int64. The next group can sum those
+totals directly. For example, given a quota per device and channel, keep devices
+whose total matches the expected reading and whose channels all stay within quota.
+
+```csharp
+var channels = readings.GroupBy(r => new { r.Device, r.Channel, r.Expected, r.Quota })
+    .Select(g => new { g.Key.Device, g.Key.Channel, g.Key.Expected, g.Key.Quota,
+        Units = g.Sum(r => (long)r.Units) });
+var devices = channels.GroupBy(c => new { c.Device, c.Expected })
+    .Where(g => g.Sum(c => c.Units) == g.Key.Expected && g.All(c => c.Units <= c.Quota))
+    .Select(g => new { g.Key.Device });
+```
+
+Built-in integer widening also works in projections and guarded left joins.
+For example, `required <= (stock == null ? 0L : (long)stock.Units)` keeps the
+comparison in the relation. Byte and Int16 values use the portable Int32 domain.
+Widening into Int64 uses the explicit `widenInt64` capability, including inside
+a conditional. Both checked and unchecked widening preserve the value. Narrowing,
+lifted numeric conversions and user-defined conversions remain unsupported.
+
+In memory and on PostgreSQL, Int32 and Int64 sums accumulate exactly and check
+the result width at each group boundary. A total outside the declared range fails.
+Since groups are unordered, an intermediate prefix can exceed that width if the
+group total fits. An empty sum is zero. Integer sums need no decimal range
+declaration. Decimal aggregates retain their existing evidence requirements.
+
+A grouped filter accepts one Sum and/or one All and exposes the group key to
+the following projection. For additional aggregates, use grouped Select first
+and then filter the projected fields.
+
+### Grouped stock coverage
+
+A grouped projection can return the key, `g.Sum(x => x.Quantity)` and
+`g.All(x => x.Covered)` together. To preserve an unmatched right row, use a
+left join and project a fallback such as `stock == null ? 0 : stock.Units`.
+The right shape needs a required, non-null scalar member to prove row presence.
+A matched row can still carry null in its other fields.
+
+For direct PostgreSQL reads, declare a compound primary key with
+`table.Identity(s => new { s.Location, s.Sku })`. Neither component is
+individually unique. For offline execution, bind the writer rows with
+`sources.BindRows(shape, stocks, s => new { s.Location, s.Sku })`.
+The offline key encoding accepts integer and text components and rejects
+duplicate tuples. Operations that require scalar observation-identity
+evidence still require a scalar identity mapping.

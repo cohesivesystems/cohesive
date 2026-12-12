@@ -145,6 +145,8 @@ public sealed class PostgresRelationQueryTargetProfileTests
             ExprCapabilities.ForAggregate(AggregateOperator.Min),
             ExprCapabilities.ForAggregate(AggregateOperator.Max),
             ExprCapabilities.ForAggregate(AggregateOperator.Average),
+            ExprCapabilities.ForFunction(ExprFunctionNames.Coalesce),
+            ExprCapabilities.ForFunction(ExprFunctionNames.WidenInt64),
             ExprCapabilities.ForFunction(ExprFunctionNames.EndsWith),
             ExprCapabilities.ForFunction(ExprFunctionNames.StartsWith),
             ExprCapabilities.ForFunction(ExprFunctionNames.TextContains)
