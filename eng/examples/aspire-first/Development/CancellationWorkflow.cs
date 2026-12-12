@@ -108,8 +108,8 @@ internal static class CancellationWorkflow
                 Require(result.IsError != true && result.StructuredContent is not null, tool + ": " + JsonSerializer.Serialize(result.Content));
                 return result.StructuredContent!.Value;
             }
-            async Task<WorkspaceResult<WorkspacePage<WorkspaceSubject>>> Workspace() =>
-                (await Call("workspace")).Deserialize<WorkspaceResult<WorkspacePage<WorkspaceSubject>>>(StrictDocumentJson.CreateOptions())!;
+            async Task<WorkspaceResult<JsonElement>> Workspace() =>
+                (await Call("workspace")).Deserialize<WorkspaceResult<JsonElement>>(StrictDocumentJson.CreateOptions())!;
             async Task<JsonElement> Compatibility(string id, string direction)
             {
                 var result = await Call("compatibility", new()

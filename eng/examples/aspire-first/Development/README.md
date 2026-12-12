@@ -30,7 +30,7 @@ Codex supports user configuration in `~/.codex/config.toml` and project configur
 for trusted projects. See the [official MCP configuration instructions](https://developers.openai.com/codex/mcp).
 The CLI command registers this checkout's absolute path; point it at the intended worktree, and update it if that
 worktree moves. This repository ships configuration without rewriting anyone's personal client settings.
-Start a new client session after configuration and confirm the nine tools appear. Initialization instructions
+Start a new client session after configuration and confirm that the tools include `lookup` for SDK symbols. Initialization instructions
 explain the cross-tool workflow; tool descriptions/schemas explain arguments; `learn` supplies this project's
 export command and scope. Clients may prefix tool names with `cohesive_orders`.
 
