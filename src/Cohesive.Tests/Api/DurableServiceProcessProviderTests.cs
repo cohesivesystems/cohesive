@@ -1,3 +1,10 @@
+using System.Net;
+using System.Net.Http.Json;
+using Cohesive.Adapters.AspNet.Services;
+using Cohesive.Api;
+using Cohesive.Api.Execution;
+using Cohesive.Tests.ExecutionKernel;
+using Microsoft.AspNetCore.Builder;
 using Cohesive.Api.Execution.Services;
 using Cohesive.Api.Services;
 using Cohesive.Execution;
@@ -13,6 +20,7 @@ using Microsoft.DurableTask.Worker.AzureManaged;
 
 namespace Cohesive.Tests.Api;
 
+[Collection("Durable Task scheduler")]
 public sealed class DurableServiceProcessProviderTests
 {
     [Fact]
@@ -39,6 +47,7 @@ public sealed class DurableServiceProcessProviderTests
         var provider = services.GetRequiredService<DurableTaskServiceProcessProvider>();
         var (prepared, declaration) = Process();
         _ = provider.Bind(prepared, declaration, "tests", new Authorization());
+        Assert.Null(provider.Complete().MaximumRetainedInstances);
         Assert.Same(provider.Complete(), provider.Complete());
         Assert.Throws<InvalidOperationException>(() => provider.Bind(prepared, declaration, "tests", new Authorization()));
     }
@@ -120,6 +129,76 @@ public sealed class DurableServiceProcessProviderTests
         DateTimeOffset.UtcNow, new(new("tests", "tests"), new("test-instance"),
             new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal), prepared.Plan.Document.Metadata.Provenance));
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void Invalid_limit_leaves_services_unchanged(int limit)
+    {
+        var services = new ServiceCollection();
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            services.AddCohesiveDurableTaskServices(_ => { }, _ => { }, limit));
+        Assert.Empty(services);
+    }
+
+    public sealed record Command(string Id, string Text);
+
+    [DurableTaskSchedulerFact]
+    public async Task SchedulerEmulator_RetainedIdentityAndResultSurviveServiceRestart()
+    {
+        var scheduler = Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")!;
+        var authority = Guid.NewGuid().ToString("N");
+        var command = new Command(authority, "original");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var token = timeout.Token;
+        Uri? location = null;
+        foreach (var limit in new[] { 1, 1, 2 })
+        {
+            var builder = WebApplication.CreateSlimBuilder();
+            builder.Services.AddSingleton(OperationContext.Create().WithIdentityContext(new IdentityContext(new("caller", PrincipalKind.User))));
+            builder.Services.AddCohesiveDurableTaskServices(client => client.UseDurableTaskScheduler(scheduler),
+                worker => worker.UseDurableTaskScheduler(scheduler), maximumRetainedInstances: limit);
+            await using var app = builder.Build();
+            var (prepared, service) = Echo();
+            var outcomes = AcceptedProcessResponses.Receipt(location => location.ResultLocation)
+                .IdentityConflict(409, "Conflict").InvalidRequest(400, "Invalid").AtCapacity(503).QuotaPolicyMismatch(503)
+                .Pending(202).Missing(404).ExecutionFailed(424, "Rejected").EngineFailed(500, "Failed").InfrastructureError(500, "Unavailable");
+            var api = service.AcceptedApi<Command, string, string>("start", "result", "/commands", "/results/{instanceId}", outcomes);
+            var provider = app.Services.GetRequiredService<DurableTaskServiceProcessProvider>();
+            var runtime = provider.Bind(prepared, api.Declaration, authority, new Authorization());
+            app.MapServiceAcceptedProcess(api, runtime,
+                (_, request) => AcceptedProcessIntent.FromRequestId(request.Id, ObservationValue.FromString(request.Text)),
+                value => value.Value!.Value.GetRequiredString());
+            app.Urls.Add("http://127.0.0.1:0");
+            await app.StartAsync(token);
+            Assert.Equal(limit, provider.Complete().MaximumRetainedInstances);
+            using var http = new HttpClient { BaseAddress = new(app.Urls.Single()) };
+            if (limit == 1)
+            {
+                using var receipt = await http.PostAsJsonAsync("/commands", command, token);
+                Assert.Equal(HttpStatusCode.Accepted, receipt.StatusCode);
+                location ??= Assert.IsType<Uri>(receipt.Headers.Location);
+                Assert.Equal(location, receipt.Headers.Location);
+                while (true)
+                {
+                    using var result = await http.GetAsync(location, token);
+                    if (result.StatusCode != HttpStatusCode.Accepted)
+                    {
+                        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+                        Assert.Equal(command.Text, await result.Content.ReadFromJsonAsync<string>(token));
+                        break;
+                    }
+                    await Task.Delay(100, token);
+                }
+                using var conflict = await http.PostAsJsonAsync("/commands", command with { Text = "changed" }, token);
+                Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+            }
+            // A replacement worker cannot silently raise the persisted limit to two.
+            using var overflow = await http.PostAsJsonAsync("/commands", command with { Id = authority + "-new" }, token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, overflow.StatusCode);
+            await app.StopAsync(token);
+        }
+    }
+
     static ServiceCollection Services()
     {
         var services = new ServiceCollection();
@@ -132,6 +211,12 @@ public sealed class DurableServiceProcessProviderTests
 
     static (PreparedServiceProcess, ExecutionDefinitionDocument) Process()
     {
+        var (prepared, service) = Echo();
+        return (prepared, service.Build());
+    }
+
+    static (PreparedServiceProcess, ServiceBuilder) Echo()
+    {
         var provenance = new ExecutionProvenance(new("tests"), new("tests/durable-service"), DocumentOrigin.Generated);
         var text = new ValueContract(new ScalarTypeRef(ScalarTypeKind.String));
         var document = ProcessDefinitionDocuments.Create(new("echo"), new("1"),
@@ -139,9 +224,9 @@ public sealed class DurableServiceProcessProviderTests
                 ProcessRecoveryPolicy.ContinueAttempt), provenance);
         var process = ProcessAuthoring.Project<string, string>(document);
         var service = Service.Define(new("echo-service"), new("1"), provenance)
-            .Operation("start").Run(document).ReturnAfterAdmission(ProcessExecutionLifetime.Durable)
+            .Operation("start").Run(process).ReturnAfterDurableAdmission()
             .Operation("result").ReadResultOf(process);
-        return (service.PrepareProcess(process, _ => throw new InvalidOperationException("Echo has no storage.")), service.Build());
+        return (service.PrepareProcess(process, _ => throw new InvalidOperationException("Echo has no storage.")), service);
     }
 
     sealed class Authorization : IServiceInvocationAuthorization

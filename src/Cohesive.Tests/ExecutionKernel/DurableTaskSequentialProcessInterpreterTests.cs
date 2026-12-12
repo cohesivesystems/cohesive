@@ -23,6 +23,7 @@ using CanonicalProcessDefinition = Cohesive.Processes.IR.ProcessDefinition;
 
 namespace Cohesive.Tests.ExecutionKernel;
 
+[Collection("Durable Task scheduler")]
 public sealed class DurableTaskSequentialProcessInterpreterTests
 {
     static readonly DateTimeOffset StartedAtUtc = new(2026, 8, 9, 12, 0, 0, TimeSpan.Zero);
@@ -7306,16 +7307,16 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
         public ProcessSignalTargetResult ResolveSignalTarget(ProcessSignalTargetResolution resolution) =>
             ProcessSignalTargetResult.Resolved(target);
     }
+}
 
-    sealed class DurableTaskSchedulerFactAttribute : FactAttribute
+sealed class DurableTaskSchedulerFactAttribute : FactAttribute
+{
+    public DurableTaskSchedulerFactAttribute()
     {
-        public DurableTaskSchedulerFactAttribute()
+        if (string.IsNullOrWhiteSpace(
+                Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")))
         {
-            if (string.IsNullOrWhiteSpace(
-                    Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")))
-            {
-                Skip = "Set DURABLE_TASK_SCHEDULER_CONNECTION_STRING or run eng/test-durable-task-integration.sh.";
-            }
+            Skip = "Set DURABLE_TASK_SCHEDULER_CONNECTION_STRING or run eng/test-durable-task-integration.sh.";
         }
     }
 }

@@ -57,7 +57,7 @@ internal static class OrdersWorkflow
                 Arguments = [typeof(OrdersWorkspace).Assembly.Location, "serve", scratch]
             }), cancellationToken: token);
             var tools = await client.ListToolsAsync(cancellationToken: token);
-            Require(tools.Select(t => t.Name).Order().SequenceEqual(new[] { "check", "compare", "compatibility", "impact", "inspect", "learn", "references", "resolve", "workspace" }), "Tool discovery differed.");
+            Require(tools.Select(t => t.Name).Order().SequenceEqual(new[] { "check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "references", "resolve", "workspace" }), "Tool discovery differed.");
             var guide = await Call("learn");
             Require(guide.GetProperty("content").GetString()!.Contains("Author a query and expose it as a read endpoint", StringComparison.Ordinal), "Query authoring recipe is missing.");
             JsonElement? authoringComparison = null;
@@ -278,8 +278,8 @@ internal static class OrdersWorkflow
                 Require(result.IsError != true && result.StructuredContent is not null, $"{name}: {JsonSerializer.Serialize(result.Content)}");
                 return result.StructuredContent!.Value;
             }
-            async Task<WorkspaceResult<WorkspacePage<WorkspaceSubject>>> Workspace() =>
-                (await Call("workspace")).Deserialize<WorkspaceResult<WorkspacePage<WorkspaceSubject>>>(StrictDocumentJson.CreateOptions())!;
+            async Task<WorkspaceResult<OrdersWorkspace.Discovery>> Workspace() =>
+                (await Call("workspace")).Deserialize<WorkspaceResult<OrdersWorkspace.Discovery>>(StrictDocumentJson.CreateOptions())!;
             async Task<JsonElement> Check(string snapshot)
             {
                 JsonElement result;
