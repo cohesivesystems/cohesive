@@ -74,6 +74,51 @@ public sealed class SdkLookupTests : IDisposable
     }
 
     [Fact]
+    public void SourceDriftIsReportedWithoutInvalidatingTheLockedSdk()
+    {
+        var package = Path.GetFileName(Export("1.0.0"));
+        var source = Path.Combine(root, "App.cs");
+        File.WriteAllText(source, "before");
+        void Refresh() => SemanticWorkspaceExport.Write(root, Bundle, [Lock, package, "App.cs"], "tests", _ => []);
+        Refresh();
+        var tools = Tools();
+        File.WriteAllText(source, "after");
+        var cold = tools.Lookup("Describe");
+        Assert.Equal("App.cs", Assert.Single(cold.ChangedInputs));
+        Assert.Equal("1.0.0", Assert.Single(cold.Result.Items).Version);
+        File.Delete(source);
+        var warm = tools.Lookup("Describe", cold.SnapshotId);
+        Assert.Equal("App.cs", Assert.Single(warm.ChangedInputs));
+        Assert.Equal("App.cs", Assert.Single(tools.Workspace().ChangedInputs));
+        File.WriteAllText(source, "new");
+        Refresh();
+        Assert.Throws<McpException>(() => tools.Lookup("Describe", cold.SnapshotId));
+        var refreshed = tools.Lookup("Describe");
+        Assert.Empty(refreshed.ChangedInputs);
+        Assert.NotEqual(cold.InputRevision, refreshed.InputRevision);
+        Assert.Equal(cold.Result.Items.Single(), refreshed.Result.Items.Single());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WarmIndexRejectsLockOrPackageDriftEvenWithSourceChanges(bool changeLock)
+    {
+        var package = Export("1.0.0");
+        var source = Path.Combine(root, "App.cs");
+        File.WriteAllText(source, "before");
+        SemanticWorkspaceExport.Write(root, Bundle, [Lock, Path.GetFileName(package), "App.cs"], "tests", _ => []);
+        var tools = Tools();
+        Assert.NotEmpty(tools.Lookup("Describe").Result.Items);
+        File.WriteAllText(source, "after");
+        var input = changeLock ? Path.Combine(root, Lock) : package;
+        File.AppendAllText(input, " ");
+        Assert.Throws<McpException>(() => tools.Lookup("Describe"));
+        File.Delete(input);
+        Assert.Throws<McpException>(() => tools.Lookup("Describe"));
+    }
+
+    [Fact]
     public void RejectsUntrustedOrStalePackagesAndInvalidLookups()
     {
         var path = Export("1.0.0");

@@ -32,6 +32,14 @@ internal sealed class SdkLookup
             SymbolDisplayParameterOptions.IncludeDefaultValue | SymbolDisplayParameterOptions.IncludeParamsRefOut)
         .AddMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
 
+    internal static bool IsPackageInput(string path)
+    {
+        var file = Path.GetFileName(path);
+        return file == "packages.lock.json" ||
+            (file.StartsWith("Cohesive.", StringComparison.OrdinalIgnoreCase)
+             && file.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase));
+    }
+
     // The workspace serializes access. Retain just the last verified input revision.
     internal SdkSearch Find(string revision, IEnumerable<string> paths, Func<string, byte[]> open,
         string symbol, int offset, int limit)

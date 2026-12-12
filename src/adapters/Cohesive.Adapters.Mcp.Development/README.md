@@ -27,9 +27,14 @@ Only top-level public types in declared Cohesive packages with matching NuGet lo
 `lib/net10.0/<package>.dll` are indexed. An empty page says nothing about unindexed packages.
 Declare `packages.lock.json` and the corresponding local `.nupkg` files as export inputs.
 The server verifies export and NuGet hashes, uses Roslyn metadata without executing assemblies,
-and neither downloads packages nor reads the global NuGet cache. Re-export stale inputs.
-Conflicting locks for the same package require separate exports. The current input revision
-is cached per server, with a 64 MiB decoded asset limit and a 16 MiB per-asset limit.
+and neither downloads packages nor reads the global NuGet cache. Application edits still appear
+in `changedInputs`. Lookup describes the exported locked SDK even while source or project files
+are dirty. Restore and re-export to inspect a changed dependency set. A changed or missing
+declared lock or Cohesive package blocks lookup even on a cache hit. An explicit
+`expectedSnapshot` still pins the whole export.
+
+Conflicting locks for the same package require separate exports. The package index is keyed
+by producer version and declared lock and Cohesive package digests, with a 64 MiB decoded asset limit and a 16 MiB per-asset limit.
 
 For a real application workflow with client configuration and an isolated source-change exercise, see
 [Orders development onboarding](../../../eng/examples/aspire-first/Development/README.md).

@@ -305,11 +305,13 @@ public sealed class SemanticWorkspace
 
     // Host projections run under the same snapshot lock and freshness checks as inspection.
     // Permit only declared bytes verified against their export digest, including on the first read.
-    internal WorkspaceResult<T> InspectInputs<T>(string? expectedSnapshot,
-        Func<string, IEnumerable<string>, Func<string, byte[]>, T> inspect) =>
-        Read(expectedSnapshot, snapshot =>
+    internal WorkspaceResult<T> InspectInputs<T>(string? expectedSnapshot, Func<string, bool> include,
+        Func<string, IEnumerable<string>, Func<string, byte[]>, T> inspect)
+    {
+        var result = Read(expectedSnapshot, snapshot =>
         {
-            var inputs = snapshot.Bundle.Inputs;
+            var inputs = snapshot.Bundle.Inputs.Where(pair => include(pair.Key))
+                .ToImmutableSortedDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
             byte[] Open(string path)
             {
                 if (!inputs.TryGetValue(path, out var expected))
@@ -319,8 +321,14 @@ public sealed class SemanticWorkspace
                     throw new InvalidOperationException("Declared input changed. Re-export and retry.");
                 return bytes;
             }
-            return inspect(snapshot.InputRevision, inputs.Keys, Open);
+            var revision = SemanticWorkspaceExport.InputRevision(snapshot.Bundle.ProducerVersion, inputs);
+            return inspect(revision, inputs.Keys, Open);
         });
+        // Read reports drift on either side of inspection, including when the caller reused a cached index.
+        if (result.ChangedInputs.Any(include))
+            throw new InvalidOperationException("Declared input changed. Re-export and retry.");
+        return result;
+    }
 
     WorkspaceResult<T> Read<T>(string? expectedSnapshot, Func<Snapshot, T> operation)
     {

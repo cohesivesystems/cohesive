@@ -57,14 +57,8 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         string? expectedSnapshot = null,
         [Range(0, int.MaxValue), Description("Zero-based offset. Use nextOffset from the previous page.")] int offset = 0,
         [Range(1, SdkLookup.MaxLimit), Description("Exact matches per page (1–10).")] int limit = 6)
-        => Invoke(() =>
-        {
-            var result = workspace.InspectInputs(expectedSnapshot, (revision, paths, open) =>
-                lookup.Find(revision, paths, open, symbol, offset, limit));
-            if (!result.ChangedInputs.IsEmpty)
-                throw new InvalidOperationException("Workspace inputs changed. Re-export before SDK lookup.");
-            return result;
-        });
+        => Invoke(() => workspace.InspectInputs(expectedSnapshot, SdkLookup.IsPackageInput,
+            (revision, paths, open) => lookup.Find(revision, paths, open, symbol, offset, limit)));
 
     [McpServerTool(Name = "resolve", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find definition identities by identity, display name or owning source reference. Returns all matching candidates; never silently chooses an ambiguous name.")]
