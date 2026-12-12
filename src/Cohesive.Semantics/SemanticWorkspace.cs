@@ -80,6 +80,15 @@ public sealed class SemanticWorkspace
     public WorkspaceResult<WorkspacePage<WorkspaceSubject>> Describe(int offset = 0, int limit = 20, string? expectedSnapshot = null)
         => Read(expectedSnapshot, snapshot => Page(snapshot.Documents.Select(Subject), offset, limit));
 
+    /// <summary>Reads a page and whole-snapshot subject counts in one freshness check.</summary>
+    /// <param name="offset">Zero-based page offset.</param>
+    /// <param name="limit">Page size from 1 through 100.</param>
+    /// <returns>Counts and page over the same revision as the returned snapshot ID.</returns>
+    public WorkspaceResult<WorkspaceInventory> DescribeInventory(int offset = 0, int limit = 20)
+        => Read(null, snapshot => new WorkspaceInventory(
+            Page(snapshot.Documents.Select(Subject), offset, limit),
+            snapshot.Documents.CountBy(d => d.Kind, StringComparer.Ordinal).ToImmutableDictionary(StringComparer.Ordinal)));
+
     /// <summary>Finds all identity, display-name, or source-reference matches without selecting an ambiguous winner.</summary>
     /// <param name="query">Nonempty case-insensitive substring.</param>
     /// <param name="expectedSnapshot">Snapshot returned by workspace discovery.</param>

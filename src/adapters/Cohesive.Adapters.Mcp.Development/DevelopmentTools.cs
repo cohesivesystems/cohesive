@@ -1,5 +1,8 @@
+using System.Collections.Immutable;
 using System.ComponentModel;
 using System.Text.Json;
+using Cohesive.Processes.IR;
+using Cohesive.Transitions.IR;
 using Cohesive.Model.Serialization;
 using Cohesive.Semantics;
 using ModelContextProtocol;
@@ -7,13 +10,42 @@ using ModelContextProtocol.Server;
 
 namespace Cohesive.Adapters.Mcp.Development;
 
+// The server advertises authoring guidance independently of project package installation.
+// Keep this bounded index ahead of possibly long subject lists in the MCP response.
+internal sealed record AuthoringCapability(string Kind, int ExportedCount, string Guidance, string? LearnTopic);
+
+internal sealed record WorkspaceDiscovery(
+    ImmutableArray<AuthoringCapability> AuthoringCapabilities,
+    ImmutableArray<WorkspaceSubject> Items, int Total, int? NextOffset)
+{
+    public static WorkspaceDiscovery From(WorkspaceInventory inventory)
+    {
+        AuthoringCapability Entry(string kind, string guidance, string? topic = null)
+            => new(kind, inventory.CountsByKind.GetValueOrDefault(kind), guidance, topic);
+
+        return new([
+            Entry(DomainDocumentReaders.RelationKind,
+                "Typed PostgreSQL relations over external tables. ReadTable, composite keys, LeftJoin, missing rows, composed GroupBy, Sum and All.",
+                DevelopmentMcpServer.ExternalPostgresTopic),
+            Entry(TransitionDefinitionDocuments.Kind.Value,
+                "Transition Assurance for offline execution and generated cases. Simulation for generated inputs."),
+            Entry(ProcessDefinitionDocuments.Kind.Value,
+                "Typed process composition and durable execution with a configured adapter.")
+        ], inventory.Page.Items, inventory.Page.Total, inventory.Page.NextOffset);
+    }
+}
+
 // Transport projection only. Domain validators and canonical documents retain semantic authority.
 internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentGuide guide)
 {
     [McpServerTool(Name = "workspace", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Discover the exported semantic scope, exact snapshot, declared-source freshness, and definition identities. Start here; page with nextOffset.")]
-    public WorkspaceResult<WorkspacePage<WorkspaceSubject>> Workspace(int offset = 0, int limit = 20)
-        => Invoke(() => workspace.Describe(offset, limit));
+    public WorkspaceResult<WorkspaceDiscovery> Workspace(int offset = 0, int limit = 20)
+    {
+        var inventory = Invoke(() => workspace.DescribeInventory(offset, limit));
+        return new(inventory.SnapshotId, inventory.InputRevision, inventory.SemanticFingerprint,
+            inventory.ChangedInputs, inventory.Limitations, WorkspaceDiscovery.From(inventory.Result));
+    }
 
     [McpServerTool(Name = "resolve", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find definition identities by identity, display name or owning source reference. Returns all matching candidates; never silently chooses an ambiguous name.")]

@@ -522,6 +522,35 @@ public sealed class SemanticWorkspaceTests : IDisposable
     }
 
     [Fact]
+    public void AuthoringIndexCountsTheEntireSnapshotAndPreservesPageAndFreshness()
+    {
+        var transition = OrderModel.Create();
+        Export([Document("a", "first"), transition]);
+        var workspace = Open();
+        var tools = new DevelopmentTools(workspace, new("custom", "help"));
+        var page = workspace.Describe(limit: 1);
+        var first = tools.Workspace(limit: 1);
+        Assert.Equal(page.SnapshotId, first.SnapshotId);
+        Assert.Equal(page.SemanticFingerprint, first.SemanticFingerprint);
+        Assert.Equal(page.Result.Items.Single(), first.Result.Items.Single());
+        Assert.Equal("test", first.Result.Items.Single().Kind);
+        Assert.Equal(2, first.Result.Total);
+        Assert.Equal(1, first.Result.NextOffset);
+        var index = first.Result.AuthoringCapabilities;
+        Assert.Equal(1, index.Single(c => c.Kind == transition.Kind.Value).ExportedCount);
+        Assert.Equal(0, index.Single(c => c.Kind == "relation-query").ExportedCount);
+        Assert.Equal(index.ToArray(), tools.Workspace(1, 1).Result.AuthoringCapabilities.ToArray());
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Workspace(limit: 101));
+
+        File.AppendAllText(Path.Combine(root, "source.cs"), "// changed");
+        Assert.Equal("source.cs", tools.Workspace().ChangedInputs.Single());
+        Export([Document("a", "first")]);
+        var next = tools.Workspace();
+        Assert.NotEqual(first.SnapshotId, next.SnapshotId);
+        Assert.All(next.Result.AuthoringCapabilities, c => Assert.Equal(0, c.ExportedCount));
+    }
+
+    [Fact]
     public async Task OfficialSdkClientCanDiscoverInspectCheckAndLearnOverStdio()
     {
         Export();
@@ -543,6 +572,13 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var discovery = await client.CallToolAsync("workspace", cancellationToken: timeout.Token);
         Assert.False(discovery.IsError ?? false);
         var snapshot = discovery.StructuredContent!.Value.GetProperty("snapshotId").GetString()!;
+        var index = discovery.StructuredContent.Value.GetProperty("result").GetProperty("authoringCapabilities");
+        Assert.InRange(index.GetRawText().Length, 1, 900);
+        var relation = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "relation-query");
+        Assert.Equal("external-postgres", relation.GetProperty("learnTopic").GetString());
+        Assert.Contains("GroupBy", relation.GetProperty("guidance").GetString());
+        Assert.Equal(1, index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "transition")
+            .GetProperty("exportedCount").GetInt32());
         foreach (var tool in new[] { "resolve", "inspect", "check", "learn", "compare", "references", "impact" })
         {
             var arguments = new Dictionary<string, object?>();

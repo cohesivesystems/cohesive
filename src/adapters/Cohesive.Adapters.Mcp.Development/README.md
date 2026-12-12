@@ -4,6 +4,13 @@ A local stdio MCP server for inspecting and checking Cohesive domain semantics w
 authoring source. It uses the official `ModelContextProtocol.Core` SDK (pinned to 1.3.0) and the shared
 [`Cohesive.Semantics`](../../Cohesive.Semantics/README.md) workspace. It adds no runtime application access or source mutation tools.
 
+The `workspace` result begins with a compact `authoringCapabilities` index. Each entry names
+a semantic kind, counts all exported subjects of that kind across pages, and summarizes SDK
+authoring options. A zero count means there are no such subjects in this export. For an entry
+with a `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
+describes the server's catalog. Check the project's package references and versions before use.
+The index does not establish installation or target support and does not affect snapshot identity.
+
 For a real application workflow with client configuration and an isolated source-change exercise, see
 [Orders development onboarding](../../../eng/examples/aspire-first/Development/README.md).
 
