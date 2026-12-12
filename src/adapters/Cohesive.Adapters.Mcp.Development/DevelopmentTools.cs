@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 using Cohesive.Processes.IR;
 using Cohesive.Transitions.IR;
@@ -50,8 +51,12 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
     readonly SdkLookup lookup = new();
 
     [McpServerTool(Name = "lookup", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Look up public C# signatures and summaries in the workspace's locked Cohesive packages. Use a type, method, or Type.Method (e.g. PostgresPersistenceBindings.ReadTables, Identity, GroupBy). Returns package versions. No application code executes.")]
-    public WorkspaceResult<SdkSearch> Lookup(string symbol, string? expectedSnapshot = null, int offset = 0, int limit = 6)
+    [Description("Look up public C# signatures and summaries in the workspace's locked Cohesive packages. Use a type, method, or Type.Method (e.g. PostgresPersistenceBindings.ReadTables, Identity, GroupBy). Returns package versions and related methods. Follow nextOffset to page. No application code executes.")]
+    public WorkspaceResult<SdkSearch> Lookup(
+        [StringLength(SdkLookup.MaxSymbolLength, MinimumLength = 1)] string symbol,
+        string? expectedSnapshot = null,
+        [Range(0, int.MaxValue), Description("Zero-based offset. Use nextOffset from the previous page.")] int offset = 0,
+        [Range(1, SdkLookup.MaxLimit), Description("Exact matches per page (1–10).")] int limit = 6)
         => Invoke(() =>
         {
             var result = workspace.InspectInputs(expectedSnapshot, (revision, paths, open) =>

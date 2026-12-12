@@ -565,6 +565,12 @@ public sealed class SemanticWorkspaceTests : IDisposable
         }), cancellationToken: timeout.Token);
         var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
         Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "references", "resolve", "workspace"], tools.Select(t => t.Name).Order());
+        var lookup = tools.Single(tool => tool.Name == "lookup").JsonSchema.GetProperty("properties");
+        Assert.Equal(1, lookup.GetProperty("limit").GetProperty("minimum").GetInt32());
+        Assert.Equal(10, lookup.GetProperty("limit").GetProperty("maximum").GetInt32());
+        Assert.Equal(6, lookup.GetProperty("limit").GetProperty("default").GetInt32());
+        Assert.Equal(0, lookup.GetProperty("offset").GetProperty("minimum").GetInt32());
+        Assert.Equal(180, lookup.GetProperty("symbol").GetProperty("maxLength").GetInt32());
         Assert.Contains(Cohesive.Api.ApiContractCompatibility.Policy, tools.Single(tool => tool.Name == "compatibility").Description);
         var example = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = "external-postgres" }, cancellationToken: timeout.Token);
         Assert.False(example.IsError ?? false);

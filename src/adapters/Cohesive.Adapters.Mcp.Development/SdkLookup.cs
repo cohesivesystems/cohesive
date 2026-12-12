@@ -10,11 +10,16 @@ using Microsoft.CodeAnalysis.CSharp;
 namespace Cohesive.Adapters.Mcp.Development;
 
 internal sealed record SdkMember(string Package, string Version, string Namespace, string Signature, string? Summary);
-internal sealed record SdkSearch(ImmutableArray<SdkMember> Items, int Total, int? NextOffset, int IndexedPackages);
+internal sealed record SdkSearch(ImmutableArray<SdkMember> Items, int Total, int? NextOffset, int IndexedPackages,
+    ImmutableArray<SdkMember> Related);
 
 // Metadata only. Never probe the global cache, resolve caller paths or run code from the workspace.
 internal sealed class SdkLookup
 {
+    internal const int MaxLimit = 10;
+    internal const int MaxSymbolLength = 180;
+    const int MaxRelated = 3;
+
     sealed record Pin(string Id, string Version, string Hash);
     sealed record Library(Pin Pin, PortableExecutableReference Metadata, byte[]? Docs);
     sealed record Catalog(string Revision, CSharpCompilation Compilation, List<Library> Libraries);
@@ -32,31 +37,59 @@ internal sealed class SdkLookup
         string symbol, int offset, int limit)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(symbol);
-        if (symbol.Length > 180 || symbol.Split('.').Any(part => !SyntaxFacts.IsValidIdentifier(part)))
+        if (symbol.Length > MaxSymbolLength || symbol.Split('.').Any(part => !SyntaxFacts.IsValidIdentifier(part)))
             throw new ArgumentException("Use a name such as ReadTable or PostgresPersistenceBindings.ReadTables.");
-        if (offset < 0 || limit is < 1 or > 10)
-            throw new ArgumentOutOfRangeException(nameof(limit), "Use offset >= 0 and limit 1–10.");
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        if (limit is < 1 or > MaxLimit)
+            throw new ArgumentOutOfRangeException(nameof(limit), $"Use limit 1–{MaxLimit}.");
         if (current?.Revision != revision)
             current = Build(revision, paths, open);
         // Show types and callable members before similarly named fields in the IR.
-        var matches = Search(current, symbol)
-            .OrderBy(m => m.Item2 switch { INamedTypeSymbol => 0, IMethodSymbol => 1, _ => 2 })
-            .ToArray();
-        var page = matches.Skip(offset).Take(limit).Select(match =>
-        {
-            var (library, member) = match;
-            return new SdkMember(library.Pin.Id, library.Pin.Version, member.ContainingNamespace.ToDisplayString(),
-                member.ToDisplayString(Signature), Summary(library.Docs, member.GetDocumentationCommentId()));
-        }).ToImmutableArray();
-        return new(page, matches.Length, offset < matches.Length - page.Length ? offset + page.Length : null,
-            current.Libraries.Count);
-    }
-
-    static IEnumerable<(Library, ISymbol)> Search(Catalog catalog, string symbol)
-    {
         var split = symbol.LastIndexOf('.');
         var owner = split < 0 ? null : symbol[..split];
         var name = symbol[(split + 1)..];
+        var matches = Search(current, owner, name)
+            .OrderBy(m => m.Member switch { INamedTypeSymbol => 0, IMethodSymbol => 1, _ => 2 })
+            .ToArray();
+        var page = matches.Skip(offset).Take(limit).ToArray();
+        return new([.. page.Select(Describe)], matches.Length,
+            offset < matches.Length - page.Length ? offset + page.Length : null, current.Libraries.Count,
+            [.. Related(page, name).Select(Describe)]);
+    }
+
+    static SdkMember Describe((Library Library, ISymbol Member) match)
+    {
+        var (library, member) = match;
+        return new(library.Pin.Id, library.Pin.Version, member.ContainingNamespace.ToDisplayString(),
+            member.ToDisplayString(Signature), Summary(library.Docs, member.GetDocumentationCommentId()));
+    }
+
+    // Suggest sibling methods only for exact method hits. Whole-type pages already list their members.
+    static IEnumerable<(Library Library, ISymbol Member)> Related((Library Library, ISymbol Member)[] page, string name)
+    {
+        return page.Where(hit => hit.Member is IMethodSymbol { MethodKind: MethodKind.Ordinary } method
+                                 && method.Name == name)
+            .DistinctBy(hit => hit.Member.ContainingType, SymbolEqualityComparer.Default)
+            .SelectMany(hit => hit.Member.ContainingType.GetMembers().OfType<IMethodSymbol>()
+                .Where(m => m is { DeclaredAccessibility: Accessibility.Public, MethodKind: MethodKind.Ordinary }
+                            && !m.IsImplicitlyDeclared && Sibling(name, m.Name))
+                .Select(m => (hit.Library, Member: (ISymbol)m)))
+            .OrderBy(hit => Math.Abs(hit.Member.Name.Length - name.Length))
+            .ThenBy(hit => hit.Member.ToDisplayString(), StringComparer.Ordinal)
+            .DistinctBy(hit => (hit.Library.Pin, hit.Member.ContainingType.ToDisplayString(), hit.Member.Name))
+            .Take(MaxRelated);
+    }
+
+    static bool Sibling(string left, string right)
+    {
+        var (stem, longer) = left.Length <= right.Length ? (left, right) : (right, left);
+        if (stem.Length == longer.Length || !longer.StartsWith(stem, StringComparison.Ordinal))
+            return false;
+        return char.IsUpper(longer[stem.Length]) || longer.AsSpan(stem.Length).SequenceEqual("s");
+    }
+
+    static IEnumerable<(Library Library, ISymbol Member)> Search(Catalog catalog, string? owner, string name)
+    {
         foreach (var library in catalog.Libraries)
         {
             var assembly = (IAssemblySymbol)catalog.Compilation.GetAssemblyOrModuleSymbol(library.Metadata)!;

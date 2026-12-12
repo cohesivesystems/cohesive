@@ -13,7 +13,16 @@ The index does not establish installation or target support and does not affect 
 
 Use `lookup(symbol: "PostgresPersistenceBindings.ReadTables")` to check a method against
 the SDK version in this export. A type name also lists its public members. Exact names are
-case-sensitive. Pages include package versions, namespaces and available XML summaries.
+case-sensitive. Use 1–180 characters, an offset starting at zero and a limit of 1–10
+(default 6). Follow `nextOffset` for more exact matches. Pages include package versions,
+namespaces and available XML summaries.
+
+For exact method hits, `related` lists up to three public methods on the same declaring type.
+Names must differ by a trailing s or an additional PascalCase suffix. For example, looking
+up `ReadTable` can surface `ReadTables` when installed. These are naming hints, with one
+representative overload per method. They do not count toward the page limit or total.
+Look up a suggested method by its qualified name to see its overloads.
+
 Only top-level public types in declared Cohesive packages with matching NuGet locks and
 `lib/net10.0/<package>.dll` are indexed. An empty page says nothing about unindexed packages.
 Declare `packages.lock.json` and the corresponding local `.nupkg` files as export inputs.

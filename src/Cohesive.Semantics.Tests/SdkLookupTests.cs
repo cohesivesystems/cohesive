@@ -54,12 +54,35 @@ public sealed class SdkLookupTests : IDisposable
     }
 
     [Fact]
+    public void RelatedMethodsAreVersionedAndDoNotConsumeExactResults()
+    {
+        Export("1.0.0");
+        var tools = Tools();
+        var result = tools.Lookup("SemanticWorkspace.Describe", limit: 1).Result;
+        Assert.Equal(1, result.Total);
+        Assert.Single(result.Items);
+        Assert.Null(result.NextOffset);
+        var sibling = Assert.Single(result.Related);
+        Assert.Contains("SemanticWorkspace.DescribeInventory(", sibling.Signature);
+        Assert.Equal("1.0.0", sibling.Version);
+        Assert.Contains("SemanticWorkspace.Describe(", tools.Lookup("DescribeInventory").Result.Related.Single().Signature);
+        Assert.Empty(tools.Lookup("SemanticWorkspace.Describe", offset: 1).Result.Related);
+        Assert.Empty(tools.Lookup("SemanticWorkspace.Descri").Result.Related);
+        Assert.Empty(tools.Lookup("SemanticWorkspace").Result.Related);
+        Export("2.0.0");
+        Assert.Equal("2.0.0", tools.Lookup("SemanticWorkspace.Describe").Result.Related.Single().Version);
+    }
+
+    [Fact]
     public void RejectsUntrustedOrStalePackagesAndInvalidLookups()
     {
         var path = Export("1.0.0");
         var tools = Tools();
         Assert.Throws<McpException>(() => tools.Lookup("../other"));
+        Assert.Throws<McpException>(() => tools.Lookup("Describe", offset: -1));
+        Assert.Throws<McpException>(() => tools.Lookup("Describe", limit: 0));
         Assert.Throws<McpException>(() => tools.Lookup("Describe", limit: 11));
+        Assert.NotEmpty(tools.Lookup("Describe", limit: 10).Result.Items);
         Assert.NotEmpty(tools.Lookup("Describe").Result.Items);
         File.AppendAllText(path, "changed");
         Assert.Throws<McpException>(() => tools.Lookup("Describe"));
