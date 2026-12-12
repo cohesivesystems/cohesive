@@ -55,6 +55,10 @@ public sealed partial class PostgresPersistenceRegistration
     /// <returns>A repository retaining the registered entity authority and native mapping.</returns>
     /// <exception cref="InvalidOperationException">No unique exact mapping exists.</exception>
     public IEntityRepository Repository(ValueContract observation, PostgresTransitionReceiptStorage? transitionReceipts = null, PostgresEntityHistoryStorage? stateHistory = null)
+        => ResolveRepository(observation, transitionReceipts, stateHistory);
+
+    PostgresEntityRepository ResolveRepository(ValueContract observation, PostgresTransitionReceiptStorage? transitionReceipts = null,
+        PostgresEntityHistoryStorage? stateHistory = null)
     {
         ArgumentNullException.ThrowIfNull(observation);
         var matches = tables.Values.Where(item => ValueContract.FromShape(item.Entity.Shape) == observation).ToArray();
