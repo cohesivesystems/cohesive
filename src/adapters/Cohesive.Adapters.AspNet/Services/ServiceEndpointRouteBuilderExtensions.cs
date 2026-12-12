@@ -338,6 +338,23 @@ public static partial class ServiceEndpointRouteBuilderExtensions
             authorizationPolicyResolver, scopePolicies);
     }
 
+    /// <summary>Bind a bodyless POST to a Process whose sole input is a subject route value.</summary>
+    public static RouteHandlerBuilder MapServiceSubjectProcess<TOutput>(this IEndpointRouteBuilder endpoints,
+        ServiceRuntime runtime, string operationId, Cohesive.Processes.Authoring.Process<string, TOutput> process,
+        string route, AspNetAuthorizationPolicyResolver? authorizationPolicyResolver = null, string subjectParameter = "id")
+    {
+        ArgumentNullException.ThrowIfNull(runtime);
+        ArgumentException.ThrowIfNullOrWhiteSpace(subjectParameter);
+        var parameter = Microsoft.AspNetCore.Routing.Patterns.RoutePatternFactory.Parse(route).GetParameter(subjectParameter);
+        if (parameter is null || parameter.IsOptional || parameter.Default is not null)
+            throw new ArgumentException("The route must have a required subject parameter.", nameof(route));
+        var http = new HttpBinding("POST", route, [new(subjectParameter, HttpParameterSource.Route, typeof(string))], body: null);
+        return endpoints.MapServiceEphemeralProcess<string, TOutput, string, TOutput>(runtime.Declaration,
+            _ => runtime, operationId, process, http,
+            (request, _) => request.Request.RouteValues[subjectParameter]?.ToString() ?? string.Empty,
+            static result => result, authorizationPolicyResolver);
+    }
+
     /// <summary>Maps an ephemeral Process through pure medium request and public response projections.</summary>
     /// <remarks>Registration resolves no runtime. Projections must perform no reads, writes or orchestration.
     /// The runtime validates the projected canonical input and owns authorization and bounded execution.

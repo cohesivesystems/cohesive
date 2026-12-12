@@ -3,6 +3,11 @@
 `Cohesive.Processes` describes typed workflows that coordinate Relations, Transitions, requests, events, signals,
 waits, parallel work, recurrence, and terminal outcomes without binding the workflow to one runtime.
 
+[Atomic process scopes](../../docs/decisions/atomic-process-scopes.md) let a finite process declare
+its required isolation with `metadata.RequireAtomicity(ProcessIsolation.Serializable)`. The PostgreSQL
+binding executes mapped transitions and point reads in one transaction. A bodyless subject command
+can use `ServiceMutation.ForSubject` to generate the process.
+
 [Declarative machine reactions](Machines/README.md) select committed entity movements and lower typed
 target-command projections into ordinary Processes. The tender example demonstrates receipt-backed
 completion, target guard rejection and exact-operation recovery.

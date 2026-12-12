@@ -303,6 +303,20 @@ public static partial class ProcessReferenceInterpreter
         ProcessActivation activation,
         IProcessReferenceHost host)
     {
+        RequireOrdinaryActivation(plan);
+        return Reduce(plan, state, activation, host);
+    }
+
+    static void RequireOrdinaryActivation(CompiledProcessPlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        if (plan.Options.AtomicScope == ProcessAtomicScopeDemand.WholeDefinition)
+            throw new ArgumentException("processes.execution.atomicBindingRequired: An atomic Process requires a transaction-bound executor.", nameof(plan));
+    }
+
+    static ProcessActivationDecision Reduce(CompiledProcessPlan plan, ProcessContinuationState state,
+        ProcessActivation activation, IProcessReferenceHost host)
+    {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(activation);

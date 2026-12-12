@@ -5,6 +5,17 @@ using Cohesive.Model;
 
 namespace Cohesive.Processes.IR;
 
+/// <summary>Isolation required by an atomic Process. An absent demand leaves the Process unscoped.</summary>
+public enum ProcessIsolation
+{
+    /// <summary>Each statement sees committed state. Consecutive reads can differ.</summary>
+    ReadCommitted = 1,
+    /// <summary>One transaction snapshot, with write skew possible.</summary>
+    Snapshot = 2,
+    /// <summary>Successful transactions must be equivalent to a serial execution.</summary>
+    Serializable = 3
+}
+
 /// <summary>Canonical, portable semantic definition of one finite-activation Process graph.</summary>
 /// <remarks>
 /// Definition identity, revision, fingerprint, provenance, and descriptive metadata belong to the surrounding
@@ -19,19 +30,22 @@ public sealed record ProcessDefinition : IImmutableExecutionDefinition
     /// <param name="entry">Stable identity of the first Process node.</param>
     /// <param name="nodes">Set-like Process node table.</param>
     /// <param name="recoveryPolicy">Explicit behavior after a recoverable interruption.</param>
+    /// <param name="atomicIsolation">If present, every operation participates in one atomic transaction.</param>
     [JsonConstructor]
     public ProcessDefinition(
         ValueContract input,
         ValueContract result,
         ExecutionNodeId entry,
         ImmutableArray<ProcessNode> nodes,
-        ProcessRecoveryPolicy recoveryPolicy)
+        ProcessRecoveryPolicy recoveryPolicy,
+        ProcessIsolation? atomicIsolation = null)
     {
         Input = input;
         Result = result;
         Entry = entry;
         Nodes = ProcessIrCollections.NormalizeSet(nodes, CompareNodes);
         RecoveryPolicy = recoveryPolicy;
+        AtomicIsolation = atomicIsolation;
     }
 
     /// <summary>Typed Process invocation input contract.</summary>
@@ -81,6 +95,10 @@ public sealed record ProcessDefinition : IImmutableExecutionDefinition
     /// <summary>Explicit behavior after a recoverable interruption.</summary>
     public ProcessRecoveryPolicy RecoveryPolicy { get; }
 
+    /// <summary>Root transaction demand. Absence preserves the original document encoding and semantics.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProcessIsolation? AtomicIsolation { get; }
+
     /// <summary>Compares Process definitions by complete normalized semantic value.</summary>
     /// <param name="other">Definition to compare with this value.</param>
     /// <returns><see langword="true"/> when all typed contracts, graph semantics, and recovery policy are equal.</returns>
@@ -91,6 +109,7 @@ public sealed record ProcessDefinition : IImmutableExecutionDefinition
         && Result == other.Result
         && Entry == other.Entry
         && RecoveryPolicy == other.RecoveryPolicy
+        && AtomicIsolation == other.AtomicIsolation
         && Nodes.SequenceEqual(other.Nodes);
 
     /// <summary>Returns a structural hash code for the complete normalized Process definition.</summary>
@@ -102,6 +121,7 @@ public sealed record ProcessDefinition : IImmutableExecutionDefinition
         hash.Add(Result);
         hash.Add(Entry);
         hash.Add(RecoveryPolicy);
+        hash.Add(AtomicIsolation);
         foreach (var node in Nodes)
             hash.Add(node);
         return hash.ToHashCode();
