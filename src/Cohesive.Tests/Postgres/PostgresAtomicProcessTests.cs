@@ -49,6 +49,23 @@ public static partial class AtomicOrder
     }
 }
 
+internal enum Admission { Accepted, Missing, Conflict }
+
+[Process("shop/admit", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class AdmitOrder : ProcessModel<string, Admission>
+{
+    protected override async ProcessTask<Admission> Execute(ProcessContext process, string input)
+    {
+        var found = await process.PointRead(Orders, input);
+        if (found.Entity == null)
+            return Admission.Missing;
+        if (found.Entity.Reserved == true)
+            return Admission.Conflict;
+        var confirmed = await process.Transition(Confirm, input);
+        return Admission.Accepted;
+    }
+}
+
 public sealed class PostgresAtomicProcessTests
 {
     static readonly ProcessAuthoringMetadata Metadata = new(new("shop/process"), new("1"),
@@ -158,7 +175,7 @@ public sealed class PostgresAtomicProcessTests
                     CHECK (id <> 'subject' OR observation_version = 0 OR current_setting('transaction_isolation') = 'repeatable read'),
                     PRIMARY KEY(tenant,id));
                 INSERT INTO {stock} VALUES ('sku','local',5,0);
-                INSERT INTO {orders} VALUES ('ready','local',false,0), ('done','local',true,1);
+                INSERT INTO {orders} VALUES ('pending','local',false,0), ('ready','local',false,0), ('done','local',true,1);
                 """);
             await setup.ExecuteNonQueryAsync();
             var before = await State();
@@ -216,12 +233,75 @@ public sealed class PostgresAtomicProcessTests
             Assert.Equal(4, success.Outcome!.Decision.State.Terminal.RequireOutput<int>());
             Assert.Equal("4/1/true/1", await State());
 
+            await AssertAdmissionRoute(storage, context, policy);
             await AssertSubjectRoute(db, storage, orders, context, policy);
         }
         finally
         {
             await using var cleanup = db.CreateCommand($"DROP TABLE IF EXISTS {orders}, {stock}");
             await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    static Dictionary<Admission, ApiResultKind> Responses() => new()
+    {
+        [Admission.Accepted] = ApiResultKind.Accepted,
+        [Admission.Missing] = ApiResultKind.NotFound,
+        [Admission.Conflict] = ApiResultKind.Conflict
+    };
+
+    [Fact]
+    public void GeneratedSubjectResponsesAreCompleteAndFrozenAtRegistration()
+    {
+        var process = new AdmitOrder();
+        Assert.Equal(ProcessIsolation.ReadCommitted, process.Definition.Definition.AtomicIsolation);
+        var declaration = Service.Define(new("orders"), new("1"), process.Provenance)
+            .Operation("admit").Run(process.Definition).ExecuteEphemerally(TimeSpan.FromSeconds(5)).Build();
+        var route = new HttpBinding("POST", "/orders/{id}/admit",
+            [new("id", HttpParameterSource.Route, typeof(string))], body: null);
+        var outcomes = Responses();
+        SubjectProcessResponses<Admission> Project() =>
+            ServiceApiProjection.ProjectSubjectResponses(declaration, "admit", process.Definition, route, outcomes);
+
+        var projection = Project();
+        outcomes[Admission.Conflict] = ApiResultKind.NoContent;
+        Assert.Throws<ArgumentException>(Project);
+        outcomes.Remove(Admission.Conflict);
+        Assert.Throws<ArgumentException>(Project);
+        outcomes[(Admission)99] = ApiResultKind.Conflict;
+        Assert.Throws<ArgumentException>(Project);
+        Assert.Throws<InvalidOperationException>(() => projection.Status((Admission)99));
+        foreach (var (value, kind) in Responses())
+        {
+            var result = Assert.Single(projection.Endpoint.Operation.Results, r => r.Kind == kind);
+            Assert.Equal(result.Http!.StatusCode, projection.Status(value));
+        }
+    }
+
+    static async Task AssertAdmissionRoute(PostgresPersistenceRegistration storage,
+        OperationContext context, IServiceInvocationAuthorization policy)
+    {
+        var process = new AdmitOrder();
+        var declaration = Service.Define(new("orders"), new("1"), process.Provenance).Require(new("orders.confirm"))
+            .Operation("admit").Run(process.Definition).ExecuteEphemerally(TimeSpan.FromSeconds(5)).Build();
+        var api = storage.BindAtomicService(declaration, process.Definition, Scope, process.Dependencies, policy);
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddSingleton(context);
+        await using var app = builder.Build();
+        var outcomes = Responses();
+        app.MapServiceSubjectProcess(api, "admit", process.Definition, "/orders/{id}/admit",
+            outcomes, (_, requirement) => requirement.Id);
+        outcomes.Clear();
+        var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(s => s.Endpoints).OfType<RouteEndpoint>().Single();
+        foreach (var (id, status) in new[] { ("missing", 404), ("pending", 202), ("pending", 409) })
+        {
+            var http = new DefaultHttpContext { RequestServices = app.Services, TraceIdentifier = $"admit/{status}" };
+            http.Request.Method = "POST";
+            http.Request.RouteValues["id"] = id;
+            http.Response.Body = new MemoryStream();
+            await endpoint.RequestDelegate!(http);
+            Assert.Equal(status, http.Response.StatusCode);
+            Assert.Equal(0, http.Response.Body.Length);
         }
     }
 

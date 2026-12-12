@@ -419,12 +419,16 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             var id = (string)modelAttribute.ConstructorArguments[0].Value!;
             var revision = (string)modelAttribute.ConstructorArguments[1].Value!;
             var recovery = Convert.ToInt32(modelAttribute.ConstructorArguments[2].Value, CultureInfo.InvariantCulture);
-            builder.AppendLine("    private static readonly global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata __processMetadata = new(")
+            var isolation = modelAttribute.NamedArguments.FirstOrDefault(pair => pair.Key == "AtomicIsolation").Value;
+            builder.AppendLine("    private static readonly global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata __processMetadata = new global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata(")
                 .Append("        new(").Append(Literal(id)).Append("), new(").Append(Literal(revision)).AppendLine("),")
                 .Append("        (global::Cohesive.Processes.IR.ProcessRecoveryPolicy)").Append(recovery).AppendLine(",")
                 .Append("        new(new(\"cohesive/csharp-process-model\", \"1\"), new(")
                 .Append(Literal(id))
-                .AppendLine("), global::Cohesive.Model.Serialization.DocumentOrigin.Generated));")
+                .Append("), global::Cohesive.Model.Serialization.DocumentOrigin.Generated))");
+            if (isolation.Value is int level)
+                builder.Append(".RequireAtomicity((global::Cohesive.Processes.IR.ProcessIsolation)").Append(level).Append(")");
+            builder.AppendLine(";")
                 .AppendLine("    /// <inheritdoc />")
                 .AppendLine("    protected override global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata Metadata => __processMetadata;")
                 .AppendLine("    /// <inheritdoc />")

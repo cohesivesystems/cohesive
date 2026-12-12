@@ -85,3 +85,47 @@ failure notification is still due even when every storage write rolled back.
 The design keeps transactional isolation, cancellation ownership and durable compensation independent.
 A weaker compensation strategy cannot satisfy a required atomic visibility guarantee. Nested regions,
 obligation transfer and resumable compensation remain part of [the recovery workstream](https://github.com/cohesivesystems/cohesive/issues/571).
+
+## Generated subject commands
+
+A generated process can require the same root transaction as an explicitly authored definition.
+For example, the [admission test](../../src/Cohesive.Tests/Postgres/PostgresAtomicProcessTests.cs)
+reads the order before confirming it. A second request observes the committed change.
+
+```csharp
+[Process("shop/admit", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class AdmitOrder : ProcessModel<string, Admission>
+{
+    protected override async ProcessTask<Admission> Execute(ProcessContext process, string input)
+    {
+        var found = await process.PointRead(Orders, input);
+        if (found.Entity == null)
+            return Admission.Missing;
+        if (found.Entity.Reserved == true)
+            return Admission.Conflict;
+        var confirmed = await process.Transition(Confirm, input);
+        return Admission.Accepted;
+    }
+}
+```
+
+Bind the generated dependencies with `BindAtomicService`. The route takes its input from
+`{id}` and declares the empty responses in one place.
+
+```csharp
+app.MapServiceSubjectProcess(api, "admit", process.Definition, "/orders/{id}/admit",
+    new Dictionary<Admission, ApiResultKind>
+    {
+        [Admission.Accepted] = ApiResultKind.Accepted,
+        [Admission.Missing] = ApiResultKind.NotFound,
+        [Admission.Conflict] = ApiResultKind.Conflict
+    }, (_, requirement) => requirement.Id);
+```
+
+Registration snapshots the complete enum mapping and rejects a second result classifier.
+Accepted (202) or NoContent (204) supplies the single success kind. The other options are
+NotFound (404), Conflict (409) and PreconditionFailed (412). Authorization, validation and
+execution errors retain their problem responses. Every enum return completes the process
+and permits commit, including one mapped to 409. Branch before writing for an ordinary refusal.
+A failed execution rolls back. A 202 here acknowledges recorded intent. Scheduling external work
+and recovering its result still require a separate durable mechanism.
