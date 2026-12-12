@@ -1,5 +1,9 @@
+using System.Collections.Immutable;
 using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
+using Cohesive.Processes.IR;
+using Cohesive.Transitions.IR;
 using Cohesive.Model.Serialization;
 using Cohesive.Semantics;
 using ModelContextProtocol;
@@ -7,13 +11,54 @@ using ModelContextProtocol.Server;
 
 namespace Cohesive.Adapters.Mcp.Development;
 
+// The server advertises authoring guidance independently of project package installation.
+// Keep this bounded index ahead of possibly long subject lists in the MCP response.
+internal sealed record AuthoringCapability(string Kind, int ExportedCount, string Guidance, string? LearnTopic);
+
+internal sealed record WorkspaceDiscovery(
+    ImmutableArray<AuthoringCapability> AuthoringCapabilities,
+    ImmutableArray<WorkspaceSubject> Items, int Total, int? NextOffset)
+{
+    public static WorkspaceDiscovery From(WorkspaceInventory inventory)
+    {
+        AuthoringCapability Entry(string kind, string guidance, string? topic = null)
+            => new(kind, inventory.CountsByKind.GetValueOrDefault(kind), guidance, topic);
+
+        return new([
+            Entry(DomainDocumentReaders.RelationKind,
+                "Typed PostgreSQL relations over external tables. ReadTable, composite keys, LeftJoin, missing rows, composed GroupBy, Sum and All.",
+                DevelopmentMcpServer.ExternalPostgresTopic),
+            Entry(TransitionDefinitionDocuments.Kind.Value,
+                "Transition Assurance for offline execution and generated cases. Simulation for generated inputs."),
+            Entry(ProcessDefinitionDocuments.Kind.Value,
+                "Typed process composition and durable execution with a configured adapter.")
+        ], inventory.Page.Items, inventory.Page.Total, inventory.Page.NextOffset);
+    }
+}
+
 // Transport projection only. Domain validators and canonical documents retain semantic authority.
 internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentGuide guide)
 {
     [McpServerTool(Name = "workspace", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Discover the exported semantic scope, exact snapshot, declared-source freshness, and definition identities. Start here; page with nextOffset.")]
-    public WorkspaceResult<WorkspacePage<WorkspaceSubject>> Workspace(int offset = 0, int limit = 20)
-        => Invoke(() => workspace.Describe(offset, limit));
+    public WorkspaceResult<WorkspaceDiscovery> Workspace(int offset = 0, int limit = 20)
+    {
+        var inventory = Invoke(() => workspace.DescribeInventory(offset, limit));
+        return new(inventory.SnapshotId, inventory.InputRevision, inventory.SemanticFingerprint,
+            inventory.ChangedInputs, inventory.Limitations, WorkspaceDiscovery.From(inventory.Result));
+    }
+
+    readonly SdkLookup lookup = new();
+
+    [McpServerTool(Name = "lookup", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Look up public C# signatures and summaries in the workspace's locked Cohesive packages. Use a type, method, or Type.Method (e.g. PostgresPersistenceBindings.ReadTables, Identity, GroupBy). Returns package versions and related methods. Follow nextOffset to page. No application code executes.")]
+    public WorkspaceResult<SdkSearch> Lookup(
+        [StringLength(SdkLookup.MaxSymbolLength, MinimumLength = 1)] string symbol,
+        string? expectedSnapshot = null,
+        [Range(0, int.MaxValue), Description("Zero-based offset. Use nextOffset from the previous page.")] int offset = 0,
+        [Range(1, SdkLookup.MaxLimit), Description("Exact matches per page (1–10).")] int limit = 6)
+        => Invoke(() => workspace.InspectInputs(expectedSnapshot, SdkLookup.IsPackageInput,
+            (revision, paths, open) => lookup.Find(revision, paths, open, symbol, offset, limit)));
 
     [McpServerTool(Name = "resolve", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find definition identities by identity, display name or owning source reference. Returns all matching candidates; never silently chooses an ambiguous name.")]
@@ -47,8 +92,13 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
     [McpServerTool(Name = "learn", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Read versioned authoring and inspection guidance supplied by this host. Static guidance requires no workspace snapshot or exported bundle; it does not claim project-version compatibility.")]
-    public DevelopmentGuide Learn() => guide;
+    [Description("Look up a runnable typed relation for externally owned PostgreSQL tables, ReadTable mappings, joins and grouped sums with topic=external-postgres. Omit topic for host guidance. No snapshot required.")]
+    public DevelopmentGuide Learn(string? topic = null) => topic switch
+    {
+        null => guide,
+        DevelopmentMcpServer.ExternalPostgresTopic => DevelopmentMcpServer.ExternalPostgresGuide,
+        _ => throw new McpException($"Unknown learn topic '{topic}'. Available: {DevelopmentMcpServer.ExternalPostgresTopic}.")
+    };
 
     [McpServerTool(Name = "references", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find direct consumers of a definition identity in the expected snapshot. Expected is the authored exact reference; Available null means missing, and IsContentMatch verifies content; IsExactMatch also requires revision equality. Missing revisions are unknown, not stale. Review IncompleteDefinitions; this is not transitive impact or compatibility analysis.")]
@@ -71,7 +121,8 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
     {
         try { return operation(); }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException
-            or KeyNotFoundException or IOException or UnauthorizedAccessException or JsonException)
+            or KeyNotFoundException or IOException or UnauthorizedAccessException or JsonException
+            or InvalidDataException or BadImageFormatException or System.Xml.XmlException)
         {
             // Expected local development failures must retain their repair instructions over MCP.
             throw new McpException(error.Message);

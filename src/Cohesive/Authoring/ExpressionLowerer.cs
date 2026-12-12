@@ -333,7 +333,7 @@ public sealed class ExpressionLowerer
                     binding.Id,
                     binding.ClrType,
                     binding.MemberPathResolver,
-                    binding.UsesImportedMapping));
+                    binding.UsesImportedMapping) with { Input = binding });
         }
 
         return new(parameters, activeCurrentItem: null);
@@ -526,6 +526,10 @@ public sealed class ExpressionLowerer
         string sourceReference,
         string expressionPath)
     {
+        if (IsIntegerWidening(unary))
+            return Expr.Call(ExprFunctionNames.WidenInt64,
+                Translate(unary.Operand, scope, sourceReference, expressionPath + "/operand"));
+
         if (unary.NodeType == ExpressionType.ArrayLength)
         {
             throw Fail(
@@ -673,14 +677,25 @@ public sealed class ExpressionLowerer
                 suggestion: "Use a supported comparison, short-circuit Boolean operator, or arithmetic operator.")
         };
 
-        var left = Translate(binary.Left, scope, sourceReference, expressionPath + "/left");
+        // Decimal operator conversions remain specific to exact numeric comparisons.
+        Expression Operand(Expression value)
+        {
+            if (operation is not (BinaryOperator.Eq or BinaryOperator.Ne or BinaryOperator.Gt
+                or BinaryOperator.Ge or BinaryOperator.Lt or BinaryOperator.Le)
+                || value is not UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked } cast)
+                return value;
+            return cast.Type == typeof(decimal) && (cast.Operand.Type == typeof(int) || cast.Operand.Type == typeof(long))
+                && cast.Method?.DeclaringType == typeof(decimal) && cast.Method.Name == "op_Implicit"
+                ? cast.Operand : value;
+        }
+        var left = Translate(Operand(binary.Left), scope, sourceReference, expressionPath + "/left");
         var rightScope = binary.NodeType switch
         {
             ExpressionType.AndAlso => ApplyConditionFacts(binary.Left, whenTrue: true, scope),
             ExpressionType.OrElse => ApplyConditionFacts(binary.Left, whenTrue: false, scope),
             _ => scope
         };
-        var right = Translate(binary.Right, rightScope, sourceReference, expressionPath + "/right");
+        var right = Translate(Operand(binary.Right), rightScope, sourceReference, expressionPath + "/right");
         ValidateExactBinaryDomain(binary, expressionPath, sourceReference);
 
         return new BinaryExpr(
@@ -2395,8 +2410,24 @@ public sealed class ExpressionLowerer
         if (binary.NodeType is not (ExpressionType.Equal or ExpressionType.NotEqual))
             return false;
 
+        // A non-nullable value cannot participate in a row/member null guard.
+        // Leave numeric conversions to the exact comparison lowering below.
+        if (binary.Left.Type.IsValueType && Nullable.GetUnderlyingType(binary.Left.Type) is null)
+            return false;
+
         var left = StripExactConversions(binary.Left, sourceReference, expressionPath + "/left");
         var right = StripExactConversions(binary.Right, sourceReference, expressionPath + "/right");
+        var operand = left is ConstantExpression { Value: null } ? right
+            : right is ConstantExpression { Value: null } ? left : null;
+        if (operand is ParameterExpression row && scope.Parameters.TryGetValue(row, out var target)
+            && (binary.Method is null || IsCompilerGeneratedReferenceNullOperator(binary.Method, row.Type))
+            && target.Input?.RowPresenceWitness is { } witness)
+        {
+            var valueOrNull = Expr.Coalesce(Expr.Field(target.Binding, witness), Expr.Null());
+            expression = binary.NodeType == ExpressionType.Equal
+                ? Expr.Eq(valueOrNull, Expr.Null()) : Expr.Ne(valueOrNull, Expr.Null());
+            return true;
+        }
         var member = left is ConstantExpression { Value: null } ? right as MemberExpression
             : right is ConstantExpression { Value: null } ? left as MemberExpression
             : null;
@@ -2443,7 +2474,12 @@ public sealed class ExpressionLowerer
         while (current is UnaryExpression unary
                && unary.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked or ExpressionType.TypeAs)
         {
-            if (!IsExactErasableConversion(unary.Operand.Type, unary.Type))
+            if (IsIntegerWidening(unary))
+            {
+                if (unary.Type == typeof(long))
+                    break; // TranslateUnary preserves the distinct portable Int64 result.
+            }
+            else if (!IsExactErasableConversion(unary.Operand.Type, unary.Type))
             {
                 throw Fail(
                     ExpressionDiagnosticCodes.ConversionUnsupported,
@@ -2456,6 +2492,19 @@ public sealed class ExpressionLowerer
             current = unary.Operand;
         }
         return current;
+    }
+
+    // Byte and Int16 already map to portable Int32. Int64 requires a distinct result contract.
+    // Never erase lifted/user-defined casts or reinterpret a narrowing conversion as a range check.
+    static bool IsIntegerWidening(UnaryExpression cast)
+    {
+        if (cast.Method is not null || cast.NodeType is not (ExpressionType.Convert or ExpressionType.ConvertChecked))
+            return false;
+        var source = cast.Operand.Type;
+        var target = cast.Type;
+        return source == typeof(byte) && (target == typeof(short) || target == typeof(int) || target == typeof(long))
+            || source == typeof(short) && (target == typeof(int) || target == typeof(long))
+            || source == typeof(int) && target == typeof(long);
     }
 
     static bool IsExactErasableConversion(Type source, Type target)
@@ -3422,6 +3471,8 @@ public sealed class ExpressionLowerer
         ClrMemberPathResolver? MemberPathResolver,
         bool UsesImportedMapping)
     {
+        public ExpressionBinding? Input { get; init; }
+
         public static ParameterTarget ForBinding(
             ValueBindingId binding,
             Type rootType,

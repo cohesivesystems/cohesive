@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Cohesive.Model;
 using System.Collections.Immutable;
 using System.Reflection;
@@ -1928,6 +1929,32 @@ public sealed class ClrAuthoringShape<T> where T : notnull
     /// <exception cref="InvalidOperationException">A member has no inferred or overridden semantic path.</exception>
     public FieldPath ResolveMemberPath(IReadOnlyList<PropertyInfo> members) =>
         context.ResolveMemberPath(registration, members);
+
+    /// <summary>Resolves a scalar or anonymous composite key into ordered, distinct, required scalar fields.</summary>
+    public ImmutableArray<FieldPath> KeyFields<TKey>(Expression<Func<T, TKey>> selector)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        IEnumerable<Expression> parts = [selector.Body];
+        if (selector.Body is NewExpression tuple)
+        {
+            if (tuple.Members is null || tuple.Arguments.Count < 2)
+                throw new ArgumentException("Use an anonymous projection with at least two key components.", nameof(selector));
+            parts = tuple.Arguments;
+        }
+        var definition = Document.Graph.GetShape(Id.ShapeId);
+        var paths = ImmutableArray.CreateBuilder<FieldPath>();
+        foreach (var part in parts)
+        {
+            var path = FieldPath.Capture(Expression.Lambda<Func<T, object>>(
+                Expression.Convert(part, typeof(object)), selector.Parameters), ResolveMemberPath);
+            if (!path.TryGetDirectFieldName(out var name) || !definition.TryGetField(name, out var member)
+                || member.Presence != FieldPresence.Required || member.Nullability != FieldNullability.NonNullable
+                || member.Cardinality != FieldCardinality.Single || member.Type is not ScalarTypeRef || paths.Contains(path))
+                throw new ArgumentException($"Key component '{path}' must be a distinct required non-null scalar field.", nameof(selector));
+            paths.Add(path);
+        }
+        return paths.ToImmutable();
+    }
 
     internal FieldPath ResolveMemberPath(
         Type rootType,

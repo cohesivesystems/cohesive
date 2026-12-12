@@ -28,6 +28,11 @@ public sealed record WorkspaceResult<T>(
 /// <typeparam name="T">Page item contract.</typeparam>
 public sealed record WorkspacePage<T>(ImmutableArray<T> Items, int Total, int? NextOffset);
 
+/// <summary>Discovery page and counts over the same complete export, including projected members.</summary>
+/// <param name="Page">Requested page of subjects.</param>
+/// <param name="CountsByKind">Subject counts before pagination, keyed by canonical kind.</param>
+public sealed record WorkspaceInventory(WorkspacePage<WorkspaceSubject> Page, ImmutableDictionary<string, int> CountsByKind);
+
 /// <summary>Identity and attribution projected from an existing execution document.</summary>
 /// <param name="Id">Stable definition identity.</param>
 /// <param name="Kind">Existing execution kind.</param>

@@ -144,6 +144,21 @@ public sealed class RelationQueryInMemorySources
         return Bind(input, rows, DefaultIdentityField(input));
     }
 
+    /// <summary>Snapshots a direct read table using an integer or text key, or an ordered tuple of those types. Rejects duplicate keys.</summary>
+    public RelationQueryInMemorySources BindRows<T, TKey>(ClrAuthoringShape<T> shape, IEnumerable<T> rows,
+        Expression<Func<T, TKey>> key) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(shape);
+        ArgumentNullException.ThrowIfNull(rows);
+        var input = FindInput(shape.Id, root: false, nameof(shape));
+        if (input.Source is null) throw new ArgumentException("BindRows requires a direct table source.", nameof(shape));
+        var paths = shape.KeyFields(key);
+        var selector = System.Text.Json.JsonSerializer.Serialize(paths.Select(p => p.ToString()));
+        return Bind(input, rows, selector, shape, rowKey: value =>
+            RelationRowIdentity.EncodeIdentity([.. paths.Select(path =>
+                value.TryGetField(path, out var part) ? part : ObservationValue.Undefined)]));
+    }
+
     /// <summary>Indexes inverse children by the declared reference and a child ID unique within each owner.</summary>
     /// <typeparam name="T">Exact authored child row type.</typeparam>
     /// <param name="rows">Finite snapshot with a single nonempty string owner reference per row.</param>
@@ -165,7 +180,7 @@ public sealed class RelationQueryInMemorySources
     }
 
     RelationQueryInMemorySources Bind<T>(MemoryInput input, IEnumerable<T> rows, string field,
-        ClrAuthoringShape<T>? shape = null, bool ownerScoped = false) where T : notnull
+        ClrAuthoringShape<T>? shape = null, bool ownerScoped = false, Func<ObservationValue, string>? rowKey = null) where T : notnull
     {
         if (sources.ContainsKey(input.Id))
             throw new InvalidOperationException($"Source '{input.Node}' is already configured.");
@@ -179,10 +194,13 @@ public sealed class RelationQueryInMemorySources
                 throw new ArgumentException($"Source '{input.Node}' exceeds its row limit of {maximumRows}.", nameof(rows));
             ArgumentNullException.ThrowIfNull(row);
             var value = (admit is null ? Observation.Create(graphShape, ObservationValue.FromObject(row)) : admit(row)).Value;
-            if (!value.TryGetProperty(field, out var key) || key.Kind != ObservationValueKind.String
+            string id;
+            if (rowKey is not null)
+                id = rowKey(value);
+            else if (!value.TryGetProperty(field, out var key) || key.Kind != ObservationValueKind.String
                 || string.IsNullOrWhiteSpace(key.String))
                 throw new ArgumentException($"Source '{input.Node}' requires unique, nonempty string identities.", nameof(rows));
-            var id = key.String;
+            else id = key.String;
             if (input.Traversal is { Input.Direction: RelationshipTraversalDirection.Inverse } inverse)
             {
                 if (!value.TryGetField(inverse.Definition.SourceReference, out var owner)
@@ -200,7 +218,9 @@ public sealed class RelationQueryInMemorySources
         if (ownerScoped)
             ownerScopedInputs.Add(input.Id);
         var source = DeclareSource(input.Id);
-        if (ownerScoped)
+        if (rowKey is not null)
+            placement.Place(input.Source!, source, shape!).FieldsBySemanticPath().Identity(field);
+        else if (ownerScoped)
             placement.Place(input.Traversal!, source).FieldsBySemanticPath().Identity("$owner-child/" + field);
         else if (input.Source is { } set)
             ConfigurePlacement(shape is null ? placement.Place(set, source) : placement.Place(set, source, shape), field);

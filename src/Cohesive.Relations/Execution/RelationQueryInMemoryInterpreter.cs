@@ -1456,6 +1456,18 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                             && assignment.ValueSite is null
                                 ? ObservationValue.FromInt64(rowCount)
                                 : evaluator.Aggregate(assignment.Definition.Operation, values);
+                    // Check each integer aggregate before a later filter or grouping consumes it.
+                    if (!assignmentUnavailable && assignment.Definition.Operation == AggregateOperator.Sum
+                        && shapeResolver.TryGetFieldContract(node.ResultShape, assignment.Definition.Target, out var target)
+                        && target.GetEffectiveType() is ScalarTypeRef { Kind: ScalarTypeKind.Int32 or ScalarTypeKind.Int64 } scalar)
+                    {
+                        var total = RelationQueryValueSemantics.RequireDecimal(aggregate, ExprFunctionNames.Sum);
+                        if (total is < long.MinValue or > long.MaxValue
+                            || (scalar.Kind == ScalarTypeKind.Int32 && total is < int.MinValue or > int.MaxValue))
+                            throw Failure(RelationRuntimeDiagnosticCodes.ExecutionExpressionFailure,
+                                $"Sum exceeds the {scalar.Kind} result range.", node.Id);
+                        aggregate = ObservationValue.FromInt64((long)total);
+                    }
                     output = RelationQueryObjectValues.Set(
                         output,
                         assignment.Definition.Target,

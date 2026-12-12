@@ -80,6 +80,15 @@ public sealed class SemanticWorkspace
     public WorkspaceResult<WorkspacePage<WorkspaceSubject>> Describe(int offset = 0, int limit = 20, string? expectedSnapshot = null)
         => Read(expectedSnapshot, snapshot => Page(snapshot.Documents.Select(Subject), offset, limit));
 
+    /// <summary>Reads a page and whole-snapshot subject counts in one freshness check.</summary>
+    /// <param name="offset">Zero-based page offset.</param>
+    /// <param name="limit">Page size from 1 through 100.</param>
+    /// <returns>Counts and page over the same revision as the returned snapshot ID.</returns>
+    public WorkspaceResult<WorkspaceInventory> DescribeInventory(int offset = 0, int limit = 20)
+        => Read(null, snapshot => new WorkspaceInventory(
+            Page(snapshot.Documents.Select(Subject), offset, limit),
+            snapshot.Documents.CountBy(d => d.Kind, StringComparer.Ordinal).ToImmutableDictionary(StringComparer.Ordinal)));
+
     /// <summary>Finds all identity, display-name, or source-reference matches without selecting an ambiguous winner.</summary>
     /// <param name="query">Nonempty case-insensitive substring.</param>
     /// <param name="expectedSnapshot">Snapshot returned by workspace discovery.</param>
@@ -292,6 +301,33 @@ public sealed class SemanticWorkspace
             if (old is null && proposed is null) throw new KeyNotFoundException("Neither snapshot contains document: " + id);
             return interpret(old, proposed);
         });
+    }
+
+    // Host projections run under the same snapshot lock and freshness checks as inspection.
+    // Permit only declared bytes verified against their export digest, including on the first read.
+    internal WorkspaceResult<T> InspectInputs<T>(string? expectedSnapshot, Func<string, bool> include,
+        Func<string, IEnumerable<string>, Func<string, byte[]>, T> inspect)
+    {
+        var result = Read(expectedSnapshot, snapshot =>
+        {
+            var inputs = snapshot.Bundle.Inputs.Where(pair => include(pair.Key))
+                .ToImmutableSortedDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+            byte[] Open(string path)
+            {
+                if (!inputs.TryGetValue(path, out var expected))
+                    throw new InvalidOperationException("Undeclared input.");
+                var bytes = SemanticWorkspaceExport.ReadBounded(SemanticWorkspaceExport.ResolvePath(root, path));
+                if (SemanticWorkspaceExport.Digest(bytes) != expected)
+                    throw new InvalidOperationException("Declared input changed. Re-export and retry.");
+                return bytes;
+            }
+            var revision = SemanticWorkspaceExport.InputRevision(snapshot.Bundle.ProducerVersion, inputs);
+            return inspect(revision, inputs.Keys, Open);
+        });
+        // Read reports drift on either side of inspection, including when the caller reused a cached index.
+        if (result.ChangedInputs.Any(include))
+            throw new InvalidOperationException("Declared input changed. Re-export and retry.");
+        return result;
     }
 
     WorkspaceResult<T> Read<T>(string? expectedSnapshot, Func<Snapshot, T> operation)

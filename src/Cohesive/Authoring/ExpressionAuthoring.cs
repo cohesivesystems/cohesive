@@ -27,6 +27,7 @@ public abstract class ExpressionBinding
 
     internal object Owner { get; }
     internal abstract Type ClrType { get; }
+    internal virtual FieldPath? RowPresenceWitness => null;
     internal ClrMemberPathResolver? MemberPathResolver { get; }
     internal Func<Type, TypeRef>? TypeResolver { get; }
     internal bool UsesImportedMapping { get; }
