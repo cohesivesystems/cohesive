@@ -114,6 +114,10 @@ public sealed record PostgresRelationQueryColumnOptions
     public PostgresRelationQueryTemporalDomainEvidence? TemporalDomain { get; }
 
     internal bool HasOrderingOverride { get; }
+
+    internal PostgresRelationQueryColumnOptions WithTextDefault(PostgresRelationQueryTextSemantics semantics) =>
+        TextSemantics is not null ? this : new(ScalarType, MissingValueEncoding, NullValueEncoding,
+            semantics, HasOrderingOverride ? Ordering : null, NumericDomain, DecimalAggregates, TemporalDomain);
 }
 
 /// <summary>Scoped PostgreSQL binding-authoring values applied between adapter conventions and local declarations.</summary>
