@@ -510,6 +510,9 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var example = tools.Learn("external-postgres");
         Assert.Contains("db.ReadTable<Reading>", example.Content);
         Assert.Contains("CREATE TABLE reading", example.Content);
+        Assert.Contains("PRIMARY KEY (site, channel)", example.Content);
+        Assert.Contains("Identity(r => new { r.Site, r.Channel })", example.Content);
+        Assert.Contains("rule == null ? -1m : rule.Maximum", example.Content);
         Assert.Contains("external-postgres", Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("typo")).Message);
         Assert.Equal(9, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
         Export();
