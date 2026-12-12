@@ -44,6 +44,9 @@ return 0;
 
 internal static class OrdersWorkspace
 {
+    // The workspace tool adds guidance to the semantic page. Keep the client envelope strict.
+    internal sealed record Discovery(JsonElement[] AuthoringCapabilities, WorkspaceSubject[] Items, int Total, int? NextOffset);
+
     internal const string Project = "eng/examples/aspire-first/Development";
     internal const string DomainSource = "eng/examples/aspire-first/Orders.Model/FulfillmentDomain.cs";
     internal const string Bundle = "tmp/orders-development.json";
