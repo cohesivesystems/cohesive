@@ -514,7 +514,7 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Contains("Identity(r => new { r.Site, r.Channel })", example.Content);
         Assert.Contains("rule == null ? -1m : rule.Maximum", example.Content);
         Assert.Contains("external-postgres", Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("typo")).Message);
-        Assert.Equal(9, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
+        Assert.Equal(10, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
         Export();
         var result = tools.Check(workspace.Describe().SnapshotId).Result.Items[0];
         Assert.False(result.GetProperty("isValid").GetBoolean());
@@ -564,7 +564,7 @@ public sealed class SemanticWorkspaceTests : IDisposable
                 Path.Combine(basePath, "Cohesive.Adapters.Mcp.Development.dll"), root, Bundle]
         }), cancellationToken: timeout.Token);
         var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
-        Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "references", "resolve", "workspace"], tools.Select(t => t.Name).Order());
+        Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "references", "resolve", "workspace"], tools.Select(t => t.Name).Order());
         Assert.Contains(Cohesive.Api.ApiContractCompatibility.Policy, tools.Single(tool => tool.Name == "compatibility").Description);
         var example = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = "external-postgres" }, cancellationToken: timeout.Token);
         Assert.False(example.IsError ?? false);

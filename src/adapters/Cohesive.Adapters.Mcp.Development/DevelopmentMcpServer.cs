@@ -82,7 +82,7 @@ public static class DevelopmentMcpServer
             ServerInstructions = "Use learn for host guidance and runnable authoring examples without a snapshot. Call workspace for exported semantics and retain snapshotId. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
             ToolCollection =
             [
-                McpServerTool.Create(tools.Workspace), McpServerTool.Create(tools.Resolve),
+                McpServerTool.Create(tools.Workspace), McpServerTool.Create(tools.Lookup), McpServerTool.Create(tools.Resolve),
                 McpServerTool.Create(tools.Inspect), McpServerTool.Create(tools.Check),
                 McpServerTool.Create(tools.Compare), McpServerTool.Create(tools.Learn), McpServerTool.Create(tools.References), McpServerTool.Create(tools.Impact), McpServerTool.Create(tools.Compatibility)
             ]

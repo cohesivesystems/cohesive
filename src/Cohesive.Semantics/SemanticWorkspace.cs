@@ -303,6 +303,25 @@ public sealed class SemanticWorkspace
         });
     }
 
+    // Host projections run under the same snapshot lock and freshness checks as inspection.
+    // Permit only declared bytes verified against their export digest, including on the first read.
+    internal WorkspaceResult<T> InspectInputs<T>(string? expectedSnapshot,
+        Func<string, IEnumerable<string>, Func<string, byte[]>, T> inspect) =>
+        Read(expectedSnapshot, snapshot =>
+        {
+            var inputs = snapshot.Bundle.Inputs;
+            byte[] Open(string path)
+            {
+                if (!inputs.TryGetValue(path, out var expected))
+                    throw new InvalidOperationException("Undeclared input.");
+                var bytes = SemanticWorkspaceExport.ReadBounded(SemanticWorkspaceExport.ResolvePath(root, path));
+                if (SemanticWorkspaceExport.Digest(bytes) != expected)
+                    throw new InvalidOperationException("Declared input changed. Re-export and retry.");
+                return bytes;
+            }
+            return inspect(snapshot.InputRevision, inputs.Keys, Open);
+        });
+
     WorkspaceResult<T> Read<T>(string? expectedSnapshot, Func<Snapshot, T> operation)
     {
         lock (gate)

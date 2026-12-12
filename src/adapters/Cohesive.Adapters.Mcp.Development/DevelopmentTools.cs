@@ -47,6 +47,20 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
             inventory.ChangedInputs, inventory.Limitations, WorkspaceDiscovery.From(inventory.Result));
     }
 
+    readonly SdkLookup lookup = new();
+
+    [McpServerTool(Name = "lookup", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Look up public C# signatures and summaries in the workspace's locked Cohesive packages. Use a type, method, or Type.Method (e.g. PostgresPersistenceBindings.ReadTables, Identity, GroupBy). Returns package versions. No application code executes.")]
+    public WorkspaceResult<SdkSearch> Lookup(string symbol, string? expectedSnapshot = null, int offset = 0, int limit = 6)
+        => Invoke(() =>
+        {
+            var result = workspace.InspectInputs(expectedSnapshot, (revision, paths, open) =>
+                lookup.Find(revision, paths, open, symbol, offset, limit));
+            if (!result.ChangedInputs.IsEmpty)
+                throw new InvalidOperationException("Workspace inputs changed. Re-export before SDK lookup.");
+            return result;
+        });
+
     [McpServerTool(Name = "resolve", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find definition identities by identity, display name or owning source reference. Returns all matching candidates; never silently chooses an ambiguous name.")]
     public WorkspaceResult<WorkspacePage<WorkspaceSubject>> Resolve(string query, string expectedSnapshot, int offset = 0, int limit = 20)
@@ -108,7 +122,8 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
     {
         try { return operation(); }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException
-            or KeyNotFoundException or IOException or UnauthorizedAccessException or JsonException)
+            or KeyNotFoundException or IOException or UnauthorizedAccessException or JsonException
+            or InvalidDataException or BadImageFormatException or System.Xml.XmlException)
         {
             // Expected local development failures must retain their repair instructions over MCP.
             throw new McpException(error.Message);

@@ -11,6 +11,17 @@ with a `learnTopic`, call `learn` with that `topic` to open its runnable example
 describes the server's catalog. Check the project's package references and versions before use.
 The index does not establish installation or target support and does not affect snapshot identity.
 
+Use `lookup(symbol: "PostgresPersistenceBindings.ReadTables")` to check a method against
+the SDK version in this export. A type name also lists its public members. Exact names are
+case-sensitive. Pages include package versions, namespaces and available XML summaries.
+Only top-level public types in declared Cohesive packages with matching NuGet locks and
+`lib/net10.0/<package>.dll` are indexed. An empty page says nothing about unindexed packages.
+Declare `packages.lock.json` and the corresponding local `.nupkg` files as export inputs.
+The server verifies export and NuGet hashes, uses Roslyn metadata without executing assemblies,
+and neither downloads packages nor reads the global NuGet cache. Re-export stale inputs.
+Conflicting locks for the same package require separate exports. The current input revision
+is cached per server, with a 64 MiB decoded asset limit and a 16 MiB per-asset limit.
+
 For a real application workflow with client configuration and an isolated source-change exercise, see
 [Orders development onboarding](../../../eng/examples/aspire-first/Development/README.md).
 
@@ -55,7 +66,7 @@ Launch the compiled DLL directly so build output cannot contaminate stdio. The s
 to stdout. Usage errors go to stderr. The project is configured to pack as a .NET tool named `cohesive-mcp`; this quickstart uses a source build and does not assume a published tool version.
 The repository root and export location are selected by the launching host, not by tool calls.
 
-After connecting, confirm that `tools/list` exposes the nine tools below. In a client, ask:
+After connecting, confirm that `tools/list` exposes the ten tools below. In a client, ask:
 
 > Use the Cohesive tools to inspect `orders/cancel`. Explain its rule and owning source, then describe how
 > you would validate a change. Do not edit the exported JSON.
@@ -100,6 +111,7 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 
 | Tool | Required arguments | Result / use |
 | --- | --- | --- |
+| `lookup` | symbol | Public SDK signatures and summaries for a type, method, or Type.Method. Optional expectedSnapshot, offset and limit (1–10). |
 | `learn` | none | Versioned host guidance; no bundle required. |
 | `workspace` | none | Scope, current snapshot, declared-input freshness and subjects. |
 | `resolve` | `query`, `expectedSnapshot` | Matching identities; resolve ambiguity before inspecting. |
