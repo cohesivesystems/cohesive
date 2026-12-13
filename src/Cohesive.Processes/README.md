@@ -136,6 +136,47 @@ ambient service survives into the persisted definition.
 - Cancellation finalization, compensation requirements, retries, and recovery policy.
 - Static validation, capability realization, simulation, reference execution, and durable-runtime interpretation.
 
+## Compensate committed requests
+
+Use a sequential saga when earlier providers can commit before a later provider refuses work.
+For example, a carrier refuses to book a shipment after the warehouse reserves inventory and
+the bank authorizes payment. Revoke the authorization first, then release the reservation.
+
+```csharp
+var shipping = new SequentialSaga<OrderRequest>(metadata, bindings)
+    .Then(new("reserve"), reserve, release)
+    .Then(new("authorize"), authorize, revoke)
+    .CompleteWith(new("book"), book);
+```
+
+Supply `ProcessRecoveryPolicy.ContinueAttempt` without a fixed entry or atomic isolation.
+Each forward protocol takes the original input. Its single result must attest a committed effect.
+The corresponding correction takes that result as its entire input, so include every key it needs.
+Each typed failure must mean the provider definitively refused the request without committing it.
+A timeout, lost response or unknown commit must stay ambiguous until reconciled.
+
+Build the durable binding catalog with each protocol's `BindDurably` and use the same bindings
+for execution. Supply idempotency evidence, reconciliation and an unresolved-outcome policy.
+Providers must actually honor the keys and retention window. Process history cannot enforce this.
+
+| Evidence | Process outcome |
+|---|---|
+| Booking succeeds | Returns `Completed` |
+| Reservation refused | Fails with `Rejected` |
+| Later refusal, all earlier corrections confirmed | Fails with `Compensated` |
+| Correction refused | Fails with `InterventionRequired` before releasing earlier dependencies |
+| Ambiguous effect | Blocks for reconciliation or escalation without assuming success or refusal |
+
+The generated Process uses ordinary Request nodes. The result edge binds a receipt per occurrence.
+Each refusal edge points to its most recent committed predecessor. Trace the named forward nodes,
+their `/compensate/node` requests and the terminal edge in the existing Process trace.
+A physically failed orchestration alone cannot identify which recovery outcome occurred.
+
+This authoring surface supports one sequential scope and a definitive refusal trigger.
+Cancellation, nested ownership and parallel dependency ordering need separate policies.
+Corrections are observable operations and provide no global atomicity or isolation.
+See the [executable shipping fixture](../Cohesive.Tests/ExecutionKernel/SequentialSagaTests.cs).
+
 ## Identity and durability
 
 Conventions are appropriate for local structural nodes. Explicit occurrence identities remain available when an
