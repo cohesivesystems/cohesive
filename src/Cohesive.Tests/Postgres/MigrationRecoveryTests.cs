@@ -101,10 +101,12 @@ public sealed class MigrationRecoveryTests(ITestOutputHelper output)
                     yield return await native.ReadAsync(cut, roots);
                 }
             }
+            using var resumed = interrupt ? MigrationCosmosFactAttribute.Client() : null;
             if (interrupt)
             {
                 await Assert.ThrowsAsync<IOException>(() => run.TransferAsync(Pages(), Write, Save));
                 Assert.Equal(100, saved!.Roots);
+                target = await CosmosMigrationGeneration.OpenAsync(resumed!.GetDatabase(db.Id), fixture.Mapping, saved.Run.Generation);
                 await Assert.ThrowsAsync<InvalidOperationException>(() =>
                     (run with { Cut = "different" }).TransferAsync(Pages(), Write, Save, saved));
             }
@@ -152,7 +154,11 @@ public sealed class MigrationRecoveryTests(ITestOutputHelper output)
                 return MigrationReference.Evaluate(fixture.Mapping, roots, fixture.Related);
             }
         }
-        finally { await db.DeleteAsync(); }
+        finally
+        {
+            try { await db.DeleteAsync(); }
+            catch (Exception error) { output.WriteLine($"Cleanup failed for {db.Id}: {error.Message}"); }
+        }
     }
 
     static void RecordPeak(ref long peak, long sample)
