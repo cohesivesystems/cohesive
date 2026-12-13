@@ -295,6 +295,7 @@ export interface RequestProcessNode {
   contract: RequestContractReference;
   payload: Expr;
   settledResult?: ProcessOutputBinding | null;
+  compensation?: ProcessCompensationSite | null;
   outcomes: ProcessRequestOutcomeBranch[];
 }
 
@@ -732,6 +733,13 @@ export interface RequestContractReference {
   definition: ExecutionDefinitionReference;
 }
 
+export interface ProcessCompensationSite {
+  scope: ExecutionNodeId;
+  nestedScope?: string | null;
+  corrects?: ExecutionNodeId | null;
+  trigger: ProcessCompensationTrigger;
+}
+
 export interface ProcessRequestOutcomeBranch {
   id: ExecutionNodeId;
   outcome: RequestTerminalOutcomeId;
@@ -1078,6 +1086,24 @@ export const processReadProgresses = {
 export const processReadProgressLabels: Record<ProcessReadProgress, string> = {
   ActivationLocal: 'ActivationLocal',
   Durable: 'Durable',
+};
+
+export type ProcessCompensationTrigger = 'None' | 'Refusal' | 'Failure' | 'Explicit' | 'Cancellation';
+
+export const processCompensationTriggers = {
+  none: 'None',
+  refusal: 'Refusal',
+  failure: 'Failure',
+  explicit: 'Explicit',
+  cancellation: 'Cancellation',
+} as const satisfies Record<string, ProcessCompensationTrigger>;
+
+export const processCompensationTriggerLabels: Record<ProcessCompensationTrigger, string> = {
+  None: 'None',
+  Refusal: 'Refusal',
+  Failure: 'Failure',
+  Explicit: 'Explicit',
+  Cancellation: 'Cancellation',
 };
 
 export type RequestTerminalOutcomeId = string;

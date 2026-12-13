@@ -89,12 +89,13 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
 
     /// <summary>Bind the relation and projected document identity to the configured providers.</summary>
     public PostgresRootedView<TRoot, TDocument> Open<TDocument>(string name, RootedRelation<TDocument> relation,
-        Func<TDocument, string> documentId, NpgsqlDataSource? operatorDataSource = null) where TDocument : class
+        Func<TDocument, string> documentId, NpgsqlDataSource? operatorDataSource = null,
+        string? storageSchema = null) where TDocument : class
     {
         if (built) throw new InvalidOperationException("The view is already bound.");
         var reader = RecordReader<TRoot>.Create();
         var view = new PostgresRootedView<TRoot, TDocument>(sql, name, relation, sources, table, key,
-            reader.Map, documentId, limits, schema, operatorDataSource: operatorDataSource);
+            reader.Map, documentId, limits, schema, storageSchema, operatorDataSource: operatorDataSource);
         built = true;
         return view;
     }

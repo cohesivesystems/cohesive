@@ -49,6 +49,89 @@ public sealed partial class PostgresRepositoryConformanceTests
         Assert.Equal(["x", "y"], alternate.ChangeKeys(before, after));
     }
 
+    [Fact]
+    public void RootedViewDependencyFingerprintSeparatesRoutesAndRootKeysFromProjectionChanges()
+    {
+        using var sql = new NpgsqlConnection();
+        PostgresRootedView<Load, Route> Bind(RootedRelation<Route> relation, string key = "id") =>
+            new(sql, "routes", relation, new RootedPageSources(), "loads", key, row => new(row.GetString(0)),
+                route => route.Id, new(1, 3, 5));
+
+        var baseline = Bind(Routes(false));
+        var projection = Bind(Routes(true));
+        Assert.NotEqual(baseline.Revision, projection.Revision);
+        Assert.Equal(baseline.DependencyFingerprint, projection.DependencyFingerprint);
+        Assert.NotEqual(baseline.DependencyFingerprint, Bind(Routes(false, byCode: true)).DependencyFingerprint);
+        Assert.NotEqual(baseline.DependencyFingerprint, Bind(Routes(false), key: "alternate_id").DependencyFingerprint);
+    }
+
+    [PostgresFact]
+    public async Task RootedViewRefreshParticipatesInCallerRollbackAndCommit()
+    {
+        var schema = "rooted_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        var original = new Stop("1", "a", "Dock", "D");
+        var current = original;
+        var sources = new RootedPageSources().Bind<Stop>((keys, _) =>
+            Task.FromResult(keys.Contains(current.LoadId) ? new[] { current } : Array.Empty<Stop>()));
+        var view = new PostgresRootedView<Load, Route>(sql, "routes", Routes(false), sources,
+            "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), schema);
+        await using var setup = new NpgsqlCommand($"""
+            create schema {schema};
+            create table {schema}.loads(id text collate "C" primary key);
+            insert into {schema}.loads values ('a');
+            """, sql);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            await view.InitializeAsync();
+            await view.BackfillAsync();
+            current = original with { Name = "Renamed" };
+            await using (var tx = await sql.BeginTransactionAsync())
+            {
+                Assert.Equal(1, await view.ApplyInTransactionAsync(tx, original, current));
+                Assert.Equal("Renamed", await Label());
+                await tx.RollbackAsync();
+            }
+            Assert.Equal("Dock", await Label());
+            await using (var tx = await sql.BeginTransactionAsync())
+            {
+                Assert.Equal(1, await view.ApplyInTransactionAsync(tx, original, current));
+                await tx.CommitAsync();
+            }
+            Assert.Equal("Renamed", await Label());
+        }
+        finally
+        {
+            await using var cleanup = new NpgsqlCommand($"drop schema {schema} cascade", sql);
+            await cleanup.ExecuteNonQueryAsync();
+        }
+
+        async Task<string> Label() => Assert.Single((await view.GetAsync("a"))!.Stops).Label;
+    }
+
+    [PostgresFact]
+    public async Task RootedViewRejectsForeignOrSnapshotTransactionsBeforeReading()
+    {
+        var connectionString = Environment.GetEnvironmentVariable(ConnectionVariable);
+        await using var sql = new NpgsqlConnection(connectionString);
+        await using var other = new NpgsqlConnection(connectionString);
+        await sql.OpenAsync();
+        await other.OpenAsync();
+        var view = new PostgresRootedView<Load, Route>(sql, "routes", Routes(false), new RootedPageSources(),
+            "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5));
+        await using var foreign = await other.BeginTransactionAsync();
+        await using var snapshot = await sql.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+        foreach (var tx in new[] { foreign, snapshot })
+        {
+            var error = await Assert.ThrowsAsync<ArgumentException>(() =>
+                view.ApplyInTransactionAsync(tx, null, new Load("a")));
+            Assert.Equal("transaction", error.ParamName);
+            await tx.RollbackAsync();
+        }
+    }
+
     [PostgresFact]
     public async Task RootedViewPublishesOnlyCompleteRevisionsAndResumesAfterRollback()
     {

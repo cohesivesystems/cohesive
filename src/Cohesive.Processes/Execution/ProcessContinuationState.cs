@@ -656,6 +656,11 @@ public sealed record ProcessWaitState
 
     /// <summary>Logical Request emission discharged by this wait, when <see cref="Kind"/> is Request.</summary>
     public EmissionId? ObligationEmission { get; internal init; }
+
+    /// <summary>True for a correction issued after cancellation was accepted. Preserves causality
+    /// when the same partial sweep can be entered on refusal or cancellation.</summary>
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IssuedDuringCancellation { get; internal init; }
 }
 
 /// <summary>Disposition assigned to one presented Process input.</summary>

@@ -118,6 +118,10 @@ public sealed class ParallelCompensationTests
             }
             Assert.Equal("reserve(order) authorize(stock) hold(stock) " + suffix, string.Join(" ", calls));
             Assert.Equal(ObservationValue.FromString(expected), step.State.Terminal.Detail?.Value?.Value);
+            var evidence = plan.InspectCompensation(step.State);
+            Assert.Equal(scenario == Scenario.UndoRefused, evidence.RequiresIntervention);
+            Assert.Equal(ids.Order(), evidence.Effects.SelectMany(e => e.Correction == null
+                ? new[] { e.Forward.Emission.Value } : [e.Forward.Emission.Value, e.Correction.Emission.Value]).Order());
             Assert.Equal(ids.Count, ids.Distinct().Count());
             return ids.ToArray();
         }
@@ -233,11 +237,16 @@ public sealed class ParallelCompensationTests
         var client = worker.Services.GetRequiredService<DurableTaskClient>();
         var start = Start(plan, "order", $"parallel/{Guid.NewGuid():N}");
         var scheduled = await client.ScheduleCohesiveProcessAsync(start, timeout.Token);
+        var repository = new DurableTaskProcessExecutionRepository(client);
+        var context = OperationContext.Create();
         if (cancel)
         {
             try
             {
                 await provider.BothStarted.WaitAsync(timeout.Token);
+                var active = await repository.GetCompensationAsync(context, scheduled.InstanceId, plan);
+                Assert.Equal(ProcessExecutionTraceReadState.InProgress, active.State);
+                Assert.Null(active.Evidence);
                 var waiting = await WaitForActiveWait(client, scheduled.InstanceId, ProcessWaitKind.Request, timeout.Token);
                 var command = new CancelProcessCommand(ProcessControlCommand.CurrentSchemaVersion,
                     ControlContext(start, "cancel-shipping", DateTimeOffset.UtcNow), Expectation(waiting), new("customer.cancel"));
@@ -252,12 +261,19 @@ public sealed class ParallelCompensationTests
         }
         var completed = await client.WaitForInstanceCompletionAsync(scheduled.InstanceId,
             getInputsAndOutputs: true, timeout.Token);
+        var retained = await repository.GetCompensationAsync(context, scheduled.InstanceId, plan);
         await worker.StopAsync(timeout.Token);
+        Assert.Equal(ProcessExecutionTraceReadState.Available, retained.State);
+        Assert.NotNull(retained.Evidence);
         if (cancel)
         {
             Assert.Equal(OrchestrationRuntimeStatus.Completed, completed.RuntimeStatus);
             var result = Assert.IsType<DurableTaskSequentialProcessResult>(completed.ReadOutputAs<DurableTaskSequentialProcessResult>());
             Assert.Equal(ProcessControlMode.Cancelled, result.Control.Mode);
+            var evidence = result.InspectCompensation(plan);
+            Assert.Equal(evidence.Effects.ToArray(), retained.Evidence.Effects.ToArray());
+            ProcessCompensationInspectionTests.CheckCancelledCheckout(evidence, durable: true);
+            Assert.Equal(1, ProcessCompensationInspectionTests.Effect(evidence, "authorize").Correction!.Reconciliations);
             var calls = provider.Calls.ToArray();
             Assert.Equal("reserve(order)", calls[0]);
             Assert.Equal(["authorize(stock)", "hold(stock)"], calls[1..3].Order());
@@ -270,6 +286,11 @@ public sealed class ParallelCompensationTests
         Assert.Equal(OrchestrationRuntimeStatus.Failed, completed.RuntimeStatus);
         Assert.Contains(nameof(DurableTaskProcessFailedException), completed.FailureDetails?.ErrorType);
         CheckRecovery(provider, Scenario.LostUndo);
+        Assert.Equal(ExecutionTerminalOutcomeKind.Failed, retained.Evidence.Terminal);
+        Assert.Equal(ProcessReceiptStatus.Refused, ProcessCompensationInspectionTests.Effect(retained.Evidence, "book").Forward.Status);
+        Assert.Equal(3, retained.Evidence.Effects.Count(e => e.Status == ProcessCorrectionStatus.Compensated
+            && e.Trigger == ProcessCompensationTrigger.Refusal));
+        Assert.Equal(1, ProcessCompensationInspectionTests.Effect(retained.Evidence, "authorize").Correction!.Reconciliations);
     }
 
     [Theory]
@@ -305,6 +326,35 @@ public sealed class ParallelCompensationTests
             var final = result.Snapshot!.Checkpoint;
             var calls = provider.Calls.ToArray();
             Assert.Equal(expected, final.Control.Mode);
+            var evidence = final.InspectCompensation(plan);
+            var foreign = ProcessReferenceInterpreter.Create(plan, Start(plan, "other-order", "other-instance").Receipt);
+            Assert.Throws<ArgumentException>(() => plan.InspectCompensation(foreign, final.DurableOperations));
+            var hold = ProcessCompensationInspectionTests.Effect(evidence, "hold");
+            var payment = ProcessCompensationInspectionTests.Effect(evidence, "authorize");
+            Assert.Equal(scenario is Scenario.UndoRefused or Scenario.AmbiguousSibling, evidence.RequiresIntervention);
+            if (scenario is Scenario.LostUndo or Scenario.Success)
+            {
+                ProcessCompensationInspectionTests.CheckCancelledCheckout(evidence, durable: true);
+                Assert.Equal(scenario == Scenario.LostUndo ? 1 : 0, payment.Correction!.Reconciliations);
+            }
+            if (scenario == Scenario.AmbiguousSibling)
+            {
+                Assert.Equal(ProcessReceiptStatus.Unresolved, hold.Forward.Status);
+                Assert.All(evidence.Effects, e => Assert.Null(e.Correction));
+            }
+            if (scenario == Scenario.LostSibling)
+            {
+                Assert.Equal(ProcessReceiptStatus.Refused, payment.Forward.Status);
+                Assert.Null(payment.Correction);
+                Assert.Equal(1, hold.Forward.Reconciliations);
+                Assert.Equal(ProcessCompensationTrigger.Cancellation, hold.Trigger);
+                Assert.Equal(ProcessCorrectionStatus.Compensated, hold.Status);
+            }
+            if (scenario == Scenario.UndoRefused)
+            {
+                Assert.Equal(ProcessCorrectionStatus.InterventionRequired, payment.Status);
+                Assert.Null(ProcessCompensationInspectionTests.Effect(evidence, "reserve").Correction);
+            }
             Assert.Equal("reserve(order)", calls[0]);
             if (scenario is Scenario.LostSibling or Scenario.AmbiguousSibling)
             {

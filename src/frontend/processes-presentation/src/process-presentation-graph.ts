@@ -49,6 +49,7 @@ export type ProcessPresentationElementCategory =
   | 'unresolved-node'
 
 export type ProcessPresentationEdgeKind =
+  | 'compensation'
   | 'contains'
   | 'control'
   | 'definition-reference'
@@ -493,6 +494,11 @@ const processNodeDispositions: ProcessNodeDispositionLedger = {
     project(node, owner, path, context) {
       addContractReference(owner, 'request-contract', node.contract, [...path, 'contract'], context)
       projectRequestOutcomes(owner, node.outcomes, [...path, 'outcomes'], context)
+      const effect = isRecord(node.compensation) && readString(node.compensation.corrects)
+      if (effect) {
+        addDerivedEdge(owner, processPresentationElementId('process-node', effect), 'compensation',
+          'corrects', [...path, 'compensation', 'corrects'], context)
+      }
     },
   },
   emitEvent: {

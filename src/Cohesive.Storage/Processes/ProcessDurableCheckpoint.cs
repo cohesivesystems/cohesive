@@ -581,6 +581,10 @@ public sealed class ProcessDurableCheckpoint
     /// <summary>Complete canonical Process continuation.</summary>
     public ProcessContinuationState Continuation { get; }
 
+    /// <summary>Inspect scoped receipts using this checkpoint's own continuation and operation ledger.</summary>
+    public ProcessCompensationEvidence InspectCompensation(CompiledProcessPlan plan) =>
+        plan.InspectCompensation(Continuation, DurableOperations);
+
     /// <summary>Complete canonical lifecycle-control state.</summary>
     public ProcessControlState Control { get; }
 

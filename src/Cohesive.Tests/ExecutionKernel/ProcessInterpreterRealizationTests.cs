@@ -239,6 +239,27 @@ public sealed class ProcessInterpreterRealizationTests
         Assert.Equal(ProcessInterpreterRealizationDiagnosticCodes.RequirementMissing, missing.Code);
     }
 
+    [Theory]
+    [InlineData("receiptCancellation")]
+    [InlineData("durableRequestRecovery")]
+    [InlineData("externalEffectDelivery")]
+    public void FulfillmentRequiresRecoveryGuaranteesAtAdmission(string guarantee)
+    {
+        var (plan, _) = ProcessCancellationCompensationTests.CancellableShippingPlan();
+        var key = ProcessInterpreterRequirementKey.ForGuarantee(guarantee);
+        var inventory = ProcessInterpreterRequirementCollector.Collect(plan);
+        var profile = Profile(inventory, r => r.Key == key ? null : Native(r.Key));
+        var report = ProcessInterpreterRealizationCompiler.Compile(plan, profile);
+        Assert.Equal(ProcessInterpreterRealizationStatus.NotRealizable, report.Status);
+        var missing = Assert.Single(report.Diagnostics, d => d.Requirement == key);
+        Assert.Equal(ProcessInterpreterRealizationDiagnosticCodes.RequirementMissing, missing.Code);
+        var protocols = missing.Nodes.Select(id => Assert.IsType<RequestProcessNode>(plan.GetNode(id))
+            .Contract.Definition.DefinitionId.Value).ToArray();
+        Assert.Contains("reserve", protocols);
+        Assert.Contains("authorize", protocols);
+        Assert.Contains("book", protocols);
+    }
+
     [Fact]
     public void ReceiptCancellationRequiresExplicitTargetSupport()
     {
