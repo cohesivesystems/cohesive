@@ -28,3 +28,44 @@ PostgreSQL 16 Alpine and the vnext-preview emulator ran on loopback with short s
 | Distinct customers | 1.910–2.449 s | 0.056–0.117 s | 7.9 MiB |
 
 Each trial reported 1,000 emulator write units and 11 read units. The recovery scenario injected an interruption after write 101, resumed from the first 100 acknowledged roots and matched all 101 keys and values.
+
+## Partitioned comparison
+
+Create one `PartitionedMigration` per run. Keep the same source snapshot, prevent concurrent changes to the candidate, and let source gaps or incomplete enumeration fail the scan. Pass an explicit maximum to the Cosmos scan for more than 1,000 items. This larger verification profile leaves the default offline transfer ceiling at 1,000 roots.
+
+| State | Next call |
+| --- | --- |
+| New verifier or reference enumeration failed | `VerifyAsync(reference, candidate)` with both full streams |
+| Reference sealed, candidate enumeration failed | `ResumeAsync(candidate)` with the full candidate stream |
+| Both scans sealed, comparison interrupted | `ResumeAsync()` without replacement streams |
+| Complete or a different scope is needed | Dispose and create a new verifier |
+
+The verifier rejects replacement streams for sealed inputs. Completed buckets retain their evidence in process. A callback runs after a bucket is recorded. If the callback throws, resumption starts with the next unfinished bucket. Process loss requires fresh scans.
+
+Handle `MigrationVerificationException.Reason` directly. `Mismatch` and `DuplicateIdentity` identify data failures. `RowLimit`, `FieldLimit` and `SpillLimit` identify resource bounds. `CorruptChunk` means invalid framing, length, UTF-8 or checksum. Discard a corrupt workspace and rescan. Provider I/O errors and cancellation propagate separately.
+
+The verifier allows 100,000 rows per side and 4 KiB each for the strict UTF-8 key and canonical JSON value. It partitions by the first SHA-256 byte of the key and sorts under a 32 MiB estimated record budget. Each merge opens at most eight input runs per side. The 4 GiB spill ceiling counts live file payloads including replacements. A completed merge replaces its inputs before their deletion. Files are hashed during decoding. A bucket yields evidence only after both streams are exhausted, checksums pass and every key and value matches. All 256 buckets, including empty buckets, contribute to the final receipt.
+
+Failed scans and writes preserve their original exception if chunk deletion also fails. Retired files leave active spill accounting immediately, and the verifier retries pending deletions before allocating more space. A persistent filesystem error blocks the retry with the underlying I/O or permissions error.
+
+Disposal closes the verifier to new work. If a call is active, it finishes normally and then releases the workspace. Use the cancellation token to stop a call early. After the call and disposal finish, inspect `CleanupFailure` for a workspace deletion error and call `Dispose()` again to retry. At application startup, call `PartitionedMigration.SweepAbandoned()` on a local filesystem that enforces exclusive file sharing. It reclaims marked workspaces whose leases can be acquired and skips active, unmarked, or unfamiliar directories. Legacy unmarked directories need separate operator cleanup. Spill contains plaintext candidate and reference records. Use private temporary storage suitable for those data.
+
+### Qualification
+
+Ordinary tests compare 1,024 rows in reverse order and cover all 256 buckets. They also cover corrupt frames and values, duplicate keys on each side, oversized fields, spill exhaustion, retries and cleanup. The 100,001-row rejection test and the 100,000-row comparison require `COHESIVE_MIGRATION_SCALE=1`. Run the comparison by itself to isolate memory sampling.
+
+```sh
+COHESIVE_MIGRATION_SCALE=1 dotnet test src/Cohesive.Tests -c Release \
+  --filter FullyQualifiedName~Qualify_near_limit_values_in_isolation --logger 'console;verbosity=detailed'
+```
+
+The isolated test compares 100,000 records per side with near-4-KiB values. Its gates are 15 minutes elapsed and 256 MiB of sampled process-wide managed heap growth. The timer samples every 10 ms and can miss short-lived peaks.
+
+On the same local host, 650 keys in bucket 42 with 3,500 padding characters and a 32 KiB sort buffer produced the following results. Read volume counts logical file bytes consumed by the verifier. Peak spill counts live file payload, excluding filesystem metadata.
+
+| Implementation | Peak spill bytes | Chunk bytes read |
+| --- | ---: | ---: |
+| Retained merge levels and separate checksum pass | 13,730,220 | 27,460,440 |
+| Incremental replacement and inline checksums | 5,964,078 | 11,860,730 |
+
+The isolated near-limit run completed locally in 4.32 seconds with 198,865,832 bytes of sampled managed growth. This single observation includes synthetic input generation and local file I/O.
