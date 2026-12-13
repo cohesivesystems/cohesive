@@ -218,6 +218,16 @@ before calling the canonical assembler. This also applies to transaction reads a
 delegates prepared from `strict`. The original reader keeps its fallback behavior. This
 option leaves SQL placement, keyed decoding and other optimizations independent.
 
+Inspect `PostgresProjectionRejectedException.Reason` for the rejected identity, field or
+conflict category. For example, a nullable string can pass canonical assembly and cause
+`InvalidParentField` in strict mode. Identical repeated children collapse to one item.
+Conflicting children go to canonical validation in ordinary mode and produce
+`ConflictingChild` in strict mode, including JSON reads.
+
+Enable the `Cohesive-Postgres-Projection` EventSource at Informational level to observe
+unavailable strategies (`Declined`) and row admission failures (`Rejected`). Events omit
+parameters, SQL and row values.
+
 Row and byte overruns throw `PostgresNpgsqlResultRowLimitExceededException` and
 `PostgresNpgsqlResultByteLimitExceededException` respectively. Both extend
 `InvalidOperationException` and expose the configured bound.
@@ -469,9 +479,10 @@ parameter type and TOAST policy. Domain nullability and mapping key selections r
 
 Use `schema.Index(domain.Reservations, r => r.OrderId, "reservations_by_order")` to request a
 non-unique B-tree on a mapped column in the initial DDL. The column inherits its configured
-collation. Choose an unused index name in the table's schema. PostgreSQL skips existing names
-under `IF NOT EXISTS` without comparing definitions. Catalog validation ignores optional access
-paths. Adding an index to an already complete database requires a separate migration.
+collation. Catalog admission checks the table, name, validity, access method, key, ordering,
+collation, operator class and ordered payload. A missing or incompatible declaration raises
+`PostgresSchemaDiagnosticCodes.IndexMismatch`. Undeclared indexes are ignored. Apply a reviewed
+migration before adding an index declaration to an existing table.
 
 For a read-heavy workload, `schema.Index(domain.Reservations, r => r.OrderId, "reservations_by_order",
 r => r.Id, r => r.Sku, r => r.Quantity)` adds the three mapped columns as `INCLUDE` payload.

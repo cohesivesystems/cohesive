@@ -91,7 +91,7 @@ public sealed partial class PostgresPersistenceRegistration
         ArgumentNullException.ThrowIfNull(query);
         var rows = new PostgresQueryRowsReader(bindings.Prepare(query.CompilationRequest), runtime, maximumRows, maximumBytes,
             temporalSemantics);
-        return new(this, query, rows.Artifact, rows);
+        return new(this, query, rows);
     }
 
     /// <summary>Allow the reader to construct child DTOs during bounded PostgreSQL decoding.</summary>
@@ -107,7 +107,7 @@ public sealed partial class PostgresPersistenceRegistration
     {
         ArgumentNullException.ThrowIfNull(query);
         var rows = new PostgresQueryRowsReader(bindings.Prepare(query.CompilationRequest), runtime, maximumRows, maximumBytes);
-        return new(this, query, rows.Artifact, rows, stream: true);
+        return new(this, query, rows, stream: true);
     }
 
     /// <summary>Prepares a canonical row query, including a derived subplan, using native PostgreSQL compilation.</summary>
@@ -136,8 +136,13 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
 {
     /// <inheritdoc />
     public RelationQueryConsistency Consistency => RelationQueryConsistency.SingleSnapshot;
-    readonly PostgresQueryRowsReader rows;
-    readonly PostgresNestedProjection<TResult>? projection;
+    sealed record Prepared(PostgresPersistenceRegistration Registration, RelationQuery<TInput, TResult> Definition,
+        PostgresQueryRowsReader Rows, PostgresNestedProjection<TResult>? Projection);
+
+    readonly Prepared prepared;
+    readonly bool requireCompiled;
+    PostgresQueryRowsReader rows => prepared.Rows;
+    PostgresNestedProjection<TResult>? projection => prepared.Projection;
 
     /// <summary>Whether preparation bound a nested DTO factory. Unsupported rows retain canonical assembly.</summary>
     public bool HasCompiledProjection => projection is not null;
@@ -145,35 +150,25 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// <summary>True when admitted children can be constructed directly into the final list.</summary>
     public bool UsesStreamingProjection => projection?.CanStream == true;
 
-    readonly PostgresPersistenceRegistration registration;
     /// <inheritdoc />
-    public RelationQuery<TInput, TResult> Definition { get; }
+    public RelationQuery<TInput, TResult> Definition => prepared.Definition;
     /// <summary>Retains the exact definition and execution artifacts produced together by registration.</summary>
     /// <param name="registration">Registration owning the prepared query and its transaction scopes.</param>
     /// <param name="query">Canonical query authority and local result projection.</param>
-    /// <param name="artifact">Native artifact compiled from that definition.</param>
     /// <param name="rows">Complete-row execution binding prepared for the artifact.</param>
     /// <param name="stream">Permit early value-preserving child construction.</param>
-    internal PostgresQueryReader(PostgresPersistenceRegistration registration, RelationQuery<TInput, TResult> query, PostgresRelationQueryCompiledArtifact artifact,
+    internal PostgresQueryReader(PostgresPersistenceRegistration registration, RelationQuery<TInput, TResult> query,
         PostgresQueryRowsReader rows, bool stream = false)
+        : this(new Prepared(registration, query, rows, rows.PrepareProjection(query, stream)), false)
     {
-        this.registration = registration;
-        Definition = query;
-        Artifact = artifact;
-        this.rows = rows;
-        projection = rows.PrepareProjection(query, stream);
+        if (projection is null) PostgresProjectionEvents.Log.Declined("CompiledProjectionUnavailable");
+        else if (stream && !projection.CanStream) PostgresProjectionEvents.Log.Declined("StreamingUnavailable");
     }
 
-    readonly bool requireCompiled;
-
-    PostgresQueryReader(PostgresQueryReader<TInput, TResult> source)
+    PostgresQueryReader(Prepared prepared, bool requireCompiled)
     {
-        registration = source.registration;
-        Definition = source.Definition;
-        Artifact = source.Artifact;
-        rows = source.rows;
-        projection = source.projection;
-        requireCompiled = true;
+        this.prepared = prepared;
+        this.requireCompiled = requireCompiled;
     }
 
     /// <summary>Return a reader that never delegates rejected results to canonical assembly.</summary>
@@ -186,23 +181,24 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     public PostgresQueryReader<TInput, TResult> RequireCompiledProjection()
     {
         if (projection is null) throw new NotSupportedException("This query has no compiled nested projection.");
-        return requireCompiled ? this : new(this);
+        return requireCompiled ? this : new(prepared, requireCompiled: true);
     }
 
     // All DTO and Web JSON paths share the same policy at the sole canonical handoff.
-    internal TResult AssembleFallback(PostgresNpgsqlCommandResult raw)
+    internal TResult AssembleFallback(PostgresNpgsqlCommandResult raw, PostgresProjectionRejection reason)
     {
-        if (requireCompiled) throw new PostgresProjectionRejectedException();
+        if (projection is not null) PostgresProjectionEvents.Log.Rejected(reason);
+        if (requireCompiled) throw new PostgresProjectionRejectedException(reason);
         return Definition.AssembleResult(rows.Observe(raw));
     }
 
     /// <summary>Prepared artifact, retained for inspection and provenance.</summary>
-    public PostgresRelationQueryCompiledArtifact Artifact { get; }
+    public PostgresRelationQueryCompiledArtifact Artifact => rows.Artifact;
     /// <summary>Execute the same bounded typed query inside the registration's current local transaction.</summary>
     public Task<TResult> ReadAsync(PostgresLocalTransaction scope, TInput input, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        return ReadAsync(scope.Borrow(registration), input, cancellationToken);
+        return ReadAsync(scope.Borrow(prepared.Registration), input, cancellationToken);
     }
 
     /// <summary>Read using the snapshot of an active caller-owned transaction on the mapped database.</summary>
@@ -228,6 +224,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     public Func<TInput, CancellationToken, Task<PostgresWebJson?>> PrepareWebJson(bool factorParent)
     {
         var factor = factorParent && projection is not null ? rows.PrepareFactoring(projection.ParentSlots()) : null;
+        if (factorParent && factor is null) PostgresProjectionEvents.Log.Declined("FactoringUnavailable");
         var writer = projection?.PrepareJson(factor is not null) ?? throw new NotSupportedException(
             "Web JSON requires a streaming single-parent projection with one collection of up to seven scalar fields.");
         return (input, token) => rows.ReadJsonAsync(this, writer, input, token, factor);
@@ -258,10 +255,20 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     public Func<TInput, CancellationToken, Task<PostgresWebJson?>> PrepareKeyedWebJson(
         bool omitRepeatedFields, bool inferPresence, bool flattenJoins)
     {
-        if (projection is not { CanStream: true, HasUnconditionalParent: true }) return PrepareWebJson();
-        var singleton = rows.PrepareSingleton(registration.Bindings, Definition.CompilationRequest.DefinitionDocument.Definition.Body,
+        if (projection is not { CanStream: true, HasUnconditionalParent: true })
+        {
+            PostgresProjectionEvents.Log.Declined("KeyedParentUnavailable");
+            return PrepareWebJson();
+        }
+        var singleton = rows.PrepareSingleton(prepared.Registration.Bindings, Definition.CompilationRequest.DefinitionDocument.Definition.Body,
             projection.ParentSlots(), projection.ParentIdentity, omitRepeatedFields, inferPresence, flattenJoins);
-        if (singleton is null) return PrepareWebJson();
+        if (singleton is null)
+        {
+            PostgresProjectionEvents.Log.Declined("KeyedLookupUnavailable");
+            return PrepareWebJson();
+        }
+        if (inferPresence && singleton.PresenceSources.Length == 0) PostgresProjectionEvents.Log.Declined("PresenceInferenceUnavailable");
+        if (flattenJoins && singleton.ParameterCount is null) PostgresProjectionEvents.Log.Declined("FlatteningUnavailable");
         var writer = projection.PrepareJson(singleton: singleton) ?? throw new NotSupportedException("Unsupported Web JSON projection.");
         return (input, token) => rows.ReadJsonAsync(this, writer, input, token, null, singleton);
     }
@@ -278,8 +285,11 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
 /// <summary>A strict reader could not admit a complete result through its compiled projection.</summary>
 public sealed class PostgresProjectionRejectedException : InvalidOperationException
 {
-    internal PostgresProjectionRejectedException()
-        : base("The compiled PostgreSQL projection rejected the result and canonical fallback is disabled.") { }
+    internal PostgresProjectionRejectedException(PostgresProjectionRejection reason)
+        : base($"Compiled PostgreSQL projection rejected the result ({reason}). Canonical fallback is disabled.") => Reason = reason;
+
+    /// <summary>Admission failure without provider values or user data.</summary>
+    public PostgresProjectionRejection Reason { get; }
 }
 
 /// <summary>Registration failed to prepare a query, retaining exact compiler diagnostics.</summary>

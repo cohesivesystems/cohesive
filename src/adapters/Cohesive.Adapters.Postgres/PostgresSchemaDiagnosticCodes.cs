@@ -7,6 +7,8 @@ public static class PostgresSchemaDiagnosticCodes
     public const string TableMissing = "postgres.schema.tableMissing";
     /// <summary>A column has an incompatible type, nullability or collation.</summary>
     public const string ColumnMismatch = "postgres.schema.columnMismatch";
+    /// <summary>A declared non-unique B-tree is missing or has a different definition.</summary>
+    public const string IndexMismatch = "postgres.schema.indexMismatch";
     /// <summary>A declared constant default is missing or incompatible.</summary>
     public const string DefaultMismatch = "postgres.schema.defaultMismatch";
     /// <summary>The table has columns outside the declared contract.</summary>

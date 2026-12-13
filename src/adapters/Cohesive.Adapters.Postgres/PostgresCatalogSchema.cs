@@ -13,8 +13,10 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
     internal sealed record Key(ImmutableArray<string> Columns, string Kind = "", bool NullsDistinct = false);
     internal sealed record Reference(ImmutableArray<string> Columns, string Target, ImmutableArray<string> TargetColumns, string DiagnosticColumn);
     internal sealed record Check(string Field, string Operator, string Literal);
+    internal sealed record Index(string Name, string Key, ImmutableArray<string> Include);
     internal sealed record Table(string Sql, ImmutableArray<Column> Columns, ImmutableArray<Key> Keys,
-        ImmutableArray<Reference> References = default, ImmutableArray<Check> Checks = default);
+        ImmutableArray<Reference> References = default, ImmutableArray<Check> Checks = default,
+        ImmutableArray<Index> Indexes = default, string? Partition = null);
     internal sealed record Admission(int MissingCount, Dictionary<string, HashSet<string>> FenceNames);
 
     internal async Task<Admission> ValidateAsync(NpgsqlDataSource database, PostgresSchemaInitialization policy, CancellationToken token)
@@ -65,6 +67,23 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                           AND c.conrelid=to_regclass($1) AND c.convalidated AND NOT c.connoinherit
                           AND pg_get_expr(c.conbin,c.conrelid) = format('(%I %s %s)', $2::text, $3::text, $4::text))
                         """, table.Sql, check.Field, check.Operator, check.Literal);
+            if (!table.Indexes.IsDefaultOrEmpty)
+                foreach (var index in table.Indexes)
+                    Add("""
+                        SELECT EXISTS (
+                            SELECT 1 FROM pg_index i
+                            JOIN pg_class idx ON idx.oid=i.indexrelid
+                            JOIN pg_am am ON am.oid=idx.relam
+                            JOIN pg_opclass op ON op.oid=i.indclass[0]
+                            JOIN pg_attribute key ON key.attrelid=i.indrelid AND key.attnum=i.indkey[0]
+                            WHERE i.indrelid=to_regclass($1) AND idx.relname::text=$2 AND am.amname='btree'
+                              AND i.indisvalid AND i.indisready AND i.indislive AND NOT i.indisunique
+                              AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indnkeyatts=1
+                              AND op.opcdefault AND i.indoption[0]=0 AND i.indcollation[0]=key.attcollation
+                              AND ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(num,n)
+                                        JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num
+                                        ORDER BY k.n)=$3)
+                        """, table.Sql, index.Name, new[] { index.Key }.Concat(index.Include).ToArray());
             resultCounts[tableIndex++] = batch.BatchCommands.Count - start;
         }
         await using var reader = await batch.ExecuteReaderAsync(token).ConfigureAwait(false);
@@ -90,9 +109,16 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                 found.Add(reader.GetString(0), (reader.GetString(1), reader.GetBoolean(2), reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4), reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6)));
             foreach (var column in table.Columns)
             {
-                if (!found.TryGetValue(column.Name, out var actual) || actual.Type != column.Type || actual.Required != column.Required
-                    || column.Collation is { } collation && (actual.Collation != collation || actual.Schema != "pg_catalog"))
+                if (!found.TryGetValue(column.Name, out var actual) || actual.Type != column.Type || actual.Required != column.Required)
                     throw Failure(Diagnostic.ColumnMismatch, table.Sql, column.Name);
+                if (column.Collation is { } collation && (actual.Collation != collation || actual.Schema != "pg_catalog"))
+                {
+                    if (table.Partition == column.Name && actual is { Collation: "default", Schema: "pg_catalog" })
+                        throw new PostgresSchemaValidationException(PostgresSchemaDiagnosticCodes.ColumnMismatch, table.Sql,
+                            $"Partition {table.Sql}.{column.Name} uses the database default. Migrate to {collation} or " +
+                            "declare schema.Collation(entity, x => x.Partition, \"default\") on both sides of each foreign key.", column.Name);
+                    throw Failure(Diagnostic.ColumnMismatch, table.Sql, column.Name);
+                }
                 if (column.DefaultValue is int value)
                 {
                     var literal = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -134,6 +160,16 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                 {
                     await reader.ReadAsync(token).ConfigureAwait(false);
                     if (!reader.GetBoolean(0)) throw Failure(Diagnostic.CheckMismatch, table.Sql, check.Field);
+                    await reader.NextResultAsync(token).ConfigureAwait(false);
+                }
+            if (!table.Indexes.IsDefaultOrEmpty)
+                foreach (var index in table.Indexes)
+                {
+                    await reader.ReadAsync(token).ConfigureAwait(false);
+                    if (!reader.GetBoolean(0))
+                        throw new PostgresSchemaValidationException(PostgresSchemaDiagnosticCodes.IndexMismatch, table.Sql,
+                            $"Index {index.Name} on {table.Sql} must be a valid non-unique B-tree on {index.Key} " +
+                            $"with included columns [{string.Join(", ", index.Include)}]. Apply a reviewed migration.", index.Key);
                     await reader.NextResultAsync(token).ConfigureAwait(false);
                 }
         }

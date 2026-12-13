@@ -222,13 +222,14 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             var stream = projection.Begin();
             await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, transaction, command, stream.Add, token).ConfigureAwait(false);
             if (stream.TryFinish(token, out var value)) return value;
-            return reader.AssembleFallback(new(stream.FallbackRows));
+            return reader.AssembleFallback(new(stream.FallbackRows), stream.Rejection);
         }
         var execute = transaction is null ? executeCommand : PostgresNpgsqlExecution.CreateTransactionExecutor(
             transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active."), transaction);
         var raw = await ReadRawAsync(parameters, execute, token).ConfigureAwait(false);
-        if (projection is not null && projection.TryProject(raw.Rows, token, out var result)) return result;
-        return reader.AssembleFallback(raw);
+        var reason = PostgresProjectionRejection.Unavailable;
+        if (projection is not null && projection.TryProject(raw.Rows, token, out var result, out reason)) return result;
+        return reader.AssembleFallback(raw, reason);
     }
 
     internal PostgresSingletonProjection? PrepareSingleton(PostgresPersistenceBindings bindings,
@@ -251,7 +252,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         else
             await factor.ReadAsync(runtime.DataSource, command, stream.Add, stream.TryChild, token).ConfigureAwait(false);
         if (stream.TryFinish(token, out var value)) return value;
-        return writer.Fallback(reader.AssembleFallback(new(stream.FallbackRows)));
+        return writer.Fallback(reader.AssembleFallback(new(stream.FallbackRows), stream.Rejection));
     }
 
     async Task<PostgresNpgsqlCommandResult> ReadRawAsync(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,

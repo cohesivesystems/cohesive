@@ -44,7 +44,7 @@ public sealed class PostgresEntitySchemaBuilder
     }
 
     /// <summary>Requests a non-unique B-tree on one mapped column in the initial DDL.</summary>
-    /// <remarks>Indexes are optional access paths. Catalog validation ignores them. Migrate existing tables explicitly.</remarks>
+    /// <remarks>Declared indexes participate in catalog validation. Migrate existing tables explicitly.</remarks>
     /// <typeparam name="T">Entity type.</typeparam>
     /// <typeparam name="TValue">Mapped field type.</typeparam>
     /// <param name="entity">Mapped entity.</param>
@@ -271,17 +271,20 @@ public sealed class PostgresEntitySchema
                 clauses.Add($"CHECK ({Quote(check.Field)} {check.Operator} {check.Literal})");
             ddl.Append("CREATE TABLE IF NOT EXISTS ").Append(table.Sql).Append(" (\n  ").AppendJoin(",\n  ", clauses).AppendLine("\n);");
         }
+        var indexes = new List<(QualifiedShapeId Shape, PostgresCatalogSchema.Index Definition)>();
         foreach (var (name, (shape, field, include)) in builder.Indexes.OrderBy(x => x.Key, StringComparer.Ordinal))
         {
             if (!mappings.TryGetValue(shape, out var mapping))
                 throw new ArgumentException($"Index {name} addresses an unmapped entity: {shape}.");
-            string ColumnSql(string selector) => mapping.Mapping.FieldByName.TryGetValue(selector, out var column)
-                ? Quote(column.Column.Value)
+            string ColumnName(string selector) => mapping.Mapping.FieldByName.TryGetValue(selector, out var column)
+                ? column.Column.Value
                 : throw new ArgumentException($"Index {name} addresses an unmapped field: {selector}.");
+            var index = new PostgresCatalogSchema.Index(name, ColumnName(field), [.. include.Select(ColumnName)]);
+            indexes.Add((shape, index));
             ddl.Append("CREATE INDEX IF NOT EXISTS ").Append(Quote(name)).Append(" ON ")
-                .Append(selected[shape].Sql).Append(" (").Append(ColumnSql(field)).Append(')');
+                .Append(selected[shape].Sql).Append(" (").Append(Quote(index.Key)).Append(')');
             if (!include.IsEmpty)
-                ddl.Append(" INCLUDE (").AppendJoin(", ", include.Select(ColumnSql)).Append(')');
+                ddl.Append(" INCLUDE (").AppendJoin(", ", index.Include.Select(Quote)).Append(')');
             ddl.AppendLine(";");
         }
         CreateSql = ddl.ToString();
@@ -290,7 +293,8 @@ public sealed class PostgresEntitySchema
             [new([table.Partition, table.Identity])],
             [.. references.Where(reference => reference.Source == table).Select(reference => new PostgresCatalogSchema.Reference(
                 [table.Partition, reference.Field], reference.Target.Sql, [reference.Target.Partition, reference.Target.Identity], reference.Field))],
-            [.. checks.Where(check => check.Table == table).Select(check => new PostgresCatalogSchema.Check(check.Field, check.Operator, check.DeparsedLiteral))]))]);
+            [.. checks.Where(check => check.Table == table).Select(check => new PostgresCatalogSchema.Check(check.Field, check.Operator, check.DeparsedLiteral))],
+            [.. indexes.Where(index => index.Shape == table.Shape).Select(index => index.Definition)], table.Partition))]);
     }
     /// <summary>Deterministic native initial DDL; contains no ALTER, backfill or destructive migration.</summary>
     public string CreateSql { get; }
@@ -299,7 +303,7 @@ public sealed class PostgresEntitySchema
     /// <param name="database">Borrowed data source.</param>
     /// <param name="cancellationToken">Cancellation of metadata reads.</param>
     /// <returns>Completion after all declared tables, references and checks validate in one native batch.</returns>
-    /// <exception cref="PostgresSchemaValidationException">A table, column, key, foreign key or declared check requires migration.</exception>
+    /// <exception cref="PostgresSchemaValidationException">A table, column, key, index, foreign key or declared check requires migration.</exception>
     /// <exception cref="NpgsqlException">Metadata access fails.</exception>
     public Task ValidateAsync(NpgsqlDataSource database, CancellationToken cancellationToken = default) =>
         ValidateAsync(database, PostgresSchemaInitialization.ValidateOnly, cancellationToken);

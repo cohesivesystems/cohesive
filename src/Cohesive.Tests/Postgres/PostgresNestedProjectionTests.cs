@@ -169,7 +169,8 @@ public sealed class PostgresNestedProjectionTests
         var conflict = plan.Begin();
         conflict.Add([4, "a", "one", "open", true, true]);
         Assert.True(conflict.TryChild(columns, 5));
-        Assert.Throws<InvalidOperationException>(() => conflict.TryFinish(default, out _));
+        Assert.False(conflict.TryFinish(default, out _));
+        Assert.Equal(PostgresProjectionRejection.ConflictingChild, conflict.Rejection);
 
         var late = plan.Begin();
         late.Add([7, "b", "one", "open", true, true]);
@@ -210,7 +211,8 @@ public sealed class PostgresNestedProjectionTests
         var bad = json.Begin();
         bad.Add([1, "x", "one", "open", true, true]);
         bad.Add([2, "x", "one", "open", true, true]);
-        Assert.Throws<InvalidOperationException>(() => bad.TryFinish(default, out _));
+        Assert.False(bad.TryFinish(default, out _));
+        Assert.Equal(PostgresProjectionRejection.ConflictingChild, bad.Rejection);
         var late = json.Begin();
         late.Add([1, "x", "one", "open", true, true]);
         late.Add([2, "y", "one", "open", true, null]);
@@ -278,7 +280,11 @@ public sealed class PostgresNestedProjectionTests
         var conflict = plan.Begin();
         conflict.Add([1, "a", "one", "open", true, true]);
         conflict.Add([2, "a", "one", "open", true, true]);
-        Assert.Throws<InvalidOperationException>(() => conflict.TryFinish(default, out _));
+        Assert.False(conflict.TryFinish(default, out _));
+        Assert.Equal(PostgresProjectionRejection.ConflictingChild, conflict.Rejection);
+        Assert.Throws<InvalidOperationException>(() => query.AssembleResult([.. conflict.FallbackRows.Select(Observe)]));
+        Assert.False(plan.TryProject(conflict.FallbackRows, default, out _, out var reason));
+        Assert.Equal(conflict.Rejection, reason);
         var invalid = plan.Begin();
         invalid.Add([null, null, "one", "open", false, false]);
         invalid.Add([3, "b", "one", "open", true, true]);
