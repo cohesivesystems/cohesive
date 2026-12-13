@@ -136,6 +136,8 @@ sealed class RootedMappingKernel<TResult> where TResult : class
             slots.Add(assignment.Target, read);
         }
         var group = assembly.Collections[0];
+        // Leave ordered groups to the shared assembler until the direct kernel supports rank keys.
+        if (group.OrderBy is not null) return null;
         if (!slots.TryGetValue(assembly.Identity, out var identity) || identity.Binding != 0
             || !slots.TryGetValue(group.Identity, out var childIdentity) || childIdentity.Binding != edges.Count
             || !group.Target.TryGetDirectFieldName(out var collection))
