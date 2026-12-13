@@ -1,3 +1,4 @@
+using Cohesive.Storage.Materialization;
 using Cohesive.Adapters.Sql;
 using Cohesive.Relations.IR;
 using System.Collections.Immutable;
@@ -114,8 +115,8 @@ public sealed class PostgresMigration
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (transaction.IsolationLevel is not (IsolationLevel.RepeatableRead or IsolationLevel.Serializable) || roots.Count > 100)
-            throw new InvalidOperationException("A repeatable snapshot and at most 100 roots are required.");
+        if (transaction.IsolationLevel is not (IsolationLevel.RepeatableRead or IsolationLevel.Serializable) || roots.Count > MigrationTransferLimits.DefaultPageSize)
+            throw new InvalidOperationException($"A repeatable snapshot and at most {MigrationTransferLimits.DefaultPageSize} roots are required.");
         if (transaction.Connection is null) throw new InvalidOperationException("An active transaction is required.");
         if (roots.Count == 0) return new(ImmutableDictionary<string, ObservationValue>.Empty, []);
         await using var batch = new NpgsqlBatch(transaction.Connection, transaction);

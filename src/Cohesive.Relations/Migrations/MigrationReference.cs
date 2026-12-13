@@ -18,6 +18,9 @@ public sealed record MigrationGap(string Root, Model.RelationshipId Relationship
 /// <param name="Gaps">Failed required lookups. Any gap invalidates the scope.</param>
 public sealed record MigrationReference(ImmutableDictionary<string, ObservationValue> Rows, ImmutableArray<MigrationGap> Gaps)
 {
+    /// <summary>Default root ceiling for offline reference and transfer qualification.</summary>
+    public const int DefaultMaximumRoots = 1000;
+
     /// <summary>Evaluates the lowered relation against a bounded root set and complete related extents.</summary>
     /// <param name="mapping">Pinned single-extent mapping.</param>
     /// <param name="roots">Complete roots for the scope.</param>
@@ -27,7 +30,7 @@ public sealed record MigrationReference(ImmutableDictionary<string, ObservationV
     /// <exception cref="InvalidOperationException">Compilation, coverage, identity or evaluation failed.</exception>
     /// <exception cref="ArgumentException">An observation is invalid or the root bound is invalid.</exception>
     public static MigrationReference Evaluate(SchemaMappingDocument mapping, IEnumerable<ObservationValue> roots,
-        IReadOnlyDictionary<QualifiedShapeId, IReadOnlyDictionary<string, ObservationValue>> related, int maximumRoots = 1000)
+        IReadOnlyDictionary<QualifiedShapeId, IReadOnlyDictionary<string, ObservationValue>> related, int maximumRoots = DefaultMaximumRoots)
     {
         ArgumentNullException.ThrowIfNull(mapping);
         ArgumentNullException.ThrowIfNull(roots);

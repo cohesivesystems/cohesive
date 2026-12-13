@@ -8,7 +8,7 @@ namespace Cohesive.Tests.Cosmos;
 
 public sealed class CosmosMigrationTests(ITestOutputHelper output)
 {
-    internal static async Task<List<KeyValuePair<string, ObservationValue>>> Read(CosmosMigrationGeneration generation, int limit = 1000)
+    internal static async Task<List<KeyValuePair<string, ObservationValue>>> Read(CosmosMigrationGeneration generation, int limit = MigrationReference.DefaultMaximumRoots)
     {
         List<KeyValuePair<string, ObservationValue>> rows = [];
         await foreach (var row in generation.ScanAsync(limit)) rows.Add(row);
@@ -55,7 +55,7 @@ public sealed class CosmosMigrationTests(ITestOutputHelper output)
 
 internal sealed class MigrationCosmosFactAttribute : FactAttribute
 {
-    const string Variable = "COHESIVE_MIGRATION_EMULATOR";
+    internal const string Variable = "COHESIVE_MIGRATION_EMULATOR";
     public MigrationCosmosFactAttribute()
     {
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(Variable))) Skip = "Requires the local Cosmos emulator.";
@@ -69,6 +69,7 @@ internal sealed class MigrationCosmosFactAttribute : FactAttribute
         {
             ConnectionMode = ConnectionMode.Gateway,
             LimitToEndpoint = true,
+            MaxRetryAttemptsOnRateLimitedRequests = 0,
             ServerCertificateCustomValidationCallback = (_, _, _) => true
         });
     }

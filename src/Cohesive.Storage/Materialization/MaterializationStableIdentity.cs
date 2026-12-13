@@ -102,16 +102,27 @@ internal static class MaterializationStableIdentity
         {
         }
 
-        internal void Append(string value)
+        void AppendLength(int byteCount)
         {
             if (completed)
                 throw new InvalidOperationException("A completed stable-identity digest cannot accept more values.");
 
-            ArgumentNullException.ThrowIfNull(value);
-            var byteCount = Encoding.UTF8.GetByteCount(value);
             Span<byte> length = stackalloc byte[sizeof(int)];
             BinaryPrimitives.WriteInt32BigEndian(length, byteCount);
             hash.AppendData(length);
+        }
+
+        internal void AppendBytes(ReadOnlySpan<byte> bytes)
+        {
+            AppendLength(bytes.Length);
+            hash.AppendData(bytes);
+        }
+
+        internal void Append(string value)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            var byteCount = Encoding.UTF8.GetByteCount(value);
+            AppendLength(byteCount);
 
             Span<byte> stackBuffer = stackalloc byte[256];
             byte[]? rented = null;

@@ -26,6 +26,9 @@ public sealed class CosmosMigrationGeneration
         this.fingerprint = fingerprint;
     }
 
+    /// <summary>Accumulated scan request charge on this single-reader generation.</summary>
+    public double ReadRequestUnits { get; private set; }
+
     /// <summary>Fresh physical container identity, unique within the supplied database.</summary>
     public MaterializationGenerationId Generation => new(container.Id);
 
@@ -130,16 +133,17 @@ public sealed class CosmosMigrationGeneration
     /// <exception cref="InvalidOperationException">A document violates the mapping or the scan exceeds its limit.</exception>
     /// <exception cref="OperationCanceledException">The operation was canceled.</exception>
     /// <exception cref="CosmosException">A page read failed.</exception>
-    public async IAsyncEnumerable<KeyValuePair<string, ObservationValue>> ScanAsync(int maximumItems = 1000,
+    public async IAsyncEnumerable<KeyValuePair<string, ObservationValue>> ScanAsync(int maximumItems = MigrationReference.DefaultMaximumRoots,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumItems);
-        using var iterator = container.GetItemQueryStreamIterator(requestOptions: new QueryRequestOptions { MaxItemCount = 100 });
+        using var iterator = container.GetItemQueryStreamIterator(requestOptions: new QueryRequestOptions { MaxItemCount = MigrationTransferLimits.DefaultPageSize });
         var count = 0;
         while (iterator.HasMoreResults)
         {
             using var response = await iterator.ReadNextAsync(cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
+            ReadRequestUnits += response.Headers.RequestCharge;
             using var page = await ParseAsync(response.Content, cancellationToken).ConfigureAwait(false);
             var documents = Require(page.RootElement, "Documents", JsonValueKind.Array);
             foreach (var document in documents.EnumerateArray())
