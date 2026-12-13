@@ -80,12 +80,42 @@ public sealed class PostgresLogicalReplicationIntegrationTests
                 runtime, new(publication, slot, suffix, new(full), PostgresLogicalReplicationBeforeImageRequirement.Required),
                 schema, table, item => item.Id, MapItem, PositionAuthenticationKey, TableReads,
                 CreateLogicalReplicationPolicy(), ct);
+            var branch = RelationQuery.Expression().Rooted<LogicalItem>(item => item.Id);
+            var relation = branch.Project<LogicalRow>().Identity(row => row.Id)
+                .Field(row => row.Name, branch.Root, item => item.Name).BuildRelation(new("items"));
+            var compiled = Materialization.Synchronize(new("items"), relation)
+                .From<LogicalItem>(new(slot), source.Descriptor, maximumItems: 2, maximumBytes: 4096)
+                .Compile();
+            var plan = Assert.IsType<RootedSynchronizationPlan>(compiled.Artifact);
+            var input = Assert.Single(plan.Inputs);
+            var limits = input.Decisions.Single(d => d.Requirement.Capability == MaterializationCapabilityKind.SourceChangeDelivery)
+                .Requirement.OperatingLimits;
+
+            await using var sql = await database.OpenConnectionAsync(ct);
+            await using var operators = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection)
+                { Pooling = false, Enlist = false }.ConnectionString);
+            var view = new PostgresRootedView<LogicalItem, LogicalRow>(sql, plan.Id.Value, relation, new(),
+                table, "load_id", row => new LogicalItem
+                {
+                    Id = row.GetString(row.GetOrdinal("load_id")),
+                    Name = row.GetString(row.GetOrdinal("load_name"))
+                }, row => row.Id, new(Roots: 10, SourceRows: 10, Dependencies: 10), schema, operatorDataSource: operators);
+            Assert.Equal(view.Revision, plan.Revision.Value);
+            await view.InitializeAsync(ct);
             var start = await source.CaptureCurrentPositionAsync(OperationContext.Create(cancellationToken: ct), source.Scope);
-            await WriteChangesAsync(database, schema, table, ct);
-            var pages = await ReadThroughCatchUpAsync(source, start, ct);
-            var first = pages.SelectMany(page => page.Deliveries).First().Change;
-            Assert.Equal("item-a", first.SubjectIdentity);
-            Assert.Equal("Alpha", ReadName(first.After));
+            await view.BackfillAsync(ct);
+            await InsertItemAsync(database, schema, table, "item-a", "Alpha", ct);
+            var pages = await ReadThroughCatchUpAsync(source, start,
+                checked((int)limits.Single(l => l.Kind == MaterializationLimitKind.ChangeItems).Maximum),
+                limits.Single(l => l.Kind == MaterializationLimitKind.ReadBytes).Maximum, ct);
+            var change = Assert.Single(pages.SelectMany(page => page.Deliveries)).Change;
+            Assert.Equal("item-a", change.SubjectIdentity);
+            var image = new LogicalItem { Id = change.SubjectIdentity, Name = ReadName(change.After) };
+            Assert.Equal("Alpha", image.Name);
+            Assert.Equal(input.Route, relation.ChangeRoute<LogicalItem>());
+            Assert.Null(await view.GetAsync(image.Id, ct));
+            Assert.Equal(1, await view.ApplyAsync(null, image, ct));
+            Assert.Equal(image.Name, (await view.GetAsync(image.Id, ct))!.Name);
         }
         finally
         {
@@ -506,10 +536,16 @@ public sealed class PostgresLogicalReplicationIntegrationTests
         }
     }
 
+    static Task<IReadOnlyList<MaterializationChangePage>> ReadThroughCatchUpAsync(
+        PostgresLogicalReplicationMaterializationChangeSource source,
+        MaterializationSourcePosition afterPosition,
+        CancellationToken cancellationToken) =>
+        ReadThroughCatchUpAsync(source, afterPosition, maximumDeliveries: 1, maximumBytes: 1_000_000, cancellationToken);
+
     static async Task<IReadOnlyList<MaterializationChangePage>> ReadThroughCatchUpAsync(
         PostgresLogicalReplicationMaterializationChangeSource source,
         MaterializationSourcePosition afterPosition,
-        CancellationToken cancellationToken)
+        int maximumDeliveries, long maximumBytes, CancellationToken cancellationToken)
     {
         List<MaterializationChangePage> pages = [];
         for (var pageNumber = 0; pageNumber < 8; pageNumber++)
@@ -522,8 +558,8 @@ public sealed class PostgresLogicalReplicationIntegrationTests
                     new(
                         scope: source.Scope,
                         afterPosition: afterPosition,
-                        maximumDeliveries: 1,
-                        maximumBytes: 1_000_000));
+                        maximumDeliveries: maximumDeliveries,
+                        maximumBytes: maximumBytes));
             }
             catch (PostgresLogicalReplicationException exception)
             {

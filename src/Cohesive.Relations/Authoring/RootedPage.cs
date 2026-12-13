@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Cohesive.Relations.Compilation;
 using Cohesive.Relations.Diagnostics;
 using Cohesive.Relations.Execution;
@@ -10,6 +11,14 @@ namespace Cohesive.Relations.Authoring;
 /// <remarks>Use target identity for forward edges and owner identity for inverse edges.
 /// Scope persisted keys to this relation revision and partition.</remarks>
 public readonly record struct RootDependency(string Root, RelationQueryInputId Input, string Key);
+
+/// <summary>Lookup into the root set or persisted dependency index for one change image.</summary>
+/// <param name="Input">Acquisition input in the exact compiled relation.</param>
+/// <param name="Shape">Semantic shape of the change image.</param>
+/// <param name="Direction">Null for a root, otherwise the traversal from its parent.</param>
+/// <param name="Key">Owner reference for inverse traversals, observation identity otherwise.</param>
+public sealed record RootedChangeRoute(RelationQueryInputId Input, QualifiedShapeId Shape,
+    RelationshipTraversalDirection? Direction, FieldPath Key);
 
 /// <summary>Independent bounds on supplied roots, rows per acquired source, dependency pairs, execution
 /// and simultaneous provider calls. Increase concurrency only for readers safe to overlap.</summary>
@@ -48,6 +57,7 @@ public sealed partial class RootedRelation<TResult>
 {
     // Only immutable shape/identity resolution is used here. Page bindings are never shared.
     readonly Lazy<RelationQueryInMemorySources> changeAdmission;
+    ImmutableDictionary<QualifiedShapeId, RootedChangeRoute> changeRoutes = ImmutableDictionary<QualifiedShapeId, RootedChangeRoute>.Empty;
 
     /// <summary>Canonical traversal input used in dependency persistence and reverse lookup.</summary>
     public RelationQueryInputId TraversalInput<T>() where T : class
@@ -61,15 +71,25 @@ public sealed partial class RootedRelation<TResult>
         return matches[0].Input.Id;
     }
 
+    /// <summary>Resolves the lookup used by change admission without reading a source row.</summary>
+    /// <typeparam name="T">Row type unique across roots and traversals, including self-references.</typeparam>
+    /// <returns>The canonical input and key required on each available image.</returns>
+    /// <exception cref="ArgumentException">The type is absent or selects multiple inputs.</exception>
+    /// <exception cref="InvalidOperationException">The input has no unambiguous string identity.</exception>
+    public RootedChangeRoute ChangeRoute<T>() where T : class
+    {
+        if (!sourceTypes.TryGetValue(typeof(T), out var shape))
+            throw new ArgumentException($"Unknown source type {typeof(T)}.");
+        return ImmutableInterlocked.GetOrAdd(ref changeRoutes, shape,
+            static (id, admission) => admission.Value.ChangeRoute(id), changeAdmission);
+    }
+
     /// <summary>Extracts distinct lookup keys from change images using the same identity and owner
     /// fields as page admission. Supply both images for moves, only the surviving image for inserts or deletes.</summary>
     public string[] ChangeKeys<T>(T? before, T? after) where T : class
     {
-        if (!sourceTypes.TryGetValue(typeof(T), out var shape))
-            throw new ArgumentException($"Unknown source type {typeof(T)}.");
-        var edge = Plan.InputContract.Traversals.SingleOrDefault(t => t.ResultShape == shape);
-        return LookupKeys(before, after, edge?.Input.Direction == RelationshipTraversalDirection.Inverse
-            ? edge.Definition.SourceReference : null);
+        var route = ChangeRoute<T>();
+        return LookupKeys(before, after, route.Direction == RelationshipTraversalDirection.Inverse ? route.Key : null);
     }
 
     /// <summary>Resolve a rebuilding revision's lookup on the same source shape. A null owner
