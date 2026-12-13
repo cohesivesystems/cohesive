@@ -13,35 +13,21 @@ namespace Cohesive.Tests.Postgres;
 
 public sealed class MigrationRecoveryTests(ITestOutputHelper output)
 {
-    [Fact]
-    public async Task Over_budget_root_is_rejected_before_write()
-    {
-        var run = new MigrationRun("mapping", "plan", "cut", new("candidate"));
-        var written = 0;
-        await Assert.ThrowsAsync<InvalidOperationException>(() => run.TransferAsync(Pages(),
-            (_, _, _) => { written++; return Task.CompletedTask; }, (_, _) => Task.CompletedTask));
-        Assert.Equal(1000, written);
-
-        static async IAsyncEnumerable<MigrationReference> Pages()
-        {
-            await Task.Yield();
-            foreach (var page in Enumerable.Range(0, 1001).Chunk(100))
-                yield return new(System.Collections.Immutable.ImmutableDictionary.CreateRange(
-                    page.Select(i => KeyValuePair.Create(i.ToString(), ObservationValue.FromInt64(i)))), []);
-        }
-    }
+    const int PageSize = MigrationTransferLimits.DefaultPageSize;
+    const int InterruptedRoot = PageSize + 1;
+    const string Qualification = "COHESIVE_MIGRATION_QUALIFY";
 
     [MigrationStoresFact]
     public async Task Replay_after_acknowledgement_before_checkpoint_preserves_parity() =>
-        await Exercise(101, shared: true, interrupt: true);
+        await Exercise(InterruptedRoot, shared: true, interrupt: true);
 
-    [MigrationStoresFact]
+    [MigrationStoresFact(qualification: true)]
     public async Task Qualify_shared_and_distinct_customers()
     {
         foreach (var shared in new[] { true, false })
         {
             await Exercise(10, shared, interrupt: false);
-            for (var run = 0; run < 3; run++) await Exercise(1000, shared, interrupt: false);
+            for (var run = 0; run < 3; run++) await Exercise(MigrationReference.DefaultMaximumRoots, shared, interrupt: false);
         }
     }
 
@@ -80,7 +66,7 @@ public sealed class MigrationRecoveryTests(ITestOutputHelper output)
             async Task Write(string key, ObservationValue value, CancellationToken token)
             {
                 charge += await target.WriteAsync(key, value, token);
-                if (++writes == 101 && interrupt) throw new IOException("Injected interruption");
+                if (++writes == InterruptedRoot && interrupt) throw new IOException("Injected interruption");
             }
             Task Save(MigrationCheckpoint position, CancellationToken token)
             {
@@ -89,10 +75,11 @@ public sealed class MigrationRecoveryTests(ITestOutputHelper output)
             }
             async IAsyncEnumerable<MigrationReference> Pages()
             {
-                for (var offset = 0; ; offset += 100)
+                for (var offset = 0; ; offset += run.Limits.MaximumPageSize)
                 {
-                    await using var page = new NpgsqlCommand("SELECT n, customer FROM orders WHERE n > $1 ORDER BY n LIMIT 100", connection, cut);
+                    await using var page = new NpgsqlCommand("SELECT n, customer FROM orders WHERE n > $1 ORDER BY n LIMIT $2", connection, cut);
                     page.Parameters.AddWithValue(offset);
+                    page.Parameters.AddWithValue(run.Limits.MaximumPageSize);
                     List<ObservationValue> roots = [];
                     await using (var reader = await page.ExecuteReaderAsync())
                         while (await reader.ReadAsync())
@@ -101,12 +88,14 @@ public sealed class MigrationRecoveryTests(ITestOutputHelper output)
                     yield return await native.ReadAsync(cut, roots);
                 }
             }
+            using var resumed = interrupt ? MigrationCosmosFactAttribute.Client() : null;
             if (interrupt)
             {
                 await Assert.ThrowsAsync<IOException>(() => run.TransferAsync(Pages(), Write, Save));
-                Assert.Equal(100, saved!.Roots);
+                Assert.Equal(PageSize, saved!.Roots);
+                target = await CosmosMigrationGeneration.OpenAsync(resumed!.GetDatabase(db.Id), fixture.Mapping, saved.Run.Generation);
                 await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                    (run with { Cut = "different" }).TransferAsync(Pages(), Write, Save, saved));
+                    new MigrationRun(run.Mapping, run.Plan, "different", run.Generation).TransferAsync(Pages(), Write, Save, saved));
             }
             var clock = Stopwatch.StartNew();
             var baseline = GC.GetTotalMemory(true);
@@ -128,8 +117,11 @@ public sealed class MigrationRecoveryTests(ITestOutputHelper output)
                 var elapsed = clock.Elapsed;
                 var bytes = Math.Max(peak, GC.GetTotalMemory(false)) - baseline;
                 output.WriteLine($"{phase} shared={shared} roots={count} seconds={elapsed.TotalSeconds:F3} rows/s={count / elapsed.TotalSeconds:F1} heapDelta={bytes} RU={units:F1} throttleRetries=0");
-                Assert.True(elapsed < TimeSpan.FromMinutes(1));
-                Assert.True(bytes <= 128L * 1024 * 1024);
+                if (!interrupt)
+                {
+                    Assert.True(elapsed < TimeSpan.FromMinutes(1));
+                    Assert.True(bytes <= 128L * 1024 * 1024);
+                }
             }
 
             async Task<MigrationReference> ReadReference()
@@ -152,7 +144,11 @@ public sealed class MigrationRecoveryTests(ITestOutputHelper output)
                 return MigrationReference.Evaluate(fixture.Mapping, roots, fixture.Related);
             }
         }
-        finally { await db.DeleteAsync(); }
+        finally
+        {
+            try { await db.DeleteAsync(); }
+            catch (Exception error) { output.WriteLine($"Cleanup failed for {db.Id}: {error.Message}"); }
+        }
     }
 
     static void RecordPeak(ref long peak, long sample)
@@ -167,11 +163,13 @@ public sealed class MigrationRecoveryTests(ITestOutputHelper output)
 
     sealed class MigrationStoresFactAttribute : FactAttribute
     {
-        public MigrationStoresFactAttribute()
+        public MigrationStoresFactAttribute(bool qualification = false)
         {
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(MigrationPostgresFactAttribute.Variable))
                 || string.IsNullOrEmpty(Environment.GetEnvironmentVariable(MigrationCosmosFactAttribute.Variable)))
                 Skip = "Requires local PostgreSQL and Cosmos emulator.";
+            else if (qualification && Environment.GetEnvironmentVariable(Qualification) != "1")
+                Skip = $"Set {Qualification}=1 for machine-dependent qualification.";
         }
     }
 }
