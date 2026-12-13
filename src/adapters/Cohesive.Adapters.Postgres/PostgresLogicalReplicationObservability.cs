@@ -36,7 +36,10 @@ public enum PostgresLogicalReplicationFailureKind
     ProtocolViolation = 9,
 
     /// <summary>The operation cannot succeed without changing configuration, authorization, or semantic input.</summary>
-    Terminal = 10
+    Terminal = 10,
+
+    /// <summary>A replication read still owns the slot. Wait for the slot to become inactive before retrying.</summary>
+    SettlementDrainPending = 11
 }
 
 /// <summary>Provider-neutral health classification for a dedicated PostgreSQL logical replication slot.</summary>

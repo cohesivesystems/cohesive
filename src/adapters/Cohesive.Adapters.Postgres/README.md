@@ -479,6 +479,10 @@ and authority from the declaration, admits an attached target, and returns
 are implicit in binding. Host/client ownership and target-specific configuration
 remain at their existing native boundaries.
 
+Settlement succeeds when PostgreSQL reports a confirmed flush position at or beyond the requested LSN. Sending feedback alone is insufficient. A pending replication read owns its iterator and connection until it finishes. Cleanup waits up to two seconds before returning control. A slow close preserves confirmed progress. If confirmation failed and cleanup is still pending, `SettlementDrainPending` stops automatic reconnects. Explicit caller cancellation still propagates. A subsequent slot-in-use error (SQLSTATE `55006`) reports `SlotUnavailable`.
+
+Before retrying, check `pg_replication_slots.active` for this slot. Wait for the previous reader to release it and retry from the durable checkpoint. A permanently stalled read can retain the session and slot until the connection ends.
+
 The source's `Reads.PartitionScope.CanonicalValue` also determines the physical
 placement subject; there is no independent Partition option to drift. Database
 identity and checkpoint authority are likewise supplied once by the declaration.
