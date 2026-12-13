@@ -34,6 +34,10 @@ public sealed class RootedViewLegacyWriterException(string viewName, Guid genera
     public Guid Generation { get; } = generation;
 }
 
+/// <summary>The operator session could not verify the live backend, database and effective role.</summary>
+public sealed class RootedViewOperatorMismatchException()
+    : InvalidOperationException("The operator session must use the same PostgreSQL instance, database and role as the view.");
+
 /// <summary>PostgreSQL document index for one rooted relation over a table with a unique nonempty text key.
 /// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
 public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class where TDocument : class
@@ -81,6 +85,10 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReplayRounds);
         this.maxReplayRounds = maxReplayRounds;
         this.operatorDataSource = operatorDataSource;
+        // NpgsqlConnection does not expose its owning pool. Warn conservatively at binding.
+        if (operatorDataSource is not null && new NpgsqlConnectionStringBuilder(operatorDataSource.ConnectionString).Pooling)
+            System.Diagnostics.Trace.TraceWarning(
+                "Use a dedicated operator pool for view '{0}'. A failed lease unlock clears the supplied pool, including idle application connections if shared.", name);
         pageSize = limits.Roots;
         this.limits = limits;
         store = Quote(storageSchema ?? schema);
@@ -88,7 +96,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         key = Quote(rootKey);
         routes = CompileRoutes(relation.Plan.InputContract.Traversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
-            limits, schema, storageSchema, maxReplayRounds, operatorDataSource);
+            limits, schema, storageSchema, maxReplayRounds);
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
         view = name;
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
@@ -165,25 +173,33 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     async Task ValidateOperator(NpgsqlConnection session, CancellationToken ct)
     {
-        static async Task<(string Database, string Role)> Identity(NpgsqlConnection connection, CancellationToken ct)
-        {
-            await using var command = new NpgsqlCommand("select current_database(), current_user", connection);
-            await using var reader = await command.ExecuteReaderAsync(ct);
-            await reader.ReadAsync(ct);
-            return (reader.GetString(0), reader.GetString(1));
-        }
-
-        if (await Identity(sql, ct) != await Identity(session, ct))
-            throw new InvalidOperationException("The operator session must use the same PostgreSQL database and role as the view.");
+        // Backend PIDs can repeat across servers. Match the live session's start time too.
+        // This works over Unix sockets and does not require pg_control_system privileges.
+        await using var live = new NpgsqlCommand("""
+            select current_database(), current_user, pid, backend_start
+            from pg_catalog.pg_stat_activity where pid = pg_backend_pid()
+            """, sql);
+        await using var reader = await live.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct) || reader.IsDBNull(3))
+            throw new RootedViewOperatorMismatchException();
+        await using var check = new NpgsqlCommand("""
+            select exists(select from pg_catalog.pg_stat_activity
+                where current_database() = $1 and current_user = $2 and pid = $3 and backend_start = $4)
+            """, session);
+        check.Parameters.AddWithValue(reader.GetString(0));
+        check.Parameters.AddWithValue(reader.GetString(1));
+        check.Parameters.AddWithValue(reader.GetInt32(2));
+        check.Parameters.AddWithValue(reader.GetDateTime(3));
+        if (await check.ExecuteScalarAsync(ct) is not true)
+            throw new RootedViewOperatorMismatchException();
     }
 
     async Task<PostgresSessionLease> AcquireOperator(CancellationToken ct)
     {
-        if (operatorDataSource is null)
-            return await PostgresSessionLease.AcquireIsolatedAsync(sql, buildLock, ct);
-
         // Initialization can happen on another worker. Check the actual session before taking the lease.
-        var connection = await operatorDataSource.OpenConnectionAsync(ct);
+        var connection = operatorDataSource is null
+            ? await PostgresSessionLease.OpenIsolatedAsync(sql, ct)
+            : await operatorDataSource.OpenConnectionAsync(ct);
         try
         {
             await ValidateOperator(connection, ct);

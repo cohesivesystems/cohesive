@@ -2,7 +2,9 @@ using MongoDB.Driver;
 using Npgsql;
 
 // The example owns its disposable SQL tables and a fresh Mongo collection.
-await using var database = NpgsqlDataSource.Create($"Host=127.0.0.1;Port={args[0].Split(':').Last()};Username=postgres;Password=local-example");
+var connectionString = $"Host=127.0.0.1;Port={args[0].Split(':').Last()};Username=postgres;Password=local-example";
+await using var database = NpgsqlDataSource.Create(connectionString);
+await using var operators = NpgsqlDataSource.Create(connectionString + ";Pooling=false;Enlist=false");
 await using var sql = await database.OpenConnectionAsync();
 using var mongo = new MongoClient($"mongodb://{args[1]}");
 var facilities = mongo.GetDatabase("example").GetCollection<Facility>($"facilities_{Guid.NewGuid():N}");
@@ -15,7 +17,7 @@ await new NpgsqlCommand("""
     """, sql).ExecuteNonQueryAsync();
 await facilities.InsertOneAsync(new("f", "Dock"));
 
-var view = LoadSearch.Bind(sql, facilities, operatorDataSource: database);
+var view = LoadSearch.Bind(sql, facilities, operatorDataSource: operators);
 await view.InitializeAsync();
 // Reject dependency publication on the second page after its documents have been written.
 await new NpgsqlCommand("""
@@ -34,7 +36,7 @@ await sql.OpenAsync();
 await new NpgsqlCommand("""
     alter table public.cohesive_root_dependencies drop constraint fail_second_page
     """, sql).ExecuteNonQueryAsync();
-view = LoadSearch.Bind(sql, facilities, operatorDataSource: database);
+view = LoadSearch.Bind(sql, facilities, operatorDataSource: operators);
 Check(await view.BackfillAsync() == 3);
 Check(await view.GetAsync("e") is not null);
 var old = new Facility("f", "Dock");
@@ -61,7 +63,7 @@ Check(await view.ApplyAsync(new Load("b"), null) == 1);
 Check(await view.GetAsync("b") is null);
 Check(await view.ApplyAsync(renamed, null) == 2);
 
-var rebuilt = LoadSearch.Bind(sql, facilities, "fresh", pageSize: 3, operatorDataSource: database);
+var rebuilt = LoadSearch.Bind(sql, facilities, "fresh", pageSize: 3, operatorDataSource: operators);
 Check(await rebuilt.BackfillAsync() == 4);
 foreach (var id in new[] { "a", "b", "c", "d", "e" })
     Check(System.Text.Json.JsonSerializer.Serialize(await view.GetAsync(id)) ==

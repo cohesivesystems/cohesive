@@ -3,7 +3,8 @@
 Run `eng/examples/load-search/run.sh` with .NET 10 and Docker Compose. It creates disposable PostgreSQL and MongoDB services on loopback, runs [the checks](Program.cs) and removes the services. [LoadSearch.cs](LoadSearch.cs) contains the entire application binding and typed relation.
 
 ```csharp
-var view = LoadSearch.Bind(sql, facilities, operatorDataSource: database);
+await using var operators = NpgsqlDataSource.Create(connectionString + ";Pooling=false;Enlist=false");
+var view = LoadSearch.Bind(sql, facilities, operatorDataSource: operators);
 await view.InitializeAsync(ct);
 await view.BackfillAsync(ct);
 
@@ -59,9 +60,9 @@ A successful cutover covers changes committed through this adapter before public
 
 ### Recovering an interrupted build
 
-A nonblocking PostgreSQL session lease permits one scanner per view. Backfill and abort each need a separate session for the lease and protected root operations. Pass the configured `NpgsqlDataSource` as `operatorDataSource` for connection reuse, password providers, TLS settings, type mappings and physical connection initializers. Use the same database and role with session affinity, no ambient transaction, and sufficient spare pool capacity. An operator using the same pool as the live connection needs at least two slots. Initialization, backfill and abort compare `current_database()` and `current_user` on the live and operator sessions before touching storage. These names can match across clusters, so configure both connections for the same cluster.
+A nonblocking PostgreSQL session lease permits one scanner per view. Backfill and abort each need a separate session for the lease and protected root operations. Pass the configured `NpgsqlDataSource` as `operatorDataSource` for connection reuse, password providers, TLS settings, type mappings and physical connection initializers. Use the same database and role with session affinity, no ambient transaction, and sufficient spare pool capacity. Initialization checks the configured operator source. Backfill and abort check the actual session before taking the lease. The database and effective role must match. The operator must also see the live backend PID and start time in `pg_catalog.pg_stat_activity`. A failed match raises `RootedViewOperatorMismatchException` before accessing the store. Use sessions on the same PostgreSQL instance with access to that view.
 
-If an explicit unlock fails, the adapter clears the operator data source so that the locked session cannot return to circulation. This closes idle connections and retires busy ones when returned. Use a separate operator pool to isolate this recovery from other workloads.
+The example uses an unpooled operator data source so closing a lease cannot disrupt the application pool. Npgsql does not expose the live connection’s owning pool, so binding any pooled operator source emits a trace warning. If an explicit unlock fails, the adapter clears the operator data source so that the locked session cannot return to circulation. This closes idle connections and retires busy ones when returned. Use a separate operator pool to isolate this recovery from other workloads.
 
 Without a data source, the adapter uses `CloneWithAsync` to open a new unpooled connection per operation. This fallback does not reproduce all data source settings. Temporary tables and caller session state do not transfer. Source callbacks still use the resources bound by the application.
 

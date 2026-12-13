@@ -293,10 +293,12 @@ public sealed partial class PostgresRepositoryConformanceTests(ITestOutputHelper
 
     sealed class PostgresFactAttribute : FactAttribute
     {
-        public PostgresFactAttribute()
+        public PostgresFactAttribute(string? additionalConnection = null)
         {
             if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(ConnectionVariable)))
                 Skip = $"Set {ConnectionVariable} to run PostgreSQL repository conformance.";
+            else if (additionalConnection != null && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(additionalConnection)))
+                Skip = $"Set {additionalConnection} to test a second PostgreSQL instance.";
         }
     }
 

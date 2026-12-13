@@ -3,13 +3,15 @@ using Cohesive.Relations.Authoring;
 using Cohesive.Relations.IR;
 using Cohesive.Relations.Model;
 using Npgsql;
+using System.Text.Json.Serialization;
 
 namespace Cohesive.Tests.Storage.Conformance;
 
 public sealed partial class PostgresRepositoryConformanceTests
 {
     public sealed record Load(string Id);
-    public sealed record Stop(string Id, string LoadId, string Name, string Code);
+    public sealed record Stop(string Id, [property: JsonPropertyName("load_id")] string LoadId,
+        string Name, [property: JsonPropertyName("owner_code")] string Code);
     public sealed record Item(string Id, string Label);
     public sealed record Route(string Id, IReadOnlyList<Item> Stops);
 
@@ -30,6 +32,21 @@ public sealed partial class PostgresRepositoryConformanceTests
                 else
                     child.Field(i => i.Label, stops, s => s.Name);
             }).BuildRelation(new("Route"));
+    }
+
+    [Fact]
+    public void RootedViewOwnerMovesUseSerializedFieldNamesForBothRevisions()
+    {
+        var live = Routes(false);
+        var alternate = Routes(false, byCode: true);
+        var candidatePath = alternate.Plan.InputContract.Traversals.Single().Definition.SourceReference;
+        Assert.True(candidatePath.TryGetDirectFieldName(out var field));
+        Assert.Equal("owner_code", field);
+        var before = new Stop("1", "a", "Dock", "x");
+        var after = before with { LoadId = "b", Code = "y" };
+        Assert.Equal(["a", "b"], live.ChangeKeys(before, after));
+        Assert.Equal(["x", "y"], live.LookupKeys(before, after, candidatePath));
+        Assert.Equal(["x", "y"], alternate.ChangeKeys(before, after));
     }
 
     [PostgresFact]
@@ -409,20 +426,27 @@ public sealed partial class PostgresRepositoryConformanceTests
         }
     }
 
-    [PostgresFact]
-    public async Task RootedViewRejectsMismatchedOperatorDatabaseBeforeStoreAccess()
+    const string OtherInstance = "COHESIVE_POSTGRES_OTHER_CONNECTION_STRING";
+
+    [PostgresFact(OtherInstance)]
+    public async Task RootedViewRejectsAnotherInstanceWithIdenticalDatabaseAndRoleBeforeStoreAccess()
     {
-        var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable));
-        await using var sql = new NpgsqlConnection(options.ConnectionString);
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
         await sql.OpenAsync();
-        options.Database = sql.Database == "template1" ? "postgres" : "template1";
-        await using var other = NpgsqlDataSource.Create(options.ConnectionString);
+        await using var other = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable(OtherInstance)!);
+        await using (var check = other.CreateCommand("select current_database(), current_user"))
+        await using (var reader = await check.ExecuteReaderAsync())
+        {
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(sql.Database, reader.GetString(0));
+            Assert.Equal(sql.UserName, reader.GetString(1));
+        }
         var view = new PostgresRootedView<Load, Route>(sql, "configured", Routes(false), new RootedPageSources(),
             "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), "missing_schema",
             operatorDataSource: other);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => view.InitializeAsync());
-        await Assert.ThrowsAsync<InvalidOperationException>(() => view.BackfillAsync());
-        await Assert.ThrowsAsync<InvalidOperationException>(() => view.AbortBackfillAsync(Guid.NewGuid()));
+        await Assert.ThrowsAsync<RootedViewOperatorMismatchException>(() => view.InitializeAsync());
+        await Assert.ThrowsAsync<RootedViewOperatorMismatchException>(() => view.BackfillAsync());
+        await Assert.ThrowsAsync<RootedViewOperatorMismatchException>(() => view.AbortBackfillAsync(Guid.NewGuid()));
     }
 
     [PostgresFact]

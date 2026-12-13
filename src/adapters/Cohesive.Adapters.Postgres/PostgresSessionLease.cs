@@ -36,6 +36,13 @@ public sealed class PostgresSessionLease : IAsyncDisposable
     internal static async Task<PostgresSessionLease> AcquireIsolatedAsync(NpgsqlConnection template, long key,
         CancellationToken cancellationToken)
     {
+        var connection = await OpenIsolatedAsync(template, cancellationToken).ConfigureAwait(false);
+        return await AcquireOwnedAsync(connection, key, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<NpgsqlConnection> OpenIsolatedAsync(NpgsqlConnection template,
+        CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
         var options = new NpgsqlConnectionStringBuilder(template.ConnectionString)
             { Pooling = false, Multiplexing = false, Enlist = false };
@@ -49,7 +56,7 @@ public sealed class PostgresSessionLease : IAsyncDisposable
             await connection.DisposeAsync().ConfigureAwait(false);
             throw;
         }
-        return await AcquireOwnedAsync(connection, key, cancellationToken).ConfigureAwait(false);
+        return connection;
     }
 
     internal static async Task<PostgresSessionLease> AcquireOwnedAsync(NpgsqlConnection connection, long key,
@@ -95,16 +102,21 @@ public sealed class PostgresSessionLease : IAsyncDisposable
                 await command.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
             }
         }
-        catch (Exception error) when (error is NpgsqlException or InvalidOperationException)
+        catch (Exception error)
         {
             // Clear the owning data source. A separately built pool need not be
             // registered with the connection-string based ClearPool API.
-            pool!.Clear();
+            try { pool!.Clear(); }
+            catch (Exception clearError)
+            {
+                System.Diagnostics.Trace.TraceWarning("PostgreSQL pool clear failed: {0}", clearError.Message);
+            }
+            System.Diagnostics.Trace.TraceWarning("PostgreSQL lease unlock failed: {0}", error.Message);
         }
         finally
         {
             try { await Connection.DisposeAsync().ConfigureAwait(false); }
-            catch (Exception error) when (error is NpgsqlException or InvalidOperationException)
+            catch (Exception error)
             {
                 System.Diagnostics.Trace.TraceWarning("PostgreSQL lease cleanup failed: {0}", error.Message);
             }
