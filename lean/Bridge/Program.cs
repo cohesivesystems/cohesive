@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Linq.Expressions;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Cohesive.Execution;
 using Cohesive.Model;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Transitions.Execution;
@@ -17,31 +16,48 @@ var useSmt = args switch
 };
 var entity = ObjectEntityDefinition.For<Driver>(new("driver"));
 var policy = new ActivationPolicy(nameof(Driver.Active), nameof(Driver.RemainingBlockers));
+var driver = Expression.Parameter(typeof(Driver), "driver");
+var countField = Expression.Property(driver, policy.count);
+Expression<Func<Driver, bool, bool>> countEqualsZero = Expression.Lambda<Func<Driver, bool, bool>>(
+    Expression.Equal(countField, Expression.Constant(0)), driver, Expression.Parameter(typeof(bool), "command"));
+var zero = countEqualsZero.Compile();
+var activeFlag = Expression.Lambda<Func<Driver, bool>>(Expression.Property(driver, policy.target), driver).Compile();
+bool Valid(Driver state) => !activeFlag(state) || zero(state, true);
+
 var samples = (from active in new[] { false, true }
                from resolved in new[] { false, true }
                from count in new[] { 0, 1, 2, -1, int.MinValue, int.MaxValue }
                select new Driver(active, resolved, count)).ToArray();
 
-var (original, derived) = await Check("1", (d, _) => d.OriginalResolved, activate: true);
-if (!original.Contains(new Driver(false, true, 1)))
-    throw new InvalidOperationException("Expected the original admission counterexample.");
-Console.WriteLine($"Unsafe admission witness: {original.First(d => d.RemainingBlockers == 1)}");
+try
+{
+    var (original, derived) = await Check("1", (d, _) => d.OriginalResolved, activate: true, testInvalidInputs: true);
+    if (!original.Contains(new Driver(false, true, 1)))
+        throw new InvalidOperationException("Expected the original admission counterexample.");
+    Console.WriteLine($"Unsafe admission witness: {original.First(d => d.RemainingBlockers == 1)}");
 
-var (repaired, _) = await Check("2", derived, activate: true);
-if (repaired.Count != 0)
-    throw new InvalidOperationException("Repaired transition admitted an unsafe sample.");
-await Check("3", (d, _) => d.OriginalResolved, activate: false);
+    var (repaired, _) = await Check("2", derived, activate: true, verifyDerivedGuard: true);
+    if (repaired.Count != 0)
+        throw new InvalidOperationException("Repaired transition admitted an unsafe sample.");
+    await Check("3", (d, _) => d.OriginalResolved, activate: false);
+}
+catch (InvalidOperationException error)
+{
+    Console.Error.WriteLine(error.Message);
+    Environment.ExitCode = 1;
+}
 
 async Task<(List<Driver> Violations, Expression<Func<Driver, bool, bool>> Derived)> Check(
-    string revision, Expression<Func<Driver, bool, bool>> guard, bool activate)
+    string revision, Expression<Func<Driver, bool, bool>> guard, bool activate, bool testInvalidInputs = false,
+    bool verifyDerivedGuard = false)
 {
     var transition = TransitionAuthoring.Create<Driver, bool, bool>(
         entity.Shape, new("driver/reactivate"), new(revision), t => t
             .Requires(new("activation-eligibility"), guard, (driver, command) => false)
             .Set(new("activate"), driver => driver.Active, activate)
             .Return(new("activated"), TransitionOutcomeDisposition.Applied, true));
-    var compilation = transition.Compile();
-    var plan = compilation.Plan ?? throw new InvalidOperationException(string.Join("; ", compilation.Validation.Diagnostics));
+    var runner = OfflineTransition.Prepare(transition);
+    var plan = runner.Plan;
     var request = JsonSerializer.SerializeToNode(new
     {
         reference = plan.DefinitionReference,
@@ -56,7 +72,7 @@ async Task<(List<Driver> Violations, Expression<Func<Driver, bool, bool>> Derive
     var condition = result["condition"]!.GetValue<string>();
     Expression<Func<Driver, bool, bool>> predicate = condition switch
     {
-        "countEqualsZero" => (d, _) => d.RemainingBlockers == 0,
+        "countEqualsZero" => countEqualsZero,
         "true" => (_, _) => true,
         _ => throw new InvalidOperationException("Unsupported condition.")
     };
@@ -64,60 +80,58 @@ async Task<(List<Driver> Violations, Expression<Func<Driver, bool, bool>> Derive
     var rows = result["samples"]!.AsArray();
     if (rows.Count != samples.Length)
         throw new InvalidOperationException("Wrong result count.");
-    var inputs = samples;
-    if (useSmt)
-    {
-        var report = result["smt"]!;
-        var status = report["status"]!.GetValue<string>();
-        if (status != (revision == "1" ? "sat" : "unsat"))
-            throw new InvalidOperationException($"Unexpected solver result {report}.");
-        Console.WriteLine($"Revision {revision} SMT {report.ToJsonString()}");
-        if (status == "sat")
-        {
-            var witness = report["before"]!.Deserialize<Driver>()!;
-            inputs = [.. samples, witness];
-        }
-    }
     var violations = new List<Driver>();
-    for (var i = 0; i < inputs.Length; i++)
+    for (var i = 0; i < samples.Length; i++)
     {
-        var d = inputs[i];
-        var decision = TransitionReferenceInterpreter.DecideFullState(plan, new($"check-{i}"),
-            PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromBool(true)),
-            PortableValue.Concrete(plan.Definition.Observation, ObservationValue.FromObject(d)));
-        var accepted = decision.Kind is TransitionDecisionKind.Applied or TransitionDecisionKind.NoChange;
+        var d = samples[i];
+        var (actualAfter, outcome, decision) = runner.Execute(d, input: true, new($"check-{i}"));
         var safe = evaluate(d, true);
-        var actualAfter = decision.Kind == TransitionDecisionKind.Applied || (accepted && !decision.Patch.IsEmpty)
-            ? d with { Active = decision.Patch.Single().After.Value!.Value.Bool } : d;
-        if (i == samples.Length)
-        {
-            if (!accepted || d.Active || !actualAfter.Active || actualAfter.RemainingBlockers == 0
-                || actualAfter != result["smt"]!["after"]!.Deserialize<Driver>())
-                throw new InvalidOperationException($"C# failed to reproduce the SMT violation at {d}.");
-            continue;
-        }
         var row = rows[i]!;
         var expected = row["decision"]!;
         if (decision.Kind.ToString() != expected["kind"]!.GetValue<string>()
-            || decision.Outcome?.Value?.Bool != expected["outcome"]!.GetValue<bool>()
-            || safe != row["safe"]!.GetValue<bool>() || safe != (!activate || d.RemainingBlockers == 0)
-            || (revision == "2" && accepted != safe))
+            || outcome != expected["outcome"]!.GetValue<bool>()
+            || safe != row["safe"]!.GetValue<bool>() || safe != Valid(d with { Active = activate })
+            || (verifyDerivedGuard && decision.IsAccepted != safe))
             throw new InvalidOperationException($"Decision mismatch at {d} {decision.Kind} {decision.Patch.Length} {row}.");
-        if (accepted)
+        if (decision.IsAccepted)
         {
             var after = expected["after"]!.Deserialize<Driver>();
             if (after != actualAfter || after != (d with { Active = activate }))
                 throw new InvalidOperationException($"Patch mismatch at {d}.");
-            if (!safe && (!d.Active || d.RemainingBlockers == 0))
+            if (Valid(d) && !Valid(actualAfter))
                 violations.Add(d);
         }
     }
     Console.WriteLine($"Revision {revision}: {samples.Length} matched, WP {condition}, {violations.Count} unsafe admissions from valid states.");
-    if (revision == "1")
+    if (useSmt)
+    {
+        var report = result["smt"]!;
+        var status = report["status"]!.GetValue<string>();
+        Console.WriteLine($"Revision {revision} SMT {report.ToJsonString()}");
+        // The fixture covers both flags and both integer equivalence classes (zero and nonzero).
+        if (status != (violations.Count > 0 ? "sat" : "unsat"))
+            throw new InvalidOperationException($"Solver disagrees with activation cases: {report}.");
+        if (status == "sat")
+        {
+            var witness = report["before"]!.Deserialize<Driver>()!;
+            var replay = runner.Execute(witness, input: true, new("smt-witness"));
+            if (!replay.Decision.IsAccepted || !Valid(witness) || Valid(replay.State)
+                || replay.State != report["after"]!.Deserialize<Driver>())
+                throw new InvalidOperationException($"C# failed to reproduce the SMT violation at {witness}.");
+        }
+    }
+    if (testInvalidInputs)
     {
         var bad = request.DeepClone();
         bad["definition"]!["preconditions"]![0]!["predicate"]!["$expr"] = "parameter";
         await Analyze(bad, expectedFailure: "unsupported predicate");
+        bad = request.DeepClone();
+        bad["definition"]!["preconditions"]![0]!["predicate"] = new JsonObject
+        {
+            ["$expr"] = "binary", ["operator"] = "Add",
+            ["left"] = request["definition"]!["preconditions"]![0]!["predicate"]!.DeepClone()
+        };
+        await Analyze(bad, expectedFailure: "expected field equality");
         bad = request.DeepClone();
         bad["definition"]!["invariants"]!.AsArray().Add(new JsonObject());
         await Analyze(bad, expectedFailure: "embedded invariants unsupported");
@@ -133,7 +147,7 @@ async Task<(List<Driver> Violations, Expression<Func<Driver, bool, bool>> Derive
 
 async Task<JsonNode> Analyze(JsonNode request, string? expectedFailure = null)
 {
-    var start = new ProcessStartInfo(Path.GetFullPath(".lake/build/bin/cohesive-check"))
+    var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "cohesive-check"))
     {
         UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true,
         RedirectStandardError = true

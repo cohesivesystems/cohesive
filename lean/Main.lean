@@ -9,7 +9,11 @@ def main (args : List String) : IO UInt32 := do
   match Lean.Json.parse input >>= Cohesive.Bridge.analyze with
   | .ok (model, result) =>
     let response ← if args == ["--smt"] then do
-      pure (result.setObjVal! "smt" (← model.check))
+      try
+        pure (result.setObjVal! "smt" (← model.check))
+      catch err =>
+        IO.eprintln s!"activation/v1: SMT check failed: {err}"
+        return 1
     else pure result
     IO.println response.compress
     return 0

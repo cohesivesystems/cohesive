@@ -56,7 +56,7 @@ in this experiment. It can admit previously rejected requests, so an application
 that must retain additional business restrictions should conjoin its policy.
 The fixture compares decisions, outcomes, candidate states and safety values
 on 24 inputs per revision, including Int32 extrema. It distinguishes NoChange
-from Applied, checks a known violation and rejects four unsupported inputs.
+from Applied, checks a known violation and rejects five unsupported inputs.
 The original admits five unsafe samples from valid states. The repaired and
 deactivation revisions admit none in the catalog.
 
@@ -84,6 +84,7 @@ With an optional `z3` executable on PATH (tested with 4.13.4), run
 
 ```sh
 lake env lean --run TestSMT.lean
+bash TestBridge.sh
 dotnet Bridge/bin/Debug/net10.0/Bridge.dll --smt
 ```
 
@@ -108,13 +109,22 @@ variables and emits quantifier-free linear integer arithmetic and Booleans.
 Integers are mathematical. Text has equality only, so distinct literals get
 distinct integer IDs and other model IDs decode to fresh strings. Each solver
 query has a five-second timeout. A satisfiable result triggers a model request
-and independent replay through `Transition.decide`. Solver errors, malformed
+in the same Z3 session and independent replay through `Transition.decide`. Solver errors, malformed
 models and failed replay raise errors. Unknown remains inconclusive. The Lean
 proofs cover predicate generation. SMT translation and Z3 are trusted for
 unsatisfiability.
 
-The bridge bounds all imported integers to Int32 and replays the witness in
-the C# reference interpreter. The unused command is fixed to true there.
+The bridge bounds **input** integers to Int32. This suffices for activation/v1
+because integer fields are read only and the importer rejects arithmetic.
+Lean `.add` uses unbounded integers. An unsat result for a Lean body with
+addition gives no guarantee about C# wraparound or checked exceptions.
+Importing such bodies would require explicit overflow semantics.
+
+The C# offline runner projects the full candidate for sample comparisons and
+witness replay. The unused command is fixed to true. The build copies the Lean
+executable beside the bridge, so rebuild the bridge after changing Lean.
+`TestBridge.sh` checks both modes outside the repository, solver launch counts,
+missing or failed Z3, malformed replies and inconclusive results.
 `Imported.specialization` proves the compact host condition agrees with the
 general symbolic WP. The activation/v1 import restrictions still apply.
 

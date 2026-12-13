@@ -84,7 +84,7 @@ private abbrev Model := Std.HashMap String String
 private def parse (ctx : Context) (output : String) : Except String Model := do
   let tokens := ((output.replace "(" " ( ").replace ")" " ) ").splitToList
     Char.isWhitespace |>.filter (· != "")
-  let "sat" :: "(" :: rest := tokens | throw "expected a satisfiable model"
+  let "(" :: rest := tokens | throw "expected Z3 value list"
   let mut remaining := rest
   let mut model : Model := {}
   for (name, _) in ctx.vars do
@@ -140,28 +140,42 @@ def replay (t : Transition s c e o) (inv domain : Expr s c flag)
   if inv.eval a.after y then throw "assignment preserves invariant"
   return .counterexample x y a.after
 
-private def solve (input : String) : IO String :=
-  IO.FS.withTempFile fun h path => do
-    h.putStr input
-    h.flush
-    let r ← IO.Process.output {cmd := "z3", args := #["-smt2", path.toString]}
-    unless r.exitCode == 0 && r.stderr.isEmpty do
-      throw (IO.userError s!"Z3 failed: {r.stderr}{r.stdout}")
-    return r.stdout.trimAscii.toString
+-- Ask for values only after sat, in the same solver session. Closing stdin
+-- ends the session even for unknown and unsat, where get-value is invalid.
+private def solve (input : String) (ctx : Context) : IO (String × String) := do
+  let (child, errors, status) ← do
+    let (stdin, child) ← (← IO.Process.spawn {
+      cmd := "z3", args := #["-in", "-smt2"],
+      stdin := .piped, stdout := .piped, stderr := .piped }).takeStdin
+    let errors ← IO.asTask child.stderr.readToEnd Task.Priority.dedicated
+    stdin.putStr input
+    stdin.flush
+    let status := (← child.stdout.getLine).trimAscii.toString
+    if status == "sat" && !ctx.vars.isEmpty then
+      let names := String.intercalate " " (ctx.vars.toList.map Prod.fst)
+      stdin.putStrLn s!"(get-value ({names}))"
+      stdin.flush
+    pure (child, errors, status)
+  let values := (← child.stdout.readToEnd).trimAscii.toString
+  let code ← child.wait
+  let stderr ← IO.ofExcept errors.get
+  unless code == 0 && stderr.isEmpty do
+    throw (IO.userError s!"Z3 failed ({code}): {stderr}{status} {values}")
+  if (status != "sat" || ctx.vars.isEmpty) && !values.isEmpty then
+    throw (IO.userError s!"unexpected output after {status}: {values}")
+  return (status, values)
 
 /-- Search for a one-step invariant violation under an optional input assumption.
 Malformed responses and failed replays raise errors, never an unsat result. -/
 def check (t : Transition s c e o) (inv : Expr s c flag)
     (domain : Expr s c flag := .lit true) : IO (Result s c) := do
   let ((x, y, input), ctx) := (query (t.violation inv domain)).run {}
-  match ← solve input with
+  let (status, values) ← solve input ctx
+  match status with
   | "unsat" => return .unsat
   | "unknown" => return .unknown
   | "sat" =>
-    let mut m : Model := {}
-    if !ctx.vars.isEmpty then
-      let names := String.intercalate " " (ctx.vars.toList.map Prod.fst)
-      m ← IO.ofExcept (parse ctx (← solve (input ++ s!"(get-value ({names}))\n")))
+    let m ← if ctx.vars.isEmpty then pure {} else IO.ofExcept (parse ctx values)
     let before ← IO.ofExcept (record ctx m s x)
     let cmd ← IO.ofExcept (record ctx m c y)
     IO.ofExcept (replay t inv domain before cmd)

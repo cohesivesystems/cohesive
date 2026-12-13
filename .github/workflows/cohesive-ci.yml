@@ -13,6 +13,35 @@ permissions:
   contents: read
 
 jobs:
+  lean-semantics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: lean
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install Lean toolchain manager and Z3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y elan
+          python -m pip install --only-binary=:all: z3-solver==4.13.4.0
+          z3 --version
+      - name: Check Lean proofs and SMT replay
+        run: |
+          lake build
+          lake env lean --run TestSMT.lean
+      - name: Verify C# bridge and solver protocol
+        run: |
+          dotnet build Bridge -m:1
+          bash TestBridge.sh
+
   build-test-pack:
     runs-on: ubuntu-latest
     services:

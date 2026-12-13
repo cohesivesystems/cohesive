@@ -181,8 +181,11 @@ private def sample (model : Imported) (j : Json) : Except String Json := do
   let safe := (model.transition.body.symbolicWp model.invariant).eval x ()
   let decision ← match model.transition.decide x () with
     | .error reason => pure (Json.mkObj [("kind", .str "AdmissionRejected"), ("outcome", .bool reason)])
-    | .ok a => pure (Json.mkObj [("kind", .str (if model.target.read x == model.target.read a.after then "NoChange" else "Applied")), ("outcome", .bool a.outcome),
-        ("after", encode model.shape a.after)])
+    | .ok a =>
+      -- The profile has an existing subject, unique fields and no machine movements.
+      let after := encode model.shape a.after
+      let kind := if encode model.shape x == after then "NoChange" else "Applied"
+      pure (Json.mkObj [("kind", .str kind), ("outcome", .bool a.outcome), ("after", after)])
   return Json.mkObj [("safe", .bool safe), ("decision", decision)]
 
 def analyze (request : Json) : Except String (Imported × Json) := do

@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <None Include="../.lake/build/bin/cohesive-check" Link="cohesive-check" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../../src/Cohesive.Transitions/Cohesive.Transitions.csproj" />
   </ItemGroup>
 </Project>
