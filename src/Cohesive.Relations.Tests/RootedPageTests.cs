@@ -33,6 +33,8 @@ public sealed class RootedPageTests
     public void ChangeKeysFollowLookupDirectionAndDeduplicateUnchangedOwners()
     {
         var routes = Routes();
+        Assert.Contains(nameof(Load), Assert.Throws<ArgumentException>(() => routes.TraversalInput<Load>()).Message);
+        Assert.Contains(nameof(Item), Assert.Throws<ArgumentException>(() => routes.TraversalInput<Item>()).Message);
         var stop = new Stop("s", "a", "f");
         Assert.Equal(["a", "b"], routes.ChangeKeys(stop, stop with { LoadId = "b" }));
         Assert.Equal(["a"], routes.ChangeKeys(stop, stop with { FacilityId = "g" }));

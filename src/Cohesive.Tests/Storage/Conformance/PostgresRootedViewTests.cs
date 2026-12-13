@@ -13,12 +13,13 @@ public sealed partial class PostgresRepositoryConformanceTests
     public sealed record Item(string Id, string Label);
     public sealed record Route(string Id, IReadOnlyList<Item> Stops);
 
-    static RootedRelation<Route> Routes(bool useCode)
+    static RootedRelation<Route> Routes(bool useCode, bool byCode = false)
     {
         var author = RelationQuery.Expression();
         var loads = author.Source<Load>();
         var stops = author.TraverseInverse(loads.Node, loads.Binding,
-            author.Relationship<Stop, Load>(s => s.LoadId, id: new("Stop.Load")),
+            byCode ? author.Relationship<Stop, Load>(s => s.Code, id: new("Stop.Code"))
+                : author.Relationship<Stop, Load>(s => s.LoadId, id: new("Stop.Load")),
             joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
         return author.SingleOrDefault<Route>().From(stops, loads, l => l.Id)
             .Identity(r => r.Id)
@@ -235,5 +236,111 @@ public sealed partial class PostgresRepositoryConformanceTests
                 await Task.WhenAny(rebuild, Task.Delay(TimeSpan.FromSeconds(5)));
             await Execute($"drop schema {schema} cascade");
         }
+    }
+
+    [PostgresFact]
+    public async Task RootedViewMergesIncompatibleLookupsAndResumesAfterReplayLimit()
+    {
+        var schema = "replay_" + Guid.NewGuid().ToString("N");
+        var connection = Environment.GetEnvironmentVariable(ConnectionVariable);
+        await using var sql = new NpgsqlConnection(connection);
+        await using var worker = new NpgsqlConnection(connection);
+        await sql.OpenAsync();
+        await worker.OpenAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = timeout.Token;
+        await using var setup = new NpgsqlCommand($"""
+            create schema {schema};
+            create table {schema}.loads(id text collate "C" primary key);
+            insert into {schema}.loads values ('a'),('b');
+            """, sql);
+        await setup.ExecuteNonQueryAsync(ct);
+        try
+        {
+            Stop[] stops = [new("1", "a", "First", "b"), new("2", "b", "Second", "a")];
+            var sources = new RootedPageSources().Bind<Stop>((keys, _) =>
+                Task.FromResult(stops.Where(s => keys.Contains(s.LoadId)).ToArray()));
+            var live = new PostgresRootedView<Load, Route>(sql, "routes", Routes(false), sources,
+                "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), schema);
+            await live.InitializeAsync(ct);
+            await live.BackfillAsync(ct);
+
+            // The candidate groups stops by Code instead of LoadId. Write both old lookup
+            // keys during the scan, then replace one receipt during the fallback pass.
+            var reads = 0;
+            var changed = new RootedPageSources().Bind<Stop>(async (keys, token) =>
+            {
+                var captured = stops.Where(s => keys.Contains(s.Code)).ToArray();
+                reads++;
+                if (reads == 2)
+                {
+                    await live.ApplyAsync(null, stops[0], token);
+                    await live.ApplyAsync(null, stops[1], token);
+                }
+                if (reads == 3)
+                {
+                    var old = stops[1];
+                    stops[1] = old with { Name = "Updated" };
+                    await live.ApplyAsync(old, stops[1], token);
+                }
+                return captured;
+            });
+            var candidate = new PostgresRootedView<Load, Route>(worker, "routes", Routes(false, byCode: true), changed,
+                "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), schema, maxReplayRounds: 1);
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => candidate.BackfillAsync(ct));
+            Assert.Contains("replay", error.Message);
+            Assert.Equal(4, reads);
+            Assert.NotNull(await candidate.PendingBackfillAsync(ct));
+            Assert.Equal("Updated", Assert.Single((await live.GetAsync("b", ct))!.Stops).Label);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => candidate.GetAsync("a", ct));
+            Assert.Equal(0, await candidate.BackfillAsync(ct));
+            Assert.Equal(6, reads);
+            Assert.Equal("Updated", Assert.Single((await candidate.GetAsync("a", ct))!.Stops).Label);
+            Assert.Null(await candidate.PendingBackfillAsync(ct));
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"drop schema {schema} cascade", sql);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresFact]
+    public async Task RootedViewBorrowedLeaseCancellationPreservesSessionAndPool()
+    {
+        var channel = "lease_" + Guid.NewGuid().ToString("N");
+        var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable))
+            { ApplicationName = channel, MaxPoolSize = 2 };
+        await using var database = NpgsqlDataSource.Create(options.ConnectionString);
+        await using var borrowed = await database.OpenConnectionAsync();
+        var session = borrowed.ProcessID;
+        long key = Random.Shared.NextInt64();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            PostgresSessionLease.AcquireAsync(borrowed, key, false, new CancellationToken(true)));
+
+        // PostgreSQL notifications are consumed on the next round trip. Cancel while reading
+        // the grant response, after dispatch, without relying on a timer or a sleeping backend.
+        using var cancellation = new CancellationTokenSource();
+        borrowed.Notification += (_, e) => { if (e.Channel == channel) cancellation.Cancel(); };
+        await using var listen = new NpgsqlCommand($"listen {channel}", borrowed);
+        await listen.ExecuteNonQueryAsync();
+        int peer;
+        await using (var sender = await database.OpenConnectionAsync())
+        {
+            peer = sender.ProcessID;
+            await using var notify = new NpgsqlCommand($"notify {channel}", sender);
+            await notify.ExecuteNonQueryAsync();
+        }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            PostgresSessionLease.AcquireAsync(borrowed, key, false, cancellation.Token));
+        Assert.Equal(session, borrowed.ProcessID);
+        await using (var other = await database.OpenConnectionAsync())
+        {
+            Assert.Equal(peer, other.ProcessID);
+            await using var check = await PostgresSessionLease.AcquireAsync(other, key, false, default);
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                PostgresSessionLease.AcquireAsync(borrowed, key, false, default));
+        }
+        await using var retry = await PostgresSessionLease.AcquireAsync(borrowed, key, false, default);
     }
 }

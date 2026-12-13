@@ -29,13 +29,19 @@ Use a dedicated open PostgreSQL session per worker, including separate connectio
 | Rebuilding or interrupted | Serves the published plan | Updates the published plan and records pending lookups for the build |
 | Published and idle | Returns the document, or null for a missing or filtered root | Refreshes affected roots, including zero for an unrelated change |
 
-Deliver committed changes through the currently published plan. The live update and its pending keys commit together in one transaction, even for changes spanning many pages. The private build scans roots in bounded pages and commits each page with its cursor. Before publication it resolves pending keys against its own dependencies and rereads current source data. An incompatible lookup path triggers a bounded rescan. Repeated keys coalesce. A newer change during replay receives a new receipt and remains pending. Publication checks for outstanding work under the same transaction lock as change delivery and retires the previous generation atomically.
+### Throughput and replay
+
+Deliver committed changes through the currently published plan. **One live change runs at a time per view.** The write lock covers provider reads, every affected page, and the pending keys for the build. This keeps the entire change atomic. A slow provider or high fan-out delays the next change, build registration, cutover and abort. With a mean lock hold of 200 ms, for example, the upper bound is about five changes per second for that view. This example assumes continuous demand and zero overhead between changes. Smaller pages bound memory but do not shorten the transaction to one page. Use provider timeouts and measure change latency at realistic fan-out.
+
+Private scans and replay read providers outside the write lock. The scan commits each page with its cursor. Each replay round captures the highest pending receipt and handles only receipts through that point. All incompatible lookup paths in that round share one paginated rescan. Root changes still replay individually so a deleted root cannot survive a scan of current data. A new change to a key being replayed gets a new receipt and stays pending for the next round.
+
+Publication rechecks the queue under the write lock and retires the previous generation atomically. If the queue is still busy after `maxReplayRounds` (default 8), `BackfillAsync` throws with the generation ID and keeps the live generation published. Resume the private build after write pressure falls, or discard it. The cap bounds rounds per invocation. The number of pages in each round depends on the work already pending.
 
 A successful cutover covers changes committed through this adapter before publication. Retry an unacknowledged change against the current plan if cutover won the race. The caller still owns feed delivery, ordering and acknowledgements. There is no cross-store snapshot or automatic CDC. Keep sources settled during initial load and for inputs only available to the new plan, or retain those events for delivery after publication. Budget for two generations, pending keys, and possible replay lag under sustained writes.
 
 ### Recovering an interrupted build
 
-A nonblocking PostgreSQL session lease permits one scanner per view. A restart with the same revision resumes scan and replay. An idle build from another deployment can be inspected through the live binding. To deliberately discard that build, pass its observed generation ID.
+A nonblocking PostgreSQL session lease permits one scanner per view. Acquisition checks cancellation before dispatch and again after the grant response. Cancellation after a grant releases that lock and leaves the borrowed session and its pool open. A restart with the same revision resumes scan and replay. An idle build from another deployment can be inspected through the live binding. To deliberately discard that build, pass its observed generation ID.
 
 ```csharp
 var pending = await view.PendingBackfillAsync(ct);
@@ -54,6 +60,6 @@ The target tables default to the root table's schema. Set `storageSchema` to sel
 
 ## Coverage
 
-The live case covers Load → Stop → Facility. [PostgreSQL CI coverage](../../../src/Cohesive.Tests/Storage/Conformance/PostgresRootedViewTests.cs) changes a projection, rejects a dependency write on page two, reconnects, resumes and verifies cleanup. A second test pauses scan and replay to exercise concurrent writes, competing workers, and guarded abort. [The twelve-input test](../../../src/Cohesive.Relations.Tests/LoadSearchPageTests.cs) exercises concurrent reads and four sibling collections in process. Global string IDs and one CLR type per traversal are required for typed binding. Each persisted dependency uses its compiled traversal input ID. Children use ordinal identity order. Sibling joins can multiply intermediate rows.
+The live case covers Load → Stop → Facility. [PostgreSQL CI coverage](../../../src/Cohesive.Tests/Storage/Conformance/PostgresRootedViewTests.cs) changes a projection, rejects a dependency write on page two, reconnects, resumes and verifies cleanup. Other tests cover concurrent writes during scan and replay, competing workers, guarded abort, merged fallback scans, replay exhaustion and resume, and lease cancellation. [The twelve-input test](../../../src/Cohesive.Relations.Tests/LoadSearchPageTests.cs) exercises concurrent reads and four sibling collections in process. Global string IDs and one CLR type per traversal are required for typed binding. Each persisted dependency uses its compiled traversal input ID. Children use ordinal identity order. Sibling joins can multiply intermediate rows.
 
 The adapter trades reverse source queries for indexed writes in PostgreSQL. Storage's partitioned rebuild, inverse impact plans and Elasticsearch publication remain separate.

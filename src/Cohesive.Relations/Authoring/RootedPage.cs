@@ -54,7 +54,11 @@ public sealed partial class RootedRelation<TResult>
     {
         if (!sourceTypes.TryGetValue(typeof(T), out var shape))
             throw new ArgumentException($"Unknown source type {typeof(T)}.");
-        return Plan.InputContract.Traversals.Single(t => t.ResultShape == shape).Input.Id;
+        var matches = Plan.InputContract.Traversals.Where(t => t.ResultShape == shape).Take(2).ToArray();
+        if (matches.Length != 1)
+            throw new ArgumentException($"Expected exactly one traversal for {typeof(T)}. " +
+                (matches.Length == 0 ? "No traversal produces this type." : "Multiple traversals produce this type."));
+        return matches[0].Input.Id;
     }
 
     /// <summary>Extracts distinct lookup keys from change images using the same identity and owner

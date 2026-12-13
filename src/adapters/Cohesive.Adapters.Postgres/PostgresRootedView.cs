@@ -29,13 +29,15 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     readonly string table;
     readonly string key;
     readonly int pageSize;
+    readonly int maxReplayRounds;
     readonly RootedPageLimits limits;
 
     /// <summary>Bind the root table and document key. The view name identifies the partition and binding revision.
     /// The compiled plan fingerprint additionally separates changes to relation semantics.</summary>
     public PostgresRootedView(NpgsqlConnection sql, string name, RootedRelation<TDocument> relation,
         RootedPageSources sources, string rootTable, string rootKey, Func<NpgsqlDataReader, TRoot> read,
-        Func<TDocument, string> documentId, RootedPageLimits limits, string schema = "public", string? storageSchema = null)
+        Func<TDocument, string> documentId, RootedPageLimits limits, string schema = "public", string? storageSchema = null,
+        int maxReplayRounds = 8)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(limits);
@@ -45,6 +47,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         this.sources = sources ?? throw new ArgumentNullException(nameof(sources));
         this.read = read ?? throw new ArgumentNullException(nameof(read));
         this.documentId = documentId ?? throw new ArgumentNullException(nameof(documentId));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReplayRounds);
+        this.maxReplayRounds = maxReplayRounds;
         pageSize = limits.Roots;
         this.limits = limits;
         store = Quote(storageSchema ?? schema);
@@ -133,8 +137,9 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         return deleted == 1;
     }
 
-    // This short admission fence orders registration and cutover with complete change transactions.
-    // The scanner and replay never hold it during their provider reads.
+    // One live change holds this gate across all reads and writes to keep its documents and
+    // replay keys atomic. Build registration, cutover and abort wait behind it. Scan and
+    // replay read providers outside the gate.
     async Task Gate(CancellationToken ct)
     {
         await using var gate = Command("select pg_advisory_xact_lock($1)", writeLock);
@@ -142,18 +147,22 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     }
 
     /// <summary>Build or resume under one session lease. Replay delivered changes before atomic cutover.
-    /// The count includes scanned roots only. Concurrent workers must use separate connections.</summary>
+    /// The count includes scanned roots only. Concurrent workers must use separate connections.
+    /// If replay cannot catch up within the configured rounds, the build remains resumable.</summary>
     public async Task<long> BackfillAsync(CancellationToken ct = default)
     {
         await using var lease = await PostgresSessionLease.AcquireAsync(sql, buildLock, false, ct);
         var (generation, cursor) = await BeginBuild(ct);
         var count = await Refresh(generation, cursor, null, [], WriteMode.Scan, ct);
-        do
+        for (var round = 0; round < maxReplayRounds; round++)
         {
-            while (await ReplayOne(generation, ct))
-                ct.ThrowIfCancellationRequested();
-        } while (!await TryPublish(generation, ct));
-        return count;
+            await ReplayRound(generation, ct);
+            if (await TryPublish(generation, ct))
+                return count;
+        }
+        throw new InvalidOperationException(
+            $"Backfill {generation} still has pending changes after {maxReplayRounds} replay rounds. " +
+            "The published generation is unchanged. Resume with BackfillAsync or discard with AbortBackfillAsync.");
     }
 
     async Task<(Guid Id, string Cursor)> BeginBuild(CancellationToken ct)
@@ -199,7 +208,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             edge.Input.Direction == RelationshipTraversalDirection.Inverse ? edge.Definition.SourceReference.ToString() : null });
 
     /// <summary>Atomically refresh the published view and record lookup invalidations for any private build.
-    /// Deliver changes through the published revision after source commit. Retry failures before acknowledging.</summary>
+    /// Deliver changes through the published revision after source commit. Retry failures before acknowledging.
+    /// One change per view can run at a time, including provider reads and all affected pages.</summary>
     public async Task<long> ApplyAsync<T>(T? before, T? after, CancellationToken ct = default) where T : class
     {
         var keys = relation.ChangeKeys(before, after);
@@ -236,11 +246,35 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         return count;
     }
 
-    async Task<bool> ReplayOne(Guid generation, CancellationToken ct)
+    async Task ReplayRound(Guid generation, CancellationToken ct)
+    {
+        // Every new or repeated invalidation gets a later receipt. Never chase those in this round.
+        await using var high = Command($"select max(receipt) from {store}.cohesive_root_pending where scope=$1", generation);
+        if (await high.ExecuteScalarAsync(ct) is not long through)
+            return;
+
+        // An owner key from a changed relationship may have no meaning in the new plan.
+        // One scan covers all such invalidations. Root changes still need individual replay
+        // because a scan of current rows cannot remove a deleted root.
+        string[] known = ["", .. relation.Plan.InputContract.Traversals.Select(Route)];
+        var unmatched = $"from {store}.cohesive_root_pending where scope=$1 and receipt <= $2 and route <> all($3)";
+        await using var check = Command($"select 1 {unmatched} limit 1", generation, through, known);
+        if (await check.ExecuteScalarAsync(ct) != null)
+        {
+            await Refresh(generation, "", null, [], WriteMode.Replay, ct);
+            await using var clear = Command($"delete {unmatched}", generation, through, known);
+            await clear.ExecuteNonQueryAsync(ct);
+        }
+        while (await ReplayOne(generation, through, ct))
+            ct.ThrowIfCancellationRequested();
+    }
+
+    async Task<bool> ReplayOne(Guid generation, long through, CancellationToken ct)
     {
         await using var next = Command($"""
-            select receipt, route, lookup from {store}.cohesive_root_pending where scope=$1 order by receipt limit 1
-            """, generation);
+            select receipt, route, lookup from {store}.cohesive_root_pending
+            where scope=$1 and receipt <= $2 order by receipt limit 1
+            """, generation, through);
         long receipt;
         string route, lookup;
         await using (var reader = await next.ExecuteReaderAsync(ct))
@@ -253,13 +287,10 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         }
         if (route.Length == 0)
             await Replace(generation, [lookup], WriteMode.Replay, ct);
-        else if (relation.Plan.InputContract.Traversals.SingleOrDefault(t => Route(t) == route) is { } edge)
-            await Refresh(generation, "", edge.Input.Id.Value, [lookup], WriteMode.Replay, ct);
         else
         {
-            // A changed relationship can use a different owner key. Rehydrate the candidate
-            // in bounded pages instead of applying an incompatible key to its dependency index.
-            await Refresh(generation, "", null, [], WriteMode.Replay, ct);
+            var edge = relation.Plan.InputContract.Traversals.Single(t => Route(t) == route);
+            await Refresh(generation, "", edge.Input.Id.Value, [lookup], WriteMode.Replay, ct);
         }
         // A concurrent update to the same key gets a fresh receipt. Leave it for another pass.
         await using var ack = Command($"delete from {store}.cohesive_root_pending where scope=$1 and receipt=$2", generation, receipt);
