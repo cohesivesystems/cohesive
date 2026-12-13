@@ -23,7 +23,7 @@ using CanonicalProcessDefinition = Cohesive.Processes.IR.ProcessDefinition;
 
 namespace Cohesive.Tests.ExecutionKernel;
 
-public sealed class DurableTaskSequentialProcessInterpreterTests
+public sealed partial class DurableTaskSequentialProcessInterpreterTests
 {
     static readonly DateTimeOffset StartedAtUtc = new(2026, 8, 9, 12, 0, 0, TimeSpan.Zero);
     static readonly ValueContract StringContract = new(new ScalarTypeRef(ScalarTypeKind.String));

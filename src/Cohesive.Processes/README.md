@@ -136,6 +136,91 @@ ambient service survives into the persisted definition.
 - Cancellation finalization, compensation requirements, retries, and recovery policy.
 - Static validation, capability realization, simulation, reference execution, and durable-runtime interpretation.
 
+## Compensate committed requests
+
+Declare a scope inside an existing `ProcessModel.Execute`. In this shipping example the warehouse
+reserves inventory and the bank authorizes payment before the carrier books a shipment.
+
+```csharp
+var scope = process.Scope("shipping", bindings, ShippingOutcome.InterventionRequired)
+    .CompensateOnFailure();
+
+var reservation = await scope.Effect(reserve, order, compensate: release,
+    onRefused: ShippingOutcome.Rejected, id: new("reserve"));
+if (reservation == "short")
+    return process.Fail(ShippingOutcome.OutOfStock);
+
+var authorization = await scope.Effect(authorize, order, compensate: revoke,
+    onRefused: ShippingOutcome.Compensated, id: new("authorize"));
+if (order == "withdraw")
+{
+    await scope.Compensate();
+    return ShippingOutcome.Withdrew;
+}
+
+await scope.Effect(book, order, onRefused: ShippingOutcome.Compensated, id: new("book"));
+await scope.Complete();
+
+await process.EmitEvent(booked, reservation);
+return ShippingOutcome.Completed;
+```
+
+| Trigger | Recovery and outcome |
+|---|---|
+| Reservation refused | Fails with `Rejected` without releasing anything |
+| Short reservation | Releases inventory and fails with `OutOfStock` |
+| Withdrawal after authorization | Revokes payment, releases inventory and returns `Withdrew` |
+| Booking refused | Revokes payment, releases inventory and fails with `Compensated` |
+| Booking succeeds | Closes the scope, emits the booking event and returns `Completed` |
+| A later step fails after completion | Leaves the booking and its earlier commitments intact |
+| Correction refused | Fails with `InterventionRequired` before releasing earlier dependencies |
+| Ambiguous effect or correction | Waits for reconciliation or escalation before proceeding |
+
+A definitive refusal of a scoped request always unwinds earlier committed effects.
+`CompensateOnFailure()` extends recovery to authored failures and termination.
+Use `await scope.Compensate()` immediately before a return to request recovery explicitly.
+An explicit request followed by `return process.Fail(...)` unwinds once.
+The application owns the result type and the outcome names.
+
+Give each provider protocol one result attesting commitment and typed failures that guarantee
+no commitment. The correction takes the entire committed receipt, including every key it needs.
+Supply a durable binding catalog built with `BindDurably` and use the same bindings for execution.
+Providers must honor the declared idempotency keys, reconciliation lookup and retention window.
+A timeout or lost response cannot establish refusal.
+
+The generator emits ordinary Process request nodes. Each exit gets a reverse path through
+the receipts available at that point. With N paired effects, the refusal paths alone generate
+N × (N − 1) / 2 corrective requests. A final booking refusal adds N more. The generator warns
+with `COHPC008` above 128 corrective request nodes across all exits. This counts the static
+graph, independent of how many requests run for one order. Trace the
+`/compensate/` requests and the terminal detail to distinguish compensation from intervention.
+A worker restart resumes the durable attempt. A crash alone does not trigger compensation.
+
+Use one sequential scope in the root body with `ProcessRecoveryPolicy.ContinueAttempt`.
+Register effects on the straight-line path. Branches can request recovery or return early.
+Only confirmed `scope.Effect` receipts participate in compensation. By default the scope runs
+from its declaration to process exit. To continue with independent work, call
+`await scope.Complete()` once in the root body. Completion ends recovery ownership on the
+success path. Receipt values stay readable and the process can now emit events, send replies
+or run transitions. A later failure cannot trigger the completed scope's corrections.
+Reusing the scope or completing it conditionally produces a compiler error.
+
+Completion is a control-flow boundary. It adds no database commit, durable checkpoint or
+atomic publication guarantee. Use the ordinary event delivery and recovery policies for
+downstream work.
+
+Inside the scope, the generator rejects plain `process.Effect` calls, child invocations,
+entity transitions, event emission, signal sends and replies. A transition receipt alone
+does not specify a correction. Put independent work outside the scope or express reversible
+work as a scoped request with its own correction. Reads and durable cuts can still occur
+between effects.
+
+An unpaired final effect must lead directly to a successful return or `scope.Complete()`.
+Atomic database scopes, nested or parallel compensation and cancellation triggers are
+outside this model.
+Corrections are observable operations and provide no global isolation.
+See the [executable shipping fixture](../Cohesive.Tests/ExecutionKernel/ProcessCompensationScopeTests.cs).
+
 ## Identity and durability
 
 Conventions are appropriate for local structural nodes. Explicit occurrence identities remain available when an
