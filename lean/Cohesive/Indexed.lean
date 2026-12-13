@@ -81,6 +81,34 @@ def CollectionEnrichment.prepare (e : CollectionEnrichment s l t) (rows : List (
     e.assemble.eval x (ys.map (fun y => e.project.eval x y), ())
   exact (Indexed.probe rows e.predicate).mapWith assemble
 
+namespace Parallel
+
+-- Keep the wait behind a call boundary so the caller computes the right
+-- branch while the spawned left branch is runnable.
+@[noinline] private def finish (task : Task α) (right : β) := (task.get, right)
+
+/-- Pure fork/join. The result positions are independent of completion order. -/
+@[noinline] def pair (left : Unit → α) (right : Unit → β) : α × β :=
+  finish (Task.spawn left) (right ())
+
+theorem pair_eq (left : Unit → α) (right : Unit → β) :
+    pair left right = (left (), right ()) := rfl
+
+-- Preserve short-circuiting when the right branch is sequential.
+def ordered (fork : Bool) (left : Unit → α) (right : Unit → β)
+    (join : α → (Unit → β) → γ) : γ :=
+  if fork then
+    let (a, b) := pair left right
+    join a (fun _ => b)
+  else join (left ()) right
+
+theorem ordered_eq (fork : Bool) (left : Unit → α) (right : Unit → β)
+    (join : α → (Unit → β) → γ) :
+    ordered fork left right join = join (left ()) right := by
+  cases fork <;> rfl
+
+end Parallel
+
 namespace MultiEnrichment
 
 private def prepareField (db : Record c) :
@@ -94,19 +122,29 @@ private def prepareField (db : Record c) :
     (Indexed.probe (rel.read db) pred).mapWith (γ := Except Enrichment.Failure (List (Record item))) fun x ys =>
       .ok (ys.map fun y => proj.eval x y)
 
-/-- Build each field's access path once for the supplied immutable catalog. -/
-def prepare : (e : MultiEnrichment s c t) → (db : Record c) → Prepared (e.apply db)
-  | .nil, _ => ⟨[], fun _ => .ok (), fun _ => rfl⟩
-  | .cons (name := name) head tail, db =>
+private def prepareWith : Nat → (e : MultiEnrichment s c t) → (db : Record c) → Prepared (e.apply db)
+  | _, .nil, _ => ⟨[], fun _ => .ok (), fun _ => rfl⟩
+  | forks, .cons (name := name) head tail, db =>
     let first := prepareField db head
-    let rest := prepare tail db
+    let rest := prepareWith (if first.access.isEmpty then forks else forks - 1) tail db
+    let fork := forks > 0 && !first.access.isEmpty && !rest.access.isEmpty
     ⟨first.access ++ rest.access, fun x =>
-      match first.run x with
-      | .error reason => .error (name, reason)
-      | .ok y => (rest.run x).map (y, ·), by
+      Parallel.ordered fork (fun _ => first.run x) (fun _ => rest.run x) fun result next =>
+        match result with
+        | .error reason => .error (name, reason)
+        | .ok y => (next ()).map (y, ·), by
         intro x
-        rw [first.correct, rest.correct]
+        simp only [Parallel.ordered_eq, first.correct, rest.correct]
         rfl⟩
+
+/-- Build each field's access path once for the supplied immutable catalog. -/
+def prepare (e : MultiEnrichment s c t) (db : Record c) := prepareWith 0 e db
+
+/-- At most lanes - 1 speculative lookup tasks per row. Source-only fields
+stay inline. The first failed field in declaration order wins. -/
+def prepareParallel (e : MultiEnrichment s c t) (db : Record c)
+    (lanes : Nat) (_positive : 0 < lanes := by decide) :=
+  prepareWith (lanes - 1) e db
 
 end MultiEnrichment
 end Cohesive

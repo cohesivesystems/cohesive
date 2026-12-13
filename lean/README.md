@@ -362,8 +362,7 @@ declaration order, omitting source-only fields.
 chunks. It keeps the indexes and accumulated output in memory. The batch size
 bounds the number of source rows processed together.
 Each indexed lookup owns its buckets, including when two fields use the same
-key. Prepare a new plan when the snapshot changes. This interpreter performs
-no remote fetches or concurrent scheduling.
+key. Prepare a new plan when the snapshot changes. All reads are local.
 
 * `Prepared.correct` proves per-row equality with the reference interpreter.
 * `Enrichment.batch_append` proves that a boundary preserves output order,
@@ -372,6 +371,41 @@ no remote fetches or concurrent scheduling.
   result at every positive chunk size, including nested lists and defaults.
 * `MultiEnrichment.indexed_order` and `indexed_failure` specialize that
   result to batch length, source positions and exact failure diagnostics.
+
+## Parallel enrichments and batches
+
+The same declaration supports two independent choices. Using the catalog above,
+
+```lean
+def concurrent := badges.prepareParallel catalog 3
+#eval concurrent.run ada
+#eval concurrent.runParallel [ada, ada, maxDriver] 2 4
+
+example (xs : List (Record Driver)) :
+    concurrent.runParallel xs 2 4 = badges.applyAll catalog xs :=
+  badges.parallel_applyAll catalog xs 3 2 4 (by decide) (by decide) (by decide)
+```
+
+Here up to three lookup branches per row share the immutable indexes.
+Source-only fields stay inline. The executor splits consecutive two-row
+batches across up to four branches, with a shorter final batch if needed.
+These limits multiply when nested. They bound logical parallelism, while
+Lean's task scheduler chooses the physical threads. Use ordinary `prepare`
+for batch parallelism alone, or `runBatched` on a parallel plan for field
+parallelism alone. For total collection plans use `mapParallel`.
+
+[Parallel execution](Cohesive/Parallel.lean) joins by input position.
+Success keeps every source and nested match in order, including duplicates.
+Failure returns only the earliest zero-based row, then the first failing
+field in declaration order and its reason. Later branches may finish
+speculatively even on failure. Forking and joining lists costs time and
+memory, so small lookups may be cheaper sequentially.
+
+`parallel_applyAll` for each enrichment kind proves exact equality for all
+positive limits. `MultiEnrichment.parallel_order` and `parallel_failure`
+expose the position and diagnostic guarantees. The proofs use Lean's pure
+`Task.spawn` and `Task.get` semantics. They cover returned values on a fixed
+snapshot and make no guarantees about scheduling, runtime faults or external I/O.
 
 ## Recursive Datalog
 

@@ -55,13 +55,15 @@ decreasing_by simp; omega
 
 /-- Process nonempty chunks of at most size.val rows, sharing a single row
 executor. Empty input succeeds immediately. -/
-def batched (f : α → Except ε β) (xs : List α) (size : {n : Nat // 0 < n}) :=
-  loop f (size.val - 1) xs 0 []
+def batched (f : α → Except ε β) (xs : List α) (size : {n : Nat // 0 < n})
+    (offset : Nat := 0) :=
+  loop f (size.val - 1) xs offset []
 
-theorem batched_exact (f : α → Except ε β) (xs : List α) (size : {n : Nat // 0 < n}) :
-    batched f xs size = batch f xs 0 := by
+theorem batched_exact (f : α → Except ε β) (xs : List α) (size : {n : Nat // 0 < n})
+    (offset : Nat := 0) :
+    batched f xs size offset = batch f xs offset := by
   rw [batched, loop_exact]
-  cases batch f xs 0 <;> rfl
+  cases batch f xs offset <;> rfl
 
 end Enrichment
 
@@ -77,7 +79,7 @@ theorem runBatched_exact {ref : α → Except ε β} (plan : Prepared ref) (xs :
     plan.runBatched xs size positive = Enrichment.batch ref xs 0 := by
   rw [runBatched, Enrichment.batched_exact, funext plan.correct]
 
-private theorem pure_batch (f : α → β) (xs : List α) (i : Nat) :
+theorem pure_batch (f : α → β) (xs : List α) (i : Nat) :
     Enrichment.batch (fun x => (Except.ok (ε := Empty) (f x))) xs i = .ok (xs.map f) := by
   induction xs generalizing i with
   | nil => rfl

@@ -1,4 +1,4 @@
-import Cohesive.Batched
+import Cohesive.Parallel
 import Cohesive.Json
 import Cohesive.RelationSyntax
 import Cohesive.ShapeSyntax
@@ -272,6 +272,37 @@ private def movedBadge : Record Badge :=
 #guard (schedules.prepare runs).mapBatched [ada, maxDriver, ada] 2 ==
   [schedule, (9, [], true, ()), schedule]
 #guard match (withLabel.prepare [acme]).runBatched [maxDriver, ada] 1 with
+  | .ok ys => ys == [(9, "unassigned", ()), (7, "Acme", ())]
+  | _ => false
+
+-- Nested parallelism with repeated sources, duplicate trips and a short final batch.
+private def parallelBadges := badges.prepareParallel directory 3
+#guard parallelBadges.access == indexedBadges.access
+#guard match parallelBadges.runParallel [ada, maxDriver, moved, ada, moved] 2 3 with
+  | .ok ys => ys == [adaBadge, (9, beta, -1, [], ()), movedBadge, adaBadge, movedBadge]
+  | _ => false
+#guard match parallelBadges.runParallel [] 1 4 with
+  | .ok [] => true
+  | _ => false
+
+-- Both fields fail. Company precedes Zone even if the latter finishes first.
+#guard match (badges.prepareParallel ([acme, acme], permits, runs, ()) 8).run ada with
+  | .error ("Company", .ambiguous) => true
+  | _ => false
+
+-- An earlier row's Zone error outranks a later row's Company error.
+private def competing := badges.prepareParallel ([acme, beta], permits, runs, ()) 2
+#guard match competing.runParallel [maxDriver, ada, (8, 99, ())] 1 8 with
+  | .error (1, "Zone", .ambiguous) => true
+  | _ => false
+#guard match (badges.prepareParallel ([acme], [], runs, ()) 1).runParallel
+    [ada, ada, ada, ada, maxDriver] 2 2 with
+  | .error (4, "Company", .missing) => true
+  | _ => false
+
+#guard (schedules.prepare runs).mapParallel [ada, maxDriver, ada] 1 2 ==
+  [schedule, (9, [], true, ()), schedule]
+#guard match (withLabel.prepare [acme]).runParallel [maxDriver, ada] 1 1 with
   | .ok ys => ys == [(9, "unassigned", ()), (7, "Acme", ())]
   | _ => false
 
