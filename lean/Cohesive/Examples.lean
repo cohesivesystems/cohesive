@@ -1,3 +1,4 @@
+import Cohesive.TransitionSyntax
 import Cohesive.ShapeSyntax
 import Cohesive.Analysis
 
@@ -12,14 +13,44 @@ def status : Path Run text := .next .here
 def attempt : Path Run integer := .next (.next .here)
 def enabled : Path Run flag := .next (.next (.next .here))
 
-def startRun : Transition Run Start text text where
-  guards := [
-    (.left enabled, .lit "disabled"),
-    (.eq (.left status) (.lit "scheduled"), .lit "already-started"),
-    (.eq (.left attempt) (.right .here), .lit "stale-attempt")]
-  body := .set status (.lit "running") <|
-    .set attempt (.add (.left attempt) (.lit 1)) <|
-    .emit (.left runId) (.ret (.lit "started"))
+open scoped TransitionSyntax in
+def startRun : Transition Run Start text text := transition {
+  require entity.Enabled else "disabled";
+  require entity.Status == "scheduled" else "already-started";
+  require entity.Attempt == cmd.ExpectedAttempt else "stale-attempt";
+  set Status := "running";
+  set Attempt := entity.Attempt + 1;
+  emit entity.Id;
+  return "started"
+}
+
+section
+open scoped TransitionSyntax
+
+-- Guard bindings, precedence and the terminal branch are all reflected in the IR.
+example : (transition {
+    require entity.Enabled && entity.Attempt <= cmd.ExpectedAttempt + 1 else false;
+    set Enabled := true;
+    if entity.Attempt == -1 then { return true } else { return false }
+  } : Transition Run Start text flag) =
+    ⟨[(.both (.left enabled) (.le (.left attempt) (.add (.right .here) (.lit 1))), .lit false)],
+      .set enabled (.lit true) (.branch (.eq (.left attempt) (.lit (-1)))
+        (.ret (.lit true)) (.ret (.lit false)))⟩ := rfl
+
+/-- error: unknown field 'Attempt' -/
+#guard_msgs in
+example : Transition Run Start text integer := transition { return cmd.Attempt }
+
+/-- error: cannot select 'city' from a scalar -/
+#guard_msgs in
+example : Transition Run Start text text := transition { return entity.Status.city }
+
+/-- error: ambiguous field 'x' -/
+#guard_msgs in
+example : Transition (.field "x" flag (.field "x" flag .nil)) Start text flag :=
+  transition { return entity.x }
+
+end
 
 def scheduled (n : Int) : Record Run := ("run/1", "scheduled", n, true, ())
 def running (n : Int) : Record Run := ("run/1", "running", n, true, ())
@@ -28,7 +59,7 @@ theorem start_success (n : Int) :
     startRun.decide (scheduled n) (n, ()) =
       .ok ⟨running (n + 1), ["run/1"], "started"⟩ := by
   simp [Transition.decide, startRun, scheduled, running, Expr.eval, Scalar.equal,
-    enabled, status, attempt, Path.read, Body.run, Path.write, runId]
+    Path.read, Body.run, Path.write]
 
 theorem cannot_restart (n k : Int) :
     startRun.decide (running n) (k, ()) = .error "already-started" := by rfl
@@ -110,8 +141,7 @@ theorem single_winner {st w t} (h : Reach server st w t) :
         · subst k; exact .inl rfl
         · right
           simp [launch, Process.run, allowed, Query.eval, snapshot, Project.eval,
-            Transition.decide, startRun, Expr.eval, Path.read, Scalar.equal, scheduled,
-            enabled, status, attempt, hk]
+            Transition.decide, startRun, Expr.eval, Path.read, Scalar.equal, scheduled, hk]
       rcases cases' with ha | ha
       · right
         refine ⟨1, id, ?_⟩

@@ -5,13 +5,17 @@ open Cohesive Cohesive.Examples
 private def capped : Expr Run Start flag := .le (.left attempt) (.lit (-1))
 
 -- The second write and branch must both read the original attempt.
-private def replaceAttempt : Transition Run Start text text where
-  guards := []
-  body := .set attempt (.lit 10) <|
-    .branch capped
-      (.set attempt (.add (.left attempt) (.right .here)) <|
-        .emit (.left runId) (.ret (.lit "changed")))
-      (.ret (.lit "reset"))
+open scoped Cohesive.TransitionSyntax in
+private def replaceAttempt : Transition Run Start text text := transition {
+  set Attempt := 10;
+  if expr(capped) then {
+    set Attempt := entity.Attempt + cmd.ExpectedAttempt;
+    emit entity.Id;
+    return "changed"
+  } else {
+    return "reset"
+  }
+}
 
 private def failTest (reason : String) : IO α := throw (IO.userError reason)
 

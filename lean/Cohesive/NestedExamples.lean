@@ -1,3 +1,4 @@
+import Cohesive.TransitionSyntax
 import Cohesive.Json
 import Cohesive.ShapeSyntax
 import Cohesive.Process
@@ -39,10 +40,19 @@ def cities : Query Driver (shape { city : text }) :=
 
 example : cities.eval [driver] = [("Seattle", ())] := rfl
 
+open scoped TransitionSyntax in
 /-- Read a nested command value and update a single leaf, emitting the old object. -/
 def moveCity : Transition Driver (shape { destination : object Address }) (object Address) text :=
-  ⟨[], .set driverCity (.right (.down .here city))
-    (.emit (.left address) (.ret (.lit "moved")))⟩
+  transition {
+    set address.city := cmd.destination.city;
+    emit entity.address;
+    return "moved"
+  }
+
+-- Nested selectors elaborate to exactly the same paths as the constructor form.
+example : moveCity =
+    ⟨[], .set driverCity (.right (.down .here city))
+      (.emit (.left address) (.ret (.lit "moved")))⟩ := rfl
 
 example : moveCity.decide driver (("Other", "Tacoma", "98402", ()), ()) =
     .ok ⟨(7, ("Pine", "Tacoma", "98101", ()), ()),

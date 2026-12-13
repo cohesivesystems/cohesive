@@ -17,6 +17,53 @@ The C# authoring pipeline and derived canonical IR remain authoritative. Most
 examples are manually transcribed compiler tests. The Driver bridge below
 imports a real, restricted canonical payload.
 
+## Author a transition in Lean
+
+[Transition syntax](Cohesive/TransitionSyntax.lean) uses the expected
+`Transition entityShape commandShape eventContract resultContract` type to
+resolve field names. The syntax is scoped so importing Cohesive leaves ordinary
+Lean identifiers available.
+
+```lean
+import Cohesive
+open Cohesive
+open scoped Cohesive.TransitionSyntax
+
+def Driver := shape { Active : flag, RemainingBlockers : integer }
+def Activate := shape { ExpectedBlockers : integer }
+
+def reactivate : Transition Driver Activate text text := transition {
+  require entity.RemainingBlockers == cmd.ExpectedBlockers else "stale";
+  require entity.RemainingBlockers == 0 else "blocked";
+  if entity.Active then {
+    return "already-active"
+  } else {
+    set Active := true;
+    emit "activated";
+    return "ok"
+  }
+}
+
+example : reactivate.decide (false, 0, ()) (0, ()) =
+    .ok ⟨(true, 0, ()), ["activated"], "ok"⟩ := rfl
+```
+
+Guards run in source order. A failing guard returns its rejection before any
+writes. Every branch ends in a return. Separate guards, writes and emissions
+with semicolons. Reads always use the original bindings, even after a write.
+Write paths are relative to the entity, as in
+`set address.city := cmd.destination.city;`.
+
+Expressions support Booleans, integers, strings, parentheses, `+`, `==`,
+`<=` and `&&`. Use `expr(predicate)` to splice an existing typed `Expr`.
+Named paths require concrete shapes with unambiguous field names at elaboration
+time. For abstract shapes, pass typed paths to the constructors directly.
+
+The macro builds ordinary `Transition`, `Body`, `Expr` and `Path` terms.
+[StartRun](Cohesive/Examples.lean) and [moveCity](Cohesive/NestedExamples.lean)
+exercise the same interpreter and proofs as the constructor form.
+[TestSMT](TestSMT.lean) checks symbolic execution of a branching example.
+
 ## Run the C# → Lean → C# pilot
 
 From this directory with .NET 10 and the pinned Lean toolchain, run
