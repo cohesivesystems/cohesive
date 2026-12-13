@@ -1,6 +1,8 @@
+extern alias analyzers;
+
 using System.Collections.Immutable;
 using System.Reflection;
-using Cohesive.Analyzers;
+using analyzers::Cohesive.Analyzers;
 using Cohesive.Processes.Authoring;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -13,6 +15,7 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     const string OpenScope = """var scope = process.Scope("one", Bindings, "review").CompensateOnFailure();""";
     const string Register = """var first = await scope.Effect(Call, input, Call, "refused");""";
     const string Finish = """await scope.Effect(Call, input, "refused");""";
+    const string CloseScope = "await scope.Complete();";
     const string PlainEffect = "var reply = await process.Effect<string>(Outbound, Completed, input);";
 
     static string ScopeSource(string body) => $$"""
@@ -48,6 +51,13 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     [InlineData("var scope = process.Scope(input, Bindings, \"review\");", "stable nonempty name")]
     [InlineData("var scope = process.Scope(\" \", Bindings, \"review\");", "stable nonempty name")]
     [InlineData(OpenScope, "register at least one")]
+    [InlineData(OpenScope + CloseScope, "Complete requires a prior")]
+    [InlineData(OpenScope + Register + "if (input == \"close\") { " + CloseScope + " }", "complete the scope in the straight-line")]
+    [InlineData(OpenScope + Register + CloseScope + CloseScope, "already complete")]
+    [InlineData(OpenScope + Register + CloseScope + Finish, "already complete")]
+    [InlineData(OpenScope + Register + CloseScope + "var other = await scope.Effect(Call, input, Call, input);", "already complete")]
+    [InlineData(OpenScope + Register + CloseScope + "await scope.Compensate();", "already complete")]
+    [InlineData(OpenScope + Register + CloseScope + "if (input == \"fail\") { await scope.Compensate(); return input; }", "already complete")]
     [InlineData(OpenScope + "if (input == \"yes\") { " + Register + " }", "straight-line")]
     [InlineData(OpenScope + "await scope.Compensate();", "prior committed")]
     [InlineData(OpenScope + Register + "await scope.Compensate(); if (input == \"yes\") return first;", "follow Compensate")]
@@ -105,6 +115,46 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     }
 
     [Theory]
+    [InlineData("outcome", "Request outcome 'Done' has no terminal outcome")]
+    [InlineData("identity", "Request outcome 'Done' has an empty terminal identity")]
+    [InlineData("match", "Match requires a value to select an arm")]
+    [InlineData("constant", "Constant requires a value")]
+    public void IncompleteLoweringInputsKeepTheirSourceDiagnostic(string missing, string expected)
+    {
+        // Supply an invocation with no arguments directly, bypassing the parser's
+        // signature checks. Valid authoring normally cannot reach these guards.
+        var compilation = CreateCompilation("class Sample { void Constant() {} void Run() { Constant(); } }");
+        var tree = compilation.SyntaxTrees.Single();
+        var syntax = tree.GetRoot().DescendantNodes().Single(node => node.IsKind(SyntaxKind.InvocationExpression));
+        var call = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.Operations.IInvocationOperation>(
+            compilation.GetSemanticModel(tree).GetOperation(syntax));
+        var diagnostics = new ProcessComputationSourceGenerator.LoweringDiagnostics("Run", Location.None);
+        var valid = missing switch
+        {
+            "outcome" => diagnostics.TryTerminalOutcome(call, "Done", syntax, out _),
+            "identity" => diagnostics.HasTerminalIdentity(" ", "Done", syntax),
+            "match" => diagnostics.TryMatchValue(null, syntax, out _),
+            "constant" => diagnostics.TryConstantValue(call, out _),
+            _ => throw new ArgumentOutOfRangeException(nameof(missing))
+        };
+        Assert.False(valid);
+        Assert.Equal("COHPC003", diagnostics.Error.Id);
+        Assert.Equal(syntax.GetLocation(), diagnostics.Error.Location);
+        Assert.Contains(expected, diagnostics.Error.GetMessage());
+    }
+
+    [Fact]
+    public void LoweringFailureWithoutSpecificCausePointsToTheProcessMethod()
+    {
+        var method = CSharpSyntaxTree.ParseText("class P { void Run() {} }").GetRoot()
+            .DescendantTokens().Single(token => token.ValueText == "Run");
+        var diagnostics = new ProcessComputationSourceGenerator.LoweringDiagnostics("Run", method.GetLocation());
+        Assert.Equal("COHPC003", diagnostics.Error.Id);
+        Assert.Equal(method.GetLocation(), diagnostics.Error.Location);
+        Assert.Contains("could not lower the Process definition", diagnostics.Error.GetMessage());
+    }
+
+    [Theory]
     [InlineData("var scope = process.Scope(\"one\", Bindings, NonPortable(input));" + Register + Finish)]
     [InlineData(OpenScope + "var first = await scope.Effect(Call, NonPortable(input), Call, input);" + Finish)]
     [InlineData("async ProcessTask Done(string value) { await process.EmitEvent(Event, NonPortable(value)); } " +
@@ -145,6 +195,47 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
         var result = RunGenerator(CreateCompilation(source), out var compilation);
         Assert.Empty(result.Diagnostics);
         Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(Finish)]
+    public void CompensationScopeCompletionRestoresOrdinaryProcessOperations(string finalEffect)
+    {
+        var source = ScopeSource(OpenScope + Register + finalEffect + CloseScope + PlainEffect + """
+            await process.EmitEvent(Event, first);
+            await process.SendSignal(Signal, input, reply);
+            await process.Transition(Transition, input, input);
+            return process.Fail(reply);
+            """);
+        var result = RunGenerator(CreateCompilation(source), out var compilation);
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+    }
+
+    [Fact]
+    public void CompensationScopeCanReplyToAnInboundRequestAfterCompletion()
+    {
+        var source = ScopeSource(OpenScope + Register + Finish + CloseScope + """
+            async ProcessTask OnRequest(string value, ProcessRequestObligation request)
+            {
+                await process.Reply(Response, request, first);
+            }
+
+            await process.AwaitMatch(
+                clauses: [process.Request<string>(Outbound, OnRequest, priority: 10)],
+                arbitration: ProcessAwaitArbitration.ExclusivePriorityThenClauseId,
+                lateInput: ProcessAwaitInputDisposition.Observe,
+                staleInput: ProcessAwaitInputDisposition.Reject,
+                duplicateInput: ProcessAwaitInputDisposition.ReusePriorDisposition,
+                missingTarget: ProcessAwaitMissingTargetDisposition.DeadLetter,
+                retentionHorizon: System.TimeSpan.FromDays(7));
+            return input;
+            """);
+        var result = RunGenerator(CreateCompilation(source), out var compilation);
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+        Assert.Contains(".Reply(", Assert.Single(Assert.Single(result.Results).GeneratedSources).SourceText.ToString());
     }
 
     [Theory]

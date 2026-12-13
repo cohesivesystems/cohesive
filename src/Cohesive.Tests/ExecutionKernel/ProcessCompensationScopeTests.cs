@@ -283,6 +283,58 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         }
     }
 
+    [Theory]
+    [InlineData("ship", "reserve book publish", "shipped")]
+    [InlineData("refused", "reserve book release", "booking refused")]
+    [InlineData("label-failed", "reserve book publish", "label failed")]
+    public async Task CompensationScopeEndsBeforePublicationAndLaterFailure(
+        string order, string expected, string detail)
+    {
+        var reserve = Protocol("reserve");
+        var release = Protocol("release");
+        var book = Protocol("book");
+        var booked = InteractionDocument("shipping/booked",
+            new DomainEventContractDefinition(new(StringContract, new("shipping/booked/v1"))));
+        DomainEventContractReference notification = new(Reference(booked));
+        var bindings = new DurableRequestBindingCatalog([BindShippingRequest(reserve), BindShippingRequest(release),
+            BindShippingRequest(book)]);
+        var process = new BookingProcess(bindings, reserve, release, book, notification).Definition;
+        var validation = InteractionContractCatalog.TryCreate(
+            [.. reserve.Documents, .. release.Documents, .. book.Documents, booked], out var catalog);
+        Assert.True(validation.IsValid, Format(validation.Diagnostics));
+        var compiled = process.Compile(new(interactionContracts: catalog));
+        Assert.True(compiled.IsSuccessful, Format(compiled.Validation.Diagnostics));
+        var plan = compiled.Plan!;
+        var calls = new List<string>();
+        var result = await DurableTaskSequentialProcessInterpreter.RunAsync(
+            plan, Start(plan, order), bindings, UnexpectedOperation, Attempt, UnexpectedChildProcess,
+            UnexpectedReconciliation, UnexpectedInteraction, TestDurableTimer, () => StartedAtUtc,
+            publishDomainEvent: invocation =>
+            {
+                calls.Add("publish");
+                Assert.Equal(notification, invocation.DomainEvent.Contract);
+                Assert.Equal(StringValue("reservation"), invocation.DomainEvent.Payload);
+                return Task.FromResult(DurableTaskDomainEventPublication.From(
+                    invocation, StartedAtUtc.AddSeconds(1), new(StringValue("published"))));
+            });
+        Assert.Equal(expected, string.Join(" ", calls));
+        Assert.Equal(order == "ship" ? ProcessActivationDisposition.Completed : ProcessActivationDisposition.Failed,
+            result.Disposition);
+        Assert.Equal(ObservationValue.FromString(detail), result.State.Terminal.Detail?.Value?.Value);
+
+        Task<DurableTaskDurableOperationAttemptResult> Attempt(DurableOperationInvocation invocation)
+        {
+            var name = invocation.Request.Contract.Definition.DefinitionId.Value;
+            calls.Add(name);
+            Assert.Equal(StringValue(name == "release" ? "reservation" : order), invocation.Request.Payload);
+            RequestTerminalOutcome outcome = order == "refused" && name == "book"
+                ? new RequestFailureOutcome(new("refused"), StringValue("declined"))
+                : new RequestResultOutcome(new("committed"), StringValue(name == "reserve" ? "reservation" : "ok"));
+            return Task.FromResult(new DurableTaskDurableOperationAttemptResult(
+                new DurableOperationOutcomeObservation(outcome), deadlineElapsed: false));
+        }
+    }
+
     [Fact]
     public void CompensationScopeReferenceExecutionAssociatesRepeatedRequestsWithTheirOwnReceipts()
     {
@@ -438,5 +490,27 @@ internal sealed partial class ManualRecoveryProcess(
         }
 
         return process.Fail("retain for review");
+    }
+}
+
+[Process("shipping/booking", revision: "1")]
+internal sealed partial class BookingProcess(
+    DurableRequestBindingCatalog bindings,
+    RequestProtocol<string, Decisions> reserve,
+    RequestProtocol<string, Decisions> release,
+    RequestProtocol<string, Decisions> book,
+    DomainEventContractReference booked) : ProcessModel<string, string>
+{
+    protected override async ProcessTask<string> Execute(ProcessContext process, string order)
+    {
+        var scope = process.Scope("booking", bindings, "review").CompensateOnFailure();
+        var reservation = await scope.Effect(reserve, order, compensate: release, onRefused: "out of stock");
+        await scope.Effect(book, order, onRefused: "booking refused");
+        await scope.Complete();
+
+        await process.EmitEvent(booked, reservation);
+        if (order == "label-failed")
+            return process.Fail("label failed");
+        return "shipped";
     }
 }

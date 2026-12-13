@@ -20,10 +20,14 @@ public sealed class ProcessCompensationScope<TResult>
         RequestProtocol<TReceipt, TUndo> compensate, TResult onRefused, ExecutionNodeId? id = null)
         where TForward : notnull where TUndo : notnull => throw ProcessContext.SyntaxOnly();
 
-    /// <summary>Finish with a request whose refusal unwinds earlier commits. Follow with a successful return.</summary>
+    /// <summary>Finish with a request whose refusal unwinds earlier commits. Follow with Complete or a successful return.</summary>
     public ProcessTask Effect<TRequest, TForward>(RequestProtocol<TRequest, TForward> protocol,
         TRequest input, TResult onRefused, ExecutionNodeId? id = null) where TForward : notnull =>
         throw ProcessContext.SyntaxOnly();
+
+    /// <summary>End recovery ownership on the successful path. Later failures leave the
+    /// confirmed effects intact. This declaration does not commit a database transaction.</summary>
+    public ProcessTask Complete() => throw ProcessContext.SyntaxOnly();
 
     /// <summary>Unwind committed effects before the immediately following return or failure.</summary>
     public ProcessTask Compensate() => throw ProcessContext.SyntaxOnly();
