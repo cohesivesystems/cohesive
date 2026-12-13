@@ -1,6 +1,6 @@
 ---
 kind: decision
-status: proposed
+status: accepted
 authority: cohesive.processes.owned-children
 owners: [cohesive-core]
 applies_to: [cohesive-processes, cohesive-storage, cohesive-adapters-durable-task]
@@ -78,10 +78,20 @@ The cycle bound still applies to new dispatches and reconciliation attempts. A b
 return with work pending requires resumption from the same start receipt.
 
 [OwnedChildScopeTests](../../src/Cohesive.Tests/ExecutionKernel/OwnedChildScopeTests.cs)
-covers the reference round trip, native worker replacement with in-memory, SQLite
-and PostgreSQL stores, and withdrawal with two waiting scheduler children. The
-scheduler case uses the emulator and does not inject worker loss. The native
-uncertainty case holds a child on a timer and exercises the reconciliation path.
+covers the reference round trip and native worker replacement with in-memory,
+SQLite and PostgreSQL stores. A queued child reply becomes late on cancellation.
+Redelivering it after either terminal outcome cannot append another activation.
+For each commit, match the Explain trace reference to the normalized trace, then
+inspect its events in commit order. While a child needs reconciliation, the
+operation ledger identifies the unresolved request. An absent closure alone
+cannot distinguish that case from an ordinary wait.
+
+The Durable Task emulator tests stop a worker while a child finalizer is waiting
+on an activity and, separately, during the parent finalizer. A replacement worker
+receives the same activity identity. The parent records two closures and one
+finalizer resolution. Activity execution can repeat, so external targets still
+need idempotency or reconciliation.
+
 [Interpreter admission](../../src/Cohesive.Tests/ExecutionKernel/ProcessInterpreterRealizationTests.cs)
 rejects targets missing child lineage or durable request recovery. Existing
 [authoring tests](../../src/Cohesive.Tests/ExecutionKernel/ProcessComputationAuthoringTests.cs)
