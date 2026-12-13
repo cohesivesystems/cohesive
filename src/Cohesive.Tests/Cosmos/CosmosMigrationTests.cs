@@ -42,7 +42,7 @@ public sealed class CosmosMigrationTests
 
 internal sealed class MigrationCosmosFactAttribute : FactAttribute
 {
-    const string Variable = "COHESIVE_MIGRATION_EMULATOR";
+    internal const string Variable = "COHESIVE_MIGRATION_EMULATOR";
     public MigrationCosmosFactAttribute()
     {
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(Variable))) Skip = "Requires the local Cosmos emulator.";
@@ -56,6 +56,7 @@ internal sealed class MigrationCosmosFactAttribute : FactAttribute
         {
             ConnectionMode = ConnectionMode.Gateway,
             LimitToEndpoint = true,
+            MaxRetryAttemptsOnRateLimitedRequests = 0,
             ServerCertificateCustomValidationCallback = (_, _, _) => true
         });
     }

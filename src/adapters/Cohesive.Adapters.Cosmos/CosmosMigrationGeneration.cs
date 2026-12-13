@@ -24,6 +24,9 @@ public sealed class CosmosMigrationGeneration
         this.fingerprint = fingerprint;
     }
 
+    /// <summary>Accumulated scan request charge on this single-reader generation.</summary>
+    public double ReadRequestUnits { get; private set; }
+
     /// <summary>Fresh physical container identity, unique within the supplied database.</summary>
     public MaterializationGenerationId Generation => new(container.Id);
 
@@ -98,6 +101,7 @@ public sealed class CosmosMigrationGeneration
         {
             using var response = await iterator.ReadNextAsync(cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
+            ReadRequestUnits += response.Headers.RequestCharge;
             using var page = await JsonDocument.ParseAsync(response.Content, cancellationToken: cancellationToken).ConfigureAwait(false);
             foreach (var document in page.RootElement.GetProperty("Documents").EnumerateArray())
             {
