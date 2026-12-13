@@ -468,3 +468,14 @@ The PostgreSQL adapter's `PostgresPerInputIndex<TResult>` is a hosted service. U
 First startup installs capture before scanning and serves only after first promotion. The initial target namespace must be empty or exclusively owned with its retained PostgreSQL state. The reader and baseline enumerator must use connections independent of the worker transaction. Size the pool for both. `BeginAsync(pagesPerSecond)` starts another generation; `SetRateAsync(0)` pauses baseline work at a committed boundary. Dirty-key publication continues to both generations. `StatusAsync()` reports committed progress. An optional shared index-sync admission gate can reserve downstream capacity for live work across indexes. The pages/s ceiling is specific to this hosted realization.
 
 Replacement is idempotent per generation and key. The worker serializes target writes through a PostgreSQL control row, persists a promotion intent and fences all watched tables before the final queue check and external swap. Lost acknowledgments can repeat a replacement or a promotion. The Elastic target verifies the active alias and treats a repeated successful swap as success. Run cooperating workers against the same source database and keep generation indexes and the alias exclusive to the publication. Independent writers to the target and split-brain database failover are outside the fence.
+
+### Process transition contention
+
+When two Process occurrences update the same subject, a confirmed conditional write
+conflict permits a new decision against current state. The adapter starts again at
+receipt lookup with the same occurrence and input. Only the winning receipt can
+publish envelopes. Request target factories must tolerate repeated lowering.
+The adapter allows up to 16 attempts including the first, then returns the last
+conflict. Cancellation interrupts retries. Creation, captured concurrency tokens,
+direct calls, identity conflicts and exceptions (including unknown commit outcomes)
+retain their single-attempt behavior. Redelivery still checks the durable receipt.
