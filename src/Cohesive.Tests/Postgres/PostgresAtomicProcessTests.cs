@@ -319,6 +319,31 @@ public sealed class PostgresAtomicProcessTests
         Assert.Equal("services.binding.atomicityUnsupported", Assert.Single(failure.Validation.Diagnostics).Code);
     }
 
+    [Theory]
+    [InlineData("foreign", "foreign", "orders.confirm")]
+    [InlineData("foreign", "local", "orders.confirm")]
+    [InlineData("local", "foreign", "orders.confirm")]
+    [InlineData("local", "local", "orders.read")]
+    [InlineData("local", "local", null)]
+    public async Task DeniesUnauthorizedSubjectBeforeOpeningTransaction(string tenantId, string partition, string? capability)
+    {
+        // No database is listening. A late check would attempt to connect and fail the test.
+        using var db = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Database=unreachable;Timeout=1");
+        var storage = Storage(db, "stock", "orders").ForServices();
+        var api = AdmissionApi(new AdmitOrder());
+        var runtime = api.BindAtomic(storage, Scope, new IdentityServiceInvocationAuthorization("tenant", new("Tenant")));
+        var actor = new PrincipalRef("alice", PrincipalKind.User);
+        var tenant = new ScopeRef(tenantId, "tenant", PartitionKey: partition);
+        var context = OperationContext.Create().WithIdentityContext(new IdentityContext(actor,
+            EffectiveScope: new([tenant], ScopeSelectionMode.Single, ScopeSelectionSource.Ambient),
+            Grants: capability is null ? [] : [new(actor, tenant, [capability], "tests")]));
+
+        var result = await runtime.ExecuteProcessAsync(context, api.OperationId, Attempt, ObservationValue.FromString("pending"));
+
+        Assert.Equal(ApiResultKind.Forbidden, result.Kind);
+        Assert.Null(result.Outcome);
+    }
+
     [Fact]
     public void AtomicModelCannotBypassExistingReceiptStorage()
     {

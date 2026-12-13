@@ -85,8 +85,8 @@ public sealed partial class ServiceRuntime
         try
         {
             var invocation = await AdmitProcessAsync(context, operation, binding.Authority, ProcessStartWireNames.Start,
-                operation.Process).ConfigureAwait(false);
-            if (invocation is null || binding.AtomicScope is { } scope && invocation.Authorization.AuthorityScope != scope)
+                operation.Process, binding.AtomicScope).ConfigureAwait(false);
+            if (invocation is null)
                 return Reject(ApiResultKind.Forbidden, "services.authorization.denied", "The caller is not authorized to invoke this operation.");
             evidence.Record("authorityAdmitted");
             var materialized = PortableValue.Concrete(binding.Executor.Plan.Definition.Input, input);

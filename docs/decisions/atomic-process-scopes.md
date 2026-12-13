@@ -59,7 +59,10 @@ The binding admits sequential transitions on existing mapped entities and observ
 Every operation uses one registration, one trusted tenant partition and one native transaction.
 The service checks admission before opening a connection and authorizes locked snapshots before use.
 Point-read key and result projections must be pure. They cannot coordinate additional work.
-This initial target assumes that the tenant ID is the physical partition key. It rejects unsupported
+The initial atomic target uses the tenant ID as its physical partition key. Before opening a
+connection, admission checks both the logical tenant and the grant’s resolved partition against
+the bound tenant. A missing partition defaults to the tenant ID. A different partition is denied
+even when the tenant matches and the actor has the required capability. The target rejects unsupported
 attachments such as transition receipts, history and outbox on mutations. Native relation queries,
 entity creation, arbitrary SQL and interaction delivery still need their own qualification.
 
