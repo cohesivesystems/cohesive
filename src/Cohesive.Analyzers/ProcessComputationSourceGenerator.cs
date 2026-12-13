@@ -81,6 +81,16 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    // Warn on static graph size without limiting execution. Count only corrective request nodes.
+    const int CompensationWarningThreshold = 128;
+    static readonly DiagnosticDescriptor LargeCompensationGraph = new(
+        id: "COHPC008",
+        title: "Large compensation graph",
+        messageFormat: "Scope '{0}' generates {1} corrective requests across all exits. Review the recovery paths or reduce the number of distinct exits.",
+        category: "Cohesive.Processes",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     /// <inheritdoc />
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
@@ -3646,17 +3656,18 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 return false;
             }
 
-            if (!TryLowerBlock(body, successor: null, out var entry) || entry is null)
+            // A lowering failure already reported its cause. Only a successfully lowered
+            // block with no entry needs the missing-return diagnostic.
+            if (!TryLowerBlock(body, successor: null, out var entry))
+                return false;
+            if (entry is null)
             {
-                if (entry is null)
-                {
-                    Report(
-                        productionContext,
-                        UnsupportedStatement,
-                        method.Locations[0],
-                        method.Name,
-                        "every reachable path must end in a return statement");
-                }
+                Report(
+                    productionContext,
+                    UnsupportedStatement,
+                    method.Locations[0],
+                    method.Name,
+                    "every reachable path must end in a return statement");
                 return false;
             }
 
@@ -3813,31 +3824,42 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 return false;
             builderStatements.Add($"var __scope = __builder.CompensationScope({Literal(name)}, {bindings}, {intervention});");
 
-            bool registered = false;
+            int registered = 0;
+            long correctionCount = 0;
             foreach (var step in block.Descendants().SkipWhile(item => !ReferenceEquals(item, scope)).Skip(1))
             {
                 switch (step)
                 {
                     case ForkJoinFlow or PartitionFlow or RecurrenceFlow or ActionFlow { Kind: ActionKind.ContinueAt }:
                         return StatementFailure(step.Syntax, "a compensation scope requires sequential control flow");
+                    case AwaitFlow { Kind: AwaitKind.Effect } or RequestFlow { Kind: RequestAuthoringKind.Request }:
+                        return StatementFailure(step.Syntax, "use scope.Effect inside a compensation scope so request refusals unwind committed effects");
+                    case RequestFlow { Kind: RequestAuthoringKind.ChildProcess }:
+                        return StatementFailure(step.Syntax, "child Process invocations inside a compensation scope have no scoped recovery policy");
                     case AwaitFlow { Kind: AwaitKind.Compensable } effect:
                         if (!TryPrepareEffect(effect, effect.Invocation, effect.OutputVariable)) return false;
-                        registered = true;
+                        // A refusal unwinds only the prefix already committed at this step.
+                        correctionCount += registered;
+                        registered++;
                         break;
                     case FinalEffectFlow final:
                         if (!TryPrepareEffect(final, final.Invocation, null)) return false;
+                        correctionCount += registered;
                         break;
-                    case ReturnFlow { Compensate: true } when !registered:
+                    case ReturnFlow { Compensate: true } when registered == 0:
                         return StatementFailure(step.Syntax, "Compensate requires a prior committed scope effect");
                     case ReturnFlow { Compensate: true }:
                     case ReturnFlow { Kind: TerminalAuthoringKind.Fail } when scope.Automatic:
                     case ActionFlow { Kind: ActionKind.Terminate } when scope.Automatic:
+                        correctionCount += registered;
                         recoveringExits.Add(step.Identity);
                         builderStatements.Add($"var {step.Identity.Variable}_unwind = __scope.Recover({step.Identity.Variable});");
                         break;
                 }
             }
-            return registered || StatementFailure(scope.Syntax, "register at least one compensable effect in the scope");
+            if (correctionCount > CompensationWarningThreshold)
+                Report(productionContext, LargeCompensationGraph, scope.Syntax.GetLocation(), name, correctionCount);
+            return registered > 0 || StatementFailure(scope.Syntax, "register at least one compensable effect in the scope");
         }
 
         string TerminalEntry(FlowIdentity identity) =>

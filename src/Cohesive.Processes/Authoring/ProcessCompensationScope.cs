@@ -32,6 +32,8 @@ public sealed class ProcessCompensationScope<TResult>
 public sealed partial class ProcessBuilder<TInput, TResult>
 {
     /// <summary>Prepare a sequential compensation scope while lowering a generated Process.</summary>
+    /// <remarks>Generated code in the application assembly calls this method. Author scopes via ProcessContext.Scope.</remarks>
+    [EditorBrowsable(EditorBrowsableState.Never)]
     public CompensationPlan CompensationScope(string name, DurableRequestBindingCatalog bindings,
         ProcessValue<TResult> intervention)
     {
@@ -44,7 +46,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
     }
 
     /// <summary>Build-time lowering only. No registrations or callbacks survive in the Process document.</summary>
-    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
     public sealed class CompensationPlan
     {
         readonly ProcessBuilder<TInput, TResult> builder;

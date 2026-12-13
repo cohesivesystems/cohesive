@@ -142,24 +142,24 @@ Declare a scope inside an existing `ProcessModel.Execute`. In this shipping exam
 reserves inventory and the bank authorizes payment before the carrier books a shipment.
 
 ```csharp
-var scope = process.Scope("shipping", bindings, SagaOutcome.InterventionRequired)
+var scope = process.Scope("shipping", bindings, ShippingOutcome.InterventionRequired)
     .CompensateOnFailure();
 
 var reservation = await scope.Effect(reserve, order, compensate: release,
-    onRefused: SagaOutcome.Rejected, id: new("reserve"));
+    onRefused: ShippingOutcome.Rejected, id: new("reserve"));
 if (reservation == "short")
-    return process.Fail(SagaOutcome.OutOfStock);
+    return process.Fail(ShippingOutcome.OutOfStock);
 
 var authorization = await scope.Effect(authorize, order, compensate: revoke,
-    onRefused: SagaOutcome.Compensated, id: new("authorize"));
+    onRefused: ShippingOutcome.Compensated, id: new("authorize"));
 if (order == "withdraw")
 {
     await scope.Compensate();
-    return SagaOutcome.Withdrew;
+    return ShippingOutcome.Withdrew;
 }
 
-await scope.Effect(book, order, onRefused: SagaOutcome.Compensated, id: new("book"));
-return SagaOutcome.Completed;
+await scope.Effect(book, order, onRefused: ShippingOutcome.Compensated, id: new("book"));
+return ShippingOutcome.Completed;
 ```
 
 | Trigger | Recovery and outcome |
@@ -185,16 +185,22 @@ Providers must honor the declared idempotency keys, reconciliation lookup and re
 A timeout or lost response cannot establish refusal.
 
 The generator emits ordinary Process request nodes. Each exit gets a reverse path through
-the receipts available at that point, so more exits can increase graph size. Trace the
+the receipts available at that point. With N paired effects, the refusal paths alone generate
+N × (N − 1) / 2 corrective requests. A final booking refusal adds N more. The generator warns
+with `COHPC008` above 128 corrective request nodes across all exits. This counts the static
+graph, independent of how many requests run for one order. Trace the
 `/compensate/` requests and the terminal detail to distinguish compensation from intervention.
 A worker restart resumes the durable attempt. A crash alone does not trigger compensation.
 
 Use one sequential scope in the root body with `ProcessRecoveryPolicy.ContinueAttempt`.
 Register effects on the straight-line path. Branches can request recovery or return early.
+Use `scope.Effect` for every request after opening the scope. The compiler rejects ordinary
+`process.Effect` calls and child process invocations there because their own failure paths
+can bypass recovery. Ordinary requests before the declaration remain outside its ownership.
 An unpaired final effect must lead directly to a successful return. Atomic database scopes,
 nested or parallel compensation and cancellation triggers are outside this model.
 Corrections are observable operations and provide no global isolation.
-See the [executable shipping fixture](../Cohesive.Tests/ExecutionKernel/SequentialSagaTests.cs).
+See the [executable shipping fixture](../Cohesive.Tests/ExecutionKernel/ProcessCompensationScopeTests.cs).
 
 ## Identity and durability
 
