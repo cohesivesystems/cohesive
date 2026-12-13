@@ -81,9 +81,7 @@ static class DurableTaskSequentialProcessInterpreter
         var state = resumed?.State ?? ProcessReferenceInterpreter.Create(plan, start.Receipt);
         var control = resumed?.Control ?? start.Receipt.CreateInitialState();
         var controlExecutor = CreateControlExecutor(plan);
-        var cancellationPolicy = plan.Definition.Nodes.Any(static node => node is CancellationFinalizerProcessNode)
-            ? ProcessCancellationCompletionPolicy.AuthoredFinalization
-            : ProcessCancellationCompletionPolicy.Immediate;
+        var cancellationPolicy = plan.CancellationPolicy;
         ProcessControlDecision? latestControlDecision = resumed?.LatestControlDecision;
         var lastDisposition = resumed?.Disposition ?? ProcessActivationDisposition.Quiescent;
         var cause = resumed is null ? ProcessActivationCause.Start : ProcessActivationCause.Continue;
@@ -148,8 +146,8 @@ static class DurableTaskSequentialProcessInterpreter
                 observedAtUtc = RequireUtc(getCurrentUtc());
             }
             else if (control.Mode == ProcessControlMode.Cancelling
-                     && state.CancellationFinalization?.Phase
-                        == ProcessCancellationFinalizationPhase.FinalizerActive
+                     && state.CancellationFinalization?.Phase is (ProcessCancellationFinalizationPhase.FinalizerActive
+                        or ProcessCancellationFinalizationPhase.Compensating)
                      && inputs.IsEmpty
                      && pendingOperations.Count != 0)
             {

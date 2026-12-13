@@ -60,6 +60,9 @@ public static class ProcessContinuationDiagnosticCodes
     /// <summary>Authored cancellation-finalization state contradicts its declaration, child work, or terminal result.</summary>
     public const string CancellationFinalizationInvalid =
         "processes.execution.continuation.cancellationFinalizationInvalid";
+
+    /// <summary>Retained receipt cancellation does not match the causal command, wait or outcome.</summary>
+    public const string ReceiptCancellationInvalid = "processes.execution.continuation.receiptCancellationInvalid";
 }
 
 /// <summary>Validates a restored Process continuation before any host operation may execute.</summary>
@@ -2448,6 +2451,29 @@ public static class ProcessContinuationValidator
                 observed: $"tokens={liveTokens}; waits={activeWaits}; forks={liveForks}; children={liveChildren}; partitions={livePartitions}; recurrences={liveRecurrences}; requests={state.OutstandingRequests.Length}; buffered={state.BufferedInputs.Length}");
         }
 
+        void ValidateReceiptCancellation(ProcessCancellationFinalizationState finalization)
+        {
+            bool valid = finalization.Phase switch
+            {
+                ProcessCancellationFinalizationPhase.Compensating =>
+                    state.Terminal.Kind == ExecutionTerminalOutcomeKind.None &&
+                    state.OutstandingRequests.Length == 1 &&
+                    state.OutstandingRequests[0] is { } work && plan.HasCancellationRoute(work.Node) &&
+                    state.Tokens.Count(token => token != null && !IsTerminal(token.Disposition)) == 1,
+                ProcessCancellationFinalizationPhase.Acknowledged =>
+                    state.Terminal.Kind == ExecutionTerminalOutcomeKind.Cancelled && state.OutstandingRequests.IsEmpty,
+                ProcessCancellationFinalizationPhase.Failed =>
+                    state.Terminal.Kind == ExecutionTerminalOutcomeKind.Failed && state.OutstandingRequests.IsEmpty,
+                _ => false
+            };
+            if (!valid || finalization.Intent?.CommandId is null ||
+                finalization.Intent.AttemptId != state.Continuation.ProcessAttemptId ||
+                finalization.RequestedAtUtc == default || finalization.RequestedAtUtc.Offset != TimeSpan.Zero)
+                Error(ProcessContinuationDiagnosticCodes.ReceiptCancellationInvalid,
+                    "Receipt cancellation needs the exact attempt, causal command and scoped wait or terminal evidence.",
+                    "/cancellationFinalization");
+        }
+
         void ValidateCancellationFinalization()
         {
             var declaration = plan.Definition.Nodes
@@ -2470,6 +2496,11 @@ public static class ProcessContinuationValidator
                 return;
             }
 
+            if (plan.HasReceiptCancellation)
+            {
+                ValidateReceiptCancellation(finalization);
+                return;
+            }
             if (declaration is null
                 || finalization.Intent is null
                 || finalization.Intent.CommandId is null
@@ -2625,6 +2656,8 @@ public static class ProcessContinuationValidator
                         foreach (var outcome in request.Outcomes)
                         {
                             Add(contracts, outcome.Continuation.Output);
+                            if (outcome.OnCancellation != null)
+                                Add(contracts, outcome.OnCancellation.Output);
                         }
                         break;
                     case InvokeProcessProcessNode child:

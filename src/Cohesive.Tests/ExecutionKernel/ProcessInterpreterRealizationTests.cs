@@ -158,6 +158,7 @@ public sealed class ProcessInterpreterRealizationTests
         var plans = new[]
         {
             RequestPlan(out _),
+            RequestPlan(out _, cancellable: true),
             ForkPlan(),
             DurableReadPlan(),
             Compile(
@@ -201,6 +202,22 @@ public sealed class ProcessInterpreterRealizationTests
             report.Decisions.Select(static decision => decision.Requirement));
         Assert.All(report.Decisions, static decision =>
             Assert.Equal(CapabilityRealizationKind.Native, decision.Realization));
+    }
+
+    [Fact]
+    public void ReceiptCancellationRequiresExplicitTargetSupport()
+    {
+        var ordinary = ProcessInterpreterRequirementCollector.Collect(RequestPlan(out _));
+        var key = ProcessInterpreterGuarantees.ReceiptCancellation;
+        Assert.DoesNotContain(ordinary.Requirements, r => r.Key == key);
+        var plan = RequestPlan(out _, cancellable: true);
+        var inventory = ProcessInterpreterRequirementCollector.Collect(plan);
+        var profile = Profile(inventory, requirement => requirement.Key == key ? null : Native(requirement.Key));
+        var report = ProcessInterpreterRealizationCompiler.Compile(plan, profile);
+        Assert.Equal(ProcessInterpreterRealizationStatus.NotRealizable, report.Status);
+        var diagnostic = Assert.Single(report.Diagnostics, d => d.Requirement == key);
+        Assert.Equal(ProcessInterpreterRealizationDiagnosticCodes.RequirementMissing, diagnostic.Code);
+        Assert.Equal(new ExecutionNodeId("request"), Assert.Single(diagnostic.Nodes));
     }
 
     [Fact]
@@ -350,7 +367,7 @@ public sealed class ProcessInterpreterRealizationTests
             ProcessRecoveryPolicy.ContinueAttempt),
         contracts: null);
 
-    static CompiledProcessPlan RequestPlan(out ExecutionDefinitionReference requestReference)
+    static CompiledProcessPlan RequestPlan(out ExecutionDefinitionReference requestReference, bool cancellable = false)
     {
         var requestDocument = RequestDocument();
         requestReference = Reference(requestDocument);
@@ -368,7 +385,8 @@ public sealed class ProcessInterpreterRealizationTests
                             new(
                                 new("request/accepted"),
                                 new("accepted"),
-                                new(Edge("edge/request-return", "return")))
+                                new(Edge("edge/request-return", "return")),
+                                cancellable ? new(Edge("edge/request-cancel", "return")) : null)
                         ]),
                     new ReturnProcessNode(new("return"), Expr.Const("done"))
                 ],

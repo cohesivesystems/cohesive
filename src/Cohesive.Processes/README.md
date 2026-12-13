@@ -216,7 +216,7 @@ work as a scoped request with its own correction. Reads and durable cuts can sti
 between effects.
 
 An unpaired final effect must lead directly to a successful return or `scope.Complete()`.
-Atomic database scopes, parallel compensation and cancellation triggers are outside this model.
+Atomic database scopes and parallel compensation are outside this model.
 Corrections are observable operations and provide no global isolation.
 See the [executable shipping fixture](../Cohesive.Tests/ExecutionKernel/ProcessCompensationScopeTests.cs).
 
@@ -255,6 +255,53 @@ Use unique constant child names and open and close children in the straight-line
 Only the innermost scope can issue effects. Each child inherits the root bindings, failure
 policy and intervention outcome. Give each child effect a correction and close the child
 before returning success. Only completion of the root ends recovery ownership.
+
+### Cancel a shipment with confirmed receipts
+
+Use `CompensateOnCancellation` on the root scope to handle an accepted cooperative
+`CancelProcessCommand`. Choose a result that identifies cancellation separately from
+ordinary failure and intervention.
+
+```csharp
+var shipping = process.Scope("shipping", bindings, "review")
+    .CompensateOnFailure()
+    .CompensateOnCancellation("cancelled");
+var stock = await shipping.Effect(reserve, order, release, "unavailable");
+var payment = shipping.Nested("payment");
+var authorization = await payment.Effect(authorize, order, revoke, "declined");
+await payment.Complete();
+var booking = await shipping.Effect(book, order, unbook, "no carrier");
+await shipping.Complete();
+return "shipped";
+```
+
+A durably emitted request is already an obligation. Cancellation can still dispatch
+or reconcile that request, even if the provider has yet to see it. The worker settles
+the exact occurrence and starts no subsequent forward step. If the customer cancels
+while authorization is pending, the outcome determines which receipts can be reversed.
+
+| Evidence | What happens |
+|---|---|
+| Bank confirms authorization | Revoke the payment, then release stock |
+| Bank definitively refuses authorization | Release only stock |
+| Reply lost | Reconcile using the original identity. Keep control in `Cancelling` until resolved or escalated for intervention |
+| Cancellation arrives during a reversal | Settle that reversal once, then continue with earlier receipts |
+| Reversal refused | Stop at `CancellationFailed` with the intervention result |
+| All corrections confirmed | Finish as `Cancelled` with the declared cancellation result |
+
+Before the first emission or after root completion, cancellation has no scoped receipts
+to reverse. A timer or ordinary request after `Complete()` therefore cancels immediately.
+While settling a scoped request, retrying the same cancellation keeps the existing wait.
+A different cancellation command is rejected.
+
+Stopping a worker or cancelling a .NET call leaves durable recovery to the
+next worker. Neither action requests business cancellation.
+
+Every effect in a cancellable scope needs a correction, including booking. Keep reads,
+timers and other waits outside it. This version supports one sequential process with
+nested scopes. It excludes forks, partitioned work, child invocations and a separate
+`process.OnCancellation` finalizer. The [shipping tests](../Cohesive.Tests/ExecutionKernel/ProcessCancellationCompensationTests.cs)
+exercise cancellation, concurrent replies, reconciliation and restart.
 
 ### Inspect nested recovery
 

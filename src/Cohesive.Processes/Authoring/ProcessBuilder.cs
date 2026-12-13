@@ -431,11 +431,22 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         ProcessContinuation continuation,
         [CallerFilePath] string sourceFile = "",
         [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") =>
+        BuildRequestOutcome(id, outcome, continuation, null, sourceFile, sourceLine, sourceMember);
+
+    // Only the compensation planner constructs the paired, receipt-bound cancellation edges.
+    ProcessRequestOutcomeBranch BuildRequestOutcome(
+        ExecutionNodeId id,
+        RequestTerminalOutcomeId outcome,
+        ProcessContinuation continuation,
+        ProcessContinuation? onCancellation,
+        [CallerFilePath] string sourceFile = "",
+        [CallerLineNumber] int sourceLine = 0,
         [CallerMemberName] string sourceMember = "")
     {
         ArgumentNullException.ThrowIfNull(continuation);
         var source = context.Source(sourceFile, sourceLine, sourceMember, $"Request outcome '{id.Value}'");
-        var branch = new ProcessRequestOutcomeBranch(id, outcome, continuation);
+        var branch = new ProcessRequestOutcomeBranch(id, outcome, continuation, onCancellation);
         context.Register(branch, source);
         return branch;
     }

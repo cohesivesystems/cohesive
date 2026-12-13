@@ -161,15 +161,18 @@ public sealed record ProcessRequestOutcomeBranch
     /// <param name="id">Stable branch identity.</param>
     /// <param name="outcome">Stable outcome identity declared by the exact Request contract.</param>
     /// <param name="continuation">Typed continuation selected when this terminal outcome is accepted.</param>
+    /// <param name="onCancellation">Alternate route while settling an accepted cancellation.</param>
     [JsonConstructor]
     public ProcessRequestOutcomeBranch(
         ExecutionNodeId id,
         RequestTerminalOutcomeId outcome,
-        ProcessContinuation continuation)
+        ProcessContinuation continuation,
+        ProcessContinuation? onCancellation = null)
     {
         Id = id;
         Outcome = outcome;
         Continuation = continuation;
+        OnCancellation = onCancellation;
     }
 
     /// <summary>Stable branch identity.</summary>
@@ -180,6 +183,11 @@ public sealed record ProcessRequestOutcomeBranch
 
     /// <summary>Typed continuation selected when this terminal outcome is accepted.</summary>
     public ProcessContinuation Continuation { get; }
+
+    /// <summary>Alternative edge for this exact outcome when a cooperative cancellation is pending.
+    /// The usual reply validation and typed output binding still apply.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProcessContinuation? OnCancellation { get; }
 }
 
 /// <summary>Creates one durable typed Request obligation with explicit terminal continuations.</summary>
