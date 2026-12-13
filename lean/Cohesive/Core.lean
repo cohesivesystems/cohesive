@@ -2,7 +2,7 @@ import Std
 
 namespace Cohesive
 
-/-- A schema is an ordered list of named scalar contracts. -/
+/-- Primitive leaf types. -/
 inductive Scalar where
   | flag | integer | text
   deriving DecidableEq, Repr
@@ -12,46 +12,81 @@ abbrev Scalar.Val : Scalar → Type
   | .integer => Int
   | .text => String
 
-abbrev Schema := List (String × Scalar)
+mutual
+  /-- A scalar leaf or a required, embedded record. -/
+  inductive Contract where
+    | scalar (k : Scalar)
+    | object (fields : Shape)
+  /-- Ordered schema data, independent of any particular record. -/
+  inductive Shape where
+    | nil
+    | field (name : String) (type : Contract) (rest : Shape)
+end
 
-abbrev Row : Schema → Type
-  | [] => Unit
-  | (_, k) :: tail => k.Val × Row tail
+mutual
+  abbrev Value : Contract → Type
+    | .scalar k => k.Val
+    | .object s => Record s
+  abbrev Record : Shape → Type
+    | .nil => Unit
+    | .field _ k rest => Value k × Record rest
+end
 
-/-- A resolved slot carries its contract and membership in the exact schema. -/
-inductive Field : Schema → Scalar → Type where
-  | here : Field ((name, k) :: tail) k
-  | next : Field tail k → Field (head :: tail) k
+/-- A resolved field selection. Down composes paths through a required object. -/
+inductive Path : Shape → Contract → Type where
+  | here : Path (.field name k rest) k
+  | next : Path rest k → Path (.field name h rest) k
+  | down : Path s (.object child) → Path child k → Path s k
 
-def Field.read : Field s k → Row s → k.Val
+def Path.read : Path s k → Record s → Value k
   | .here, r => r.1
-  | .next f, r => f.read r.2
+  | .next p, r => p.read r.2
+  | .down p q, r => q.read (p.read r)
 
-def Field.write : Field s k → k.Val → Row s → Row s
+def Path.write : Path s k → Value k → Record s → Record s
   | .here, v, r => (v, r.2)
-  | .next f, v, r => (r.1, f.write v r.2)
+  | .next p, v, r => (r.1, p.write v r.2)
+  | .down p q, v, r => p.write (q.write v (p.read r)) r
 
-theorem Field.read_write (f : Field s k) (v : k.Val) (r : Row s) :
-    f.read (f.write v r) = v := by
-  induction f with
+theorem Path.read_write (p : Path s k) (v : Value k) (r : Record s) :
+    p.read (p.write v r) = v := by
+  induction p with
   | here => rfl
-  | next f ih => exact ih v r.2
+  | next p ih => exact ih v r.2
+  | down p q hp hq => simp only [read, write, hp, hq]
+
+abbrev text := Contract.scalar .text
+abbrev integer := Contract.scalar .integer
+abbrev object := Contract.object
+abbrev flag := Contract.scalar .flag
+
+def Shape.names : Shape → List String
+  | .nil => []
+  | .field n _ tail => n :: tail.names
+
+/-- Sibling names are unique at every depth, including in imported shapes. -/
+def Shape.WellFormed : Shape → Prop
+  | .nil => True
+  | .field n k tail => n ∉ tail.names ∧ tail.WellFormed ∧
+    match k with
+    | .scalar _ => True
+    | .object child => child.WellFormed
 
 /-- Two explicit bindings, used for entity/command and left/right join inputs. -/
-inductive Expr (l r : Schema) : Scalar → Type where
-  | lit : k.Val → Expr l r k
-  | left : Field l k → Expr l r k
-  | right : Field r k → Expr l r k
-  | eq : Expr l r k → Expr l r k → Expr l r .flag
-  | add : Expr l r .integer → Expr l r .integer → Expr l r .integer
-  | both : Expr l r .flag → Expr l r .flag → Expr l r .flag
+inductive Expr (l r : Shape) : Contract → Type where
+  | lit : Value k → Expr l r k
+  | left : Path l k → Expr l r k
+  | right : Path r k → Expr l r k
+  | eq : Expr l r (.scalar k) → Expr l r (.scalar k) → Expr l r flag
+  | add : Expr l r integer → Expr l r integer → Expr l r integer
+  | both : Expr l r flag → Expr l r flag → Expr l r flag
 
 def Scalar.equal : (k : Scalar) → k.Val → k.Val → Bool
   | .flag, a, b => a == b
   | .integer, a, b => a == b
   | .text, a, b => a == b
 
-def Expr.eval (x : Row l) (y : Row r) : Expr l r k → k.Val
+def Expr.eval (x : Record l) (y : Record r) : Expr l r k → Value k
   | .lit v => v
   | .left f => f.read x
   | .right f => f.read y

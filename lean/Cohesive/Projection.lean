@@ -57,8 +57,8 @@ theorem pairwise_iff :
 
 /-- One process per request. Scheduling can choose any buffered occurrence.
 This interpretation serializes complete invocations and observes correlated outcomes. -/
-def service (p : Process s c db e o) (initial : Row s) (rows : List (Row db)) :
-    Machine (Row s × List (Nat × Row c)) (Nat × Row c) (Nat × o.Val) where
+def service (p : Process s c db e o) (initial : Record s) (rows : List (Record db)) :
+    Machine (Record s × List (Nat × Record c)) (Nat × Record c) (Nat × (Value o)) where
   initial := (initial, [])
   receive st req := (st.1, st.2 ++ [req])
   internal _ _ := False

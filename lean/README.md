@@ -15,7 +15,43 @@ open Cohesive.Examples
 This is a reference semantics for a resolved fragment of Cohesive. The C#
 authoring pipeline and its derived canonical IR remain authoritative for the
 application. The fixture here is a manually transcribed compiler test. There
-is no wire decoder, source mapping or proof of equivalence to C# yet.
+is no C# IR wire decoder, source mapping or proof of equivalence to C# yet.
+
+## Hierarchical records
+
+[Shape syntax](Cohesive/ShapeSyntax.lean) expands to ordinary schema values.
+[The nested examples](Cohesive/NestedExamples.lean) exercise path composition,
+relation projection, nested command reads, leaf writes and object emissions.
+
+```lean
+import Cohesive
+open Cohesive
+
+def Location := shape { city : text, zip : text }
+def Person := shape { id : integer, home : object Location }
+def home : Path Person (object Location) := .next .here
+def city : Path Location text := .here
+def person : Record Person := (7, ("Seattle", "98101", ()), ())
+
+#eval (home.down city).read person
+#eval (encode Person person).compress
+#check decode_encode
+```
+
+[JSON codecs](Cohesive/Json.lean) encode and decode records given a schema.
+All fields are required. Unknown properties are ignored, and a missing field,
+wrong scalar type or non-object at an object boundary returns an error.
+Errors include the nested field names. The macro checks local duplicates.
+For programmatically constructed shapes, establish `Shape.WellFormed` before
+relying on lossless encoding. Duplicate sibling names can overwrite each other.
+
+The theorem `decode_encode s r wf` proves that decoding the encoded JSON
+value returns the original record for every recursively well-formed shape.
+The proof shows that lookup in the entire object agrees with lookup in each
+remaining tail on its own keys. Unique sibling names ensure earlier insertions
+preserve this agreement. The theorem covers neither text printing and parsing
+nor canonical C# serialization, schema exchange or fingerprint compatibility.
+Text round trips are exercised by executable examples.
 
 ## Reading the model
 

@@ -1,17 +1,18 @@
+import Cohesive.ShapeSyntax
 import Cohesive.Analysis
 
 namespace Cohesive.Examples
 
-abbrev Run : Schema :=
-  [("Id", .text), ("Status", .text), ("Attempt", .integer), ("Enabled", .flag)]
-abbrev Start : Schema := [("ExpectedAttempt", .integer)]
+abbrev Run : Shape :=
+  shape { Id : text, Status : text, Attempt : integer, Enabled : flag }
+abbrev Start : Shape := shape { ExpectedAttempt : integer }
 
-def runId : Field Run .text := .here
-def status : Field Run .text := .next .here
-def attempt : Field Run .integer := .next (.next .here)
-def enabled : Field Run .flag := .next (.next (.next .here))
+def runId : Path Run text := .here
+def status : Path Run text := .next .here
+def attempt : Path Run integer := .next (.next .here)
+def enabled : Path Run flag := .next (.next (.next .here))
 
-def startRun : Transition Run Start .text .text where
+def startRun : Transition Run Start text text where
   guards := [
     (.left enabled, .lit "disabled"),
     (.eq (.left status) (.lit "scheduled"), .lit "already-started"),
@@ -20,14 +21,14 @@ def startRun : Transition Run Start .text .text where
     .set attempt (.add (.left attempt) (.lit 1)) <|
     .emit (.left runId) (.ret (.lit "started"))
 
-def scheduled (n : Int) : Row Run := ("run/1", "scheduled", n, true, ())
-def running (n : Int) : Row Run := ("run/1", "running", n, true, ())
+def scheduled (n : Int) : Record Run := ("run/1", "scheduled", n, true, ())
+def running (n : Int) : Record Run := ("run/1", "running", n, true, ())
 
 theorem start_success (n : Int) :
     startRun.decide (scheduled n) (n, ()) =
       .ok ⟨running (n + 1), ["run/1"], "started"⟩ := by
   simp [Transition.decide, startRun, scheduled, running, Expr.eval, Scalar.equal,
-    enabled, status, attempt, Field.read, Body.run, Field.write, runId]
+    enabled, status, attempt, Path.read, Body.run, Path.write, runId]
 
 theorem cannot_restart (n k : Int) :
     startRun.decide (running n) (k, ()) = .error "already-started" := by rfl
@@ -36,19 +37,19 @@ example : startRun.decide ("r", "running", 2, false, ()) (1, ()) =
     .error "disabled" := by rfl
 example : startRun.decide (scheduled 0) (1, ()) = .error "stale-attempt" := by rfl
 
-abbrev Entry : Schema := [("RunId", .text), ("Allowed", .flag)]
-abbrev Key : Schema := [("Id", .text)]
+abbrev Entry : Shape := shape { RunId : text, Allowed : flag }
+abbrev Key : Shape := shape { Id : text }
 def allowed : Query Entry Key :=
   .select .scan (.left (.next .here)) (.cons (.left .here) .nil)
 
 def matching : Query Entry Key :=
   .join allowed allowed (.eq (.left .here) (.right .here)) (.cons (.left .here) .nil)
 
-def snapshot : List (Row Entry) := [("run/1", true, ()), ("run/2", false, ())]
+def snapshot : List (Record Entry) := [("run/1", true, ()), ("run/2", false, ())]
 example : matching.eval snapshot = [("run/1", ())] := by rfl
 
 /-- Specialize the policy to the fixture's single run. Expose rejection explicitly. -/
-def launch : Process Run Start Entry .text .text :=
+def launch : Process Run Start Entry text text :=
   .existsRow allowed (.eq (.left .here) (.lit "run/1"))
     (.invoke startRun (.ret (.lit "completed")) (.ret (.lit "rejected")))
     (.ret (.lit "denied"))
@@ -61,7 +62,7 @@ example : launch.run (0, ()) snapshot (running 1) =
     ⟨running 1, [], "rejected"⟩ := by rfl
 
 def server := service launch (scheduled 0) snapshot
-def req (id : Nat) : Nat × Row Start := (id, 0, ())
+def req (id : Nat) : Nat × Record Start := (id, 0, ())
 
 theorem alternatives (a b : Nat) :
     project server [req a, req b] [(a, "completed")] ∧
@@ -109,7 +110,7 @@ theorem single_winner {st w t} (h : Reach server st w t) :
         · subst k; exact .inl rfl
         · right
           simp [launch, Process.run, allowed, Query.eval, snapshot, Project.eval,
-            Transition.decide, startRun, Expr.eval, Field.read, Scalar.equal, scheduled,
+            Transition.decide, startRun, Expr.eval, Path.read, Scalar.equal, scheduled,
             enabled, status, attempt, hk]
       rcases cases' with ha | ha
       · right
@@ -137,7 +138,7 @@ theorem unordered_conflict (a b : Nat) (hne : a ≠ b) :
     exact hne (ha.trans hb.symm)
 
 -- Later expressions read the snapshot, including on both sides of a branch.
-def snapshotBody : Body Run Start .text .text :=
+def snapshotBody : Body Run Start text text :=
   .set status (.lit "running") <|
   .branch (.left enabled)
     (.emit (.left status) (.emit (.lit "next") (.ret (.left status))))
