@@ -49,9 +49,7 @@ public sealed partial class PostgresLogicalReplicationMaterializationChangeSourc
     readonly MaterializationAuthenticatedValueCodec positionCodec;
     readonly DeploymentAffinity affinity;
     readonly SemaphoreSlim operationGate = new(initialCount: 1, maxCount: 1);
-    readonly object settlementGate = new();
-    readonly Dictionary<MaterializationSettlementId, SettlementRecord> settlements = [];
-    readonly Queue<MaterializationSettlementId> settlementOrder = new();
+    readonly SettlementCache settlements;
 
     PostgresLogicalReplicationMaterializationChangeSource(
         PostgresMaterializationSource baseline,
@@ -72,6 +70,7 @@ public sealed partial class PostgresLogicalReplicationMaterializationChangeSourc
         this.runtimeBinding = runtimeBinding;
         this.binding = binding;
         this.policy = policy;
+        settlements = new(policy.MaximumCachedSettlements);
         this.protocol = protocol;
         this.observer = observer;
         this.table = table;
@@ -478,7 +477,7 @@ public sealed partial class PostgresLogicalReplicationMaterializationChangeSourc
                 "Bounded settlement history requires a deterministic checkpoint and position identity.",
                 request, expected: "CreateSettlementId(checkpoint, position)", observed: "different settlement identity");
 
-        lock (settlementGate)
+        lock (settlements)
         {
             if (settlements.TryGetValue(request.Id, out var prior))
             {
@@ -524,7 +523,7 @@ public sealed partial class PostgresLogicalReplicationMaterializationChangeSourc
         await operationGate.WaitAsync(context.CancellationToken).ConfigureAwait(false);
         try
         {
-            lock (settlementGate)
+            lock (settlements)
             {
                 if (settlements.TryGetValue(request.Id, out var raced))
                 {
@@ -609,7 +608,7 @@ public sealed partial class PostgresLogicalReplicationMaterializationChangeSourc
             var disposition = feedback.Disposition == PostgresLogicalReplicationFeedbackDisposition.Confirmed
                 ? MaterializationSourceSettlementDisposition.Acknowledged
                 : MaterializationSourceSettlementDisposition.Replayed;
-            lock (settlementGate)
+            lock (settlements)
             {
                 if (settlements.TryGetValue(request.Id, out var raced))
                 {
@@ -628,12 +627,6 @@ public sealed partial class PostgresLogicalReplicationMaterializationChangeSourc
                 }
                 else
                 {
-                    if (policy.MaximumCachedSettlements is int capacity)
-                    {
-                        if (settlementOrder.Count == capacity)
-                            settlements.Remove(settlementOrder.Dequeue());
-                        settlementOrder.Enqueue(request.Id);
-                    }
                     settlements.Add(request.Id, new(request, receipt));
                 }
             }
@@ -2154,6 +2147,26 @@ public sealed partial class PostgresLogicalReplicationMaterializationChangeSourc
                 deployment.PublicationName,
                 deployment.SlotName,
                 slotGeneration);
+    }
+
+    // Callers hold the cache lock across lookup and receipt publication.
+    sealed class SettlementCache(int? capacity)
+    {
+        readonly Dictionary<MaterializationSettlementId, SettlementRecord> entries = [];
+        readonly Queue<MaterializationSettlementId> order = new();
+
+        internal bool TryGetValue(MaterializationSettlementId id,
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out SettlementRecord? record) =>
+            entries.TryGetValue(id, out record);
+
+        internal void Add(MaterializationSettlementId id, SettlementRecord record)
+        {
+            entries.Add(id, record);
+            if (capacity is not int limit) return;
+            order.Enqueue(id);
+            if (order.Count > limit)
+                entries.Remove(order.Dequeue());
+        }
     }
 
     sealed record SettlementRecord(

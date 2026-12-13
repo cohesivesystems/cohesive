@@ -400,6 +400,20 @@ internal sealed class PostgresNpgsqlLogicalReplicationProtocol : IPostgresLogica
             InvalidationReason: reader.IsDBNull(11) ? null : reader.GetString(11));
     }
 
+    internal static bool CaughtUpAfterInactivity(
+        PostgresLogicalReplicationWalPosition afterPosition,
+        PostgresLogicalReplicationWalPosition upperBoundary,
+        PostgresLogicalReplicationWalPosition scannedThrough,
+        PostgresLogicalReplicationWalPosition receivedThrough,
+        PostgresLogicalReplicationWalPosition? pendingCommit)
+    {
+        if (receivedThrough >= upperBoundary && (pendingCommit is null || pendingCommit.Value > upperBoundary))
+            return true;
+        if (scannedThrough > afterPosition)
+            return false;
+        throw Failure(PostgresLogicalReplicationFailureKind.Transient, "read/inactivity-timeout", isTransient: true);
+    }
+
     public async ValueTask<PostgresLogicalReplicationReadBatch> ReadAsync(
         PostgresLogicalReplicationWalPosition afterPosition,
         PostgresLogicalReplicationWalPosition upperBoundary,
@@ -517,26 +531,10 @@ internal sealed class PostgresNpgsqlLogicalReplicationProtocol : IPostgresLogica
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested
                     && inactivityCancellation.IsCancellationRequested)
                 {
-                    var receivedThrough = FromNpgsql(connection.LastReceivedLsn);
-                    if (receivedThrough >= upperBoundary
-                        && (transaction is null || transaction.FinalPosition > upperBoundary))
-                    {
-                        return new(
-                            transactions.ToImmutable(),
-                            upperBoundary,
-                            ReachedUpperBoundary: true);
-                    }
-                    if (scannedThrough > afterPosition)
-                    {
-                        return new(
-                            transactions.ToImmutable(),
-                            scannedThrough,
-                            ReachedUpperBoundary: false);
-                    }
-                    throw Failure(
-                        PostgresLogicalReplicationFailureKind.Transient,
-                        "read/inactivity-timeout",
-                        isTransient: true);
+                    var caughtUp = CaughtUpAfterInactivity(afterPosition, upperBoundary, scannedThrough,
+                        FromNpgsql(connection.LastReceivedLsn), transaction?.FinalPosition);
+                    return new(transactions.ToImmutable(), caughtUp ? upperBoundary : scannedThrough,
+                        ReachedUpperBoundary: caughtUp);
                 }
 
                 switch (message)

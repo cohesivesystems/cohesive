@@ -1,6 +1,6 @@
 # Paged Load Search
 
-Run `bash eng/examples/load-search/run.sh` with .NET 10 and Docker Compose. It starts disposable PostgreSQL 16 and a single-member MongoDB 8 replica set on loopback, runs [the checks](Program.cs) and removes both services. [LoadSearch.cs](LoadSearch.cs) declares the typed relation. [FacilitySync.cs](FacilitySync.cs) subscribes to committed MongoDB changes.
+Run `bash eng/examples/load-search/run.sh` with .NET 10 and Docker Compose. It starts disposable PostgreSQL 16 and a single-member MongoDB 8 replica set on loopback, runs [the checks](Program.cs) and removes both services. Append `--adapter-tests` to include the PostgreSQL table-feed and recovery tests that CI runs before the example. [LoadSearch.cs](LoadSearch.cs) declares the typed relation. [FacilitySync.cs](FacilitySync.cs) subscribes to committed MongoDB changes.
 
 ## Automatic load and stop synchronization
 
@@ -10,10 +10,10 @@ The example owns the schema, publications and slots in a disposable database. En
 
 ```csharp
 var changes = await SqlChanges.BindAsync(database, facilities,
-    () => new LogicalReplicationConnection(connectionString), positionKey, ct);
+    () => new LogicalReplicationConnection(connectionString), positionKey, ct: ct);
 await changes.ProvisionAsync(view, ct); // Before the initial backfill, after both slots exist.
 await view.BackfillAsync(ct);
-await foreach (var pass in changes.FollowAsync(ct))
+await foreach (var pass in changes.FollowAsync(ct: ct))
     Console.WriteLine($"Load refreshes {pass.Loads}, stop-owner refreshes {pass.Stops}");
 ```
 
@@ -21,7 +21,7 @@ Provision all three feeds before the initial scan. On restart, use the saved pos
 
 If a transaction exceeds a hard limit, stop the worker and monitor retained WAL and free disk space. Check that the resulting loads fit the rooted view limits. Raise `transactionLimit` in `SqlChanges.BindAsync` or the transaction byte bound in its policy and restart from the same checkpoint with the same feed contracts. Do not skip the transaction. If the transaction cannot fit or WAL has already been lost, provision fresh slots and a new partition, backfill and verify it before switching readers and retiring the old slots.
 
-Each worker retains two feeds created by `PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync`. A feed opens replication sessions per operation and caches one settlement receipt. Each active `FollowAsync` enumeration owns a separate pooled SQL session and view until disposal. A second enumeration on the same worker fails. After a projection cutover, resume with the published selector, for example `changes.FollowAsync(ct, f => f.DisplayName)`.
+Each worker retains two feeds created by `PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync`. A feed opens replication sessions per operation and caches one settlement receipt. Each active `FollowAsync` enumeration owns a separate pooled SQL session and view until disposal. A second enumeration on the same worker fails. After a projection cutover, resume with the published selector, for example `changes.FollowAsync(f => f.DisplayName, ct)`.
 
 The storage schema holds one SQL checkpoint per source for this view partition. Each row retains the dependency fingerprint, the last applied projection revision and the serialized settlement request with its authenticated position. Empty pages preserve the revision. For each slot, the subscriber first acknowledges the last durable checkpoint. It then applies the page and conditionally replaces that checkpoint in one read-committed PostgreSQL transaction. Only after commit can the replication connection advance the slot. If feedback fails, restart from the saved position to retry the same settlement. If the view revision changes, restart with the published binding. Incompatible dependencies, missing checkpoints, lost WAL, replaced sources or changed authentication keys require operator recovery. Never recreate a missing slot and silently start at the current head.
 

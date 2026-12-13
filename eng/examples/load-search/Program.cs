@@ -46,7 +46,7 @@ foreach (var slot in new[] { "load_search_loads", "load_search_stops" })
     create.Parameters.AddWithValue(slot);
     await create.ExecuteNonQueryAsync(ct);
 }
-var changes = await SqlChanges.BindAsync(database, facilities, Replication, positionKey, ct);
+var changes = await SqlChanges.BindAsync(database, facilities, Replication, positionKey, ct: ct);
 await changes.ProvisionAsync(view, ct);
 // Reject dependency publication on the second page after its documents have been written.
 await new NpgsqlCommand($"""
@@ -80,11 +80,11 @@ Check((await view.GetAsync("a", ct))!.Stops.Single().Name == "Dock");
 // This load sorts behind the interrupted cursor. Only the retained WAL event can supply it.
 Check(await view.GetAsync("0", ct) is null);
 await changes.ProvisionAsync(view, ct);
-await using (var catchUp = changes.FollowAsync(ct).GetAsyncEnumerator())
+await using (var catchUp = changes.FollowAsync(ct: ct).GetAsyncEnumerator())
 {
     Check(await catchUp.MoveNextAsync() && catchUp.Current == (1, 0));
     Check(await view.GetAsync("0", ct) is not null);
-    await using var duplicate = changes.FollowAsync(ct).GetAsyncEnumerator();
+    await using var duplicate = changes.FollowAsync(ct: ct).GetAsyncEnumerator();
     try
     {
         await duplicate.MoveNextAsync();
@@ -143,7 +143,7 @@ await new NpgsqlCommand($"""
     """, sql).ExecuteNonQueryAsync(ct);
 try
 {
-    await using var failed = changes.FollowAsync(ct).GetAsyncEnumerator();
+    await using var failed = changes.FollowAsync(ct: ct).GetAsyncEnumerator();
     await failed.MoveNextAsync();
     throw new InvalidOperationException("Expected stop checkpoint rejection.");
 }
@@ -169,8 +169,8 @@ Check(await subscription.MoveNextAsync() && subscription.Current == 3);
 Check((await view.GetAsync("e", ct))!.Stops.Single().Name is null);
 await new NpgsqlCommand("delete from loads where id='b'", sql).ExecuteNonQueryAsync(ct);
 // Recreate the worker once to exercise recovery with no local replay history.
-changes = await SqlChanges.BindAsync(database, facilities, Replication, positionKey, ct);
-await using var sqlChanges = changes.FollowAsync(ct).GetAsyncEnumerator();
+changes = await SqlChanges.BindAsync(database, facilities, Replication, positionKey, ct: ct);
+await using var sqlChanges = changes.FollowAsync(ct: ct).GetAsyncEnumerator();
 var firstPass = sqlChanges.MoveNextAsync().AsTask();
 Check((await view.GetAsync("e", ct))!.Stops.Single().Name is null);
 Check(await firstPass && sqlChanges.Current == (1, 0));
@@ -216,7 +216,7 @@ try
     throw new InvalidOperationException("Expected SQL subscriber revision rejection.");
 }
 catch (RootedViewRevisionChangedException e) when (e.PublishedRevision == display.Revision) { }
-await using (var rebound = changes.FollowAsync(ct, f => f.DisplayName).GetAsyncEnumerator())
+await using (var rebound = changes.FollowAsync(f => f.DisplayName, ct).GetAsyncEnumerator())
     Check(await rebound.MoveNextAsync() && rebound.Current == (1, 0));
 await using (var applied = new NpgsqlCommand($"""
     select revision from {LoadSearch.StorageSchema}.sql_positions where source='loads'
@@ -281,7 +281,7 @@ await using (var oversized = new NpgsqlCommand("""
 }
 try
 {
-    await using var overLimit = changes.FollowAsync(ct, f => f.DisplayName).GetAsyncEnumerator();
+    await using var overLimit = changes.FollowAsync(f => f.DisplayName, ct).GetAsyncEnumerator();
     await overLimit.MoveNextAsync();
     throw new InvalidOperationException("Expected an oversized replication transaction.");
 }
@@ -291,9 +291,9 @@ Check((await resumedDisplay.GetAsync("e", ct))!.Stops.Count == 1);
 
 // Raising only the hard transaction limit must preserve the checkpoint and read the
 // entire transaction in one pass even though it exceeds the preferred page budget.
-var recovered = await SqlChanges.BindAsync(database, facilities, Replication, positionKey, ct,
-    transactionLimit: SqlChanges.TransactionLimit + 1);
-await using (var bulk = recovered.FollowAsync(ct, f => f.DisplayName).GetAsyncEnumerator())
+var recovered = await SqlChanges.BindAsync(database, facilities, Replication, positionKey,
+    transactionLimit: SqlChanges.TransactionLimit + 1, ct: ct);
+await using (var bulk = recovered.FollowAsync(f => f.DisplayName, ct).GetAsyncEnumerator())
     Check(await bulk.MoveNextAsync() && bulk.Current == (0, SqlChanges.TransactionLimit + 1));
 Check(await StopPositionAsync() != priorStopPosition);
 Check((await resumedDisplay.GetAsync("e", ct))!.Stops.Count == SqlChanges.TransactionLimit + 2);

@@ -17,4 +17,10 @@ docker compose exec -T documents mongosh --quiet --eval '
     for (let i=0; i<60 && !db.hello().isWritablePrimary; i++) sleep(1000)
     if (!db.hello().isWritablePrimary) throw new Error("No writable MongoDB primary")
 '
-dotnet run -- "$(docker compose port sql 5432)" "$(docker compose port documents 27017)"
+sql=$(docker compose port sql 5432)
+if [[ "${1:-}" == "--adapter-tests" ]]; then
+    COHESIVE_POSTGRES_LOGICAL_REPLICATION_TEST_CONNECTION_STRING="Host=${sql%:*};Port=${sql##*:};Database=postgres;Username=postgres;Password=local-example" \
+        dotnet test ../../../src/Cohesive.Tests/Cohesive.Tests.csproj -c Release \
+        --filter 'FullyQualifiedName~PostgresLogicalReplicationIntegrationTests.CreateTable|FullyQualifiedName~PostgresLogicalReplicationIntegrationTests.LocalPostgres_CreateTableAsync|FullyQualifiedName~PostgresLogicalReplicationContractsTests|FullyQualifiedName~PostgresRelationQuerySourceReaderTests.LogicalReplication'
+fi
+dotnet run -- "$sql" "$(docker compose port documents 27017)"

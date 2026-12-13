@@ -27,7 +27,7 @@ internal sealed class SqlChanges
 
     internal static async Task<SqlChanges> BindAsync(NpgsqlDataSource database, IMongoCollection<Facility> facilities,
         PostgresLogicalReplicationConnectionFactory replication, ReadOnlyMemory<byte> positionKey,
-        CancellationToken ct, int transactionLimit = TransactionLimit)
+        int transactionLimit = TransactionLimit, CancellationToken ct = default)
     {
         var policy = new PostgresLogicalReplicationSourcePolicy(maximumTransactionChanges: transactionLimit,
             maximumTransactionBytes: 4_000_000, maximumTransactionsPerRead: 1,
@@ -49,7 +49,7 @@ internal sealed class SqlChanges
 
     // Each pass takes one page from each slot so a busy source cannot starve its sibling.
     internal async IAsyncEnumerable<(long Loads, long Stops)> FollowAsync(
-        [EnumeratorCancellation] CancellationToken ct, Expression<Func<Facility, string?>>? facilityName = null)
+        Expression<Func<Facility, string?>>? facilityName = null, [EnumeratorCancellation] CancellationToken ct = default)
     {
         if (Interlocked.Exchange(ref following, 1) != 0)
             throw new InvalidOperationException("This SQL subscription already has a consumer.");

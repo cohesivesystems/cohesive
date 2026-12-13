@@ -34,9 +34,19 @@ public sealed partial class PostgresLogicalReplicationMaterializationChangeSourc
         PostgresRelationQuerySourcePolicy? reads = null, PostgresLogicalReplicationSourcePolicy? policy = null,
         CancellationToken cancellationToken = default) where T : class
     {
+        var (reader, compiled) = CompileTable(runtime, schema, table, identity, configure,
+            reads ?? PostgresRelationQuerySourcePolicy.Default);
+        return CreateAsync(reader, compiled.Placement.Bindings.Single(), runtime, binding, positionAuthenticationKey,
+            policy: policy, cancellationToken: cancellationToken);
+    }
+
+    internal static (PostgresRelationQuerySourceReader Reader, CompiledRelationQueryPhysicalPlan Plan)
+        CompileTable<T>(PostgresNpgsqlRuntimeBinding runtime, string schema, string table,
+            Expression<Func<T, string>> identity, Action<PostgresRelationQueryTableBindingBuilder<T>> configure,
+            PostgresRelationQuerySourcePolicy reads) where T : class
+    {
         ArgumentNullException.ThrowIfNull(runtime);
         ArgumentNullException.ThrowIfNull(configure);
-        reads ??= PostgresRelationQuerySourcePolicy.Default;
         var author = RelationQuery.Expression();
         var shape = author.Clr.Shape<T>();
         var input = author.Source(shape);
@@ -63,7 +73,6 @@ public sealed partial class PostgresLogicalReplicationMaterializationChangeSourc
         var compiled = physical.Plan ?? throw new InvalidOperationException(string.Join(Environment.NewLine, physical.Diagnostics));
         var reader = new PostgresRelationQuerySourceReader(plan, compiled, source.Id, storage,
             runtime.DataSource, runtime, reads);
-        return CreateAsync(reader, compiled.Placement.Bindings.Single(), runtime, binding, positionAuthenticationKey,
-            policy: policy, cancellationToken: cancellationToken);
+        return (reader, compiled);
     }
 }
