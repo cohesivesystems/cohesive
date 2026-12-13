@@ -134,22 +134,30 @@ internal sealed partial class PostgresNestedProjection<TResult>
         var budget = Expression.Parameter(typeof(PostgresNpgsqlResultBudget));
         var charges = new List<Expression>();
         var types = typeof(T).GetGenericArguments();
-        var args = new List<Expression>();
+        // Read in physical order even when the tuple follows a different member order.
+        // A NULL returns the default tuple, whose null string key always declines
+        // admission. No budget or accumulator state has changed at that point.
+        var reads = new List<Expression>();
+        var done = Expression.Label(typeof(T));
         var fixedBytes = flags.Length;
-        for (int i = 0; i < types.Length; i++)
+        foreach (var i in Enumerable.Range(0, types.Length).OrderBy(i => childFields[i].Slot.Index))
         {
+            var ordinal = Expression.Constant(childFields[i].Slot.Index);
+            var value = Expression.Field(item, $"Item{i + 1}");
             var type = types[i];
             var method = type == typeof(string) ? nameof(NpgsqlDataReader.GetString)
                 : type == typeof(int) ? nameof(NpgsqlDataReader.GetInt32)
                 : type == typeof(long) ? nameof(NpgsqlDataReader.GetInt64) : nameof(NpgsqlDataReader.GetBoolean);
-            args.Add(Expression.Call(reader, method, null, Expression.Constant(childFields[i].Slot.Index)));
+            reads.Add(Expression.IfThen(Expression.Call(reader, nameof(NpgsqlDataReader.IsDBNull), null, ordinal),
+                Expression.Return(done, Expression.Default(typeof(T)))));
+            reads.Add(Expression.Assign(value, Expression.Call(reader, method, null, ordinal)));
             if (type == typeof(string))
-                charges.Add(Expression.Call(typeof(PostgresNestedProjection<TResult>), nameof(ChargeText), null,
-                    budget, Expression.Field(item, $"Item{i + 1}")));
+                charges.Add(Expression.Call(typeof(PostgresNestedProjection<TResult>), nameof(ChargeText), null, budget, value));
             else fixedBytes += type == typeof(long) ? 8 : type == typeof(int) ? 4 : 1;
         }
+        reads.Add(Expression.Label(done, item));
         var load = Expression.Lambda<Func<NpgsqlDataReader, T>>(
-            Expression.Call(typeof(ValueTuple), nameof(ValueTuple.Create), types, args.ToArray()), reader).Compile();
+            Expression.Block([item], reads), reader).Compile();
         var charge = Expression.Lambda<Action<PostgresNpgsqlResultBudget, T>>(
             Expression.Block(charges), budget, item).Compile();
 
@@ -167,8 +175,6 @@ internal sealed partial class PostgresNestedProjection<TResult>
                 var i = field.Slot.Index;
                 if (first[i] is not string text || source.IsDBNull(i) || source.GetString(i) != text) return false;
             }
-            foreach (var field in childFields)
-                if (source.IsDBNull(field.Slot.Index)) return false;
             var value = load(source);
             if (string.IsNullOrWhiteSpace(key(value))) return false;
             foreach (var field in repeatedParents) ChargeText(bytes, (string)first[field.Slot.Index]!);

@@ -231,6 +231,37 @@ public sealed class PostgresNestedProjectionTests
         Assert.Throws<InvalidOperationException>(() => query.AssembleResult([.. late.FallbackRows.Select(Observe)]));
     }
 
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Buffered_children_follow_provider_ordinals_and_decline_without_partial_charges()
+    {
+        // Quantity precedes Code on the wire. The tuple stores Code first.
+        var singleton = new PostgresSingletonProjection(null, [false, false, true, true, false, false],
+            2, false, [1, 0]);
+        var json = Prepare(Query(), Names, stream: true)!.PrepareJson(singleton: singleton)!;
+        var stream = json.Begin();
+        stream.Add([1, "a", "parent", "open", true, true]);
+        await using var db = Npgsql.NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var command = db.CreateCommand("""
+            SELECT quantity, code, 'parent'::text, 'open'::text
+            FROM (VALUES (1, 2, NULL::text), (2, NULL, 'absent'), (3, 4, ' '), (4, 5, 'é')) v(n, quantity, code)
+            ORDER BY n
+            """);
+        await using var reader = await command.ExecuteReaderAsync();
+        var budget = new PostgresNpgsqlResultBudget(8);
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.True(await reader.ReadAsync());
+            Assert.False(stream.TryBuffered(reader, budget));
+            Assert.Equal(0, budget.ConsumedBytes);
+        }
+        Assert.True(await reader.ReadAsync());
+        Assert.True(stream.TryBuffered(reader, budget));
+        Assert.Equal(8, budget.ConsumedBytes); // Int32, two UTF-8 bytes and two presence flags.
+        Assert.True(stream.TryFinish(default, out var result));
+        var expected = new Detail("parent", State.Open, [new Item("a", 1), new Item("é", 5)]);
+        Assert.Equal(JsonSerializer.SerializeToUtf8Bytes(expected, JsonSerializerOptions.Web), result!.Value.Bytes.ToArray());
+    }
+
     [Fact]
     public void Web_json_matches_ordered_DTO_bytes_and_keeps_validation_before_output()
     {

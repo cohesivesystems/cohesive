@@ -161,24 +161,31 @@ internal static class PostgresNpgsqlExecution
             return new NpgsqlCommand(sql, connection, current);
         }
 
-        async ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
+        // A buffered row is already resident after ReadAsync. Keep the per-row
+        // callback synchronous and enter the async decoder only for sequential IO.
+        ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
         {
-            if (wholeRow)
+            if (!wholeRow) return DecodeSequentialAsync(reader, budget, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            if (singleton is { HasHeader: true } && reader.IsDBNull(singleton.Identity) != seenParent)
+                throw new InvalidOperationException("Unexpected singleton parent header.");
+            if (tryBuffered?.Invoke(reader, budget) == true) return ValueTask.CompletedTask;
+            for (var i = 0; i < physicalWidth; i++)
             {
-                cancellation.ThrowIfCancellationRequested();
-                if (singleton is { HasHeader: true } && reader.IsDBNull(singleton.Identity) != seenParent)
-                    throw new InvalidOperationException("Unexpected singleton parent header.");
-                if (tryBuffered?.Invoke(reader, budget) == true) return;
-                for (var i = 0; i < physicalWidth; i++)
-                {
-                    if (seenParent && singleton is not null && singleton.ParentSlots[i]) continue;
-                    values[i] = reader.IsDBNull(i) ? null
-                        : PostgresRelationQueryScalarCatalog.ReadBuffered(reader, i, command.ResultTypes[i], budget);
-                }
-                singleton?.RestorePresence(values);
-                seenParent = singleton is not null;
+                if (seenParent && singleton is not null && singleton.ParentSlots[i]) continue;
+                values[i] = reader.IsDBNull(i) ? null
+                    : PostgresRelationQueryScalarCatalog.ReadBuffered(reader, i, command.ResultTypes[i], budget);
             }
-            else await DecodeValuesAsync(reader, command.ResultTypes, budget, values, cancellation).ConfigureAwait(false);
+            singleton?.RestorePresence(values);
+            seenParent = singleton is not null;
+            accept(values);
+            return ValueTask.CompletedTask;
+        }
+
+        async ValueTask DecodeSequentialAsync(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken cancellation)
+        {
+            await DecodeValuesAsync(reader, command.ResultTypes, budget, values, cancellation).ConfigureAwait(false);
             accept(values);
         }
     }
