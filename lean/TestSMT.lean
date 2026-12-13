@@ -24,6 +24,11 @@ def main : IO Unit := do
     | failTest "expected StartRun boundary"
   unless attempt.read before == -1 && cmd.1 == -1 && attempt.read after == 0 do
     failTest "incorrect boundary model"
+  -- Reify a projection as an object and read it under symbolic substitution.
+  let wrapped : Project Run Start (shape { n : integer }) := .cons (.left attempt) .nil
+  let wrappedCap : Expr Run Start flag := .le (.get .here wrapped.record) (.lit (-1))
+  let .counterexample _ _ _ ← SMT.check startRun wrappedCap
+    | failTest "projected object changed the invariant"
   let .unsat ← SMT.check startRun capped (.le (.right .here) (.lit (-2)))
     | failTest "stale attempts should be rejected"
   let .unsat ← SMT.check replaceAttempt capped (.le (.right .here) (.lit 0))

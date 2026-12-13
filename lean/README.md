@@ -121,6 +121,77 @@ retains emissions. Rejection takes the else branch with the prior entity.
 Every path must return. These macros cover the existing finite `Process` and
 positive `Query` constructors, with no change to their execution semantics.
 
+## DTO mappings and enrichments
+
+A [mapping](Cohesive/Mapping.lean) is a typed projection with only a source
+binding. An [enrichment](Cohesive/Enrichment.lean) adds a second typed snapshot
+and checks how many rows match each source occurrence. This example looks up
+a carrier, constructs a nested DTO, then flattens it into a label.
+
+```lean
+import Cohesive
+open Cohesive
+open scoped Cohesive.RelationSyntax
+
+abbrev Driver := shape { Id : integer, CarrierId : integer }
+abbrev Carrier := shape { Id : integer, Name : text }
+abbrev Details := shape { Id : integer, Company : object Carrier }
+abbrev Label := shape { DriverId : integer, CarrierName : text }
+
+def withCarrier : Enrichment Driver Carrier Details := enrichment {
+  on source.CarrierId == lookup.Id
+  expect exactlyOne
+  select {
+    Id := source.Id,
+    Company := { Id := lookup.Id, Name := lookup.Name }
+  }
+}
+
+def label : Mapping Details Label := mapping {
+  DriverId := source.Id,
+  CarrierName := source.Company.Name
+}
+
+def optionalLabel : Enrichment Driver Carrier Label := enrichment {
+  on source.CarrierId == lookup.Id
+  expect atMostOne
+  select { DriverId := source.Id, CarrierName := lookup.Name }
+  otherwise { DriverId := source.Id, CarrierName := "unassigned" }
+}
+
+example : (withCarrier.compose label).applyAll [(10, "Acme", ())] [(7, 10, ())] =
+    .ok [(7, "Acme", ())] := rfl
+example : optionalLabel.applyAll [] [(7, 10, ())] =
+    .ok [(7, "unassigned", ())] := rfl
+```
+
+Use `m.apply x` for one record and `m.over q` to project a query.
+`f.compose g` applies `f` first. It substitutes projected expressions into
+`g`, so the resulting IR can run without a separate intermediate query.
+This transformation can duplicate an expression used by multiple fields.
+The proofs establish equal results, with no performance claim.
+
+`e.applyAll lookupRows sourceRows` checks each source in order. Missing
+required matches and ambiguous matches produce an error with the first
+failing source index (zero-based). Duplicate lookup occurrences count
+separately even when identical. An optional fallback can read only the source.
+The reference evaluator scans the lookup list per source row. Callers supply
+the snapshots. No remote fetches are implicit.
+
+| Theorem | Guarantee |
+| --- | --- |
+| `Mapping.identity_apply`, `left_identity`, `right_identity`, `associative` | Identity and associativity hold on evaluated rows. |
+| `Project.fuse_eval`, `Mapping.compose_apply` | Substitution agrees with sequential evaluation. |
+| `Mapping.fusion`, `Mapping.cardinality` | Fused query results agree in order and multiplicity. Each input occurrence yields one output. |
+| `Enrichment.total_iff`, `Enrichment.cardinality` | A batch succeeds exactly when every lookup meets its contract. A successful batch preserves length. |
+| `Enrichment.fusion` | Fusing the output mapping preserves results and indexed failures, including the fallback path. |
+
+These guarantees concern lists. Distinct inputs may produce equal DTOs.
+Datalog deduplication can therefore reduce set cardinality. Enrichment stays
+outside positive recursive queries because adding a lookup row can replace
+a fallback or make an existing match ambiguous.
+See [examples and negative tests](Cohesive/MappingExamples.lean).
+
 ## Recursive Datalog
 
 A [Datalog program](Cohesive/Datalog.lean) derives one typed relation from an

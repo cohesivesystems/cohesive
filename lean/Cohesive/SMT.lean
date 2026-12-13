@@ -57,6 +57,7 @@ private def compile (x : Fields s) (y : Fields c) : Expr s c k → Build (Term k
   | .lit v => terms _ (some v)
   | .left p => pure (select p x)
   | .right p => pure (select p y)
+  | .cons a b => do return (← compile x y a, ← compile x y b)
   | .snapshot => pure x
   | .get p a => do return select p (← compile x y a)
   | .put p v a => do return update p (← compile x y v) (← compile x y a)

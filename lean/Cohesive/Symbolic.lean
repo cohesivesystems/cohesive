@@ -3,23 +3,14 @@ import Cohesive.Wp
 namespace Cohesive
 
 /-- Substitute a candidate for the left binding. The command is unchanged. -/
-def Expr.atState (state : Expr s c (.object s)) : Expr s c k → Expr s c k
-  | .lit v => .lit v
-  | .left p => .get p state
-  | .right p => .right p
-  | .snapshot => state
-  | .get p a => .get p (Expr.atState state a)
-  | .put p v a => .put p (Expr.atState state v) (Expr.atState state a)
-  | .eq a b => .eq (Expr.atState state a) (Expr.atState state b)
-  | .add a b => .add (Expr.atState state a) (Expr.atState state b)
-  | .le a b => .le (Expr.atState state a) (Expr.atState state b)
-  | .both a b => .both (Expr.atState state a) (Expr.atState state b)
-  | .choose p a b => .choose (Expr.atState state p) (Expr.atState state a) (Expr.atState state b)
+def Expr.atState (state : Expr s c (.object s)) : Expr s c k → Expr s c k :=
+  Expr.subst state (fun p => .get p state) (fun p => .right p)
 
 theorem Expr.atState_eval (state : Expr s c (.object s)) (a : Expr s c k)
     (x : Record s) (y : Record c) :
-    (Expr.atState state a).eval x y = a.eval (state.eval x y) y := by
-  induction a <;> simp_all only [atState, eval]
+    (Expr.atState state a).eval x y = a.eval (state.eval x y) y :=
+  Expr.subst_eval state (fun p => .get p state) (fun p => .right p) a x y
+    (state.eval x y) y rfl (fun _ => rfl) (fun _ => rfl)
 
 /-- Symbolic execution for a post-state predicate. Only the final predicate
 reads the candidate. Every instruction, including a branch after a write,

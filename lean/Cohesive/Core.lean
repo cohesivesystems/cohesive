@@ -80,6 +80,7 @@ inductive Expr (l r : Shape) : Contract → Type where
   | eq : Expr l r (.scalar k) → Expr l r (.scalar k) → Expr l r flag
   | add : Expr l r integer → Expr l r integer → Expr l r integer
   | le : Expr l r integer → Expr l r integer → Expr l r flag
+  | cons : Expr l r k → Expr l r (.object tail) → Expr l r (.object (.field name k tail))
   | snapshot : Expr l r (.object l)
   | get : Path s k → Expr l r (.object s) → Expr l r k
   | put : Path s k → Expr l r k → Expr l r (.object s) → Expr l r (.object s)
@@ -98,10 +99,39 @@ def Expr.eval (x : Record l) (y : Record r) : Expr l r k → Value k
   | .eq a b => Scalar.equal _ (a.eval x y) (b.eval x y)
   | .add a b => (a.eval x y : Int) + b.eval x y
   | .le a b => decide ((a.eval x y : Int) ≤ b.eval x y)
+  | .cons a b => (a.eval x y, b.eval x y)
   | .snapshot => x
   | .get p a => p.read (a.eval x y)
   | .put p v a => p.write (v.eval x y) (a.eval x y)
   | .choose p a b => if p.eval x y then a.eval x y else b.eval x y
   | .both a b => (a.eval x y : Bool) && b.eval x y
+
+/-- Rebind both inputs in one traversal. Separate selectors allow projection
+fusion to inline just the referenced fields. -/
+def Expr.subst (whole : Expr l r (.object s))
+    (readLeft : ∀ {t}, Path s t → Expr l r t)
+    (readRight : ∀ {t}, Path c t → Expr l r t) : Expr s c k → Expr l r k
+  | .lit v => .lit v
+  | .left p => readLeft p
+  | .right p => readRight p
+  | .snapshot => whole
+  | .cons a b => .cons (subst whole readLeft readRight a) (subst whole readLeft readRight b)
+  | .get p a => .get p (subst whole readLeft readRight a)
+  | .put p v a => .put p (subst whole readLeft readRight v) (subst whole readLeft readRight a)
+  | .eq a b => .eq (subst whole readLeft readRight a) (subst whole readLeft readRight b)
+  | .add a b => .add (subst whole readLeft readRight a) (subst whole readLeft readRight b)
+  | .le a b => .le (subst whole readLeft readRight a) (subst whole readLeft readRight b)
+  | .both a b => .both (subst whole readLeft readRight a) (subst whole readLeft readRight b)
+  | .choose p a b => .choose (subst whole readLeft readRight p) (subst whole readLeft readRight a) (subst whole readLeft readRight b)
+
+theorem Expr.subst_eval (whole : Expr l r (.object s))
+    (readLeft : ∀ {t}, Path s t → Expr l r t)
+    (readRight : ∀ {t}, Path c t → Expr l r t) (a : Expr s c k)
+    (x : Record l) (y : Record r) (u : Record s) (v : Record c)
+    (hw : whole.eval x y = u)
+    (hl : ∀ {t} (p : Path s t), (readLeft p).eval x y = p.read u)
+    (hr : ∀ {t} (p : Path c t), (readRight p).eval x y = p.read v) :
+    (Expr.subst whole readLeft readRight a).eval x y = a.eval u v := by
+  induction a <;> simp_all only [subst, eval]
 
 end Cohesive

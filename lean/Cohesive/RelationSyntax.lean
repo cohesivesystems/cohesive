@@ -1,17 +1,19 @@
 import Cohesive.ExpressionSyntax
 import Cohesive.Datalog
+import Cohesive.Enrichment
 
 namespace Cohesive.RelationSyntax
 open Lean Elab Term Meta
 
 declare_syntax_cat projectionFields
 scoped syntax "{" (ident ":=" cohesiveExpr),* "}" : projectionFields
+scoped syntax projectionFields : cohesiveExpr
 
 -- Report a misplaced label before it prevents inference of the input bindings.
 -- For an inferred intermediate shape, the name instead determines the output.
 scoped elab "projectField% " id:ident "(" v:term ")" "(" tail:term ")" : term <= expected => do
   let key := id.getId.toString
-  let ty ← instantiateMVars expected
+  let ty ← whnf (← instantiateMVars expected)
   if ty.isAppOfArity ``Project 3 then
     let shape ← whnf ty.appArg!
     if shape.isAppOfArity ``Shape.field 3 then
@@ -20,7 +22,7 @@ scoped elab "projectField% " id:ident "(" v:term ")" "(" tail:term ")" : term <=
     if shape.isAppOf ``Shape.nil then throwErrorAt id "unexpected projection '{key}'"
   elabTermEnsuringType (← `(Project.cons (name := $(quote key)) $v $tail)) expected
 
-private def projectFields (left : String) (right : Option String)
+private partial def projectFields (left : String) (right : Option String)
     (fields : TSyntax `projectionFields) : MacroM Term := do
   let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := fields
     | Macro.throwUnsupported
@@ -30,9 +32,37 @@ private def projectFields (left : String) (right : Option String)
     let key := name.getId.toString
     if seen.contains key then Macro.throwErrorAt name s!"duplicate projection '{key}'"
     seen := key :: seen
-    let v ← ExpressionSyntax.lower left right value
+    let v ← match (⟨value⟩ : TSyntax `cohesiveExpr) with
+      | `(cohesiveExpr| $nested:projectionFields) =>
+        `(Project.record $(← projectFields left right nested))
+      | _ => ExpressionSyntax.lower left right ⟨value⟩
     result ← `(projectField% $(⟨name⟩) ($v) ($result))
   return result
+
+/-- A single-input projection with a named source binding. -/
+scoped macro "mapping" fs:projectionFields : term =>
+  projectFields "source" none fs
+
+/-- A checked lookup with an explicit policy for missing rows. -/
+scoped syntax "enrichment" "{" "on" cohesiveExpr "expect" "exactlyOne"
+  "select" projectionFields "}" : term
+scoped syntax "enrichment" "{" "on" cohesiveExpr "expect" "atMostOne"
+  "select" projectionFields "otherwise" projectionFields "}" : term
+
+private def enrich (pred : TSyntax `cohesiveExpr) (fields : TSyntax `projectionFields)
+    (fallback : Option (TSyntax `projectionFields)) : MacroM Term := do
+  let p ← ExpressionSyntax.lower "source" (some "lookup") pred
+  let matched ← projectFields "source" (some "lookup") fields
+  let missing ← match fallback with
+    | none => `(none)
+    | some fs => `(some $(← projectFields "source" none fs))
+  `(Enrichment.mk $p $matched $missing)
+
+macro_rules
+  | `(enrichment { on $p:cohesiveExpr expect exactlyOne select $fs:projectionFields }) =>
+    enrich p fs none
+  | `(enrichment { on $p:cohesiveExpr expect atMostOne select $fs:projectionFields
+        otherwise $fallback:projectionFields }) => enrich p fs (some fallback)
 
 declare_syntax_cat relationBody
 scoped syntax "scan" : relationBody
