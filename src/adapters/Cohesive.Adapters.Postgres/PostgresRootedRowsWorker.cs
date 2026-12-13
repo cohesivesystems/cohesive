@@ -44,7 +44,7 @@ public sealed class PostgresRootedRowsWorker<TRow> : BackgroundService
     /// second, acknowledge WAL last. Reapplying a page replaces exactly its affected key groups.</summary>
     public async Task RunOnceAsync(CancellationToken cancellationToken = default)
     {
-        await using var lease = await PostgresSessionLease.AcquireAsync(database, leaseKey, cancellationToken);
+        await using var lease = await PostgresSessionLease.AcquireIsolatedAsync(database, leaseKey, cancellationToken);
         var context = OperationContext.Create(cancellationToken: cancellationToken);
         var definition = storage.Materialization.Document.Definition;
         var fingerprint = MaterializationDefinitionFingerprinter.Compute(definition);

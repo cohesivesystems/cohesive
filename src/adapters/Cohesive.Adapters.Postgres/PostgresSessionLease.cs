@@ -29,8 +29,22 @@ public sealed class PostgresSessionLease : IAsyncDisposable
     internal static void RequireUnpooled(NpgsqlDataSource database, string parameter)
     {
         ArgumentNullException.ThrowIfNull(database, parameter);
-        if (new NpgsqlConnectionStringBuilder(database.ConnectionString).Pooling)
+        if (IsPooled(database))
             throw new ArgumentException("Set Pooling=false so closing the operator session releases its advisory lock.", parameter);
+    }
+
+    static bool IsPooled(NpgsqlDataSource database) =>
+        new NpgsqlConnectionStringBuilder(database.ConnectionString).Pooling;
+
+    internal static async Task<PostgresSessionLease> AcquireIsolatedAsync(NpgsqlDataSource database, long key,
+        CancellationToken cancellationToken)
+    {
+        if (!IsPooled(database))
+            return await AcquireAsync(database, key, cancellationToken).ConfigureAwait(false);
+
+        // Use an unopened template so the lease never occupies a pooled connector.
+        await using var template = database.CreateConnection();
+        return await AcquireIsolatedAsync(template, key, cancellationToken).ConfigureAwait(false);
     }
 
     // The caller's session may be busy when the operator unwinds. Take the lock and perform

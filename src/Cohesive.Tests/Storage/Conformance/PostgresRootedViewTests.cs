@@ -458,8 +458,8 @@ public sealed partial class PostgresRepositoryConformanceTests
         await using var caller = await sql.BeginTransactionAsync();
         await using var fail = new NpgsqlCommand("select 1 / 0", sql, caller);
         await Assert.ThrowsAsync<PostgresException>(() => fail.ExecuteScalarAsync());
-        var error = await Assert.ThrowsAsync<RootedViewOperatorMismatchException>(() => view.BackfillAsync());
-        Assert.Equal(PostgresErrorCodes.InFailedSqlTransaction, Assert.IsType<PostgresException>(error.InnerException).SqlState);
+        var error = await Assert.ThrowsAsync<PostgresException>(() => view.BackfillAsync());
+        Assert.Equal(PostgresErrorCodes.InFailedSqlTransaction, error.SqlState);
         await caller.RollbackAsync();
     }
 
@@ -533,7 +533,7 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [PostgresFact]
-    public async Task RootedViewBusyLeaseUsesUnpooledSessionAndPreservesFailure()
+    public async Task SessionLeaseClosesActiveReaderReleasesLockAndPreservesOriginalFailure()
     {
         var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable))
             { Pooling = false, Enlist = false };

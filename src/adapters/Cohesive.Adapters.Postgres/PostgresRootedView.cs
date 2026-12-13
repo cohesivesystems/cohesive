@@ -40,9 +40,6 @@ public sealed class RootedViewOperatorMismatchException : InvalidOperationExcept
     /// <summary>The operator and live session identities differ.</summary>
     public RootedViewOperatorMismatchException()
         : base("The operator session must use the same PostgreSQL instance, database and role as the view.") { }
-
-    internal RootedViewOperatorMismatchException(PostgresException error)
-        : base("Cannot verify the operator session. Roll back the failed live transaction before retrying.", error) { }
 }
 
 /// <summary>PostgreSQL document index for one rooted relation over a table with a unique nonempty text key.
@@ -202,15 +199,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         check.Parameters.AddWithValue(reader.GetString(1));
         check.Parameters.AddWithValue(reader.GetInt32(3));
         check.Parameters.AddWithValue(probe);
-        try
-        {
-            if (await check.ExecuteScalarAsync(ct) is not true)
-                throw new RootedViewOperatorMismatchException();
-        }
-        catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.InFailedSqlTransaction)
-        {
-            throw new RootedViewOperatorMismatchException(error);
-        }
+        if (await check.ExecuteScalarAsync(ct) is not true)
+            throw new RootedViewOperatorMismatchException();
     }
 
     async Task<PostgresSessionLease> AcquireOperator(CancellationToken ct)
