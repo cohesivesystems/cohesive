@@ -1,11 +1,8 @@
 name: load-search
 on:
   pull_request:
-    paths:
-      - 'eng/examples/load-search/**'
-      - 'src/Cohesive.Relations/Authoring/Rooted*.cs'
-      - 'src/adapters/Cohesive.Adapters.Postgres/PostgresRootedView.cs'
-      - '.github/workflows/load-search.yml'
+  push:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Cohesive.Adapters.Postgres;
 using MongoDB.Bson;
@@ -13,7 +14,11 @@ internal sealed class FacilitySync(NpgsqlConnection sql, IMongoCollection<Facili
     internal PostgresRootedView<Load, Route> View { get; } =
         LoadSearch.Bind(sql, facilities, operatorDataSource: operators);
 
-    // Provision once BEFORE the first scan. A restart must read the stored token.
+    const string Checkpoint = LoadSearch.StorageSchema + ".load_search_facilities";
+    static readonly TimeSpan IdleCheckpointInterval = TimeSpan.FromMinutes(1);
+    string Source => facilities.CollectionNamespace.FullName;
+
+    // Provision before the first scan. Retrying must never replace a retained position.
     internal async Task ProvisionAsync(CancellationToken ct)
     {
         using var cursor = await facilities.WatchAsync(Options(), ct);
@@ -21,33 +26,39 @@ internal sealed class FacilitySync(NpgsqlConnection sql, IMongoCollection<Facili
             throw new InvalidOperationException("Cannot establish a retained facility position before backfill.");
 
         await using var tx = await sql.BeginTransactionAsync(ct);
-        await using var create = new NpgsqlCommand("""
-            create table public.load_search_facilities (
+        await using var create = new NpgsqlCommand($"""
+            create table if not exists {Checkpoint} (
                 singleton boolean primary key check(singleton),
                 revision text not null, source text not null, position_token bytea not null)
             """, sql, tx);
         await create.ExecuteNonQueryAsync(ct);
-        await using var insert = new NpgsqlCommand("""
-            insert into public.load_search_facilities values (true, $1, $2, $3)
+        await using var insert = new NpgsqlCommand($"""
+            insert into {Checkpoint} values (true, $1, $2, $3) on conflict (singleton) do nothing
             """, sql, tx);
         insert.Parameters.AddWithValue(View.Revision);
-        insert.Parameters.AddWithValue(facilities.CollectionNamespace.FullName);
+        insert.Parameters.AddWithValue(Source);
         insert.Parameters.AddWithValue(start.ToBson());
-        await insert.ExecuteNonQueryAsync(ct);
+        if (await insert.ExecuteNonQueryAsync(ct) == 0)
+            await ReadPositionAsync(ct);
         await tx.CommitAsync(ct);
     }
 
-    // Each receipt follows durable publication and checkpointing. A failure
-    // between them repeats the authoritative reread on the next subscription.
+    async Task<byte[]> ReadPositionAsync(CancellationToken ct)
+    {
+        await using var read = new NpgsqlCommand($"""
+            select revision, source, position_token from {Checkpoint} where singleton
+            """, sql);
+        await using var reader = await read.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct) || reader.GetString(0) != View.Revision || reader.GetString(1) != Source)
+            throw new InvalidOperationException("Missing or incompatible facility checkpoint. Rebuild in a fresh partition.");
+        return reader.GetFieldValue<byte[]>(2);
+    }
+
+    // Publish a receipt only after the refresh and the token commit together.
     internal async IAsyncEnumerable<long> FollowAsync([EnumeratorCancellation] CancellationToken ct)
     {
-        await using var read = new NpgsqlCommand("""
-            select position_token from public.load_search_facilities where revision=$1 and source=$2
-            """, sql);
-        read.Parameters.AddWithValue(View.Revision);
-        read.Parameters.AddWithValue(facilities.CollectionNamespace.FullName);
-        var position = await read.ExecuteScalarAsync(ct) as byte[]
-            ?? throw new InvalidOperationException("Missing or incompatible facility checkpoint. Rebuild in a fresh partition.");
+        var position = await ReadPositionAsync(ct);
+        var lastCheckpoint = Stopwatch.GetTimestamp();
         using var cursor = await facilities.WatchAsync(Options(BsonSerializer.Deserialize<BsonDocument>(position)), ct);
         while (await cursor.MoveNextAsync(ct))
         {
@@ -66,33 +77,45 @@ internal sealed class FacilitySync(NpgsqlConnection sql, IMongoCollection<Facili
                     default:
                         throw new InvalidOperationException($"Unsupported or incomplete facility change {change.OperationType}. Rebuild required.");
                 }
-                var affected = await View.ApplyAsync(before, after, ct);
-                await AdvanceAsync(change.ResumeToken);
+                long affected;
+                var next = change.ResumeToken.ToBson();
+                await using (var tx = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct))
+                {
+                    affected = await View.ApplyInTransactionAsync(tx, before, after, ct);
+                    await AdvanceAsync(next, tx);
+                    await tx.CommitAsync(ct);
+                }
+                position = next;
+                lastCheckpoint = Stopwatch.GetTimestamp();
                 yield return affected;
             }
 
             // Keep idle subscriptions inside the oplog window. Never advance
             // to the end of a batch until every event has been acknowledged.
-            if (cursor.GetResumeToken() is { } watermark)
-                await AdvanceAsync(watermark);
+            if (Stopwatch.GetElapsedTime(lastCheckpoint) >= IdleCheckpointInterval &&
+                cursor.GetResumeToken() is { } watermark)
+            {
+                var next = watermark.ToBson();
+                if (!position.AsSpan().SequenceEqual(next))
+                    await AdvanceAsync(next, null);
+                position = next;
+                lastCheckpoint = Stopwatch.GetTimestamp();
+            }
         }
         throw new InvalidOperationException("Facility change stream ended. Check source continuity before restarting.");
 
-        async Task AdvanceAsync(BsonDocument token)
+        async Task AdvanceAsync(byte[] next, NpgsqlTransaction? transaction)
         {
-            var next = token.ToBson();
-            if (position.AsSpan().SequenceEqual(next)) return;
-            await using var update = new NpgsqlCommand("""
-                update public.load_search_facilities set position_token=$1
-                where position_token=$2 and revision=$3 and source=$4
-                """, sql);
+            await using var update = new NpgsqlCommand($"""
+                update {Checkpoint} set position_token=$1
+                where singleton and position_token=$2 and revision=$3 and source=$4
+                """, sql, transaction);
             update.Parameters.AddWithValue(next);
             update.Parameters.AddWithValue(position);
             update.Parameters.AddWithValue(View.Revision);
-            update.Parameters.AddWithValue(facilities.CollectionNamespace.FullName);
+            update.Parameters.AddWithValue(Source);
             if (await update.ExecuteNonQueryAsync(ct) != 1)
                 throw new InvalidOperationException("Facility checkpoint changed. Restart from the stored position.");
-            position = next;
         }
     }
 

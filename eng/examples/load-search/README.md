@@ -4,7 +4,7 @@ Run `bash eng/examples/load-search/run.sh` with .NET 10 and Docker Compose. It s
 
 ## Automatic facility synchronization
 
-On a fresh partition, enable MongoDB change stream pre- and post-images when creating the collection. Provision the subscription **before the first backfill**. This example reserves one database for the default Load Search view and one facility collection.
+On a fresh partition, enable MongoDB change stream pre- and post-images when creating the collection. Provision the subscription **before the first backfill**. Create the PostgreSQL storage schema first. The example uses `LoadSearch.StorageSchema` (`load_search`) for both the rooted view and its single facility checkpoint. The source tables stay in `public`.
 
 ```csharp
 await using var operators = NpgsqlDataSource.Create(connectionString + ";Pooling=false;Enlist=false");
@@ -14,7 +14,7 @@ await sync.ProvisionAsync(ct);
 await sync.View.BackfillAsync(ct);
 ```
 
-After publication, run the subscriber on a dedicated open PostgreSQL connection. On restart, resume any interrupted initial scan first and then start the subscriber directly. Provisioning creates a new checkpoint table and fails if it already exists.
+After publication, run the subscriber on a dedicated open PostgreSQL connection. On restart, resume any interrupted initial scan first and then start the subscriber directly. Retrying provisioning preserves the stored token and validates the compiled revision and collection namespace. These identify the expected binding for the singleton row. A different binding needs its own partition.
 
 ```csharp
 var subscriber = new FacilitySync(workerSql, facilities, operators);
@@ -22,9 +22,13 @@ await foreach (var affected in subscriber.FollowAsync(ct))
     Console.WriteLine($"Refreshed {affected} roots");
 ```
 
-The subscriber reads batches of up to 16 events and requests exact images. Each event flows through the existing typed `ApplyAsync` path. That path rereads current data for the affected roots. A receipt gives the affected root count, including zero for an unrelated change. The check harness uses a bounded channel to observe receipts independently of source writes.
+The subscriber requests exact images in batches of up to 16 events. For each event, `ApplyInTransactionAsync` rereads the affected roots and stages the refresh. A conditional update checks the previous position and binding. **One PostgreSQL commit publishes both the refresh and the BSON resume token.** The receipt reports the affected root count after commit, including zero for unrelated changes. If the commit result is unknown, restart from the stored position. A committed change can have no observed receipt.
 
-PostgreSQL stores the BSON resume token with the compiled revision and collection namespace. View publication commits first. A conditional checkpoint update then verifies the previous position. A failure between commits results in replay and another authoritative reread. The subscriber saves a batch watermark only after processing the entire batch, including empty batches while idle. Run one subscriber per partition. Cancellation, source errors and incompatible checkpoints stop consumption. Restart with the same binding after transient failures. If history or images have expired, the source was replaced, or the binding changed, provision and backfill a fresh partition. Never reset a live token to the current time.
+Pass an active read-committed transaction on the view connection. The caller owns commit and rollback. Roll back on any failure and keep the transaction short because the view write lock lasts through commit. Direct `ApplyAsync` still owns its transaction.
+
+The driver waits up to one second per poll. Once a whole batch has been processed, the subscriber can save a changed idle watermark at most once per minute. Event commits reset that interval. Allow enough oplog retention for the interval, consumer pauses, backfill and downtime.
+
+Run one subscriber per partition. Cancellation, source errors and incompatible checkpoints stop consumption. Restart with the same binding after transient failures. **Dropping or renaming the collection counts as source replacement**, even if another collection appears at the original name. On replacement, stream invalidation, expired history or missing required images, provision and backfill a fresh partition. Never reset a live token to the current time.
 
 This is an example integration with eventual convergence. The MongoDB replica set must retain history and images throughout backfill and outages. Use the same deployment and primary reads throughout. The stored namespace alone cannot identify a replacement deployment. The example does not supervise retries, provide a cross-store snapshot or impose a byte limit beyond provider limits. PostgreSQL load and stop changes still use explicit delivery pending [#690](https://github.com/cohesivesystems/cohesive/issues/690).
 
@@ -101,6 +105,6 @@ The target tables default to the root table's schema. Set `storageSchema` to sel
 
 ## Coverage
 
-The live case covers Load → Stop → Facility. It renames a shared facility during an interrupted backfill, rejects a refresh inside the view transaction, rejects the next acknowledgement after publication and verifies replay after reconnect. It compares every root with a clean rebuild after the subscriber catches up. [PostgreSQL CI coverage](../../../src/Cohesive.Tests/Storage/Conformance/PostgresRootedViewTests.cs) changes a projection, rejects a dependency write on page two, reconnects, resumes and verifies cleanup. Set `COHESIVE_POSTGRES_TEST_OWNER=true` to run the role test with a PostgreSQL 14+ login that can assume `pg_database_owner`. Discovery only checks environment variables. CI opts in and requires this test to pass. Other tests cover concurrent writes during scan and replay, competing workers, guarded abort, fallback scans, a competing writer waiting through the final drain, ambiguous routes, lease cancellation and cleanup with a busy reader. [The twelve-input test](../../../src/Cohesive.Relations.Tests/LoadSearchPageTests.cs) exercises concurrent reads and four sibling collections in process. Global string IDs and one CLR type per traversal are required for typed binding. Each persisted dependency uses its compiled traversal input ID. Children use ordinal identity order. Sibling joins can multiply intermediate rows.
+The live case covers Load → Stop → Facility. It renames a shared facility during an interrupted backfill, rejects a refresh inside the view transaction, rejects the checkpoint update and verifies that both failures roll back the refresh before replay after reconnect. The harness consumes one receipt at a time on the same SQL session, so explicit SQL delivery and facility refreshes never overlap. It compares every root with a clean rebuild after the subscriber catches up. [PostgreSQL CI coverage](../../../src/Cohesive.Tests/Storage/Conformance/PostgresRootedViewTests.cs) changes a projection, rejects a dependency write on page two, reconnects, resumes and verifies cleanup. Set `COHESIVE_POSTGRES_TEST_OWNER=true` to run the role test with a PostgreSQL 14+ login that can assume `pg_database_owner`. Discovery only checks environment variables. CI opts in and requires this test to pass. Other tests cover concurrent writes during scan and replay, competing workers, guarded abort, fallback scans, a competing writer waiting through the final drain, ambiguous routes, lease cancellation and cleanup with a busy reader. [The twelve-input test](../../../src/Cohesive.Relations.Tests/LoadSearchPageTests.cs) exercises concurrent reads and four sibling collections in process. Global string IDs and one CLR type per traversal are required for typed binding. Each persisted dependency uses its compiled traversal input ID. Children use ordinal identity order. Sibling joins can multiply intermediate rows.
 
 The adapter trades reverse source queries for indexed writes in PostgreSQL. Storage's partitioned rebuild, inverse impact plans and Elasticsearch publication remain separate.

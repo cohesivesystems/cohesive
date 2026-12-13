@@ -333,10 +333,40 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// <summary>Atomically refresh the published view and record lookup invalidations for any private build.
     /// Deliver changes through the published revision after source commit. Retry failures before acknowledging.
     /// One change per view can run at a time, including provider reads and all affected pages.</summary>
+    /// <typeparam name="T">The root or traversal input type.</typeparam>
+    /// <param name="before">Committed previous image, or null for an insert.</param>
+    /// <param name="after">Committed new image, or null for a delete.</param>
+    /// <param name="ct">Cancels the refresh.</param>
+    /// <returns>The number of affected roots.</returns>
+    /// <exception cref="InvalidOperationException">No generation has been published.</exception>
     /// <exception cref="RootedViewRevisionChangedException">The published revision changed.
     /// Rebind to the indicated revision and retry the unacknowledged delivery.</exception>
     public async Task<long> ApplyAsync<T>(T? before, T? after, CancellationToken ct = default) where T : class
     {
+        await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
+        var count = await ApplyInTransactionAsync(transaction, before, after, ct);
+        await transaction.CommitAsync(ct);
+        return count;
+    }
+
+    /// <summary>Stage a refresh alongside a checkpoint in a caller-owned transaction.
+    /// The view write lock lasts until the caller commits or rolls back. Roll back the
+    /// entire transaction on any failure, including cancellation or provider errors.</summary>
+    /// <param name="transaction">Active read-committed transaction on the bound view connection.</param>
+    /// <typeparam name="T">The root or traversal input type.</typeparam>
+    /// <param name="before">Committed previous image, or null for an insert.</param>
+    /// <param name="after">Committed new image, or null for a delete.</param>
+    /// <param name="ct">Cancels the refresh.</param>
+    /// <returns>The number of affected roots.</returns>
+    /// <exception cref="InvalidOperationException">No generation has been published.</exception>
+    /// <exception cref="ArgumentException">The transaction belongs to another connection or uses another isolation level.</exception>
+    /// <exception cref="RootedViewRevisionChangedException">Rebind to the published revision and retry the delivery.</exception>
+    public async Task<long> ApplyInTransactionAsync<T>(NpgsqlTransaction transaction, T? before, T? after,
+        CancellationToken ct = default) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(transaction);
+        if (transaction.Connection != sql || transaction.IsolationLevel != System.Data.IsolationLevel.ReadCommitted)
+            throw new ArgumentException("Use a read-committed transaction on the rooted view connection.", nameof(transaction));
         var keys = relation.ChangeKeys(before, after);
         RelationQueryTraversalInputContract? edge = null;
         if (typeof(T) != typeof(TRoot))
@@ -344,7 +374,6 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             var input = relation.TraversalInput<T>();
             edge = relation.Plan.InputContract.Traversals.Single(t => t.Input.Id == input);
         }
-        await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await Gate(ct);
         await using var current = Command($"""
             select live.id, live.revision, build.id, build.lookup_routes is not null,
@@ -397,7 +426,6 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         }
         else
             count = await Refresh(generation, "", edge.Input.Id.Value, keys, WriteMode.Atomic, ct);
-        await transaction.CommitAsync(ct);
         return count;
     }
 

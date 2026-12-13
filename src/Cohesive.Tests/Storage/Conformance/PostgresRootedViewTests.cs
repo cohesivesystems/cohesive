@@ -50,6 +50,27 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [PostgresFact]
+    public async Task RootedViewRejectsForeignOrSnapshotTransactionsBeforeReading()
+    {
+        var connectionString = Environment.GetEnvironmentVariable(ConnectionVariable);
+        await using var sql = new NpgsqlConnection(connectionString);
+        await using var other = new NpgsqlConnection(connectionString);
+        await sql.OpenAsync();
+        await other.OpenAsync();
+        var view = new PostgresRootedView<Load, Route>(sql, "routes", Routes(false), new RootedPageSources(),
+            "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5));
+        await using var foreign = await other.BeginTransactionAsync();
+        await using var snapshot = await sql.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+        foreach (var tx in new[] { foreign, snapshot })
+        {
+            var error = await Assert.ThrowsAsync<ArgumentException>(() =>
+                view.ApplyInTransactionAsync(tx, null, new Load("a")));
+            Assert.Equal("transaction", error.ParamName);
+            await tx.RollbackAsync();
+        }
+    }
+
+    [PostgresFact]
     public async Task RootedViewPublishesOnlyCompleteRevisionsAndResumesAfterRollback()
     {
         var schema = "rooted_" + Guid.NewGuid().ToString("N");
