@@ -244,63 +244,83 @@ zero-based indices on element errors. Scalar SMT predicates cannot inspect
 collection contents, so the solver uses an empty list as a representative
 during replay. The activation/v1 importer remains limited to flat scalars.
 
-## Independent collections from multiple relations
+## Mixed lookups from multiple relations
 
-Use [MultiEnrichment](Cohesive/MultiEnrichment.lean) when each output collection
-has its own lookup relation. The catalog is an ordinary shape. Each collection
-field holds an ordered snapshot, such as the result of a typed query.
+A [MultiEnrichment](Cohesive/MultiEnrichment.lean) binds a source row and a
+catalog of ordered snapshots. Each top-level lookup names one relation.
+This example requires a company, supplies a fallback zone for a missing
+permit, and collects every matching trip.
 
 ```lean
 import Cohesive
 open Cohesive
 open scoped Cohesive.RelationSyntax
 
-abbrev Driver := shape { Id : integer }
+abbrev Driver := shape { Id : integer, CarrierId : integer }
+abbrev Carrier := shape { Id : integer, Name : text }
 abbrev Trip := shape { DriverId : integer, Code : text }
 abbrev Permit := shape { Owner : integer, Zone : integer }
-abbrev Catalog := shape { Trips : collection Trip, Permits : collection Permit }
+abbrev Catalog := shape {
+  Companies : collection Carrier, Permits : collection Permit, Trips : collection Trip
+}
 abbrev TripDto := shape { Code : text }
-abbrev ZoneDto := shape { Zone : integer }
 abbrev Profile := shape {
-  Id : integer, Runs : collection TripDto, Zones : collection ZoneDto
+  Id : integer, Company : object Carrier, Zone : integer, Runs : collection TripDto
 }
 
 def profiles : MultiEnrichment Driver Catalog Profile := enrichment {
   select {
     Id := source.Id,
-    Runs := collect from Trips on source.Id == lookup.DriverId
-      select { Code := lookup.Code },
-    Zones := collect from Permits on source.Id == lookup.Owner
-      select { Zone := lookup.Zone }
+    Company := lookup from Companies on source.CarrierId == lookup.Id
+      expect exactlyOne select { Id := lookup.Id, Name := lookup.Name },
+    Zone := lookup from Permits on source.Id == lookup.Owner
+      expect atMostOne select lookup.Zone otherwise -1,
+    Runs := lookup from Trips on source.Id == lookup.DriverId
+      expect many select { Code := lookup.Code }
   }
 }
 
 def snapshots : Record Catalog :=
-  ([(7, "Z", ()), (7, "A", ()), (7, "Z", ())], [(7, 6, ()), (7, 2, ())], ())
+  ([(10, "Acme", ())], [], [(7, "Z", ()), (7, "A", ()), (7, "Z", ())], ())
 
-example : profiles.applyAll snapshots [(7, ()), (9, ())] =
-    [(7, [("Z", ()), ("A", ()), ("Z", ())], [(6, ()), (2, ())], ()),
-     (9, [], [], ())] := rfl
+example : profiles.apply snapshots (7, 10, ()) =
+  .ok (7, (10, "Acme", ()), -1, [("Z", ()), ("A", ()), ("Z", ())], ()) := rfl
+
+example : profiles.applyAll snapshots [(7, 10, ()), (9, 20, ())] =
+  .error (1, "Company", .missing) := rfl
 ```
 
-Each top-level `collect from` binds `lookup` to the named relation and
-`source` to the same parent row. Sibling collections cannot refer to one
-another. A missing match produces an empty list for that field alone.
-The evaluator scans each selected relation separately per parent and retains
-its input order. It never forms a Cartesian product of sibling matches.
+| Mode | No matches | One match | Multiple matches |
+| --- | --- | --- | --- |
+| `exactlyOne` | Missing error | Selected value | Ambiguous error |
+| `atMostOne` | Explicit source-only fallback | Selected value | Ambiguous error |
+| `many` | Empty list | Singleton | All occurrences in lookup order |
 
-* `cardinality` and `source_order` prove one output per input occurrence
-  in the original order.
-* `read_gather`, `match_cardinality` and `match_order` establish the exact
-  list, length and indexed contents at each collected output path.
-* `independent` and `batch_independent` allow arbitrary changes to other
-  snapshots. `sublist` preserves the relative order of previous matches
-  under insertions into the selected snapshot.
+Both single-valued modes accept scalar and object projections. The example
+chooses `-1` as its fallback. The caller supplies that policy. Identical
+duplicates count separately. The earlier `collect from Trips on … select …`
+syntax is equivalent to `lookup from Trips on … expect many select …`.
 
-The [fleet examples](Cohesive/MappingExamples.lean) specialize independence
-to arbitrary permit changes and check invalid relation and field references.
-The catalog supplies snapshots directly. Fetching them and guaranteeing a
-consistent observation time remain the caller's responsibility.
+**API change.** Catalog `apply` and `applyAll` now return `Except` even for
+collection-only definitions. Match `.ok` for a complete result. An error
+identifies the first failing DTO field in declaration order and its reason.
+For a batch it also includes the first failing source index, starting at zero.
+No partial batch is returned. Single-relation APIs are unchanged.
+
+* `success_iff`, `total_iff` and `single_cardinality` connect success to
+  the lookup cardinality constraints for every source occurrence.
+* `cardinality` and `source_order` preserve every source position on success.
+  `match_cardinality`, `match_order` and `sublist` preserve collection lengths
+  relative to matching rows, duplicate occurrences and their relative order.
+* `field_independent` preserves the selected field's value or error when its
+  own input stays fixed. Another field may still fail. `independent` and
+  `batch_independent` compare the actual fields of two successful results,
+  including nested paths.
+
+The [fleet examples](Cohesive/MappingExamples.lean) include a proof of totality
+for collection-only profiles, negative binding tests and failure precedence.
+Each lookup scans its own snapshot per source. Snapshot acquisition, ordering
+and cross-relation consistency remain the caller's responsibility.
 
 ## Recursive Datalog
 

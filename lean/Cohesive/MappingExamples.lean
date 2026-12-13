@@ -142,16 +142,23 @@ def profiles : MultiEnrichment Driver Catalog Profile := enrichment {
   }
 }
 
+-- A collection-only definition always succeeds for arbitrary input lists.
+theorem profiles_total (db : Record Catalog) (drivers : List (Record Driver)) :
+    ∃ ys, profiles.applyAll db drivers = .ok ys := by
+  rw [MultiEnrichment.total_iff]
+  intro x _
+  simp [profiles, MultiEnrichment.Valid, MultiEnrichment.fieldValid]
+
 -- Specialize the general independence proof to trips with arbitrary permit snapshots.
 open scoped ExpressionSyntax in
 theorem trips_independent (trips : List (Record Run)) (a b : List (Record Permit))
-    (drivers : List (Record Driver)) :
+    (drivers : List (Record Driver)) (left right : List (Record Profile))
+    (ha : profiles.applyAll (trips, a, ()) drivers = .ok left)
+    (hb : profiles.applyAll (trips, b, ()) drivers = .ok right) :
     let dst : Path Profile (collection RunDto) := path% Runs
-    (profiles.applyAll (trips, a, ()) drivers).map dst.read =
-      (profiles.applyAll (trips, b, ()) drivers).map dst.read := by
+    left.map dst.read = right.map dst.read := by
   intro dst
-  exact profiles.batch_independent (dst := dst) (rel := (path% Trips : Path Catalog (collection Run)))
-    (trips, a, ()) rfl (trips, b, ()) rfl drivers
+  exact profiles.batch_independent (trips, a, ()) (trips, b, ()) dst rfl ha hb
 
 private def permits : List (Record Permit) := [(7, 6, ()), (9, 3, ()), (7, 2, ())]
 private def adaProfile : Record Profile :=
@@ -159,10 +166,10 @@ private def adaProfile : Record Profile :=
 
 -- Two permits and three trips remain independent. Repeated sources remain repeated.
 example : profiles.applyAll (runs, permits, ()) [ada, maxDriver, ada] =
-    [adaProfile, (9, [(3, ())], [], ()), adaProfile] := rfl
+    .ok [adaProfile, (9, [(3, ())], [], ()), adaProfile] := rfl
 
-example : profiles.apply (runs, [], ()) ada = (7, [], adaProfile.2.2.1, ()) := rfl
-example : profiles.apply ([], [], ()) ada = (7, [], [], ()) := rfl
+example : profiles.apply (runs, [], ()) ada = .ok (7, [], adaProfile.2.2.1, ()) := rfl
+example : profiles.apply ([], [], ()) ada = .ok (7, [], [], ()) := rfl
 
 /-- error: unknown field 'Missing' -/
 #guard_msgs in
@@ -177,5 +184,58 @@ example : MultiEnrichment Driver Catalog (shape { Zones : collection PermitDto }
   enrichment { select {
     Zones := collect from Trips on true select { Zone := lookup.Zone }
   } }
+
+abbrev Directory := shape {
+  Companies : collection Carrier, Permits : collection Permit, Trips : collection Run
+}
+abbrev Badge := shape {
+  Id : integer, Company : object Carrier, Zone : integer, Runs : collection RunDto
+}
+
+def badges : MultiEnrichment Driver Directory Badge := enrichment {
+  select {
+    Id := source.Id,
+    Company := lookup from Companies on source.CarrierId == lookup.Id
+      expect exactlyOne select { Id := lookup.Id, Name := lookup.Name },
+    Zone := lookup from Permits on source.Id == lookup.Owner
+      expect atMostOne select lookup.Zone otherwise -1,
+    Runs := lookup from Trips on source.Id == lookup.DriverId
+      expect many select { Code := lookup.Code, Carrier := source.CarrierId }
+  }
+}
+
+private def beta : Record Carrier := (20, "Beta", ())
+private def directory : Record Directory := ([acme, beta], [(7, 6, ())], runs, ())
+private def adaBadge : Record Badge := (7, acme, 6, schedule.2.1, ())
+
+example : badges.applyAll directory [ada, maxDriver, ada] =
+    .ok [adaBadge, (9, beta, -1, [], ()), adaBadge] := rfl
+example : badges.applyAll directory [] = .ok [] := rfl
+example : badges.applyAll ([acme], [], runs, ()) [ada, maxDriver] =
+    .error (1, "Company", .missing) := rfl
+-- Identical duplicate matches violate uniqueness. The earlier field wins.
+example : badges.applyAll ([acme, acme], permits, runs, ()) [ada] =
+    .error (0, "Company", .ambiguous) := rfl
+example : badges.applyAll ([acme, beta], permits, runs, ()) [maxDriver, ada] =
+    .error (1, "Zone", .ambiguous) := rfl
+
+-- Optional fallback and collection order are both observable on the same DTO.
+example : badges.apply ([acme], [], runs, ()) ada = .ok (7, acme, -1, schedule.2.1, ()) := rfl
+
+open scoped ExpressionSyntax in
+theorem company_name_independent (a b : Record Directory) (same : a.1 = b.1)
+    (x : Record Driver) (y z : Record Badge)
+    (ha : badges.apply a x = .ok y) (hb : badges.apply b x = .ok z) :
+    y.2.1.2.1 = z.2.1.2.1 :=
+  badges.independent a b (path% Company.Name : Path Badge text) same ha hb
+
+/-- error: expected source.field -/
+#guard_msgs in
+example : MultiEnrichment Driver Directory PermitDto := enrichment {
+  select {
+    Zone := lookup from Permits on source.Id == lookup.Owner
+      expect atMostOne select lookup.Zone otherwise lookup.Zone
+  }
+}
 
 end Cohesive.Examples.Fleet

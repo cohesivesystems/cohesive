@@ -12,6 +12,13 @@ scoped syntax projectionFields : cohesiveExpr
 scoped syntax "collect" projectionFields : cohesiveExpr
 scoped syntax "collect" "from" ident "on" cohesiveExpr "select" projectionFields : cohesiveExpr
 
+scoped syntax "lookup" "from" ident "on" cohesiveExpr "expect" "exactlyOne"
+  "select" cohesiveExpr : cohesiveExpr
+scoped syntax "lookup" "from" ident "on" cohesiveExpr "expect" "atMostOne"
+  "select" cohesiveExpr "otherwise" cohesiveExpr : cohesiveExpr
+scoped syntax "lookup" "from" ident "on" cohesiveExpr "expect" "many"
+  "select" projectionFields : cohesiveExpr
+
 -- Report a misplaced label before it prevents inference of the input bindings.
 -- For an inferred intermediate shape, the name instead determines the output.
 scoped elab "projectField% " id:ident "(" v:term ")" "(" tail:term ")" : term <= expected => do
@@ -100,11 +107,25 @@ scoped macro "enrichment" "{" "on" pred:cohesiveExpr "expect" "many"
     else projectValue "source" none value
   `(CollectionEnrichment.mk _ (path% $name) $p $item $output rfl)
 
+private def singleField (rel : Ident) (pred matched : TSyntax `cohesiveExpr)
+    (fallback : Option (TSyntax `cohesiveExpr)) : MacroM Term := do
+  let p ← ExpressionSyntax.lower "source" (some "lookup") pred
+  let v ← projectValue "source" (some "lookup") matched
+  let missing ← match fallback with
+    | none => `(none)
+    | some f => `(some $(← projectValue "source" none f))
+  `(EnrichmentField.single (path% $rel) $p $v $missing)
+
 /-- Each named relation supplies its own lookup binding. No cross product
 or dependency on the order of the collected fields is introduced. -/
 scoped macro "enrichment" "{" "select" fs:projectionFields "}" : term =>
   buildFields fs fun _ value => do
     match value with
+    | `(cohesiveExpr| lookup from $rel:ident on $p:cohesiveExpr expect exactlyOne
+          select $v:cohesiveExpr) => singleField rel p v none
+    | `(cohesiveExpr| lookup from $rel:ident on $p:cohesiveExpr expect atMostOne
+          select $v:cohesiveExpr otherwise $f:cohesiveExpr) => singleField rel p v (some f)
+    | `(cohesiveExpr| lookup from $rel:ident on $pred:cohesiveExpr expect many select $items:projectionFields)
     | `(cohesiveExpr| collect from $rel:ident on $pred:cohesiveExpr select $items:projectionFields) =>
       let p ← ExpressionSyntax.lower "source" (some "lookup") pred
       let item ← projectFields "source" (some "lookup") items

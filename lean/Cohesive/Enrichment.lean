@@ -20,64 +20,86 @@ inductive Failure where
   | ambiguous
   deriving Repr, DecidableEq
 
+/-- The shared scalar/record lookup contract. Count occurrences before projection. -/
+def admissible (xs : List α) (fallback : Option γ) : Prop :=
+  xs.length = 1 ∨ xs.length = 0 ∧ fallback.isSome = true
+
+def resolve (xs : List α) (project : α → β) (fallback : Option γ) (missing : γ → β) :
+    Except Failure β :=
+  match xs with
+  | [] => match fallback with
+    | none => .error .missing
+    | some m => .ok (missing m)
+  | [y] => .ok (project y)
+  | _ :: _ :: _ => .error .ambiguous
+
+theorem resolve_iff (xs : List α) (p : α → β) (f : Option γ) (d : γ → β) :
+    (∃ y, resolve xs p f d = .ok y) ↔ admissible xs f := by
+  unfold resolve admissible
+  split <;> cases f <;> simp_all
+
+/-- Stop on the first error, preserving its zero-based source position. -/
+def batch (f : α → Except ε β) (xs : List α) (index : Nat) :
+    Except (Nat × ε) (List β) :=
+  match xs with
+  | [] => .ok []
+  | x :: tail =>
+    match f x with
+    | .error reason => .error (index, reason)
+    | .ok y => (batch f tail (index + 1)).map (y :: ·)
+
+theorem batch_iff (f : α → Except ε β) (xs : List α) (index : Nat) :
+    (∃ ys, batch f xs index = .ok ys) ↔ ∀ x ∈ xs, ∃ y, f x = .ok y := by
+  induction xs generalizing index with
+  | nil => simp [batch]
+  | cons x xs ih =>
+    rw [List.forall_mem_cons, ← ih (index + 1), batch]
+    cases f x <;> cases batch f xs (index + 1) <;> simp [Except.map]
+
+theorem batch_order {f : α → Except ε β} {xs : List α} {ys : List β} {index : Nat}
+    (ok : batch f xs index = .ok ys) :
+    ys.length = xs.length ∧ ∀ i : Nat, ys[i]?.map Except.ok = xs[i]?.map f := by
+  induction xs generalizing index ys with
+  | nil => simp [batch] at ok; simp [ok]
+  | cons x xs ih =>
+    rw [batch] at ok
+    split at ok
+    · contradiction
+    next y hy =>
+      cases h : batch f xs (index + 1) <;> rw [h] at ok
+      · cases ok
+      · cases ok
+        obtain ⟨len, ord⟩ := ih h
+        refine ⟨congrArg Nat.succ len, ?_⟩
+        intro i
+        cases i with
+        | zero => simp [hy]
+        | succ i => exact ord i
+
 variable (e : Enrichment s l t) (rows : List (Record l))
 
 def candidates (x : Record s) :=
   e.predicate.matchingRows rows x
 
-/-- Required lookups demand exactly one match, optional ones at most one. -/
-def Valid (x : Record s) : Prop :=
-  (e.candidates rows x).length = 1 ∨
-    (e.candidates rows x).length = 0 ∧ e.fallback.isSome = true
+def Valid (x : Record s) : Prop := admissible (e.candidates rows x) e.fallback
 
 def apply (x : Record s) : Except Failure (Record t) :=
-  match e.candidates rows x with
-  | [] => match e.fallback with
-    | none => .error .missing
-    | some m => .ok (m.apply x)
-  | [y] => .ok (e.project.eval x y)
-  | _ :: _ :: _ => .error .ambiguous
+  resolve (e.candidates rows x) (fun y => e.project.eval x y) e.fallback (fun m => m.apply x)
 
 theorem success_iff (x : Record s) :
-    (∃ y, e.apply rows x = .ok y) ↔ e.Valid rows x := by
-  unfold apply Valid
-  split
-  · cases e.fallback <;> simp_all
-  · simp_all
-  · simp_all
+    (∃ y, e.apply rows x = .ok y) ↔ e.Valid rows x :=
+  resolve_iff _ _ _ _
 
-/-- Fail at the first violating occurrence. Indices start at zero by default.
-An error never exposes a partial batch as a successful mapping. -/
-def applyAll (xs : List (Record s)) (index : Nat := 0) :
-    Except (Nat × Failure) (List (Record t)) :=
-  match xs with
-  | [] => .ok []
-  | x :: tail =>
-    match e.apply rows x with
-    | .error reason => .error (index, reason)
-    | .ok y => (applyAll tail (index + 1)).map (y :: ·)
+def applyAll (xs : List (Record s)) (index : Nat := 0) :=
+  batch (e.apply rows) xs index
 
 theorem total_iff (xs : List (Record s)) (index : Nat := 0) :
     (∃ ys, e.applyAll rows xs index = .ok ys) ↔ ∀ x ∈ xs, e.Valid rows x := by
-  induction xs generalizing index with
-  | nil => simp [applyAll]
-  | cons x xs ih =>
-    rw [List.forall_mem_cons, ← success_iff, ← ih (index + 1), applyAll]
-    cases e.apply rows x <;> cases e.applyAll rows xs (index + 1) <;> simp [Except.map]
+  simp only [applyAll, batch_iff, success_iff]
 
 theorem cardinality {xs : List (Record s)} {ys : List (Record t)} {index : Nat}
-    (ok : e.applyAll rows xs index = .ok ys) : ys.length = xs.length := by
-  induction xs generalizing index ys with
-  | nil => simp [applyAll] at ok; simp [← ok]
-  | cons x xs ih =>
-    rw [applyAll] at ok
-    split at ok
-    next => contradiction
-    next =>
-      cases h : e.applyAll rows xs (index + 1) <;> rw [h] at ok
-      · cases ok
-      · cases ok
-        exact congrArg Nat.succ (ih h)
+    (ok : e.applyAll rows xs index = .ok ys) : ys.length = xs.length :=
+  (batch_order ok).1
 
 /-- Postcompose both the matched and fallback projections without changing
 the predicate, multiplicity checks, or failure location. -/
@@ -86,7 +108,7 @@ def compose (m : Mapping t u) : Enrichment s l u :=
 
 theorem compose_apply (m : Mapping t u) (x : Record s) :
     (e.compose m).apply rows x = (e.apply rows x).map m.apply := by
-  simp only [apply, candidates, compose]
+  simp only [apply, candidates, compose, resolve]
   split
   · cases e.fallback <;> simp [Except.map, Mapping.compose_apply]
   · simp [Project.fuse_eval, Except.map, Mapping.apply]
@@ -104,11 +126,12 @@ theorem associative (m : Mapping t u) (n : Mapping u v) (x : Record s) :
 
 theorem fusion (m : Mapping t u) (xs : List (Record s)) (index : Nat := 0) :
     (e.compose m).applyAll rows xs index = (e.applyAll rows xs index).map (List.map m.apply) := by
+  unfold applyAll
   induction xs generalizing index with
   | nil => rfl
   | cons x xs ih =>
-    rw [applyAll, applyAll, compose_apply, ih]
-    cases e.apply rows x <;> cases e.applyAll rows xs (index + 1) <;> rfl
+    rw [batch, batch, compose_apply, ih]
+    cases e.apply rows x <;> cases batch (e.apply rows) xs (index + 1) <;> rfl
 
 end Enrichment
 
