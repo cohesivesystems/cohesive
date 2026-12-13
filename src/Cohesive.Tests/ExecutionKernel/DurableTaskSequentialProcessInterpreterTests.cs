@@ -6891,13 +6891,15 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         }
     }
 
-    sealed class WorkerStoppingDurableOperationAdapter(IDurableOperationAdapter inner)
+    internal sealed class WorkerStoppingDurableOperationAdapter(IDurableOperationAdapter inner)
         : IDurableOperationAdapter
     {
         readonly ConcurrentQueue<DurableOperationInvocation> invocations = [];
         WorkerStoppingGate? gate;
 
         public DurableOperationAdapterCapabilities Capabilities => inner.Capabilities;
+
+        internal DurableOperationInvocation? Interrupted { get; private set; }
 
         internal IReadOnlyList<DurableOperationInvocation> Invocations => invocations.ToArray();
 
@@ -6917,6 +6919,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             var claimed = Interlocked.Exchange(ref gate, null);
             if (claimed is not null)
             {
+                Interrupted = invocation;
                 claimed.Enter();
                 try
                 {
@@ -6936,7 +6939,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             DurableOperationReconciliationRequest request) => inner.ReconcileAsync(context, request);
     }
 
-    sealed class WorkerStoppingGate
+    internal sealed class WorkerStoppingGate
     {
         readonly TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource never = new(TaskCreationOptions.RunContinuationsAsynchronously);
