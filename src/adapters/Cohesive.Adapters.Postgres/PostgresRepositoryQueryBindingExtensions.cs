@@ -6,6 +6,8 @@ namespace Cohesive.Adapters.Postgres;
 /// <summary>Projects existing repository column mappings into native relation/query storage bindings.</summary>
 public static class PostgresRepositoryQueryBindingExtensions
 {
+    internal const string TextEqualityCollation = "C";
+
     /// <summary>Attaches the repository table and demanded columns without declaring a second column catalog.</summary>
     /// <param name="builder">Plan-affine native query binding builder.</param>
     /// <param name="input">Exact placed semantic input.</param>
@@ -29,7 +31,7 @@ public static class PostgresRepositoryQueryBindingExtensions
             {
                 var options = new PostgresRelationQueryColumnOptions(field.ScalarType,
                     textSemantics: field.ScalarType == PostgresRelationQueryScalarType.Text
-                        ? new("C", PostgresRelationQueryTextEqualitySemantics.Ordinal, PostgresRelationQueryTextOrderingSemantics.Unspecified)
+                        ? new(TextEqualityCollation, PostgresRelationQueryTextEqualitySemantics.Ordinal, PostgresRelationQueryTextOrderingSemantics.Unspecified)
                         : null);
                 var path = FieldPath.FromField(field.FieldName);
                 if (input.TryGetField(path, out _) || input.Plan.InputContract.Traversals.Any(traversal =>

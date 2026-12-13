@@ -479,8 +479,13 @@ initial DDL, prepared once with the mappings. It does not generate migrations or
 
 Use `schema.ForeignKey(domain.Reference)` to explicitly enforce a direct observation-identity relationship
 within the same database and partition. Cross-database endpoints, cyclic FK graphs and mismatched source/target
-key types or collations (including partition columns) are rejected offline. Unspecified collation means the
-database default; it is not silently treated as equivalent to an explicit `C` collation.
+key types or collations (including partition columns) are rejected offline. Mapped text partitions default to `pg_catalog."C"`, matching the equality used in repository queries.
+For example, a lookup on `(tenant, id)` can use the leading tenant key with `COLLATE "C"`
+even when the database uses a different default. Other fields retain their existing collation defaults.
+Declare an explicit collation on both sides of a relationship to override this behavior.
+Existing tables need a reviewed migration of partition columns and dependent keys, or an explicit
+`"default"` declaration to retain the database collation. Schema preparation validates existing
+columns and never rewrites them. An override can prevent a C-collated predicate from using the index.
 Query correlation alone does not select a database constraint. `schema.Collation(entity, x => x.Field, "C")`
 attaches a native collation without repeating physical column names. Scalar type names come from the existing
 PostgreSQL scalar catalog; a single metadata row owns each type's semantic kind, native name/OIDs, encoding,
