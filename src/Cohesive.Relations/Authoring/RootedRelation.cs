@@ -202,6 +202,9 @@ public sealed partial class RootedRelation<TResult> where TResult : class
     /// <summary>Canonical parameter-free relation, shape snapshots and relationships used for hydration.</summary>
     public RelationQueryCompilationRequest Definition { get; }
 
+    static Expr RootKey(RelationDefinition relation, ProjectQueryNode projection) =>
+        projection.Assignments.Single(assignment => assignment.Target == relation.Assembly!.Identity).Value;
+
     /// <summary>Derives a keyed live read without changing the relation's joins, filters or result assembly.</summary>
     /// <param name="id">Stable identity of the derived query.</param>
     /// <returns>A query returning null for an absent or filtered root.</returns>
@@ -211,7 +214,7 @@ public sealed partial class RootedRelation<TResult> where TResult : class
         var relation = (RelationDefinition)Definition.DefinitionDocument.Definition;
         var assembly = relation.Assembly!;
         var projection = (ProjectQueryNode)relation.Body.Nodes.Single(node => node.Id == relation.Output.Node);
-        var key = projection.Assignments.Single(assignment => assignment.Target == assembly.Identity).Value;
+        var key = RootKey(relation, projection);
         // BuildRelation admits the complete immutable request, including root key shape and graph structure.
         var source = relation.Body.Nodes.OfType<SourceQueryNode>().Single(node => node.Binding == relation.RootBinding);
         QueryNodeId scanId = new(id.Value + "/root-source");

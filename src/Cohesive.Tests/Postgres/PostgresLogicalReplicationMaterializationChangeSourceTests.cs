@@ -328,6 +328,25 @@ public sealed partial class PostgresRelationQuerySourceReaderTests
         + conformance.Fixture.Protocol.Reads.Count;
 
     [Fact]
+    public async Task LogicalReplication_RootedPlanRetainsTransactionAndSettlementEvidence()
+    {
+        await using var fixture = await CreateLogicalFixtureAsync(PostgresLogicalReplicationReplicaIdentityKind.Full);
+        var branch = RelationQuery.Expression().Rooted<CanonicalItem>(item => item.Id);
+        var relation = branch.Project<CanonicalRow>().Identity(row => row.Id)
+            .Field(row => row.Name, branch.Root, item => item.Name).BuildRelation(new("items"));
+        var result = Materialization.Synchronize(new("items"), relation)
+            .From<CanonicalItem>(new("items-feed"), fixture.Source.Descriptor, maximumItems: 5, maximumBytes: 4096)
+            .Compile();
+        var input = Assert.Single(Assert.IsType<RootedSynchronizationPlan>(result.Artifact).Inputs);
+        Assert.Equal(FieldPath.FromField("id"), input.Route.Key);
+        Assert.Equal(fixture.Source.Descriptor.Source, input.Source);
+        var delivery = input.Decisions.Single(d => d.Requirement.Capability == MaterializationCapabilityKind.SourceChangeDelivery);
+        Assert.Contains(MaterializationGuaranteeKind.TransactionAlignedDelivery, delivery.Evidence!.Guarantees);
+        Assert.Contains(MaterializationGuaranteeKind.RetainedHistoryStart, delivery.Evidence.Guarantees);
+        Assert.Contains(input.Decisions, d => d.Requirement.Capability == MaterializationCapabilityKind.SourceSettlement);
+    }
+
+    [Fact]
     public async Task LogicalReplication_KeyChangeRemainsAdjacentAndTransactionAligned()
     {
         await using var fixture = await CreateLogicalFixtureAsync(

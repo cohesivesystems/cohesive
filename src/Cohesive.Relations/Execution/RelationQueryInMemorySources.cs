@@ -47,6 +47,19 @@ public sealed class RelationQueryInMemorySources
     string? rootIdentityField;
     internal GraphShapeId RootShape => GetGraphShape(new(plan.InputContract.Sources.Single(s => s.Role == RelationQuerySourceInputRole.RelationRoot), null));
     internal string DefaultRootIdentity => DefaultIdentityField(new(plan.InputContract.Sources.Single(), null));
+    internal RootedChangeRoute ChangeRoute(QualifiedShapeId shape)
+    {
+        var matches = Inputs.Where(input => input.Shape == shape).Take(2).ToArray();
+        if (matches.Length != 1)
+            throw new ArgumentException($"Shape '{shape}' must select exactly one change input.", nameof(shape));
+        var input = matches[0];
+        var direction = input.Traversal?.Input.Direction;
+        var key = direction == RelationshipTraversalDirection.Inverse
+            ? input.Traversal!.Definition.SourceReference
+            : FieldPath.FromField(DefaultIdentityField(input));
+        return new(input.Id, shape, direction, key);
+    }
+
     internal string ChangeKey<T>(QualifiedShapeId shape, bool root, T row, FieldPath? ownerPath) where T : notnull
     {
         var input = FindInput(shape, root, nameof(row));
