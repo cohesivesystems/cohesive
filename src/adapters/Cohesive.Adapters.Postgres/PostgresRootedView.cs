@@ -116,7 +116,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (operatorDataSource is not null)
         {
             await using var session = await operatorDataSource.OpenConnectionAsync(ct);
-            await ValidateOperator(session, ct);
+            await PostgresSessionLease.ValidateOperatorAsync(sql, session, ct);
         }
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await using var metadata = Command($"""
@@ -173,36 +173,6 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         await transaction.CommitAsync(ct);
     }
 
-    async Task ValidateOperator(NpgsqlConnection session, CancellationToken ct)
-    {
-        // A random transaction lock proves both sessions share a lock namespace even
-        // when SET ROLE hides the other login's statistics. Only the operator takes
-        // a lock. The caller may already be in a long-running transaction.
-        long probe = BinaryPrimitives.ReadInt64LittleEndian(RandomNumberGenerator.GetBytes(sizeof(long)));
-        await using var transaction = await session.BeginTransactionAsync(ct);
-        await using var take = new NpgsqlCommand("""
-            select current_database(), current_user, pg_try_advisory_xact_lock($1), pg_backend_pid()
-            """, session, transaction);
-        take.Parameters.AddWithValue(probe);
-        await using var reader = await take.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct) || !reader.GetBoolean(2))
-            throw new RootedViewOperatorMismatchException();
-        await using var check = new NpgsqlCommand("""
-            select current_database() = $1 and current_user = $2 and exists (
-                select from pg_catalog.pg_locks
-                where locktype = 'advisory' and granted and pid = $3
-                  and database = (select oid from pg_catalog.pg_database where datname = current_database())
-                  -- A bigint advisory key occupies the high and low 32-bit OIDs.
-                  and objsubid = 1 and (classid::bigint << 32 | objid::bigint) = $4)
-            """, sql);
-        check.Parameters.AddWithValue(reader.GetString(0));
-        check.Parameters.AddWithValue(reader.GetString(1));
-        check.Parameters.AddWithValue(reader.GetInt32(3));
-        check.Parameters.AddWithValue(probe);
-        if (await check.ExecuteScalarAsync(ct) is not true)
-            throw new RootedViewOperatorMismatchException();
-    }
-
     async Task<PostgresSessionLease> AcquireOperator(CancellationToken ct)
     {
         // Initialization can happen on another worker. Check the actual session before taking the lease.
@@ -211,7 +181,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             : await operatorDataSource.OpenConnectionAsync(ct);
         try
         {
-            await ValidateOperator(connection, ct);
+            await PostgresSessionLease.ValidateOperatorAsync(sql, connection, ct);
         }
         catch
         {

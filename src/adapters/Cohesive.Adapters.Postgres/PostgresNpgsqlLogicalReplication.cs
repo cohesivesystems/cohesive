@@ -737,27 +737,62 @@ internal sealed class PostgresNpgsqlLogicalReplicationProtocol : IPostgresLogica
                     prior);
             }
 
-            var replicationConnection = await runtimeBinding
+            await using var replicationConnection = await runtimeBinding
                 .CreateLogicalReplicationConnectionAsync().ConfigureAwait(false);
-            await RunSettlementStreamAsync(
-                replicationConnection,
-                async token =>
+            replicationConnection.WalReceiverStatusInterval = Timeout.InfiniteTimeSpan;
+            await replicationConnection.Open(timeoutCancellation.Token).ConfigureAwait(false);
+            var slot = new PgOutputReplicationSlot(binding.SlotName);
+            using var streamCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                timeoutCancellation.Token);
+            await using var messages = replicationConnection.StartReplication(
+                    slot,
+                    CreatePgOutputOptions(),
+                    streamCancellation.Token,
+                    walLocation: ToNpgsql(prior))
+                .GetAsyncEnumerator(streamCancellation.Token);
+            Task<bool>? pendingMove = null;
+            while (FromNpgsql(replicationConnection.LastReceivedLsn) < position)
+            {
+                pendingMove ??= messages.MoveNextAsync().AsTask();
+                var delay = Task.Delay(
+                    confirmationPollInterval,
+                    timeoutCancellation.Token);
+                var completed = await Task.WhenAny(pendingMove, delay).ConfigureAwait(false);
+                if (completed != pendingMove)
+                    continue;
+                if (!await pendingMove.ConfigureAwait(false))
                 {
-                    replicationConnection.WalReceiverStatusInterval = Timeout.InfiniteTimeSpan;
-                    await replicationConnection.Open(token).ConfigureAwait(false);
-                    return replicationConnection.StartReplication(
-                        new PgOutputReplicationSlot(binding.SlotName),
-                        CreatePgOutputOptions(), token, walLocation: ToNpgsql(prior))
-                        .GetAsyncEnumerator(token);
-                },
-                () => FromNpgsql(replicationConnection.LastReceivedLsn) >= position,
-                async token =>
+                    throw Failure(
+                        PostgresLogicalReplicationFailureKind.SettlementUnconfirmed,
+                        "settle/stream-ended",
+                        isTransient: true);
+                }
+                await ConsumeSettlementMessageAsync(
+                    messages.Current,
+                    timeoutCancellation.Token).ConfigureAwait(false);
+                pendingMove = null;
+            }
+
+            replicationConnection.SetReplicationStatus(ToNpgsql(position));
+            await replicationConnection
+                .SendStatusUpdate(timeoutCancellation.Token)
+                .ConfigureAwait(false);
+            streamCancellation.Cancel();
+            if (pendingMove is not null)
+            {
+                try
                 {
-                    replicationConnection.SetReplicationStatus(ToNpgsql(position));
-                    await replicationConnection.SendStatusUpdate(token).ConfigureAwait(false);
-                },
-                confirmationPollInterval, drainTimeout: TimeSpan.FromSeconds(2),
-                timeoutCancellation.Token).ConfigureAwait(false);
+                    if (await pendingMove.ConfigureAwait(false))
+                    {
+                        await ConsumeSettlementMessageAsync(
+                            messages.Current,
+                            timeoutCancellation.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) when (streamCancellation.IsCancellationRequested)
+                {
+                }
+            }
 
             while (true)
             {
@@ -887,87 +922,6 @@ internal sealed class PostgresNpgsqlLogicalReplicationProtocol : IPostgresLogica
                 "settle/slot-missing");
         }
         return ParsePosition(position, "settle/confirmed-flush-lsn");
-    }
-
-    // Own the session until the final read settles, even if the caller has timed out.
-    internal static async Task RunSettlementStreamAsync(
-        IAsyncDisposable session,
-        Func<CancellationToken, Task<IAsyncEnumerator<PgOutputReplicationMessage>>> open,
-        Func<bool> received,
-        Func<CancellationToken, Task> send,
-        TimeSpan pollInterval,
-        TimeSpan drainTimeout,
-        CancellationToken token)
-    {
-        var stream = CancellationTokenSource.CreateLinkedTokenSource(token);
-        IAsyncEnumerator<PgOutputReplicationMessage>? messages = null;
-        Task<bool>? pending = null;
-        try
-        {
-            messages = await open(stream.Token).ConfigureAwait(false);
-            while (!received())
-            {
-                token.ThrowIfCancellationRequested();
-                pending ??= messages.MoveNextAsync().AsTask();
-                if (await Task.WhenAny(pending, Task.Delay(pollInterval, token)).ConfigureAwait(false) != pending)
-                    continue;
-                if (!await pending.ConfigureAwait(false))
-                    throw Failure(PostgresLogicalReplicationFailureKind.SettlementUnconfirmed,
-                        "settle/stream-ended", isTransient: true);
-                pending = null;
-                await ConsumeSettlementMessageAsync(messages.Current, token).ConfigureAwait(false);
-            }
-
-            await send(token).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Keep the original failure even if cancellation or disposal also fails.
-            await DrainAsync(sent: false).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            throw;
-        }
-        await DrainAsync(sent: true).ConfigureAwait(false);
-
-        async Task DrainAsync(bool sent)
-        {
-            var cleanup = CloseAsync(sent);
-            try
-            {
-                await cleanup.WaitAsync(drainTimeout).ConfigureAwait(false);
-            }
-            catch (TimeoutException error)
-            {
-                _ = ObserveAsync(cleanup);
-                throw Failure(PostgresLogicalReplicationFailureKind.SettlementUnconfirmed,
-                    "settle/drain-timeout", isTransient: true, error);
-            }
-        }
-
-        static async Task ObserveAsync(Task cleanup) =>
-            await cleanup.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-
-        async Task CloseAsync(bool sent)
-        {
-            await using var ownedSession = session;
-            using var cancellation = stream;
-            await using var iterator = messages;
-            try
-            {
-                await stream.CancelAsync().ConfigureAwait(false);
-            }
-            catch when (pending is not null)
-            {
-                await ((Task)pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                throw;
-            }
-            if (pending is null) return;
-            try
-            {
-                if (await pending.ConfigureAwait(false) && sent)
-                    await ConsumeSettlementMessageAsync(iterator!.Current, token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (stream.IsCancellationRequested) { }
-        }
     }
 
     static async ValueTask ConsumeSettlementMessageAsync(

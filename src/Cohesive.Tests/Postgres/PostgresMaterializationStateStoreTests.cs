@@ -108,7 +108,7 @@ public sealed class PostgresMaterializationStateStoreTests
     {
         var connection = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!;
         var name = "lease-" + Guid.NewGuid().ToString("N");
-        await using var database = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection) { ApplicationName = name, Pooling = false }.ConnectionString);
+        await using var database = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection) { ApplicationName = name, Pooling = false, Enlist = false }.ConnectionString);
         await using var admin = NpgsqlDataSource.Create(connection);
         const long key = 394823419;
         await using (var lease = await PostgresSessionLease.AcquireAsync(database, key))

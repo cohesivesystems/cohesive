@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
 using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
@@ -16,7 +18,7 @@ public sealed class PostgresSessionLease : IAsyncDisposable
     /// <param name="key">Application-owned lock identity.</param>
     /// <param name="cancellationToken">Cancels acquisition.</param>
     /// <returns>An owned lease; dispose before the data source.</returns>
-    /// <exception cref="ArgumentException">The supplied data source enables pooling.</exception>
+    /// <exception cref="ArgumentException">The supplied data source enables pooling or ambient enlistment.</exception>
     /// <exception cref="InvalidOperationException">Another session owns the lock.</exception>
     public static async Task<PostgresSessionLease> AcquireAsync(NpgsqlDataSource database, long key,
         CancellationToken cancellationToken = default)
@@ -29,22 +31,39 @@ public sealed class PostgresSessionLease : IAsyncDisposable
     internal static void RequireUnpooled(NpgsqlDataSource database, string parameter)
     {
         ArgumentNullException.ThrowIfNull(database, parameter);
-        if (IsPooled(database))
-            throw new ArgumentException("Set Pooling=false so closing the operator session releases its advisory lock.", parameter);
+        var settings = new NpgsqlConnectionStringBuilder(database.ConnectionString);
+        if (settings.Pooling || settings.Enlist)
+            throw new ArgumentException("Configure the lease source with Pooling=false and Enlist=false so the operator owns its session.", parameter);
     }
 
-    static bool IsPooled(NpgsqlDataSource database) =>
-        new NpgsqlConnectionStringBuilder(database.ConnectionString).Pooling;
-
-    internal static async Task<PostgresSessionLease> AcquireIsolatedAsync(NpgsqlDataSource database, long key,
-        CancellationToken cancellationToken)
+    internal static async Task ValidateOperatorAsync(NpgsqlConnection sql, NpgsqlConnection session, CancellationToken ct)
     {
-        if (!IsPooled(database))
-            return await AcquireAsync(database, key, cancellationToken).ConfigureAwait(false);
-
-        // Use an unopened template so the lease never occupies a pooled connector.
-        await using var template = database.CreateConnection();
-        return await AcquireIsolatedAsync(template, key, cancellationToken).ConfigureAwait(false);
+        // A random transaction lock proves both sessions share a lock namespace even
+        // when SET ROLE hides the other login's statistics. Only the operator takes
+        // a lock. The caller may already be in a long-running transaction.
+        long probe = BinaryPrimitives.ReadInt64LittleEndian(RandomNumberGenerator.GetBytes(sizeof(long)));
+        await using var transaction = await session.BeginTransactionAsync(ct);
+        await using var take = new NpgsqlCommand("""
+            select current_database(), current_user, pg_try_advisory_xact_lock($1), pg_backend_pid()
+            """, session, transaction);
+        take.Parameters.AddWithValue(probe);
+        await using var reader = await take.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct) || !reader.GetBoolean(2))
+            throw new RootedViewOperatorMismatchException();
+        await using var check = new NpgsqlCommand("""
+            select current_database() = $1 and current_user = $2 and exists (
+                select from pg_catalog.pg_locks
+                where locktype = 'advisory' and granted and pid = $3
+                  and database = (select oid from pg_catalog.pg_database where datname = current_database())
+                  -- A bigint advisory key occupies the high and low 32-bit OIDs.
+                  and objsubid = 1 and (classid::bigint << 32 | objid::bigint) = $4)
+            """, sql);
+        check.Parameters.AddWithValue(reader.GetString(0));
+        check.Parameters.AddWithValue(reader.GetString(1));
+        check.Parameters.AddWithValue(reader.GetInt32(3));
+        check.Parameters.AddWithValue(probe);
+        if (await check.ExecuteScalarAsync(ct) is not true)
+            throw new RootedViewOperatorMismatchException();
     }
 
     // The caller's session may be busy when the operator unwinds. Take the lock and perform

@@ -60,7 +60,7 @@ A successful cutover covers changes committed through this adapter before public
 
 ### Recovering an interrupted build
 
-A nonblocking PostgreSQL session lease permits one scanner per view. Backfill and abort each open a dedicated physical connection for the lease and protected root operations. The application connection can stay pooled. A supplied `operatorDataSource` must set `Pooling=false` or binding throws `ArgumentException`. Closing the physical session releases the lease without clearing the application's pool. Use session affinity and keep operator calls outside ambient transactions.
+A nonblocking PostgreSQL session lease permits one scanner per view. Backfill and abort each open a dedicated physical connection for the lease and protected root operations. The application connection can stay pooled. A supplied `operatorDataSource` must set `Pooling=false` and `Enlist=false` or binding throws `ArgumentException`. Closing the physical session releases the lease without clearing the application's pool. Use session affinity and keep operator calls outside ambient transactions.
 
 Pass an unpooled `NpgsqlDataSource` to configure password providers, TLS settings, type mappings and physical connection initializers. Initialization checks that source. Backfill and abort validate the actual session before taking the lease. Both connections must reach the same PostgreSQL instance and database with the same effective role. Different logins can use `SET ROLE` to select that role on both sessions. Configure this on the operator source for each new connection.
 

@@ -437,11 +437,13 @@ public sealed partial class PostgresRepositoryConformanceTests
         Assert.Equal("operatorDataSource", error.ParamName);
     }
 
-    [Fact]
-    public async Task Operator_lease_rejects_pooled_sources_before_opening()
+    [Theory]
+    [InlineData("Pooling=true;Enlist=false")]
+    [InlineData("Pooling=false;Enlist=true")]
+    public async Task Operator_lease_rejects_shared_sessions_before_opening(string settings)
     {
-        await using var pooled = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Pooling=true");
-        var error = await Assert.ThrowsAsync<ArgumentException>(() => PostgresSessionLease.AcquireAsync(pooled, 1));
+        await using var source = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;" + settings);
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => PostgresSessionLease.AcquireAsync(source, 1));
         Assert.Equal("database", error.ParamName);
     }
 

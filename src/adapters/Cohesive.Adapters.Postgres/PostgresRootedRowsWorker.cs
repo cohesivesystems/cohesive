@@ -11,6 +11,7 @@ namespace Cohesive.Adapters.Postgres;
 public sealed class PostgresRootedRowsWorker<TRow> : BackgroundService
 {
     readonly NpgsqlDataSource database;
+    readonly NpgsqlDataSource operators;
     readonly PostgresMaterializationStorage storage;
     readonly PostgresMaterializedRows<TRow> target;
     readonly Expression<Func<TRow, string>> rootKey;
@@ -22,11 +23,12 @@ public sealed class PostgresRootedRowsWorker<TRow> : BackgroundService
     readonly TimeSpan interval;
     readonly PostgresRowsSchedule? schedule;
 
-    internal PostgresRootedRowsWorker(NpgsqlDataSource database, PostgresMaterializationStorage storage,
+    internal PostgresRootedRowsWorker(NpgsqlDataSource database, NpgsqlDataSource operators, PostgresMaterializationStorage storage,
         PostgresMaterializedRows<TRow> target, Expression<Func<TRow, string>> rootKey,
         MaterializationPartitionBinding partition, long leaseKey, string generation, TimeSpan interval, PostgresRowsSchedule? schedule)
     {
         this.database = database;
+        this.operators = operators;
         this.storage = storage;
         this.target = target;
         this.rootKey = rootKey;
@@ -44,7 +46,12 @@ public sealed class PostgresRootedRowsWorker<TRow> : BackgroundService
     /// second, acknowledge WAL last. Reapplying a page replaces exactly its affected key groups.</summary>
     public async Task RunOnceAsync(CancellationToken cancellationToken = default)
     {
-        await using var lease = await PostgresSessionLease.AcquireIsolatedAsync(database, leaseKey, cancellationToken);
+        await using var lease = await PostgresSessionLease.AcquireAsync(operators, leaseKey, cancellationToken);
+        if (!ReferenceEquals(database, operators))
+        {
+            await using var live = await database.OpenConnectionAsync(cancellationToken);
+            await PostgresSessionLease.ValidateOperatorAsync(live, lease.Connection, cancellationToken);
+        }
         var context = OperationContext.Create(cancellationToken: cancellationToken);
         var definition = storage.Materialization.Document.Definition;
         var fingerprint = MaterializationDefinitionFingerprinter.Compute(definition);

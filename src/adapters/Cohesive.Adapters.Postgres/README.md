@@ -597,12 +597,13 @@ continue through the ordinary state/history write path even when their field val
 
 Declare the flat row fields and their owning root with `RowsByRoot<TRow>().From(...).Key(...).Field(...).BuildRows(...)`.
 The mapped root identity is shared by typed reads, affected-root discovery and keyed publication. A second impact relation is unnecessary.
-The rows worker can use a pooled data source for ordinary reads and checkpoints. It clones an unopened connection with pooling and enlistment disabled for the advisory lease. As with rooted views, cloning does not retain every data source setting. For custom authentication callbacks or connection initialization, supply an unpooled data source with `Enlist=false` so the worker opens it directly. Standalone `PostgresSessionLease.AcquireAsync` requires an unpooled source. Closing the physical session releases the advisory lock.
+The rows worker can use a pooled data source for ordinary reads and checkpoints. Pass a separately configured `PostgresAsyncRowsOptions.OperatorDataSource` with `Pooling=false` and `Enlist=false` for its lease. The operator source must reach the same database and effective role. Keep it alive through worker shutdown. If the registration already uses an unpooled, non-enlisting source, the worker can use it directly. `PostgresSessionLease.AcquireAsync` enforces the same settings.
 
 For a PostgreSQL partition, select asynchronous maintenance explicitly:
 
 ```csharp
-var rows = persistence.MaterializeAsyncRows(projection, "order_availability", partition);
+var rows = persistence.MaterializeAsyncRows(projection, "order_availability", partition,
+    new() { OperatorDataSource = operators });
 await rows.InitializeAsync();
 var worker = await rows.BindWorkerAsync(replicationConnectionFactory, positionKey);
 services.AddHostedService(_ => worker);
