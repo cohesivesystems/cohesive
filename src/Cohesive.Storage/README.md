@@ -452,3 +452,14 @@ identities. It uses the existing canonical checkpoint serialization and content 
 are rejected; missing or null policy fields are not canonical v8 checkpoints. No implicit upgrade is provided.
 Target capability admission still runs independently: matching the retained policy does not make an
 unqualified host capable of satisfying it.
+
+### Process transition contention
+
+When two Process occurrences update the same subject, a confirmed conditional write
+conflict permits a new decision against current state. The adapter starts again at
+receipt lookup with the same occurrence and input. Only the winning receipt can
+publish envelopes. Request target factories must tolerate repeated lowering.
+The adapter allows up to 16 attempts including the first, then returns the last
+conflict. Cancellation interrupts retries. Creation, captured concurrency tokens,
+direct calls, identity conflicts and exceptions (including unknown commit outcomes)
+retain their single-attempt behavior. Redelivery still checks the durable receipt.
