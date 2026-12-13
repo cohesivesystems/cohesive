@@ -410,6 +410,8 @@ and outcomes only. It omits payloads, payment details and terminal values.
 
 See the [inspection tests](../Cohesive.Tests/ExecutionKernel/ProcessCompensationInspectionTests.cs)
 for the same checkout assertions across all three runtimes.
+The [fulfillment recovery guide](../../docs/quality/fulfillment-recovery.md) covers
+carrier refusal, withdrawal, lost reversal replies and worker takeover.
 
 ### Inspect nested recovery
 
