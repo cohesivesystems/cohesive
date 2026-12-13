@@ -165,7 +165,7 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
             reader,
             placement,
             positionAuthenticationKey.Span).Scope;
-        var protocol = new PostgresNpgsqlLogicalReplicationProtocol(runtimeBinding, binding, table);
+        var protocol = new PostgresNpgsqlLogicalReplicationProtocol(runtimeBinding, binding, table, policy);
         return CreatePublicAsync(
             reader,
             placement,
@@ -291,15 +291,17 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
                 exception);
         }
 
-        var deployment = await protocol.InspectAsync(cancellationToken).ConfigureAwait(false);
-        RequireDeployment(
-            deployment,
-            expectedAffinity: null,
-            reader,
-            placement,
-            runtimeBinding,
-            binding,
-            table);
+        // Binding precedes the source's operation retry loop. Give a previous
+        // backend the same bounded window to release its slot during startup.
+        PostgresLogicalReplicationDeployment deployment;
+        for (var retry = 0; ; retry++)
+        {
+            deployment = await protocol.InspectAsync(cancellationToken).ConfigureAwait(false);
+            RequireDeployment(deployment, expectedAffinity: null, reader, placement,
+                runtimeBinding, binding, table, allowActiveSlot: retry < effectivePolicy.MaximumReconnectAttempts);
+            if (!deployment.IsActive) break;
+            await Task.Delay(effectivePolicy.ReconnectDelay, cancellationToken).ConfigureAwait(false);
+        }
         return new(
             baseline,
             reader,
@@ -1764,7 +1766,6 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
             || !deployment.IsLogicalSlot
             || deployment.IsTemporarySlot
             || deployment.IsTwoPhaseSlot
-            || !allowActiveSlot && deployment.IsActive
             || !allowUnhealthyWal && deployment.InvalidationReason is not null)
         {
             throw ProtocolFailure(
@@ -1818,6 +1819,10 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
                 PostgresLogicalReplicationFailureKind.ReplicaIdentityMismatch,
                 "replica-identity-columns-mismatch");
         }
+
+        if (!allowActiveSlot && deployment.IsActive)
+            throw new PostgresLogicalReplicationProtocolException(
+                PostgresLogicalReplicationFailureKind.SlotBusy, isTransient: true, EvidencePrefix + "/slot/active");
 
         void AddRequiredColumn(
             string columnName,

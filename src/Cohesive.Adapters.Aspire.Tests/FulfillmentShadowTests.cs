@@ -414,6 +414,11 @@ public sealed class FulfillmentShadowTests
             while ((await target.ReadAsync("after", deadline.Token)).Length == 0)
                 await Task.Delay(50, deadline.Token);
             await host.StopAsync();
+            // Host shutdown can log and swallow a background failure during settlement.
+            var worker = Assert.Single(host.Services.GetServices<IHostedService>().OfType<BackgroundService>());
+            Assert.NotNull(worker.ExecuteTask);
+            Assert.True(worker.ExecuteTask.IsCanceled || worker.ExecuteTask.IsCompletedSuccessfully,
+                worker.ExecuteTask.Exception?.ToString() ?? "The worker did not stop.");
             Assert.Equal(new OrderKey("after"), Assert.Single(await target.ReadAsync("after")));
         });
 

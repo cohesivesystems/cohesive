@@ -797,7 +797,85 @@ public sealed partial class PostgresRelationQuerySourceReaderTests
     }
 
     [Fact]
-    public async Task LogicalReplication_TransientReadRetriesFromExactAfterPosition()
+    public async Task LogicalReplication_ActiveSlotAfterConfirmationRetriesWithoutResendingFeedback()
+    {
+        var observer = new CollectingObserver();
+        var policy = new PostgresLogicalReplicationSourcePolicy(maximumReconnectAttempts: 1, reconnectDelay: TimeSpan.Zero);
+        await using var fixture = await CreateLogicalFixtureAsync(
+            PostgresLogicalReplicationReplicaIdentityKind.Full, policy, observer: observer);
+        var context = OperationContext.Create();
+        var position = fixture.Source.CreatePosition(PostgresLogicalReplicationPositionKind.WalCut, new(150));
+        var checkpoint = new MaterializationCheckpointId("confirmed");
+        var request = new MaterializationSourceSettlementRequest(
+            PostgresLogicalReplicationMaterializationChangeSource.CreateSettlementId(checkpoint, position),
+            checkpoint, position, context.UtcNow.ToUniversalTime());
+        var result = await fixture.Source.SettleAsync(context, request);
+        Assert.Equal(MaterializationSourceSettlementDisposition.Acknowledged, result.Disposition);
+        fixture.Protocol.ActiveInspections = 1;
+        await fixture.Source.ReadChangesAsync(context, new(fixture.Source.Scope, position, 10, 1_000_000));
+        Assert.Single(fixture.Protocol.Settlements);
+        Assert.Single(fixture.Protocol.Reads);
+        Assert.Contains(observer.Operations, observation =>
+            observation.Disposition == PostgresLogicalReplicationOperationDisposition.Retrying
+            && observation.FailureKind == PostgresLogicalReplicationFailureKind.SlotBusy);
+    }
+
+    [Fact]
+    public async Task LogicalReplication_ActiveSlotExhaustsRetryBudgetWithoutOpeningAnotherStream()
+    {
+        var policy = new PostgresLogicalReplicationSourcePolicy(maximumReconnectAttempts: 2, reconnectDelay: TimeSpan.Zero);
+        await using var fixture = await CreateLogicalFixtureAsync(PostgresLogicalReplicationReplicaIdentityKind.Full, policy);
+        var context = OperationContext.Create();
+        var position = await fixture.Source.CaptureRetainedStartPositionAsync(context, fixture.Source.Scope);
+        fixture.Protocol.ActiveInspections = 3;
+        var before = fixture.Protocol.InspectCount;
+        var error = await Assert.ThrowsAsync<PostgresLogicalReplicationException>(async () =>
+            await fixture.Source.ReadChangesAsync(context, new(fixture.Source.Scope, position, 10, 1_000_000)));
+        Assert.Equal(PostgresLogicalReplicationFailureKind.SlotBusy, error.FailureKind);
+        Assert.Equal(3, fixture.Protocol.InspectCount - before);
+        Assert.Empty(fixture.Protocol.Reads);
+    }
+
+    [Fact]
+    public async Task LogicalReplication_RestartWaitsForPreviousBackendToReleaseSlot()
+    {
+        var policy = new PostgresLogicalReplicationSourcePolicy(maximumReconnectAttempts: 1, reconnectDelay: TimeSpan.Zero);
+        await using var fixture = await CreateLogicalFixtureAsync(PostgresLogicalReplicationReplicaIdentityKind.Full, policy);
+        fixture.Protocol.ActiveInspections = 1;
+        var before = fixture.Protocol.InspectCount;
+        await PostgresLogicalReplicationMaterializationChangeSource.CreateAsync(
+            fixture.Reader, fixture.Placement, fixture.RuntimeBinding, fixture.Binding, fixture.Protocol,
+            ContinuationAuthenticationKey, policy);
+        Assert.Equal(2, fixture.Protocol.InspectCount - before);
+    }
+
+    [Fact]
+    public async Task LogicalReplication_WorkerResumesAfterSlotContentionAndStopsOnIncompatibleSlot()
+    {
+        var policy = new PostgresLogicalReplicationSourcePolicy(maximumReconnectAttempts: 0);
+        await using var fixture = await CreateLogicalFixtureAsync(PostgresLogicalReplicationReplicaIdentityKind.Full, policy);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var context = OperationContext.Create(cancellationToken: deadline.Token);
+        var position = await fixture.Source.CaptureRetainedStartPositionAsync(context, fixture.Source.Scope);
+        fixture.Protocol.ActiveInspections = 1;
+        var attempts = 0;
+        var error = await Assert.ThrowsAsync<PostgresLogicalReplicationException>(() =>
+            PostgresRootedRowsWorker<object>.PollAsync(TimeSpan.FromMilliseconds(5), async _ =>
+            {
+                attempts++;
+                await fixture.Source.ReadChangesAsync(context, new(fixture.Source.Scope, position, 10, 1_000_000));
+                // Once the read succeeds, the next poll must propagate a permanent fault.
+                fixture.Protocol.Deployment = fixture.Protocol.Deployment with { OutputPlugin = "test_decoding" };
+            }, deadline.Token));
+        Assert.Equal(PostgresLogicalReplicationFailureKind.SlotUnavailable, error.FailureKind);
+        Assert.Equal(3, attempts);
+        Assert.Single(fixture.Protocol.Reads);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LogicalReplication_TransientReadRetriesFromExactAfterPosition(bool busySlot)
     {
         var observer = new CollectingObserver();
         var policy = new PostgresLogicalReplicationSourcePolicy(
@@ -810,10 +888,12 @@ public sealed partial class PostgresRelationQuerySourceReaderTests
             PostgresLogicalReplicationReplicaIdentityKind.Full,
             policy,
             observer: observer);
-        fixture.Protocol.ReadFailures.Enqueue(new(
-            PostgresLogicalReplicationFailureKind.Transient,
-            isTransient: true,
-            "tests/transient-read"));
+        var failure = busySlot
+            ? PostgresNpgsqlLogicalReplicationProtocol.ProviderFailure("read/provider",
+                new PostgresException("slot active", "ERROR", "ERROR", PostgresErrorCodes.ObjectInUse))
+            : new PostgresLogicalReplicationProtocolException(
+                PostgresLogicalReplicationFailureKind.Transient, isTransient: true, "tests/transient-read");
+        fixture.Protocol.ReadFailures.Enqueue(failure);
         var retained = await fixture.Source.CaptureRetainedStartPositionAsync(
             OperationContext.Create(),
             fixture.Source.Scope);
@@ -825,9 +905,9 @@ public sealed partial class PostgresRelationQuerySourceReaderTests
         Assert.Equal(MaterializationChangePageState.CaughtUp, page.State);
         Assert.Equal(2, fixture.Protocol.Reads.Count);
         Assert.Equal(fixture.Protocol.Reads[0].AfterPosition, fixture.Protocol.Reads[1].AfterPosition);
-        Assert.Contains(observer.Operations, static observation =>
+        Assert.Contains(observer.Operations, observation =>
             observation.Disposition == PostgresLogicalReplicationOperationDisposition.Retrying
-            && observation.FailureKind == PostgresLogicalReplicationFailureKind.Transient);
+            && observation.FailureKind == failure.FailureKind);
     }
 
     [Fact]
@@ -1384,6 +1464,7 @@ public sealed partial class PostgresRelationQuerySourceReaderTests
             ReachedUpperBoundary: true);
 
         internal int InspectCount { get; private set; }
+        internal int ActiveInspections { get; set; }
 
         internal List<ReadInvocation> Reads { get; } = [];
 
@@ -1400,6 +1481,11 @@ public sealed partial class PostgresRelationQuerySourceReaderTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             InspectCount++;
+            if (ActiveInspections > 0)
+            {
+                ActiveInspections--;
+                return ValueTask.FromResult(Deployment with { IsActive = true });
+            }
             return ValueTask.FromResult(Deployment);
         }
 
