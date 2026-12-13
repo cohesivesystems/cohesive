@@ -14,6 +14,12 @@ await view.ApplyAsync(oldStop, newStop, ct);
 var route = await view.GetAsync("a", ct);
 ```
 
+## Typed bindings
+
+`PostgresRootedView.For<T>` maps a flat record with one public constructor. Each constructor parameter must match a property of the same type. Physical columns follow the snake_case CLR property name. Use a unique, C-collated text key for roots. `Table<T>` takes the lookup property (the owner key on an inverse edge) and fetches up to one row beyond the source budget. A custom reader must honor the supplied take value. The built-in page check rejects overflow. The typed builder shares a session and requires sequential reads. Use explicit readers for other mappings or parallel I/O.
+
+`Rooted<T>` tracks the current rowset. `Children` and `Optional` add left traversals with inferred relationship identities. `Project` always groups by the original root key. To sort a single child collection on page reads, call `OrderPageChildrenBy(nameof(Item.Sequence))` on the built relation with the wire name of a required Int32 or Int64 child field. Equal ranks keep ordinal child identity order. This presentation changes the stored revision and requires a rebuild. Canonical evaluation and nonpaged reads retain their original ordering.
+
 ## Ownership
 
 * The application binds a PostgreSQL root table, a batched stop query and a MongoDB facility lookup. It declares the route projection, sets bounds, and supplies before and after images. Pass null for the missing side of an insert or delete.

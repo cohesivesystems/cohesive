@@ -105,6 +105,9 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         buildLock = BinaryPrimitives.ReadInt64LittleEndian(hash);
         writeLock = BinaryPrimitives.ReadInt64LittleEndian(hash.AsSpan(8));
         revision = RelationQueryCompiledPlanReferenceFingerprinter.Compute(plan).Value;
+        // Persisted array order is observable. Preserve the legacy fingerprint for unordered views.
+        if (relation.PageChildOrderField is { } field)
+            revision = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{revision}/page-order/v1/{field}")));
     }
 
     static string Quote(string value) => PostgresSqlDialect.Identifier(value).ToSql(PostgresSqlDialect.Instance);

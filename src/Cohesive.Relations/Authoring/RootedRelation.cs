@@ -133,7 +133,11 @@ public sealed partial class RootedRelation<TResult> where TResult : class
     /// <exception cref="ArgumentException">The outcome belongs to another definition.</exception>
     /// <exception cref="InvalidOperationException">Evaluation failed or assembled values violate the result contract.</exception>
     /// <exception cref="OperationCanceledException">Cancellation was requested.</exception>
-    public TResult[] Materialize(RelationQueryEvaluationOutcome outcome, CancellationToken cancellationToken = default)
+    public TResult[] Materialize(RelationQueryEvaluationOutcome outcome, CancellationToken cancellationToken = default) =>
+        MaterializePage(outcome, cancellationToken, null);
+
+    TResult[] MaterializePage(RelationQueryEvaluationOutcome outcome, CancellationToken cancellationToken,
+        string? childOrderField)
     {
         ArgumentNullException.ThrowIfNull(outcome);
         if (!ReferenceEquals(Definition, outcome.Evaluation.Compilation))
@@ -150,9 +154,53 @@ public sealed partial class RootedRelation<TResult> where TResult : class
             cancellationToken.ThrowIfCancellationRequested();
             if (!ObservationValidator.TryValidateAgainstShape(rows[i].Value, shape, out _, graph))
                 throw new InvalidOperationException("Nested result violates the relation's declared output shape.");
-            results[i] = ToDto(rows[i].Value);
+            var value = rows[i].Value;
+            if (childOrderField is not null)
+            {
+                var collection = assembly.Collections[0].Target;
+                value.TryGetField(collection, out var items);
+                // Canonical assembly has already deduplicated and sorted by ordinal child identity.
+                // Stable numeric ordering retains that tie breaker even when identity is not projected.
+                if (items.Array.Length > 1)
+                    value = value.WithField(collection, ObservationValue.FromArray([.. items.Array.OrderBy(item =>
+                        item.GetProperty(childOrderField).GetInt64())]));
+            }
+            results[i] = ToDto(value);
         }
         return results;
+    }
+
+    /// <summary>Wire field used for numeric child ordering on page reads, or null for identity order.</summary>
+    public string? PageChildOrderField { get; private set; }
+
+    /// <summary>Return an independent page presentation ordered by a signed integer field in the sole
+    /// collection, breaking ties by ordinal child identity. Canonical evidence remains unchanged.</summary>
+    public RootedRelation<TResult> OrderPageChildrenBy(string integerChildOrderField)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(integerChildOrderField);
+        ValidatePageOrder(integerChildOrderField);
+        var ordered = (RootedRelation<TResult>)MemberwiseClone();
+        ordered.PageChildOrderField = integerChildOrderField;
+        return ordered;
+    }
+
+    void ValidatePageOrder(string integerChildOrderField)
+    {
+        var assembly = ((RelationDefinition)Plan.Definition).Assembly!;
+        if (assembly.Collections is [var collection])
+        {
+            var graph = Plan.Provenance.ShapeDocuments.Single(document => document.Graph.Id == assembly.Shape.GraphId).Graph;
+            var parent = graph.GetShape(assembly.Shape.ShapeId);
+            var field = parent.GetField(collection.Target.Segments[0].Segment!);
+            var element = field.Type is ArrayTypeRef array ? array.ElementType : field.Type;
+            if (element is NamedTypeRef named && graph.GetType(named.TypeId) is TypeDefinition.Structural child
+                && child.Fields.Any(member => member.Name.Value == integerChildOrderField
+                    && member.Cardinality == FieldCardinality.Single && member.Nullability == FieldNullability.NonNullable
+                    && member.Type is ScalarTypeRef { Kind: ScalarTypeKind.Int32 or ScalarTypeKind.Int64 }))
+                return;
+        }
+        throw new ArgumentException("Child ordering requires a non-nullable signed integer field in the sole child collection.",
+            nameof(integerChildOrderField));
     }
 
     TResult ToDto(ObservationValue value) => materializer.Value(value)

@@ -205,7 +205,7 @@ public sealed partial class RootedRelation<TResult>
         if (!outcome.IsSuccessful)
             throw new InvalidOperationException($"Page evaluation failed: {outcome.Status}. " +
                 string.Join(" ", outcome.Diagnostics.Select(d => d.Message)));
-        return new(Materialize(outcome, cancellationToken), dependencies, identities);
+        return new(MaterializePage(outcome, cancellationToken, PageChildOrderField), dependencies, identities);
     }
 
     sealed record PageRow(string Id, ObservationValue Value, HashSet<string> Roots);
