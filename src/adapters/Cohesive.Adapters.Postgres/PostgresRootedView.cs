@@ -67,7 +67,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     /// <summary>Bind the root table and document key. The view name identifies the partition and binding revision.
     /// The compiled plan fingerprint additionally separates changes to relation semantics.
-    /// Pass operatorDataSource for configured authentication, plugins, connection initialization and pooling.
+    /// Pass an unpooled operatorDataSource for configured authentication, plugins and connection initialization.
     /// Use the same database and role with session affinity and capacity for a separate lease.</summary>
     public PostgresRootedView(NpgsqlConnection sql, string name, RootedRelation<TDocument> relation,
         RootedPageSources sources, string rootTable, string rootKey, Func<NpgsqlDataReader, TRoot> read,
@@ -85,10 +85,9 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReplayRounds);
         this.maxReplayRounds = maxReplayRounds;
         this.operatorDataSource = operatorDataSource;
-        // NpgsqlConnection does not expose its owning pool. Warn conservatively at binding.
         if (operatorDataSource is not null && new NpgsqlConnectionStringBuilder(operatorDataSource.ConnectionString).Pooling)
-            System.Diagnostics.Trace.TraceWarning(
-                "Use a dedicated operator pool for view '{0}'. A failed lease unlock clears the supplied pool, including idle application connections if shared.", name);
+            throw new ArgumentException("Set Pooling=false so closing the operator session releases its advisory lock.",
+                nameof(operatorDataSource));
         pageSize = limits.Roots;
         this.limits = limits;
         store = Quote(storageSchema ?? schema);
@@ -173,23 +172,24 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     async Task ValidateOperator(NpgsqlConnection session, CancellationToken ct)
     {
-        // Backend PIDs can repeat across servers. Match the live session's start time too.
-        // This works over Unix sockets and does not require pg_control_system privileges.
-        await using var live = new NpgsqlCommand("""
-            select current_database(), current_user, pid, backend_start
-            from pg_catalog.pg_stat_activity where pid = pg_backend_pid()
-            """, sql);
-        await using var reader = await live.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct) || reader.IsDBNull(3))
+        // A random transaction lock proves both sessions share a lock namespace even
+        // when SET ROLE hides the other login's statistics. Neither probe waits. The
+        // operator transaction and the live statement release their locks on exit.
+        long probe = BinaryPrimitives.ReadInt64LittleEndian(RandomNumberGenerator.GetBytes(sizeof(long)));
+        await using var transaction = await session.BeginTransactionAsync(ct);
+        await using var take = new NpgsqlCommand("""
+            select current_database(), current_user, pg_try_advisory_xact_lock($1)
+            """, session, transaction);
+        take.Parameters.AddWithValue(probe);
+        await using var reader = await take.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct) || !reader.GetBoolean(2))
             throw new RootedViewOperatorMismatchException();
         await using var check = new NpgsqlCommand("""
-            select exists(select from pg_catalog.pg_stat_activity
-                where current_database() = $1 and current_user = $2 and pid = $3 and backend_start = $4)
-            """, session);
+            select current_database() = $1 and current_user = $2 and not pg_try_advisory_xact_lock($3)
+            """, sql);
         check.Parameters.AddWithValue(reader.GetString(0));
         check.Parameters.AddWithValue(reader.GetString(1));
-        check.Parameters.AddWithValue(reader.GetInt32(2));
-        check.Parameters.AddWithValue(reader.GetDateTime(3));
+        check.Parameters.AddWithValue(probe);
         if (await check.ExecuteScalarAsync(ct) is not true)
             throw new RootedViewOperatorMismatchException();
     }
@@ -209,7 +209,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             await connection.DisposeAsync();
             throw;
         }
-        return await PostgresSessionLease.AcquireOwnedAsync(connection, buildLock, ct, operatorDataSource);
+        return await PostgresSessionLease.AcquireOwnedAsync(connection, buildLock, ct);
     }
 
     /// <summary>Return the unfinished generation identity for this view, including another revision.</summary>

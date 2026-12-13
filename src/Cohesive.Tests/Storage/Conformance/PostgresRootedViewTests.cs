@@ -369,14 +369,14 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [PostgresFact]
-    public async Task RootedViewReusesConfiguredOperatorDataSource()
+    public async Task RootedViewUsesConfiguredUnpooledOperatorDataSource()
     {
         var schema = "configured_" + Guid.NewGuid().ToString("N");
         var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable));
         var password = options.Password;
         options.Password = null;
         options.Enlist = false;
-        options.MaxPoolSize = 2;
+        options.Pooling = false;
         var builder = new NpgsqlDataSourceBuilder(options.ConnectionString);
         var initialized = new HashSet<int>();
         builder.UsePasswordProvider(_ => throw new InvalidOperationException("Async credentials required."),
@@ -426,6 +426,55 @@ public sealed partial class PostgresRepositoryConformanceTests
         }
     }
 
+    [Fact]
+    public void RootedViewRejectsPooledOperatorSourceAtBinding()
+    {
+        using var sql = new NpgsqlConnection();
+        using var pooled = NpgsqlDataSource.Create("Host=localhost;Pooling=true");
+        var error = Assert.Throws<ArgumentException>(() => new PostgresRootedView<Load, Route>(
+            sql, "configured", Routes(false), new RootedPageSources(), "loads", "id",
+            row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), operatorDataSource: pooled));
+        Assert.Equal("operatorDataSource", error.ParamName);
+    }
+
+    [PostgresFact]
+    public async Task RootedViewRequiresMatchingEffectiveRolesOnOneInstance()
+    {
+        var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable))
+            { Pooling = false, Enlist = false };
+        await using var sql = new NpgsqlConnection(options.ConnectionString);
+        await sql.OpenAsync();
+        var schema = "roles_" + Guid.NewGuid().ToString("N");
+        await using var setup = new NpgsqlCommand($"create schema {schema} authorization pg_database_owner", sql);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            await using var changeRole = new NpgsqlCommand("set role pg_database_owner", sql);
+            await changeRole.ExecuteNonQueryAsync();
+            await using var operators = NpgsqlDataSource.Create(options.ConnectionString);
+            var view = new PostgresRootedView<Load, Route>(sql, "configured", Routes(false), new RootedPageSources(),
+                "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), schema,
+                operatorDataSource: operators);
+            await Assert.ThrowsAsync<RootedViewOperatorMismatchException>(() => view.InitializeAsync());
+            await Assert.ThrowsAsync<RootedViewOperatorMismatchException>(() => view.BackfillAsync());
+            await Assert.ThrowsAsync<RootedViewOperatorMismatchException>(() => view.AbortBackfillAsync(Guid.NewGuid()));
+
+            // The login role's statistics need not be visible under the shared effective role.
+            options.Options = "-c role=pg_database_owner";
+            await using var matching = NpgsqlDataSource.Create(options.ConnectionString);
+            var aligned = new PostgresRootedView<Load, Route>(sql, "configured", Routes(false), new RootedPageSources(),
+                "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), schema,
+                operatorDataSource: matching);
+            await aligned.InitializeAsync();
+            Assert.False(await aligned.AbortBackfillAsync(Guid.NewGuid()));
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"reset role; drop schema {schema} cascade", sql);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
     const string OtherInstance = "COHESIVE_POSTGRES_OTHER_CONNECTION_STRING";
 
     [PostgresFact(OtherInstance)]
@@ -433,7 +482,9 @@ public sealed partial class PostgresRepositoryConformanceTests
     {
         await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
         await sql.OpenAsync();
-        await using var other = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable(OtherInstance)!);
+        var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(OtherInstance))
+            { Pooling = false, Enlist = false };
+        await using var other = NpgsqlDataSource.Create(options.ConnectionString);
         await using (var check = other.CreateCommand("select current_database(), current_user"))
         await using (var reader = await check.ExecuteReaderAsync())
         {

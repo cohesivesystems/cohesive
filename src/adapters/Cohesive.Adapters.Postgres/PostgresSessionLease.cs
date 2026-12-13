@@ -109,6 +109,12 @@ public sealed class PostgresSessionLease : IAsyncDisposable
             try { pool!.Clear(); }
             catch (Exception clearError)
             {
+                // Also evict through Npgsql's connection-based API if the source failed to clear.
+                try { NpgsqlConnection.ClearPool(Connection); }
+                catch (Exception fallbackError)
+                {
+                    System.Diagnostics.Trace.TraceError("PostgreSQL lease eviction failed: {0}", fallbackError.Message);
+                }
                 System.Diagnostics.Trace.TraceWarning("PostgreSQL pool clear failed: {0}", clearError.Message);
             }
             System.Diagnostics.Trace.TraceWarning("PostgreSQL lease unlock failed: {0}", error.Message);
