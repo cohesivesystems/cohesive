@@ -1,5 +1,5 @@
 import Cohesive.ExpressionSyntax
-import Cohesive.Relation
+import Cohesive.Datalog
 
 namespace Cohesive.RelationSyntax
 open Lean Elab Term Meta
@@ -34,11 +34,14 @@ private def projectFields (left : String) (right : Option String)
     result ← `(projectField% $(⟨name⟩) ($v) ($result))
   return result
 
+declare_syntax_cat relationBody
+scoped syntax "scan" : relationBody
+scoped syntax "from" term:max ("where" cohesiveExpr)? "select" projectionFields : relationBody
+scoped syntax "from" term:max "join" term:max "on" cohesiveExpr
+  "select" projectionFields : relationBody
+
 /-- Positive queries over one snapshot. Sources may be scans or other typed queries. -/
-scoped syntax "relation" "{" "scan" "}" : term
-scoped syntax "relation" "{" "from" term:max ("where" cohesiveExpr)? "select" projectionFields "}" : term
-scoped syntax "relation" "{" "from" term:max "join" term:max "on" cohesiveExpr
-  "select" projectionFields "}" : term
+scoped syntax "relation" "{" relationBody "}" : term
 
 macro_rules
   | `(relation { scan }) => `(Query.scan)
@@ -50,5 +53,15 @@ macro_rules
   | `(relation { from $a:term join $b:term on $p:cohesiveExpr select $fs:projectionFields }) => do
     let pred ← ExpressionSyntax.lower "left" (some "right") p
     `(Query.join $a $b $pred $(← projectFields "left" (some "right") fs))
+
+/-- Seed queries are closed. Rule bodies additionally have access to `.facts`,
+the current approximation of the head relation. -/
+scoped syntax "datalog" "{" ("seed" term:max ";")* ("rule" "{" relationBody "}")+ "}" : term
+macro_rules
+  | `(datalog { $[seed $seeds:term;]* $[rule { $rules:relationBody }]* }) => do
+    let mut queries := #[]
+    for q in seeds do queries := queries.push (← `(Query.closed $q))
+    for r in rules do queries := queries.push (← `(relation { $r }))
+    `(Datalog.mk [$queries,*])
 
 end Cohesive.RelationSyntax

@@ -121,6 +121,65 @@ retains emissions. Rejection takes the else branch with the prior entity.
 Every path must return. These macros cover the existing finite `Process` and
 positive `Query` constructors, with no change to their execution semantics.
 
+## Recursive Datalog
+
+A [Datalog program](Cohesive/Datalog.lean) derives one typed relation from an
+immutable snapshot. A seed contributes a closed query. Each rule uses the
+same projection and join syntax as a relation. In a rule, `.scan` reads input
+rows and `.facts` reads the previous round's derived rows. This program
+finds all nonempty paths, including paths around cycles.
+
+```lean
+import Cohesive
+open Cohesive
+open scoped Cohesive.RelationSyntax
+
+abbrev Edge := shape { src : integer, dst : integer }
+def edges : Query Edge Edge := relation { scan }
+
+def reachable : Datalog Edge Edge := datalog {
+  seed edges;
+  rule {
+    from .facts join .scan on left.dst == right.src
+    select { src := left.src, dst := right.dst }
+  }
+}
+
+def graph : List (Record Edge) := [(1, 2, ()), (2, 3, ()), (3, 4, ())]
+#eval reachable.stage graph 2
+#eval match reachable.saturate graph 4 with
+  | .complete xs _ => some xs
+  | .limited _ _ => none
+```
+
+The first round derives the edges, the second adds two-hop paths, and the
+third adds 1 → 4. The fourth confirms closure. The reference evaluator
+recomputes the rules each round and removes duplicates across all rule
+outputs. Only membership matters. Ordinary nonrecursive queries still
+preserve order and duplicates. Multiple rules and multiple recursive
+occurrences per rule are supported. Use `(.closed q)` inside a rule to
+reuse a named nonrecursive query. The recursive binding is unavailable
+in a closed query.
+
+**Completion matters for absence.** A `.complete` result carries a proof
+that membership is equivalent to the least fixed point. A `.limited` result
+certifies each returned fact, but a missing fact may appear later. Even a
+finite input can yield infinitely many facts through integer addition.
+Process absence tests still take closed queries. The language currently
+excludes mutual recursion across distinct predicates and relational negation.
+
+| Lean theorem | Guarantee |
+| --- | --- |
+| `Query.monotoneWith`, `Datalog.step_monotone` | More input or recursive facts preserve prior consequences. |
+| `Datalog.fixed`, `Datalog.least` | Applying the rules to the least model gives the same facts. Every model contains them. |
+| `Datalog.advance_exact`, `Datalog.finite_derivation` | The executable step implements the logical operator. The union of finite rounds equals the least model. |
+| `Datalog.terminates` | A finite model containing all rule consequences guarantees a sufficient round budget exists. |
+| `Datalog.monotone`, `Datalog.compatible` | Input extensions preserve derived membership and give compatible set observations. |
+
+[Reachability proofs and tests](Cohesive/DatalogExamples.lean) establish
+equivalence with graph walks and termination for arbitrary finite edge lists.
+They also exercise recursive self-joins, cycles, duplicates and budget exhaustion.
+
 ## Run the C# → Lean → C# pilot
 
 From this directory with .NET 10 and the pinned Lean toolchain, run

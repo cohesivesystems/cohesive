@@ -1,3 +1,4 @@
+import Cohesive.Datalog
 import Cohesive.Projection
 
 namespace Cohesive
@@ -17,6 +18,13 @@ theorem Query.compatible (q : Query db s) :
     Compatible (fun xs out => out = q.eval xs) (· ⊆ ·) (· ⊆ ·) := by
   rintro xs _ ys _ zs rfl rfl hx hy
   exact ⟨q.eval zs, rfl, q.monotone hx, q.monotone hy⟩
+
+/-- Positive recursion preserves compatibility when the observation is the
+least set of facts. This does not cover tests for absence or iteration order. -/
+theorem Datalog.compatible (p : Datalog db f) :
+    Compatible (fun xs out => out = p.lfp xs) (· ⊆ ·) (fun a b => ∀ z, a z → b z) := by
+  rintro xs _ ys _ zs rfl rfl hx hy
+  exact ⟨p.lfp zs, rfl, p.monotone hx, p.monotone hy⟩
 
 /-- Outputs reachable by continuing from one particular execution endpoint.
 This keeps internal choices which the existential projection forgets. -/
