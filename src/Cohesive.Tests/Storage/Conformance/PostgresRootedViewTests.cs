@@ -437,7 +437,35 @@ public sealed partial class PostgresRepositoryConformanceTests
         Assert.Equal("operatorDataSource", error.ParamName);
     }
 
-    [PostgresFact]
+    // xUnit 2 determines skips during discovery. Probe only this test's extra prerequisite.
+    sealed class DatabaseOwnerFactAttribute : FactAttribute
+    {
+        public DatabaseOwnerFactAttribute()
+        {
+            var connection = Environment.GetEnvironmentVariable(ConnectionVariable);
+            if (string.IsNullOrWhiteSpace(connection))
+            {
+                Skip = $"Set {ConnectionVariable} to run the role test.";
+                return;
+            }
+            using var sql = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connection)
+                { Pooling = false, Enlist = false }.ConnectionString);
+            sql.Open();
+            if (sql.PostgreSqlVersion.Major < 14)
+            {
+                Skip = "pg_database_owner requires PostgreSQL 14 or later.";
+                return;
+            }
+            using var command = new NpgsqlCommand("set role pg_database_owner", sql);
+            try { command.ExecuteNonQuery(); }
+            catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.InsufficientPrivilege)
+            {
+                Skip = "The test login must be able to SET ROLE pg_database_owner.";
+            }
+        }
+    }
+
+    [DatabaseOwnerFact]
     public async Task RootedViewRequiresMatchingEffectiveRolesOnOneInstance()
     {
         var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable))
@@ -495,16 +523,22 @@ public sealed partial class PostgresRepositoryConformanceTests
         var view = new PostgresRootedView<Load, Route>(sql, "configured", Routes(false), new RootedPageSources(),
             "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), "missing_schema",
             operatorDataSource: other);
+        await using var caller = await sql.BeginTransactionAsync();
         await Assert.ThrowsAsync<RootedViewOperatorMismatchException>(() => view.InitializeAsync());
         await Assert.ThrowsAsync<RootedViewOperatorMismatchException>(() => view.BackfillAsync());
         await Assert.ThrowsAsync<RootedViewOperatorMismatchException>(() => view.AbortBackfillAsync(Guid.NewGuid()));
+        await using var locks = new NpgsqlCommand("""
+            select count(*) from pg_locks where pid = pg_backend_pid() and locktype = 'advisory'
+            """, sql, caller);
+        Assert.Equal(0L, await locks.ExecuteScalarAsync());
+        await caller.CommitAsync();
     }
 
     [PostgresFact]
-    public async Task RootedViewBusyPooledLeaseReleasesLockAndPreservesFailure()
+    public async Task RootedViewBusyLeaseUsesUnpooledSessionAndPreservesFailure()
     {
         var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable))
-            { NoResetOnClose = true, Pooling = true };
+            { NoResetOnClose = true, Pooling = true, MaxPoolSize = 1 };
         await using var database = NpgsqlDataSource.Create(options.ConnectionString);
         await using var observer = new NpgsqlConnection(options.ConnectionString);
         await observer.OpenAsync();
@@ -512,7 +546,11 @@ public sealed partial class PostgresRepositoryConformanceTests
         var original = new ApplicationException("provider failure");
         var failure = await Assert.ThrowsAsync<ApplicationException>(async () =>
         {
-            await using var lease = await PostgresSessionLease.AcquireAsync(database, key);
+            // Keep the only pooled slot busy. Acquiring the lease must not need it.
+            await using var app = await database.OpenConnectionAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await using var lease = await PostgresSessionLease.AcquireAsync(database, key, timeout.Token);
+            Assert.False(new NpgsqlConnectionStringBuilder(lease.Connection.ConnectionString).Pooling);
             await using var command = new NpgsqlCommand("select generate_series(1, 100)", lease.Connection);
             _ = await command.ExecuteReaderAsync();
             throw original;
