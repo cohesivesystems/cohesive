@@ -212,23 +212,23 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             artifact.ResultFields.Select(f => f.Field.Path.Segments[0].Segment!).ToArray(), presenceOrdinals, stream);
     }
 
-    internal async Task<TResult> ReadTypedAsync<TInput, TResult>(RelationQuery<TInput, TResult> query,
+    internal async Task<TResult> ReadTypedAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
         PostgresNestedProjection<TResult>? projection, TInput input, NpgsqlTransaction? transaction, CancellationToken token)
     {
-        var parameters = query.BindParameters(input);
+        var parameters = reader.Definition.BindParameters(input);
         if (projection is { CanStream: true })
         {
             var command = CreateCommand(parameters, token);
             var stream = projection.Begin();
             await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, transaction, command, stream.Add, token).ConfigureAwait(false);
             if (stream.TryFinish(token, out var value)) return value;
-            return query.AssembleResult(Observe(new(stream.FallbackRows)));
+            return reader.AssembleFallback(new(stream.FallbackRows));
         }
         var execute = transaction is null ? executeCommand : PostgresNpgsqlExecution.CreateTransactionExecutor(
             transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active."), transaction);
         var raw = await ReadRawAsync(parameters, execute, token).ConfigureAwait(false);
         if (projection is not null && projection.TryProject(raw.Rows, token, out var result)) return result;
-        return query.AssembleResult(Observe(raw));
+        return reader.AssembleFallback(raw);
     }
 
     internal PostgresSingletonProjection? PrepareSingleton(PostgresPersistenceBindings bindings,
@@ -240,18 +240,18 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     internal PostgresFactoredProjection? PrepareFactoring(int[] parents) =>
         maximumBytes == long.MaxValue ? new(commandText, resultTypes, parents) : null;
 
-    internal async Task<PostgresWebJson?> ReadJsonAsync<TInput, TResult>(RelationQuery<TInput, TResult> query,
+    internal async Task<PostgresWebJson?> ReadJsonAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
         PostgresNestedProjection<TResult>.JsonPlan writer, TInput input, CancellationToken token,
         PostgresFactoredProjection? factor, PostgresSingletonProjection? singleton = null)
     {
-        var command = CreateCommand(query.BindParameters(input), token, singleton?.ParameterCount);
+        var command = CreateCommand(reader.Definition.BindParameters(input), token, singleton?.ParameterCount);
         var stream = writer.Begin();
         if (factor is null)
             await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, null, command, stream.Add, token, stream.TryBuffered, singleton).ConfigureAwait(false);
         else
             await factor.ReadAsync(runtime.DataSource, command, stream.Add, stream.TryChild, token).ConfigureAwait(false);
         if (stream.TryFinish(token, out var value)) return value;
-        return writer.Fallback(query.AssembleResult(Observe(new(stream.FallbackRows))));
+        return writer.Fallback(reader.AssembleFallback(new(stream.FallbackRows)));
     }
 
     async Task<PostgresNpgsqlCommandResult> ReadRawAsync(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
@@ -261,13 +261,13 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             throw new InvalidOperationException("Use ReadRowsAsync to retain contributor-bearing query results.");
         var command = CreateCommand(parameters, cancellationToken);
         var raw = await execute(command, cancellationToken).ConfigureAwait(false);
-        if (raw.Rows.Length > maximumRows) throw new InvalidOperationException("Native query exceeded its complete-result row bound.");
+        if (raw.Rows.Length > maximumRows) throw new PostgresNpgsqlResultRowLimitExceededException(maximumRows);
         foreach (var row in raw.Rows)
             if (row.Length != resultTypes.Length) throw new InvalidOperationException("The native row width differs from its compiled projection.");
         return raw;
     }
 
-    ImmutableArray<ObservationValue> Observe(PostgresNpgsqlCommandResult raw)
+    internal ImmutableArray<ObservationValue> Observe(PostgresNpgsqlCommandResult raw)
     {
         var result = ImmutableArray.CreateBuilder<ObservationValue>(raw.Rows.Length);
         foreach (var row in raw.Rows)

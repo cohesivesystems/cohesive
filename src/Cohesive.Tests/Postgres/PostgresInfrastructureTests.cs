@@ -184,7 +184,9 @@ public sealed class PostgresInfrastructureTests
         var offline = bindings.Prepare(query.CompilationRequest);
         using var data = NpgsqlDataSource.Create("Host=localhost;Database=unused;Username=test");
         var runtime = bindings.Bind(new(new("orders"), data, "test"));
-        Assert.Equal(offline.Fingerprint, runtime.Query(query, 10, 1000).Artifact.Fingerprint);
+        var reader = runtime.Query(query, 10, 1000);
+        Assert.Equal(offline.Fingerprint, reader.Artifact.Fingerprint);
+        Assert.Throws<NotSupportedException>(() => reader.RequireCompiledProjection());
         Assert.Equal(Entity.Definition, runtime.Repository(Entity).EntityDefinition);
     }
 

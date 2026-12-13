@@ -10,6 +10,59 @@ public sealed class PostgresSingletonProjectionTests
     public sealed record Line(string Id, int Quantity);
     public sealed record Detail(string Id, string Note, IReadOnlyList<Line> Lines);
 
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Strict_readers_reject_canonical_fallback_without_changing_the_original_reader()
+    {
+        await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "strict_" + Guid.NewGuid().ToString("N");
+        var bindings = PostgresPersistenceBindings.Define(new("strict"), b =>
+            b.ReadTable<Child>("children", table => table.Identity(c => c.Id)
+                .Column(c => c.Partition, column: "tenant").Column(c => c.ParentId,
+                    new(textSemantics: new("C", PostgresRelationQueryTextEqualitySemantics.Ordinal)), column: "parent_id")
+                .Column(c => c.Quantity), schema));
+        var query = new QueryModelBuilder().WithInput<string>("id").SingleOrDefault<Detail>("details", (q, id, output) =>
+        {
+            var rows = q.Source<Child>().Where(c => c.ParentId == id.Value);
+            return output.From(rows).Key(rows, c => c.ParentId, d => d.Id)
+                .Field(d => d.Note, rows, c => c.Partition)
+                .Collection(d => d.Lines, rows, c => c.Id, line => line.Id,
+                    fields => fields.Field(line => line.Quantity, rows, c => c.Quantity));
+        });
+        var store = bindings.Bind(source, "test");
+        var ordinary = store.QueryWithStreamingProjection(query, 10, long.MaxValue);
+        var strict = ordinary.RequireCompiledProjection();
+        var buffered = store.Query(query, 10, 256).RequireCompiledProjection();
+        var json = strict.PrepareWebJson();
+        await using var setup = source.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.children (id text PRIMARY KEY, tenant text, parent_id text COLLATE "C", quantity integer);
+            INSERT INTO {schema}.children VALUES ('item', 'local', 'ok', 3), (' ', 'local', 'blank', 4);
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            Assert.Same(strict, strict.RequireCompiledProjection());
+            Assert.Null(await strict.ReadAsync("missing"));
+            Assert.Equal(3, Assert.Single((await buffered.ReadAsync("ok"))!.Lines).Quantity);
+            Assert.Equal(1, (await json("ok", default))!.Value.ChildCount);
+            await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => buffered.ReadAsync("blank"));
+            await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => strict.ReadAsync("blank"));
+            await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => json("blank", default));
+            await using var connection = await source.OpenConnectionAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => strict.ReadAsync(transaction, "blank"));
+            await transaction.RollbackAsync();
+            // A whitespace identity is outside compiled admission. Canonical assembly owns its semantics.
+            var canonical = await Assert.ThrowsAsync<InvalidOperationException>(() => ordinary.ReadAsync("blank"));
+            Assert.Contains("nonempty ordinal strings", canonical.Message);
+        }
+        finally
+        {
+            await using var cleanup = source.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
     [Theory]
     [InlineData("key", true)]
     [InlineData("schema", true)]
