@@ -32,7 +32,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             reconciliationTarget: new(DurableOperationTestFixture.DefinitionReference("reconcile", 'a'), new("lookup")),
             escalationTarget: new(DurableOperationTestFixture.DefinitionReference("intervention", 'b'), new("review")));
 
-    static (CompiledProcessPlan Plan, DurableRequestBindingCatalog Bindings) ShippingPlan()
+    static (CompiledProcessPlan Plan, DurableRequestBindingCatalog Bindings) ShippingPlan(bool replacePayment = false)
     {
         var reserve = Protocol("reserve");
         var release = Protocol("release");
@@ -41,7 +41,9 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         var book = Protocol("book");
         var protocols = new[] { reserve, release, authorize, revoke, book };
         var bindings = new DurableRequestBindingCatalog(protocols.Select(p => BindShippingRequest(p)));
-        var process = new ShippingProcess(bindings, reserve, release, authorize, revoke, book).Definition;
+        var process = replacePayment
+            ? new ReplacePaymentProcess(bindings, reserve, release, authorize, revoke, book).Definition
+            : new ShippingProcess(bindings, reserve, release, authorize, revoke, book).Definition;
         var validation = InteractionContractCatalog.TryCreate([.. protocols.SelectMany(p => p.Documents)], out var catalog);
         Assert.True(validation.IsValid, Format(validation.Diagnostics));
         var result = process.Compile(new(interactionContracts: catalog));
@@ -98,6 +100,10 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         Assert.Contains("continuing attempt", error.Message);
     }
 
+    // Distinct authorizations make stale receipt reuse observable even with the same protocol and order.
+    static string ShippingReceipt(string name, int authorizationCount) =>
+        name == "authorize" ? $"receipt/authorize/{authorizationCount}" : $"receipt/{name}";
+
     [Theory]
     [InlineData("", "", ShippingOutcome.Completed, "reserve authorize book")]
     [InlineData("reserve", "", ShippingOutcome.Rejected, "reserve")]
@@ -109,10 +115,16 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
     [InlineData("", "", ShippingOutcome.Withdrew, "reserve authorize revoke release", "withdraw")]
     [InlineData("", "", ShippingOutcome.OutOfStock, "reserve authorize revoke release", "withdraw-failed")]
     [InlineData("", "revoke", ShippingOutcome.InterventionRequired, "reserve authorize revoke", "withdraw")]
+    [InlineData("", "", ShippingOutcome.Completed, "reserve authorize revoke authorize book", "order-1", true)]
+    [InlineData("", "revoke", ShippingOutcome.InterventionRequired, "reserve authorize revoke", "order-1", true)]
+    [InlineData("authorize", "", ShippingOutcome.Compensated, "reserve authorize release", "order-1", true)]
+    [InlineData("book", "", ShippingOutcome.Compensated, "reserve authorize revoke authorize book revoke release", "order-1", true)]
+    [InlineData("", "", ShippingOutcome.Compensated, "reserve authorize revoke authorize revoke release", "stop", true)]
     public async Task CompensationScopeUsesOnlyConfirmedReceiptsAndReplaysStableIdentities(
-        string refuse, string refuseUndo, ShippingOutcome terminal, string sequence, string order = "order-1")
+        string refuse, string refuseUndo, ShippingOutcome terminal, string sequence, string order = "order-1",
+        bool replacePayment = false)
     {
-        var (plan, bindings) = ShippingPlan();
+        var (plan, bindings) = ShippingPlan(replacePayment);
         var start = Start(plan, order);
         var calls = new List<(string Name, DurableOperationDeduplicationKey Key)>();
         var reconciled = new List<string>();
@@ -138,7 +150,8 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
 
         RequestTerminalOutcome Decision(string name) => name == refuse || name == refuseUndo
             ? new RequestFailureOutcome(new("refused"), StringValue("declined"))
-            : new RequestResultOutcome(new("committed"), StringValue(order == "short" ? "short" : $"receipt/{name}"));
+            : new RequestResultOutcome(new("committed"), StringValue(order == "short"
+                ? "short" : ShippingReceipt(name, calls.Count(c => c.Name == "authorize"))));
 
         Task<DurableTaskDurableOperationAttemptResult> Attempt(DurableOperationInvocation invocation)
         {
@@ -147,7 +160,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             Assert.Equal(StringValue(name switch
             {
                 "release" => order == "short" ? "short" : "receipt/reserve",
-                "revoke" => "receipt/authorize",
+                "revoke" => $"receipt/authorize/{calls.Count(c => c.Name == "revoke")}",
                 _ => order
             }), invocation.Request.Payload);
             // Lose acknowledgements on both the forward and corrective paths.
@@ -170,11 +183,14 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task CompensationScopeResumesInNativeRuntimeWithOnlyDurableEvidence(bool resolved)
+    [InlineData(true, false, "reserve authorize book revoke release")]
+    [InlineData(false, false, "reserve authorize book revoke")]
+    [InlineData(true, true, "reserve authorize revoke authorize book revoke release")]
+    [InlineData(false, true, "reserve authorize revoke")]
+    public async Task CompensationScopeResumesInNativeRuntimeWithOnlyDurableEvidence(
+        bool resolved, bool replacePayment, string expected)
     {
-        var (plan, bindings) = ShippingPlan();
+        var (plan, bindings) = ShippingPlan(replacePayment);
         var start = Start(plan, "order-1").Receipt;
         var store = new InMemoryProcessDurableStore();
         var provider = new ShippingProvider(plan, resolved);
@@ -197,19 +213,18 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         }
         var final = (await Resume(64)).Snapshot!.Checkpoint;
         var terminal = final.Continuation.Terminal;
-        Assert.Equal(1, provider.Lookups);
+        Assert.Equal(expected, string.Join(" ", provider.Calls));
+        Assert.Equal(replacePayment && resolved ? 2 : 1, provider.Lookups);
         if (resolved)
         {
             Assert.Equal(ExecutionTerminalOutcomeKind.Failed, terminal.Kind);
             Assert.Equal(ObservationValue.FromObject(ShippingOutcome.Compensated), terminal.Detail?.Value?.Value);
-            Assert.Equal(["reserve", "authorize", "book", "revoke", "release"], provider.Calls);
             Assert.All(final.Inbox, item => Assert.NotNull(item.Receipt));
         }
         else
         {
             Assert.Equal(ExecutionTerminalOutcomeKind.None, terminal.Kind);
             Assert.Contains(final.DurableOperations, op => op.Status == DurableOperationStatus.EscalationRequired);
-            Assert.Equal(["reserve", "authorize", "book", "revoke"], provider.Calls);
         }
     }
 
@@ -225,10 +240,12 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             OperationContext context, DurableOperationInvocation invocation)
         {
             var name = invocation.Request.Contract.Definition.DefinitionId.Value;
+            if (name == "authorize")
+                Assert.Equal(Calls.Count(c => c == "authorize"), Lookups);
             Calls.Add(name);
             if (name == "revoke")
             {
-                Assert.Equal(StringValue("receipt/authorize"), invocation.Request.Payload);
+                Assert.Equal(StringValue($"receipt/authorize/{Lookups + 1}"), invocation.Request.Payload);
                 return ValueTask.FromResult<DurableOperationAttemptObservation>(new DurableOperationFailureObservation(
                     new(DurableOperationFailurePhase.InCall, DurableOperationEffectEvidence.Ambiguous,
                         DurableOperationFailureDisposition.Retryable, "lost-reply")));
@@ -237,13 +254,14 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
                 Assert.Equal(StringValue("receipt/reserve"), invocation.Request.Payload);
             return ValueTask.FromResult<DurableOperationAttemptObservation>(new DurableOperationOutcomeObservation(
                 name == "book" ? new RequestFailureOutcome(new("refused"), StringValue("no carrier"))
-                    : new RequestResultOutcome(new("committed"), StringValue($"receipt/{name}"))));
+                    : new RequestResultOutcome(new("committed"), StringValue(ShippingReceipt(name, Calls.Count(c => c == "authorize"))))));
         }
 
         public ValueTask<DurableOperationReconciliationObservation> ReconcileAsync(
             OperationContext context, DurableOperationReconciliationRequest request)
         {
             Assert.Equal("revoke", request.Request.Contract.Definition.DefinitionId.Value);
+            Assert.Equal(StringValue($"receipt/authorize/{Lookups + 1}"), request.Request.Payload);
             Lookups++;
             return ValueTask.FromResult<DurableOperationReconciliationObservation>(resolved
                 ? new DurableOperationReconciledOutcome(new RequestResultOutcome(new("committed"), StringValue("reversed")))
@@ -335,15 +353,24 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         }
     }
 
-    [Fact]
-    public void CompensationScopeReferenceExecutionAssociatesRepeatedRequestsWithTheirOwnReceipts()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void CompensationScopeReferenceExecutionAssociatesRepeatedRequestsWithTheirOwnReceipts(int depth)
     {
         var reserve = Protocol("reserve");
         var release = Protocol("release");
         var book = Protocol("book");
         var protocols = new[] { reserve, release, book };
         var bindings = new DurableRequestBindingCatalog(protocols.Select(p => BindShippingRequest(p)));
-        var process = new ShippingProcess(bindings, reserve, release, reserve, release, book).Definition;
+        var process = depth switch
+        {
+            0 => new ShippingProcess(bindings, reserve, release, reserve, release, book).Definition,
+            1 => new ReplacePaymentProcess(bindings, reserve, release, reserve, release, book).Definition,
+            2 => new NestedReservationProcess(bindings, reserve, release, book).Definition,
+            _ => throw new ArgumentOutOfRangeException(nameof(depth))
+        };
         var validation = InteractionContractCatalog.TryCreate([.. protocols.SelectMany(p => p.Documents)], out var catalog);
         Assert.True(validation.IsValid, Format(validation.Diagnostics));
         var compiled = process.Compile(new(interactionContracts: catalog));
@@ -354,14 +381,25 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         var decision = ProcessReferenceInterpreter.Activate(plan, initial,
             Activation(initial, ProcessActivationCause.Start, start), RejectingHost.Instance);
         HashSet<EmissionId> emissions = [];
-        foreach (var (name, input, output) in new[]
+        List<(string Name, string Input, string Output)> expected = [("reserve", "order-1", "receipt/a")];
+        if (depth > 0)
         {
-            ("reserve", "order-1", "receipt/a"),
+            expected.Add(("reserve", "order-1", "receipt/provisional"));
+            if (depth == 2)
+            {
+                // A completed grandchild now belongs to the child, not the root.
+                expected.Add(("reserve", "order-1", "receipt/add-on"));
+                expected.Add(("release", "receipt/add-on", "released/add-on"));
+            }
+            expected.Add(("release", "receipt/provisional", "released/provisional"));
+        }
+        expected.AddRange([
             ("reserve", "order-1", "receipt/b"),
             ("book", "order-1", "refused"),
             ("release", "receipt/b", "released/b"),
             ("release", "receipt/a", "released/a")
-        })
+        ]);
+        foreach (var (name, input, output) in expected)
         {
             var explain = ProcessExecutionExplainProjector.Project(compiled, decision);
             Assert.True(explain.IsSuccessful);
@@ -391,9 +429,16 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
     }
 
     [DurableTaskSchedulerFact]
-    public async Task SchedulerEmulator_CompensationScopeRecoversLostReversalBeforeReleasingInventory()
+    public Task SchedulerEmulator_CompensationScopeRecoversLostReversalBeforeReleasingInventory() =>
+        RunShippingRecovery(replacePayment: false, "reserve authorize book revoke release", 1);
+
+    [DurableTaskSchedulerFact]
+    public Task SchedulerEmulator_NestedCompensationScopeReconcilesBeforeReplacingPayment() =>
+        RunShippingRecovery(replacePayment: true, "reserve authorize revoke authorize book revoke release", 2);
+
+    static async Task RunShippingRecovery(bool replacePayment, string sequence, int lookups)
     {
-        var (plan, bindings) = ShippingPlan();
+        var (plan, bindings) = ShippingPlan(replacePayment);
         var adapter = new ShippingProvider(plan, true);
         var catalog = new DurableTaskSequentialProcessPlanCatalog([Physical(plan)],
             plan.Definition.Nodes.OfType<RequestProcessNode>().Select(node => node.Contract).Distinct().Select(contract =>
@@ -409,8 +454,8 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         var completed = await client.WaitForInstanceCompletionAsync(scheduled.InstanceId,
             getInputsAndOutputs: true, timeout.Token);
         await worker.StopAsync(timeout.Token);
-        Assert.Equal(["reserve", "authorize", "book", "revoke", "release"], adapter.Calls);
-        Assert.Equal(1, adapter.Lookups);
+        Assert.Equal(sequence, string.Join(" ", adapter.Calls));
+        Assert.Equal(lookups, adapter.Lookups);
         Assert.Equal(OrchestrationRuntimeStatus.Failed, completed.RuntimeStatus);
         Assert.Contains(nameof(DurableTaskProcessFailedException), completed.FailureDetails?.ErrorType);
     }
@@ -512,5 +557,57 @@ internal sealed partial class BookingProcess(
         if (order == "label-failed")
             return process.Fail("label failed");
         return "shipped";
+    }
+}
+
+[Process("shipping/replace-payment", revision: "1")]
+internal sealed partial class ReplacePaymentProcess(
+    DurableRequestBindingCatalog bindings,
+    RequestProtocol<string, Decisions> reserve,
+    RequestProtocol<string, Decisions> release,
+    RequestProtocol<string, Decisions> authorize,
+    RequestProtocol<string, Decisions> revoke,
+    RequestProtocol<string, Decisions> book) : ProcessModel<string, ShippingOutcome>
+{
+    protected override async ProcessTask<ShippingOutcome> Execute(ProcessContext process, string order)
+    {
+        var shipping = process.Scope("shipping", bindings, ShippingOutcome.InterventionRequired).CompensateOnFailure();
+        var stock = await shipping.Effect(reserve, order, release, ShippingOutcome.Rejected);
+
+        var provisional = shipping.Nested("provisional");
+        var initial = await provisional.Effect(authorize, order, revoke, ShippingOutcome.Compensated);
+        await provisional.Compensate();
+
+        var payment = shipping.Nested("replacement");
+        var replacement = await payment.Effect(authorize, order, revoke, ShippingOutcome.Compensated);
+        if (order == "stop")
+            return process.Fail(ShippingOutcome.Compensated);
+        await payment.Complete();
+
+        await shipping.Effect(book, order, onRefused: ShippingOutcome.Compensated);
+        return ShippingOutcome.Completed;
+    }
+}
+
+[Process("shipping/nested-reservations", revision: "1")]
+internal sealed partial class NestedReservationProcess(
+    DurableRequestBindingCatalog bindings,
+    RequestProtocol<string, Decisions> reserve,
+    RequestProtocol<string, Decisions> release,
+    RequestProtocol<string, Decisions> book) : ProcessModel<string, ShippingOutcome>
+{
+    protected override async ProcessTask<ShippingOutcome> Execute(ProcessContext process, string order)
+    {
+        var shipping = process.Scope("shipping", bindings, ShippingOutcome.InterventionRequired);
+        var original = await shipping.Effect(reserve, order, release, ShippingOutcome.Rejected);
+        var bundle = shipping.Nested("bundle");
+        var item = await bundle.Effect(reserve, order, release, ShippingOutcome.Compensated);
+        var extra = bundle.Nested("extra");
+        var addOn = await extra.Effect(reserve, order, release, ShippingOutcome.Compensated);
+        await extra.Complete();
+        await bundle.Compensate();
+        var replacement = await shipping.Effect(reserve, order, release, ShippingOutcome.Compensated);
+        await shipping.Effect(book, order, onRefused: ShippingOutcome.Compensated);
+        return ShippingOutcome.Completed;
     }
 }

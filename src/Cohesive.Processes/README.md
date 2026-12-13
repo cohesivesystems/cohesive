@@ -176,9 +176,9 @@ return ShippingOutcome.Completed;
 | Correction refused | Fails with `InterventionRequired` before releasing earlier dependencies |
 | Ambiguous effect or correction | Waits for reconciliation or escalation before proceeding |
 
-A definitive refusal of a scoped request always unwinds earlier committed effects.
+A definitive refusal of a scoped request unwinds all earlier commitments still owned by the scope and its ancestors.
 `CompensateOnFailure()` extends recovery to authored failures and termination.
-Use `await scope.Compensate()` immediately before a return to request recovery explicitly.
+At the root, use `await scope.Compensate()` immediately before a return to request recovery explicitly.
 An explicit request followed by `return process.Fail(...)` unwinds once.
 The application owns the result type and the outcome names.
 
@@ -196,7 +196,7 @@ graph, independent of how many requests run for one order. Trace the
 `/compensate/` requests and the terminal detail to distinguish compensation from intervention.
 A worker restart resumes the durable attempt. A crash alone does not trigger compensation.
 
-Use one sequential scope in the root body with `ProcessRecoveryPolicy.ContinueAttempt`.
+Use one sequential root scope in the Process body with `ProcessRecoveryPolicy.ContinueAttempt`.
 Register effects on the straight-line path. Branches can request recovery or return early.
 Only confirmed `scope.Effect` receipts participate in compensation. By default the scope runs
 from its declaration to process exit. To continue with independent work, call
@@ -216,10 +216,45 @@ work as a scoped request with its own correction. Reads and durable cuts can sti
 between effects.
 
 An unpaired final effect must lead directly to a successful return or `scope.Complete()`.
-Atomic database scopes, nested or parallel compensation and cancellation triggers are
-outside this model.
+Atomic database scopes, parallel compensation and cancellation triggers are outside this model.
 Corrections are observable operations and provide no global isolation.
 See the [executable shipping fixture](../Cohesive.Tests/ExecutionKernel/ProcessCompensationScopeTests.cs).
+
+### Replace an authorization while keeping inventory reserved
+
+Open a child when a process may need to undo just the most recent group of effects.
+Here the warehouse keeps the stock reservation while the bank reverses the first authorization.
+
+```csharp
+var shipping = process.Scope("shipping", bindings, ShippingOutcome.InterventionRequired)
+    .CompensateOnFailure();
+var stock = await shipping.Effect(reserve, order, release, ShippingOutcome.Rejected);
+
+var provisional = shipping.Nested("provisional");
+var initial = await provisional.Effect(authorize, order, revoke, ShippingOutcome.Compensated);
+await provisional.Compensate();
+
+var payment = shipping.Nested("replacement");
+var replacement = await payment.Effect(authorize, order, revoke, ShippingOutcome.Compensated);
+await payment.Complete();
+
+await shipping.Effect(book, order, onRefused: ShippingOutcome.Compensated);
+return ShippingOutcome.Completed;
+```
+
+- `provisional.Compensate()` reverses only the child's receipts, newest first. The parent
+  resumes after confirmed reversal. A lost response requires reconciliation. A refused
+  reversal stops for intervention before another authorization can start.
+- `payment.Complete()` transfers its receipts to the immediate parent. If booking fails
+  definitively, shipping revokes the replacement and releases inventory. It never revokes
+  the provisional authorization twice.
+- A refusal inside a child unwinds the whole active chain. With `CompensateOnFailure()`,
+  an authored failure inside a child does the same.
+
+Use unique constant child names and open and close children in the straight-line body.
+Only the innermost scope can issue effects. Each child inherits the root bindings, failure
+policy and intervention outcome. Give each child effect a correction and close the child
+before returning success. Only completion of the root ends recovery ownership.
 
 ## Identity and durability
 

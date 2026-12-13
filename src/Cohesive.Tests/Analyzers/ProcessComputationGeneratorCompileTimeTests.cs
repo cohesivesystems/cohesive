@@ -16,6 +16,9 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     const string Register = """var first = await scope.Effect(Call, input, Call, "refused");""";
     const string Finish = """await scope.Effect(Call, input, "refused");""";
     const string CloseScope = "await scope.Complete();";
+    const string OpenChild = """var child = scope.Nested("payment");""";
+    const string ChildEffect = """var receipt = await child.Effect(Call, input, Call, "refused");""";
+    const string CloseChild = "await child.Complete();";
     const string PlainEffect = "var reply = await process.Effect<string>(Outbound, Completed, input);";
 
     static string ScopeSource(string body) => $$"""
@@ -51,6 +54,19 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     [InlineData("var scope = process.Scope(input, Bindings, \"review\");", "stable nonempty name")]
     [InlineData("var scope = process.Scope(\" \", Bindings, \"review\");", "stable nonempty name")]
     [InlineData(OpenScope, "register at least one")]
+    [InlineData(OpenScope + Register + "var child = scope.Nested(\"pay\").CompensateOnFailure();", "inherit the root")]
+    [InlineData(OpenScope + OpenChild + Register, "active child")]
+    [InlineData(OpenScope + OpenChild + CloseScope, "active child")]
+    [InlineData(OpenScope + OpenChild + CloseChild, "must own at least one")]
+    [InlineData(OpenScope + OpenChild + ChildEffect, "before returning")]
+    [InlineData(OpenScope + OpenChild + ChildEffect + CloseChild + CloseChild, "already complete")]
+    [InlineData(OpenScope + OpenChild + ChildEffect + CloseChild + "var next = scope.Nested(\"payment\");", "unique")]
+    [InlineData(OpenScope + "var child = scope.Nested(input);", "constant names")]
+    [InlineData(OpenScope + OpenChild + "await child.Effect(Call, input, input);", "needs a receipt")]
+    [InlineData(OpenScope + "if (input == \"x\") { " + OpenChild + " }", "open a nested scope")]
+    [InlineData(OpenScope + OpenChild + ChildEffect + "if (input == \"x\") { " + CloseChild + " }", "close a nested scope")]
+    [InlineData("var scope = process.Scope(\"one\", Bindings, input);" + OpenChild + ChildEffect,
+        "use CompensateOnFailure", "return process.Fail(input);")]
     [InlineData(OpenScope + CloseScope, "Complete requires a prior")]
     [InlineData(OpenScope + Register + "if (input == \"close\") { " + CloseScope + " }", "complete the scope in the straight-line")]
     [InlineData(OpenScope + Register + CloseScope + CloseScope, "already complete")]

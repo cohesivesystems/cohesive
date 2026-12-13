@@ -13,6 +13,11 @@ public sealed class ProcessCompensationScope<TResult>
     /// <summary>Also unwind when the containing Process explicitly fails. Scoped refusals always unwind.</summary>
     public ProcessCompensationScope<TResult> CompensateOnFailure() => throw ProcessContext.SyntaxOnly();
 
+    /// <summary>Open a sequential child with the same binding catalog, failure policy and
+    /// intervention result. Complete transfers ownership to the parent. Compensate undoes
+    /// just the child before resuming its parent.</summary>
+    public ProcessCompensationScope<TResult> Nested(string name) => throw ProcessContext.SyntaxOnly();
+
     /// <summary>Bind a committed result to its correction. A definitive refusal unwinds earlier commits
     /// before failing with the supplied domain result. Ambiguous effects require reconciliation.</summary>
     public ProcessAwaitable<TReceipt> Effect<TRequest, TForward, TReceipt, TUndo>(
@@ -25,11 +30,12 @@ public sealed class ProcessCompensationScope<TResult>
         TRequest input, TResult onRefused, ExecutionNodeId? id = null) where TForward : notnull =>
         throw ProcessContext.SyntaxOnly();
 
-    /// <summary>End recovery ownership on the successful path. Later failures leave the
-    /// confirmed effects intact. This declaration does not commit a database transaction.</summary>
+    /// <summary>Transfer a child's committed receipts to its parent, or end recovery ownership
+    /// at the root. This declaration does not commit a database transaction.</summary>
     public ProcessTask Complete() => throw ProcessContext.SyntaxOnly();
 
-    /// <summary>Unwind committed effects before the immediately following return or failure.</summary>
+    /// <summary>Reverse a child's commitments and resume the parent. At the root,
+    /// unwind committed effects before the immediately following return or failure.</summary>
     public ProcessTask Compensate() => throw ProcessContext.SyntaxOnly();
 }
 
@@ -116,17 +122,33 @@ public sealed partial class ProcessBuilder<TInput, TResult>
 
         /// <summary>Build a reverse path to this exit preserving its domain result. A refused
         /// correction stops before earlier dependencies are released.</summary>
-        public ExecutionNodeId Recover(ExecutionNodeId exit)
+        public ExecutionNodeId Recover(ExecutionNodeId exit) => Reverse(corrections, exit, exit);
+
+        /// <summary>Detach a child's committed suffix during forward lowering. The reverse
+        /// pass attaches its continuation once the next parent operation is known.</summary>
+        public Func<ExecutionNodeId, ExecutionNodeId> CompensateNested(string name, int count)
         {
-            if (corrections.Count == 0) return exit;
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+            if (count <= 0 || count > corrections.Count)
+                throw new ArgumentOutOfRangeException(nameof(count));
+            var first = corrections.Count - count;
+            var child = corrections.GetRange(first, count);
+            corrections.RemoveRange(first, count);
+            var exit = new ExecutionNodeId($"{scope.Value}/nested/{name}");
+            return next => Reverse(child, exit, next);
+        }
+
+        ExecutionNodeId Reverse(List<Func<ExecutionNodeId, ExecutionNodeId, ExecutionNodeId>> pending,
+            ExecutionNodeId exit, ExecutionNodeId next)
+        {
+            if (pending.Count == 0) return next;
             if (!interventionEmitted)
             {
                 builder.Fail(NodeFor(scope, "intervention"), intervention);
                 interventionEmitted = true;
             }
             // Prepending in source order makes the latest correction run first.
-            var next = exit;
-            foreach (var correct in corrections)
+            foreach (var correct in pending)
                 next = correct(exit, next);
             return next;
         }
