@@ -1,0 +1,5 @@
+name = "cohesive"
+defaultTargets = ["Cohesive"]
+
+[[lean_lib]]
+name = "Cohesive"
