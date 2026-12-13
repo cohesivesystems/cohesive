@@ -12,7 +12,10 @@ namespace Cohesive.Relations.Authoring;
 public readonly record struct RootDependency(string Root, Type Source, string Key);
 
 /// <summary>Successful mapped page and the lookup keys to replace alongside its documents.</summary>
-public sealed record RootedPage<TResult>(IReadOnlyList<TResult> Rows, IReadOnlyCollection<RootDependency> Dependencies);
+public sealed record RootedPage<TResult>(
+    IReadOnlyList<TResult> Rows,
+    IReadOnlyCollection<RootDependency> Dependencies,
+    IReadOnlyCollection<string> RootIds);
 
 /// <summary>Provider bindings for complete, bounded lookups on a single rooted traversal tree.</summary>
 public sealed class RootedPageSources
@@ -36,6 +39,20 @@ public sealed class RootedPageSources
 
 public sealed partial class RootedRelation<TResult>
 {
+    /// <summary>Extracts distinct lookup keys from change images using the same identity and owner
+    /// fields as page admission. Supply both images for moves, only the surviving image for inserts or deletes.</summary>
+    public string[] ChangeKeys<T>(T? before, T? after) where T : class
+    {
+        if (before is null && after is null)
+            throw new ArgumentException("At least one change image is required.");
+        if (!sourceTypes.TryGetValue(typeof(T), out var shape))
+            throw new ArgumentException($"Unknown source type {typeof(T)}.");
+        var root = shape == Plan.InputContract.Sources.Single().Shape;
+        var admission = new RelationQueryInMemorySources(Plan, sourceTypes, 2);
+        return new[] { before, after }.OfType<T>()
+            .Select(row => admission.ChangeKey(shape, root, row)).Distinct(StringComparer.Ordinal).ToArray();
+    }
+
     /// <summary>Hydrates one caller-selected page using the compiled relationships, then evaluates the original relation.
     /// Accepts one root and a distinct CLR type per traversal. A failed read or evaluation never returns a partial page.</summary>
     public async Task<RootedPage<TResult>> ReadPageAsync<TRoot>(
@@ -130,7 +147,7 @@ public sealed partial class RootedRelation<TResult>
         if (!outcome.IsSuccessful)
             throw new InvalidOperationException($"Page evaluation failed: {outcome.Status}. " +
                 string.Join(" ", outcome.Diagnostics.Select(d => d.Message)));
-        return new(Materialize(outcome, cancellationToken), dependencies);
+        return new(Materialize(outcome, cancellationToken), dependencies, identities);
     }
 
     sealed record PageRow(string Id, ObservationValue Value, HashSet<string> Roots);

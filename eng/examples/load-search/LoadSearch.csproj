@@ -7,7 +7,7 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../../src/Cohesive.Relations/Cohesive.Relations.csproj" />
+    <ProjectReference Include="../../../src/adapters/Cohesive.Adapters.Postgres/Cohesive.Adapters.Postgres.csproj" />
     <PackageReference Include="Npgsql" Version="10.0.3" />
     <PackageReference Include="MongoDB.Driver" Version="3.14.1" />
   </ItemGroup>

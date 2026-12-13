@@ -30,6 +30,19 @@ public sealed class RootedPageTests
     }
 
     [Fact]
+    public void ChangeKeysFollowLookupDirectionAndDeduplicateUnchangedOwners()
+    {
+        var routes = Routes();
+        var stop = new Stop("s", "a", "f");
+        Assert.Equal(["a", "b"], routes.ChangeKeys(stop, stop with { LoadId = "b" }));
+        Assert.Equal(["a"], routes.ChangeKeys(stop, stop with { FacilityId = "g" }));
+        Assert.Equal(["f"], routes.ChangeKeys(null, new Facility("f", "New")));
+        Assert.Equal(["a"], routes.ChangeKeys(new Load("a"), null));
+        Assert.Throws<ArgumentException>(() => routes.ChangeKeys<Stop>(null, null));
+        Assert.Throws<ArgumentException>(() => routes.ChangeKeys(null, new Item("x", null)));
+    }
+
+    [Fact]
     public async Task SharedLeavesMissingLeavesAndEmptyOwnersRetainLookupDependencies()
     {
         var sources = new RootedPageSources()

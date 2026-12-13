@@ -47,6 +47,22 @@ public sealed class RelationQueryInMemorySources
     string? rootIdentityField;
     internal GraphShapeId RootShape => GetGraphShape(new(plan.InputContract.Sources.Single(s => s.Role == RelationQuerySourceInputRole.RelationRoot), null));
     internal string DefaultRootIdentity => DefaultIdentityField(new(plan.InputContract.Sources.Single(), null));
+    internal string ChangeKey<T>(QualifiedShapeId shape, bool root, T row) where T : notnull
+    {
+        var input = FindInput(shape, root, nameof(row));
+        var value = RootedInputAdmission<T>.Prepare(GetGraphShape(input))(row).Value;
+        if (input.Traversal is { Input.Direction: RelationshipTraversalDirection.Inverse } edge)
+        {
+            if (!value.TryGetField(edge.Definition.SourceReference, out var owner)
+                || owner.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(owner.String))
+                throw new ArgumentException("An inverse change requires its owner key.", nameof(row));
+            return owner.String;
+        }
+        var field = DefaultIdentityField(input);
+        value.TryGetProperty(field, out var key);
+        return RelationQueryEvaluationBuilder.RequireRootIdentity(key, field);
+    }
+
     internal bool UsesDefaultPlacement => !explicitPlacement;
     internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input];
     internal bool HasScopedChildren(RelationQueryInputId input) => ownerScopedInputs.Contains(input);
