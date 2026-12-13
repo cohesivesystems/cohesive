@@ -20,7 +20,7 @@ namespace Cohesive.Tests.ExecutionKernel;
 [Collection(nameof(DurableTaskSequentialProcessInterpreterTests))]
 public sealed class ProcessCancellationCompensationTests
 {
-    static (CompiledProcessPlan Plan, DurableRequestBindingCatalog Bindings) CancellableShippingPlan(bool outside = false)
+    internal static (CompiledProcessPlan Plan, DurableRequestBindingCatalog Bindings) CancellableShippingPlan(bool outside = false)
     {
         var reserve = Protocol("reserve");
         var release = Protocol("release");
@@ -316,6 +316,25 @@ public sealed class ProcessCancellationCompensationTests
     {
         var (plan, bindings) = CancellableShippingPlan();
         var provider = new CancellableProvider(plan, scenario);
+        var (_, completed, _) = await RunScheduledShipping(plan, bindings, provider,
+            (provider.AuthorizationStarted.Task, provider.Resume));
+        Assert.Equal(expected, string.Join(" ", provider.Calls));
+        Assert.Equal(OrchestrationRuntimeStatus.Completed, completed.RuntimeStatus);
+        var result = Assert.IsType<DurableTaskSequentialProcessResult>(completed.ReadOutputAs<DurableTaskSequentialProcessResult>());
+        Assert.Equal(ProcessActivationDisposition.Cancelled, result.Disposition);
+        Assert.Equal(ProcessControlMode.Cancelled, result.Control.Mode);
+    }
+
+    internal static CancelProcessCommand Withdraw(DurableTaskSequentialProcessStart start,
+        ProcessControlExpectation expectation, DateTimeOffset now) =>
+        new(ProcessControlCommand.CurrentSchemaVersion, ControlContext(start, "cancel-shipping", now),
+            expectation, new("customer.cancel"));
+
+    internal static async Task<(DurableTaskSequentialProcessStart Start, OrchestrationMetadata Completed,
+        ProcessCompensationEvidence Evidence)> RunScheduledShipping(CompiledProcessPlan plan,
+        DurableRequestBindingCatalog bindings, IDurableOperationAdapter provider,
+        (Task Started, TaskCompletionSource Resume)? interrupt)
+    {
         var catalog = new DurableTaskSequentialProcessPlanCatalog([Physical(plan)],
             plan.Definition.Nodes.OfType<RequestProcessNode>().Select(node => node.Contract).Distinct().Select(contract =>
                 bindings.TryResolve(contract, out var binding) ? binding! : throw new InvalidOperationException()),
@@ -327,28 +346,30 @@ public sealed class ProcessCancellationCompensationTests
         var client = worker.Services.GetRequiredService<DurableTaskClient>();
         var start = Start(plan, "order", $"shipping/{Guid.NewGuid():N}");
         var scheduled = await client.ScheduleCohesiveProcessAsync(start, timeout.Token);
-        try
+        if (interrupt is { } gate)
         {
-            await provider.AuthorizationStarted.Task.WaitAsync(timeout.Token);
-            var waiting = await WaitForActiveWait(client, scheduled.InstanceId, ProcessWaitKind.Request, timeout.Token);
-            var cancel = new CancelProcessCommand(ProcessControlCommand.CurrentSchemaVersion,
-                ControlContext(start, "cancel-shipping", DateTimeOffset.UtcNow), Expectation(waiting), new("customer.cancel"));
-            await client.RaiseCohesiveProcessControlAsync(start, cancel, timeout.Token);
-            await WaitForControlStatus(client, scheduled.InstanceId,
-                status => status.ControlMode == ProcessControlMode.Cancelling, timeout.Token);
-        }
-        finally
-        {
-            provider.Resume.TrySetResult();
+            try
+            {
+                await gate.Started.WaitAsync(timeout.Token);
+                var waiting = await WaitForActiveWait(client, scheduled.InstanceId, ProcessWaitKind.Request, timeout.Token);
+                var cancel = Withdraw(start, Expectation(waiting), DateTimeOffset.UtcNow);
+                await client.RaiseCohesiveProcessControlAsync(start, cancel, timeout.Token);
+                await WaitForControlStatus(client, scheduled.InstanceId,
+                    status => status.ControlMode == ProcessControlMode.Cancelling, timeout.Token);
+            }
+            finally
+            {
+                gate.Resume.TrySetResult();
+            }
         }
         var completed = await client.WaitForInstanceCompletionAsync(scheduled.InstanceId,
             getInputsAndOutputs: true, timeout.Token);
+        var repository = new DurableTaskProcessExecutionRepository(client);
+        var retained = await repository.GetCompensationAsync(OperationContext.Create(), scheduled.InstanceId, plan);
         await worker.StopAsync(timeout.Token);
-        Assert.Equal(expected, string.Join(" ", provider.Calls));
-        Assert.Equal(OrchestrationRuntimeStatus.Completed, completed.RuntimeStatus);
-        var result = Assert.IsType<DurableTaskSequentialProcessResult>(completed.ReadOutputAs<DurableTaskSequentialProcessResult>());
-        Assert.Equal(ProcessActivationDisposition.Cancelled, result.Disposition);
-        Assert.Equal(ProcessControlMode.Cancelled, result.Control.Mode);
+        Assert.Equal(ProcessExecutionTraceReadState.Available, retained.State);
+        Assert.NotNull(retained.Evidence);
+        return (start, completed, retained.Evidence);
     }
 
     sealed class CancellableProvider(CompiledProcessPlan plan, Scenario scenario) : IDurableOperationAdapter
