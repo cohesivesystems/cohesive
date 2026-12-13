@@ -155,6 +155,20 @@ describe('canonical Process presentation projection', () => {
     }))
   })
 
+  it('links a correction to the declared request independently of node names', () => {
+    const request = { $node: 'request', contract: { definition: requestContractReference }, payload: expression, outcomes: [] }
+    const result = projectCanonicalProcessDocument(createDocument([
+      { ...request, id: 'a', compensation: { scope: 'booking', trigger: 'None' } },
+      { ...request, id: 'b', compensation: { scope: 'booking', corrects: 'a', trigger: 'Refusal' } },
+    ], 'a'))
+    expect(result.graph?.edges).toContainEqual(expect.objectContaining({
+      kind: 'compensation',
+      role: 'corrects',
+      source: processPresentationElementId('process-node', 'b'),
+      target: processPresentationElementId('process-node', 'a'),
+    }))
+  })
+
   it('shows the cancellation path separately from the normal receipt path', () => {
     const document = createDocument([
       {

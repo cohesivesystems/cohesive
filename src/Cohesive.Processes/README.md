@@ -192,8 +192,8 @@ The generator emits ordinary Process request nodes. Each exit gets a reverse pat
 the receipts available at that point. With N paired effects, the refusal paths alone generate
 N × (N − 1) / 2 corrective requests. A final booking refusal adds N more. The generator warns
 with `COHPC008` above 128 corrective request nodes across all exits. This counts the static
-graph, independent of how many requests run for one order. Trace the
-`/compensate/` requests and the terminal detail to distinguish compensation from intervention.
+graph, independent of how many requests run for one order. Use
+[compensation inspection](#inspect-compensation) to distinguish confirmed recovery from intervention.
 A worker restart resumes the durable attempt. A crash alone does not trigger compensation.
 
 Use one root scope in the Process body with `ProcessRecoveryPolicy.ContinueAttempt`.
@@ -356,6 +356,60 @@ timers and other waits outside it. Nested scopes and `scope.Parallel` groups are
 supported. This excludes arbitrary forks, partitioned work, child invocations and a separate
 `process.OnCancellation` finalizer. The [shipping tests](../Cohesive.Tests/ExecutionKernel/ProcessCancellationCompensationTests.cs)
 exercise cancellation, concurrent replies, reconciliation and restart.
+
+### Inspect compensation
+
+After a booking refusal, an operator needs to know whether payment was revoked
+and whether stock is still reserved. Inspect the exact compiled revision.
+
+```csharp
+var report = plan.InspectCompensation(decision.State);  // Reference interpreter
+var restored = checkpoint.InspectCompensation(plan);   // Native durable store
+var scheduled = result.InspectCompensation(plan);       // Durable Task result
+```
+
+For a retained scheduler execution, use the physical instance ID. A failed root
+orchestration can still have a durable terminal handoff containing all its receipts.
+
+```csharp
+var repository = new DurableTaskProcessExecutionRepository(client);
+var (state, evidence) = await repository.GetCompensationAsync(context, instanceId, plan);
+if (evidence is { HasScopedRequests: true })
+{
+    foreach (var effect in evidence.Effects)
+        Console.WriteLine($"{effect.Forward.Node.Value} {effect.Forward.Status} {effect.Status}");
+}
+```
+
+The scheduler read distinguishes `NotFound`, `InProgress`, `TerminalArtifactUnavailable`
+and `Available`. Only the last supplies evidence. A live reference decision or native
+checkpoint can be inspected between requests. `HasScopedRequests` is false for
+unannotated definitions, including older revisions. An empty effect list alone
+cannot establish that a prior execution did no work.
+
+| Observation | Meaning |
+|---|---|
+| `Forward.Status == Confirmed` | The exact request consumed a successful reply. |
+| `Status == Eligible` | A confirmed receipt has a reachable correction. Dependencies and guards still apply. |
+| `Status == Compensating` | The process has issued a correction and awaits a definitive answer. |
+| `Status == Compensated` | The correction consumed its own confirmation. |
+| `Unresolved` on a request or correction | Evidence remains inconclusive. Consult the durable operation status and reconciliation count. |
+| `RequiresIntervention` | A correction was refused or the supplied ledger records escalation. |
+
+`CorrectionContract` identifies the planned protocol. `Correction` is present only
+after issuance. `Trigger` identifies refusal, authored failure, explicit reversal
+or cancellation at issuance. A later cancellation preserves the original trigger
+of a correction already in flight. `NestedScope` identifies the declaring child
+even after it transfers ownership. Rows are sorted by forward node ID, independent
+of provider reply order.
+
+A shipment can end `Failed` with every confirmed effect compensated. A successful
+replacement can include a reversed provisional payment. Check `Terminal`,
+`Cancellation` and each receipt independently. The report contains identities
+and outcomes only. It omits payloads, payment details and terminal values.
+
+See the [inspection tests](../Cohesive.Tests/ExecutionKernel/ProcessCompensationInspectionTests.cs)
+for the same checkout assertions across all three runtimes.
 
 ### Inspect nested recovery
 

@@ -2,6 +2,7 @@ using Cohesive.Execution;
 using Cohesive.Model.Serialization;
 using Cohesive.Processes.Authoring;
 using Cohesive.Processes.Execution;
+using Cohesive.Processes.IR;
 using Cohesive.Processes.Runtime;
 using static Cohesive.Tests.ExecutionKernel.DurableTaskSequentialProcessInterpreterTests;
 
@@ -112,6 +113,21 @@ public sealed class ParallelReceiptMatrixTests
                     if (--left > 0) Assert.Empty(step.Emissions);
                 }
             }
+            var evidence = plan.InspectCompensation(step.State);
+            var corrected = evidence.Effects.Where(e => e.Correction != null).ToArray();
+            Assert.Equal(refuseUndo != "", evidence.RequiresIntervention);
+            Assert.Equal(corrections.Count + (released ? 1 : 0), corrected.Length);
+            Assert.All(corrected, effect =>
+            {
+                Assert.Equal(ProcessReceiptStatus.Confirmed, effect.Forward.Status);
+                // The first correction in a partial sweep can still be pending
+                // when cancellation changes the trigger for the remaining suffix.
+                var forward = effect.Forward.Contract.Definition.DefinitionId.Value;
+                var original = cancelAt == null || cancelAt == "undo" && forward != "reserve" &&
+                    (expected.Length == 3 || forward == expected[0]);
+                Assert.Equal(original ? ProcessCompensationTrigger.Refusal : ProcessCompensationTrigger.Cancellation,
+                    effect.Trigger);
+            });
             var cancelled = cancelAt != null && refuseUndo == "";
             Assert.Equal(cancelled ? ExecutionTerminalOutcomeKind.Cancelled : ExecutionTerminalOutcomeKind.Failed,
                 step.State.Terminal.Kind);

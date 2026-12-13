@@ -226,6 +226,26 @@ dependencies until the relevant acknowledgements arrive. The group participates 
 one registration in the enclosing scope. For graph-size diagnostics its width equals
 the number of branches, including in a child scope transferred to a parent.
 
+Scoped request nodes carry `ProcessCompensationSite`. Forward sites retain root
+and declaring child identities. Each corrective site points to one forward node.
+Validation checks that the corrective payload actually reads that node's result
+binding and that all exits agree on the correction contract. Compilation retains
+the validated successors and correction protocols only for annotated plans.
+Inspection walks successors from live tokens to establish structural eligibility
+across ordinary waits. It never evaluates a guard or dispatches work.
+
+The inspector joins an emitted wait to the consumed reply via the wait registration,
+request emission, winning input and outcome branch. A shared partial sweep may start
+on refusal and continue after cancellation. `IssuedDuringCancellation` records that
+distinction at issuance, including across a restart. It defaults to false and is
+omitted in that case. The optional durable operation ledger adds resolution evidence
+without replacing the winning reply as the authority for commitment.
+
+Compensation metadata participates in the definition fingerprint. Give changed
+definitions a new revision and retain the original plan for existing attempts.
+Unannotated requests omit the optional site. Inspection never guesses associations
+from generated IDs, contract names, payloads or timestamps.
+
 For a scope whose effects have typed corrections, use
 [`CompensateOnCancellation`](README.md#cancel-a-shipment-with-confirmed-receipts).
 Each request outcome declares a normal continuation and an optional `onCancellation`

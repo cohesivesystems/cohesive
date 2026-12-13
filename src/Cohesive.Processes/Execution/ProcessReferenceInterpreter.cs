@@ -2949,7 +2949,11 @@ public static partial class ProcessReferenceInterpreter
                 activation.ObservedAtUtc,
                 timers,
                 active: true,
-                obligationEmission: obligationEmission);
+                obligationEmission: obligationEmission)
+            {
+                IssuedDuringCancellation = cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                    && plan.GetNode(node) is RequestProcessNode { Compensation.Corrects: not null }
+            };
             waits.Add(wait);
             ReplaceToken(token with
             {

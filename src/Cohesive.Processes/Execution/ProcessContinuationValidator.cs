@@ -714,6 +714,12 @@ public static class ProcessContinuationValidator
                 return;
             }
 
+            if (wait.IssuedDuringCancellation && (state.CancellationFinalization == null
+                || node is not RequestProcessNode { Compensation.Corrects: not null }))
+                Error(ProcessContinuationDiagnosticCodes.WaitShapeMismatch,
+                    "A correction issued during cancellation requires the retained intent and a scoped correction.",
+                    Child(location, "issuedDuringCancellation"), subject: wait.RegistrationId.Value);
+
             var kindMatches = (wait.Kind, node) switch
             {
                 (ProcessWaitKind.AwaitMatch, AwaitMatchProcessNode) => true,
