@@ -6,7 +6,7 @@ using static Cohesive.Processes.Authoring.ProcessAuthoringIdentities;
 namespace Cohesive.Processes.Authoring;
 
 /// <summary>Syntax-only recovery scope inside a generated Process. Each effect owns its committed receipt.</summary>
-public sealed class ProcessCompensationScope<TResult>
+public sealed partial class ProcessCompensationScope<TResult>
 {
     internal ProcessCompensationScope() { }
 
@@ -62,7 +62,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
 
     /// <summary>Build-time lowering only. No registrations or callbacks survive in the Process document.</summary>
     [EditorBrowsable(EditorBrowsableState.Never)]
-    public sealed class CompensationPlan
+    public sealed partial class CompensationPlan
     {
         readonly ProcessBuilder<TInput, TResult> builder;
         readonly ExecutionNodeId scope;
@@ -221,9 +221,10 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         readonly record struct Routes(ExecutionNodeId Committed, ExecutionNodeId Refused, ProcessOutputBinding? Receipt = null);
 
         void Emit<T, TOutcomes>(ExecutionNodeId id, RequestProtocol<T, TOutcomes> protocol,
-            ProcessValue<T> input, Routes normal, Routes? cancellation = null) where TOutcomes : notnull
+            ProcessValue<T> input, Routes normal, Routes? cancellation = null, ProcessOutputBinding? settled = null)
+            where TOutcomes : notnull
         {
-            builder.Request(id, protocol.Request, input, [.. protocol.TerminalOutcomes.Select(outcome =>
+            builder.BuildRequest(id, protocol.Request, input, [.. protocol.TerminalOutcomes.Select(outcome =>
             {
                 var branch = NodeForRequestOutcome(id, outcome.Id);
                 var committed = outcome.Definition is RequestResultDefinition;
@@ -232,7 +233,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
                         committed ? routes.Receipt : null);
                 return builder.BuildRequestOutcome(branch, outcome.Id, Route(normal, "next"),
                     onCancellation: cancellation is { } recovery ? Route(recovery, "cancel") : null);
-            })]);
+            })], settled);
         }
     }
 }

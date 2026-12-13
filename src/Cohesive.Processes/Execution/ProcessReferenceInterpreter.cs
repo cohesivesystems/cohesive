@@ -1333,6 +1333,18 @@ public static partial class ProcessReferenceInterpreter
                 var continuation = cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
                     ? branch.OnCancellation ?? throw new InvalidOperationException("Missing cancellation route.")
                     : branch.Continuation;
+                if (node is RequestProcessNode { SettledResult: { } settled })
+                {
+                    // Only an admitted terminal reply can settle this binding. An ambiguous
+                    // call remains outstanding and cannot reach the join as a refusal.
+                    var value = reply.Outcome switch
+                    {
+                        RequestResultOutcome { Value.Value: { } receipt } => PortableValue.Concrete(settled.Contract, receipt),
+                        RequestFailureOutcome => PortableValue.Null(settled.Contract),
+                        _ => throw new InvalidOperationException("A settled request needs a concrete receipt or definitive refusal.")
+                    };
+                    token = Bind(token, settled, value);
+                }
                 Resume(token, continuation, reply.Outcome.Value);
                 DispositionOtherRequestResults(
                     token.Id,

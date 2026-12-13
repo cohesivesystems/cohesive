@@ -2653,6 +2653,7 @@ public static class ProcessContinuationValidator
                         Add(contracts, relation.Continuation.Output);
                         break;
                     case RequestProcessNode request:
+                        Add(contracts, request.SettledResult);
                         foreach (var outcome in request.Outcomes)
                         {
                             Add(contracts, outcome.Continuation.Output);

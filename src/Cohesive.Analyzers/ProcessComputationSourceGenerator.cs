@@ -1103,6 +1103,30 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 Strip(operation.Operation) is IInvocationOperation scoped && ScopeReceiver(scoped) is { } region)
             {
                 if (!RequireActive(region, statement)) return false;
+                if (scoped.TargetMethod.Name == "Parallel")
+                {
+                    if (!structuralPath.IsEmpty)
+                        return StatementFailure(statement, "declare parallel effects in the straight-line Process body");
+                    var members = CollectionArguments(scoped, "branches");
+                    if (members.Length < 2)
+                        return StatementFailure(statement, "parallel effects require at least two inline branches");
+                    var branches = ImmutableArray.CreateBuilder<IInvocationOperation>();
+                    var names = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var member in members)
+                    {
+                        if (Strip(member) is not IInvocationOperation { TargetMethod.Name: "Branch" } branch ||
+                            ScopeReceiver(branch) != region)
+                            return StatementFailure(statement, "use inline Branch declarations from the active scope");
+                        if (Argument(branch, "name")?.Value.ConstantValue is not { HasValue: true, Value: string name }
+                            || string.IsNullOrWhiteSpace(name) || name.Trim() != name || name.Contains("/") || !names.Add(name))
+                            return StatementFailure(statement, "parallel branch names must be unique, constant, nonempty path segments");
+                        branches.Add(branch);
+                    }
+                    region.HasEffects = true;
+                    flow = new ParallelEffectsFlow(NextIdentity("parallel", structuralPath), scoped, branches.ToImmutable(),
+                        SourceLocation(statement), statement);
+                    return true;
+                }
                 if (region.Parent is { } parent)
                 {
                     if (scoped.TargetMethod.Name is not ("Complete" or "Compensate"))
@@ -3574,6 +3598,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                         {
                             AwaitFlow awaited => Argument(awaited.Invocation, "id"),
                             FinalEffectFlow final => Argument(final.Invocation, "id"),
+                            ParallelEffectsFlow group => Argument(group.Invocation, "id"),
                             ForkJoinFlow forkJoin => Argument(forkJoin.Invocation, "id"),
                             ActionFlow action => Argument(action.Invocation, "id"),
                             RequestFlow request => Argument(request.Invocation, "id"),
@@ -3939,7 +3964,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             }
             builderStatements.Add($"var __scope = __builder.CompensationScope({Literal(region.Name)}, {bindings}, {intervention}{cancelArgument});");
 
-            var graph = new Cohesive.Processes.Authoring.CompensationGraph<AwaitFlow>(scope.Cancelled != null);
+            var graph = new Cohesive.Processes.Authoring.CompensationGraph<FlowStatement>(scope.Cancelled != null);
             bool hadEffect = false;
             foreach (var step in block.Descendants().SkipWhile(item => !ReferenceEquals(item, scope)).Skip(1))
             {
@@ -3991,6 +4016,14 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                     case ActionFlow { Kind: ActionKind.Transition or ActionKind.EmitEvent or ActionKind.SendSignal or ActionKind.Reply }:
                         return StatementFailure(step.Syntax,
                             "the scope cannot compensate transitions, events, signals or replies. Move this operation outside the scope or use a scoped request with a correction");
+                    case ParallelEffectsFlow group:
+                        if (scope.Cancelled != null)
+                            return StatementFailure(group.Syntax, "parallel effects cannot use CompensateOnCancellation");
+                        if (!TryPrepareParallel(group)) return false;
+                        graph.Recover();
+                        graph.RegisterParallel(group, group.Branches.Length);
+                        hadEffect = true;
+                        break;
                     case AwaitFlow { Kind: AwaitKind.Compensable } effect:
                         if (!TryPrepareEffect(effect, effect.Invocation, effect.OutputVariable)) return false;
                         // A refusal unwinds only the prefix already committed at this step.
@@ -4021,6 +4054,26 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
 
         string TerminalEntry(FlowIdentity identity) =>
             recoveringExits.Contains(identity) ? identity.Variable + "_unwind" : identity.Variable;
+
+        bool TryPrepareParallel(ParallelEffectsFlow group)
+        {
+            if (!TryEmitValue(Argument(group.Invocation, "onRefused")!.Value, resultType, group.Source, out var refused))
+                return false;
+            var branches = new List<string>();
+            foreach (var branch in group.Branches)
+            {
+                var name = (string)Argument(branch, "name")!.Value.ConstantValue.Value!;
+                var input = Argument(branch, "input")!;
+                if (!TryEmitExactArgument(Argument(branch, "protocol")!, group.Syntax, out var protocol)
+                    || !TryEmitValue(input.Value, input.Parameter!.Type, group.Source, out var payload)
+                    || !TryEmitExactArgument(Argument(branch, "compensate")!, group.Syntax, out var undo))
+                    return false;
+                branches.Add($"__scope.Branch({Literal(name)}, {protocol}, {payload}, {undo})");
+            }
+            var id = group.Identity.Variable;
+            builderStatements.Add($"var {id}_effect = __scope.Parallel({id}, [{string.Join(", ", branches)}], {refused});");
+            return true;
+        }
 
         bool TryPrepareEffect(FlowStatement step, IInvocationOperation invocation, string? receipt)
         {
@@ -4058,10 +4111,10 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                             entry = end.Identity.Variable + "_entry";
                         }
                         break;
-                    case FinalEffectFlow final:
-                        if (entry is null) return StatementFailure(final.Syntax, "a final effect requires a return");
-                        builderStatements.Add($"{final.Identity.Variable}_effect({entry});");
-                        entry = final.Identity.Variable;
+                    case ParallelEffectsFlow or FinalEffectFlow:
+                        if (entry is null) return StatementFailure(statement.Syntax, "a scope effect requires a continuation");
+                        builderStatements.Add($"{statement.Identity.Variable}_effect({entry});");
+                        entry = statement.Identity.Variable;
                         break;
                     case ReturnFlow returned:
                         if (!TryEmitValue(returned.Result, resultType, returned.Source, out var returnedValue))
@@ -6758,6 +6811,10 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         : FlowStatement(Identity, Source, Syntax);
 
     sealed record UnwindFlow(FlowIdentity Identity, SourceReference Source, SyntaxNode Syntax)
+        : FlowStatement(Identity, Source, Syntax);
+
+    sealed record ParallelEffectsFlow(FlowIdentity Identity, IInvocationOperation Invocation,
+        ImmutableArray<IInvocationOperation> Branches, SourceReference Source, SyntaxNode Syntax)
         : FlowStatement(Identity, Source, Syntax);
 
     sealed record FinalEffectFlow(FlowIdentity Identity, IInvocationOperation Invocation, SourceReference Source,

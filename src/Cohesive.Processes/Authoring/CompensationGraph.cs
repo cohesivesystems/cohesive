@@ -5,15 +5,16 @@ namespace Cohesive.Processes.Authoring;
 internal sealed class CompensationGraph<T>(bool cancellable) where T : class
 {
     readonly List<T> corrections = new();
-    readonly Stack<(string Name, int Start)> nested = new();
+    readonly Stack<(string Name, int Start, int Width)> nested = new();
     Action? pendingPrefix;
+    int width;
 
     internal long RequestCount { get; private set; }
     internal bool IsEmpty => corrections.Count == 0;
 
     internal IReadOnlyList<T> Recover()
     {
-        RequestCount += corrections.Count;
+        RequestCount += width;
         return corrections;
     }
 
@@ -35,6 +36,7 @@ internal sealed class CompensationGraph<T>(bool cancellable) where T : class
 
     internal void Register(T correction, Action? emitPrefix = null)
     {
+        width++;
         corrections.Add(correction);
         if (cancellable)
             pendingPrefix = emitPrefix ?? CountOnly;
@@ -42,28 +44,40 @@ internal sealed class CompensationGraph<T>(bool cancellable) where T : class
 
     static void CountOnly() { }
 
-    internal void BeginNested(string name) => nested.Push((name, corrections.Count));
+    // A partial group may need one conditional correction per member. A fully
+    // committed group owns that same width on each later recovery path.
+    internal void RegisterParallel(T group, int branches)
+    {
+        if (cancellable) throw new InvalidOperationException("Parallel effects do not support receipt cancellation.");
+        RequestCount += branches;
+        width += branches;
+        corrections.Add(group);
+    }
+
+    internal void BeginNested(string name) => nested.Push((name, corrections.Count, width));
 
     internal void CompleteNested(string name) => CloseNested(name);
 
     internal IReadOnlyList<T> CompensateNested(string name)
     {
-        int first = CloseNested(name);
+        var (first, priorWidth) = CloseNested(name);
         int count = corrections.Count - first;
         var child = corrections.GetRange(first, count);
         corrections.RemoveRange(first, count);
         // The first child effect already materialized its parent's prefix.
         pendingPrefix = null;
-        RequestCount += count;
+        RequestCount += width - priorWidth;
+        width = priorWidth;
         return child;
     }
 
-    int CloseNested(string name)
+    (int Start, int Width) CloseNested(string name)
     {
         if (nested.Count == 0 || nested.Peek().Name != name)
             throw new InvalidOperationException($"Cannot close inactive compensation scope '{name}'.");
         if (nested.Peek().Start == corrections.Count)
             throw new InvalidOperationException($"Compensation scope '{name}' owns no receipts.");
-        return nested.Pop().Start;
+        var closed = nested.Pop();
+        return (closed.Start, closed.Width);
     }
 }

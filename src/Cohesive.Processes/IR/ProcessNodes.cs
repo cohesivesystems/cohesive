@@ -198,16 +198,19 @@ public sealed record RequestProcessNode : ProcessNode
     /// <param name="contract">Exact typed Request contract.</param>
     /// <param name="payload">Portable typed Request payload expression.</param>
     /// <param name="outcomes">Set-like terminal outcome branches keyed by Request-owned outcome identity.</param>
+    /// <param name="settledResult">Optional nullable binding populated on every outcome with the single result or null on refusal.</param>
     [JsonConstructor]
     public RequestProcessNode(
         ExecutionNodeId id,
         RequestContractReference contract,
         Expr payload,
-        ImmutableArray<ProcessRequestOutcomeBranch> outcomes)
+        ImmutableArray<ProcessRequestOutcomeBranch> outcomes,
+        ProcessOutputBinding? settledResult = null)
         : base(id)
     {
         Contract = contract;
         Payload = payload;
+        SettledResult = settledResult;
         Outcomes = ProcessRequestSemantics.NormalizeOutcomes(outcomes);
     }
 
@@ -216,6 +219,17 @@ public sealed record RequestProcessNode : ProcessNode
 
     /// <summary>Portable typed Request payload expression.</summary>
     public Expr Payload { get; }
+
+    /// <summary>Single concrete result or explicit null on definitive refusal, available after an all-join.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProcessOutputBinding? SettledResult { get; }
+
+    internal static ValueContract SettlementContract(ValueContract result)
+    {
+        if (result.Nullability != FieldNullability.NonNullable || result.Presence != FieldPresence.Required)
+            throw new ArgumentException("A settled request needs a required, non-null result so refusal is unambiguous.");
+        return new(result.Type, result.Shape, result.Cardinality, result.Presence, FieldNullability.Nullable, result.Constraints);
+    }
 
     /// <summary>Terminal outcome branches in deterministic Request outcome-identity order.</summary>
     public ImmutableArray<ProcessRequestOutcomeBranch> Outcomes { get; }
@@ -229,6 +243,7 @@ public sealed record RequestProcessNode : ProcessNode
         && Id == other.Id
         && Contract == other.Contract
         && Payload == other.Payload
+        && SettledResult == other.SettledResult
         && Outcomes.SequenceEqual(other.Outcomes);
 
     /// <summary>Returns a structural hash code for complete Request semantics.</summary>
@@ -239,6 +254,7 @@ public sealed record RequestProcessNode : ProcessNode
         hash.Add(Id);
         hash.Add(Contract);
         hash.Add(Payload);
+        hash.Add(SettledResult);
         foreach (var outcome in Outcomes)
             hash.Add(outcome);
         return hash.ToHashCode();

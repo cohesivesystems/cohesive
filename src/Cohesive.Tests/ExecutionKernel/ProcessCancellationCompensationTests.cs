@@ -116,7 +116,7 @@ public sealed class ProcessCancellationCompensationTests
                 cancellation: new(state.Continuation.ProcessAttemptId, new("customer.cancel"), new(command))),
             RejectingHost.Instance);
 
-    static ProcessActivationInput Reply(CompiledProcessPlan plan, DurableRequestBindingCatalog bindings,
+    internal static ProcessActivationInput Reply(CompiledProcessPlan plan, DurableRequestBindingCatalog bindings,
         RequestEnvelope request, RequestTerminalOutcome outcome, int index)
     {
         Assert.True(bindings.TryResolve(request.Contract, out var binding));

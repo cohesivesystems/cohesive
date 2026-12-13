@@ -159,6 +159,7 @@ public sealed class ProcessInterpreterRealizationTests
         {
             RequestPlan(out _),
             RequestPlan(out _, cancellable: true),
+            ParallelCompensationTests.Shipping().Plan,
             ForkPlan(),
             DurableReadPlan(),
             Compile(
@@ -202,6 +203,24 @@ public sealed class ProcessInterpreterRealizationTests
             report.Decisions.Select(static decision => decision.Requirement));
         Assert.All(report.Decisions, static decision =>
             Assert.Equal(CapabilityRealizationKind.Native, decision.Realization));
+    }
+
+    [Fact]
+    public void SettledResultRequiresAnExplicitTargetGuarantee()
+    {
+        var key = ProcessInterpreterGuarantees.SettledRequestResult;
+        var ordinary = ProcessInterpreterRequirementCollector.Collect(RequestPlan(out _));
+        Assert.DoesNotContain(ordinary.Requirements, r => r.Key == key);
+        var (plan, _) = ParallelCompensationTests.Shipping();
+        var inventory = ProcessInterpreterRequirementCollector.Collect(plan);
+        var profile = Profile(inventory, requirement => requirement.Key == key ? null : Native(requirement.Key));
+        var report = ProcessInterpreterRealizationCompiler.Compile(plan, profile);
+        Assert.Equal(ProcessInterpreterRealizationStatus.NotRealizable, report.Status);
+        var missing = Assert.Single(report.Diagnostics, d => d.Requirement == key);
+        Assert.Equal(ProcessInterpreterRealizationDiagnosticCodes.RequirementMissing, missing.Code);
+        var expected = plan.Definition.Nodes.OfType<RequestProcessNode>().Where(r => r.SettledResult != null)
+            .Select(r => r.Id.Value).Order(StringComparer.Ordinal);
+        Assert.Equal(expected, missing.Nodes.Select(node => node.Value).Order(StringComparer.Ordinal));
     }
 
     [Fact]
