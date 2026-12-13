@@ -79,6 +79,11 @@ inductive Expr (l r : Shape) : Contract → Type where
   | right : Path r k → Expr l r k
   | eq : Expr l r (.scalar k) → Expr l r (.scalar k) → Expr l r flag
   | add : Expr l r integer → Expr l r integer → Expr l r integer
+  | le : Expr l r integer → Expr l r integer → Expr l r flag
+  | snapshot : Expr l r (.object l)
+  | get : Path s k → Expr l r (.object s) → Expr l r k
+  | put : Path s k → Expr l r k → Expr l r (.object s) → Expr l r (.object s)
+  | choose : Expr l r flag → Expr l r flag → Expr l r flag → Expr l r flag
   | both : Expr l r flag → Expr l r flag → Expr l r flag
 
 def Scalar.equal : (k : Scalar) → k.Val → k.Val → Bool
@@ -92,6 +97,11 @@ def Expr.eval (x : Record l) (y : Record r) : Expr l r k → Value k
   | .right f => f.read y
   | .eq a b => Scalar.equal _ (a.eval x y) (b.eval x y)
   | .add a b => (a.eval x y : Int) + b.eval x y
+  | .le a b => decide ((a.eval x y : Int) ≤ b.eval x y)
+  | .snapshot => x
+  | .get p a => p.read (a.eval x y)
+  | .put p v a => p.write (v.eval x y) (a.eval x y)
+  | .choose p a b => if p.eval x y then a.eval x y else b.eval x y
   | .both a b => (a.eval x y : Bool) && b.eval x y
 
 end Cohesive

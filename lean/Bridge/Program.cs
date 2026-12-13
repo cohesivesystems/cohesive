@@ -9,6 +9,12 @@ using Cohesive.Transitions.Execution;
 using Cohesive.Transitions.IR;
 
 // The compiler owns the reference and wire payload. Lean owns the derived condition.
+var useSmt = args switch
+{
+    [] => false,
+    ["--smt"] => true,
+    _ => throw new ArgumentException("Usage: Bridge [--smt]")
+};
 var entity = ObjectEntityDefinition.For<Driver>(new("driver"));
 var policy = new ActivationPolicy(nameof(Driver.Active), nameof(Driver.RemainingBlockers));
 var samples = (from active in new[] { false, true }
@@ -58,17 +64,40 @@ async Task<(List<Driver> Violations, Expression<Func<Driver, bool, bool>> Derive
     var rows = result["samples"]!.AsArray();
     if (rows.Count != samples.Length)
         throw new InvalidOperationException("Wrong result count.");
-    var violations = new List<Driver>();
-    for (var i = 0; i < samples.Length; i++)
+    var inputs = samples;
+    if (useSmt)
     {
-        var d = samples[i];
+        var report = result["smt"]!;
+        var status = report["status"]!.GetValue<string>();
+        if (status != (revision == "1" ? "sat" : "unsat"))
+            throw new InvalidOperationException($"Unexpected solver result {report}.");
+        Console.WriteLine($"Revision {revision} SMT {report.ToJsonString()}");
+        if (status == "sat")
+        {
+            var witness = report["before"]!.Deserialize<Driver>()!;
+            inputs = [.. samples, witness];
+        }
+    }
+    var violations = new List<Driver>();
+    for (var i = 0; i < inputs.Length; i++)
+    {
+        var d = inputs[i];
         var decision = TransitionReferenceInterpreter.DecideFullState(plan, new($"check-{i}"),
             PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromBool(true)),
             PortableValue.Concrete(plan.Definition.Observation, ObservationValue.FromObject(d)));
-        var row = rows[i]!;
-        var expected = row["decision"]!;
         var accepted = decision.Kind is TransitionDecisionKind.Applied or TransitionDecisionKind.NoChange;
         var safe = evaluate(d, true);
+        var actualAfter = decision.Kind == TransitionDecisionKind.Applied || (accepted && !decision.Patch.IsEmpty)
+            ? d with { Active = decision.Patch.Single().After.Value!.Value.Bool } : d;
+        if (i == samples.Length)
+        {
+            if (!accepted || d.Active || !actualAfter.Active || actualAfter.RemainingBlockers == 0
+                || actualAfter != result["smt"]!["after"]!.Deserialize<Driver>())
+                throw new InvalidOperationException($"C# failed to reproduce the SMT violation at {d}.");
+            continue;
+        }
+        var row = rows[i]!;
+        var expected = row["decision"]!;
         if (decision.Kind.ToString() != expected["kind"]!.GetValue<string>()
             || decision.Outcome?.Value?.Bool != expected["outcome"]!.GetValue<bool>()
             || safe != row["safe"]!.GetValue<bool>() || safe != (!activate || d.RemainingBlockers == 0)
@@ -77,8 +106,6 @@ async Task<(List<Driver> Violations, Expression<Func<Driver, bool, bool>> Derive
         if (accepted)
         {
             var after = expected["after"]!.Deserialize<Driver>();
-            var actualAfter = decision.Kind == TransitionDecisionKind.NoChange && decision.Patch.IsEmpty
-                ? d : d with { Active = decision.Patch.Single().After.Value!.Value.Bool };
             if (after != actualAfter || after != (d with { Active = activate }))
                 throw new InvalidOperationException($"Patch mismatch at {d}.");
             if (!safe && (!d.Active || d.RemainingBlockers == 0))
@@ -104,13 +131,15 @@ async Task<(List<Driver> Violations, Expression<Func<Driver, bool, bool>> Derive
     return (violations, predicate);
 }
 
-static async Task<JsonNode> Analyze(JsonNode request, string? expectedFailure = null)
+async Task<JsonNode> Analyze(JsonNode request, string? expectedFailure = null)
 {
     var start = new ProcessStartInfo(Path.GetFullPath(".lake/build/bin/cohesive-check"))
     {
         UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true,
         RedirectStandardError = true
     };
+    if (useSmt)
+        start.ArgumentList.Add("--smt");
     using var process = Process.Start(start)!;
     var output = process.StandardOutput.ReadToEndAsync();
     var error = process.StandardError.ReadToEndAsync();

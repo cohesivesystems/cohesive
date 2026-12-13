@@ -1,4 +1,4 @@
-import Cohesive.Wp
+import Cohesive.SMT
 import Cohesive.Json
 
 /-! Narrow transition payload adapter. The C# host owns document validation,
@@ -146,20 +146,50 @@ private def describe : Activation.Condition → String
   | .always => "true"
   | .countEqualsZero => "countEqualsZero"
 
+def Imported.invariant (m : Imported) : Expr m.shape .nil flag :=
+  .choose (.left m.target) (.eq (.left m.count) (.lit 0)) (.lit true)
+
+/-- The compact host condition is an exact specialization of the general WP. -/
+theorem Imported.specialization (m : Imported) (x : Record m.shape) :
+    (m.condition.expr m.count).eval x () = true ↔
+    (m.transition.body.symbolicWp m.invariant).eval x () = true := by
+  rw [m.correct, Body.symbolicWp_exact, Body.wp_exact, Body.wp_exact]
+  simp [Activation.safe, invariant, Expr.eval, Scalar.equal]
+  by_cases h : m.target.read (m.transition.body.run x () x).after = true <;> simp [h]
+
+-- The activation profile has only direct Boolean and Int32 fields.
+private def bounds (root : Shape) : (s : Shape) → (Path s integer → Path root integer) →
+    Expr root .nil flag
+  | .nil, _ => .lit true
+  | .field _ k rest, lift =>
+    let tail := bounds root rest (fun p => lift (.next p))
+    match k with
+    | .scalar .integer =>
+      let n := Expr.left (r := .nil) (lift .here)
+      .both (.both (.le (.lit (-2147483648)) n) (.le n (.lit 2147483647))) tail
+    | _ => tail
+
+def Imported.check (m : Imported) : IO Json := do
+  match ← SMT.check m.transition m.invariant (bounds m.shape m.shape id) with
+  | .unsat => return Json.mkObj [("status", .str "unsat")]
+  | .unknown => return Json.mkObj [("status", .str "unknown")]
+  | .counterexample x _ a => return Json.mkObj [("status", .str "sat"),
+      ("before", encode m.shape x), ("after", encode m.shape a)]
+
 private def sample (model : Imported) (j : Json) : Except String Json := do
   let x ← decode model.shape j
-  let safe := (model.condition.expr model.count).eval x ()
+  let safe := (model.transition.body.symbolicWp model.invariant).eval x ()
   let decision ← match model.transition.decide x () with
     | .error reason => pure (Json.mkObj [("kind", .str "AdmissionRejected"), ("outcome", .bool reason)])
     | .ok a => pure (Json.mkObj [("kind", .str (if model.target.read x == model.target.read a.after then "NoChange" else "Applied")), ("outcome", .bool a.outcome),
         ("after", encode model.shape a.after)])
   return Json.mkObj [("safe", .bool safe), ("decision", decision)]
 
-def analyze (request : Json) : Except String Json := do
+def analyze (request : Json) : Except String (Imported × Json) := do
   let policy ← request.getObjVal? "policy"
   let model ← elaborate (← request.getObjVal? "definition") (← str policy "target") (← str policy "count")
   let results ← (← items request "samples").mapM (sample model)
-  return Json.mkObj [("reference", ← request.getObjVal? "reference"), ("policy", policy),
-    ("condition", .str (describe model.condition)), ("samples", .arr results)]
+  return (model, Json.mkObj [("reference", ← request.getObjVal? "reference"), ("policy", policy),
+    ("condition", .str (describe model.condition)), ("samples", .arr results)])
 
 end Cohesive.Bridge

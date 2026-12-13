@@ -1,0 +1,170 @@
+import Cohesive.Symbolic
+
+namespace Cohesive.SMT
+
+-- Objects are products of scalar terms, with no solver-side object axioms.
+mutual
+  private abbrev Term : Contract → Type
+    | .scalar _ => String
+    | .object s => Fields s
+  private abbrev Fields : Shape → Type
+    | .nil => Unit
+    | .field _ k rest => Term k × Fields rest
+end
+
+private def select : Path s k → Fields s → Term k
+  | .here, r => r.1
+  | .next p, r => select p r.2
+  | .down p q, r => select q (select p r)
+
+private def update : Path s k → Term k → Fields s → Fields s
+  | .here, v, r => (v, r.2)
+  | .next p, v, r => (r.1, update p v r.2)
+  | .down p q, v, r => update p (update q v (select p r)) r
+
+private structure Context where
+  vars : Array (String × Scalar) := #[]
+  strings : Array String := #[]
+
+private abbrev Build := StateM Context
+
+-- Text supports only equality. Intern literals into an infinite integer sort.
+private def literal : (k : Scalar) → k.Val → Build String
+  | .flag, b => pure (toString b)
+  | .integer, n => pure (if n < 0 then s!"(- {n.natAbs})" else toString n)
+  | .text, v => do
+    let ctx ← get
+    let i := ctx.strings.idxOf v
+    if i == ctx.strings.size then set { ctx with strings := ctx.strings.push v }
+    return toString i
+
+mutual
+  private def terms : (k : Contract) → Option (Value k) → Build (Term k)
+    | .object s, v => fields s v
+    | .scalar k, some v => literal k v
+    | .scalar k, none => do
+      let ctx ← get
+      let name := s!"v{ctx.vars.size}"
+      set { ctx with vars := ctx.vars.push (name, k) }
+      return name
+  private def fields : (s : Shape) → Option (Record s) → Build (Fields s)
+    | .nil, _ => pure ()
+    | .field _ k tail, r => do
+      return (← terms k (r.map Prod.fst), ← fields tail (r.map Prod.snd))
+end
+
+private def compile (x : Fields s) (y : Fields c) : Expr s c k → Build (Term k)
+  | .lit v => terms _ (some v)
+  | .left p => pure (select p x)
+  | .right p => pure (select p y)
+  | .snapshot => pure x
+  | .get p a => do return select p (← compile x y a)
+  | .put p v a => do return update p (← compile x y v) (← compile x y a)
+  | .eq a b => do return s!"(= {← compile x y a} {← compile x y b})"
+  | .both a b => do return s!"(and {← compile x y a} {← compile x y b})"
+  | .le a b => do return s!"(<= {← compile x y a} {← compile x y b})"
+  | .add a b => do return s!"(+ {← compile x y a} {← compile x y b})"
+  | .choose p a b => do return s!"(ite {← compile x y p} {← compile x y a} {← compile x y b})"
+
+private def query (formula : Expr s c flag) : Build (Fields s × Fields c × String) := do
+  let x ← fields s none
+  let y ← fields c none
+  let term ← compile x y formula
+  let decls := (← get).vars.toList.map fun (name, k) =>
+    s!"(declare-const {name} {if k == .flag then "Bool" else "Int"})"
+  return (x, y, String.intercalate "\n" (["(set-logic QF_LIA)", "(set-option :timeout 5000)"] ++
+    decls ++ [s!"(assert {term})", "(check-sat)", ""]))
+
+/-- Standalone solver input for inspection or reproduction. -/
+def script (formula : Expr s c flag) : String := ((query formula).run {}).1.2.2
+
+private abbrev Model := Std.HashMap String String
+
+-- Z3 get-value in declaration order, restricted to Boolean and integer atoms.
+private def parse (ctx : Context) (output : String) : Except String Model := do
+  let tokens := ((output.replace "(" " ( ").replace ")" " ) ").splitToList
+    Char.isWhitespace |>.filter (· != "")
+  let "sat" :: "(" :: rest := tokens | throw "expected a satisfiable model"
+  let mut remaining := rest
+  let mut model : Model := {}
+  for (name, _) in ctx.vars do
+    let (key, value, tail) ← match remaining with
+      | "(" :: key :: "(" :: "-" :: n :: ")" :: ")" :: tail => pure (key, "-" ++ n, tail)
+      | "(" :: key :: v :: ")" :: tail => pure (key, v, tail)
+      | _ => throw s!"missing value for {name}"
+    unless key == name do throw s!"expected {name}, got {key}"
+    model := model.insert key value
+    remaining := tail
+  unless remaining == [")"] do throw "unexpected trailing model data"
+  return model
+
+private def requireValue (v : Option α) (reason : String) : Except String α :=
+  match v with
+  | some a => .ok a
+  | none => .error reason
+
+private def decodeScalar (ctx : Context) (atom : String) : (k : Scalar) → Except String k.Val
+  | .flag => match atom with
+    | "true" => .ok true
+    | "false" => .ok false
+    | _ => .error "invalid Boolean"
+  | .integer => requireValue atom.toInt? "invalid integer"
+  | .text => do
+    let i ← requireValue atom.toInt? "invalid text index"
+    if i ≥ 0 then
+      if let some v := ctx.strings[i.toNat]? then return v
+    -- Distinct fresh names longer than any literal cannot alias a literal.
+    let len := ctx.strings.foldl (fun n v => max n v.length) 0
+    return String.ofList (List.replicate (len + 1) 'x') ++ toString i
+
+mutual
+  private def value (ctx : Context) (m : Model) : (k : Contract) → Term k → Except String (Value k)
+    | .object s, v => record ctx m s v
+    | .scalar k, name => do decodeScalar ctx (← requireValue m[name]? "missing assignment") k
+  private def record (ctx : Context) (m : Model) : (s : Shape) → Fields s → Except String (Record s)
+    | .nil, _ => pure ()
+    | .field _ k tail, v => do return (← value ctx m k v.1, ← record ctx m tail v.2)
+end
+
+/-- Solver reports are distinct from a proof of inductiveness. -/
+inductive Result (s c : Shape) where
+  | unsat
+  | unknown
+  | counterexample (before : Record s) (command : Record c) (after : Record s)
+
+/-- Reject spurious assignments by replaying the original transition. -/
+def replay (t : Transition s c e o) (inv domain : Expr s c flag)
+    (x : Record s) (y : Record c) : Except String (Result s c) := do
+  unless domain.eval x y && inv.eval x y do throw "invalid initial assignment"
+  let .ok a := t.decide x y | throw "assignment rejected by admission"
+  if inv.eval a.after y then throw "assignment preserves invariant"
+  return .counterexample x y a.after
+
+private def solve (input : String) : IO String :=
+  IO.FS.withTempFile fun h path => do
+    h.putStr input
+    h.flush
+    let r ← IO.Process.output {cmd := "z3", args := #["-smt2", path.toString]}
+    unless r.exitCode == 0 && r.stderr.isEmpty do
+      throw (IO.userError s!"Z3 failed: {r.stderr}{r.stdout}")
+    return r.stdout.trimAscii.toString
+
+/-- Search for a one-step invariant violation under an optional input assumption.
+Malformed responses and failed replays raise errors, never an unsat result. -/
+def check (t : Transition s c e o) (inv : Expr s c flag)
+    (domain : Expr s c flag := .lit true) : IO (Result s c) := do
+  let ((x, y, input), ctx) := (query (t.violation inv domain)).run {}
+  match ← solve input with
+  | "unsat" => return .unsat
+  | "unknown" => return .unknown
+  | "sat" =>
+    let mut m : Model := {}
+    if !ctx.vars.isEmpty then
+      let names := String.intercalate " " (ctx.vars.toList.map Prod.fst)
+      m ← IO.ofExcept (parse ctx (← solve (input ++ s!"(get-value ({names}))\n")))
+    let before ← IO.ofExcept (record ctx m s x)
+    let cmd ← IO.ofExcept (record ctx m c y)
+    IO.ofExcept (replay t inv domain before cmd)
+  | other => throw (IO.userError s!"unexpected Z3 result: {other}")
+
+end Cohesive.SMT

@@ -64,6 +64,60 @@ The proof concerns typed Lean semantics. The parser, protocol, mapping back
 to C# and runtime comparisons are tested boundaries. This tool neither proves
 the C# interpreter correct nor establishes what a storage provider committed.
 
+## Symbolic weakest preconditions and SMT
+
+[Symbolic.lean](Cohesive/Symbolic.lean) generates an ordinary typed expression
+for any Lean transition body and Boolean postcondition over entity and command.
+Ordered writes build a candidate record. Branches and assignment expressions
+read the original bindings. Only the postcondition reads the final candidate.
+Emit and Return leave the candidate unchanged. Use the propositional
+`Body.wp` for conditions on the event list or return value.
+
+`Body.symbolicWp_exact` proves equivalence to that propositional WP for
+state predicates. `Transition.violation_exact` proves that the generated
+query holds exactly when the input satisfies the domain and invariant, the
+guards admit the command, and the result violates the invariant with that
+same command. This is a one-step inductiveness check. A witness may be
+unreachable from a particular initial state.
+
+With an optional `z3` executable on PATH (tested with 4.13.4), run
+
+```sh
+lake env lean --run TestSMT.lean
+dotnet Bridge/bin/Debug/net10.0/Bridge.dll --smt
+```
+
+For example, increasing a nonpositive attempt can cross a chosen cap.
+
+```lean
+import Cohesive
+open Cohesive Cohesive.Examples
+
+def capped : Expr Run Start flag := .le (.left attempt) (.lit (-1))
+#eval SMT.script (startRun.violation capped)
+#eval show IO Unit from do
+  match ← SMT.check startRun capped with
+  | .counterexample x cmd y =>
+    IO.println s!"{attempt.read x} with expected attempt {cmd.1} becomes {attempt.read y}"
+  | .unsat => IO.println "Z3 reported unsat"
+  | .unknown => IO.println "inconclusive"
+```
+
+[SMT.lean](Cohesive/SMT.lean) flattens nested records into positional
+variables and emits quantifier-free linear integer arithmetic and Booleans.
+Integers are mathematical. Text has equality only, so distinct literals get
+distinct integer IDs and other model IDs decode to fresh strings. Each solver
+query has a five-second timeout. A satisfiable result triggers a model request
+and independent replay through `Transition.decide`. Solver errors, malformed
+models and failed replay raise errors. Unknown remains inconclusive. The Lean
+proofs cover predicate generation. SMT translation and Z3 are trusted for
+unsatisfiability.
+
+The bridge bounds all imported integers to Int32 and replays the witness in
+the C# reference interpreter. The unused command is fixed to true there.
+`Imported.specialization` proves the compact host condition agrees with the
+general symbolic WP. The activation/v1 import restrictions still apply.
+
 ## Hierarchical records
 
 [Shape syntax](Cohesive/ShapeSyntax.lean) expands to ordinary schema values.

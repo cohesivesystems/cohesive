@@ -24,7 +24,7 @@ generated code, provider guarantees and live execution.
 | Stage | Work | Evidence required to advance |
 | --- | --- | --- |
 | Contracts | Exact shape graph references, optionality, collections, numeric ranges, binding scopes, source maps | Round trips, typed resolution and negative tests for unsupported documents |
-| Transition assurance | Generalize the pilot to symbolic store substitution, branch joins, ordered patches, arithmetic failures, emissions and machine movement | Prove reified predicate evaluation equivalent to body WP. Replay solver witnesses in C#. Retain unknown separately from valid |
+| Transition assurance | Extend symbolic state predicates to arithmetic failures, emission and outcome predicates, machine movement and broader C# imports | Extend the existing WP equivalence proof and C# witness replay. Validate SMT lowering and check unsat certificates |
 | Relations and logic | Catalog-indexed queries, bag and ordered observations, positive Datalog, stratified negation | Prove query rewrites under declared multiplicity. Relate finite saturation to least-model semantics. Require completeness for negation |
 | Process execution | Tokens, scoped effects, waits, fork/join, cancellation and durable operations | Compare logical and crash/recovery traces under explicit atomicity, fencing and reconciliation assumptions. Prove progress separately |
 | Coordination | Compose automata, hide internal actions, choose declared information orders | Establish projection and confluence results for the supported processes. Retain counterexample histories and hidden commitments |
