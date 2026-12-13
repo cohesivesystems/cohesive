@@ -41,7 +41,9 @@ internal sealed class PostgresFactoredProjection
         await using var native = source.CreateCommand(Sql);
         var row = new object?[types.Length];
         var columns = new Array[types.Length];
-        var remaining = command.MaximumRows!.Value;
+        var maximumRows = command.MaximumRows
+            ?? throw new InvalidOperationException("Factored projection requires a complete-result row bound.");
+        var remaining = maximumRows;
         await PostgresNpgsqlExecution.ConsumeRowsAsync(native, command, Decode, token, CommandBehavior.Default).ConfigureAwait(false);
 
         ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken ct)
@@ -58,7 +60,7 @@ internal sealed class PostgresFactoredProjection
                     _ => throw new NotSupportedException()
                 };
             var count = columns[children[0]].Length;
-            if (count > remaining) throw new PostgresNpgsqlResultRowLimitExceededException(command.MaximumRows!.Value);
+            if (count > remaining) throw new PostgresNpgsqlResultRowLimitExceededException(maximumRows);
             remaining -= count;
             if (count is < 1 or > Chunk || children.Any(i => columns[i].Length != count))
                 throw new InvalidOperationException("Invalid factored column lengths.");

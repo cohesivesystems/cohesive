@@ -10,6 +10,42 @@ public sealed class PostgresEntitySchemaTests
     public sealed record Parent(string Id, string Partition, string Note);
     public sealed record Child(string Id, string Partition, string ParentId, int Quantity);
 
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Declared_index_requires_the_exact_live_access_path()
+    {
+        await using var db = Npgsql.NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = $"indexed_{Guid.NewGuid():N}";
+        var name = $"ix_{table}";
+        var parent = new DomainModelBuilder().Entity<Parent>("schema/parent");
+        var mapping = PostgresEntityRepositoryMapping.For(parent).Table("public", table)
+            .Identity(x => x.Id, "id").Partition(x => x.Partition, "tenant").Column(x => x.Note, "note").Build();
+        var bindings = PostgresPersistenceBindings.Define(new("db"), b => b.Entity(parent, mapping)
+            .Schema(PostgresSchemaInitialization.CreateIfMissing, schema => schema.Index(parent, x => x.Note, name, x => x.Id)));
+        try
+        {
+            await bindings.PrepareSchemaAsync(db);
+            await bindings.PrepareSchemaAsync(db);
+            foreach (var replacement in new[]
+            {
+                "", "(id) INCLUDE (note)", "(note)", "(note) INCLUDE (tenant)", "(note DESC) INCLUDE (id)",
+                "(note) INCLUDE (id) WHERE note <> ''", "(note text_pattern_ops) INCLUDE (id)"
+            })
+            {
+                await using var drift = db.CreateCommand($"DROP INDEX IF EXISTS public.{name}; " +
+                    (replacement == "" ? "" : $"CREATE INDEX {name} ON public.{table} {replacement}"));
+                await drift.ExecuteNonQueryAsync();
+                var error = await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => bindings.PrepareSchemaAsync(db));
+                Assert.Equal(PostgresSchemaDiagnosticCodes.IndexMismatch, error.Code);
+                Assert.Contains(name, error.Message);
+            }
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP TABLE IF EXISTS public.{table}");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
     [Fact]
     public void Index_uses_mapped_column_and_rejects_duplicate_names_and_unmapped_entities()
     {
@@ -84,7 +120,12 @@ public sealed class PostgresEntitySchemaTests
         try
         {
             await legacy.PrepareSchemaAsync(db);
-            await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => Define(_ => { }).PrepareSchemaAsync(db));
+            var error = await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => Define(_ => { }).PrepareSchemaAsync(db));
+            Assert.Equal(PostgresSchemaDiagnosticCodes.ColumnMismatch, error.Code);
+            Assert.Equal("tenant", error.Column);
+            Assert.Contains("Migrate to C", error.Message);
+            Assert.Contains("schema.Collation", error.Message);
+            Assert.Contains("\"default\"", error.Message);
             await legacy.ProductSchema!.ValidateAsync(db);
         }
         finally

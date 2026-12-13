@@ -168,29 +168,50 @@ internal sealed partial class PostgresNestedProjection<TResult>
         return result;
     }
 
+    // Both projection modes apply the same admission policy before construction.
+    PostgresProjectionRejection? RejectReason(Row first, Row row, out bool hasChild)
+    {
+        hasChild = false;
+        if (first.IsDefault)
+        {
+            if (parentKey.Read(row) is not string id || string.IsNullOrWhiteSpace(id))
+                return PostgresProjectionRejection.InvalidParentIdentity;
+            if (!Valid(parentFields, row)) return PostgresProjectionRejection.InvalidParentField;
+        }
+        else if (!Equals(parentKey.Read(first), parentKey.Read(row)) || !Matches(parentFields, first, row))
+            return PostgresProjectionRejection.ConflictingParent;
+        if (childKey.Read(row) is not { } identity) return null;
+        if (identity is not string text || string.IsNullOrWhiteSpace(text))
+            return PostgresProjectionRejection.InvalidChildIdentity;
+        if (!Valid(childFields, row)) return PostgresProjectionRejection.InvalidChildField;
+        hasChild = true;
+        return null;
+    }
+
+    internal bool TryProject(ImmutableArray<Row> rows, CancellationToken token, out TResult result) =>
+        TryProject(rows, token, out result, out _);
+
     // A false result transfers the exact buffered rows to the canonical assembler.
-    // No user constructor runs before identity, presence, type and conflict checks.
-    internal bool TryProject(ImmutableArray<Row> rows, CancellationToken token, out TResult result)
+    internal bool TryProject(ImmutableArray<Row> rows, CancellationToken token, out TResult result,
+        out PostgresProjectionRejection reason)
     {
         result = default!;
+        reason = default;
         token.ThrowIfCancellationRequested();
         if (rows.IsEmpty) return true;
-        var first = rows[0];
-        if (parentKey.Read(first) is not string id || string.IsNullOrWhiteSpace(id)) return false;
-        foreach (var field in parentFields)
-            if (!field.Accept(field.Slot.Read(first))) return false;
-
+        Row first = default;
         var ordered = new Row[rows.Length];
         var count = 0;
         foreach (var row in rows)
         {
             token.ThrowIfCancellationRequested();
-            if (!id.Equals(parentKey.Read(row)) || !Matches(parentFields, first, row)) return false;
-            if (childKey.Read(row) is not { } key) continue;
-            if (key is not string text || string.IsNullOrWhiteSpace(text)) return false;
-            foreach (var field in childFields)
-                if (!field.Accept(field.Slot.Read(row))) return false;
-            ordered[count++] = row;
+            if (RejectReason(first, row, out var hasChild) is { } failure)
+            {
+                reason = failure;
+                return false;
+            }
+            if (first.IsDefault) first = row;
+            if (hasChild) ordered[count++] = row;
         }
         ordered.AsSpan(0, count).Sort(compare);
         var distinct = 0;
@@ -199,7 +220,11 @@ internal sealed partial class PostgresNestedProjection<TResult>
             var row = ordered[i];
             if (distinct != 0 && compare(ordered[distinct - 1], row) == 0)
             {
-                if (!Matches(childFields, ordered[distinct - 1], row)) return false;
+                if (!Matches(childFields, ordered[distinct - 1], row))
+                {
+                    reason = PostgresProjectionRejection.ConflictingChild;
+                    return false;
+                }
             }
             else ordered[distinct++] = row;
         }

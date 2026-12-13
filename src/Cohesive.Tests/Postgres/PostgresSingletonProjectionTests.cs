@@ -1,5 +1,6 @@
 using Cohesive.Adapters.Postgres;
 using Npgsql;
+using System.Diagnostics.Tracing;
 
 namespace Cohesive.Tests.Postgres;
 
@@ -8,23 +9,44 @@ public sealed class PostgresSingletonProjectionTests
     public sealed record Parent(string Id, string Partition, string Note);
     public sealed record Child(string Id, string Partition, string ParentId, int Quantity);
     public sealed record Line(string Id, int Quantity);
-    public sealed record Detail(string Id, string Note, IReadOnlyList<Line> Lines);
+    public sealed record Detail(string Id, string? Note, IReadOnlyList<Line> Lines);
+    public sealed record SourceRow(string Id, string? Tenant, string ParentId, int Quantity);
+
+    sealed class Decisions : EventListener
+    {
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<string> Reasons = new();
+
+        protected override void OnEventSourceCreated(EventSource source)
+        {
+            if (source.Name == "Cohesive-Postgres-Projection")
+                EnableEvents(source, EventLevel.Informational);
+        }
+
+        protected override void OnEventWritten(EventWrittenEventArgs e)
+        {
+            if (e.EventName == "Declined") Reasons.Enqueue((string)e.Payload![0]!);
+        }
+    }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task Strict_readers_reject_canonical_fallback_without_changing_the_original_reader()
     {
         await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var schema = "strict_" + Guid.NewGuid().ToString("N");
+        // SQL NULL encodes an explicit null. Every source column is present.
+        var definition = ObjectEntityDefinition.For<SourceRow>(new("strict/row"));
+        var child = new DomainEntity<SourceRow>(new EntityDefinition(definition.Name,
+            [.. definition.Fields.Select(field => new FieldDefinition(field.Name, field.Type,
+                presence: FieldPresence.Required, nullability: field.Nullability))]));
         var bindings = PostgresPersistenceBindings.Define(new("strict"), b =>
-            b.ReadTable<Child>("children", table => table.Identity(c => c.Id)
-                .Column(c => c.Partition, column: "tenant").Column(c => c.ParentId,
-                    new(textSemantics: new("C", PostgresRelationQueryTextEqualitySemantics.Ordinal)), column: "parent_id")
-                .Column(c => c.Quantity), schema));
+            b.Entity(child, PostgresEntityRepositoryMapping.For(child).Table(schema, "children")
+                .Identity(c => c.Id, "id").Partition(c => c.ParentId, "parent_id")
+                .Column(c => c.Tenant, "tenant").Column(c => c.Quantity, "quantity").Build()));
         var query = new QueryModelBuilder().WithInput<string>("id").SingleOrDefault<Detail>("details", (q, id, output) =>
         {
-            var rows = q.Source<Child>().Where(c => c.ParentId == id.Value);
+            var rows = q.Source(child).Where(c => c.ParentId == id.Value);
             return output.From(rows).Key(rows, c => c.ParentId, d => d.Id)
-                .Field(d => d.Note, rows, c => c.Partition)
+                .Field(d => d.Note, rows, c => c.Tenant)
                 .Collection(d => d.Lines, rows, c => c.Id, line => line.Id,
                     fields => fields.Field(line => line.Quantity, rows, c => c.Quantity));
         });
@@ -35,8 +57,8 @@ public sealed class PostgresSingletonProjectionTests
         var json = strict.PrepareWebJson();
         await using var setup = source.CreateCommand($"""
             CREATE SCHEMA {schema};
-            CREATE TABLE {schema}.children (id text PRIMARY KEY, tenant text, parent_id text COLLATE "C", quantity integer);
-            INSERT INTO {schema}.children VALUES ('item', 'local', 'ok', 3), (' ', 'local', 'blank', 4);
+            CREATE TABLE {schema}.children (id text, tenant text, parent_id text COLLATE "C", quantity integer NOT NULL, PRIMARY KEY (parent_id, id));
+            INSERT INTO {schema}.children VALUES ('item', 'local', 'ok', 3), (' ', 'local', 'blank', 4), ('valid', NULL, 'nullable', 5);
             """);
         await setup.ExecuteNonQueryAsync();
         try
@@ -45,7 +67,14 @@ public sealed class PostgresSingletonProjectionTests
             Assert.Null(await strict.ReadAsync("missing"));
             Assert.Equal(3, Assert.Single((await buffered.ReadAsync("ok"))!.Lines).Quantity);
             Assert.Equal(1, (await json("ok", default))!.Value.ChildCount);
-            await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => buffered.ReadAsync("blank"));
+            // A null note is legal in the canonical DTO but outside the compiled string decoder.
+            var accepted = await ordinary.ReadAsync("nullable");
+            Assert.Null(accepted!.Note);
+            Assert.Equal(new Line("valid", 5), Assert.Single(accepted.Lines));
+            var declined = await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => strict.ReadAsync("nullable"));
+            Assert.Equal(PostgresProjectionRejection.InvalidParentField, declined.Reason);
+            var invalid = await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => buffered.ReadAsync("blank"));
+            Assert.Equal(PostgresProjectionRejection.InvalidChildIdentity, invalid.Reason);
             await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => strict.ReadAsync("blank"));
             await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => json("blank", default));
             await using var connection = await source.OpenConnectionAsync();
@@ -130,6 +159,10 @@ public sealed class PostgresSingletonProjectionTests
         Assert.Equal(slots, Enumerable.Range(0, plan.ParentSlots.Length).Where(i => plan.ParentSlots[i]));
         Assert.Null(reader.PrepareSingleton(bindings, body, slots, slots.Single(i => i != identity), true));
         var bounded = new PostgresQueryRowsReader(artifact, runtime, 8, 1024);
+        using var events = new Decisions();
+        var store = bindings.Bind(database, "test");
+        _ = store.QueryWithStreamingProjection(query, 8, 1024).PrepareKeyedWebJson();
+        Assert.Contains("KeyedLookupUnavailable", events.Reasons);
         Assert.Null(bounded.PrepareSingleton(bindings, body, slots, identity, true));
         Assert.Null(bounded.PrepareSingleton(bindings, body, slots, identity, false, inferPresence: true));
         if (variant == "key")

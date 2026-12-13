@@ -55,6 +55,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
 
     internal abstract class Accumulator<TOutput>
     {
+        internal PostgresProjectionRejection Rejection { get; private protected set; }
         internal abstract void Add(object?[] values);
         internal abstract bool TryChild(Array[] columns, int index);
         internal abstract bool TryBuffered(Npgsql.NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget);
@@ -118,39 +119,23 @@ internal sealed partial class PostgresNestedProjection<TResult>
                 rejected.Add([.. values]);
                 return;
             }
-            if (first.IsDefault)
+            if (plan.RejectReason(first, row, out var hasChild) is { } reason)
             {
-                if (plan.parentKey.Read(row) is not string id || string.IsNullOrWhiteSpace(id)
-                    || !Valid(plan.parentFields, row))
-                {
-                    Reject(values);
-                    return;
-                }
-                first = [.. values];
-            }
-            else if (!Equals(plan.parentKey.Read(first), plan.parentKey.Read(row))
-                || !Matches(plan.parentFields, first, row))
-            {
-                Reject(values);
+                Reject(reason).Add([.. values]);
                 return;
             }
-            if (plan.childKey.Read(row) is not { } identity) return;
-            if (identity is not string text || string.IsNullOrWhiteSpace(text) || !Valid(plan.childFields, row))
-            {
-                Reject(values);
-                return;
-            }
-            items.Add(child(row));
+            if (first.IsDefault) first = [.. values];
+            if (hasChild) items.Add(child(row));
         }
 
-        // On a late admission failure restore the mapped prefix on demand. Absent
-        // children contribute only the already retained parent. Never replay SQL.
-        void Reject(object?[] values)
+        // Restore admitted rows on demand. No second provider read is needed.
+        ImmutableArray<Row>.Builder Reject(PostgresProjectionRejection reason)
         {
+            Rejection = reason;
             rejected = ImmutableArray.CreateBuilder<Row>();
             if (items.Count == 0 && !first.IsDefault) rejected.Add(first);
             foreach (var item in items) rejected.Add(Restore(item));
-            rejected.Add([.. values]);
+            return rejected;
         }
 
         Row Restore(T item)
@@ -178,6 +163,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
                         result = ordered(first, items, order);
                         return true;
                     }
+                    PostgresProjectionEvents.Log.Declined("CompactOrderUnavailable");
                 }
                 finally
                 {
@@ -193,7 +179,10 @@ internal sealed partial class PostgresNestedProjection<TResult>
                 if (written != 0 && key(items[written - 1]) == key(item))
                 {
                     if (!Matches(plan.childFields, Restore(items[written - 1]), Restore(item)))
-                        throw new InvalidOperationException("Nested result contains conflicting fields for a repeated child identity.");
+                    {
+                        Reject(PostgresProjectionRejection.ConflictingChild);
+                        return false;
+                    }
                     continue;
                 }
                 if (i != written) items[written] = item;
