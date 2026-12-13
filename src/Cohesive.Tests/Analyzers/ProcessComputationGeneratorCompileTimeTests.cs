@@ -284,17 +284,20 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
         Assert.Contains("""__scope.CompensateNested("payment")""", code);
     }
 
-    [Fact]
-    public void CompensationScopeIncludesSharedCancellationRequestsInGraphWarning()
+    [Theory]
+    [InlineData("", 134)] // 105 refusal corrections, 15 late receipts and 14 shared prefixes.
+    [InlineData(OpenChild + ChildEffect + OpenExtra + ExtraEffect + CloseExtra + "await child.Compensate();", 168)]
+    public void CompensationScopeIncludesSharedCancellationRequestsInGraphWarning(string nested, int expected)
     {
-        // 105 ordinary refusal corrections, 15 late receipts and 14 shared prefixes.
-        var effects = Enumerable.Range(1, 15).Select(i => $"var r{i} = await scope.Effect(Call, input, Call, input);");
-        var source = ScopeSource(Cancellable + string.Join("\n", effects) + "return input;");
+        // With nesting, 134 refusal corrections + 2 detached + 17 late + 15 shared.
+        // The final root effect reuses the prefix already built for the first child.
+        var effects = Enumerable.Range(1, 14).Select(i => $"var r{i} = await scope.Effect(Call, input, Call, input);");
+        var source = ScopeSource(Cancellable + string.Join("\n", effects) + nested + Register + "return input;");
         var result = RunGenerator(CreateCompilation(source), out var compilation);
         Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
         var diagnostic = Assert.Single(result.Diagnostics);
         Assert.Equal("COHPC008", diagnostic.Id);
-        Assert.Contains("134 corrective requests", diagnostic.GetMessage());
+        Assert.Contains($"{expected} corrective requests", diagnostic.GetMessage());
     }
 
     [Theory]

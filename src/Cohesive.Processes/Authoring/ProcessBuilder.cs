@@ -418,7 +418,6 @@ public sealed partial class ProcessBuilder<TInput, TResult>
     /// <param name="id">Stable branch identity.</param>
     /// <param name="outcome">Stable Request terminal-outcome identity.</param>
     /// <param name="continuation">Continuation selected when the outcome is accepted.</param>
-    /// <param name="onCancellation">Optional typed recovery route for an accepted cancellation.</param>
     /// <param name="sourceFile">Compiler-supplied source file used only for source attribution.</param>
     /// <param name="sourceLine">Compiler-supplied source line used only for source attribution.</param>
     /// <param name="sourceMember">Compiler-supplied source member used only for source attribution.</param>
@@ -432,8 +431,18 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         ProcessContinuation continuation,
         [CallerFilePath] string sourceFile = "",
         [CallerLineNumber] int sourceLine = 0,
-        [CallerMemberName] string sourceMember = "",
-        ProcessContinuation? onCancellation = null)
+        [CallerMemberName] string sourceMember = "") =>
+        BuildRequestOutcome(id, outcome, continuation, null, sourceFile, sourceLine, sourceMember);
+
+    // Only the compensation planner constructs the paired, receipt-bound cancellation edges.
+    ProcessRequestOutcomeBranch BuildRequestOutcome(
+        ExecutionNodeId id,
+        RequestTerminalOutcomeId outcome,
+        ProcessContinuation continuation,
+        ProcessContinuation? onCancellation,
+        [CallerFilePath] string sourceFile = "",
+        [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "")
     {
         ArgumentNullException.ThrowIfNull(continuation);
         var source = context.Source(sourceFile, sourceLine, sourceMember, $"Request outcome '{id.Value}'");

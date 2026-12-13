@@ -199,6 +199,9 @@ public static class ProcessDefinitionDiagnosticCodes
     /// <summary>A cancellation-finalizer declaration is duplicated, graph-reachable, or contract-incompatible.</summary>
     public const string CancellationFinalizerInvalid = "processes.ir.cancellationFinalizerInvalid";
 
+    /// <summary>Receipt cancellation is incomplete or incompatible with the Process topology.</summary>
+    public const string ReceiptCancellationInvalid = "processes.ir.receiptCancellationInvalid";
+
     /// <summary>Durable recurrence limits are non-positive or internally inconsistent.</summary>
     public const string RecurrencePolicyInvalid = "processes.ir.recurrencePolicyInvalid";
 
@@ -337,7 +340,7 @@ public static class ProcessDefinitionValidator
             if (nodes.Values.Any(info => info.Node is RequestProcessNode request &&
                     !request.Outcomes.IsDefaultOrEmpty && request.Outcomes.Any(branch => branch?.OnCancellation != null)) &&
                 nodes.Values.Any(info => info.Node is ForkProcessNode or ForEachPartitionProcessNode or InvokeProcessProcessNode))
-                Error(ProcessDefinitionDiagnosticCodes.CancellationFinalizerInvalid,
+                Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
                     "Receipt cancellation currently requires a single sequential Process without child invocations.",
                     "/nodes");
 
@@ -978,7 +981,7 @@ public static class ProcessDefinitionValidator
             if (compensating && (owner is not RequestProcessNode || cancellationFinalizers.Count != 0 ||
                 definition.AtomicIsolation != null || definition.RecoveryPolicy != ProcessRecoveryPolicy.ContinueAttempt ||
                 request.Outcomes.Any(branch => branch?.OnCancellation == null)))
-                Error(ProcessDefinitionDiagnosticCodes.CancellationFinalizerInvalid,
+                Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
                     "Receipt cancellation requires a continuing, non-atomic ordinary Request with cancellation routes for every outcome and no child finalizer.",
                     location, subject: owner.Id.Value);
             Dictionary<RequestTerminalOutcomeId, string> outcomes = [];
@@ -1039,7 +1042,7 @@ public static class ProcessDefinitionValidator
                         && target.Node is not (ReturnProcessNode or FailProcessNode)
                         && !(target.Node is RequestProcessNode next && !next.Outcomes.IsDefaultOrEmpty
                             && next.Outcomes.All(b => b?.OnCancellation != null)))
-                        Error(ProcessDefinitionDiagnosticCodes.CancellationFinalizerInvalid,
+                        Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
                             "A cancellation route must end or continue with a cancellation-aware Request.",
                             path, subject: owner.Id.Value);
                 }

@@ -290,7 +290,11 @@ while authorization is pending, the outcome determines which receipts can be rev
 | All corrections confirmed | Finish as `Cancelled` with the declared cancellation result |
 
 Before the first emission or after root completion, cancellation has no scoped receipts
-to reverse. Stopping a worker or cancelling a .NET call leaves durable recovery to the
+to reverse. A timer or ordinary request after `Complete()` therefore cancels immediately.
+While settling a scoped request, retrying the same cancellation keeps the existing wait.
+A different cancellation command is rejected.
+
+Stopping a worker or cancelling a .NET call leaves durable recovery to the
 next worker. Neither action requests business cancellation.
 
 Every effect in a cancellable scope needs a correction, including booking. Keep reads,

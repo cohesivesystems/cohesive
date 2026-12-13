@@ -1955,37 +1955,8 @@ public sealed partial class ProcessDurableRuntime
         && origin.Continuation.ProcessAttemptId == checkpoint.Control.CurrentAttempt.AttemptId
         && checkpoint.Continuation.Terminal.Kind == ExecutionTerminalOutcomeKind.None
         && (checkpoint.Control.Mode == ProcessControlMode.Running
-            || checkpoint.IsCompensationRequest(operation.OperationId)
-            || IsActiveCancellationFinalizer(checkpoint, operation)
-            || IsCancellationRequestedChild(checkpoint, operation))
+            || checkpoint.IsCancellationProtocolOperation(operation.OperationId))
         && checkpoint.Control.CurrentAttempt.Disposition == ProcessControlAttemptDisposition.Current;
-
-    static bool IsActiveCancellationFinalizer(
-        ProcessDurableCheckpoint checkpoint,
-        DurableOperationState operation) =>
-        checkpoint.Control.Mode == ProcessControlMode.Cancelling
-        && checkpoint.Continuation.CancellationFinalization?.Phase
-            == ProcessCancellationFinalizationPhase.FinalizerActive
-        && operation.Request.ChildTarget is { } target
-        && checkpoint.Continuation.Children.Any(child =>
-            child.Purpose == ProcessChildPurpose.Compensation
-            && child.Disposition == ProcessChildDisposition.Active
-            && child.RequestEmission == operation.OperationId
-            && child.Process == target.Definition
-            && child.Continuation == target.Continuation);
-
-    static bool IsCancellationRequestedChild(
-        ProcessDurableCheckpoint checkpoint,
-        DurableOperationState operation) =>
-        checkpoint.Control.Mode == ProcessControlMode.Cancelling
-        && checkpoint.Continuation.CancellationFinalization?.Phase
-            == ProcessCancellationFinalizationPhase.WaitingForPropagatedChildren
-        && operation.Request.ChildTarget is { } target
-        && checkpoint.Continuation.Children.Any(child =>
-            child.Disposition == ProcessChildDisposition.CancellationRequested
-            && child.RequestEmission == operation.OperationId
-            && child.Process == target.Definition
-            && child.Continuation == target.Continuation);
 
     static ProcessDurableOperationResult ClosedOriginOperationResult(
         ProcessDurableStoreSnapshot snapshot,

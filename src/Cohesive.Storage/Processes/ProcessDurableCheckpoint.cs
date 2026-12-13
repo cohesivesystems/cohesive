@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using Cohesive.Execution;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
+using Cohesive.Processes.IR;
 
 namespace Cohesive.Storage.Processes;
 
@@ -583,11 +584,35 @@ public sealed class ProcessDurableCheckpoint
     /// <summary>Complete canonical lifecycle-control state.</summary>
     public ProcessControlState Control { get; }
 
-    // During cancellation only the exact scoped request being settled can make progress.
-    internal bool IsCompensationRequest(EmissionId emission) =>
-        Control.Mode == ProcessControlMode.Cancelling &&
-        Continuation.CancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating &&
-        Continuation.OutstandingRequests is [var pending] && pending.Emission == emission;
+    // Runtime dispatch and durable commits must authorize exactly the same pending work.
+    internal bool IsCancellationProtocolOperation(EmissionId operationId)
+    {
+        if (Control.Mode != ProcessControlMode.Cancelling
+            || Continuation.Terminal.Kind != ExecutionTerminalOutcomeKind.None)
+        {
+            return false;
+        }
+
+        var phase = Continuation.CancellationFinalization?.Phase;
+        if (phase == ProcessCancellationFinalizationPhase.Compensating)
+            return Continuation.OutstandingRequests is [var pending] && pending.Emission == operationId;
+
+        var operation = DurableOperations.FirstOrDefault(candidate =>
+            candidate.OperationId == operationId);
+        if (operation?.Request.ChildTarget is not { } target)
+        {
+            return false;
+        }
+        return Continuation.Children.Any(child =>
+            child.RequestEmission == operationId
+            && child.Process == target.Definition
+            && child.Continuation == target.Continuation
+            && (phase == ProcessCancellationFinalizationPhase.FinalizerActive
+                    && child.Purpose == ProcessChildPurpose.Compensation
+                    && child.Disposition == ProcessChildDisposition.Active
+                || phase == ProcessCancellationFinalizationPhase.WaitingForPropagatedChildren
+                    && child.Disposition == ProcessChildDisposition.CancellationRequested));
+    }
 
     /// <summary>Committed activation replay ledger ordered by attempt lineage and attempt-local sequence.</summary>
     public ImmutableArray<ProcessActivationCommitReceipt> Activations { get; }

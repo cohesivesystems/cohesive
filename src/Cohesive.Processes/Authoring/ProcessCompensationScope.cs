@@ -71,16 +71,16 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         // Cancellation enters at a Request wait. The current receipt is bound on its cancellation
         // edge. Earlier receipts are already bound, so their reverse path can be shared.
         sealed record Correction(Func<ExecutionNodeId, ExecutionNodeId, ExecutionNodeId> Build,
-            Lazy<ExecutionNodeId>? CancelPrefix);
-        readonly List<Correction> corrections = [];
+            ExecutionNodeId? CancelPrefix);
+        readonly CompensationGraph<Correction> graph;
         readonly ExecutionNodeId? cancelled;
-        readonly Stack<(string Name, int Start)> nested = new();
         bool interventionEmitted;
 
         internal CompensationPlan(ProcessBuilder<TInput, TResult> builder, ExecutionNodeId scope,
             DurableRequestBindingCatalog bindings, ProcessValue<TResult> intervention, ProcessValue<TResult>? cancelled)
         {
             this.builder = builder;
+            graph = new(cancelled != null);
             this.scope = scope;
             this.bindings = bindings;
             this.intervention = intervention;
@@ -111,19 +111,21 @@ public sealed partial class ProcessBuilder<TInput, TResult>
             builder.Fail(refused, onRefused);
             var failure = Recover(refused);
             Routes? recovery = null;
-            Lazy<ExecutionNodeId>? prefix = null;
+            ExecutionNodeId? prefix = null;
+            Action? emitPrefix = null;
             if (cancelled is { } terminal)
             {
                 EnsureIntervention();
-                var previous = corrections.Count == 0 ? terminal : corrections[^1].CancelPrefix!.Value;
+                var previous = graph.BeginEffect()?.CancelPrefix ?? terminal;
                 var late = builder.Output<TReceipt>(BindingFor(id, "cancel-receipt"), receipt.Contract);
                 var reverseCurrent = Undo(NodeFor(id, "cancel-current"), late.Value, previous, previous);
                 recovery = new(reverseCurrent, previous, late.RequireOutput());
                 // Only materialize a prefix if a later effect needs it.
-                prefix = new(() => Undo(NodeFor(id, "cancel-prefix"), receipt.Value, previous, previous));
+                prefix = NodeFor(id, "cancel-prefix");
+                emitPrefix = () => Undo(prefix.Value, receipt.Value, previous, previous);
             }
-            corrections.Add(new((exit, next) =>
-                Undo(new($"{scope.Value}/exit/{exit.Value}/compensate/{id.Value}"), receipt.Value, next, recovery?.Refused), prefix));
+            graph.Register(new((exit, next) =>
+                Undo(new($"{scope.Value}/exit/{exit.Value}/compensate/{id.Value}"), receipt.Value, next, recovery?.Refused), prefix), emitPrefix);
             return next => Emit(id, protocol, input, new(next, failure, receipt.RequireOutput()), recovery);
 
             ExecutionNodeId Undo(ExecutionNodeId undo, ProcessValue<TReceipt> value, ExecutionNodeId next, ExecutionNodeId? cancelNext)
@@ -150,36 +152,24 @@ public sealed partial class ProcessBuilder<TInput, TResult>
 
         /// <summary>Build a reverse path to this exit preserving its domain result. A refused
         /// correction stops before earlier dependencies are released.</summary>
-        public ExecutionNodeId Recover(ExecutionNodeId exit) => Reverse(corrections, exit, exit);
+        public ExecutionNodeId Recover(ExecutionNodeId exit) => Reverse(graph.Recover(), exit, exit);
 
         /// <summary>Capture the actual receipt boundary while constructing the plan.</summary>
         public void BeginNested(string name)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(name);
-            nested.Push((name, corrections.Count));
+            graph.BeginNested(name);
         }
 
         /// <summary>Leave the child's receipts eligible for parent recovery.</summary>
-        public void CompleteNested(string name) => CloseNested(name);
+        public void CompleteNested(string name) => graph.CompleteNested(name);
 
         /// <summary>Detach only the active child's receipts before preparing the next request.</summary>
         public Func<ExecutionNodeId, ExecutionNodeId> CompensateNested(string name)
         {
-            int first = CloseNested(name);
-            int count = corrections.Count - first;
-            var child = corrections.GetRange(first, count);
-            corrections.RemoveRange(first, count);
+            var child = graph.CompensateNested(name);
             var exit = new ExecutionNodeId($"{scope.Value}/nested/{name}");
             return next => Reverse(child, exit, next);
-        }
-
-        int CloseNested(string name)
-        {
-            if (!nested.TryPeek(out var child) || child.Name != name)
-                throw new InvalidOperationException($"Cannot close inactive compensation scope '{name}'.");
-            if (child.Start == corrections.Count)
-                throw new InvalidOperationException($"Compensation scope '{name}' owns no receipts.");
-            return nested.Pop().Start;
         }
 
         void EnsureIntervention()
@@ -191,7 +181,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
             }
         }
 
-        ExecutionNodeId Reverse(List<Correction> pending, ExecutionNodeId exit, ExecutionNodeId next)
+        ExecutionNodeId Reverse(IReadOnlyList<Correction> pending, ExecutionNodeId exit, ExecutionNodeId next)
         {
             if (pending.Count == 0) return next;
             EnsureIntervention();
@@ -240,7 +230,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
                 ProcessContinuation Route(Routes routes, string role) =>
                     new(builder.Edge(branch, role, committed ? routes.Committed : routes.Refused),
                         committed ? routes.Receipt : null);
-                return builder.RequestOutcome(branch, outcome.Id, Route(normal, "next"),
+                return builder.BuildRequestOutcome(branch, outcome.Id, Route(normal, "next"),
                     onCancellation: cancellation is { } recovery ? Route(recovery, "cancel") : null);
             })]);
         }

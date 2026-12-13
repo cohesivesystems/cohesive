@@ -980,7 +980,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 if (!structuralPath.IsEmpty || Argument(scoped, "compensate") is null ||
                     !SymbolEqualityComparer.Default.Equals(local.Type, awaited.Type))
                     return StatementFailure(declaration, "bind a scoped effect receipt in the straight-line Process body");
-                region.OwnedEffects++;
+                region.HasEffects = true;
                 var effect = new AwaitFlow(NextIdentity("effect", structuralPath, local.Name), local,
                     AwaitKind.Compensable, scoped, SourceLocation(declaration), declaration,
                     $"__output_{awaits.Count.ToString(CultureInfo.InvariantCulture)}");
@@ -1109,10 +1109,10 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                         return StatementFailure(statement, "every nested effect needs a receipt and a correction");
                     if (!structuralPath.IsEmpty)
                         return StatementFailure(statement, "close a nested scope in the straight-line Process body");
-                    if (region.OwnedEffects == 0)
+                    if (!region.HasEffects)
                         return StatementFailure(statement, $"nested scope '{region.Local.Name}' must own at least one committed effect");
                     bool compensate = scoped.TargetMethod.Name == "Compensate";
-                    if (!compensate) parent.OwnedEffects += region.OwnedEffects;
+                    if (!compensate) parent.HasEffects = true;
                     activeScope = parent;
                     flow = new EndNestedScopeFlow(NextIdentity("nested-end", structuralPath),
                         compensate, SourceLocation(statement), statement);
@@ -3939,9 +3939,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             }
             builderStatements.Add($"var __scope = __builder.CompensationScope({Literal(region.Name)}, {bindings}, {intervention}{cancelArgument});");
 
-            int registered = 0;
-            long correctionCount = 0;
-            bool pendingCancellationPrefix = false;
+            var graph = new Cohesive.Processes.Authoring.CompensationGraph<AwaitFlow>(scope.Cancelled != null);
             bool hadEffect = false;
             foreach (var step in block.Descendants().SkipWhile(item => !ReferenceEquals(item, scope)).Skip(1))
             {
@@ -3961,19 +3959,20 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 {
                     case NestedScopeFlow child:
                         region = child.Region;
+                        graph.BeginNested(region.Name);
                         builderStatements.Add($"__scope.BeginNested({Literal(region.Name)});");
                         break;
                     case EndNestedScopeFlow end:
                         if (end.Compensate)
                         {
-                            correctionCount += region.OwnedEffects;
-                            registered -= region.OwnedEffects;
-                            // The first effect of this child already materialized its parent's prefix.
-                            pendingCancellationPrefix = false;
+                            graph.CompensateNested(region.Name);
                             builderStatements.Add($"var {end.Identity.Variable}_undo = __scope.CompensateNested({Literal(region.Name)});");
                         }
                         else
+                        {
+                            graph.CompleteNested(region.Name);
                             builderStatements.Add($"__scope.CompleteNested({Literal(region.Name)});");
+                        }
                         region = region.Parent!;
                         break;
                     case ReturnFlow { Kind: TerminalAuthoringKind.Return } or ActionFlow { Kind: ActionKind.Succeed }
@@ -3995,34 +3994,28 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                     case AwaitFlow { Kind: AwaitKind.Compensable } effect:
                         if (!TryPrepareEffect(effect, effect.Invocation, effect.OutputVariable)) return false;
                         // A refusal unwinds only the prefix already committed at this step.
-                        correctionCount += registered;
-                        registered++;
-                        if (scope.Cancelled != null)
-                        {
-                            // One correction for a late receipt. The next effect also materializes
-                            // a shared prefix using this effect's ordinary receipt.
-                            correctionCount += pendingCancellationPrefix ? 2 : 1;
-                            pendingCancellationPrefix = true;
-                        }
+                        graph.Recover();
+                        graph.BeginEffect();
+                        graph.Register(effect);
                         hadEffect = true;
                         break;
                     case FinalEffectFlow final:
                         if (!TryPrepareEffect(final, final.Invocation, null)) return false;
-                        correctionCount += registered;
+                        graph.Recover();
                         break;
-                    case ReturnFlow { Compensate: true } when registered == 0:
+                    case ReturnFlow { Compensate: true } when graph.IsEmpty:
                         return StatementFailure(step.Syntax, "Compensate requires a prior committed scope effect");
                     case ReturnFlow { Compensate: true }:
                     case ReturnFlow { Kind: TerminalAuthoringKind.Fail } when scope.Automatic:
                     case ActionFlow { Kind: ActionKind.Terminate } when scope.Automatic:
-                        correctionCount += registered;
+                        graph.Recover();
                         recoveringExits.Add(step.Identity);
                         builderStatements.Add($"var {step.Identity.Variable}_unwind = __scope.Recover({step.Identity.Variable});");
                         break;
                 }
             }
-            if (correctionCount > CompensationWarningThreshold)
-                Report(productionContext, LargeCompensationGraph, scope.Syntax.GetLocation(), scope.Region.Name, correctionCount);
+            if (graph.RequestCount > CompensationWarningThreshold)
+                Report(productionContext, LargeCompensationGraph, scope.Syntax.GetLocation(), scope.Region.Name, graph.RequestCount);
             return hadEffect || StatementFailure(scope.Syntax, "register at least one compensable effect in the scope");
         }
 
@@ -6743,13 +6736,13 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         SourceReference Source,
         SyntaxNode Syntax);
 
-    // The parser links scopes once. OwnedEffects is for diagnostics and graph-size estimates only.
+    // The parser links scopes once. HasEffects is used to diagnose empty scopes.
     sealed class CompensationRegion(ILocalSymbol local, string name, CompensationRegion? parent)
     {
         public ILocalSymbol Local { get; } = local;
         public string Name { get; } = name;
         public CompensationRegion? Parent { get; } = parent;
-        public int OwnedEffects { get; set; }
+        public bool HasEffects { get; set; }
     }
 
     sealed record ScopeFlow(FlowIdentity Identity, IInvocationOperation Invocation, bool Automatic, IOperation? Cancelled, CompensationRegion Region,

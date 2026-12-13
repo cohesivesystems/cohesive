@@ -13,7 +13,7 @@ namespace Cohesive.Tests.ExecutionKernel;
 
 public sealed partial class DurableTaskSequentialProcessInterpreterTests
 {
-    static RequestProtocol<string, Decisions> Protocol(string id) =>
+    internal static RequestProtocol<string, Decisions> Protocol(string id) =>
         InteractionContractAuthoring.CreateRequestProtocol<string, Decisions>(
             new(id), new("1"), new($"{id}/input"),
             outcomes => new(outcomes.Result<string>(new("committed"), new($"{id}/receipt")),
@@ -26,7 +26,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
                 RequestResultDisposition.ReusePriorDisposition, RequestRetrySemantics.ReconcileBeforeRetry,
                 RequestResolutionSemantics.Reconcile, RequestResolutionSemantics.Escalate, TimeSpan.FromDays(30));
 
-    static DurableRequestBinding BindShippingRequest<T>(RequestProtocol<T, Decisions> protocol,
+    internal static DurableRequestBinding BindShippingRequest<T>(RequestProtocol<T, Decisions> protocol,
         DurableOperationIdempotencyEvidence evidence = DurableOperationIdempotencyEvidence.TargetDeduplication) =>
         protocol.BindDurably(3, TimeSpan.FromMinutes(1), evidence,
             reconciliationTarget: new(DurableOperationTestFixture.DefinitionReference("reconcile", 'a'), new("lookup")),
@@ -129,7 +129,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
     static Queue<string> AuthorizationReceipts(ShippingCase scenario) =>
         scenario == ShippingCase.ReplacePayment ? new(["provisional", "replacement"]) : new(["original"]);
 
-    static string RecordShippingCall(string name, PortableValue payload) =>
+    internal static string RecordShippingCall(string name, PortableValue payload) =>
         name is "revoke" or "release" or "unbook" or "lookup" ? $"{name}({payload.Value.GetValueOrDefault().String})" : name;
 
     [Theory]

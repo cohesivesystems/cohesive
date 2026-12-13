@@ -23,6 +23,7 @@ using CanonicalProcessDefinition = Cohesive.Processes.IR.ProcessDefinition;
 
 namespace Cohesive.Tests.ExecutionKernel;
 
+[Collection(nameof(DurableTaskSequentialProcessInterpreterTests))]
 public sealed partial class DurableTaskSequentialProcessInterpreterTests
 {
     static readonly DateTimeOffset StartedAtUtc = new(2026, 8, 9, 12, 0, 0, TimeSpan.Zero);
@@ -4945,7 +4946,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         await recoveredWorker.StopAsync(timeout.Token);
     }
 
-    static Microsoft.Extensions.Hosting.IHost SchedulerHost(
+    internal static Microsoft.Extensions.Hosting.IHost SchedulerHost(
         string connectionString,
         DurableTaskSequentialProcessPlanCatalog catalog,
         IProcessReferenceHost processHost,
@@ -5006,7 +5007,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             + $"failure: {retained?.FailureDetails}.");
     }
 
-    static async Task<ExecutionStatus> WaitForActiveWait(
+    internal static async Task<ExecutionStatus> WaitForActiveWait(
         DurableTaskClient client,
         string instanceId,
         ProcessWaitKind kind,
@@ -5035,7 +5036,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             + $"failure: {retained?.FailureDetails}.");
     }
 
-    static async Task<ExecutionStatus> WaitForControlStatus(
+    internal static async Task<ExecutionStatus> WaitForControlStatus(
         DurableTaskClient client,
         string instanceId,
         Func<ExecutionStatus, bool> predicate,
@@ -6208,7 +6209,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         Assert.True(predicate(), "The expected asynchronous condition was not observed before the test deadline.");
     }
 
-    static DurableTaskProcessRealizationPlan Physical(CompiledProcessPlan plan)
+    internal static DurableTaskProcessRealizationPlan Physical(CompiledProcessPlan plan)
     {
         var result = DurableTaskProcessRealizationCompiler.CompileExecutable(plan);
         Assert.True(result.IsSuccessful, Format(result.Realization.Diagnostics));
@@ -6256,13 +6257,13 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         nodes,
         recoveryPolicy);
 
-    static DurableTaskSequentialProcessStart Start(
+    internal static DurableTaskSequentialProcessStart Start(
         CompiledProcessPlan plan,
         string input,
         string instance = "process-instance/durable-task-sequential-tests") =>
         Start(plan, StringValue(input), instance);
 
-    static DurableTaskSequentialProcessStart Start(
+    internal static DurableTaskSequentialProcessStart Start(
         CompiledProcessPlan plan,
         PortableValue input,
         string instance)
@@ -6383,7 +6384,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         return Assert.IsType<Cohesive.Execution.ProcessStartResult>(dispatched.Body);
     }
 
-    static ProcessActivation Activation(
+    internal static ProcessActivation Activation(
         ProcessContinuationState state,
         ProcessActivationCause cause,
         DurableTaskSequentialProcessStart start,
@@ -6434,11 +6435,11 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         new(state.ProcessInstanceId, state.CurrentAttempt.AttemptId),
         state.Revision);
 
-    static ProcessControlExpectation Expectation(ExecutionStatus status) => new(
+    internal static ProcessControlExpectation Expectation(ExecutionStatus status) => new(
         new(status.ProcessInstanceId, status.CurrentAttemptId),
         status.ControlRevision);
 
-    static ProcessControlCommandContext ControlContext(
+    internal static ProcessControlCommandContext ControlContext(
         DurableTaskSequentialProcessStart start,
         string id,
         DateTimeOffset issuedAtUtc) => new(
@@ -6621,7 +6622,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         document.Metadata.RevisionId,
         document.Metadata.Fingerprint);
 
-    static InteractionEnvelopeContext IncomingContext(
+    internal static InteractionEnvelopeContext IncomingContext(
         CompiledProcessPlan plan,
         ProcessContinuationIdentity continuation,
         TokenId token,
@@ -6644,7 +6645,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             InteractionVisibilityDemand.AfterOriginCommit),
         Provenance());
 
-    static PortableValue StringValue(string value) =>
+    internal static PortableValue StringValue(string value) =>
         PortableValue.Concrete(StringContract, ObservationValue.FromString(value));
 
     static PortableValue InstantValue(DateTimeOffset value) =>
@@ -6751,7 +6752,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
 
     static string Serialize<T>(T value) => DurableTaskProcessDataConverter.Create().Serialize(value)!;
 
-    static string Format(IEnumerable<DocumentValidationDiagnostic> diagnostics) => string.Join(
+    internal static string Format(IEnumerable<DocumentValidationDiagnostic> diagnostics) => string.Join(
         Environment.NewLine,
         diagnostics.Select(static diagnostic =>
             $"{diagnostic.Code} at {diagnostic.Location}: {diagnostic.Message}"));
@@ -7263,7 +7264,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         InteractionContractCatalog Catalog,
         DurableRequestBinding Binding);
 
-    sealed class RejectingHost : IProcessReferenceHost
+    internal sealed class RejectingHost : IProcessReferenceHost
     {
         internal static RejectingHost Instance { get; } = new();
 
@@ -7307,7 +7308,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             ProcessSignalTargetResult.Resolved(target);
     }
 
-    sealed class DurableTaskSchedulerFactAttribute : FactAttribute
+    internal sealed class DurableTaskSchedulerFactAttribute : FactAttribute
     {
         public DurableTaskSchedulerFactAttribute()
         {

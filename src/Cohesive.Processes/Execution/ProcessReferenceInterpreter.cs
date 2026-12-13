@@ -419,14 +419,14 @@ public static partial class ProcessReferenceInterpreter
             }
 
             AdmitInputs();
-            if (cancellationFinalization is { Phase: ProcessCancellationFinalizationPhase.Compensating } pending)
+            if (cancellationFinalization is { } pending)
             {
                 if (activation.Cancellation is { } repeated && repeated != pending.Intent)
                     return Rejected(Diagnostic(ProcessExecutionDiagnosticCodes.ActivationInvalid,
-                        "Cancellation conflicts with the retained compensation command.", node: null));
+                        "Cancellation conflicts with the retained cancellation command.", cancellationFinalizer?.Id));
+                if (cancellationFinalizer is not null)
+                    return ContinueCancellationFinalization();
             }
-            else if (cancellationFinalization is not null && !plan.HasReceiptCancellation)
-                return ContinueCancellationFinalization();
             if (!activation.ChildCancellationClosures.IsEmpty)
             {
                 return Rejected(Diagnostic(
@@ -437,23 +437,7 @@ public static partial class ProcessReferenceInterpreter
             if (activation.Cancellation is { } intent && cancellationFinalization is null)
             {
                 if (!plan.HasReceiptCancellation) return ApplyCancellation();
-                if (intent.CommandId is null)
-                    return Rejected(Diagnostic(ProcessExecutionDiagnosticCodes.ActivationInvalid,
-                        "Receipt cancellation requires the causal command identity.", node: null));
-                if (requests.Count != 1 || !plan.HasCancellationRoute(requests[0].Node))
-                {
-                    // Outside the authored scope, retain normal immediate cancellation semantics.
-                    cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Acknowledged,
-                        activation.ObservedAtUtc);
-                    return ApplyCancellation();
-                }
-
-                // A durable emission is already an obligation. Keep its exact wait, even when the
-                // cancellation and terminal reply arrive in the same activation.
-                cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Compensating,
-                    activation.ObservedAtUtc);
-                AddTrace(ProcessTraceEventKind.CancellationApplied, GetToken(requests[0].Token),
-                    requests[0].Node, detail: "settle-scoped-request");
+                if (BeginReceiptCancellation(intent) is { } decision) return decision;
             }
 
             if (terminal.Kind != ExecutionTerminalOutcomeKind.None)
@@ -556,6 +540,30 @@ public static partial class ProcessReferenceInterpreter
             return null;
         }
 
+        // A pending receipt resumes through the ordinary Request loop, including a reply
+        // admitted in this activation. Child finalizers have their own execution path.
+        ProcessActivationDecision? BeginReceiptCancellation(ProcessCancellationIntent intent)
+        {
+            if (intent.CommandId is null)
+                return Rejected(Diagnostic(ProcessExecutionDiagnosticCodes.ActivationInvalid,
+                    "Receipt cancellation requires the causal command identity.", node: null));
+            if (requests.Count != 1 || !plan.HasCancellationRoute(requests[0].Node))
+            {
+                // Outside the authored scope, retain normal immediate cancellation semantics.
+                cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Acknowledged,
+                    activation.ObservedAtUtc);
+                return ApplyCancellation();
+            }
+
+            // A durable emission is already an obligation. Keep its exact wait, even when the
+            // cancellation and terminal reply arrive in the same activation.
+            cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Compensating,
+                activation.ObservedAtUtc);
+            AddTrace(ProcessTraceEventKind.CancellationApplied, GetToken(requests[0].Token),
+                requests[0].Node, detail: "settle-scoped-request");
+            return null;
+        }
+
         void ResolveReceiptCancellation(ProcessCancellationFinalizationState pending,
             ProcessTokenState token, DocumentValidationDiagnostic? failure)
         {
@@ -613,13 +621,6 @@ public static partial class ProcessReferenceInterpreter
         {
             var finalization = cancellationFinalization
                 ?? throw new InvalidOperationException("Cancellation-finalization state is unavailable.");
-            if (activation.Cancellation is { } repeated && repeated != finalization.Intent)
-            {
-                return Rejected(Diagnostic(
-                    ProcessExecutionDiagnosticCodes.ActivationInvalid,
-                    "Cancellation intent conflicts with the retained authored finalization occurrence.",
-                    cancellationFinalizer?.Id));
-            }
             if (cancellationFinalizer is null)
             {
                 return Rejected(Diagnostic(

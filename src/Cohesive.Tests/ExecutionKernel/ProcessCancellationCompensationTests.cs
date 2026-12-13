@@ -1,3 +1,8 @@
+using Cohesive.Adapters.Postgres;
+using Cohesive.Adapters.SQLite;
+using Cohesive.Tests.Postgres;
+using Npgsql;
+using static Cohesive.Tests.ExecutionKernel.DurableTaskSequentialProcessInterpreterTests;
 using Microsoft.DurableTask.Client;
 using Microsoft.Extensions.DependencyInjection;
 using Cohesive.Execution;
@@ -11,9 +16,11 @@ using Cohesive.Storage.Processes;
 
 namespace Cohesive.Tests.ExecutionKernel;
 
-public sealed partial class DurableTaskSequentialProcessInterpreterTests
+// Both fixtures start workers in the same emulator task hub.
+[Collection(nameof(DurableTaskSequentialProcessInterpreterTests))]
+public sealed class ProcessCancellationCompensationTests
 {
-    static (CompiledProcessPlan Plan, DurableRequestBindingCatalog Bindings) CancellableShippingPlan()
+    static (CompiledProcessPlan Plan, DurableRequestBindingCatalog Bindings) CancellableShippingPlan(bool outside = false)
     {
         var reserve = Protocol("reserve");
         var release = Protocol("release");
@@ -23,10 +30,11 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         var unbook = Protocol("unbook");
         var protocols = new[] { reserve, release, authorize, revoke, book, unbook };
         var bindings = new DurableRequestBindingCatalog(protocols.Select(p => BindShippingRequest(p)));
-        var process = new CancellableShipping(bindings, reserve, release, authorize, revoke, book, unbook).Definition;
         var validation = InteractionContractCatalog.TryCreate([.. protocols.SelectMany(p => p.Documents)], out var catalog);
         Assert.True(validation.IsValid, Format(validation.Diagnostics));
-        var compiled = process.Compile(new(interactionContracts: catalog));
+        var compiled = outside
+            ? new ShippingWithFollowUp(bindings, reserve, release, book.Request).Definition.Compile(new(interactionContracts: catalog))
+            : new CancellableShipping(bindings, reserve, release, authorize, revoke, book, unbook).Definition.Compile(new(interactionContracts: catalog));
         Assert.True(compiled.IsSuccessful, Format(compiled.Validation.Diagnostics));
         return (compiled.Plan!, bindings);
     }
@@ -37,11 +45,86 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         var (plan, _) = CancellableShippingPlan();
         var start = Start(plan, "order");
         var state = ProcessReferenceInterpreter.Create(plan, start.Receipt);
-        var activation = new ProcessActivation(new("cancel"), ProcessActivationCause.Control, start.Receipt.AcceptedAtUtc,
-            start.ActivationContext, cancellation: new(state.Continuation.ProcessAttemptId, new("customer.cancel"), new("cancel/order")));
-        var decision = ProcessReferenceInterpreter.Activate(plan, state, activation, RejectingHost.Instance);
+        var decision = Cancel(plan, state, start, "cancel/order");
         Assert.Equal(ProcessActivationDisposition.Cancelled, decision.Disposition);
         Assert.Empty(decision.Emissions);
+    }
+
+    [Theory]
+    [InlineData("notify", ProcessWaitKind.Request)]
+    [InlineData("pause", ProcessWaitKind.Timer)]
+    public void CancellationAfterCompleteClosesOutsideWaitWithoutUndo(string order, ProcessWaitKind wait)
+    {
+        var (plan, bindings) = CancellableShippingPlan(outside: true);
+        var request = new FollowUpOrder(order, DateTimeOffset.MaxValue);
+        var start = Start(plan, PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(request)), "outside");
+        var initial = ProcessReferenceInterpreter.Create(plan, start.Receipt);
+        var first = ProcessReferenceInterpreter.Activate(plan, initial,
+            Activation(initial, ProcessActivationCause.Start, start), RejectingHost.Instance);
+        var reserve = Assert.IsType<RequestEnvelope>(Assert.Single(first.Emissions));
+        Assert.Equal("reserve", reserve.Contract.Definition.DefinitionId.Value);
+        var input = Reply(plan, bindings, reserve, new RequestResultOutcome(new("committed"), StringValue("stock")), 1);
+        var outside = ProcessReferenceInterpreter.Activate(plan, first.State,
+            Activation(first.State, ProcessActivationCause.Interaction, start, inputs: [input]), RejectingHost.Instance);
+        Assert.Equal(wait, Assert.Single(outside.State.Waits, w => w.Active).Kind);
+        if (wait == ProcessWaitKind.Request)
+        {
+            var pending = Assert.Single(outside.State.OutstandingRequests);
+            Assert.Equal("book", pending.Contract.Definition.DefinitionId.Value);
+            var node = Assert.IsType<RequestProcessNode>(plan.GetNode(pending.Node));
+            Assert.All(node.Outcomes, branch => Assert.Null(branch.OnCancellation));
+        }
+
+        var cancelled = Cancel(plan, outside.State, start, "cancel/order");
+        Assert.Equal(ProcessActivationDisposition.Cancelled, cancelled.Disposition);
+        Assert.Empty(cancelled.Emissions);
+        Assert.Empty(cancelled.State.OutstandingRequests);
+        Assert.DoesNotContain(cancelled.State.Waits, w => w.Active);
+        Assert.Null(cancelled.State.Terminal.Detail);
+        var resumed = ProcessReferenceInterpreter.Activate(plan, cancelled.State,
+            Activation(cancelled.State, ProcessActivationCause.Recovery, start), RejectingHost.Instance);
+        Assert.Equal(ProcessActivationDisposition.Cancelled, resumed.Disposition);
+        Assert.Empty(resumed.Emissions);
+    }
+
+    [Fact]
+    public void RepeatedCancellationPreservesTheWaitAndRejectsAnotherCommand()
+    {
+        var (plan, _) = CancellableShippingPlan();
+        var start = Start(plan, "order");
+        var initial = ProcessReferenceInterpreter.Create(plan, start.Receipt);
+        var waiting = ProcessReferenceInterpreter.Activate(plan, initial,
+            Activation(initial, ProcessActivationCause.Start, start), RejectingHost.Instance);
+        var first = Cancel(plan, waiting.State, start, "cancel/order");
+        var retry = Cancel(plan, first.State, start, "cancel/order");
+        Assert.Equal(ProcessActivationDisposition.Quiescent, retry.Disposition);
+        Assert.Empty(retry.Emissions);
+        var conflict = Cancel(plan, retry.State, start, "cancel/other");
+        Assert.Equal(ProcessActivationDisposition.Rejected, conflict.Disposition);
+        Assert.Equal(ProcessExecutionDiagnosticCodes.ActivationInvalid, Assert.Single(conflict.Diagnostics).Code);
+        Assert.Empty(conflict.Emissions);
+        Assert.Equal(first.State.CancellationFinalization, conflict.State.CancellationFinalization);
+        Assert.Equal(Assert.Single(waiting.State.OutstandingRequests).Emission,
+            Assert.Single(conflict.State.OutstandingRequests).Emission);
+    }
+
+    static ProcessActivationDecision Cancel(CompiledProcessPlan plan, ProcessContinuationState state,
+        DurableTaskSequentialProcessStart start, string command) =>
+        ProcessReferenceInterpreter.Activate(plan, state,
+            new ProcessActivation(DurableTaskSequentialProcessIdentities.Activation(state), ProcessActivationCause.Control,
+                start.Receipt.AcceptedAtUtc, start.ActivationContext,
+                cancellation: new(state.Continuation.ProcessAttemptId, new("customer.cancel"), new(command))),
+            RejectingHost.Instance);
+
+    static ProcessActivationInput Reply(CompiledProcessPlan plan, DurableRequestBindingCatalog bindings,
+        RequestEnvelope request, RequestTerminalOutcome outcome, int index)
+    {
+        Assert.True(bindings.TryResolve(request.Contract, out var binding));
+        var target = Assert.IsType<ProcessTokenInteractionTarget>(request.ResponseTarget);
+        var reply = new ReplyEnvelope(InteractionEnvelope.CurrentSchemaVersion,
+            IncomingContext(plan, target.Continuation, target.Token, $"reply/{index}", request.Context.EmissionId),
+            binding!.FindReply(outcome.Id)!.Reply, request.Context.EmissionId, outcome);
+        return new(target, reply);
     }
 
     [Fact]
@@ -56,7 +139,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         var invalid = new Cohesive.Processes.IR.ProcessDefinition(source.Input, source.Result, source.Entry,
             source.Nodes.Replace(request, incomplete), source.RecoveryPolicy);
         var validation = ProcessDefinitionValidator.Validate(invalid, plan.ValidationContext);
-        Assert.Contains(validation.Diagnostics, d => d.Code == ProcessDefinitionDiagnosticCodes.CancellationFinalizerInvalid);
+        Assert.Contains(validation.Diagnostics, d => d.Code == ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid);
     }
 
     [Theory]
@@ -81,7 +164,6 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             var name = request.Contract.Definition.DefinitionId.Value;
             Assert.True(emissions.Add(request.Context.EmissionId));
             calls.Add(RecordShippingCall(name, request.Payload));
-            Assert.True(bindings.TryResolve(request.Contract, out var binding));
             // A booking refusal starts an ordinary unwind. Cancelling during revoke must
             // finish the earlier release without issuing a second revoke.
             RequestTerminalOutcome outcome = cancelAt == "revoke" && name == "book"
@@ -93,16 +175,13 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
                     "book" => "label",
                     _ => "ok"
                 }));
-            var target = Assert.IsType<ProcessTokenInteractionTarget>(request.ResponseTarget);
-            var reply = new ReplyEnvelope(InteractionEnvelope.CurrentSchemaVersion,
-                IncomingContext(plan, target.Continuation, target.Token, $"reply/{calls.Count}", request.Context.EmissionId),
-                binding!.FindReply(outcome.Id)!.Reply, request.Context.EmissionId, outcome);
+            var input = Reply(plan, bindings, request, outcome, calls.Count);
             var state = decision.State;
             var activation = name == cancelAt
                 ? new ProcessActivation(new("cancel"), ProcessActivationCause.Control, start.Receipt.AcceptedAtUtc,
-                    start.ActivationContext, [new(target, reply)],
+                    start.ActivationContext, [input],
                     new(state.Continuation.ProcessAttemptId, new("customer.cancel"), new("cancel/order")))
-                : Activation(state, ProcessActivationCause.Interaction, start, inputs: [new(target, reply)]);
+                : Activation(state, ProcessActivationCause.Interaction, start, inputs: [input]);
             decision = ProcessReferenceInterpreter.Activate(plan, state, activation, RejectingHost.Instance);
             var replay = ProcessReferenceInterpreter.Activate(plan, state, activation, RejectingHost.Instance);
             Assert.Equal(decision.Emissions.Select(item => item.Context.EmissionId),
@@ -118,31 +197,86 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             decision.State.Terminal.Detail?.Value?.Value);
     }
 
+    public enum Scenario { Committed, Queued, Refused, Lost, UndoRefused, Unresolved, Blocked, BlockedRefusal }
+
     [Theory]
-    [InlineData("committed", "reserve authorize revoke(payment) release(stock)", ProcessControlMode.Cancelled)]
-    [InlineData("queued", "reserve authorize revoke(payment) release(stock)", ProcessControlMode.Cancelled)]
-    [InlineData("refused", "reserve authorize release(stock)", ProcessControlMode.Cancelled)]
-    [InlineData("lost", "reserve authorize lookup revoke(payment) release(stock)", ProcessControlMode.Cancelled)]
-    [InlineData("declined-undo", "reserve authorize revoke(payment)", ProcessControlMode.CancellationFailed)]
-    [InlineData("unresolved", "reserve authorize lookup", ProcessControlMode.Cancelling)]
+    [InlineData(Scenario.Committed, "reserve authorize revoke(payment) release(stock)", ProcessControlMode.Cancelled)]
+    [InlineData(Scenario.Queued, "reserve authorize revoke(payment) release(stock)", ProcessControlMode.Cancelled)]
+    [InlineData(Scenario.Refused, "reserve authorize release(stock)", ProcessControlMode.Cancelled)]
+    [InlineData(Scenario.Lost, "reserve authorize lookup(authorize) revoke(payment) release(stock)", ProcessControlMode.Cancelled)]
+    [InlineData(Scenario.UndoRefused, "reserve authorize revoke(payment)", ProcessControlMode.CancellationFailed)]
+    [InlineData(Scenario.Unresolved, "reserve authorize lookup(authorize)", ProcessControlMode.Cancelling)]
     public async Task CompensationScopeCancelResumesWithOnlyConfirmedReceipts(
-        string scenario, string expected, ProcessControlMode mode)
+        Scenario scenario, string expected, ProcessControlMode mode)
+    {
+        var store = new InMemoryProcessDurableStore();
+        await Recover(() => store, scenario, expected, mode);
+    }
+
+    [Fact]
+    public async Task SqliteReopensCompensatingCheckpointAndSettlesLostReply()
+    {
+        var directory = Directory.CreateTempSubdirectory("cohesive-cancel-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "process.db");
+            SqliteDatabase Database() => new(new(path, durability: SqliteDurability.Full));
+            SqliteProcessDurableStore.Schema.Apply(Database());
+            await RecoverLostReply(() => new SqliteProcessDurableStore(Database(), "shipping"));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [PostgresProcessDurableStoreTests.PostgresFact]
+    public async Task PostgresReopensCompensatingCheckpointAndSettlesLostReply()
+    {
+        await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var options = new PostgresProcessDurableStoreOptions(authorityId: "authority/shipping", schema: $"cancel_{Guid.NewGuid():N}");
+        PostgresProcessDurableStore Open() => new(source, options);
+        try
+        {
+            await Open().EnsureCreatedAsync(OperationContext.Create());
+            await RecoverLostReply(Open);
+        }
+        finally
+        {
+            await using var drop = source.CreateCommand($"DROP SCHEMA IF EXISTS {options.QualifiedSchema} CASCADE");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    static Task RecoverLostReply(Func<IProcessDurableStore> open) =>
+        Recover(open, Scenario.Lost, "reserve authorize lookup(authorize) revoke(payment) release(stock)", ProcessControlMode.Cancelled);
+
+    static async Task Recover(Func<IProcessDurableStore> open, Scenario scenario, string expected, ProcessControlMode mode)
     {
         var (plan, bindings) = CancellableShippingPlan();
         var start = Start(plan, "order");
-        var store = new InMemoryProcessDurableStore();
         var provider = new CancellableProvider(plan, scenario);
-        ProcessDurableRuntime Worker() => new(store, RejectingHost.Instance,
+        ProcessDurableRuntime Worker() => new(open(), RejectingHost.Instance,
             new("shipping", TimeSpan.FromMinutes(1)), bindings,
             operationAdapterResolver: new DurableOperationAdapterCatalog([provider]));
         var context = OperationContext.Create();
         // Consume the reservation reply. Cancel with the next request outstanding, with or without its reply in the inbox.
-        var waiting = await Worker().RunRequestsAsync(context, plan, start.Receipt, scenario == "queued" ? 3 : 2);
+        var waiting = await Worker().RunRequestsAsync(context, plan, start.Receipt, scenario == Scenario.Queued ? 3 : 2);
         var before = waiting.Snapshot!.Checkpoint;
         Assert.Equal("authorize", Assert.Single(before.Continuation.OutstandingRequests).Contract.Definition.DefinitionId.Value);
         var command = ProcessControlTestFixture.Create().Cancel(before.Control, issuedAtUtc: context.UtcNow);
         var accepted = await Worker().CancelAsync(context, plan, command, start.ActivationContext);
         Assert.Equal(ProcessControlMode.Cancelling, accepted.Snapshot!.Checkpoint.Control.Mode);
+        var restored = await open().LoadAsync(context, before.ContinuationIdentity.ProcessInstanceId);
+        Assert.NotNull(restored);
+        Assert.Equal(ProcessCancellationFinalizationPhase.Compensating,
+            restored.Checkpoint.Continuation.CancellationFinalization?.Phase);
+        var pending = Assert.Single(restored.Checkpoint.Continuation.OutstandingRequests);
+        Assert.Equal(Assert.Single(accepted.Snapshot.Checkpoint.Continuation.OutstandingRequests).Emission, pending.Emission);
+        if (scenario == Scenario.Queued)
+            Assert.Equal("revoke", pending.Contract.Definition.DefinitionId.Value);
+        else
+            Assert.Equal(Assert.Single(before.Continuation.OutstandingRequests).Emission, pending.Emission);
         var replay = await Worker().CancelAsync(context, plan, command, start.ActivationContext);
         Assert.Equal(ProcessDurableRuntimeDisposition.Replayed, replay.Disposition);
         var result = await Worker().RunRequestsAsync(context, plan, start.Receipt);
@@ -164,10 +298,17 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
     }
 
     [DurableTaskSchedulerFact]
-    public async Task SchedulerEmulator_CompensationScopeSettlesLostReplyBeforeCancellation()
+    public Task SchedulerEmulator_CompensationScopeSettlesLostReplyBeforeCancellation() =>
+        CancelDuringAuthorization(Scenario.Blocked, "reserve authorize lookup(authorize) revoke(payment) release(stock)");
+
+    [DurableTaskSchedulerFact]
+    public Task SchedulerEmulator_CompensationScopeSkipsLateRefusal() =>
+        CancelDuringAuthorization(Scenario.BlockedRefusal, "reserve authorize release(stock)");
+
+    static async Task CancelDuringAuthorization(Scenario scenario, string expected)
     {
         var (plan, bindings) = CancellableShippingPlan();
-        var provider = new CancellableProvider(plan, "blocked");
+        var provider = new CancellableProvider(plan, scenario);
         var catalog = new DurableTaskSequentialProcessPlanCatalog([Physical(plan)],
             plan.Definition.Nodes.OfType<RequestProcessNode>().Select(node => node.Contract).Distinct().Select(contract =>
                 bindings.TryResolve(contract, out var binding) ? binding! : throw new InvalidOperationException()),
@@ -196,14 +337,14 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         var completed = await client.WaitForInstanceCompletionAsync(scheduled.InstanceId,
             getInputsAndOutputs: true, timeout.Token);
         await worker.StopAsync(timeout.Token);
-        Assert.Equal("reserve authorize lookup revoke(payment) release(stock)", string.Join(" ", provider.Calls));
+        Assert.Equal(expected, string.Join(" ", provider.Calls));
         Assert.Equal(OrchestrationRuntimeStatus.Completed, completed.RuntimeStatus);
         var result = Assert.IsType<DurableTaskSequentialProcessResult>(completed.ReadOutputAs<DurableTaskSequentialProcessResult>());
         Assert.Equal(ProcessActivationDisposition.Cancelled, result.Disposition);
         Assert.Equal(ProcessControlMode.Cancelled, result.Control.Mode);
     }
 
-    sealed class CancellableProvider(CompiledProcessPlan plan, string scenario) : IDurableOperationAdapter
+    sealed class CancellableProvider(CompiledProcessPlan plan, Scenario scenario) : IDurableOperationAdapter
     {
         public List<string> Calls { get; } = [];
         public TaskCompletionSource AuthorizationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -217,17 +358,17 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         {
             var name = invocation.Request.Contract.Definition.DefinitionId.Value;
             Calls.Add(RecordShippingCall(name, invocation.Request.Payload));
-            if (name == "authorize" && scenario is "lost" or "unresolved" or "blocked")
+            if (name == "authorize" && scenario is Scenario.Blocked or Scenario.BlockedRefusal)
             {
-                if (scenario == "blocked")
-                {
-                    AuthorizationStarted.TrySetResult();
-                    await Resume.Task.WaitAsync(TimeSpan.FromSeconds(45));
-                }
+                AuthorizationStarted.TrySetResult();
+                await Resume.Task.WaitAsync(TimeSpan.FromSeconds(45));
+            }
+            if (name == "authorize" && scenario is Scenario.Lost or Scenario.Unresolved or Scenario.Blocked)
+            {
                 return new DurableOperationFailureObservation(new(DurableOperationFailurePhase.InCall,
                     DurableOperationEffectEvidence.Ambiguous, DurableOperationFailureDisposition.Retryable, "lost-reply"));
             }
-            if ((name == "authorize" && scenario == "refused") || (name == "revoke" && scenario == "declined-undo"))
+            if ((name == "authorize" && scenario is Scenario.Refused or Scenario.BlockedRefusal) || (name == "revoke" && scenario == Scenario.UndoRefused))
                 return new DurableOperationOutcomeObservation(new RequestFailureOutcome(new("refused"), StringValue("declined")));
             return new DurableOperationOutcomeObservation(new RequestResultOutcome(new("committed"),
                 StringValue(name switch { "reserve" => "stock", "authorize" => "payment", _ => "ok" })));
@@ -236,9 +377,8 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         public ValueTask<DurableOperationReconciliationObservation> ReconcileAsync(
             OperationContext context, DurableOperationReconciliationRequest request)
         {
-            Assert.Equal("authorize", request.Request.Contract.Definition.DefinitionId.Value);
-            Calls.Add("lookup");
-            return ValueTask.FromResult<DurableOperationReconciliationObservation>(scenario == "unresolved"
+            Calls.Add($"lookup({request.Request.Contract.Definition.DefinitionId.Value})");
+            return ValueTask.FromResult<DurableOperationReconciliationObservation>(scenario == Scenario.Unresolved
                 ? new DurableOperationUnresolved()
                 : new DurableOperationReconciledOutcome(new RequestResultOutcome(new("committed"), StringValue("payment"))));
         }
@@ -267,5 +407,37 @@ internal sealed partial class CancellableShipping(
         var booking = await shipping.Effect(book, order, unbook, "no carrier");
         await shipping.Complete();
         return "shipped";
+    }
+}
+
+internal sealed record FollowUpOrder(string Id, DateTimeOffset DueAt);
+
+[Process("shipping/follow-up", revision: "1")]
+internal sealed partial class ShippingWithFollowUp(
+    DurableRequestBindingCatalog bindings,
+    RequestProtocol<string, Decisions> reserve,
+    RequestProtocol<string, Decisions> release,
+    RequestContractReference notify) : ProcessModel<FollowUpOrder, string>
+{
+    static RequestTerminalOutcomeId Committed => new("committed");
+    static RequestTerminalOutcomeId Refused => new("refused");
+
+    protected override async ProcessTask<string> Execute(ProcessContext process, FollowUpOrder order)
+    {
+        var shipping = process.Scope("shipping", bindings, "review").CompensateOnCancellation("cancelled");
+        var stock = await shipping.Effect(reserve, order.Id, release, "unavailable");
+        await shipping.Complete();
+        if (order.Id == "pause")
+        {
+            await process.Timer(order.DueAt);
+            return "paused";
+        }
+
+        async ProcessTask Sent(string receipt) { }
+        async ProcessTask Declined(string reason) { }
+        await process.Effect(notify, order.Id, [
+            process.Outcome<string>(Committed, Sent),
+            process.Outcome<string>(Refused, Declined)]);
+        return "open";
     }
 }
