@@ -59,7 +59,10 @@ The binding admits sequential transitions on existing mapped entities and observ
 Every operation uses one registration, one trusted tenant partition and one native transaction.
 The service checks admission before opening a connection and authorizes locked snapshots before use.
 Point-read key and result projections must be pure. They cannot coordinate additional work.
-This initial target assumes that the tenant ID is the physical partition key. It rejects unsupported
+The initial atomic target uses the tenant ID as its physical partition key. Before opening a
+connection, admission checks both the logical tenant and the grant’s resolved partition against
+the bound tenant. A missing partition defaults to the tenant ID. A different partition is denied
+even when the tenant matches and the actor has the required capability. The target rejects unsupported
 attachments such as transition receipts, history and outbox on mutations. Native relation queries,
 entity creation, arbitrary SQL and interaction delivery still need their own qualification.
 
@@ -85,3 +88,58 @@ failure notification is still due even when every storage write rolled back.
 The design keeps transactional isolation, cancellation ownership and durable compensation independent.
 A weaker compensation strategy cannot satisfy a required atomic visibility guarantee. Nested regions,
 obligation transfer and resumable compensation remain part of [the recovery workstream](https://github.com/cohesivesystems/cohesive/issues/571).
+
+## Generated subject commands
+
+A generated process can require the same root transaction as an explicitly authored definition.
+For example, the [admission test](../../src/Cohesive.Tests/Postgres/PostgresAtomicProcessTests.cs)
+reads the order before confirming it. A second request observes the committed change.
+
+```csharp
+[Process("shop/admit", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class AdmitOrder : ProcessModel<string, Admission>
+{
+    protected override async ProcessTask<Admission> Execute(ProcessContext process, string input)
+    {
+        var found = await process.PointRead(Orders, input);
+        if (found.Entity == null)
+            return Admission.Missing;
+        if (found.Entity.Reserved == true)
+            return Admission.Conflict;
+        var confirmed = await process.Transition(Confirm, input);
+        return Admission.Accepted;
+    }
+}
+```
+
+The HTTP declaration retains the model, operation identity and generated dependencies.
+Declare it once and attach the host's persistence, trusted scope and authorization at startup.
+
+```csharp
+var process = new AdmitOrder();
+var admit = Service.Define(new("orders"), new("1"), process.Provenance)
+    .Require(new("orders.confirm"))
+    .Operation("admit").RunEphemerally(process, TimeSpan.FromSeconds(5))
+    .PostSubject("/orders/{orderId}/admit", r => r
+        .Accepted(Admission.Accepted)
+        .NotFound(Admission.Missing)
+        .Conflict(Admission.Conflict), subject: "orderId");
+
+app.MapServiceSubjectProcess(admit, storage.ForServices(), scope, policy,
+    (_, requirement) => requirement.Id);
+```
+
+The subject parameter defaults to `id`. The declaration supports a single finite operation.
+It reuses the same service document as `Run(process.Definition).ExecuteEphemerally(timeout)`.
+The automatic binding uses the model's own dependencies and requires an atomic target. PostgreSQL
+rejects configured receipt, history or outbox attachments that the local transaction cannot enlist.
+For an ordinary process, pass a separately prepared runtime to `MapServiceSubjectProcess(api, runtime)`.
+Its host owns resource authorization and must match the exact service declaration.
+
+Registration snapshots the complete enum mapping and rejects a second result classifier.
+Accepted (202) or NoContent (204) supplies the single success kind. The other options are
+NotFound (404), Conflict (409) and PreconditionFailed (412). Authorization, validation and
+execution errors retain their problem responses. Every enum return completes the process
+and permits commit, including one mapped to 409. Branch before writing for an ordinary refusal.
+A failed execution rolls back. A 202 here acknowledges recorded intent. Scheduling external work
+and recovering its result still require a separate durable mechanism.
