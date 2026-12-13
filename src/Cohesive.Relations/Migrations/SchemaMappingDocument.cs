@@ -5,6 +5,8 @@ using Cohesive.Authoring;
 using Cohesive.Model.Serialization;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.IR;
+using Cohesive.Relations.Compilation;
+using Cohesive.Relations.Serialization;
 using Cohesive.Relations.Model;
 
 namespace Cohesive.Relations.Migrations;
@@ -109,6 +111,26 @@ public sealed class SchemaMappingDocument
     public RelationshipCatalog Relationships { get; }
     /// <summary>Explicit scalar assignments in ordinal target field order.</summary>
     public ImmutableArray<SchemaMappingField> Fields { get; }
+
+    /// <summary>Declared root identity field.</summary>
+    [JsonIgnore]
+    public FieldName SourceIdentity => codomainKey;
+
+    /// <summary>Declared output identity field.</summary>
+    [JsonIgnore]
+    public FieldName TargetIdentity => domainKey;
+
+    /// <summary>Compiles the derived pullback with the pinned schema and relationship snapshots.</summary>
+    /// <returns>The full-demand reference plan.</returns>
+    /// <exception cref="InvalidOperationException">The pullback failed semantic compilation.</exception>
+    public CompiledRelationQueryPlan Compile()
+    {
+        var source = ShapeGraphDocument.FromGraph(Codomain.Graph);
+        var result = RelationQueryStaticCompiler.Compile(new(Pullback().CreateDocument(),
+            Domain.Graph.Id == Codomain.Graph.Id ? [source] : [source, ShapeGraphDocument.FromGraph(Domain.Graph)],
+            RelationshipCatalogDocument.FromCatalog(Relationships)));
+        return result.Plan ?? throw new InvalidOperationException(string.Join(", ", result.Diagnostics));
+    }
 
     /// <summary>Fingerprints the canonical document, including its governing schema snapshots.</summary>
     /// <returns>Lowercase SHA-256 digest of the canonical UTF-8 document.</returns>
