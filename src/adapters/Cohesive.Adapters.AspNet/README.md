@@ -2,6 +2,24 @@
 
 ASP.NET Core endpoint and request-binding adapters for Cohesive APIs, entities, relations, processes, and identity context.
 
+## Secure service operations
+
+For service operations declared with `.Require(new("notes.write"))` and
+`.Require(new("notes.read"))`, register matching ASP.NET policies once before building the host.
+
+```csharp
+using Cohesive.Adapters.AspNet;
+
+builder.Services.AddCohesiveAuthorization()
+    .AddPolicy("notes.write", policy => policy.RequireClaim("permission", "notes.write"))
+    .AddPolicy("notes.read", policy => policy.RequireClaim("permission", "notes.read"));
+```
+
+Configure authentication and the trusted Cohesive operation context separately.
+`MapServiceAcceptedProcess` maps admission and result requirements independently.
+Missing names fail at mapping time. An explicit `authorizationPolicyResolver` overrides
+this convention, including for dynamic policies. Service grants still apply.
+
 ## Install
 
 ```bash
@@ -66,7 +84,7 @@ app.MapApiDefinition(
     });
 ```
 
-For secured operations, supply an `AspNetAuthorizationPolicyResolver`. Mapping fails closed before registering any
+For secured operations without the host convention, supply an `AspNetAuthorizationPolicyResolver`. Mapping fails closed before registering any
 route when a definition contains an authorization requirement without a valid ASP.NET policy projection.
 
 This surface previously lived in the `Cohesive.Api` assembly and namespace. Existing ASP.NET hosts must reference

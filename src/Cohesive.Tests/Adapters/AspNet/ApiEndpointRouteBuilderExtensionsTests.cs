@@ -174,6 +174,30 @@ public sealed class ApiEndpointRouteBuilderExtensionsTests
     }
 
     [Fact]
+    public void HostPolicyConvention_RequiresRegistrationAndHonorsExplicitResolver()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddCohesiveAuthorization()
+            .AddPolicy("execution.inspect", policy => policy.RequireAuthenticatedUser());
+        var app = builder.Build();
+        app.MapApiEndpoint(SecuredInspectEndpoint(), (string instance) => Results.Ok(instance));
+        var endpoint = Assert.Single(((IEndpointRouteBuilder)app).DataSources.SelectMany(s => s.Endpoints));
+        Assert.Equal("execution.inspect", Assert.Single(endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>()).Policy);
+
+        var missing = WebApplication.CreateSlimBuilder();
+        missing.Services.AddCohesiveAuthorization();
+        var other = missing.Build();
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            other.MapApiEndpoint(SecuredInspectEndpoint(), (string instance) => Results.Ok(instance)));
+        Assert.Contains("execution.inspect", error.Message);
+        Assert.Empty(((IEndpointRouteBuilder)other).DataSources.SelectMany(s => s.Endpoints));
+        other.MapApiEndpoint(SecuredInspectEndpoint(), (string instance) => Results.Ok(instance),
+            authorizationPolicyResolver: ResolvePolicy);
+        var custom = Assert.Single(((IEndpointRouteBuilder)other).DataSources.SelectMany(s => s.Endpoints));
+        Assert.Equal(InspectPolicy, Assert.Single(custom.Metadata.GetOrderedMetadata<IAuthorizeData>()).Policy);
+    }
+
+    [Fact]
     public void MapApiDefinition_MissingPolicyResolver_FailsBeforeCreatingAnyHandlersOrRoutes()
     {
         var definition = Cohesive.Api.Api.Define("Execution")
