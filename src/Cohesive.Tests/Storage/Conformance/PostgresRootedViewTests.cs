@@ -50,6 +50,52 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [PostgresFact]
+    public async Task RootedViewRefreshParticipatesInCallerRollbackAndCommit()
+    {
+        var schema = "rooted_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        var original = new Stop("1", "a", "Dock", "D");
+        var current = original;
+        var sources = new RootedPageSources().Bind<Stop>((keys, _) =>
+            Task.FromResult(keys.Contains(current.LoadId) ? new[] { current } : Array.Empty<Stop>()));
+        var view = new PostgresRootedView<Load, Route>(sql, "routes", Routes(false), sources,
+            "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), schema);
+        await using var setup = new NpgsqlCommand($"""
+            create schema {schema};
+            create table {schema}.loads(id text collate "C" primary key);
+            insert into {schema}.loads values ('a');
+            """, sql);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            await view.InitializeAsync();
+            await view.BackfillAsync();
+            current = original with { Name = "Renamed" };
+            await using (var tx = await sql.BeginTransactionAsync())
+            {
+                Assert.Equal(1, await view.ApplyInTransactionAsync(tx, original, current));
+                Assert.Equal("Renamed", await Label());
+                await tx.RollbackAsync();
+            }
+            Assert.Equal("Dock", await Label());
+            await using (var tx = await sql.BeginTransactionAsync())
+            {
+                Assert.Equal(1, await view.ApplyInTransactionAsync(tx, original, current));
+                await tx.CommitAsync();
+            }
+            Assert.Equal("Renamed", await Label());
+        }
+        finally
+        {
+            await using var cleanup = new NpgsqlCommand($"drop schema {schema} cascade", sql);
+            await cleanup.ExecuteNonQueryAsync();
+        }
+
+        async Task<string> Label() => Assert.Single((await view.GetAsync("a"))!.Stops).Label;
+    }
+
+    [PostgresFact]
     public async Task RootedViewRejectsForeignOrSnapshotTransactionsBeforeReading()
     {
         var connectionString = Environment.GetEnvironmentVariable(ConnectionVariable);

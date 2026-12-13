@@ -1,6 +1,17 @@
 name: load-search
 on:
   pull_request:
+    paths:
+      - 'eng/examples/load-search/**'
+      - 'src/Cohesive/**'
+      - 'src/Cohesive.Relations/**'
+      - 'src/adapters/Cohesive.Adapters.Postgres/**'
+      - 'src/adapters/Cohesive.Adapters.Sql/**'
+      - 'src/adapters/Cohesive.Adapters.Mongo*/**'
+      - '**/Directory.Build.*'
+      - '**/Directory.Packages.props'
+      - '**/global.json'
+      - '.github/workflows/load-search.yml'
   push:
     branches: [main]
   workflow_dispatch:
