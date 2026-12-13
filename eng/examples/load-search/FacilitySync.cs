@@ -10,11 +10,11 @@ using Npgsql;
 // One fresh Load Search partition per example database. The worker owns the SQL
 // session while enumerating. The relation remains responsible for all routing.
 internal sealed class FacilitySync(NpgsqlConnection sql, IMongoCollection<Facility> facilities,
-    NpgsqlDataSource operators)
+    NpgsqlDataSource? operators, Expression<Func<Facility, string?>>? selector = null)
 {
     readonly Dictionary<string, PostgresRootedView<Load, Route>> bindings = [];
     internal PostgresRootedView<Load, Route> InitialView { get; } =
-        LoadSearch.Bind(sql, facilities, operatorDataSource: operators);
+        LoadSearch.Bind(sql, facilities, operatorDataSource: operators, facilityName: selector);
 
     // Only the projected facility field varies. All bindings share the same
     // partition, MongoDB collection, session and impact routes.
@@ -74,6 +74,14 @@ internal sealed class FacilitySync(NpgsqlConnection sql, IMongoCollection<Facili
     // Publish a receipt only after the refresh and the token commit together.
     internal async IAsyncEnumerable<long> FollowAsync([EnumeratorCancellation] CancellationToken ct)
     {
+        await foreach (var affected in PollAsync(ct))
+            if (affected is long count)
+                yield return count;
+    }
+
+    // Null marks an empty batch. Zero is a committed event with no affected roots.
+    internal async IAsyncEnumerable<long?> PollAsync([EnumeratorCancellation] CancellationToken ct)
+    {
         // Capture registrations at the first read. Only this enumerator switches
         // revisions. Callers retain stable handles for explicit SQL delivery.
         var active = InitialView;
@@ -86,8 +94,10 @@ internal sealed class FacilitySync(NpgsqlConnection sql, IMongoCollection<Facili
         using var cursor = await facilities.WatchAsync(Options(BsonSerializer.Deserialize<BsonDocument>(position)), ct);
         while (await cursor.MoveNextAsync(ct))
         {
+            var empty = true;
             foreach (var change in cursor.Current)
             {
+                empty = false;
                 ct.ThrowIfCancellationRequested();
                 var before = change.FullDocumentBeforeChange;
                 var after = change.FullDocument;
@@ -131,6 +141,8 @@ internal sealed class FacilitySync(NpgsqlConnection sql, IMongoCollection<Facili
                 position = next;
                 lastCheckpoint = Stopwatch.GetTimestamp();
             }
+            if (empty)
+                yield return null;
         }
         throw new InvalidOperationException("Facility change stream ended. Check source continuity before restarting.");
 
