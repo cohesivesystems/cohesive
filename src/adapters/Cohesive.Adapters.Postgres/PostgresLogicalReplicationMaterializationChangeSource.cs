@@ -19,7 +19,7 @@ namespace Cohesive.Adapters.Postgres;
 /// and then invoke <see cref="SettleAsync"/> explicitly. The dedicated slot, publication, database incarnation,
 /// physical plan, placement, and operator-owned slot generation are authenticated into every durable position.
 /// </remarks>
-public sealed class PostgresLogicalReplicationMaterializationChangeSource :
+public sealed partial class PostgresLogicalReplicationMaterializationChangeSource :
     IMaterializationRetainedChangeSource,
     IMaterializationSettlingSource
 {
@@ -51,6 +51,7 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
     readonly SemaphoreSlim operationGate = new(initialCount: 1, maxCount: 1);
     readonly object settlementGate = new();
     readonly Dictionary<MaterializationSettlementId, SettlementRecord> settlements = [];
+    readonly Queue<MaterializationSettlementId> settlementOrder = new();
 
     PostgresLogicalReplicationMaterializationChangeSource(
         PostgresMaterializationSource baseline,
@@ -468,6 +469,15 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
         context.CancellationToken.ThrowIfCancellationRequested();
         var startedAtUtc = context.UtcNow.ToUniversalTime();
 
+        // With bounded local history the ID itself must bind the checkpoint and position,
+        // even after eviction. PostgreSQL remains authoritative for confirmed progress.
+        if (policy.MaximumCachedSettlements.HasValue && request.Id != CreateSettlementId(request.Checkpoint, request.Position))
+            return SettlementRejected(
+                MaterializationSourceSettlementDisposition.IdentityConflict,
+                MaterializationSourceDiagnosticCodes.SettlementIdentityConflict,
+                "Bounded settlement history requires a deterministic checkpoint and position identity.",
+                request, expected: "CreateSettlementId(checkpoint, position)", observed: "different settlement identity");
+
         lock (settlementGate)
         {
             if (settlements.TryGetValue(request.Id, out var prior))
@@ -618,6 +628,12 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
                 }
                 else
                 {
+                    if (policy.MaximumCachedSettlements is int capacity)
+                    {
+                        if (settlementOrder.Count == capacity)
+                            settlements.Remove(settlementOrder.Dequeue());
+                        settlementOrder.Enqueue(request.Id);
+                    }
                     settlements.Add(request.Id, new(request, receipt));
                 }
             }

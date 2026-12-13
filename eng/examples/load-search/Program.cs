@@ -46,7 +46,7 @@ foreach (var slot in new[] { "load_search_loads", "load_search_stops" })
     create.Parameters.AddWithValue(slot);
     await create.ExecuteNonQueryAsync(ct);
 }
-var changes = new SqlChanges(sql, database, Replication, positionKey);
+var changes = await SqlChanges.BindAsync(database, facilities, Replication, positionKey, ct);
 await changes.ProvisionAsync(view, ct);
 // Reject dependency publication on the second page after its documents have been written.
 await new NpgsqlCommand($"""
@@ -80,10 +80,17 @@ Check((await view.GetAsync("a", ct))!.Stops.Single().Name == "Dock");
 // This load sorts behind the interrupted cursor. Only the retained WAL event can supply it.
 Check(await view.GetAsync("0", ct) is null);
 await changes.ProvisionAsync(view, ct);
-await using (var catchUp = changes.FollowAsync(view, ct).GetAsyncEnumerator())
+await using (var catchUp = changes.FollowAsync(ct).GetAsyncEnumerator())
 {
     Check(await catchUp.MoveNextAsync() && catchUp.Current == (1, 0));
     Check(await view.GetAsync("0", ct) is not null);
+    await using var duplicate = changes.FollowAsync(ct).GetAsyncEnumerator();
+    try
+    {
+        await duplicate.MoveNextAsync();
+        throw new InvalidOperationException("Expected a duplicate consumer rejection.");
+    }
+    catch (InvalidOperationException error) when (error.Message.Contains("already has a consumer", StringComparison.Ordinal)) { }
     await new NpgsqlCommand("delete from loads where id='0'", sql).ExecuteNonQueryAsync(ct);
     Check(await catchUp.MoveNextAsync() && catchUp.Current == (1, 0));
     Check(await view.GetAsync("0", ct) is null);
@@ -136,8 +143,8 @@ await new NpgsqlCommand($"""
     """, sql).ExecuteNonQueryAsync(ct);
 try
 {
-    var stops = await changes.StopsAsync(ct);
-    await stops.PollAsync(view, ct);
+    await using var failed = changes.FollowAsync(ct).GetAsyncEnumerator();
+    await failed.MoveNextAsync();
     throw new InvalidOperationException("Expected stop checkpoint rejection.");
 }
 catch (PostgresException e) when (e.ConstraintName == "reject_move") { }
@@ -148,8 +155,7 @@ await new NpgsqlCommand($"alter table {LoadSearch.StorageSchema}.sql_positions d
 
 // Simulate a crash after the durable retry but before feedback. A new reader
 // must settle that exact checkpoint and deliver the next transaction only.
-var retry = await changes.StopsAsync(ct);
-var committedMove = await retry.CommitPageAsync(view, ct);
+var committedMove = await changes.Stops.CommitPageAsync(sql, view, ct);
 Check(committedMove.Affected == 2 && committedMove.Pending is not null);
 Check(!await MoveConfirmedAsync());
 Check((await view.GetAsync("a", ct))!.Stops.Count == 0);
@@ -162,8 +168,12 @@ await facilities.DeleteOneAsync(f => f.Id == "f", ct);
 Check(await subscription.MoveNextAsync() && subscription.Current == 3);
 Check((await view.GetAsync("e", ct))!.Stops.Single().Name is null);
 await new NpgsqlCommand("delete from loads where id='b'", sql).ExecuteNonQueryAsync(ct);
-await using var sqlChanges = changes.FollowAsync(view, ct).GetAsyncEnumerator();
-Check(await sqlChanges.MoveNextAsync() && sqlChanges.Current == (1, 0));
+// Recreate the worker once to exercise recovery with no local replay history.
+changes = await SqlChanges.BindAsync(database, facilities, Replication, positionKey, ct);
+await using var sqlChanges = changes.FollowAsync(ct).GetAsyncEnumerator();
+var firstPass = sqlChanges.MoveNextAsync().AsTask();
+Check((await view.GetAsync("e", ct))!.Stops.Single().Name is null);
+Check(await firstPass && sqlChanges.Current == (1, 0));
 Check(await view.GetAsync("b", ct) is null);
 Check(await MoveConfirmedAsync());
 
@@ -206,7 +216,7 @@ try
     throw new InvalidOperationException("Expected SQL subscriber revision rejection.");
 }
 catch (RootedViewRevisionChangedException e) when (e.PublishedRevision == display.Revision) { }
-await using (var rebound = changes.FollowAsync(display, ct).GetAsyncEnumerator())
+await using (var rebound = changes.FollowAsync(ct, f => f.DisplayName).GetAsyncEnumerator())
     Check(await rebound.MoveNextAsync() && rebound.Current == (1, 0));
 await using (var applied = new NpgsqlCommand($"""
     select revision from {LoadSearch.StorageSchema}.sql_positions where source='loads'
@@ -266,20 +276,29 @@ await using (var oversized = new NpgsqlCommand("""
     insert into stops select 'batch-' || n, 'e', 'missing' from generate_series(1, $1) n
     """, sql))
 {
-    oversized.Parameters.AddWithValue(PostgresSync<Stop>.PageSize + 1);
+    oversized.Parameters.AddWithValue(SqlChanges.TransactionLimit + 1);
     await oversized.ExecuteNonQueryAsync(ct);
 }
 try
 {
-    var stopFeed = await changes.StopsAsync(ct);
-    await stopFeed.PollAsync(resumedDisplay, ct);
+    await using var overLimit = changes.FollowAsync(ct, f => f.DisplayName).GetAsyncEnumerator();
+    await overLimit.MoveNextAsync();
     throw new InvalidOperationException("Expected an oversized replication transaction.");
 }
 catch (PostgresLogicalReplicationException e) when (e.FailureKind == PostgresLogicalReplicationFailureKind.TransactionLimitExceeded) { }
 Check(await StopPositionAsync() == priorStopPosition);
 Check((await resumedDisplay.GetAsync("e", ct))!.Stops.Count == 1);
 
-Console.WriteLine("Passed PostgreSQL replay and feedback recovery, revision cutover, missing binding recovery, rollback, resume, automatic facility capture, checkpoint replay, shared rename, missing insert, unrelated change, move, deletes and rebuild parity.");
+// Raising only the hard transaction limit must preserve the checkpoint and read the
+// entire transaction in one pass even though it exceeds the preferred page budget.
+var recovered = await SqlChanges.BindAsync(database, facilities, Replication, positionKey, ct,
+    transactionLimit: SqlChanges.TransactionLimit + 1);
+await using (var bulk = recovered.FollowAsync(ct, f => f.DisplayName).GetAsyncEnumerator())
+    Check(await bulk.MoveNextAsync() && bulk.Current == (0, SqlChanges.TransactionLimit + 1));
+Check(await StopPositionAsync() != priorStopPosition);
+Check((await resumedDisplay.GetAsync("e", ct))!.Stops.Count == SqlChanges.TransactionLimit + 2);
+
+Console.WriteLine("Passed bulk transaction recovery, single-consumer enforcement, PostgreSQL replay and feedback recovery, revision cutover, missing binding recovery, rollback, resume, automatic facility capture, checkpoint replay, shared rename, missing insert, unrelated change, move, deletes and rebuild parity.");
 
 async Task<string> StopPositionAsync()
 {

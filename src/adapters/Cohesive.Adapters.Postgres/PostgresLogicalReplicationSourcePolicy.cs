@@ -87,9 +87,12 @@ public sealed record PostgresLogicalReplicationSourcePolicy
     /// <param name="retentionDangerTime">
     /// Positive unsettled or inactive duration at which health becomes retention-dangerous.
     /// </param>
+    /// <param name="maximumCachedSettlements">Positive number of recent receipts to retain, or null for
+    /// source-lifetime conflict detection. A bound requires deterministic settlement IDs. Evicted requests
+    /// recheck the slot and may receive a new receipt timestamp.</param>
     /// <param name="maximumPositionCharacters">Positive maximum encoded authenticated source-position characters.</param>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// A transaction, read, retention, or position bound is not positive or exceeds its supported CLR allocation
+    /// A transaction, read, retention, settlement cache, or position bound is not positive or exceeds its supported CLR allocation
     /// boundary; reconnect attempts or delay are negative; a confirmation duration is not positive; or the polling
     /// interval exceeds the confirmation timeout.
     /// </exception>
@@ -104,7 +107,8 @@ public sealed record PostgresLogicalReplicationSourcePolicy
         TimeSpan? settlementConfirmationPollInterval = null,
         long retentionDangerBytes = DefaultRetentionDangerBytes,
         TimeSpan? retentionDangerTime = null,
-        int maximumPositionCharacters = DefaultMaximumPositionCharacters)
+        int maximumPositionCharacters = DefaultMaximumPositionCharacters,
+        int? maximumCachedSettlements = null)
     {
         if (maximumTransactionChanges <= 0 || maximumTransactionChanges >= Array.MaxLength)
         {
@@ -197,6 +201,9 @@ public sealed record PostgresLogicalReplicationSourcePolicy
                 "A logical-replication source-position character bound must be positive.");
         }
 
+        if (maximumCachedSettlements is <= 0)
+            throw new ArgumentOutOfRangeException(nameof(maximumCachedSettlements));
+        MaximumCachedSettlements = maximumCachedSettlements;
         MaximumTransactionChanges = maximumTransactionChanges;
         MaximumTransactionBytes = maximumTransactionBytes;
         MaximumTransactionsPerRead = maximumTransactionsPerRead;
@@ -209,6 +216,10 @@ public sealed record PostgresLogicalReplicationSourcePolicy
         RetentionDangerTime = effectiveRetentionDangerTime;
         MaximumPositionCharacters = maximumPositionCharacters;
     }
+
+    /// <summary>Optional FIFO receipt limit. Bounded sources require IDs from
+    /// <see cref="PostgresLogicalReplicationMaterializationChangeSource.CreateSettlementId"/>.</summary>
+    public int? MaximumCachedSettlements { get; }
 
     /// <summary>Hard maximum raw mutations and final canonical deliveries for one indivisible transaction.</summary>
     public int MaximumTransactionChanges { get; }

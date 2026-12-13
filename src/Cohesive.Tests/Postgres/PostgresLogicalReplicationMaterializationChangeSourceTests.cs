@@ -586,6 +586,32 @@ public sealed partial class PostgresRelationQuerySourceReaderTests
     }
 
     [Fact]
+    public async Task LogicalReplication_BoundedReceiptsRecheckEvictedProgressAndRejectReusedIds()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new PostgresLogicalReplicationSourcePolicy(maximumCachedSettlements: 0));
+        await using var fixture = await CreateLogicalFixtureAsync(
+            PostgresLogicalReplicationReplicaIdentityKind.Full, new(maximumCachedSettlements: 1));
+        var context = OperationContext.Create();
+        var position = await fixture.Source.CaptureRetainedStartPositionAsync(context, fixture.Source.Scope);
+        MaterializationSourceSettlementRequest Request(MaterializationCheckpointId checkpoint) =>
+            new(PostgresLogicalReplicationMaterializationChangeSource.CreateSettlementId(checkpoint, position),
+                checkpoint, position, context.UtcNow);
+        var first = Request(new("first"));
+        var second = Request(new("second"));
+        await fixture.Source.SettleAsync(context, first);
+        await fixture.Source.SettleAsync(context, second);
+        await fixture.Source.SettleAsync(context, second);
+        Assert.Equal(2, fixture.Protocol.Settlements.Count);
+        var conflict = await fixture.Source.SettleAsync(context,
+            new(first.Id, second.Checkpoint, position, context.UtcNow));
+        Assert.Equal(MaterializationSourceSettlementDisposition.IdentityConflict, conflict.Disposition);
+        Assert.Equal(2, fixture.Protocol.Settlements.Count);
+        var replay = await fixture.Source.SettleAsync(context, first);
+        Assert.Equal(MaterializationSourceSettlementDisposition.Replayed, replay.Disposition);
+        Assert.Equal(3, fixture.Protocol.Settlements.Count);
+    }
+
+    [Fact]
     public async Task LogicalReplication_SettlementReplayAcceptsConcurrentSlotAdvance()
     {
         await using var fixture = await CreateLogicalFixtureAsync(

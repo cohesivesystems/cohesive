@@ -3,10 +3,6 @@ using System.Text.Json;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Prelude;
 using Cohesive.Relations.Acquisition;
-using Cohesive.Relations.Authoring;
-using Cohesive.Relations.Compilation;
-using Cohesive.Relations.Execution;
-using Cohesive.Relations.Physical;
 using Cohesive.Storage.Materialization;
 using Npgsql;
 using Feed = Cohesive.Adapters.Postgres.PostgresLogicalReplicationMaterializationChangeSource;
@@ -15,71 +11,48 @@ using Feed = Cohesive.Adapters.Postgres.PostgresLogicalReplicationMaterializatio
 // Each slot carries one whole table. Only the rooted view decides which loads to refresh.
 internal sealed class PostgresSync<T> where T : class
 {
-    internal const int PageSize = 32;
+    const int PageSize = 32;
     static readonly TimeSpan IdleCheckpointInterval = TimeSpan.FromMinutes(1);
     const int PageBytes = 1_000_000;
     const string Checkpoints = LoadSearch.StorageSchema + ".sql_positions";
-    readonly NpgsqlConnection sql;
     readonly Feed feed;
     readonly string table;
     readonly Func<RelationQuerySourceReadObservation, T> decode;
 
-    PostgresSync(NpgsqlConnection sql, Feed feed, string table, Func<RelationQuerySourceReadObservation, T> decode)
+    PostgresSync(Feed feed, string table, Func<RelationQuerySourceReadObservation, T> decode)
     {
-        this.sql = sql;
         this.feed = feed;
         this.table = table;
         this.decode = decode;
     }
 
-    internal static async Task<PostgresSync<T>> BindAsync(NpgsqlConnection sql, NpgsqlDataSource database,
-        PostgresLogicalReplicationConnectionFactory replication, ReadOnlyMemory<byte> positionKey,
+    internal static async Task<PostgresSync<T>> BindAsync(NpgsqlDataSource database,
+        PostgresLogicalReplicationConnectionFactory replication, ReadOnlyMemory<byte> positionKey, PostgresLogicalReplicationSourcePolicy policy,
         string table, Expression<Func<T, string>> identity, Action<PostgresRelationQueryTableBindingBuilder<T>> columns,
         Func<RelationQuerySourceReadObservation, T> decode, CancellationToken ct)
     {
         var authority = $"load-search/{table}/v1";
-        var author = RelationQuery.Expression();
-        var shape = author.Clr.Shape<T>();
-        var input = author.Source(shape);
-        var query = author.BuildQuery(new(authority), new(table), author.Rows(input, id: "rows"));
-        var compilation = RelationQueryStaticCompiler.Compile(new(query.CreateDocument(), author.ShapeDocuments));
-        var plan = compilation.Plan ?? throw new InvalidOperationException(string.Join(Environment.NewLine, compilation.Diagnostics));
-        var placement = RelationQueryPlacement.For(plan);
-        var source = placement.Source(authority, PostgresRelationQuerySourceTargetProfile.Default,
-            limits: new(PageSize, PageSize, PageSize, 1));
-        var placed = placement.PlaceSource(source, shape).Identity(identity).FieldsBySemanticPath();
-        var authored = placement.Build().RequireValue();
         var id = new PostgresRelationQueryColumnOptions(scalarType: PostgresRelationQueryScalarType.Text,
             textSemantics: new(collation: "C", equality: PostgresRelationQueryTextEqualitySemantics.Ordinal,
                 ordering: PostgresRelationQueryTextOrderingSemantics.Ordinal,
                 orderingDomain: new($"ck_{table}_id_ascii", authority)),
             ordering: PostgresRelationQueryOrderingCapability.Exact | PostgresRelationQueryOrderingCapability.StableUnique);
-        var storage = PostgresRelationQueryBinding.For(authored, explicitAuthority: authority)
-            .Database(new("load-search/database")).Table(authored.GetInput(placed), table, mapping =>
-            {
-                mapping.Schema("public").ColumnsExplicitly().Column(identity, "id", id).Identity(identity, "id", id);
-                columns(mapping);
-            }).Build().RequireValue();
-        var physical = RelationQueryPhysicalPlanner.Compile(plan, RelationQueryInMemoryInterpreter.Default.Realize(plan),
-            authored.Placement, new(id: new(authority), conventionSetVersion: authored.Placement.ConventionSetVersion,
-                maximumBatchSize: PageSize, maximumBufferedRows: PageSize, maximumLocalRows: PageSize,
-                maximumFanOut: PageSize, maximumReferenceKeysPerObservation: PageSize, maximumConcurrency: 1));
-        var reads = physical.Plan ?? throw new InvalidOperationException(string.Join(Environment.NewLine, physical.Diagnostics));
-        var runtime = new PostgresNpgsqlRuntimeBinding(storage.Database, database, authority, replication);
-        var reader = new PostgresRelationQuerySourceReader(plan, reads, source.Id, storage, database, runtime,
-            new(maximumBatchKeys: PageSize, maximumRowsPerRead: PageSize, maximumPageItems: PageSize, maximumPageBytes: PageBytes));
+        var runtime = new PostgresNpgsqlRuntimeBinding(new("load-search/database"), database, authority, replication);
         var name = $"load_search_{table}";
-        var feed = await Feed.CreateAsync(reader, reads.Placement.Bindings.Single(), runtime,
-            new(name, name, authority, new(PostgresLogicalReplicationReplicaIdentityKind.Full),
-                PostgresLogicalReplicationBeforeImageRequirement.Required), positionKey,
-            policy: new(maximumTransactionChanges: PageSize, maximumTransactionBytes: PageBytes, maximumTransactionsPerRead: 1,
-                readInactivityTimeout: TimeSpan.FromSeconds(2)),
-            cancellationToken: ct);
-        return new(sql, feed, table, decode);
+        var binding = new PostgresLogicalReplicationBinding(name, name, authority,
+            new(PostgresLogicalReplicationReplicaIdentityKind.Full), PostgresLogicalReplicationBeforeImageRequirement.Required);
+        var feed = await Feed.CreateTableAsync(runtime, binding, "public", table, identity, mapping =>
+        {
+            mapping.Column(identity, "id", id).Identity(identity, "id", id);
+            columns(mapping);
+        }, positionKey, reads: new(maximumBatchKeys: PageSize, maximumRowsPerRead: PageSize,
+            maximumPageItems: PageSize, maximumPageBytes: PageBytes), policy: policy, cancellationToken: ct);
+        return new(feed, table, decode);
     }
 
-    internal async Task ProvisionAsync(PostgresRootedView<Load, Route> view, CancellationToken ct)
+    internal async Task ProvisionAsync(NpgsqlConnection sql, PostgresRootedView<Load, Route> view, CancellationToken ct)
     {
+        if (await ReadCheckpointAsync(sql, view, ct) is not null) return;
         var context = OperationContext.Create(cancellationToken: ct);
         var start = await feed.CaptureRetainedStartPositionAsync(context, feed.Scope);
         await using var insert = new NpgsqlCommand($"""
@@ -91,19 +64,24 @@ internal sealed class PostgresSync<T> where T : class
         insert.Parameters.AddWithValue(view.Revision);
         insert.Parameters.AddWithValue(Checkpoint(start));
         if (await insert.ExecuteNonQueryAsync(ct) == 0)
-            await ReadCheckpointAsync(view, ct);
+            _ = await RequireCheckpointAsync(sql, view, ct);
     }
 
-    async Task<string> ReadCheckpointAsync(PostgresRootedView<Load, Route> view, CancellationToken ct)
+    async Task<string?> ReadCheckpointAsync(NpgsqlConnection sql, PostgresRootedView<Load, Route> view, CancellationToken ct)
     {
         await using var read = new NpgsqlCommand($"""
-            select checkpoint from {Checkpoints} where source=$1 and dependencies=$2
+            select checkpoint, dependencies from {Checkpoints} where source=$1
             """, sql);
         read.Parameters.AddWithValue(table);
-        read.Parameters.AddWithValue(view.DependencyFingerprint);
-        return await read.ExecuteScalarAsync(ct) as string
-            ?? throw new InvalidOperationException($"Missing or incompatible {table} position.");
+        await using var row = await read.ExecuteReaderAsync(ct);
+        if (!await row.ReadAsync(ct)) return null;
+        if (row.GetString(1) != view.DependencyFingerprint)
+            throw new InvalidOperationException($"Incompatible {table} position.");
+        return row.GetString(0);
     }
+
+    async Task<string> RequireCheckpointAsync(NpgsqlConnection sql, PostgresRootedView<Load, Route> view, CancellationToken ct) =>
+        await ReadCheckpointAsync(sql, view, ct) ?? throw new InvalidOperationException($"Missing {table} position.");
 
     static string Checkpoint(MaterializationSourcePosition position)
     {
@@ -113,21 +91,22 @@ internal sealed class PostgresSync<T> where T : class
     }
 
     // Read one bounded page. Repeating settlement first covers a crash after commit but before feedback.
-    internal async Task<long> PollAsync(PostgresRootedView<Load, Route> view, CancellationToken ct)
+    internal async Task<long> PollAsync(NpgsqlConnection sql, PostgresRootedView<Load, Route> view, CancellationToken ct)
     {
-        var page = await CommitPageAsync(view, ct);
+        var page = await CommitPageAsync(sql, view, ct);
         if (page.Pending is not null)
             await SettleAsync(page.Pending, OperationContext.Create(cancellationToken: ct));
         return page.Affected;
     }
 
-    internal async Task<(long Affected, string? Pending)> CommitPageAsync(PostgresRootedView<Load, Route> view, CancellationToken ct)
+    internal async Task<(long Affected, string? Pending)> CommitPageAsync(NpgsqlConnection sql, PostgresRootedView<Load, Route> view, CancellationToken ct)
     {
-        var saved = await ReadCheckpointAsync(view, ct);
+        var saved = await RequireCheckpointAsync(sql, view, ct);
         var context = OperationContext.Create(cancellationToken: ct);
         var prior = await SettleAsync(saved, context);
         var position = prior.Position;
         var page = await feed.ReadChangesAsync(context, new(feed.Scope, position, PageSize, PageBytes));
+        // Inactivity without scan progress is a provider exception, never a Progressed page.
         if (page.ThroughPosition == position)
         {
             if (!page.Deliveries.IsEmpty || page.State != MaterializationChangePageState.CaughtUp)
