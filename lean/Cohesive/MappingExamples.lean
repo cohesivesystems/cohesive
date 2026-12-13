@@ -1,3 +1,4 @@
+import Cohesive.Json
 import Cohesive.RelationSyntax
 import Cohesive.ShapeSyntax
 
@@ -63,6 +64,64 @@ example : Enrichment Driver Carrier Label := enrichment {
   expect atMostOne
   select { DriverId := source.Id, CarrierName := lookup.Name }
   otherwise { DriverId := source.Id, CarrierName := lookup.Name }
+}
+
+abbrev Run := shape { DriverId : integer, Code : text }
+abbrev RunDto := shape { Code : text, Carrier : integer }
+abbrev Schedule := shape { DriverId : integer, Runs : collection RunDto, Assigned : flag }
+
+def schedules : CollectionEnrichment Driver Run Schedule := enrichment {
+  on source.Id == lookup.DriverId
+  expect many
+  select {
+    DriverId := source.Id,
+    Runs := collect { Code := lookup.Code, Carrier := source.CarrierId },
+    Assigned := true
+  }
+}
+
+private def runs : List (Record Run) :=
+  [(7, "Z", ()), (3, "X", ()), (7, "A", ()), (7, "Z", ())]
+
+private def schedule : Record Schedule :=
+  (7, [("Z", 10, ()), ("A", 10, ()), ("Z", 10, ())], true, ())
+
+example : schedules.applyAll runs [ada, maxDriver, ada] =
+    [schedule, (9, [], true, ()), schedule] := rfl
+
+example : schedules.applyAll [] [ada] = [(7, [], true, ())] := rfl
+example : schedules.applyAll runs [] = [] := rfl
+
+example (dto : Record Schedule) : decode Schedule (encode Schedule dto) = .ok dto :=
+  decode_encode Schedule dto (by simp [Shape.WellFormed, Shape.names])
+
+#guard match Lean.Json.parse (encode Schedule schedule).compress >>= decode Schedule with
+  | .ok dto => dto == schedule
+  | .error _ => false
+
+#guard match decode Schedule ((encode Schedule schedule).setObjVal! "Runs"
+    (.arr #[encode RunDto ("Z", 10, ()), .null])) with
+  | .error err => err.startsWith "Runs: [1]:"
+  | .ok _ => false
+
+/-- error: expected source.field -/
+#guard_msgs in
+example : CollectionEnrichment Driver Run Schedule := enrichment {
+  on source.Id == lookup.DriverId
+  expect many
+  select {
+    DriverId := lookup.DriverId,
+    Runs := collect { Code := lookup.Code, Carrier := source.CarrierId },
+    Assigned := true
+  }
+}
+
+/-- error: expected a collected field -/
+#guard_msgs in
+example : CollectionEnrichment Driver Run Label := enrichment {
+  on source.Id == lookup.DriverId
+  expect many
+  select { DriverId := source.Id, CarrierName := "none" }
 }
 
 end Cohesive.Examples.Fleet

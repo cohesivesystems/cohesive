@@ -12,6 +12,7 @@ mutual
     | .scalar .flag, v => .bool v
     | .scalar .text, v => .str v
     | .object s, r => .obj (encodeFields s r)
+    | .collection s, rs => .arr (rs.map (fun r => Json.obj (encodeFields s r))).toArray
 
   private def encodeFields : (s : Shape) → Record s → Fields
     | .nil, _ => .empty
@@ -21,12 +22,21 @@ end
 /-- Encode a record as a JSON object. Lossless for recursively unique field names. -/
 def encode (s : Shape) (r : Record s) : Json := .obj (encodeFields s r)
 
+private def decodeItems (dec : Json → Except String α) (i : Nat) :
+    List Json → Except String (List α)
+  | [] => .ok []
+  | j :: js => do
+    let x ← (dec j).mapError fun err => s!"[{i}]: {err}"
+    return x :: (← decodeItems dec (i + 1) js)
+
 mutual
   private def decodeValue : (k : Contract) → Json → Except String (Value k)
     | .scalar .integer, j => j.getInt?
     | .scalar .flag, j => j.getBool?
     | .scalar .text, j => j.getStr?
     | .object s, j => j.getObj?.bind (decodeFields s)
+    | .collection s, j => do
+      decodeItems (fun item => item.getObj?.bind (decodeFields s)) 0 (← j.getArr?).toList
 
   private def decodeFields : (s : Shape) → Fields → Except String (Record s)
     | .nil, _ => .ok ()
@@ -43,6 +53,16 @@ def decode (s : Shape) (j : Json) : Except String (Record s) :=
 private theorem fields_wf : ∀ (s : Shape) (r : Record s), (encodeFields s r).WF
   | .nil, _ => .empty
   | .field _ _ tail, (_, rest) => (fields_wf tail rest).insert
+
+private theorem decode_list {α : Type} (enc : α → Json) (dec : Json → Except String α)
+    (h : ∀ x, dec (enc x) = .ok x) (xs : List α) :
+    ∀ i, decodeItems dec i (xs.map enc) = .ok xs := by
+  induction xs with
+  | nil => intro i; rfl
+  | cons x xs ih =>
+    intro i
+    simp only [List.map_cons, decodeItems, h, ih, Except.mapError]
+    rfl
 
 -- A tail is decoded from the entire object, including earlier sibling keys.
 -- Only agreement on the tail's own keys is needed.
@@ -67,6 +87,11 @@ private theorem decode_agree (s : Shape) (r : Record s) (wf : s.WellFormed)
       | scalar a => cases a <;> rfl
       | object child =>
         exact decode_agree child v childWF (encodeFields child v) (fun _ _ => rfl)
+      | collection child =>
+        simp only [encodeValue, decodeValue, Json.getArr?, bind, Except.bind]
+        exact decode_list (fun r => Json.obj (encodeFields child r))
+          (fun j => j.getObj?.bind (decodeFields child))
+          (fun r => decode_agree child r childWF (encodeFields child r) (fun _ _ => rfl)) v 0
     simp [decodeFields, head, valueOk, restOk, Except.mapError, bind, Except.bind]
     rfl
 termination_by sizeOf s

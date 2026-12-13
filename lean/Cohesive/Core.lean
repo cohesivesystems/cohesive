@@ -13,10 +13,11 @@ abbrev Scalar.Val : Scalar → Type
   | .text => String
 
 mutual
-  /-- A scalar leaf or a required, embedded record. -/
+  /-- A scalar, an embedded record, or an ordered list of records. -/
   inductive Contract where
     | scalar (k : Scalar)
     | object (fields : Shape)
+    | collection (element : Shape)
   /-- Ordered schema data, independent of any particular record. -/
   inductive Shape where
     | nil
@@ -27,6 +28,7 @@ mutual
   abbrev Value : Contract → Type
     | .scalar k => k.Val
     | .object s => Record s
+    | .collection s => List (Record s)
   abbrev Record : Shape → Type
     | .nil => Unit
     | .field _ k rest => Value k × Record rest
@@ -58,6 +60,7 @@ theorem Path.read_write (p : Path s k) (v : Value k) (r : Record s) :
 abbrev text := Contract.scalar .text
 abbrev integer := Contract.scalar .integer
 abbrev object := Contract.object
+abbrev collection := Contract.collection
 abbrev flag := Contract.scalar .flag
 
 def Shape.names : Shape → List String
@@ -70,7 +73,7 @@ def Shape.WellFormed : Shape → Prop
   | .field n k tail => n ∉ tail.names ∧ tail.WellFormed ∧
     match k with
     | .scalar _ => True
-    | .object child => child.WellFormed
+    | .object child | .collection child => child.WellFormed
 
 /-- Two explicit bindings, used for entity/command and left/right join inputs. -/
 inductive Expr (l r : Shape) : Contract → Type where

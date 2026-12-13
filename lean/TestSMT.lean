@@ -52,4 +52,10 @@ def main : IO Unit := do
     | failTest "replayed safe command"
   let .error _ := SMT.replay startRun capped (.lit true) (scheduled 0) (0, ())
     | failTest "replayed invalid initial state"
+  -- Scalar invariants still work on records carrying an opaque collection.
+  let clear : Transition Fleet.Schedule .nil flag flag :=
+    ⟨[], .set (.next (.next .here)) (.lit false) (.ret (.lit true))⟩
+  let .counterexample x _ y ← SMT.check clear (.left (.next (.next .here)))
+    | failTest "collection-bearing record"
+  unless x.2.1 == y.2.1 do failTest "replay changed unrelated collection"
   IO.println "SMT checks and witness replay passed"

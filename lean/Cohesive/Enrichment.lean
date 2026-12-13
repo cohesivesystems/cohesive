@@ -9,6 +9,10 @@ structure Enrichment (source lookup target : Shape) where
   project : Project source lookup target
   fallback : Option (Mapping source target) := none
 
+/-- Matching occurrences retain snapshot order, including equal rows. -/
+def Expr.matchingRows (p : Expr s l flag) (rows : List (Record l)) (x : Record s) :=
+  rows.filter fun y => p.eval x y
+
 namespace Enrichment
 
 inductive Failure where
@@ -19,7 +23,7 @@ inductive Failure where
 variable (e : Enrichment s l t) (rows : List (Record l))
 
 def candidates (x : Record s) :=
-  rows.filter fun y => e.predicate.eval x y
+  e.predicate.matchingRows rows x
 
 /-- Required lookups demand exactly one match, optional ones at most one. -/
 def Valid (x : Record s) : Prop :=
@@ -107,4 +111,61 @@ theorem fusion (m : Mapping t u) (xs : List (Record s)) (index : Nat := 0) :
     cases e.apply rows x <;> cases e.applyAll rows xs (index + 1) <;> rfl
 
 end Enrichment
+
+/-- An ordered zero-to-many lookup. The outer projection binds the source
+and one computed list. Its designated field must expose that list unchanged. -/
+structure CollectionEnrichment (source lookup target : Shape) where
+  item : Shape
+  destination : Path target (.collection item)
+  predicate : Expr source lookup flag
+  project : Project source lookup item
+  assemble : Project source (.field "items" (.collection item) .nil) target
+  exposes : Project.field destination assemble = .right .here
+
+namespace CollectionEnrichment
+
+variable (e : CollectionEnrichment s l t) (rows : List (Record l))
+
+/-- Project exactly the matches, without sorting or deduplication. -/
+def items (x : Record s) : List (Record e.item) :=
+  (e.predicate.matchingRows rows x).map fun y => e.project.eval x y
+
+def apply (x : Record s) : Record t := e.assemble.eval x (e.items rows x, ())
+
+def applyAll (xs : List (Record s)) : List (Record t) := xs.map (e.apply rows)
+
+theorem cardinality (xs : List (Record s)) :
+    (e.applyAll rows xs).length = xs.length := List.length_map _
+
+theorem source_order (xs : List (Record s)) (i : Nat) :
+    (e.applyAll rows xs)[i]? = xs[i]?.map (e.apply rows) := List.getElem?_map
+
+/-- The following laws apply to the collection inside the actual result DTO. -/
+theorem read_apply (x : Record s) :
+    e.destination.read (e.apply rows x) = e.items rows x := by
+  unfold apply
+  rw [← Project.field_eval, e.exposes]
+  rfl
+
+theorem match_cardinality (x : Record s) :
+    (e.destination.read (e.apply rows x)).length =
+      rows.countP (fun y => e.predicate.eval x y) := by
+  rw [read_apply, items, List.length_map, List.countP_eq_length_filter]
+  rfl
+
+theorem match_order (x : Record s) (i : Nat) :
+    (e.destination.read (e.apply rows x))[i]? =
+      (e.predicate.matchingRows rows x)[i]?.map (fun y => e.project.eval x y) := by
+  rw [read_apply, items, List.getElem?_map]
+
+/-- Ordered chunks may be evaluated separately and concatenated in input order. -/
+theorem append (more : List (Record l)) (x : Record s) :
+    e.items (rows ++ more) x = e.items rows x ++ e.items more x := by
+  simp only [items, Expr.matchingRows, List.filter_append, List.map_append]
+
+theorem sublist {xs ys : List (Record l)} (h : xs.Sublist ys) (x : Record s) :
+    (e.items xs x).Sublist (e.items ys x) :=
+  (h.filter (fun y => e.predicate.eval x y)).map (fun y => e.project.eval x y)
+
+end CollectionEnrichment
 end Cohesive

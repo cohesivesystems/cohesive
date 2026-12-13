@@ -192,6 +192,58 @@ outside positive recursive queries because adding a lookup row can replace
 a fallback or make an existing match ambiguous.
 See [examples and negative tests](Cohesive/MappingExamples.lean).
 
+## Collection-valued enrichments
+
+Use `collection ItemShape` for an ordered list of records and `expect many`
+for zero or more matching lookup occurrences. The outer projection reads the
+source. The collected projection can also read each matching lookup row.
+
+```lean
+import Cohesive
+open Cohesive
+open scoped Cohesive.RelationSyntax
+
+abbrev Driver := shape { Id : integer }
+abbrev Run := shape { DriverId : integer, Code : text }
+abbrev RunDto := shape { Code : text }
+abbrev Schedule := shape { DriverId : integer, Runs : collection RunDto }
+
+def schedules : CollectionEnrichment Driver Run Schedule := enrichment {
+  on source.Id == lookup.DriverId
+  expect many
+  select {
+    DriverId := source.Id,
+    Runs := collect { Code := lookup.Code }
+  }
+}
+
+def runs : List (Record Run) :=
+  [(7, "Z", ()), (3, "X", ()), (7, "A", ()), (7, "Z", ())]
+
+example : schedules.applyAll runs [(7, ()), (9, ())] =
+  [(7, [("Z", ()), ("A", ()), ("Z", ())], ()), (9, [], ())] := rfl
+```
+
+The [enrichment IR](Cohesive/Enrichment.lean) requires a proof that the
+destination field exposes the projected list unchanged. The macro supplies
+that proof for one top-level `collect` field per enrichment. Other output
+fields can include nested objects and existing collections.
+
+* `cardinality` and `source_order` preserve the number and positions of
+  source occurrences, including repeated sources and sources without matches.
+* `match_cardinality` and `match_order` prove the length and indexed contents
+  of the actual DTO field. Matches retain lookup order and duplicates.
+* `append` permits concatenating results from ordered lookup chunks.
+  `sublist` shows that inserting lookup rows preserves the relative order
+  of previously collected elements.
+
+The reference evaluator scans the supplied lookup list once per source.
+Ordering is relative to that input. A storage adapter must supply deterministic
+order when callers need reproducible results. JSON uses arrays and reports
+zero-based indices on element errors. Scalar SMT predicates cannot inspect
+collection contents, so the solver uses an empty list as a representative
+during replay. The activation/v1 importer remains limited to flat scalars.
+
 ## Recursive Datalog
 
 A [Datalog program](Cohesive/Datalog.lean) derives one typed relation from an

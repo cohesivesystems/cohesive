@@ -37,6 +37,8 @@ scoped elab "path% " id:ident : term <= expected => withRef id do
   let mut contract := k
   for segment in rest do
     let obj ← whnf contract
+    if obj.isAppOfArity ``Contract.collection 1 then
+      throwErrorAt id "cannot select '{segment}' directly from a collection"
     unless obj.isAppOfArity ``Contract.object 1 do
       throwErrorAt id "cannot select '{segment}' from a scalar"
     let (child, next) ← findField obj.appArg! segment.toString

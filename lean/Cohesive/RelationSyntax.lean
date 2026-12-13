@@ -4,10 +4,12 @@ import Cohesive.Enrichment
 
 namespace Cohesive.RelationSyntax
 open Lean Elab Term Meta
+open scoped ExpressionSyntax
 
 declare_syntax_cat projectionFields
 scoped syntax "{" (ident ":=" cohesiveExpr),* "}" : projectionFields
 scoped syntax projectionFields : cohesiveExpr
+scoped syntax "collect" projectionFields : cohesiveExpr
 
 -- Report a misplaced label before it prevents inference of the input bindings.
 -- For an inferred intermediate shape, the name instead determines the output.
@@ -23,7 +25,7 @@ scoped elab "projectField% " id:ident "(" v:term ")" "(" tail:term ")" : term <=
   elabTermEnsuringType (← `(Project.cons (name := $(quote key)) $v $tail)) expected
 
 private partial def projectFields (left : String) (right : Option String)
-    (fields : TSyntax `projectionFields) : MacroM Term := do
+    (fields : TSyntax `projectionFields) (collected : Option String := none) : MacroM Term := do
   let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := fields
     | Macro.throwUnsupported
   let mut result ← `(Project.nil)
@@ -33,6 +35,10 @@ private partial def projectFields (left : String) (right : Option String)
     if seen.contains key then Macro.throwErrorAt name s!"duplicate projection '{key}'"
     seen := key :: seen
     let v ← match (⟨value⟩ : TSyntax `cohesiveExpr) with
+      | `(cohesiveExpr| collect $_:projectionFields) =>
+        if collected != some key then
+          Macro.throwErrorAt name "collect requires a top-level field in an expect many enrichment"
+        `(Expr.right Path.here)
       | `(cohesiveExpr| $nested:projectionFields) =>
         `(Project.record $(← projectFields left right nested))
       | _ => ExpressionSyntax.lower left right ⟨value⟩
@@ -63,6 +69,26 @@ macro_rules
     enrich p fs none
   | `(enrichment { on $p:cohesiveExpr expect atMostOne select $fs:projectionFields
         otherwise $fallback:projectionFields }) => enrich p fs (some fallback)
+
+/-- The outer fields see only the source. The collected item sees both
+bindings. The generated proof ties its named destination to the computed list. -/
+scoped macro "enrichment" "{" "on" pred:cohesiveExpr "expect" "many"
+    "select" fs:projectionFields "}" : term => do
+  let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := fs
+    | Macro.throwUnsupported
+  let names : Array Ident := names.map fun n => ⟨n⟩
+  let values : Array (TSyntax `cohesiveExpr) := values.map fun v => ⟨v⟩
+  let mut selected := none
+  for name in names, value in values do
+    if let `(cohesiveExpr| collect $fields:projectionFields) := value then
+      if selected.isSome then Macro.throwErrorAt name "expected one collected field"
+      selected := some (name, fields)
+  let some (name, fields) := selected
+    | Macro.throwErrorAt fs "expected a collected field"
+  let p ← ExpressionSyntax.lower "source" (some "lookup") pred
+  let item ← projectFields "source" (some "lookup") fields
+  let output ← projectFields "source" none fs (some name.getId.toString)
+  `(CollectionEnrichment.mk _ (path% $name) $p $item $output rfl)
 
 declare_syntax_cat relationBody
 scoped syntax "scan" : relationBody

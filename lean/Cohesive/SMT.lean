@@ -7,6 +7,9 @@ mutual
   private abbrev Term : Contract → Type
     | .scalar _ => String
     | .object s => Fields s
+    -- Expr can copy collections but has no collection observers. All lists
+    -- are indistinguishable to scalar predicates. Revisit before adding one.
+    | .collection _ => Unit
   private abbrev Fields : Shape → Type
     | .nil => Unit
     | .field _ k rest => Term k × Fields rest
@@ -41,6 +44,7 @@ private def literal : (k : Scalar) → k.Val → Build String
 mutual
   private def terms : (k : Contract) → Option (Value k) → Build (Term k)
     | .object s, v => fields s v
+    | .collection _, _ => pure ()
     | .scalar k, some v => literal k v
     | .scalar k, none => do
       let ctx ← get
@@ -121,6 +125,7 @@ private def decodeScalar (ctx : Context) (atom : String) : (k : Scalar) → Exce
 mutual
   private def value (ctx : Context) (m : Model) : (k : Contract) → Term k → Except String (Value k)
     | .object s, v => record ctx m s v
+    | .collection _, _ => pure []
     | .scalar k, name => do decodeScalar ctx (← requireValue m[name]? "missing assignment") k
   private def record (ctx : Context) (m : Model) : (s : Shape) → Fields s → Except String (Record s)
     | .nil, _ => pure ()
