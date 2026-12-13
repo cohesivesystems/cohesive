@@ -31,7 +31,7 @@ public static class LoadSearch
             });
 
         return new(sql, name, Routes(), sources, "loads", "id", row => new Load(row.GetString(row.GetOrdinal("id"))),
-            document => document.Id, pageSize, limit);
+            document => document.Id, new(Roots: pageSize, SourceRows: limit, Dependencies: 300));
     }
 
     static RootedRelation<Route> Routes()

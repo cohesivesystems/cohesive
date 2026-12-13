@@ -27,7 +27,8 @@ try
     throw new InvalidOperationException("Expected a rejected dependency write.");
 }
 catch (PostgresException e) when (e.ConstraintName == "fail_second_page") { }
-Check(await view.GetAsync("a") is not null && await view.GetAsync("c") is null);
+await using (var committed = new NpgsqlCommand("select array_agg(root order by root) from public.cohesive_root_documents", sql))
+    Check((await committed.ExecuteScalarAsync()) is string[] roots && roots.SequenceEqual(["a", "b"]));
 await sql.CloseAsync();
 await sql.OpenAsync();
 await new NpgsqlCommand("""
@@ -67,7 +68,7 @@ foreach (var id in new[] { "a", "b", "c", "d", "e" })
           System.Text.Json.JsonSerializer.Serialize(await rebuilt.GetAsync(id)));
 // An offline root deletion is reconciled by the next full scan, even without a change image.
 await new NpgsqlCommand("delete from loads where id='d'", sql).ExecuteNonQueryAsync();
-Check(await view.BackfillAsync() == 4);
+Check(await view.BackfillAsync() == 3);
 Check(await view.GetAsync("d") is null && await view.ApplyAsync(added, null) == 0);
 Console.WriteLine("Passed rollback, resume, shared rename, missing insert, unrelated change, move, deletes and rebuild parity.");
 

@@ -81,9 +81,19 @@ public sealed class LoadSearchPageTests
     [Fact]
     public async Task TwelveInputsShareOneRootPageWithIndependentChildCollections()
     {
+        // Both reads must have started before either can return. No timing comparison is needed.
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        async Task<T[]> Read<T>(T row)
+        {
+            if (Interlocked.Increment(ref calls) == 2)
+                started.SetResult();
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            return [row];
+        }
         var sources = new RootedPageSources()
-            .Bind<Customer>((_, _) => Task.FromResult<Customer[]>([new("c", "Alice")]))
-            .Bind<Carrier>((_, _) => Task.FromResult<Carrier[]>([new("r", "Truck")]))
+            .Bind<Customer>((_, _) => Read(new Customer("c", "Alice")))
+            .Bind<Carrier>((_, _) => Read(new Carrier("r", "Truck")))
             .Bind<Equipment>((_, _) => Task.FromResult<Equipment[]>([new("e", "t")]))
             .Bind<EquipmentType>((_, _) => Task.FromResult<EquipmentType[]>([new("t", "Van")]))
             .Bind<Preferences>((_, _) => Task.FromResult<Preferences[]>([new("c", "Morning")]))
@@ -93,7 +103,9 @@ public sealed class LoadSearchPageTests
             .Bind<Shipment>((_, _) => Task.FromResult<Shipment[]>([new("3", "a", "Cargo"), new("4", "a", "Mail")]))
             .Bind<TrackingEvent>((_, _) => Task.FromResult<TrackingEvent[]>([new("5", "a", "Arrival")]))
             .Bind<DispatchNote>((_, _) => Task.FromResult<DispatchNote[]>([new("6", "a", "Fragile")]));
-        var page = await Search().ReadPageAsync<Load>([new("a", "c", "r", "e"), new("b", "c", null, null)], sources, 100);
+        var routes = Search();
+        var page = await routes.ReadPageAsync<Load>([new("a", "c", "r", "e"), new("b", "c", null, null)], sources,
+            new(Roots: 2, SourceRows: 2, Dependencies: 100, ConcurrentReads: 7));
         var first = page.Rows[0];
         Assert.Equal(("Alice", "Truck", "Van", "Morning", "Local"),
             (first.Customer, first.Carrier, first.EquipmentType, first.Preferences, first.Profile));
@@ -105,7 +117,7 @@ public sealed class LoadSearchPageTests
         Assert.Null(second.EquipmentType);
         Assert.Null(second.Profile);
         Assert.Empty(second.Stops);
-        Assert.Contains(new("b", typeof(Preferences), "c"), page.Dependencies);
-        Assert.Contains(new("a", typeof(EquipmentType), "t"), page.Dependencies);
+        Assert.Contains(new("b", routes.TraversalInput<Preferences>(), "c"), page.Dependencies);
+        Assert.Contains(new("a", routes.TraversalInput<EquipmentType>(), "t"), page.Dependencies);
     }
 }

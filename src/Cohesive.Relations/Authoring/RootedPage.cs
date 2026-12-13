@@ -9,7 +9,12 @@ namespace Cohesive.Relations.Authoring;
 /// <summary>A lookup that can invalidate a root, including a missing target or an empty child set.</summary>
 /// <remarks>Use target identity for forward edges and owner identity for inverse edges.
 /// Scope persisted keys to this relation revision and partition.</remarks>
-public readonly record struct RootDependency(string Root, Type Source, string Key);
+public readonly record struct RootDependency(string Root, RelationQueryInputId Input, string Key);
+
+/// <summary>Independent bounds on supplied roots, rows per acquired source, dependency pairs, execution
+/// and simultaneous provider calls. Increase concurrency only for readers safe to overlap.</summary>
+public sealed record RootedPageLimits(int Roots, int SourceRows, int Dependencies,
+    int ExecutionRows = 100_000, int ConcurrentReads = 1);
 
 /// <summary>Successful mapped page and the lookup keys to replace alongside its documents.</summary>
 public sealed record RootedPage<TResult>(
@@ -20,7 +25,7 @@ public sealed record RootedPage<TResult>(
 /// <summary>Provider bindings for complete, bounded lookups on a single rooted traversal tree.</summary>
 public sealed class RootedPageSources
 {
-    internal delegate Task Read(RelationQueryInMemorySources sources, IReadOnlyList<string> keys, CancellationToken token);
+    internal delegate Task<Action<RelationQueryInMemorySources>> Read(int limit, IReadOnlyList<string> keys, CancellationToken token);
     internal readonly Dictionary<Type, Read> Readers = [];
 
     /// <summary>Reads all matching rows by target ID or inverse owner ID. Throw on incomplete reads.
@@ -28,10 +33,12 @@ public sealed class RootedPageSources
     public RootedPageSources Bind<T>(Func<IReadOnlyList<string>, CancellationToken, Task<T[]>> read) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(read);
-        Readers.Add(typeof(T), async (sources, keys, token) =>
+        Readers.Add(typeof(T), async (limit, keys, token) =>
         {
             T[] rows = keys.Count == 0 ? [] : await read(keys, token).ConfigureAwait(false);
-            sources.Bind(rows);
+            if (rows.Length > limit)
+                throw new InvalidOperationException($"Reader for {typeof(T)} exceeded the source row limit.");
+            return sources => sources.Bind(rows);
         });
         return this;
     }
@@ -39,6 +46,17 @@ public sealed class RootedPageSources
 
 public sealed partial class RootedRelation<TResult>
 {
+    // Only immutable shape/identity resolution is used here. Page bindings are never shared.
+    readonly Lazy<RelationQueryInMemorySources> changeAdmission;
+
+    /// <summary>Canonical traversal input used in dependency persistence and reverse lookup.</summary>
+    public RelationQueryInputId TraversalInput<T>() where T : class
+    {
+        if (!sourceTypes.TryGetValue(typeof(T), out var shape))
+            throw new ArgumentException($"Unknown source type {typeof(T)}.");
+        return Plan.InputContract.Traversals.Single(t => t.ResultShape == shape).Input.Id;
+    }
+
     /// <summary>Extracts distinct lookup keys from change images using the same identity and owner
     /// fields as page admission. Supply both images for moves, only the surviving image for inserts or deletes.</summary>
     public string[] ChangeKeys<T>(T? before, T? after) where T : class
@@ -48,7 +66,7 @@ public sealed partial class RootedRelation<TResult>
         if (!sourceTypes.TryGetValue(typeof(T), out var shape))
             throw new ArgumentException($"Unknown source type {typeof(T)}.");
         var root = shape == Plan.InputContract.Sources.Single().Shape;
-        var admission = new RelationQueryInMemorySources(Plan, sourceTypes, 2);
+        var admission = changeAdmission.Value;
         return new[] { before, after }.OfType<T>()
             .Select(row => admission.ChangeKey(shape, root, row)).Distinct(StringComparer.Ordinal).ToArray();
     }
@@ -56,19 +74,24 @@ public sealed partial class RootedRelation<TResult>
     /// <summary>Hydrates one caller-selected page using the compiled relationships, then evaluates the original relation.
     /// Accepts one root and a distinct CLR type per traversal. A failed read or evaluation never returns a partial page.</summary>
     public async Task<RootedPage<TResult>> ReadPageAsync<TRoot>(
-        IEnumerable<TRoot> roots, RootedPageSources bindings, int maximumRows,
+        IEnumerable<TRoot> roots, RootedPageSources bindings, RootedPageLimits limits,
         CancellationToken cancellationToken = default) where TRoot : notnull
     {
         ArgumentNullException.ThrowIfNull(roots);
         ArgumentNullException.ThrowIfNull(bindings);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRows);
+        ArgumentNullException.ThrowIfNull(limits);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limits.Roots);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limits.SourceRows);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limits.Dependencies);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limits.ExecutionRows);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limits.ConcurrentReads);
         cancellationToken.ThrowIfCancellationRequested();
         var contract = Plan.InputContract;
         if (contract.Sources.Length != 1 || !sourceTypes.TryGetValue(typeof(TRoot), out var shape)
             || shape != contract.Sources[0].Shape)
             throw new ArgumentException("Supply the single authored root type.", nameof(roots));
 
-        var sources = new RelationQueryInMemorySources(Plan, sourceTypes, maximumRows, prepareScalarReaders: true)
+        var sources = new RelationQueryInMemorySources(Plan, sourceTypes, limits.ExecutionRows, prepareScalarReaders: true)
             .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull);
         var admit = RootedInputAdmission<TRoot>.Prepare(sources.RootShape);
         var identity = sources.DefaultRootIdentity;
@@ -78,7 +101,7 @@ public sealed partial class RootedRelation<TResult>
         foreach (var root in roots)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (supplied.Count == maximumRows)
+            if (supplied.Count == limits.Roots)
                 throw new ArgumentException("Root page exceeds its row limit.", nameof(roots));
             var row = admit(root);
             row.TryGetField(identity, out var key);
@@ -100,12 +123,27 @@ public sealed partial class RootedRelation<TResult>
         while (pending.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var edge = pending.FirstOrDefault(t => inputs.ContainsKey(t.From))
-                ?? throw new NotSupportedException("Page reads require a rooted traversal tree.");
-            pending.Remove(edge);
-            var type = readers.Keys.Single(type => sourceTypes[type] == edge.ResultShape);
-            var read = readers[type];
+            var ready = pending.Where(t => inputs.ContainsKey(t.From)).Take(limits.ConcurrentReads).ToArray();
+            if (ready.Length == 0)
+                throw new NotSupportedException("Page reads require a rooted traversal tree.");
 
+            // Prepare every request before launching IO. Only external reads overlap. Admission
+            // mutates the placement builder and must follow deterministic traversal order.
+            var batch = ready.Select(Prepare).ToArray();
+            var admissions = await Task.WhenAll(batch.Select(item =>
+                item.Read(limits.SourceRows, item.Keys, cancellationToken))).ConfigureAwait(false);
+            for (var i = 0; i < ready.Length; i++)
+            {
+                admissions[i](sources);
+                Attach(ready[i], batch[i].Requests);
+                pending.Remove(ready[i]);
+            }
+        }
+
+        (RootedPageSources.Read Read, string[] Keys, Dictionary<string, HashSet<string>> Requests)
+            Prepare(RelationQueryTraversalInputContract edge)
+        {
+            var type = readers.Keys.Single(type => sourceTypes[type] == edge.ResultShape);
             // Retain the owners of each request even when the provider returns no matching row.
             var requests = new Dictionary<string, HashSet<string>>();
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
@@ -121,20 +159,25 @@ public sealed partial class RootedRelation<TResult>
                 {
                     if (!rootsForKey.Add(root))
                         continue;
-                    dependencies.Add(new(root, type, key));
-                    if (dependencies.Count > maximumRows)
+                    dependencies.Add(new(root, edge.Input.Id, key));
+                    if (dependencies.Count > limits.Dependencies)
                         throw new InvalidOperationException("Page dependency limit exceeded.");
                 }
             }
 
-            await read(sources, requests.Keys.Order(StringComparer.Ordinal).ToArray(), cancellationToken).ConfigureAwait(false);
+            return (readers[type], requests.Keys.Order(StringComparer.Ordinal).ToArray(), requests);
+        }
+
+        void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, HashSet<string>> requests)
+        {
+            var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
             var children = new List<PageRow>();
             foreach (var (id, value) in sources.Snapshot(edge.Input.Id))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var key = inverse ? Reference(value, edge) : id;
                 if (key is null || !requests.TryGetValue(key, out var affected))
-                    throw new InvalidOperationException($"Reader for {type} returned a row outside its requested keys.");
+                    throw new InvalidOperationException($"Reader for {edge.Input.Id.Value} returned a row outside its requested keys.");
                 children.Add(new(id, value, affected));
             }
             inputs.Add(edge.Result, children);

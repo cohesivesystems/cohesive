@@ -56,14 +56,15 @@ public sealed class RootedPageTests
                 Assert.Equal(["a", "b", "c"], keys);
                 return Task.FromResult<Stop[]>([new("1", "a", "f"), new("2", "b", "f"), new("3", "a", "missing")]);
             });
-        var page = await Routes().ReadPageAsync<Load>([new("c"), new("a"), new("b")], sources, 100);
+        var routes = Routes();
+        var page = await routes.ReadPageAsync<Load>([new("c"), new("a"), new("b")], sources, new(100, 100, 100));
         Assert.Equal(["a", "b", "c"], page.Rows.Select(r => r.Id));
         Assert.Equal([new Item("1", "Dock"), new Item("3", null)], page.Rows[0].Stops);
         Assert.Equal(new Item("2", "Dock"), Assert.Single(page.Rows[1].Stops));
         Assert.Empty(page.Rows[2].Stops);
         Assert.Equal(6, page.Dependencies.Count);
-        Assert.Contains(new("c", typeof(Stop), "c"), page.Dependencies);
-        Assert.Contains(new("a", typeof(Facility), "missing"), page.Dependencies);
+        Assert.Contains(new("c", routes.TraversalInput<Stop>(), "c"), page.Dependencies);
+        Assert.Contains(new("a", routes.TraversalInput<Facility>(), "missing"), page.Dependencies);
         Assert.Equal(["a", "b"], page.Dependencies.Where(d => d.Key == "f").Select(d => d.Root).Order());
     }
 
@@ -75,12 +76,30 @@ public sealed class RootedPageTests
             .Bind<Stop>((keys, _) => Task.FromResult<Stop[]>(keys.Contains("a") ? [new("1", "a", "f")] : []))
             .Bind<Facility>((_, _) => throw new Exception("Unexpected leaf read"));
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            routes.ReadPageAsync<Load>([new("a")], sources, 1));
-        var page = await routes.ReadPageAsync<Load>([new("b")], sources, 10);
+            routes.ReadPageAsync<Load>([new("a")], sources, new(1, 1, 1)));
+        var page = await routes.ReadPageAsync<Load>([new("b")], sources, new(10, 10, 10));
         Assert.Empty(Assert.Single(page.Rows).Stops);
-        Assert.Equal(new RootDependency("b", typeof(Stop), "b"), Assert.Single(page.Dependencies));
+        Assert.Equal(new RootDependency("b", routes.TraversalInput<Stop>(), "b"), Assert.Single(page.Dependencies));
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            routes.ReadPageAsync<Load>([new("a"), new("b")], sources, 1));
+            routes.ReadPageAsync<Load>([new("a"), new("b")], sources, new(1, 1, 1)));
+    }
+
+    [Fact]
+    public async Task OneRootCanHaveMultipleRowsAndDependenciesWithIndependentLimits()
+    {
+        var routes = Routes();
+        var sources = new RootedPageSources()
+            .Bind<Stop>((_, _) => Task.FromResult<Stop[]>([new("1", "a", "f"), new("2", "a", "g")]))
+            .Bind<Facility>((_, _) => Task.FromResult<Facility[]>([]));
+        Load[] roots = [new("a")];
+        var limits = new RootedPageLimits(Roots: 1, SourceRows: 2, Dependencies: 3);
+        var page = await routes.ReadPageAsync(roots, sources, limits);
+        Assert.Equal(3, page.Dependencies.Count);
+        Assert.Equal(2, Assert.Single(page.Rows).Stops.Count);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            routes.ReadPageAsync(roots, sources, limits with { SourceRows = 1 }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            routes.ReadPageAsync(roots, sources, limits with { Dependencies = 2 }));
     }
 
     [Fact]
@@ -91,9 +110,9 @@ public sealed class RootedPageTests
             .Bind<Stop>((_, _) => Task.FromResult<Stop[]>([new("1", "outside", "f")]))
             .Bind<Facility>((_, _) => throw new Exception("Unexpected leaf read"));
         Load[] roots = [new("a")];
-        await Assert.ThrowsAsync<InvalidOperationException>(() => routes.ReadPageAsync(roots, sources, 10));
-        await Assert.ThrowsAsync<ArgumentException>(() => routes.ReadPageAsync(roots.Concat(roots), sources, 10));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => routes.ReadPageAsync(roots, sources, 10, new(true)));
-        Assert.Empty((await routes.ReadPageAsync(Array.Empty<Load>(), sources, 10)).Rows);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => routes.ReadPageAsync(roots, sources, new(10, 10, 10)));
+        await Assert.ThrowsAsync<ArgumentException>(() => routes.ReadPageAsync(roots.Concat(roots), sources, new(10, 10, 10)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => routes.ReadPageAsync(roots, sources, new(10, 10, 10), new(true)));
+        Assert.Empty((await routes.ReadPageAsync(Array.Empty<Load>(), sources, new(10, 10, 10))).Rows);
     }
 }

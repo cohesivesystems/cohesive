@@ -23,6 +23,7 @@ public sealed partial class RootedRelation<TResult> where TResult : class
         Definition = compilation.Request;
         Plan = compilation.Plan!;
         this.sourceTypes = sourceTypes;
+        changeAdmission = new(() => new RelationQueryInMemorySources(Plan, sourceTypes, 2));
     }
 
     /// <summary>Validated plan retained from nested result authoring.</summary>
