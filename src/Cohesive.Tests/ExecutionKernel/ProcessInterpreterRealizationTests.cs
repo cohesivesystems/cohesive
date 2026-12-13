@@ -224,6 +224,22 @@ public sealed class ProcessInterpreterRealizationTests
         Assert.Equal(expected, missing.Nodes.Select(node => node.Value).Order(StringComparer.Ordinal));
     }
 
+    [Theory]
+    [InlineData("forkJoinChildLineage")]
+    [InlineData("durableRequestRecovery")]
+    public void OwnedChecksAndFinalizerRequireRecoveryAndLineage(string guarantee)
+    {
+        var plan = OwnedChildScopeTests.ParentPlan();
+        var key = ProcessInterpreterRequirementKey.ForGuarantee(guarantee);
+        var inventory = ProcessInterpreterRequirementCollector.Collect(plan);
+        var profile = Profile(inventory, r => r.Key == key ? null : Native(r.Key));
+        var report = ProcessInterpreterRealizationCompiler.Compile(plan, profile);
+        Assert.Equal(ProcessInterpreterRealizationStatus.NotRealizable, report.Status);
+        var missing = Assert.Single(report.Diagnostics, d => d.Requirement == key);
+        Assert.Equal(ProcessInterpreterRealizationDiagnosticCodes.RequirementMissing, missing.Code);
+        Assert.Equal(["checks", "withdraw"], missing.Nodes.Select(n => n.Value).Order(StringComparer.Ordinal));
+    }
+
     [Fact]
     public void ParallelCancellationRequiresExplicitTargetSupport()
     {

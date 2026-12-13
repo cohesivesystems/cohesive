@@ -17,6 +17,9 @@ public sealed class CompiledProcessPlan
     internal bool HasReceiptCancellation { get; }
     internal ProcessCompensationIndex? Compensation { get; }
 
+    internal bool TryGetNode(ExecutionNodeId id, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out CanonicalProcessNode? node) =>
+        nodes.TryGetValue(id, out node);
+
     internal bool HasCancellationRoute(ExecutionNodeId node) =>
         nodes.TryGetValue(node, out var value) && value is RequestProcessNode request
         && (request.Outcomes.All(branch => branch.OnCancellation != null) || RecoveryJoin(node) != null);

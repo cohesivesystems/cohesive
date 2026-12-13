@@ -58,6 +58,17 @@ public sealed partial class ProcessDurableRuntime
                 result = await AdvanceAsync(context, plan, continuation, activationContext, maximumActivations: 1).ConfigureAwait(false);
                 continue;
             }
+            // Child completion can race withdrawal. Close only from the retained
+            // child acknowledgement, never by re-entering a superseded normal wait.
+            if (PendingClosure(checkpoint) is { } closure)
+            {
+                var observed = checkpoint.Control.UpdatedAtUtc;
+                result = await ActivateAsync(context, plan, continuation,
+                    new ProcessActivation(new("closure/" + closure.IntentId), ProcessActivationCause.Control,
+                        observed < closure.ObservedAtUtc ? closure.ObservedAtUtc : observed,
+                        activationContext, [], null, [], childCancellationClosures: [closure])).ConfigureAwait(false);
+                continue;
+            }
             var replies = checkpoint.Inbox.Where(entry => entry.Receipt is null)
                 .OrderBy(entry => entry.AdmittedAtUtc).ThenBy(entry => entry.EmissionId.Value, StringComparer.Ordinal).ToArray();
             if (replies.Any(entry => entry.Input.Envelope is not ReplyEnvelope))
@@ -71,7 +82,9 @@ public sealed partial class ProcessDurableRuntime
                 continue;
             }
             var pending = checkpoint.DurableOperations
-                .Where(operation => operation.Status != DurableOperationStatus.Dispositioned)
+                .Where(operation => operation.Status != DurableOperationStatus.Dispositioned &&
+                    (checkpoint.Control.Mode != ProcessControlMode.Cancelling ||
+                        checkpoint.IsCancellationProtocolOperation(operation.OperationId)))
                 .MinBy(operation => operation.OperationId.Value, StringComparer.Ordinal);
             if (pending is null)
                 return Blocked(snapshot, "Request execution requires an outstanding operation. External waits need another driver.");
@@ -85,6 +98,20 @@ public sealed partial class ProcessDurableRuntime
         return Confirmed(result.Disposition) && result.Snapshot?.Checkpoint.Continuation.Terminal.Kind == ExecutionTerminalOutcomeKind.None
             ? Blocked(result.Snapshot!, "The bounded Request cycle budget was exhausted; resume the same start receipt.")
             : result;
+
+        static ProcessChildCancellationClosure? PendingClosure(ProcessDurableCheckpoint checkpoint)
+        {
+            if (checkpoint.Continuation.CancellationFinalization is not
+                { Phase: ProcessCancellationFinalizationPhase.WaitingForPropagatedChildren } cancellation)
+                return null;
+
+            foreach (var intent in ProcessChildCancellationIntents.Project(checkpoint.Continuation))
+            {
+                if (FindOperation(checkpoint, intent.RequestEmission) is { Status: DurableOperationStatus.Dispositioned } operation)
+                    return intent.ObserveClosure(operation, cancellation.RequestedAtUtc);
+            }
+            return null;
+        }
 
         ProcessActivation Activation(string id, ProcessActivationCause cause, DateTimeOffset observedAtUtc,
             ImmutableArray<ProcessActivationInput> inputs = default) => new(new(id), cause, observedAtUtc,

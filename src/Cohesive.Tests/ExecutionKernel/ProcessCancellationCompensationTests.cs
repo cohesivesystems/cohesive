@@ -217,7 +217,9 @@ public sealed class ProcessCancellationCompensationTests
     }
 
     [Fact]
-    public async Task SqliteReopensCompensatingCheckpointAndSettlesLostReply()
+    public Task SqliteReopensCompensatingCheckpointAndSettlesLostReply() => WithSqliteStore(RecoverLostReply);
+
+    internal static async Task WithSqliteStore(Func<Func<IProcessDurableStore>, Task> run)
     {
         var directory = Directory.CreateTempSubdirectory("cohesive-cancel-");
         try
@@ -225,7 +227,7 @@ public sealed class ProcessCancellationCompensationTests
             var path = Path.Combine(directory.FullName, "process.db");
             SqliteDatabase Database() => new(new(path, durability: SqliteDurability.Full));
             SqliteProcessDurableStore.Schema.Apply(Database());
-            await RecoverLostReply(() => new SqliteProcessDurableStore(Database(), "shipping"));
+            await run(() => new SqliteProcessDurableStore(Database(), "shipping"));
         }
         finally
         {
@@ -234,7 +236,9 @@ public sealed class ProcessCancellationCompensationTests
     }
 
     [PostgresProcessDurableStoreTests.PostgresFact]
-    public async Task PostgresReopensCompensatingCheckpointAndSettlesLostReply()
+    public Task PostgresReopensCompensatingCheckpointAndSettlesLostReply() => WithPostgresStore(RecoverLostReply);
+
+    internal static async Task WithPostgresStore(Func<Func<IProcessDurableStore>, Task> run)
     {
         await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var options = new PostgresProcessDurableStoreOptions(authorityId: "authority/shipping", schema: $"cancel_{Guid.NewGuid():N}");
@@ -242,7 +246,7 @@ public sealed class ProcessCancellationCompensationTests
         try
         {
             await Open().EnsureCreatedAsync(OperationContext.Create());
-            await RecoverLostReply(Open);
+            await run(Open);
         }
         finally
         {

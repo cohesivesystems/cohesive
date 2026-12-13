@@ -3,6 +3,7 @@ using Cohesive.Execution;
 using Cohesive.Model.Serialization;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
+using Cohesive.Processes.IR;
 
 namespace Cohesive.Storage.Processes;
 
@@ -567,6 +568,37 @@ public sealed class ProcessChildDurableOperationAdapter :
     readonly ProcessDurableRuntime runtime;
     readonly IProcessChildPlanResolver planResolver;
     readonly ProcessChildDurableOperationAdapterOptions options;
+    readonly CompiledProcessPlan? parent;
+
+    /// <summary>Bind a parent's exact child protocols, including partitions and cancellation finalizers.</summary>
+    /// <param name="runtime">Runtime for durable child checkpoints and operations.</param>
+    /// <param name="planResolver">Resolver for the exact child revisions in this parent.</param>
+    /// <param name="parent">Compiled parent that declares the request and reply schemas.</param>
+    /// <param name="options">Optional finite driving limits.</param>
+    /// <exception cref="ArgumentNullException">The runtime, resolver or parent is null.</exception>
+    /// <exception cref="ArgumentException">The parent declares no child protocols or an exact child plan is missing.</exception>
+    public ProcessChildDurableOperationAdapter(ProcessDurableRuntime runtime, IProcessChildPlanResolver planResolver,
+        CompiledProcessPlan parent, ProcessChildDurableOperationAdapterOptions? options = null)
+        : this(runtime, planResolver, ChildContracts(parent, planResolver), options) => this.parent = parent;
+
+    static ImmutableArray<RequestContractReference> ChildContracts(CompiledProcessPlan parent, IProcessChildPlanResolver resolver)
+    {
+        ArgumentNullException.ThrowIfNull(parent);
+        ArgumentNullException.ThrowIfNull(resolver);
+        List<RequestContractReference> requests = [];
+        foreach (var node in parent.Definition.Nodes)
+        {
+            if (!ProcessRequestSemantics.TryGetChildTarget(node, out var target, out _)) continue;
+            if (!resolver.TryResolve(target, out var child) || child?.DefinitionReference != target)
+                throw new ArgumentException($"Child '{node.Id.Value}' requires its exact compiled plan.", nameof(resolver));
+            if (!ProcessRequestSemantics.TryGetContract(node, out var request))
+                throw new ArgumentException($"Child '{node.Id.Value}' requires an invocation protocol.", nameof(parent));
+            requests.Add(request);
+        }
+        if (requests.Count == 0)
+            throw new ArgumentException("The parent must declare at least one child invocation.", nameof(parent));
+        return [.. requests.Distinct()];
+    }
 
     /// <summary>Creates a child Process adapter over an exact plan resolver and durable runtime.</summary>
     /// <param name="runtime">Durable runtime that owns child checkpoints and child durable operations.</param>
@@ -616,7 +648,7 @@ public sealed class ProcessChildDurableOperationAdapter :
                 nameof(requestedAtUtc));
         }
         context.ThrowIfCancellationRequested();
-        if (!Capabilities.Supports(request.Contract)
+        if (!SupportsInvocation(request)
             || request.ChildTarget is not { } target
             || target.Definition != intent.ChildDefinition
             || target.Continuation != intent.ChildContinuation
@@ -762,12 +794,15 @@ public sealed class ProcessChildDurableOperationAdapter :
         return new DurableOperationUnresolved();
     }
 
+    bool SupportsInvocation(RequestEnvelope request) =>
+        Capabilities.Supports(request.Contract) && (parent is null || ProcessChildTerminal.MatchesInvocation(parent, request));
+
     async Task<ChildDriveResult> DriveAsync(
         OperationContext context,
         RequestEnvelope request,
         bool initializeWhenAbsent)
     {
-        if (!Capabilities.Supports(request.Contract))
+        if (!SupportsInvocation(request))
         {
             return ChildDriveResult.Failed(
                 TerminalFailure(ProcessChildDurableOperationDiagnosticCodes.RequestUnsupported));
@@ -853,7 +888,7 @@ public sealed class ProcessChildDurableOperationAdapter :
         while (true)
         {
             context.ThrowIfCancellationRequested();
-            if (TryProjectTerminal(snapshot.Checkpoint, plan, target, out var outcome, out var origin))
+            if (TryProjectTerminal(snapshot.Checkpoint, plan, request, target, out var outcome, out var origin))
             {
                 return ChildDriveResult.Completed(outcome!, origin!);
             }
@@ -903,19 +938,7 @@ public sealed class ProcessChildDurableOperationAdapter :
                             candidate.OperationId == intent.RequestEmission);
                     }
 
-                    var acknowledgement = childOperation.Acknowledgement
-                        ?? throw new InvalidOperationException(
-                            "A dispositioned propagated-child Request retained no terminal acknowledgement.");
-                    var childTarget = childOperation.Request.ChildTarget
-                        ?? throw new InvalidOperationException(
-                            "A propagated child-cancellation Request retained no exact child target.");
-                    closures.Add(new(
-                        intent.IntentId,
-                        intent.ChildContinuation,
-                        TerminalFor(childTarget.OutcomeMapping, acknowledgement.Outcome.Id),
-                        acknowledgement.AcknowledgedAtUtc < requestedAtUtc
-                            ? requestedAtUtc
-                            : acknowledgement.AcknowledgedAtUtc));
+                    closures.Add(intent.ObserveClosure(childOperation, requestedAtUtc));
                 }
 
                 if (remainingActivations-- <= 0)
@@ -1113,9 +1136,10 @@ public sealed class ProcessChildDurableOperationAdapter :
         return null;
     }
 
-    static bool TryProjectTerminal(
+    bool TryProjectTerminal(
         ProcessDurableCheckpoint checkpoint,
         CompiledProcessPlan plan,
+        RequestEnvelope request,
         ProcessChildRequestTarget target,
         out RequestTerminalOutcome? outcome,
         out ProcessInteractionOrigin? origin)
@@ -1154,9 +1178,13 @@ public sealed class ProcessChildDurableOperationAdapter :
         }
 
         var outcomeId = target.OutcomeMapping.For(terminal.Kind);
-        outcome = terminal.Kind == ExecutionTerminalOutcomeKind.Completed
-            ? new RequestResultOutcome(outcomeId, value)
-            : new RequestFailureOutcome(outcomeId, value);
+        // Existing untyped registrations carry only contract references and use
+        // the child value directly. A parent plan supplies the typed failure schemas.
+        outcome = parent != null
+            ? ProcessChildTerminal.Project(parent, request, plan, checkpoint.Continuation, terminalTrace.Node)
+            : terminal.Kind == ExecutionTerminalOutcomeKind.Completed
+                ? new RequestResultOutcome(outcomeId, value)
+                : new RequestFailureOutcome(outcomeId, value);
         origin = new(
             target.Definition,
             terminalTrace.Node,
@@ -1176,16 +1204,6 @@ public sealed class ProcessChildDurableOperationAdapter :
             (ProcessActivationDisposition.Cancelled, ExecutionTerminalOutcomeKind.Cancelled) => true,
             _ => false
         };
-
-    static ExecutionTerminalOutcomeKind TerminalFor(
-        ProcessChildOutcomeMapping mapping,
-        RequestTerminalOutcomeId outcome) =>
-        outcome == mapping.Completed ? ExecutionTerminalOutcomeKind.Completed
-        : outcome == mapping.Failed ? ExecutionTerminalOutcomeKind.Failed
-        : outcome == mapping.Cancelled ? ExecutionTerminalOutcomeKind.Cancelled
-        : outcome == mapping.Terminated ? ExecutionTerminalOutcomeKind.Terminated
-        : throw new InvalidOperationException(
-            $"Child Request outcome '{outcome.Value}' is absent from its exact terminal mapping.");
 
     static DurableOperationFailure AmbiguousFailure(string code) => new(
         DurableOperationFailurePhase.PostCommitPreAcknowledgement,
