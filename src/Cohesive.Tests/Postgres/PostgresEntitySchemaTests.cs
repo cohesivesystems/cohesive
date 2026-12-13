@@ -10,6 +10,46 @@ public sealed class PostgresEntitySchemaTests
     public sealed record Parent(string Id, string Partition, string Note);
     public sealed record Child(string Id, string Partition, string ParentId, int Quantity);
 
+    [Fact]
+    public void Index_uses_mapped_column_and_rejects_duplicate_names_and_unmapped_entities()
+    {
+        var domain = new DomainModelBuilder();
+        var child = domain.Entity<Child>("schema/child");
+        var parent = domain.Entity<Parent>("schema/parent");
+        var children = PostgresEntityRepositoryMapping.For(child).Table("public", "child")
+            .Identity(x => x.Id, "id").Partition(x => x.Partition, "tenant").Column(x => x.ParentId, "parent")
+            .Column(x => x.Quantity, "quantity").Build();
+        string Define(Action<PostgresEntitySchemaBuilder> configure) => PostgresPersistenceBindings.Define(new("db"),
+            b => b.Entity(child, children).Schema(configure: configure)).ProductSchema!.CreateSql;
+
+        Assert.DoesNotContain("CREATE INDEX", Define(_ => { }));
+        Assert.Contains("""CREATE INDEX IF NOT EXISTS "by""parent" ON "public"."child" ("parent");""",
+            Define(b => b.Index(child, x => x.ParentId, "by\"parent")));
+        Assert.Throws<ArgumentException>(() => Define(b => b.Index(child, x => x.ParentId, "ix")
+            .Index(child, x => x.Quantity, "ix")));
+        Assert.Throws<ArgumentException>(() => Define(b => b.Index(parent, x => x.Note, "ix")));
+    }
+
+    [Fact]
+    public void Covering_index_maps_payload_in_order_and_rejects_repeated_or_computed_fields()
+    {
+        var domain = new DomainModelBuilder();
+        var child = domain.Entity<Child>("schema/child");
+        var children = PostgresEntityRepositoryMapping.For(child).Table("public", "child")
+            .Identity(x => x.Id, "child_id").Partition(x => x.Partition, "tenant").Column(x => x.ParentId, "parent")
+            .Column(x => x.Quantity, "units").Build();
+        string Define(params System.Linq.Expressions.Expression<Func<Child, object?>>[] include) =>
+            PostgresPersistenceBindings.Define(new("db"), b => b.Entity(child, children)
+                .Schema(configure: schema => schema.Index(child, x => x.ParentId, "by_parent", include)))
+                .ProductSchema!.CreateSql;
+
+        Assert.Contains("""CREATE INDEX IF NOT EXISTS "by_parent" ON "public"."child" ("parent") INCLUDE ("child_id", "units");""",
+            Define(x => x.Id, x => x.Quantity));
+        Assert.Throws<ArgumentException>(() => Define(x => x.ParentId));
+        Assert.Throws<ArgumentException>(() => Define(x => x.Quantity, x => x.Quantity));
+        Assert.Throws<ArgumentException>(() => Define(x => x.Quantity + 1));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

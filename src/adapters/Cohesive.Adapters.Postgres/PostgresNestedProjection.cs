@@ -1,0 +1,217 @@
+using System.Collections.Immutable;
+using System.Linq.Expressions;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Cohesive.Model;
+using Cohesive.Model.Authoring;
+using Cohesive.Relations.Execution;
+using Cohesive.Relations.IR;
+using Row = System.Collections.Immutable.ImmutableArray<object?>;
+
+namespace Cohesive.Adapters.Postgres;
+
+// Bound once against the canonical single-parent assembly and the native projection.
+// The provider enforces scalar decoding and budgets. The default path defers
+// constructor calls until admission. Early construction requires explicit opt-in.
+internal sealed partial class PostgresNestedProjection<TResult>
+{
+    readonly record struct Slot(int Index, int[] Dependencies)
+    {
+        internal object? Read(Row row)
+        {
+            foreach (var flag in Dependencies)
+                if (row[flag] is not true) return null;
+            return row[Index];
+        }
+    }
+
+    readonly record struct Field(Slot Slot, Func<object?, bool> Accept);
+
+    readonly Slot parentKey;
+    readonly Slot childKey;
+    readonly Field[] parentFields;
+    readonly Field[] childFields;
+    readonly Func<Row, Row[], int, TResult> construct;
+    readonly Comparison<Row> compare;
+
+    PostgresNestedProjection(Slot parentKey, Slot childKey, Field[] parentFields, Field[] childFields,
+        Func<Row, Row[], int, TResult> construct)
+    {
+        this.parentKey = parentKey;
+        this.childKey = childKey;
+        this.parentFields = parentFields;
+        this.childFields = childFields;
+        this.construct = construct;
+        compare = (a, b) => string.CompareOrdinal((string)a[childKey.Index]!, (string)b[childKey.Index]!);
+    }
+
+    internal static PostgresNestedProjection<TResult>? Prepare(NestedQueryResultAssembly assembly, ShapeGraph graph,
+        string[] names, int[][] dependencies, bool stream = false)
+    {
+        if (!RuntimeFeature.IsDynamicCodeSupported || JsonSerializerOptions.Default.RespectNullableAnnotations
+            || JsonSerializerOptions.Default.RespectRequiredConstructorParameters
+            || assembly.Collections is not [var collection] || names.Length != dependencies.Length
+            || !graph.TryGetShape(assembly.Shape, out var shape) || !shape.Constraints.IsEmpty
+            || shape.Fields.Any(f => !f.Constraints.IsEmpty)
+            || shape.GetField(Name(collection.Target)) is not { Cardinality: FieldCardinality.Many, Type: NamedTypeRef childType }
+            || !graph.TryGetType(childType.TypeId, out var definition)
+            || definition is not TypeDefinition.Structural child || !child.Constraints.IsEmpty
+            || child.Fields.Any(f => f.Cardinality != FieldCardinality.Single || !f.Constraints.IsEmpty)
+            || shape.Fields.Any(f => f.Name.Value != Name(collection.Target) && f.Cardinality != FieldCardinality.Single))
+            return null;
+
+        var slots = new Dictionary<string, Slot>(StringComparer.Ordinal);
+        for (var i = 0; i < names.Length; i++)
+            if (!slots.TryAdd(names[i], new(i, dependencies[i]))) return null;
+        if (!slots.TryGetValue(Name(assembly.Identity), out var parentKey)
+            || !slots.TryGetValue(Name(collection.Identity), out var childKey)) return null;
+
+        var row = Expression.Parameter(typeof(Row));
+        var children = Expression.Parameter(typeof(Row[]));
+        var count = Expression.Parameter(typeof(int));
+        var parentFields = new List<Field>();
+        var childFields = new List<Field>();
+        var members = new List<PropertyInfo>();
+        Expression? collectionValue = null;
+        Delegate? itemFactory = null;
+        var body = Bind(typeof(TResult), assembly.Fields, parentFields, true);
+        if (body is null) return null;
+        var plan = new PostgresNestedProjection<TResult>(parentKey, childKey, [.. parentFields], [.. childFields],
+            Expression.Lambda<Func<Row, Row[], int, TResult>>(body, row, children, count).Compile());
+        if (stream && collectionValue is not null && itemFactory is not null && members.Count == childFields.Count)
+            plan.PrepareStream(row, body, collectionValue, itemFactory, members);
+        return plan;
+
+        Expression? Bind(Type type, ImmutableArray<QueryResultFieldMapping> fields, List<Field> checks, bool parent)
+        {
+            if (DtoConstructor.Properties(type) is not { } properties
+                || properties.Length != fields.Length + (parent ? 1 : 0)) return null;
+            var bindings = new Dictionary<PropertyInfo, Expression>();
+            var remaining = fields.ToDictionary(f => Name(f.Target), StringComparer.Ordinal);
+            foreach (var property in properties.OrderBy(DefaultClrTypeRefMapper.GetSerializedMemberName, StringComparer.Ordinal))
+            {
+                var name = DefaultClrTypeRefMapper.GetSerializedMemberName(property);
+                var target = property.PropertyType;
+                if (parent && name == Name(collection.Target))
+                {
+                    if (!target.IsGenericType || !(target.GetGenericTypeDefinition() == typeof(IReadOnlyList<>)
+                        || target.GetGenericTypeDefinition() == typeof(List<>))) return null;
+                    var item = target.GetGenericArguments()[0];
+                    var value = Bind(item, collection.Fields, childFields, false);
+                    if (value is null) return null;
+                    var factory = Expression.Lambda(typeof(Func<,>).MakeGenericType(typeof(Row), item), value, row).Compile();
+                    var list = Expression.Call(typeof(PostgresNestedProjection<TResult>), nameof(Materialize),
+                        [item], children, count, Expression.Constant(factory));
+                    itemFactory = factory;
+                    collectionValue = Expression.Convert(list, target);
+                    bindings.Add(property, collectionValue);
+                    continue;
+                }
+                if (!remaining.Remove(name, out var mapping) || !slots.TryGetValue(Name(mapping.Source), out var slot))
+                    return null;
+                var semantic = parent ? shape.GetField(name).Type : child.GetField(name).Type;
+                var raw = Expression.Property(row, "Item", Expression.Constant(slot.Index));
+                if (semantic is ScalarTypeRef { Format: PrimitiveFormat.None } scalar
+                    && DefaultClrTypeRefMapper.TryMapScalarTypeKind(target, out var kind) && kind == scalar.Kind
+                    && (target == typeof(string) || target == typeof(int) || target == typeof(long) || target == typeof(bool)))
+                {
+                    if (!parent) members.Add(property);
+                    checks.Add(new(slot, target == typeof(string)
+                        ? static v => v is string text && DtoConstructor.IsJsonSafeString(text)
+                        : target.IsInstanceOfType));
+                    bindings.Add(property, Expression.Convert(raw, target));
+                }
+                else if (EnumValues(semantic, graph, target) is { } values)
+                {
+                    checks.Add(new(slot, v => v is string text && values.ContainsKey(text)));
+                    bindings.Add(property, Expression.Convert(Expression.Property(Expression.Constant(values),
+                        "Item", Expression.Convert(raw, typeof(string))), target));
+                }
+                else return null;
+            }
+            return remaining.Count == 0 ? DtoConstructor.Bind(type, bindings) : null;
+        }
+    }
+
+    static string Name(FieldPath path) => path.Segments[0].Segment!;
+
+    // Restrict this to the built-in converter and exact, declared wire values.
+    // Aliases and nonstandard converters stay with canonical JSON materialization.
+    static Dictionary<string, object>? EnumValues(TypeRef type, ShapeGraph graph, Type target)
+    {
+        if (!target.IsEnum || !target.CustomAttributes.Any(a => a.AttributeType == typeof(JsonConverterAttribute)
+            && a.ConstructorArguments is [var arg] && arg.Value is Type converter
+            && converter == typeof(JsonStringEnumConverter<>).MakeGenericType(target))) return null;
+        IEnumerable<string>? literals = type switch
+        {
+            EnumTypeRef inline => inline.Members,
+            NamedTypeRef named when graph.TryGetType(named.TypeId, out var declared)
+                && declared is TypeDefinition.Enum { Underlying: PrimitiveType.String } e => e.Values.Select(v => v.SerializedValue),
+            _ => null
+        };
+        if (literals is null) return null;
+        var values = new Dictionary<string, object>(StringComparer.Ordinal);
+        foreach (var literal in literals)
+        {
+            try { values[literal] = JsonSerializer.Deserialize(JsonSerializer.Serialize(literal), target)!; }
+            catch (JsonException) { return null; }
+        }
+        return values;
+    }
+
+    static List<T> Materialize<T>(Row[] rows, int count, Func<Row, T> construct)
+    {
+        var result = new List<T>(count);
+        for (var i = 0; i < count; i++) result.Add(construct(rows[i]));
+        return result;
+    }
+
+    // A false result transfers the exact buffered rows to the canonical assembler.
+    // No user constructor runs before identity, presence, type and conflict checks.
+    internal bool TryProject(ImmutableArray<Row> rows, CancellationToken token, out TResult result)
+    {
+        result = default!;
+        token.ThrowIfCancellationRequested();
+        if (rows.IsEmpty) return true;
+        var first = rows[0];
+        if (parentKey.Read(first) is not string id || string.IsNullOrWhiteSpace(id)) return false;
+        foreach (var field in parentFields)
+            if (!field.Accept(field.Slot.Read(first))) return false;
+
+        var ordered = new Row[rows.Length];
+        var count = 0;
+        foreach (var row in rows)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!id.Equals(parentKey.Read(row)) || !Matches(parentFields, first, row)) return false;
+            if (childKey.Read(row) is not { } key) continue;
+            if (key is not string text || string.IsNullOrWhiteSpace(text)) return false;
+            foreach (var field in childFields)
+                if (!field.Accept(field.Slot.Read(row))) return false;
+            ordered[count++] = row;
+        }
+        ordered.AsSpan(0, count).Sort(compare);
+        var distinct = 0;
+        for (var i = 0; i < count; i++)
+        {
+            var row = ordered[i];
+            if (distinct != 0 && compare(ordered[distinct - 1], row) == 0)
+            {
+                if (!Matches(childFields, ordered[distinct - 1], row)) return false;
+            }
+            else ordered[distinct++] = row;
+        }
+        token.ThrowIfCancellationRequested();
+        result = construct(first, ordered, distinct);
+        return true;
+    }
+
+    static bool Matches(Field[] fields, Row first, Row row)
+    {
+        foreach (var field in fields)
+            if (!Equals(first[field.Slot.Index], field.Slot.Read(row))) return false;
+        return true;
+    }
+}

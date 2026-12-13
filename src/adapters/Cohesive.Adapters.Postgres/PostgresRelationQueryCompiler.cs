@@ -927,7 +927,11 @@ public sealed partial class PostgresRelationQueryCompiler
                 prepared.Terminal.Invariants,
                 [.. decisions],
                 provenance,
-                fingerprint, prepared.Terminal.Contributors);
+                fingerprint, prepared.Terminal.Contributors)
+            {
+                LookupQuery = paging is null && !prepared.Terminal.Presence.IsEmpty && prepared.Terminal.Contributors.IsEmpty
+                    && branch.Kind == RelationQueryNativeResultKind.QueryRows ? prepared.Terminal.Query : null
+            };
         }
 
         bool ExactContributors => request.ProfileFeasibility.Observability.OccurrenceProvenance
@@ -965,7 +969,7 @@ public sealed partial class PostgresRelationQueryCompiler
 
             var scope = CompileNode(branch.Node);
             var terminal = CompileTerminal(scope);
-            var statement = terminal.Query.ToCommandTemplate(PostgresSqlDialect.Instance);
+            var statement = terminal.Query.FoldResultProjections().ToCommandTemplate(PostgresSqlDialect.Instance);
             var supplied = CreateSuppliedBindings(statement);
             var parameterBindings = CreateParameterBindings(statement);
             var selected = CreateSelectedFields();
@@ -2495,6 +2499,9 @@ public sealed partial class PostgresRelationQueryCompiler
                 operand.PresenceDependencies);
         }
 
+        static bool IsDirectOperand(Expr expression) =>
+            expression is FieldExpr or FieldRefExpr or ParameterExpr or ConstantExpr or LiteralExpr;
+
         CompiledExpression CompileBinary(
             BinaryExpr binary,
             RelationQueryExpressionSiteAnalysis site,
@@ -2508,7 +2515,11 @@ public sealed partial class PostgresRelationQueryCompiler
                 var equalityLeft = CompileExpression(binary.Left, site, environment, requireNonNull: false);
                 var equalityRight = CompileExpression(binary.Right, site, environment, requireNonNull: false);
                 RequireCompatibleNullEquality(equalityLeft, equalityRight, node);
-                var nonNull = compilingRankedEligibility && IsRequiredNonNull(leftContract) && IsRequiredNonNull(rightContract)
+                // Outer joins can introduce SQL NULL even for required fields. Check both
+                // the semantic site and the physical expression before using strict equality.
+                var nonNull = IsRequiredNonNull(leftContract) && IsRequiredNonNull(rightContract)
+                    && (compilingRankedEligibility || (IsRequiredNonNull(equalityLeft.Contract) && IsRequiredNonNull(equalityRight.Contract)
+                        && IsDirectOperand(binary.Left) && IsDirectOperand(binary.Right)))
                     && equalityLeft.PresenceDependencies.IsDefaultOrEmpty && equalityRight.PresenceDependencies.IsDefaultOrEmpty;
                 var (leftKey, rightKey) = PrepareComparison(equalityLeft, equalityRight, node, ordering: false);
                 var op = binary.Operator == BinaryOperator.Eq
@@ -2518,7 +2529,7 @@ public sealed partial class PostgresRelationQueryCompiler
                 // PostgreSQL's built-in default collation is deterministic: text equality
                 // compares bytes. Ordinary indexes can serve these predicates. For joins
                 // expose both collations so either side can use its bound index.
-                if (op == SqlBinaryOperator.Equal && leftKey.Text?.Equality == PostgresRelationQueryTextEqualitySemantics.Ordinal
+                if (compilingRankedEligibility && op == SqlBinaryOperator.Equal && leftKey.Text?.Equality == PostgresRelationQueryTextEqualitySemantics.Ordinal
                     && binary.Left is FieldExpr && binary.Right is FieldExpr or ParameterExpr or LiteralExpr)
                 {
                     var databaseEquality = SqlExpression.Binary(SqlBinaryOperator.Equal,

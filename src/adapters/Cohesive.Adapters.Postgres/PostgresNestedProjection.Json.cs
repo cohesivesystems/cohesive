@@ -1,0 +1,240 @@
+using Cohesive.Adapters.Sql;
+using Npgsql;
+using System.Buffers;
+using System.Linq.Expressions;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Row = System.Collections.Immutable.ImmutableArray<object?>;
+
+namespace Cohesive.Adapters.Postgres;
+
+/// <summary>A complete Web-default UTF-8 JSON object and its distinct child count.</summary>
+/// <param name="Bytes">Invocation-owned serialized object.</param>
+/// <param name="ChildCount">Collection size after checking duplicate keys.</param>
+public readonly record struct PostgresWebJson(ReadOnlyMemory<byte> Bytes, int ChildCount);
+
+internal sealed partial class PostgresNestedProjection<TResult>
+{
+    PropertyInfo[]? jsonMembers;
+
+    internal sealed record JsonPlan(Func<Accumulator<PostgresWebJson?>> Begin, Func<TResult, PostgresWebJson?> Fallback);
+
+    internal int ParentIdentity => parentKey.Index;
+    internal bool HasUnconditionalParent => parentFields.Any(f => f.Slot == parentKey)
+        && parentFields.All(f => f.Slot.Dependencies.Length == 0);
+    internal int[] ParentSlots()
+    {
+        if (!HasUnconditionalParent)
+            throw new NotSupportedException("Factoring requires a visible parent identity and unconditional parent fields.");
+        return parentFields.Select(f => f.Slot.Index).Distinct().Order().ToArray();
+    }
+
+    // Build a value tuple in slot order. The provider scratch row is overwritten,
+    // and the JSON contract may use a different property order from the slots.
+    internal JsonPlan? PrepareJson(bool factored = false, PostgresSingletonProjection? singleton = null)
+    {
+        if (jsonMembers is not { Length: > 0 and <= 7 } members
+            || HasCallbacks(typeof(TResult)) || HasCallbacks(members[0].DeclaringType!)) return null;
+
+        var types = members.Select(p => p.PropertyType).ToArray();
+        var row = Expression.Parameter(typeof(Row));
+        var values = Expression.Parameter(typeof(object[]));
+        var args = childFields.Select((field, i) => Expression.Convert(
+            Expression.Property(row, "Item", Expression.Constant(field.Slot.Index)), types[i])).ToArray();
+        var tuple = Expression.Call(typeof(ValueTuple), nameof(ValueTuple.Create), types, args);
+        var item = Expression.Parameter(tuple.Type);
+        var writer = Expression.Parameter(typeof(Utf8JsonWriter));
+        var restore = new List<Expression>();
+        var write = new List<Expression>();
+        var properties = JsonSerializerOptions.Web.GetTypeInfo(members[0].DeclaringType!).Properties;
+        if (properties.Count != members.Length) return null;
+        foreach (var property in properties)
+        {
+            var i = property.AttributeProvider is PropertyInfo member ? Array.IndexOf(members, member) : -1;
+            if (i < 0)
+                return null;
+            var value = Expression.Field(item, $"Item{i + 1}");
+            var slot = childFields[i].Slot;
+            restore.Add(Assign(slot.Index, value));
+            foreach (var dependency in slot.Dependencies)
+                restore.Add(Assign(dependency, Expression.Constant(true)));
+            var method = value.Type == typeof(string) ? nameof(Utf8JsonWriter.WriteString)
+                : value.Type == typeof(bool) ? nameof(Utf8JsonWriter.WriteBoolean) : nameof(Utf8JsonWriter.WriteNumber);
+            write.Add(Expression.Call(writer, method, null, Expression.Constant(JsonEncodedText.Encode(property.Name)), value));
+        }
+        var key = Expression.Field(item, $"Item{Array.FindIndex(childFields, f => f.Slot == childKey) + 1}");
+        var create = Expression.Call(Expression.Constant(this), nameof(CreateJsonPlan), [tuple.Type],
+            Expression.Lambda(tuple, row), Expression.Lambda(key, item),
+            Expression.Lambda(Expression.Block(typeof(void), restore), item, values),
+            Expression.Lambda(Expression.Block(write), writer, item), Expression.Constant(factored), Expression.Constant(singleton, typeof(PostgresSingletonProjection)));
+        return Expression.Lambda<Func<JsonPlan>>(create).Compile()();
+
+        Expression Assign(int index, Expression value) => Expression.Assign(
+            Expression.ArrayAccess(values, Expression.Constant(index)), Expression.Convert(value, typeof(object)));
+        static bool HasCallbacks(Type type) =>
+            typeof(IJsonOnSerializing).IsAssignableFrom(type) || typeof(IJsonOnSerialized).IsAssignableFrom(type);
+    }
+
+    // Decode subsequent children into the same value tuple as the flat reader.
+    // Absent or incomplete rows still use the ordinary slot and fallback checks.
+    Func<Array[], int, List<T>, bool>? PrepareColumns<T>(Func<T, string> key)
+    {
+        var flags = childFields.SelectMany(f => f.Slot.Dependencies).Distinct().ToArray();
+        var parents = ParentSlots();
+        if (childFields.Any(f => parents.Contains(f.Slot.Index)) || flags.Intersect(parents).Any()) return null;
+        var arrays = Expression.Parameter(typeof(Array[]));
+        var index = Expression.Parameter(typeof(int));
+        var types = typeof(T).GetGenericArguments();
+        var args = childFields.Select((field, i) =>
+        {
+            var type = types[i];
+            var element = type.IsValueType ? typeof(Nullable<>).MakeGenericType(type) : type;
+            var column = Expression.ArrayIndex(arrays, Expression.Constant(field.Slot.Index));
+            var value = Expression.ArrayIndex(Expression.Convert(column, element.MakeArrayType()), index);
+            return Expression.Convert(value, type);
+        }).ToArray();
+        var load = Expression.Lambda<Func<Array[], int, T>>(
+            Expression.Call(typeof(ValueTuple), nameof(ValueTuple.Create), types, args), arrays, index).Compile();
+        return (columns, i, items) =>
+        {
+            foreach (var flag in flags)
+                if (((bool?[])columns[flag])[i] is not true) return false;
+            foreach (var field in childFields)
+            {
+                var valid = columns[field.Slot.Index] switch
+                {
+                    string?[] a => field.Accept(a[i]),
+                    int?[] a => a[i].HasValue,
+                    long?[] a => a[i].HasValue,
+                    bool?[] a => a[i].HasValue,
+                    _ => false
+                };
+                if (!valid) return false;
+            }
+            var value = load(columns, i);
+            if (string.IsNullOrWhiteSpace(key(value))) return false;
+            items.Add(value);
+            return true;
+        };
+    }
+
+    delegate bool BufferedChild<T>(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, Row first, List<T> items);
+
+    // Only specialize fully covered rows with text parent columns. Check eligibility
+    // before charging the budget, so misses can use the complete buffered decoder.
+    BufferedChild<T>? PrepareBuffered<T>(Func<T, string> key, PostgresSingletonProjection? singleton)
+    {
+        var fields = parentFields.Concat(childFields).Select(f => f.Slot.Index).Order().ToArray();
+        var flags = childFields.SelectMany(f => f.Slot.Dependencies).Distinct().Order().ToArray();
+        if (!fields.Concat(flags).SequenceEqual(Enumerable.Range(0, fields.Length + flags.Length))
+            || !HasUnconditionalParent) return null;
+        var reader = Expression.Parameter(typeof(NpgsqlDataReader));
+        var item = Expression.Parameter(typeof(T));
+        var budget = Expression.Parameter(typeof(PostgresNpgsqlResultBudget));
+        var charges = new List<Expression>();
+        var types = typeof(T).GetGenericArguments();
+        var args = new List<Expression>();
+        var fixedBytes = flags.Length;
+        for (int i = 0; i < types.Length; i++)
+        {
+            var type = types[i];
+            var method = type == typeof(string) ? nameof(NpgsqlDataReader.GetString)
+                : type == typeof(int) ? nameof(NpgsqlDataReader.GetInt32)
+                : type == typeof(long) ? nameof(NpgsqlDataReader.GetInt64) : nameof(NpgsqlDataReader.GetBoolean);
+            args.Add(Expression.Call(reader, method, null, Expression.Constant(childFields[i].Slot.Index)));
+            if (type == typeof(string))
+                charges.Add(Expression.Call(typeof(PostgresNestedProjection<TResult>), nameof(ChargeText), null,
+                    budget, Expression.Field(item, $"Item{i + 1}")));
+            else fixedBytes += type == typeof(long) ? 8 : type == typeof(int) ? 4 : 1;
+        }
+        var load = Expression.Lambda<Func<NpgsqlDataReader, T>>(
+            Expression.Call(typeof(ValueTuple), nameof(ValueTuple.Create), types, args.ToArray()), reader).Compile();
+        var charge = Expression.Lambda<Action<PostgresNpgsqlResultBudget, T>>(
+            Expression.Block(charges), budget, item).Compile();
+
+        // Full child admission below checks every projected child for NULL,
+        // including each presence witness. A miss re-enters scratch decoding.
+        if (singleton is { PresenceSources.Length: > 0 }) flags = [];
+        Field[] repeatedParents = singleton is not null ? [] : parentFields;
+        return (source, bytes, first, items) =>
+        {
+            if (source.FieldCount != fields.Length + flags.Length) return false;
+            foreach (var flag in flags)
+                if (source.IsDBNull(flag) || !source.GetBoolean(flag)) return false;
+            foreach (var field in repeatedParents)
+            {
+                var i = field.Slot.Index;
+                if (first[i] is not string text || source.IsDBNull(i) || source.GetString(i) != text) return false;
+            }
+            foreach (var field in childFields)
+                if (source.IsDBNull(field.Slot.Index)) return false;
+            var value = load(source);
+            if (string.IsNullOrWhiteSpace(key(value))) return false;
+            foreach (var field in repeatedParents) ChargeText(bytes, (string)first[field.Slot.Index]!);
+            bytes.Consume(fixedBytes);
+            charge(bytes, value);
+            items.Add(value);
+            return true;
+        };
+    }
+
+    static void ChargeText(PostgresNpgsqlResultBudget budget, string value) =>
+        budget.Consume(SqlUtf8.GetByteCount(value, nameof(value)));
+
+    JsonPlan CreateJsonPlan<T>(Func<Row, T> child, Func<T, string> key, Action<T, object?[]> restore,
+        Action<Utf8JsonWriter, T> write, bool factored, PostgresSingletonProjection? singleton)
+    {
+        var properties = JsonSerializerOptions.Web.GetTypeInfo(typeof(TResult)).Properties;
+        var collection = properties.Single(p => p.PropertyType.IsGenericType &&
+            (p.PropertyType.GetGenericTypeDefinition() == typeof(IReadOnlyList<>) ||
+             p.PropertyType.GetGenericTypeDefinition() == typeof(List<>)));
+        var buffered = factored ? null : PrepareBuffered(key, singleton);
+        var append = factored ? PrepareColumns(key) : null;
+        List<T>? spare = null;
+        return new(() => new Items<T, PostgresWebJson?>(this, child, key, Finish, restore,
+            Interlocked.Exchange(ref spare, null), buffered, append), Fallback);
+
+        PostgresWebJson? Finish(Row row, List<T> items)
+        {
+            var parent = construct(row, [], 0);
+            var bytes = new ArrayBufferWriter<byte>(256 + Math.Min(items.Count, 4096) * 96);
+            using var writer = new Utf8JsonWriter(bytes);
+            writer.WriteStartObject();
+            foreach (var property in properties)
+            {
+                writer.WritePropertyName(property.Name);
+                if (property != collection)
+                {
+                    JsonSerializer.Serialize(writer, property.Get!(parent!), property.PropertyType, JsonSerializerOptions.Web);
+                    continue;
+                }
+                writer.WriteStartArray();
+                foreach (var item in items)
+                {
+                    writer.WriteStartObject();
+                    write(writer, item);
+                    writer.WriteEndObject();
+                }
+                writer.WriteEndArray();
+            }
+            writer.WriteEndObject();
+            writer.Flush();
+            var count = items.Count;
+            if (items.Capacity <= 4096)
+            {
+                items.Clear();
+                Interlocked.CompareExchange(ref spare, items, null);
+            }
+            return new(bytes.WrittenMemory, count);
+        }
+
+        PostgresWebJson? Fallback(TResult value)
+        {
+            if (value is null) return null;
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(value, JsonSerializerOptions.Web);
+            using var document = JsonDocument.Parse(bytes);
+            return new(bytes, document.RootElement.GetProperty(collection.Name).GetArrayLength());
+        }
+    }
+}

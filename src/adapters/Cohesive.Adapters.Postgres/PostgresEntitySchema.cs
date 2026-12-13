@@ -21,6 +21,7 @@ public sealed class PostgresEntitySchemaBuilder
     internal readonly Dictionary<(QualifiedShapeId, string), int> Defaults = [];
     internal sealed record CheckDeclaration(QualifiedShapeId Shape, string Field, SqlBinaryOperator Comparison, object Value);
     internal readonly List<CheckDeclaration> Checks = [];
+    internal readonly Dictionary<string, (QualifiedShapeId Shape, string Field, ImmutableArray<string> Include)> Indexes = new(StringComparer.Ordinal);
     bool frozen;
     internal PostgresEntitySchemaBuilder() { }
     internal void Freeze() => frozen = true;
@@ -39,6 +40,46 @@ public sealed class PostgresEntitySchemaBuilder
         RequireMutable();
         ArgumentNullException.ThrowIfNull(relationship);
         References.Add(relationship.Definition);
+        return this;
+    }
+
+    /// <summary>Requests a non-unique B-tree on one mapped column in the initial DDL.</summary>
+    /// <remarks>Indexes are optional access paths. Catalog validation ignores them. Migrate existing tables explicitly.</remarks>
+    /// <typeparam name="T">Entity type.</typeparam>
+    /// <typeparam name="TValue">Mapped field type.</typeparam>
+    /// <param name="entity">Mapped entity.</param>
+    /// <param name="field">Direct field selector.</param>
+    /// <param name="name">Physical index name, unique within this declaration.</param>
+    /// <returns>This builder.</returns>
+    /// <exception cref="ArgumentException">Invalid selector or duplicate index name.</exception>
+    /// <exception cref="InvalidOperationException">The builder is frozen.</exception>
+    public PostgresEntitySchemaBuilder Index<T, TValue>(DomainEntity<T> entity, Expression<Func<T, TValue>> field,
+        string name) where T : notnull
+        => Index(entity, field, name, []);
+
+    /// <summary>Declares a non-unique B-tree with optional payload columns for index-only scans.</summary>
+    /// <remarks>Payload columns do not affect ordering. Existing indexes require a separate migration.</remarks>
+    /// <typeparam name="T">Entity type.</typeparam>
+    /// <typeparam name="TValue">Mapped search field type.</typeparam>
+    /// <param name="entity">Mapped entity.</param>
+    /// <param name="field">Direct search field selector.</param>
+    /// <param name="name">Physical index name, unique within this declaration.</param>
+    /// <param name="include">Distinct direct mapped fields other than the search field.</param>
+    /// <returns>This builder.</returns>
+    /// <exception cref="ArgumentException">Invalid selector, repeated field or duplicate index name.</exception>
+    /// <exception cref="InvalidOperationException">The builder is frozen.</exception>
+    public PostgresEntitySchemaBuilder Index<T, TValue>(DomainEntity<T> entity, Expression<Func<T, TValue>> field,
+        string name, params Expression<Func<T, object?>>[] include) where T : notnull
+    {
+        RequireMutable();
+        ArgumentNullException.ThrowIfNull(entity);
+        ArgumentNullException.ThrowIfNull(include);
+        _ = PostgresSqlDialect.Identifier(name);
+        var key = DirectField(field);
+        var payload = include.Select(selector => DirectField(selector)).ToImmutableArray();
+        if (payload.Contains(key) || payload.Distinct(StringComparer.Ordinal).Count() != payload.Length)
+            throw new ArgumentException("Included fields must be distinct and exclude the index key.", nameof(include));
+        Indexes.Add(name, (entity.Definition.StateShape.QualifiedId, key, payload));
         return this;
     }
 
@@ -87,7 +128,7 @@ public sealed class PostgresEntitySchemaBuilder
     static string DirectField<T, TValue>(Expression<Func<T, TValue>> field)
     {
         ArgumentNullException.ThrowIfNull(field);
-        var boxed = Expression.Lambda<Func<T, object?>>(Expression.Convert(field.Body, typeof(object)), field.Parameters);
+        var boxed = field as Expression<Func<T, object?>> ?? Expression.Lambda<Func<T, object?>>(Expression.Convert(field.Body, typeof(object)), field.Parameters);
         if (!FieldPath.Capture(boxed).TryGetDirectFieldName(out var name)) throw new ArgumentException("A direct field is required.", nameof(field));
         return name;
     }
@@ -229,6 +270,19 @@ public sealed class PostgresEntitySchema
             foreach (var check in checks.Where(x => x.Table == table))
                 clauses.Add($"CHECK ({Quote(check.Field)} {check.Operator} {check.Literal})");
             ddl.Append("CREATE TABLE IF NOT EXISTS ").Append(table.Sql).Append(" (\n  ").AppendJoin(",\n  ", clauses).AppendLine("\n);");
+        }
+        foreach (var (name, (shape, field, include)) in builder.Indexes.OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            if (!mappings.TryGetValue(shape, out var mapping))
+                throw new ArgumentException($"Index {name} addresses an unmapped entity: {shape}.");
+            string ColumnSql(string selector) => mapping.Mapping.FieldByName.TryGetValue(selector, out var column)
+                ? Quote(column.Column.Value)
+                : throw new ArgumentException($"Index {name} addresses an unmapped field: {selector}.");
+            ddl.Append("CREATE INDEX IF NOT EXISTS ").Append(Quote(name)).Append(" ON ")
+                .Append(selected[shape].Sql).Append(" (").Append(ColumnSql(field)).Append(')');
+            if (!include.IsEmpty)
+                ddl.Append(" INCLUDE (").AppendJoin(", ", include.Select(ColumnSql)).Append(')');
+            ddl.AppendLine(";");
         }
         CreateSql = ddl.ToString();
         catalog = new([.. tables.Select(table => new PostgresCatalogSchema.Table(table.Sql,
