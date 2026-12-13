@@ -11,12 +11,13 @@ internal sealed class MigrationFixture
     public sealed record Customer(string Id, string RegionId);
     public sealed record Region(string Id, string Code);
     public sealed record Summary(string Id, string RegionCode);
-    public sealed record Report(string Id, string Zone);
+    public sealed record Report(string OrderKey, string Zone);
 
     sealed class Keys : IClrShapeMetadataProvider
     {
         public ClrShapeMetadata GetMetadata(ClrShapeMetadataContext context) =>
-            context.Property?.Name == nameof(Order.Id) ? new() { FieldRole = FieldRole.Identity } : ClrShapeMetadata.Empty;
+            context.Property?.Name is nameof(Order.Id) or nameof(Report.OrderKey)
+                ? new() { FieldRole = FieldRole.Identity } : ClrShapeMetadata.Empty;
     }
 
     public readonly ClrShapeGraphBuildResult Sales = new ClrShapeGraphBuilder().AddMetadataProvider(new Keys())
