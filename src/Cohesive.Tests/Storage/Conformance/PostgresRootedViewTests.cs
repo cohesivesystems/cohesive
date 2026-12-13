@@ -67,9 +67,16 @@ public sealed partial class PostgresRepositoryConformanceTests
             await Assert.ThrowsAsync<InvalidOperationException>(() => old.ApplyAsync(null, stop));
             Assert.Equal(2, await old.BackfillAsync());
             Assert.Null(await old.GetAsync("absent"));
+            // Simulate a stopped v1 installation with a published generation.
+            await Execute($"""
+                drop table {schema}.cohesive_root_pending;
+                update {schema}.cohesive_root_schema set version=1
+                """);
             var next = Routes(true);
             var current = Bind(next);
             await current.InitializeAsync();
+            Assert.Equal(2, await Scalar($"select version from {schema}.cohesive_root_schema"));
+            Assert.NotNull(await old.GetAsync("a"));
             await Assert.ThrowsAsync<InvalidOperationException>(() => current.GetAsync("a"));
             await Assert.ThrowsAsync<InvalidOperationException>(() => current.ApplyAsync(null, stop));
 
@@ -84,16 +91,20 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.Equal(3L, await Scalar($"select count(*) from {schema}.cohesive_root_documents"));
             Assert.Equal("Dock", Assert.Single((await old.GetAsync("a"))!.Stops).Label);
             await Assert.ThrowsAsync<InvalidOperationException>(() => current.GetAsync("a"));
-            await Assert.ThrowsAsync<InvalidOperationException>(() => old.ApplyAsync(stop, null));
+            stop = stop with { Name = "Updated", Code = "U" };
+            Assert.Equal(1, await old.ApplyAsync(null, stop));
+            Assert.Equal("Updated", Assert.Single((await old.GetAsync("a"))!.Stops).Label);
+            Assert.Equal(1L, await Scalar($"select count(*) from {schema}.cohesive_root_pending"));
             await Assert.ThrowsAsync<InvalidOperationException>(() => old.BackfillAsync());
             await sql.CloseAsync();
             await sql.OpenAsync();
             await Execute($"alter table {schema}.cohesive_root_dependencies drop constraint fail_page");
             current = Bind(Routes(true));
             Assert.Equal(1, await current.BackfillAsync());
-            Assert.Equal("D", Assert.Single((await current.GetAsync("a"))!.Stops).Label);
+            Assert.Equal("U", Assert.Single((await current.GetAsync("a"))!.Stops).Label);
             await Assert.ThrowsAsync<InvalidOperationException>(() => old.GetAsync("a"));
             Assert.Equal(1L, await Scalar($"select count(*) from {schema}.cohesive_root_generations"));
+            Assert.Equal(0L, await Scalar($"select count(*) from {schema}.cohesive_root_pending"));
             Assert.Equal(2L, await Scalar($"select count(*) from {schema}.cohesive_root_dependencies"));
             Assert.Equal(next.Plan.InputContract.Traversals.Single().Input.Id.Value,
                 await Scalar($"select distinct input_id from {schema}.cohesive_root_dependencies"));
@@ -102,7 +113,7 @@ public sealed partial class PostgresRepositoryConformanceTests
             stop = stop with { LoadId = "b" };
             Assert.Equal(2, await current.ApplyAsync(before, stop));
             Assert.Empty((await current.GetAsync("a"))!.Stops);
-            Assert.Equal("D", Assert.Single((await current.GetAsync("b"))!.Stops).Label);
+            Assert.Equal("U", Assert.Single((await current.GetAsync("b"))!.Stops).Label);
             await Execute($"delete from {schema}.loads where id='b'");
             Assert.Equal(1, await current.ApplyAsync(new Load("b"), null));
             Assert.Null(await current.GetAsync("b"));
@@ -116,6 +127,112 @@ public sealed partial class PostgresRepositoryConformanceTests
         }
         finally
         {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
+    [PostgresFact]
+    public async Task RootedViewFencesConcurrentWorkersAndCatchesChangesDuringScanAndReplay()
+    {
+        var schema = "rooted_" + Guid.NewGuid().ToString("N");
+        var connection = Environment.GetEnvironmentVariable(ConnectionVariable);
+        await using var sql = new NpgsqlConnection(connection);
+        await using var worker = new NpgsqlConnection(connection);
+        await sql.OpenAsync();
+        await worker.OpenAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = timeout.Token;
+        var scan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scanned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replayed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stop = new Stop("1", "a", "Dock", "D");
+        var captures = 0;
+        var pause = false;
+
+        PostgresRootedView<Load, Route> Bind(NpgsqlConnection session, bool building)
+        {
+            var sources = new RootedPageSources().Bind<Stop>(async (keys, token) =>
+            {
+                var snapshot = stop;
+                if (pause && building && keys.Contains("b"))
+                {
+                    scan.TrySetResult();
+                    await scanned.Task.WaitAsync(token);
+                }
+                if (pause && building && keys.Contains("a") && ++captures == 2)
+                {
+                    replay.TrySetResult();
+                    await replayed.Task.WaitAsync(token);
+                }
+                return keys.Contains(snapshot.LoadId) ? [snapshot] : [];
+            });
+            return new(session, "routes", Routes(building), sources, "loads", "id", row => new Load(row.GetString(0)),
+                route => route.Id, new(1, 3, 5), schema);
+        }
+        async Task Execute(string text)
+        {
+            await using var command = new NpgsqlCommand(text, sql);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        await Execute($"create schema {schema}");
+        Task<long>? rebuild = null;
+        try
+        {
+            await Execute($"""
+                create table {schema}.loads(id text collate "C" primary key);
+                insert into {schema}.loads values ('a'),('b');
+                """);
+            var live = Bind(sql, false);
+            var candidate = Bind(worker, true);
+            await live.InitializeAsync(ct);
+            await live.BackfillAsync(ct);
+
+            // Leave an interrupted build of another revision, then recover via the rolled-back binding.
+            await Execute($"alter table {schema}.cohesive_root_dependencies add constraint reject_page check(root <> 'b') not valid");
+            await Assert.ThrowsAsync<PostgresException>(() => candidate.BackfillAsync(ct));
+            var stale = Assert.IsType<Guid>(await live.PendingBackfillAsync(ct));
+            await Execute($"alter table {schema}.cohesive_root_dependencies drop constraint reject_page");
+            Assert.True(await live.AbortBackfillAsync(stale, ct));
+            Assert.False(await live.AbortBackfillAsync(stale, ct));
+            Assert.Null(await live.PendingBackfillAsync(ct));
+            Assert.NotNull(await live.GetAsync("a", ct));
+
+            pause = true;
+            rebuild = candidate.BackfillAsync(ct);
+            await scan.Task.WaitAsync(ct);
+            var active = Assert.IsType<Guid>(await live.PendingBackfillAsync(ct));
+            Assert.NotEqual(stale, active);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => candidate.BackfillAsync(ct));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Bind(sql, true).BackfillAsync(ct));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => live.AbortBackfillAsync(active, ct));
+
+            var before = stop;
+            stop = stop with { Name = "Changed", Code = "C" };
+            Assert.Equal(1, await live.ApplyAsync(before, stop, ct));
+            Assert.Equal("Changed", Assert.Single((await live.GetAsync("a", ct))!.Stops).Label);
+            // A root behind the cursor would never appear in the remaining scan.
+            await Execute($"insert into {schema}.loads values ('0')");
+            Assert.Equal(1, await live.ApplyAsync(null, new Load("0"), ct));
+            scanned.SetResult();
+            await replay.Task.WaitAsync(ct);
+            before = stop;
+            stop = stop with { Name = "Latest", Code = "L" };
+            Assert.Equal(1, await live.ApplyAsync(before, stop, ct));
+            Assert.Equal("Latest", Assert.Single((await live.GetAsync("a", ct))!.Stops).Label);
+            replayed.SetResult();
+            Assert.Equal(2, await rebuild);
+            Assert.Equal("L", Assert.Single((await candidate.GetAsync("a", ct))!.Stops).Label);
+            Assert.NotNull(await candidate.GetAsync("0", ct));
+            Assert.False(await live.AbortBackfillAsync(active, ct));
+            Assert.Null(await candidate.PendingBackfillAsync(ct));
+        }
+        finally
+        {
+            await timeout.CancelAsync();
+            if (rebuild is not null)
+                await Task.WhenAny(rebuild, Task.Delay(TimeSpan.FromSeconds(5)));
             await Execute($"drop schema {schema} cascade");
         }
     }

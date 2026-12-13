@@ -1,4 +1,8 @@
 using System.Text.Json;
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
+using Cohesive.Relations.IR;
 using Cohesive.Adapters.Sql;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Compilation;
@@ -7,14 +11,18 @@ using Npgsql;
 namespace Cohesive.Adapters.Postgres;
 
 /// <summary>PostgreSQL document index for one rooted relation over a table with a unique nonempty text key.
-/// Use one serialized writer and a stable source partition per view name. The caller owns the open connection.</summary>
+/// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
 public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class where TDocument : class
 {
+    enum WriteMode { Scan, Replay, Apply }
+
     readonly NpgsqlConnection sql;
     readonly RootedRelation<TDocument> relation;
     readonly RootedPageSources sources;
     readonly Func<NpgsqlDataReader, TRoot> read;
     readonly Func<TDocument, string> documentId;
+    readonly long buildLock;
+    readonly long writeLock;
     readonly string view;
     readonly string revision;
     readonly string store;
@@ -44,6 +52,9 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         key = Quote(rootKey);
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
         view = name;
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
+        buildLock = BinaryPrimitives.ReadInt64LittleEndian(hash);
+        writeLock = BinaryPrimitives.ReadInt64LittleEndian(hash.AsSpan(8));
         revision = RelationQueryCompiledPlanReferenceFingerprinter.Compute(plan).Value;
     }
 
@@ -53,7 +64,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// tables are never adopted. Initialize once before using a store.</summary>
     public async Task InitializeAsync(CancellationToken ct = default)
     {
-        await using var transaction = await sql.BeginTransactionAsync(ct);
+        await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await using var metadata = Command($"""
             create table if not exists {store}.cohesive_root_schema (
                 singleton boolean primary key check(singleton), version integer not null);
@@ -83,58 +94,177 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
                 """);
             await install.ExecuteNonQueryAsync(ct);
         }
-        else if (version is not 1)
+        if (version is null or 1)
+        {
+            // V1 never accepted changes during builds. A stopped V1 writer can resume its cursor.
+            await using var upgrade = Command($"""
+                create table {store}.cohesive_root_pending (
+                    receipt bigint generated always as identity,
+                    scope uuid references {store}.cohesive_root_generations on delete cascade,
+                    route text, lookup text, primary key(scope, route, lookup), unique(scope, receipt));
+                update {store}.cohesive_root_schema set version=2;
+                """);
+            await upgrade.ExecuteNonQueryAsync(ct);
+        }
+        else if (version is not 2)
             throw new InvalidOperationException($"Unsupported rooted view schema version {version}.");
         await transaction.CommitAsync(ct);
     }
 
-    /// <summary>Build or resume a private generation. Publish and retire the previous generation atomically.
-    /// Returns the number of current roots processed during this invocation.</summary>
+    /// <summary>Return the unfinished generation identity for this view, including another revision.</summary>
+    public async Task<Guid?> PendingBackfillAsync(CancellationToken ct = default)
+    {
+        await using var command = Command($"select id from {store}.cohesive_root_generations where name=$1 and last_root is not null", view);
+        return await command.ExecuteScalarAsync(ct) as Guid?;
+    }
+
+    /// <summary>Discard exactly the inspected, idle generation. Returns false if it was replaced or published.
+    /// Throws if a worker holds the view lease. The published generation is never removed.</summary>
+    public async Task<bool> AbortBackfillAsync(Guid generation, CancellationToken ct = default)
+    {
+        await using var lease = await PostgresSessionLease.AcquireAsync(sql, buildLock, false, ct);
+        await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
+        await Gate(ct);
+        await using var discard = Command($"""
+            delete from {store}.cohesive_root_generations where name=$1 and id=$2 and last_root is not null
+            """, view, generation);
+        var deleted = await discard.ExecuteNonQueryAsync(ct);
+        await transaction.CommitAsync(ct);
+        return deleted == 1;
+    }
+
+    // This short admission fence orders registration and cutover with complete change transactions.
+    // The scanner and replay never hold it during their provider reads.
+    async Task Gate(CancellationToken ct)
+    {
+        await using var gate = Command("select pg_advisory_xact_lock($1)", writeLock);
+        await gate.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>Build or resume under one session lease. Replay delivered changes before atomic cutover.
+    /// The count includes scanned roots only. Concurrent workers must use separate connections.</summary>
     public async Task<long> BackfillAsync(CancellationToken ct = default)
     {
-        // A non-null cursor denotes a build (empty before page one). Never resume another plan.
+        await using var lease = await PostgresSessionLease.AcquireAsync(sql, buildLock, false, ct);
+        var (generation, cursor) = await BeginBuild(ct);
+        var count = await Refresh(generation, cursor, null, [], WriteMode.Scan, ct);
+        do
+        {
+            while (await ReplayOne(generation, ct))
+                ct.ThrowIfCancellationRequested();
+        } while (!await TryPublish(generation, ct));
+        return count;
+    }
+
+    async Task<(Guid Id, string Cursor)> BeginBuild(CancellationToken ct)
+    {
+        await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
+        await Gate(ct);
         await using var begin = Command($"""
             insert into {store}.cohesive_root_generations as g values ($1,$2,$3,'')
             on conflict (name, (last_root is null)) do update set name=g.name
             where g.revision=excluded.revision returning id,last_root
             """, Guid.NewGuid(), view, revision);
-        Guid generation;
-        string cursor;
+        (Guid, string) build;
         await using (var reader = await begin.ExecuteReaderAsync(ct))
         {
             if (!await reader.ReadAsync(ct))
-                throw new InvalidOperationException("A different revision has an unfinished backfill.");
-            generation = reader.GetGuid(0);
-            cursor = reader.GetString(1);
+                throw new InvalidOperationException("Another revision has an unfinished build. Inspect PendingBackfillAsync before calling AbortBackfillAsync.");
+            build = (reader.GetGuid(0), reader.GetString(1));
         }
-        var count = await Refresh(generation, cursor, null, [], ct);
-        await using var transaction = await sql.BeginTransactionAsync(ct);
+        await transaction.CommitAsync(ct);
+        return build;
+    }
+
+    async Task<bool> TryPublish(Guid generation, CancellationToken ct)
+    {
+        await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
+        await Gate(ct);
+        await using var pending = Command($"select 1 from {store}.cohesive_root_pending where scope=$1 limit 1", generation);
+        if (await pending.ExecuteScalarAsync(ct) != null)
+            return false;
         await using var retire = Command($"delete from {store}.cohesive_root_generations where name=$1 and last_root is null", view);
         await retire.ExecuteNonQueryAsync(ct);
         await using var publish = Command($"update {store}.cohesive_root_generations set last_root=null where id=$1 and last_root is not null", generation);
         if (await publish.ExecuteNonQueryAsync(ct) != 1)
             throw new InvalidOperationException("Build generation disappeared before publication.");
         await transaction.CommitAsync(ct);
+        return true;
+    }
+
+    // Input IDs belong to a plan. Carry the logical lookup across revisions and resolve the
+    // new plan's input ID at replay. No CLR names or change payloads enter the store.
+    static string Route(RelationQueryTraversalInputContract edge) =>
+        JsonSerializer.Serialize(new[] { edge.ResultShape.GraphId.Value, edge.ResultShape.ShapeId.Value,
+            edge.Input.Direction == RelationshipTraversalDirection.Inverse ? edge.Definition.SourceReference.ToString() : null });
+
+    /// <summary>Atomically refresh the published view and record lookup invalidations for any private build.
+    /// Deliver changes through the published revision after source commit. Retry failures before acknowledging.</summary>
+    public async Task<long> ApplyAsync<T>(T? before, T? after, CancellationToken ct = default) where T : class
+    {
+        var keys = relation.ChangeKeys(before, after);
+        RelationQueryTraversalInputContract? edge = null;
+        if (typeof(T) != typeof(TRoot))
+        {
+            var input = relation.TraversalInput<T>();
+            edge = relation.Plan.InputContract.Traversals.Single(t => t.Input.Id == input);
+        }
+        await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
+        await Gate(ct);
+        await using var current = Command($"""
+            select id from {store}.cohesive_root_generations where name=$1 and revision=$2 and last_root is null
+            """, view, revision);
+        if (await current.ExecuteScalarAsync(ct) is not Guid generation)
+            throw new InvalidOperationException("Apply changes through the currently published revision.");
+        await using var log = Command($"""
+            insert into {store}.cohesive_root_pending(scope, route, lookup)
+            select id, $2, k from {store}.cohesive_root_generations cross join unnest($3::text[]) keys(k)
+            where name=$1 and last_root is not null
+            on conflict(scope, route, lookup) do update set receipt=default
+            """, view, edge == null ? "" : Route(edge), keys);
+        await log.ExecuteNonQueryAsync(ct);
+        long count;
+        if (edge is null)
+        {
+            foreach (var chunk in keys.Chunk(pageSize))
+                await Replace(generation, [.. chunk], WriteMode.Apply, ct);
+            count = keys.Length;
+        }
+        else
+            count = await Refresh(generation, "", edge.Input.Id.Value, keys, WriteMode.Apply, ct);
+        await transaction.CommitAsync(ct);
         return count;
     }
 
-    /// <summary>Apply a change to a completed matching build. Replay the complete change after failure.</summary>
-    public async Task<long> ApplyAsync<T>(T? before, T? after, CancellationToken ct = default) where T : class
+    async Task<bool> ReplayOne(Guid generation, CancellationToken ct)
     {
-        await using var current = Command($"""
-            select id from {store}.cohesive_root_generations where name=$1 and revision=$2 and last_root is null
-            and not exists (select from {store}.cohesive_root_generations where name=$1 and last_root is not null)
-            """, view, revision);
-        if (await current.ExecuteScalarAsync(ct) is not Guid generation)
-            throw new InvalidOperationException("Complete a backfill of this revision before applying changes.");
-        var keys = relation.ChangeKeys(before, after);
-        if (typeof(T) == typeof(TRoot))
+        await using var next = Command($"""
+            select receipt, route, lookup from {store}.cohesive_root_pending where scope=$1 order by receipt limit 1
+            """, generation);
+        long receipt;
+        string route, lookup;
+        await using (var reader = await next.ExecuteReaderAsync(ct))
         {
-            foreach (var chunk in keys.Chunk(pageSize))
-                await Replace(generation, [.. chunk], false, ct);
-            return keys.Length;
+            if (!await reader.ReadAsync(ct))
+                return false;
+            receipt = reader.GetInt64(0);
+            route = reader.GetString(1);
+            lookup = reader.GetString(2);
         }
-        return await Refresh(generation, "", relation.TraversalInput<T>().Value, keys, ct);
+        if (route.Length == 0)
+            await Replace(generation, [lookup], WriteMode.Replay, ct);
+        else if (relation.Plan.InputContract.Traversals.SingleOrDefault(t => Route(t) == route) is { } edge)
+            await Refresh(generation, "", edge.Input.Id.Value, [lookup], WriteMode.Replay, ct);
+        else
+        {
+            // A changed relationship can use a different owner key. Rehydrate the candidate
+            // in bounded pages instead of applying an incompatible key to its dependency index.
+            await Refresh(generation, "", null, [], WriteMode.Replay, ct);
+        }
+        // A concurrent update to the same key gets a fresh receipt. Leave it for another pass.
+        await using var ack = Command($"delete from {store}.cohesive_root_pending where scope=$1 and receipt=$2", generation, receipt);
+        await ack.ExecuteNonQueryAsync(ct);
+        return true;
     }
 
     /// <summary>Read a published document. Throws for an unpublished revision. Null means absent or filtered.</summary>
@@ -154,7 +284,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         };
     }
 
-    async Task<long> Refresh(Guid generation, string cursor, string? input, string[] keys, CancellationToken ct)
+    async Task<long> Refresh(Guid generation, string cursor, string? input, string[] keys, WriteMode mode, CancellationToken ct)
     {
         long count = 0;
         while (true)
@@ -162,7 +292,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             var ids = await Next(generation, input, keys, cursor, ct);
             if (ids.Count == 0)
                 return count;
-            await Replace(generation, ids, input is null, ct);
+            await Replace(generation, ids, mode, ct);
             cursor = ids[^1];
             count += ids.Count;
         }
@@ -188,7 +318,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         return result;
     }
 
-    async Task Replace(Guid generation, List<string> ids, bool backfill, CancellationToken ct)
+    async Task Replace(Guid generation, List<string> ids, WriteMode mode, CancellationToken ct)
     {
         var roots = new List<TRoot>();
         var requested = ids.ToHashSet(StringComparer.Ordinal);
@@ -206,7 +336,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (bodies.Keys.Any(id => !present.Contains(id)))
             throw new InvalidOperationException("A document identity must be its root key.");
 
-        await using var transaction = await sql.BeginTransactionAsync(ct);
+        // Apply already owns the transaction. Build and replay commit bounded, retryable pages.
+        await using var transaction = mode == WriteMode.Apply ? null : await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await using var remove = Command($"delete from {store}.cohesive_root_documents where scope=$1 and root=any($2)", generation, ids.ToArray());
         await remove.ExecuteNonQueryAsync(ct);
         await using var write = Command($"""
@@ -220,7 +351,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             """, generation, JsonSerializer.Serialize(page.Dependencies.Select(d =>
                 new { input_id = d.Input.Value, lookup = d.Key, root = d.Root })));
         await index.ExecuteNonQueryAsync(ct);
-        if (backfill)
+        if (mode == WriteMode.Scan)
         {
             await using var advance = Command($"""
                 update {store}.cohesive_root_generations set last_root=$2 where id=$1 and last_root is not null
@@ -228,7 +359,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             if (await advance.ExecuteNonQueryAsync(ct) != 1)
                 throw new InvalidOperationException("Cannot checkpoint an inactive build.");
         }
-        await transaction.CommitAsync(ct);
+        if (transaction != null)
+            await transaction.CommitAsync(ct);
     }
 
     NpgsqlCommand Command(string text, params object[] values)
