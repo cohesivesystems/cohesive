@@ -50,6 +50,50 @@ public sealed class PostgresEntitySchemaTests
         Assert.Throws<ArgumentException>(() => Define(x => x.Quantity + 1));
     }
 
+    [Fact]
+    public void Text_partition_uses_query_collation_unless_explicitly_overridden()
+    {
+        var domain = new DomainModelBuilder();
+        var parent = domain.Entity<Parent>("schema/parent");
+        var mapping = PostgresEntityRepositoryMapping.For(parent).Table("public", "parent")
+            .Identity(x => x.Id, "id").Partition(x => x.Partition, "tenant").Column(x => x.Note, "note").Build();
+        string Sql(Action<PostgresEntitySchemaBuilder> configure) => PostgresPersistenceBindings.Define(new("db"),
+            b => b.Entity(parent, mapping).Schema(configure: configure)).ProductSchema!.CreateSql;
+
+        var inferred = Sql(_ => { });
+        Assert.Contains("\"tenant\" text COLLATE pg_catalog.\"C\" NOT NULL", inferred);
+        Assert.Contains("\"note\" text NOT NULL", inferred);
+        Assert.Equal(inferred, Sql(schema => schema.Collation(parent, x => x.Partition, "C")));
+        Assert.Contains("\"tenant\" text COLLATE pg_catalog.\"default\" NOT NULL",
+            Sql(schema => schema.Collation(parent, x => x.Partition, "default")));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Existing_default_partition_requires_explicit_compatibility_or_migration()
+    {
+        await using var db = Npgsql.NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = $"partition_{Guid.NewGuid():N}";
+        var parent = new DomainModelBuilder().Entity<Parent>("schema/parent");
+        var mapping = PostgresEntityRepositoryMapping.For(parent).Table("public", table)
+            .Identity(x => x.Id, "id").Partition(x => x.Partition, "tenant").Column(x => x.Note, "note").Build();
+        PostgresPersistenceBindings Define(Action<PostgresEntitySchemaBuilder> configure) =>
+            PostgresPersistenceBindings.Define(new("db"), b => b.Entity(parent, mapping)
+                .Schema(PostgresSchemaInitialization.CreateIfMissing, configure));
+
+        var legacy = Define(schema => schema.Collation(parent, x => x.Partition, "default"));
+        try
+        {
+            await legacy.PrepareSchemaAsync(db);
+            await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => Define(_ => { }).PrepareSchemaAsync(db));
+            await legacy.ProductSchema!.ValidateAsync(db);
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP TABLE IF EXISTS public.{table}");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -69,8 +113,8 @@ public sealed class PostgresEntitySchemaTests
                 schema.ForeignKey(child.References(x => x.ParentId, parent));
                 if (partition)
                 {
-                    schema.Collation(child, x => x.Partition, "C");
-                    if (align) schema.Collation(parent, x => x.Partition, "C");
+                    schema.Collation(child, x => x.Partition, "default");
+                    if (align) schema.Collation(parent, x => x.Partition, "default");
                 }
                 else
                 {
