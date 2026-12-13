@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using System.Text.Json;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
+using Cohesive.Model.Authoring;
 using Cohesive.Processes.Authoring;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
@@ -150,6 +151,7 @@ public sealed class OwnedChildScopeTests
         var restored = await open().LoadAsync(context, before.ContinuationIdentity.ProcessInstanceId);
         Assert.NotNull(restored);
         VerifyTrace(restored.Checkpoint.Activations.Select(a => a.Evidence));
+        VerifyCancellationPayload(restored.Checkpoint.DurableOperations.Single(op => op.OperationId == other.RequestEmission));
         VerifyWithdrawal(state, ExecutionTerminalOutcomeKind.Completed);
         var closures = state.Children.Where(c => c.CancellationClosure != null)
             .ToDictionary(c => c.CancellationClosure!.IntentId, c => c.CancellationClosure!.Outcome);
@@ -179,8 +181,40 @@ public sealed class OwnedChildScopeTests
         var state = result.Snapshot!.Checkpoint.Continuation;
         Assert.Equal(outcome, state.Terminal.Kind);
         Assert.Equal(3, state.Children.Length);
-        Assert.All(state.Children, c => Assert.Equal(child, c.Disposition));
+        Assert.All(state.Children, c =>
+        {
+            Assert.Equal(child, c.Disposition);
+            if (reject)
+                Assert.Equal(Payload(new ProcessChildFailure(new("result"), [])), c.Result);
+        });
         Assert.Null(state.CancellationFinalization);
+    }
+
+    [Fact]
+    public async Task OneCycleConsumesEveryReadyClosure()
+    {
+        var f = Create();
+        var store = new InMemoryProcessDurableStore();
+        var context = OperationContext.Create();
+        var start = f.NewStart();
+        var worker = NewWorker(f, store);
+        var running = await worker.RunRequestsAsync(context, f.Plan, start.Receipt, maximumCycles: 1);
+        var before = running.Snapshot!.Checkpoint;
+        // Deliver both child replies before the parent can consume either business result.
+        var second = Assert.Single(before.DurableOperations, op => op.Status == DurableOperationStatus.Pending);
+        var advanced = await worker.AdvanceOperationAsync(context, f.Plan,
+            before.ContinuationIdentity.ProcessInstanceId, second.OperationId);
+        var ready = advanced.Snapshot!.Checkpoint;
+        Assert.Equal(2, ready.DurableOperations.Count(op => op.Status == DurableOperationStatus.Dispositioned));
+        var cancel = ProcessCancellationCompensationTests.Withdraw(start,
+            new(ready.ContinuationIdentity, ready.Control.Revision), context.UtcNow);
+        var accepted = await worker.CancelAsync(context, f.Plan, cancel, start.ActivationContext);
+        Assert.Equal(2, ProcessChildCancellationIntents.Project(accepted.Snapshot!.Checkpoint.Continuation).Length);
+        var step = await NewWorker(f, store).RunRequestsAsync(context, f.Plan, start.Receipt, maximumCycles: 1);
+        var after = step.Snapshot!.Checkpoint.Continuation;
+        Assert.Equal(2, after.Children.Count(c => c.CancellationClosure?.Outcome == ExecutionTerminalOutcomeKind.Completed));
+        Assert.Equal(ProcessCancellationFinalizationPhase.FinalizerActive, after.CancellationFinalization?.Phase);
+        Assert.Equal(ExecutionTerminalOutcomeKind.None, after.Terminal.Kind);
     }
 
     [Fact]
@@ -245,11 +279,13 @@ public sealed class OwnedChildScopeTests
         var active = ProcessReferenceInterpreter.Activate(f.Plan, initial,
             Activation(initial, ProcessActivationCause.Start, start), RejectingHost.Instance);
         Assert.Equal(2, active.Emissions.Length);
+        var binding = new ProcessChildTerminal(f.Plan, new("checks"), f.Child);
+        var foreign = new ProcessChildTerminal(f.Plan, new("withdraw"), f.Finalizer);
         Assert.All(active.Emissions, emission =>
         {
             var request = Assert.IsType<RequestEnvelope>(emission);
-            Assert.True(ProcessChildTerminal.MatchesInvocation(f.Plan, request));
-            Assert.False(ProcessChildTerminal.MatchesInvocation(f.Child, request));
+            Assert.True(binding.MatchesInvocation(request));
+            Assert.False(foreign.MatchesInvocation(request));
         });
         var cancelled = ProcessCancellationCompensationTests.Cancel(f.Plan, active.State, start, "withdraw");
         var intents = ProcessChildCancellationIntents.Project(cancelled.State);
@@ -308,6 +344,18 @@ public sealed class OwnedChildScopeTests
         Assert.Equal(ProcessControlMode.Cancelled, result.Control.Mode);
         VerifyWithdrawal(result.State, ExecutionTerminalOutcomeKind.Cancelled);
         VerifyTrace(result.Evidence);
+        foreach (var child in result.State.Children.Where(c => c.Disposition == ProcessChildDisposition.CancellationSettled))
+            VerifyCancellationPayload(result.DurableOperations.Single(op => op.State.OperationId == child.RequestEmission).State);
+    }
+
+    static PortableValue Payload<T>(T value) => PortableValue.Concrete(
+        new ValueContract(new DefaultClrTypeRefMapper().Map(typeof(T), null)), ObservationValue.FromObject(value!));
+
+    static void VerifyCancellationPayload(DurableOperationState operation)
+    {
+        var failure = Assert.IsType<RequestFailureOutcome>(operation.Acknowledgement!.Outcome);
+        Assert.Equal(operation.Request.ChildTarget!.OutcomeMapping.Cancelled, failure.Id);
+        Assert.Equal(Payload(ExecutionTerminalOutcomeKind.Cancelled), failure.Value);
     }
 
     static void VerifyTrace(IEnumerable<ProcessExecutionEvidence> evidence)

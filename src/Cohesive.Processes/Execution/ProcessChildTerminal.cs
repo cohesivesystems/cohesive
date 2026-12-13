@@ -1,68 +1,116 @@
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
+using Cohesive.Processes.Authoring;
 using Cohesive.Processes.Compilation;
+using Cohesive.Processes.IR;
 
 namespace Cohesive.Processes.Execution;
 
-/// <summary>Projects terminal child evidence into the exact invocation protocol declared by a parent.</summary>
-public static class ProcessChildTerminal
+/// <summary>Prepared terminal reply mapping for one exact child-bearing Process node.</summary>
+public sealed class ProcessChildTerminal
 {
-    /// <summary>Checks the invocation against its issuing node before a child is started or cancelled.</summary>
-    /// <param name="parent">Exact compiled parent owning the invocation.</param>
-    /// <param name="request">Original request to check.</param>
-    /// <returns>Whether the child occurrence, issuing token, request and response wait match the compiled parent.</returns>
-    public static bool MatchesInvocation(CompiledProcessPlan parent, RequestEnvelope request)
+    readonly ExecutionDefinitionReference parent;
+    readonly ProcessNode node;
+    readonly ProcessChildOutcomeMapping mapping;
+    readonly bool usesResultForFailures;
+
+    /// <summary>Exact child plan verified at registration.</summary>
+    public CompiledProcessPlan Child { get; }
+
+    /// <summary>Request protocol declared by the parent at this node.</summary>
+    public RequestContractReference Contract { get; }
+
+    /// <summary>Checks the child plan and binds all terminal payloads before admitting work.</summary>
+    /// <param name="parent">Compiled owner of the invocation.</param>
+    /// <param name="nodeId">Stable child-bearing node in the owner.</param>
+    /// <param name="child">Exact deployed child plan.</param>
+    /// <exception cref="ArgumentException">The plans or terminal schemas are incompatible.</exception>
+    /// <exception cref="KeyNotFoundException">The parent has no such node.</exception>
+    public ProcessChildTerminal(CompiledProcessPlan parent, ExecutionNodeId nodeId, CompiledProcessPlan child)
     {
         ArgumentNullException.ThrowIfNull(parent);
-        ArgumentNullException.ThrowIfNull(request);
-        return request.Context.Origin is ProcessInteractionOrigin origin &&
-            parent.TryGetNode(origin.Node, out var node) &&
-            ProcessReferenceIdentities.TryGetCanonicalChildRegistration(parent.DefinitionReference, node, request, out _);
+        ArgumentNullException.ThrowIfNull(child);
+        this.parent = parent.DefinitionReference;
+        node = parent.GetNode(nodeId);
+        if (!ProcessRequestSemantics.TryProjectChild(node, out var invocation) ||
+            invocation.Process != child.DefinitionReference ||
+            parent.ValidationContext.InteractionContracts is not { } catalog ||
+            !catalog.TryResolve(invocation.Contract, out var document) || document is not RequestContractDefinition protocol)
+            throw new ArgumentException($"Child '{nodeId.Value}' requires its exact plan and request contract.", nameof(child));
+
+        Child = child;
+        Contract = invocation.Contract;
+        mapping = invocation.OutcomeMapping;
+        // The compiler validates the outcome IDs and variants against the linked definition.
+        // Check the actual deployed plan and prepare the payload convention once.
+        var result = child.Definition.Result;
+        if (protocol.Payload.Contract != child.Definition.Input ||
+            protocol.Response.Find(mapping.Completed) is not RequestResultDefinition success ||
+            success.Schema.Contract != result)
+            throw new ArgumentException($"Child '{nodeId.Value}' has an incompatible input or result schema.", nameof(child));
+
+        var failed = FailureSchema(mapping.Failed);
+        var cancelled = FailureSchema(mapping.Cancelled);
+        var terminated = FailureSchema(mapping.Terminated);
+        // Materialization workers explicitly declare their result type for all four outcomes.
+        usesResultForFailures = failed == result && cancelled == result && terminated == result;
+        if (!usesResultForFailures && (failed != ProcessInvocationProtocolAuthoring.FailureContract ||
+            cancelled != ProcessInvocationProtocolAuthoring.LifecycleContract ||
+            terminated != ProcessInvocationProtocolAuthoring.LifecycleContract))
+            throw new ArgumentException($"Child '{nodeId.Value}' has unsupported failure or lifecycle schemas.", nameof(parent));
+
+        ValueContract FailureSchema(RequestTerminalOutcomeId id) =>
+            protocol.Response.Find(id) is RequestFailureDefinition failure ? failure.Schema.Contract
+                : throw new ArgumentException($"Child '{nodeId.Value}' has no failure outcome '{id.Value}'.", nameof(parent));
     }
 
-    /// <summary>Builds the result, structured failure or lifecycle outcome for one child occurrence.</summary>
-    /// <param name="parent">Compiled parent with its interaction contracts.</param>
-    /// <param name="request">Original invocation emitted by the parent.</param>
-    /// <param name="plan">Compiled child defining the expected result contract.</param>
-    /// <param name="child">Retained child state from the matching definition and attempt.</param>
-    /// <param name="terminalNode">Child node that supplied the terminal trace.</param>
-    /// <param name="diagnostics">Child diagnostics in activation order, when retained.</param>
-    /// <returns>The declared terminal reply payload. Cancellation never fabricates a business result.</returns>
-    /// <exception cref="InvalidOperationException">The identities, terminal evidence or contracts disagree.</exception>
-    public static RequestTerminalOutcome Project(CompiledProcessPlan parent, RequestEnvelope request,
-        CompiledProcessPlan plan, ProcessContinuationState child, ExecutionNodeId terminalNode,
-        ImmutableArray<DocumentValidationDiagnostic> diagnostics = default)
+    /// <summary>Checks the dynamic occurrence, including the issuing token and response wait.</summary>
+    /// <param name="request">Request received at dispatch, reconciliation or cancellation.</param>
+    /// <returns>Whether this request was derived from the bound parent and node.</returns>
+    public bool MatchesInvocation(RequestEnvelope request) =>
+        ProcessReferenceIdentities.TryGetCanonicalChildRegistration(parent, node, request, out _);
+
+    /// <summary>Projects retained child evidence using the prevalidated terminal schemas.</summary>
+    /// <param name="target">Original child occurrence from the validated request.</param>
+    /// <param name="state">Recovered child state.</param>
+    /// <param name="terminalNode">Node from the matching terminal trace.</param>
+    /// <param name="outcome">Reply when the evidence can be materialized.</param>
+    /// <param name="diagnostics">Child diagnostics in activation order, when retained by the runtime.</param>
+    /// <returns>False for foreign, incomplete, undisclosed or invalid terminal evidence.</returns>
+    public bool TryProject(ProcessChildRequestTarget target, ProcessContinuationState state, ExecutionNodeId terminalNode,
+        [NotNullWhen(true)] out RequestTerminalOutcome? outcome, ImmutableArray<DocumentValidationDiagnostic> diagnostics = default)
     {
-        ArgumentNullException.ThrowIfNull(plan);
-        ArgumentNullException.ThrowIfNull(child);
-        if (!MatchesInvocation(parent, request) || request.ChildTarget is not { } target ||
-            target.Definition != plan.DefinitionReference || target.Definition != child.Definition ||
-            target.Continuation != child.Continuation)
-            throw new InvalidOperationException("Child terminal evidence does not match the exact parent invocation.");
-
-        var terminal = child.Terminal;
-        if (terminal.Kind == ExecutionTerminalOutcomeKind.None ||
+        outcome = null;
+        var terminal = state.Terminal;
+        if (target.Definition != Child.DefinitionReference || state.Definition != target.Definition ||
+            target.OutcomeMapping != mapping || state.Continuation != target.Continuation ||
+            terminal.Kind == ExecutionTerminalOutcomeKind.None ||
             terminal.Detail is { Disclosure: not ExecutionStatusDisclosure.Disclosed })
-            throw new InvalidOperationException("Child has no materializable terminal outcome.");
-        var id = target.OutcomeMapping.For(terminal.Kind);
-        if (parent.ValidationContext.InteractionContracts is not { } catalog ||
-            !catalog.TryResolve(request.Contract, out var document) || document is not RequestContractDefinition protocol ||
-            protocol.Response.Find(id) is not { } declared)
-            throw new InvalidOperationException("Child outcome is absent from the parent request contract.");
+            return false;
 
-        var schema = declared.Schema.Contract;
-        if (terminal.Kind == ExecutionTerminalOutcomeKind.Completed)
+        var id = mapping.For(terminal.Kind);
+        if (terminal.Kind == ExecutionTerminalOutcomeKind.Completed || usesResultForFailures)
         {
-            if (plan.Definition.Result != schema || terminal.Detail?.Value is not { } value || value.Contract != schema ||
-                value.State is PortableValueState.Unknown or PortableValueState.Failed)
-                throw new InvalidOperationException("Child result does not match the declared outcome.");
-            return new RequestResultOutcome(id, value);
+            if (terminal.Kind == ExecutionTerminalOutcomeKind.Completed && terminal.Detail?.Value is null)
+                return false;
+            var value = terminal.Detail?.Value ?? PortableValue.Missing(Child.Definition.Result);
+            if (value.Contract != Child.Definition.Result || value.State is PortableValueState.Unknown or PortableValueState.Failed)
+                return false;
+            outcome = terminal.Kind == ExecutionTerminalOutcomeKind.Completed
+                ? new RequestResultOutcome(id, value)
+                : new RequestFailureOutcome(id, value);
         }
-
-        var detail = terminal.Kind == ExecutionTerminalOutcomeKind.Failed
-            ? ObservationValue.FromObject(new ProcessChildFailure(terminalNode, diagnostics))
-            : ObservationValue.FromObject(terminal.Kind);
-        return new RequestFailureOutcome(id, PortableValue.Concrete(schema, detail));
+        else
+        {
+            var value = terminal.Kind == ExecutionTerminalOutcomeKind.Failed
+                ? PortableValue.Concrete(ProcessInvocationProtocolAuthoring.FailureContract,
+                    ObservationValue.FromObject(new ProcessChildFailure(terminalNode, diagnostics)))
+                : PortableValue.Concrete(ProcessInvocationProtocolAuthoring.LifecycleContract,
+                    ObservationValue.FromObject(terminal.Kind));
+            outcome = new RequestFailureOutcome(id, value);
+        }
+        return true;
     }
 }

@@ -60,13 +60,13 @@ public sealed partial class ProcessDurableRuntime
             }
             // Child completion can race withdrawal. Close only from the retained
             // child acknowledgement, never by re-entering a superseded normal wait.
-            if (PendingClosure(checkpoint) is { } closure)
+            var closures = ReadyClosures(checkpoint);
+            if (!closures.IsEmpty)
             {
-                var observed = checkpoint.Control.UpdatedAtUtc;
                 result = await ActivateAsync(context, plan, continuation,
-                    new ProcessActivation(new("closure/" + closure.IntentId), ProcessActivationCause.Control,
-                        observed < closure.ObservedAtUtc ? closure.ObservedAtUtc : observed,
-                        activationContext, [], null, [], childCancellationClosures: [closure])).ConfigureAwait(false);
+                    new ProcessActivation(new($"closures/{checkpoint.Continuation.CompletedActivationCount + 1}"),
+                        ProcessActivationCause.Control, closures.Max(c => c.ObservedAtUtc),
+                        activationContext, [], null, [], closures)).ConfigureAwait(false);
                 continue;
             }
             var replies = checkpoint.Inbox.Where(entry => entry.Receipt is null)
@@ -87,7 +87,9 @@ public sealed partial class ProcessDurableRuntime
                         checkpoint.IsCancellationProtocolOperation(operation.OperationId)))
                 .MinBy(operation => operation.OperationId.Value, StringComparer.Ordinal);
             if (pending is null)
-                return Blocked(snapshot, "Request execution requires an outstanding operation. External waits need another driver.");
+                return Blocked(snapshot, checkpoint.Control.Mode == ProcessControlMode.Cancelling
+                    ? $"Cancellation is waiting for settlement ({checkpoint.Continuation.CancellationFinalization?.Phase}). No eligible operation is ready."
+                    : "Request execution requires an outstanding operation. External waits need another driver.");
             var advanced = await AdvanceOperationAsync(context, plan, continuation.ProcessInstanceId, pending.OperationId).ConfigureAwait(false);
             if (!Confirmed(advanced.Disposition))
                 return new(advanced.Disposition, advanced.Snapshot, diagnostics: advanced.Diagnostics);
@@ -99,18 +101,22 @@ public sealed partial class ProcessDurableRuntime
             ? Blocked(result.Snapshot!, "The bounded Request cycle budget was exhausted; resume the same start receipt.")
             : result;
 
-        static ProcessChildCancellationClosure? PendingClosure(ProcessDurableCheckpoint checkpoint)
+        static ImmutableArray<ProcessChildCancellationClosure> ReadyClosures(ProcessDurableCheckpoint checkpoint)
         {
-            if (checkpoint.Continuation.CancellationFinalization is not
-                { Phase: ProcessCancellationFinalizationPhase.WaitingForPropagatedChildren } cancellation)
-                return null;
+            if (checkpoint.Continuation.CancellationFinalization?.Phase !=
+                ProcessCancellationFinalizationPhase.WaitingForPropagatedChildren)
+                return [];
 
+            // Preserve canonical intent order even when acknowledgements arrived out of order.
+            var settled = checkpoint.DurableOperations.Where(op => op.Status == DurableOperationStatus.Dispositioned)
+                .ToDictionary(op => op.OperationId);
+            var ready = ImmutableArray.CreateBuilder<ProcessChildCancellationClosure>();
             foreach (var intent in ProcessChildCancellationIntents.Project(checkpoint.Continuation))
             {
-                if (FindOperation(checkpoint, intent.RequestEmission) is { Status: DurableOperationStatus.Dispositioned } operation)
-                    return intent.ObserveClosure(operation, cancellation.RequestedAtUtc);
+                if (settled.TryGetValue(intent.RequestEmission, out var operation))
+                    ready.Add(intent.ObserveClosure(operation, checkpoint.Control.UpdatedAtUtc));
             }
-            return null;
+            return ready.ToImmutable();
         }
 
         ProcessActivation Activation(string id, ProcessActivationCause cause, DateTimeOffset observedAtUtc,

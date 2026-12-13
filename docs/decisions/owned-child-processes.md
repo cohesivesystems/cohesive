@@ -59,11 +59,23 @@ retained terminal acknowledgement before consuming other replies. Reopen the sto
 and reuse the start receipt. The native driver advances one operation per cycle,
 so two outstanding checks do not imply two simultaneous network calls.
 
-Register the native child adapter with the compiled parent and all exact child plans.
-The contract-reference overload preserves its existing raw-value reply behavior.
-Durable Task uses child orchestrations and their recorded outcomes. Both adapters
-project the declared success, failure and lifecycle payloads. Failed children carry
-their terminal node and available diagnostics. Native checkpoints may lack diagnostics.
+Register the native adapter with a compiled parent and exact child plans. The old
+contract-only constructor is removed. A parent can use multiple adapters, one per
+declared request. Durable Task binds against the worker catalog. Both runtimes
+prepare the result mapping at registration and reject incompatible schemas before work
+starts. A materialization protocol declaring the child result type for all four outcomes
+retains that representation. Typed invocations use the child result on success,
+`ProcessChildFailure` on failure and the terminal kind on cancellation or termination.
+
+The terminal node is portable. Diagnostics are intentionally optional evidence.
+Durable Task includes the diagnostics retained in its orchestration result. Native
+activation receipts retain the terminal trace without the diagnostic list, so their
+failure payload contains an empty list. Branch on the terminal outcome or node when
+the decision must be portable. Put domain reasons in an explicit business result.
+
+The native driver settles every ready closure in one activation, in intent order.
+The cycle bound still applies to new dispatches and reconciliation attempts. A bounded
+return with work pending requires resumption from the same start receipt.
 
 [OwnedChildScopeTests](../../src/Cohesive.Tests/ExecutionKernel/OwnedChildScopeTests.cs)
 covers the reference round trip, native worker replacement with in-memory, SQLite

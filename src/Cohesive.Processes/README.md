@@ -441,9 +441,16 @@ var plans = new ProcessChildPlanCatalog([checkPlan, withdrawalPlan]);
 var adapter = new ProcessChildDurableOperationAdapter(childRuntime, plans, parentPlan);
 ```
 
-Register the adapter and both durable Request bindings on the parent runtime. Resume
-`RunRequestsAsync` with the original start receipt. Inspect the parent control mode and
-child closures before reporting cancellation. Provider reconciliation remains separate.
+Register the adapter and both durable Request bindings on the parent runtime.
+The compiled parent replaces the previous list of request references. If different
+child protocols run in separate stores, pass `request: check.Request` to restrict an
+adapter to one declared protocol. Both runtimes verify the deployed child and terminal
+schemas during registration. The token and wait identity are checked at dispatch.
+
+Resume `RunRequestsAsync` with the original start receipt. A cycle can consume every
+ready closure together. A child still awaiting a provider can require additional
+dispatch or reconciliation cycles. Inspect the parent control mode and child closures
+before reporting cancellation. Provider reconciliation remains separate.
 
 See the [owned child decision](../../docs/decisions/owned-child-processes.md) and
 [executable carrier checks](../Cohesive.Tests/ExecutionKernel/OwnedChildScopeTests.cs).
