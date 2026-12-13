@@ -2,32 +2,44 @@
 
 Run `bash eng/examples/load-search/run.sh` with .NET 10 and Docker Compose. It starts disposable PostgreSQL 16 and a single-member MongoDB 8 replica set on loopback, runs [the checks](Program.cs) and removes both services. Append `--adapter-tests` to include the PostgreSQL table-feed and recovery tests that CI runs before the example. [LoadSearch.cs](LoadSearch.cs) declares the typed relation. [FacilitySync.cs](FacilitySync.cs) subscribes to committed MongoDB changes.
 
+## Follow all three sources
+
+On a fresh deployment, create the schema, tables, publications, slots and MongoDB collection as in [Program.cs](Program.cs). Enable pre- and post-images on the collection. Use a stable position key and a dedicated unpooled data source for backfill. The example has one view partition per storage schema.
+
+```csharp
+var view = LoadSearch.Bind(sql, facilities, operatorDataSource: operators);
+await view.InitializeAsync(ct);
+var changes = await LoadSearchSync.BindAsync(database, facilities,
+    () => new LogicalReplicationConnection(connectionString), positionKey, ct: ct);
+await changes.ProvisionAsync(ct);
+await view.BackfillAsync(ct);
+await foreach (var pass in changes.FollowAsync(TimeSpan.FromSeconds(1), ct: ct))
+    Console.WriteLine($"Load {pass.Loads}, stop {pass.Stops}, facility {pass.Facilities}");
+```
+
+The first pass runs immediately. Each pass polls loads, stops and facilities in order on a single worker session. It takes at most one transaction per SQL slot and one MongoDB event or empty batch. Counts measure refreshed roots. A null facility count means an idle batch, while zero means a committed event with no dependents. The MongoDB driver can buffer up to 16 events. The checkpoint advances only through committed events.
+
+The interval is a delay of at least one millisecond after the consumer requests the next pass. Database work and consumer time add to it. An idle MongoDB poll can take another second. This serial schedule bounds work per pass and prevents overlapping polls. It limits throughput to one facility event per pass. The interval gives no wall-clock deadline. Supply a cancellation token and dispose the enumerator when stopping.
+
+Provision only before the initial scan. If interrupted during setup, retry provisioning and resume the scan. Once published, restart directly from the durable checkpoints with the published selector, for example `changes.FollowAsync(interval, f => f.DisplayName, ct)`. A failure stops the loop. Earlier commits in that pass remain durable even if no receipt reached the caller. Resolve the failing source using the recovery guidance below. Never provision over a missing checkpoint on an existing publication.
+
 ## Automatic load and stop synchronization
 
-[SqlChanges.cs](SqlChanges.cs) binds the typed `Load` and `Stop` source images. [PostgresSync.cs](PostgresSync.cs) compiles a whole-table read contract per slot and uses the existing PostgreSQL logical replication source. Those contracts remain stable as the output projection changes. Only the rooted relation determines affected loads. A stop move supplies both images so the old and new loads are refreshed.
+[LoadSearchSync.cs](LoadSearchSync.cs) binds the typed `Load` and `Stop` source images. [PostgresSync.cs](PostgresSync.cs) compiles a whole-table read contract per slot and uses the existing PostgreSQL logical replication source. Those contracts remain stable as the output projection changes. Only the rooted relation determines affected loads. A stop move supplies both images so the old and new loads are refreshed.
 
 The example owns the schema, publications and slots in a disposable database. Enable `wal_level=logical`, use a replication-capable account and provision one dedicated `pgoutput` slot and insert/update/delete publication per table. Both tables require `REPLICA IDENTITY FULL`. The bindings use unique C-collated ASCII text IDs. Keep the table identity, publication, slot incarnation and position authentication key stable across restarts. The harness generates a random key for the lifetime of its disposable database. A persistent deployment needs a durable secret and a new slot generation when replacing a slot.
 
-```csharp
-var changes = await SqlChanges.BindAsync(database, facilities,
-    () => new LogicalReplicationConnection(connectionString), positionKey, ct: ct);
-await changes.ProvisionAsync(view, ct); // Before the initial backfill, after both slots exist.
-await view.BackfillAsync(ct);
-await foreach (var pass in changes.FollowAsync(ct: ct))
-    Console.WriteLine($"Load refreshes {pass.Loads}, stop-owner refreshes {pass.Stops}");
-```
+Provision all three feeds before the initial scan. On restart, use the saved positions and resume any interrupted scan. Each PostgreSQL pass reads at most one published transaction per table in turn. The page targets are 32 changes and 1,000,000 bytes. A whole transaction may exceed these targets up to the independent hard limits of 64 changes and 4,000,000 bytes. The inactivity timeout is two seconds. In the SQL-only harness path, `FollowSqlAsync` waits one second on empty passes. Caught-up idle positions are persisted at most once a minute to limit WAL generated by checkpointing. The SQL-only path emits receipts only for nonzero passes.
 
-Provision all three feeds before the initial scan. On restart, use the saved positions and resume any interrupted scan. Each PostgreSQL pass reads at most one published transaction per table in turn. The page targets are 32 changes and 1,000,000 bytes. A whole transaction may exceed these targets up to the independent hard limits of 64 changes and 4,000,000 bytes. The inactivity timeout is two seconds. Empty passes wait one second. Caught-up idle positions are persisted at most once a minute to limit WAL generated by checkpointing. Receipts count root refreshes, including repeats, and are emitted only for nonzero passes.
+If a transaction exceeds a hard limit, stop the worker and monitor retained WAL and free disk space. Check that the resulting loads fit the rooted view limits. Raise `transactionLimit` in `LoadSearchSync.BindAsync` or the transaction byte bound in its policy and restart from the same checkpoint with the same feed contracts. Do not skip the transaction. If the transaction cannot fit or WAL has already been lost, provision fresh slots and a new partition, backfill and verify it before switching readers and retiring the old slots.
 
-If a transaction exceeds a hard limit, stop the worker and monitor retained WAL and free disk space. Check that the resulting loads fit the rooted view limits. Raise `transactionLimit` in `SqlChanges.BindAsync` or the transaction byte bound in its policy and restart from the same checkpoint with the same feed contracts. Do not skip the transaction. If the transaction cannot fit or WAL has already been lost, provision fresh slots and a new partition, backfill and verify it before switching readers and retiring the old slots.
-
-Each worker retains two feeds created by `PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync`. A feed opens replication sessions per operation and caches one settlement receipt. Each active `FollowAsync` enumeration owns a separate pooled SQL session and view until disposal. A second enumeration on the same worker fails. After a projection cutover, resume with the published selector, for example `changes.FollowAsync(f => f.DisplayName, ct)`.
+Each worker retains two feeds created by `PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync`. A feed opens replication sessions per operation and caches one settlement receipt. Each active `FollowAsync` enumeration owns a separate pooled SQL session and view until disposal. A second enumeration on the same worker fails. The combined worker pins one projection across both stores. Stop and restart it on cutover.
 
 The storage schema holds one SQL checkpoint per source for this view partition. Each row retains the dependency fingerprint, the last applied projection revision and the serialized settlement request with its authenticated position. Empty pages preserve the revision. For each slot, the subscriber first acknowledges the last durable checkpoint. It then applies the page and conditionally replaces that checkpoint in one read-committed PostgreSQL transaction. Only after commit can the replication connection advance the slot. If feedback fails, restart from the saved position to retry the same settlement. If the view revision changes, restart with the published binding. Incompatible dependencies, missing checkpoints, lost WAL, replaced sources or changed authentication keys require operator recovery. Never recreate a missing slot and silently start at the current head.
 
 Run one consumer per slot. The two slots commit independently, including when one source transaction touches both tables. A pass can fail after its first table commits. Receipts are progress observations and can be lost. Convergence relies on authoritative rereads after quiescence. There is no cross-table or cross-store atomic publication. This profile excludes `TRUNCATE`, schema changes and writes that bypass replication. Rebuild after such changes. Monitor retained WAL during downtime and stop polling before retiring the dedicated slots.
 
-## Automatic facility synchronization
+## Standalone facility synchronization
 
 On a fresh partition, enable MongoDB change stream pre- and post-images when creating the collection. Provision the subscription **before the first backfill**. Create the PostgreSQL storage schema first. The example uses `LoadSearch.StorageSchema` (`load_search`) for both the rooted view and its single facility checkpoint. The source tables stay in `public`.
 
@@ -146,6 +158,8 @@ The target tables default to the root table's schema. Set `storageSchema` to sel
 `RootedPageLimits` separates root page size, rows per source, dependency pairs and interpreter execution rows. `ConcurrentReads` defaults to 1 for shared connections. Raise it for independent readers with their own connections. The runtime batches ready traversals, awaits their reads and admits results in deterministic order. Readers must reject incomplete responses. This example requests one extra row for overflow detection. Row bounds do not cap encoded bytes.
 
 ## Coverage
+
+The periodic test writes a load and stop while MongoDB is idle, then queues two facility inserts. It cancels after an unrelated insert, resumes the pending lookup and compares the published results with a fresh rebuild.
 
 The live case covers Load → Stop → Facility. It renames a shared facility during an interrupted backfill, rejects a refresh inside the view transaction, rejects the checkpoint update and verifies that both failures roll back the refresh before replay after reconnect. The harness rejects a second SQL consumer and reads the view while a SQL pass is in flight. It also inserts a load behind the scan cursor, rolls back both sides of a stop move, checks the stop slot’s confirmed flush position before and after restart, retries a load deletion after projection cutover and rejects a 65-change stop transaction without publishing a prefix. It then raises the transaction limit and replays the entire write. It compares every root with a clean rebuild after the subscriber catches up, then switches projections on an open cursor and verifies that late registration requires a new subscription. A mismatched checkpoint stops the next subscriber before any refresh. The harness passes a shared two-minute token to cancellable database operations. [PostgreSQL CI coverage](../../../src/Cohesive.Tests/Storage/Conformance/PostgresRootedViewTests.cs) changes a projection, rejects a dependency write on page two, reconnects, resumes and verifies cleanup. Set `COHESIVE_POSTGRES_TEST_OWNER=true` to run the role test with a PostgreSQL 14+ login that can assume `pg_database_owner`. Discovery only checks environment variables. CI opts in and requires this test to pass. Other tests cover concurrent writes during scan and replay, competing workers, guarded abort, fallback scans, a competing writer waiting through the final drain, ambiguous routes, lease cancellation and cleanup with a busy reader. [The twelve-input test](../../../src/Cohesive.Relations.Tests/LoadSearchPageTests.cs) exercises concurrent reads and four sibling collections in process. Global string IDs and one CLR type per traversal are required for typed binding. Each persisted dependency uses its compiled traversal input ID. Children use ordinal identity order. Sibling joins can multiply intermediate rows.
 

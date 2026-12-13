@@ -7,7 +7,7 @@ using MongoDB.Driver;
 using Npgsql;
 
 // One binding pair per worker. The connection and its view live only for an enumeration.
-internal sealed class SqlChanges
+internal sealed class LoadSearchSync
 {
     internal const int TransactionLimit = 64;
     readonly NpgsqlDataSource database;
@@ -16,7 +16,7 @@ internal sealed class SqlChanges
     internal PostgresSync<Stop> Stops { get; }
     int following;
 
-    SqlChanges(NpgsqlDataSource database, IMongoCollection<Facility> facilities,
+    LoadSearchSync(NpgsqlDataSource database, IMongoCollection<Facility> facilities,
         PostgresSync<Load> loads, PostgresSync<Stop> stops)
     {
         this.database = database;
@@ -25,7 +25,7 @@ internal sealed class SqlChanges
         Stops = stops;
     }
 
-    internal static async Task<SqlChanges> BindAsync(NpgsqlDataSource database, IMongoCollection<Facility> facilities,
+    internal static async Task<LoadSearchSync> BindAsync(NpgsqlDataSource database, IMongoCollection<Facility> facilities,
         PostgresLogicalReplicationConnectionFactory replication, ReadOnlyMemory<byte> positionKey,
         int transactionLimit = TransactionLimit, CancellationToken ct = default)
     {
@@ -40,29 +40,56 @@ internal sealed class SqlChanges
         return new(database, facilities, loads, stops);
     }
 
-    internal async Task ProvisionAsync(PostgresRootedView<Load, Route> view, CancellationToken ct)
+    internal async Task ProvisionAsync(CancellationToken ct)
     {
         await using var sql = await database.OpenConnectionAsync(ct);
-        await loads.ProvisionAsync(sql, view, ct);
-        await Stops.ProvisionAsync(sql, view, ct);
+        var subscriber = new FacilitySync(sql, facilities, operators: null);
+        await subscriber.ProvisionAsync(ct);
+        await loads.ProvisionAsync(sql, subscriber.InitialView, ct);
+        await Stops.ProvisionAsync(sql, subscriber.InitialView, ct);
     }
 
     // Each pass takes one page from each slot so a busy source cannot starve its sibling.
-    internal async IAsyncEnumerable<(long Loads, long Stops)> FollowAsync(
+    internal async IAsyncEnumerable<(long Loads, long Stops)> FollowSqlAsync(
         Expression<Func<Facility, string?>>? facilityName = null, [EnumeratorCancellation] CancellationToken ct = default)
     {
+        await foreach (var pass in PassesAsync(interval: null, facilityName, ct))
+            yield return (pass.Loads, pass.Stops);
+    }
+
+    // Fixed delay after each completed pass. Slow consumers backpressure all three feeds.
+    internal IAsyncEnumerable<(long Loads, long Stops, long? Facilities)> FollowAsync(
+        TimeSpan interval, Expression<Func<Facility, string?>>? facilityName = null, CancellationToken ct = default)
+    {
+        if (interval < TimeSpan.FromMilliseconds(1) || interval.TotalMilliseconds > uint.MaxValue - 1)
+            throw new ArgumentOutOfRangeException(nameof(interval));
+        return PassesAsync(interval, facilityName, ct);
+    }
+
+    async IAsyncEnumerable<(long Loads, long Stops, long? Facilities)> PassesAsync(
+        TimeSpan? interval, Expression<Func<Facility, string?>>? facilityName, [EnumeratorCancellation] CancellationToken ct)
+    {
         if (Interlocked.Exchange(ref following, 1) != 0)
-            throw new InvalidOperationException("This SQL subscription already has a consumer.");
+            throw new InvalidOperationException("This Load Search subscription already has a consumer.");
         try
         {
             await using var sql = await database.OpenConnectionAsync(ct);
-            var view = LoadSearch.Bind(sql, facilities, facilityName: facilityName);
+            var subscriber = new FacilitySync(sql, facilities, operators: null, selector: facilityName);
+            var view = subscriber.InitialView;
+            await using var events = interval.HasValue ? subscriber.PollAsync(ct).GetAsyncEnumerator() : null;
             while (true)
             {
                 var roots = await loads.PollAsync(sql, view, ct);
                 var owners = await Stops.PollAsync(sql, view, ct);
-                if (roots != 0 || owners != 0)
-                    yield return (roots, owners);
+                if (events is not null && interval is TimeSpan delay)
+                {
+                    if (!await events.MoveNextAsync())
+                        throw new InvalidOperationException("Facility subscriber stopped.");
+                    yield return (roots, owners, events.Current);
+                    await Task.Delay(delay, ct);
+                }
+                else if (roots != 0 || owners != 0)
+                    yield return (roots, owners, null);
                 else
                     await Task.Delay(TimeSpan.FromSeconds(1), ct);
             }
