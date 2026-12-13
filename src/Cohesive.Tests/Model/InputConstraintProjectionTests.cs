@@ -110,12 +110,7 @@ public sealed class InputConstraintProjectionTests
         if (expected) _ = new ValueContract(obj, constraints: [new MaxLengthConstraint(2, path)]);
         else Assert.Throws<NotSupportedException>(() => new ValueContract(obj, constraints: [new MaxLengthConstraint(2, path)]));
     }
-}
 
-// Run the allocation measurement alongside the other isolated observation benchmarks.
-[Collection(CoreObservationPerformanceTestCollection.Name)]
-public sealed class OptionalConstraintAllocationTests
-{
     [Theory]
     [InlineData(false)] [InlineData(true)]
     public void MissingOptionalConstraintTargetDoesNotAllocateOrCacheAbsentValues(bool owned)
