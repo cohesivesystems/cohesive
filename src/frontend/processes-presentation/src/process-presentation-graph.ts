@@ -546,6 +546,9 @@ const processNodeDispositions: ProcessNodeDispositionLedger = {
     label: 'Join',
     project(node, owner, path, context) {
       addControlEdge(owner, node.next, 'next', [...path, 'next'], context)
+      if (isRecord(node.onCancellation)) {
+        addControlEdge(owner, node.onCancellation.edge, 'on cancellation', [...path, 'onCancellation', 'edge'], context)
+      }
       projectJoinResults(owner, node.fork, node.result, [...path, 'result'], context)
     },
   },

@@ -547,7 +547,7 @@ public static partial class ProcessReferenceInterpreter
             if (intent.CommandId is null)
                 return Rejected(Diagnostic(ProcessExecutionDiagnosticCodes.ActivationInvalid,
                     "Receipt cancellation requires the causal command identity.", node: null));
-            if (requests.Count != 1 || !plan.HasCancellationRoute(requests[0].Node))
+            if (requests.Count == 0 || !plan.HasCancellationRoute(requests[0].Node))
             {
                 // Outside the authored scope, retain normal immediate cancellation semantics.
                 cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Acknowledged,
@@ -555,12 +555,13 @@ public static partial class ProcessReferenceInterpreter
                 return ApplyCancellation();
             }
 
-            // A durable emission is already an obligation. Keep its exact wait, even when the
-            // cancellation and terminal reply arrive in the same activation.
+            // Keep every emitted obligation, even when cancellation races a terminal
+            // reply. A validated group always converges at a single settlement barrier.
             cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Compensating,
                 activation.ObservedAtUtc);
-            AddTrace(ProcessTraceEventKind.CancellationApplied, GetToken(requests[0].Token),
-                requests[0].Node, detail: "settle-scoped-request");
+            foreach (var request in requests)
+                AddTrace(ProcessTraceEventKind.CancellationApplied, GetToken(request.Token),
+                    request.Node, detail: "settle-scoped-request");
             return null;
         }
 
@@ -1331,6 +1332,7 @@ public static partial class ProcessReferenceInterpreter
                     "request-reply",
                     requestOutcome: reply.Outcome.Id);
                 var continuation = cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                    && plan.RecoveryJoin(node.Id) == null
                     ? branch.OnCancellation ?? throw new InvalidOperationException("Missing cancellation route.")
                     : branch.Continuation;
                 if (node is RequestProcessNode { SettledResult: { } settled })
@@ -1881,6 +1883,17 @@ public static partial class ProcessReferenceInterpreter
 
         void ExecuteRequest(ProcessTokenState token, CanonicalProcessNode node)
         {
+            // An execution cut can leave a sibling ready but not emitted. There is
+            // nothing to reconcile for that forward operation. Corrections still run.
+            if (cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                && node is RequestProcessNode { SettledResult: { } binding } member
+                && plan.RecoveryJoin(node.Id) is { OnCancellation.Role: ProcessGroupRole.Forward })
+            {
+                AddTrace(ProcessTraceEventKind.CancellationApplied, token, node.Id, detail: "skip-unissued-member");
+                Advance(Bind(token, binding, PortableValue.Null(binding.Contract)), member.Outcomes[0].Continuation.Edge);
+                return;
+            }
+
             if (!ProcessRequestSemantics.TryProject(node, out var semantics))
             {
                 throw new InvalidOperationException(
@@ -3176,7 +3189,8 @@ public static partial class ProcessReferenceInterpreter
                     : fork.ParentRequestObligations;
                 var resolvedOwner = owner with
                 {
-                    Node = join.Next.Target,
+                    Node = cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                        && join.OnCancellation is { } recovery ? recovery.Edge.Target : join.Next.Target,
                     Disposition = ExecutionTokenDisposition.Ready,
                     Bindings = bindings,
                     RequestObligations = requestObligations

@@ -595,7 +595,7 @@ public sealed class ProcessDurableCheckpoint
 
         var phase = Continuation.CancellationFinalization?.Phase;
         if (phase == ProcessCancellationFinalizationPhase.Compensating)
-            return Continuation.OutstandingRequests is [var pending] && pending.Emission == operationId;
+            return Continuation.OutstandingRequests.Any(pending => pending.Emission == operationId);
 
         var operation = DurableOperations.FirstOrDefault(candidate =>
             candidate.OperationId == operationId);

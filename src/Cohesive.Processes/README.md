@@ -227,13 +227,15 @@ Booking needs both. Declare that dependency by putting the independent requests 
 group between the reservation and booking.
 
 ```csharp
-var shipping = process.Scope("shipping", bindings, "review").CompensateOnFailure();
+var shipping = process.Scope("shipping", bindings, "review")
+    .CompensateOnFailure()
+    .CompensateOnCancellation("cancelled");
 var stock = await shipping.Effect(reserve, order, release, "unavailable");
 await shipping.Parallel([
     shipping.Branch("payment", authorize, stock, revoke),
     shipping.Branch("carrier", hold, stock, drop)
 ], "declined", id: new("checkout"));
-await shipping.Effect(book, order, "no carrier");
+var label = await shipping.Effect(book, order, unbook, "no carrier");
 await shipping.Complete();
 return "shipped";
 ```
@@ -255,8 +257,19 @@ A fully committed group reverses as one dependency level. A partially committed 
 checks its members in reverse ordinal name order, skipping refusals and stopping at the
 first refused correction. The local `RunRequestsAsync` driver admits sibling requests
 and dispatches one at a time. The Durable Task worker can execute both concurrently.
-Groups support nested ownership and explicit failure recovery. `CompensateOnCancellation`
-still requires a sequential scope. No isolation or global rollback is implied.
+Groups support nested ownership and explicit failure recovery. No isolation or global
+rollback is implied.
+
+With `CompensateOnCancellation` the checkout waits for every durably emitted request.
+If cancellation arrives after payment was emitted but before the carrier request was
+emitted, the carrier never receives a request. A confirmed payment still needs revoking.
+If both requests were emitted, the group waits for both outcomes before reversing any
+receipts. A lost reply keeps the shipment in `Cancelling` pending reconciliation.
+
+Cancellation during reversal finishes the outstanding corrections exactly once in
+the plan, including siblings still waiting to be emitted. Providers still need durable
+deduplication or reconciliation. Stock stays reserved until all required corrections
+confirm. A refused correction ends in `CancellationFailed` with the intervention result.
 
 See the [parallel shipping tests](../Cohesive.Tests/ExecutionKernel/ParallelCompensationTests.cs)
 for nested ownership, replay, native restart and scheduler overlap.
@@ -339,8 +352,8 @@ Stopping a worker or cancelling a .NET call leaves durable recovery to the
 next worker. Neither action requests business cancellation.
 
 Every effect in a cancellable scope needs a correction, including booking. Keep reads,
-timers and other waits outside it. This version supports one sequential process with
-nested scopes. It excludes forks, partitioned work, child invocations and a separate
+timers and other waits outside it. Nested scopes and `scope.Parallel` groups are
+supported. This excludes arbitrary forks, partitioned work, child invocations and a separate
 `process.OnCancellation` finalizer. The [shipping tests](../Cohesive.Tests/ExecutionKernel/ProcessCancellationCompensationTests.cs)
 exercise cancellation, concurrent replies, reconciliation and restart.
 

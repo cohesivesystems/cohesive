@@ -18,7 +18,14 @@ public sealed class CompiledProcessPlan
 
     internal bool HasCancellationRoute(ExecutionNodeId node) =>
         nodes.TryGetValue(node, out var value) && value is RequestProcessNode request
-        && request.Outcomes.All(branch => branch.OnCancellation != null);
+        && (request.Outcomes.All(branch => branch.OnCancellation != null) || RecoveryJoin(node) != null);
+
+    // Validation proves that every outcome of a group member goes directly to
+    // its one all-join. This link is independent of branch names and reply order.
+    internal JoinProcessNode? RecoveryJoin(ExecutionNodeId node) =>
+        nodes.GetValueOrDefault(node) is RequestProcessNode { SettledResult: not null } request
+        && nodes.GetValueOrDefault(request.Outcomes[0].Continuation.Edge.Target) is JoinProcessNode { OnCancellation: not null } join
+            ? join : null;
 
     /// <summary>Whether cancellation must settle authored work before closing the attempt.</summary>
     public ProcessCancellationCompletionPolicy CancellationPolicy { get; }
@@ -34,8 +41,8 @@ public sealed class CompiledProcessPlan
     {
         Document = document;
         Definition = definition;
-        HasReceiptCancellation = definition.Nodes.OfType<RequestProcessNode>()
-            .Any(request => request.Outcomes.Any(outcome => outcome.OnCancellation != null));
+        HasReceiptCancellation = definition.Nodes.Any(node => node is JoinProcessNode { OnCancellation: not null }
+            || node is RequestProcessNode request && request.Outcomes.Any(outcome => outcome.OnCancellation != null));
         CancellationPolicy = HasReceiptCancellation || definition.Nodes.Any(node => node is CancellationFinalizerProcessNode)
             ? ProcessCancellationCompletionPolicy.AuthoredFinalization
             : ProcessCancellationCompletionPolicy.Immediate;

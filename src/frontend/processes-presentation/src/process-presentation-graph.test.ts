@@ -181,6 +181,25 @@ describe('canonical Process presentation projection', () => {
     }))
   })
 
+  it('shows cancellation at the settlement barrier', () => {
+    const document = createDocument([
+      {
+        $node: 'join',
+        id: 'settled',
+        next: { id: 'forward', target: 'book' },
+        onCancellation: { role: 'Forward', edge: { id: 'recover', target: 'undo' } },
+      },
+      { $node: 'return', id: 'book', result: expression },
+      { $node: 'return', id: 'undo', result: expression },
+    ], 'settled')
+    const result = projectCanonicalProcessDocument(document)
+    expect(result.graph?.edges).toContainEqual(expect.objectContaining({
+      canonicalEdgeId: 'recover',
+      role: 'on cancellation',
+      target: processPresentationElementId('process-node', 'undo'),
+    }))
+  })
+
   it('keeps unknown future constructs visible and diagnoses them', () => {
     const document = createDocument([
       { $node: 'futureNode', id: 'future' },

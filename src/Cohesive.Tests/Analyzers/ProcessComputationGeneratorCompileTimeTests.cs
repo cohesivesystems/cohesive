@@ -59,7 +59,6 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     [InlineData("var scope = process.Scope(input, Bindings, \"review\");", "stable nonempty name")]
     [InlineData("var scope = process.Scope(\" \", Bindings, \"review\");", "stable nonempty name")]
     [InlineData(OpenScope, "register at least one")]
-    [InlineData(Cancellable + ParallelEffects, "parallel effects cannot use CompensateOnCancellation")]
     [InlineData(OpenScope + "await scope.Parallel([], input);", "at least two inline branches")]
     [InlineData(OpenScope + "await scope.Parallel([scope.Branch(input, Call, input, Call), scope.Branch(input, Call, input, Call)], input);", "unique, constant")]
     [InlineData(OpenScope + """await scope.Parallel([scope.Branch("x", Call, input, Call), scope.Branch("x", Call, input, Call)], input);""", "unique, constant")]
@@ -291,17 +290,19 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
         Assert.Contains("""__scope.CompensateNested("payment")""", code);
     }
 
-    [Fact]
-    public void ParallelCompensationWarningIncludesEveryMemberAndPartialRefusalPath()
+    [Theory]
+    [InlineData(OpenScope, 132)]
+    [InlineData(Cancellable, 154)] // One additional cancellation prefix per group.
+    public void ParallelCompensationWarningIncludesEveryMemberAndPartialRefusalPath(string scope, int expected)
     {
         // 11 groups of two. Each group adds two conditional reversals and one
         // pair for every predecessor, giving 2 * (1 + ... + 11) requests.
-        var source = ScopeSource(OpenScope + string.Concat(Enumerable.Repeat(ParallelEffects, 11)) + "return input;");
+        var source = ScopeSource(scope + string.Concat(Enumerable.Repeat(ParallelEffects, 11)) + "return input;");
         var result = RunGenerator(CreateCompilation(source), out var compilation);
         Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
         var warning = Assert.Single(result.Diagnostics);
         Assert.Equal("COHPC008", warning.Id);
-        Assert.Contains("132 corrective requests", warning.GetMessage());
+        Assert.Contains($"{expected} corrective requests", warning.GetMessage());
     }
 
     [Theory]

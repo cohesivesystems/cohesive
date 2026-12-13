@@ -337,11 +337,14 @@ public static class ProcessDefinitionValidator
                     cancellationFinalizers.Add(new(node, location));
             }
 
-            if (nodes.Values.Any(info => info.Node is RequestProcessNode request &&
-                    !request.Outcomes.IsDefaultOrEmpty && request.Outcomes.Any(branch => branch?.OnCancellation != null)) &&
-                nodes.Values.Any(info => info.Node is ForkProcessNode or ForEachPartitionProcessNode or InvokeProcessProcessNode))
+            if (nodes.Values.Any(info => info.Node is JoinProcessNode { OnCancellation: not null } ||
+                    info.Node is RequestProcessNode request && !request.Outcomes.IsDefaultOrEmpty &&
+                    request.Outcomes.Any(branch => branch?.OnCancellation != null)) &&
+                nodes.Values.Any(info => info.Node is ForEachPartitionProcessNode or InvokeProcessProcessNode ||
+                    info.Node is ForkProcessNode fork && (!nodes.TryGetValue(fork.Join, out var target) ||
+                        target.Node is not JoinProcessNode { OnCancellation: not null })))
                 Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
-                    "Receipt cancellation currently requires a single sequential Process without child invocations.",
+                    "Receipt cancellation permits only settled compensation groups and no partitions or child invocations.",
                     "/nodes");
 
             if (cancellationFinalizers.Count > 1)
@@ -1058,13 +1061,6 @@ public static class ProcessDefinitionValidator
                     var path = Child(branchLocation, "onCancellation");
                     var alternate = RegisterContinuation(recovery, path, owner.Id, expected);
                     if (settled is not null) alternate?.ProducedBindings.Add(settled.Binding);
-                    if (recovery.Edge is { } edge && nodes.TryGetValue(edge.Target, out var target)
-                        && target.Node is not (ReturnProcessNode or FailProcessNode)
-                        && !(target.Node is RequestProcessNode next && !next.Outcomes.IsDefaultOrEmpty
-                            && next.Outcomes.All(b => b?.OnCancellation != null)))
-                        Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
-                            "A cancellation route must end or continue with a cancellation-aware Request.",
-                            path, subject: owner.Id.Value);
                 }
             }
 
@@ -1524,6 +1520,17 @@ public static class ProcessDefinitionValidator
                         expected: ProcessJoinTieBreak.BranchIdentity.ToString(),
                         observed: join.Policy.TieBreak.ToString());
                 }
+            }
+            if (join.OnCancellation is { } recovery)
+            {
+                RegisterEdge(recovery.Edge, Child(location, "onCancellation/edge"), join.Id);
+                if (recovery.Role is not (ProcessGroupRole.Forward or ProcessGroupRole.Correction)
+                    || join.Policy?.Mode != ProcessJoinMode.All || join.Result != null
+                    || cancellationFinalizers.Count != 0 || definition.AtomicIsolation != null
+                    || definition.RecoveryPolicy != ProcessRecoveryPolicy.ContinueAttempt)
+                    Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
+                        "Group cancellation requires a continuing non-atomic Process, a forward or correction all-join and no child finalizer.",
+                        location, subject: join.Id.Value);
             }
             var next = RegisterEdge(join.Next, Child(location, "next"), join.Id);
             if (join.Result is null)
@@ -2336,11 +2343,50 @@ public static class ProcessDefinitionValidator
             }
         }
 
+        // Recovery decisions may skip absent receipts, but can never resume forward
+        // work. Each request and join contributes its own cancellation roots.
+        void ValidateRecoveryRoutes(Dictionary<ExecutionNodeId, ImmutableArray<EdgeInfo>> outgoing)
+        {
+            Queue<ExecutionNodeId> pending = new();
+            foreach (var info in nodes.Values)
+            {
+                if (info.Node is JoinProcessNode { OnCancellation.Edge: { } route })
+                    pending.Enqueue(route.Target);
+                if (info.Node is RequestProcessNode request && !request.Outcomes.IsDefaultOrEmpty)
+                    foreach (var branch in request.Outcomes)
+                        if (branch?.OnCancellation?.Edge is { } edge) pending.Enqueue(edge.Target);
+            }
+            HashSet<ExecutionNodeId> seen = [];
+            while (pending.TryDequeue(out var id))
+            {
+                if (!seen.Add(id) || !nodes.TryGetValue(id, out var info)) continue;
+                switch (info.Node)
+                {
+                    case ReturnProcessNode or FailProcessNode:
+                    case RequestProcessNode request when !request.Outcomes.IsDefaultOrEmpty
+                        && request.Outcomes.All(o => o?.OnCancellation != null):
+                    case ForkProcessNode fork when nodes.TryGetValue(fork.Join, out var join)
+                        && join.Node is JoinProcessNode { OnCancellation.Role: ProcessGroupRole.Correction }:
+                        break;
+                    case ChoiceProcessNode:
+                        if (outgoing.TryGetValue(id, out var choices))
+                            foreach (var choice in choices) pending.Enqueue(choice.Edge.Target);
+                        break;
+                    default:
+                        Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
+                            "A cancellation route must end or continue with a cancellation-aware request or correction group.",
+                            info.Location, subject: id.Value);
+                        break;
+                }
+            }
+        }
+
         void ValidateGraph()
         {
             var outgoing = edges
                 .GroupBy(static edge => edge.Source)
                 .ToDictionary(static group => group.Key, static group => group.ToImmutableArray());
+            ValidateRecoveryRoutes(outgoing);
             var reachable = FindReachable(outgoing);
             foreach (var node in nodes)
             {
@@ -2489,6 +2535,28 @@ public static class ProcessDefinitionValidator
                             relatedLocations: [Child(joinInfo.Location, "fork")]);
                     }
 
+                    if (join.OnCancellation != null)
+                    {
+                        // A deferred-admission cut could otherwise park the process
+                        // between members without any active receipt to settle.
+                        if (fork.Limits?.MaximumStartsPerActivation < fork.Branches.Length)
+                            Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
+                                "A cancellable group must allow every branch to start within one activation.",
+                                pair.Value.Location, subject: fork.Id.Value);
+                        HashSet<ExecutionNodeId> members = [];
+                        foreach (var member in fork.Branches)
+                        {
+                            if (member?.Start is not { } start || !members.Add(start.Target)
+                                || !nodes.TryGetValue(start.Target, out var entry)
+                                || entry.Node is not RequestProcessNode { SettledResult: not null } request
+                                || request.Outcomes.IsDefaultOrEmpty
+                                || request.Outcomes.Any(o => o?.Continuation?.Edge?.Target != join.Id
+                                    || o?.Continuation?.Output != null || o?.OnCancellation != null))
+                                Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
+                                    "Each cancellable branch must settle one distinct request directly at the common join.",
+                                    joinInfo.Location, subject: join.Id.Value);
+                        }
+                    }
                     ValidateJoinThreshold(join, joinInfo.Location, fork.Branches.Length);
                     var branchAnalyses = ImmutableArray.CreateBuilder<BranchLineageInfo>(fork.Branches.Length);
                     var ownedIngress = new HashSet<EdgeInfo>();

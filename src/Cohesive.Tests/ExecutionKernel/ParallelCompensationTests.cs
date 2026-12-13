@@ -16,7 +16,7 @@ namespace Cohesive.Tests.ExecutionKernel;
 [Collection(nameof(DurableTaskSequentialProcessInterpreterTests))]
 public sealed class ParallelCompensationTests
 {
-    internal static (CompiledProcessPlan Plan, DurableRequestBindingCatalog Bindings) Shipping()
+    internal static (CompiledProcessPlan Plan, DurableRequestBindingCatalog Bindings) Shipping(bool cancellable = false)
     {
         var reserve = Protocol("reserve");
         var release = Protocol("release");
@@ -28,7 +28,9 @@ public sealed class ParallelCompensationTests
         var unbook = Protocol("unbook");
         var protocols = new[] { reserve, release, authorize, revoke, hold, drop, book, unbook };
         var bindings = new DurableRequestBindingCatalog(protocols.Select(p => BindShippingRequest(p)));
-        var process = new ParallelShipping(bindings, reserve, release, authorize, revoke, hold, drop, book, unbook).Definition;
+        var process = cancellable
+            ? new CancellableParallelShipping(bindings, reserve, release, authorize, revoke, hold, drop, book, unbook).Definition
+            : new ParallelShipping(bindings, reserve, release, authorize, revoke, hold, drop, book, unbook).Definition;
         var validation = InteractionContractCatalog.TryCreate([.. protocols.SelectMany(p => p.Documents)], out var catalog);
         Assert.True(validation.IsValid, Format(validation.Diagnostics));
         var compiled = process.Compile(new(interactionContracts: catalog));
@@ -209,10 +211,17 @@ public sealed class ParallelCompensationTests
     }
 
     [DurableTaskSchedulerFact]
-    public async Task SchedulerEmulator_ParallelCompensationJoinsBothReversalsBeforeReleasingStock()
+    public Task SchedulerEmulator_ParallelCompensationJoinsBothReversalsBeforeReleasingStock() =>
+        RunScheduler(cancel: false);
+
+    [DurableTaskSchedulerFact]
+    public Task SchedulerEmulator_ParallelCancellationSettlesBothCallsAndReconcilesLostUndo() =>
+        RunScheduler(cancel: true);
+
+    static async Task RunScheduler(bool cancel)
     {
-        var (plan, bindings) = Shipping();
-        var provider = new Provider(plan, Scenario.LostUndo, requireOverlap: true);
+        var (plan, bindings) = Shipping(cancellable: cancel);
+        var provider = new Provider(plan, Scenario.LostUndo, requireOverlap: true, pauseForward: cancel);
         var catalog = new DurableTaskSequentialProcessPlanCatalog([Physical(plan)],
             plan.Definition.Nodes.OfType<RequestProcessNode>().Select(node => node.Contract).Distinct().Select(contract =>
                 bindings.TryResolve(contract, out var binding) ? binding! : throw new InvalidOperationException()),
@@ -224,9 +233,38 @@ public sealed class ParallelCompensationTests
         var client = worker.Services.GetRequiredService<DurableTaskClient>();
         var start = Start(plan, "order", $"parallel/{Guid.NewGuid():N}");
         var scheduled = await client.ScheduleCohesiveProcessAsync(start, timeout.Token);
+        if (cancel)
+        {
+            try
+            {
+                await provider.BothStarted.WaitAsync(timeout.Token);
+                var waiting = await WaitForActiveWait(client, scheduled.InstanceId, ProcessWaitKind.Request, timeout.Token);
+                var command = new CancelProcessCommand(ProcessControlCommand.CurrentSchemaVersion,
+                    ControlContext(start, "cancel-shipping", DateTimeOffset.UtcNow), Expectation(waiting), new("customer.cancel"));
+                await client.RaiseCohesiveProcessControlAsync(start, command, timeout.Token);
+                await WaitForControlStatus(client, scheduled.InstanceId,
+                    status => status.ControlMode == ProcessControlMode.Cancelling, timeout.Token);
+            }
+            finally
+            {
+                provider.Resume.TrySetResult();
+            }
+        }
         var completed = await client.WaitForInstanceCompletionAsync(scheduled.InstanceId,
             getInputsAndOutputs: true, timeout.Token);
         await worker.StopAsync(timeout.Token);
+        if (cancel)
+        {
+            Assert.Equal(OrchestrationRuntimeStatus.Completed, completed.RuntimeStatus);
+            var result = Assert.IsType<DurableTaskSequentialProcessResult>(completed.ReadOutputAs<DurableTaskSequentialProcessResult>());
+            Assert.Equal(ProcessControlMode.Cancelled, result.Control.Mode);
+            var calls = provider.Calls.ToArray();
+            Assert.Equal("reserve(order)", calls[0]);
+            Assert.Equal(["authorize(stock)", "hold(stock)"], calls[1..3].Order());
+            Assert.Equal(["drop(slot)", "lookup(revoke)", "revoke(payment)"], calls[3..^1].Order());
+            Assert.Equal("release(stock)", calls[^1]);
+            return;
+        }
         // Compensation preserves the booking failure. The SDK deliberately surfaces
         // the failed business outcome as an orchestration failure.
         Assert.Equal(OrchestrationRuntimeStatus.Failed, completed.RuntimeStatus);
@@ -234,10 +272,81 @@ public sealed class ParallelCompensationTests
         CheckRecovery(provider, Scenario.LostUndo);
     }
 
-    sealed class Provider(CompiledProcessPlan plan, Scenario scenario, bool requireOverlap = false) : IDurableOperationAdapter
+    [Theory]
+    [InlineData(Scenario.Success, ProcessControlMode.Cancelled)]
+    [InlineData(Scenario.LostSibling, ProcessControlMode.Cancelled)]
+    [InlineData(Scenario.AmbiguousSibling, ProcessControlMode.Cancelling)]
+    [InlineData(Scenario.UndoRefused, ProcessControlMode.CancellationFailed)]
+    [InlineData(Scenario.LostUndo, ProcessControlMode.Cancelled)]
+    public Task ParallelCancellationSurvivesWorkerReplacement(Scenario scenario, ProcessControlMode expected)
+    {
+        var store = new InMemoryProcessDurableStore();
+        return RecoverParallel(() => store, scenario, expected);
+    }
+
+    internal static async Task RecoverParallel(Func<IProcessDurableStore> open, Scenario scenario, ProcessControlMode expected)
+    {
+        var (plan, bindings) = Shipping(cancellable: true);
+        var start = Start(plan, "order", $"parallel/{Guid.NewGuid():N}");
+        var provider = new Provider(plan, scenario);
+        var context = OperationContext.Create();
+        ProcessDurableRuntime Worker() => new(open(), RejectingHost.Instance,
+            new("shipping", TimeSpan.FromMinutes(1)), bindings,
+            operationAdapterResolver: new DurableOperationAdapterCatalog([provider]));
+        for (int i = 0; i < 8; i++)
+        {
+            var run = await Worker().RunRequestsAsync(context, plan, start.Receipt, maximumCycles: 1);
+            var before = run.Snapshot!.Checkpoint;
+            if (before.Continuation.OutstandingRequests.Length != 2) continue;
+            var command = ProcessControlTestFixture.Create().Cancel(before.Control, issuedAtUtc: context.UtcNow);
+            var accepted = await Worker().CancelAsync(context, plan, command, start.ActivationContext);
+            Assert.Equal(ProcessControlMode.Cancelling, accepted.Snapshot!.Checkpoint.Control.Mode);
+            var result = await Worker().RunRequestsAsync(context, plan, start.Receipt);
+            var final = result.Snapshot!.Checkpoint;
+            var calls = provider.Calls.ToArray();
+            Assert.Equal(expected, final.Control.Mode);
+            Assert.Equal("reserve(order)", calls[0]);
+            if (scenario is Scenario.LostSibling or Scenario.AmbiguousSibling)
+            {
+                // Native dispatch orders operations by durable identity. If the carrier
+                // runs first, reconciliation can precede dispatch of the payment call.
+                Assert.True(Array.IndexOf(calls, "lookup(hold)") > Array.IndexOf(calls, "hold(stock)"));
+                if (scenario == Scenario.AmbiguousSibling)
+                {
+                    Assert.Contains(final.DurableOperations, op => op.Status == DurableOperationStatus.EscalationRequired);
+                    Assert.Equal(["hold(stock)", "lookup(hold)"], calls[^2..]);
+                    Assert.Contains(final.Continuation.OutstandingRequests, r => r.Contract.Definition.DefinitionId.Value == "hold");
+                    if (calls.Length == 3)
+                        Assert.Contains(final.Continuation.OutstandingRequests, r => r.Contract.Definition.DefinitionId.Value == "authorize");
+                    else
+                        Assert.Equal(["authorize(stock)"], calls[1..^2]);
+                    return;
+                }
+                Assert.Equal(["authorize(stock)", "hold(stock)", "lookup(hold)"], calls[1..4].Order());
+                Assert.Equal(["drop(slot)", "release(stock)"], calls[4..]);
+            }
+            else
+            {
+                Assert.Equal(["authorize(stock)", "hold(stock)"], calls[1..3].Order());
+                if (scenario == Scenario.LostUndo)
+                    Assert.True(Array.IndexOf(calls, "lookup(revoke)") > Array.IndexOf(calls, "revoke(payment)"));
+                var end = expected == ProcessControlMode.Cancelled ? calls.Length - 1 : calls.Length;
+                if (end < calls.Length) Assert.Equal("release(stock)", calls[^1]);
+                string[] corrections = scenario == Scenario.LostUndo
+                    ? ["drop(slot)", "lookup(revoke)", "revoke(payment)"] : ["drop(slot)", "revoke(payment)"];
+                Assert.Equal(corrections, calls[3..end].Order());
+            }
+            return;
+        }
+        Assert.Fail("Did not reach the parallel request barrier.");
+    }
+
+    sealed class Provider(CompiledProcessPlan plan, Scenario scenario, bool requireOverlap = false, bool pauseForward = false) : IDurableOperationAdapter
     {
         public ConcurrentQueue<string> Calls { get; } = new();
         readonly TaskCompletionSource forward = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task BothStarted => forward.Task;
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource reverse = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public DurableOperationAdapterCapabilities Capabilities { get; } = new(
             DurableOperationIdempotencyEvidence.TargetDeduplication, DurableOperationReconciliationCapability.Supported,
@@ -250,7 +359,10 @@ public sealed class ParallelCompensationTests
             Calls.Enqueue(Call(invocation.Request));
             // No reply can complete until both sibling calls are physically in flight.
             if (requireOverlap && name is "authorize" or "hold")
+            {
                 await Meet(forward, "authorize(stock)", "hold(stock)");
+                if (pauseForward) await Resume.Task.WaitAsync(TimeSpan.FromSeconds(45));
+            }
             if (requireOverlap && name is "revoke" or "drop")
                 await Meet(reverse, "revoke(payment)", "drop(slot)");
             if (name == "revoke" && scenario is Scenario.LostUndo or Scenario.Unresolved ||
@@ -274,6 +386,89 @@ public sealed class ParallelCompensationTests
             return ValueTask.FromResult<DurableOperationReconciliationObservation>(scenario is Scenario.Unresolved or Scenario.AmbiguousSibling
                 ? new DurableOperationUnresolved() : new DurableOperationReconciledOutcome(Outcome(name, scenario)));
         }
+    }
+
+    public enum CancelAt { FirstForward, FirstCorrection, Booking }
+
+    [Theory]
+    [InlineData(CancelAt.FirstForward)]
+    [InlineData(CancelAt.FirstCorrection)]
+    [InlineData(CancelAt.Booking)]
+    public void ParallelCancellationRacingOneReplyPreservesOnlyOutstandingObligations(CancelAt point)
+    {
+        var (plan, bindings) = Shipping(cancellable: true);
+        var start = Start(plan, "order");
+        var initial = ProcessReferenceInterpreter.Create(plan, start.Receipt);
+        var step = ProcessReferenceInterpreter.Activate(plan, initial,
+            Activation(initial, ProcessActivationCause.Start, start), RejectingHost.Instance);
+        var calls = new List<string>();
+        var scenario = point == CancelAt.FirstCorrection ? Scenario.BookingRefused : Scenario.Success;
+        bool sent = false;
+        while (step.State.Terminal.Kind == ExecutionTerminalOutcomeKind.None && calls.Count < 12)
+        {
+            // Feed each reply at the emission cut, before continuing any ready sibling.
+            var request = Assert.IsType<RequestEnvelope>(Assert.Single(step.Emissions));
+            calls.Add(Call(request));
+            var name = request.Contract.Definition.DefinitionId.Value;
+            var reply = ProcessCancellationCompensationTests.Reply(plan, bindings, request, Outcome(name, scenario), calls.Count);
+            var cancel = !sent && (point switch
+            {
+                CancelAt.FirstForward => name is "hold" or "authorize",
+                CancelAt.FirstCorrection => name is "drop" or "revoke",
+                _ => name == "book"
+            });
+            var state = step.State;
+            var activation = cancel
+                ? new ProcessActivation(new("cancel"), ProcessActivationCause.Control, start.Receipt.AcceptedAtUtc,
+                    start.ActivationContext, [reply],
+                    new(state.Continuation.ProcessAttemptId, new("customer.cancel"), new("cancel/order")))
+                : Activation(state, ProcessActivationCause.Interaction, start, inputs: [reply]);
+            sent |= cancel;
+            step = ProcessReferenceInterpreter.Activate(plan, state, activation, RejectingHost.Instance);
+        }
+        Assert.Equal(ProcessActivationDisposition.Cancelled, step.Disposition);
+        Assert.Equal("reserve(order)", calls[0]);
+        Assert.Equal("release(stock)", calls[^1]);
+        if (point == CancelAt.FirstForward)
+        {
+            Assert.Equal(4, calls.Count);
+            Assert.Contains(calls[1], new[] { "hold(stock)", "authorize(stock)" });
+            Assert.Equal(calls[1] == "hold(stock)" ? "drop(slot)" : "revoke(payment)", calls[2]);
+            return;
+        }
+        Assert.Equal(["authorize(stock)", "hold(stock)"], calls.Skip(1).Take(2).Order());
+        Assert.Equal("book(order)", calls[3]);
+        if (point == CancelAt.Booking) Assert.Equal("unbook(label)", calls[4]);
+        Assert.Equal(["drop(slot)", "revoke(payment)"], calls.Skip(point == CancelAt.Booking ? 5 : 4).SkipLast(1).Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ParallelCancellationRejectsMissingJoinPolicyOrForwardResumption(bool resumeForward)
+    {
+        var (plan, _) = Shipping(cancellable: true);
+        var source = plan.Definition;
+        var join = source.Nodes.OfType<JoinProcessNode>().Single(j => j.OnCancellation?.Role == ProcessGroupRole.Forward);
+        var malformed = new JoinProcessNode(join.Id, join.Fork, join.Policy, join.Next, join.Result,
+            resumeForward ? new(ProcessGroupRole.Forward, new(join.OnCancellation!.Edge.Id, join.Fork)) : null);
+        var definition = new Cohesive.Processes.IR.ProcessDefinition(source.Input, source.Result, source.Entry,
+            source.Nodes.Replace(join, malformed), source.RecoveryPolicy);
+        var validation = ProcessDefinitionValidator.Validate(definition, plan.ValidationContext);
+        Assert.Contains(validation.Diagnostics, d => d.Code == ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid);
+    }
+
+    [Fact]
+    public void ParallelCancellationRejectsDeferredAdmissionCuts()
+    {
+        var (plan, _) = Shipping(cancellable: true);
+        var source = plan.Definition;
+        var fork = source.Nodes.OfType<ForkProcessNode>().First();
+        var deferred = new ForkProcessNode(fork.Id, fork.Branches, fork.Join, new(2, 1, 2), []);
+        var definition = new Cohesive.Processes.IR.ProcessDefinition(source.Input, source.Result, source.Entry,
+            source.Nodes.Replace(fork, deferred), source.RecoveryPolicy);
+        var validation = ProcessDefinitionValidator.Validate(definition, plan.ValidationContext);
+        Assert.Contains(validation.Diagnostics, d => d.Code == ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid);
     }
 
     [Fact]
@@ -306,6 +501,35 @@ internal sealed partial class ParallelShipping(
     protected override async ProcessTask<string> Execute(ProcessContext process, string order)
     {
         var shipping = process.Scope("shipping", bindings, "review").CompensateOnFailure();
+        var stock = await shipping.Effect(reserve, order, release, "unavailable");
+        var checkout = shipping.Nested("checkout");
+        await checkout.Parallel([
+            checkout.Branch("payment", authorize, stock, revoke),
+            checkout.Branch("carrier", hold, stock, drop)
+        ], "declined", id: new("checkout"));
+        await checkout.Complete();
+        var label = await shipping.Effect(book, order, unbook, "no carrier");
+        if (label == "withdraw") return process.Fail("withdrawn");
+        await shipping.Complete();
+        return "shipped";
+    }
+}
+
+[Process("shipping/cancellable-parallel", revision: "1")]
+internal sealed partial class CancellableParallelShipping(
+    DurableRequestBindingCatalog bindings,
+    RequestProtocol<string, Decisions> reserve,
+    RequestProtocol<string, Decisions> release,
+    RequestProtocol<string, Decisions> authorize,
+    RequestProtocol<string, Decisions> revoke,
+    RequestProtocol<string, Decisions> hold,
+    RequestProtocol<string, Decisions> drop,
+    RequestProtocol<string, Decisions> book,
+    RequestProtocol<string, Decisions> unbook) : ProcessModel<string, string>
+{
+    protected override async ProcessTask<string> Execute(ProcessContext process, string order)
+    {
+        var shipping = process.Scope("shipping", bindings, "review").CompensateOnFailure().CompensateOnCancellation("cancelled");
         var stock = await shipping.Effect(reserve, order, release, "unavailable");
         var checkout = shipping.Nested("checkout");
         await checkout.Parallel([

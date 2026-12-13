@@ -108,7 +108,7 @@ public sealed class ProcessCancellationCompensationTests
             Assert.Single(conflict.State.OutstandingRequests).Emission);
     }
 
-    static ProcessActivationDecision Cancel(CompiledProcessPlan plan, ProcessContinuationState state,
+    internal static ProcessActivationDecision Cancel(CompiledProcessPlan plan, ProcessContinuationState state,
         DurableTaskSequentialProcessStart start, string command) =>
         ProcessReferenceInterpreter.Activate(plan, state,
             new ProcessActivation(DurableTaskSequentialProcessIdentities.Activation(state), ProcessActivationCause.Control,
@@ -248,8 +248,12 @@ public sealed class ProcessCancellationCompensationTests
         }
     }
 
-    static Task RecoverLostReply(Func<IProcessDurableStore> open) =>
-        Recover(open, Scenario.Lost, "reserve authorize lookup(authorize) revoke(payment) release(stock)", ProcessControlMode.Cancelled);
+    static async Task RecoverLostReply(Func<IProcessDurableStore> open)
+    {
+        await Recover(open, Scenario.Lost, "reserve authorize lookup(authorize) revoke(payment) release(stock)", ProcessControlMode.Cancelled);
+        await ParallelCompensationTests.RecoverParallel(open, ParallelCompensationTests.Scenario.LostSibling,
+            ProcessControlMode.Cancelled);
+    }
 
     static async Task Recover(Func<IProcessDurableStore> open, Scenario scenario, string expected, ProcessControlMode mode)
     {

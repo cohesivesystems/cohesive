@@ -160,6 +160,7 @@ public sealed class ProcessInterpreterRealizationTests
             RequestPlan(out _),
             RequestPlan(out _, cancellable: true),
             ParallelCompensationTests.Shipping().Plan,
+            ParallelCompensationTests.Shipping(cancellable: true).Plan,
             ForkPlan(),
             DurableReadPlan(),
             Compile(
@@ -221,6 +222,21 @@ public sealed class ProcessInterpreterRealizationTests
         var expected = plan.Definition.Nodes.OfType<RequestProcessNode>().Where(r => r.SettledResult != null)
             .Select(r => r.Id.Value).Order(StringComparer.Ordinal);
         Assert.Equal(expected, missing.Nodes.Select(node => node.Value).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void ParallelCancellationRequiresExplicitTargetSupport()
+    {
+        var key = ProcessInterpreterGuarantees.ParallelReceiptCancellation;
+        var ordinary = ProcessInterpreterRequirementCollector.Collect(ParallelCompensationTests.Shipping().Plan);
+        Assert.DoesNotContain(ordinary.Requirements, r => r.Key == key);
+        var (plan, _) = ParallelCompensationTests.Shipping(cancellable: true);
+        var inventory = ProcessInterpreterRequirementCollector.Collect(plan);
+        var profile = Profile(inventory, r => r.Key == key ? null : Native(r.Key));
+        var report = ProcessInterpreterRealizationCompiler.Compile(plan, profile);
+        Assert.Equal(ProcessInterpreterRealizationStatus.NotRealizable, report.Status);
+        var missing = Assert.Single(report.Diagnostics, d => d.Requirement == key);
+        Assert.Equal(ProcessInterpreterRealizationDiagnosticCodes.RequirementMissing, missing.Code);
     }
 
     [Fact]

@@ -767,6 +767,33 @@ public sealed record ProcessJoinResultProjection
     }
 }
 
+/// <summary>Which requests a compensating worker may still emit at this barrier.</summary>
+public enum ProcessGroupRole
+{
+    /// <summary>No role was declared.</summary>
+    Unspecified = 0,
+    /// <summary>Only previously emitted requests remain obligations.</summary>
+    Forward = 1,
+    /// <summary>All corrections must run, including those not yet emitted.</summary>
+    Correction = 2
+}
+
+/// <summary>Cancellation policy of a group of independent, individually settled requests.</summary>
+public sealed record ProcessJoinRecovery
+{
+    /// <summary>Creates the alternate exit of a cancellable all-join.</summary>
+    /// <param name="role">Role of the incoming requests in the recovery policy.</param>
+    /// <param name="edge">Continuation selected while cancelling.</param>
+    [JsonConstructor]
+    public ProcessJoinRecovery(ProcessGroupRole role, ProcessEdge edge) => (Role, Edge) = (role, edge);
+
+    /// <summary>Determines whether unissued requests may run.</summary>
+    public ProcessGroupRole Role { get; }
+
+    /// <summary>Continuation after every sibling has settled or been skipped.</summary>
+    public ProcessEdge Edge { get; }
+}
+
 /// <summary>Converges tokens from one reciprocal Fork under an explicit deterministic policy.</summary>
 public sealed record JoinProcessNode : ProcessNode
 {
@@ -776,19 +803,22 @@ public sealed record JoinProcessNode : ProcessNode
     /// <param name="policy">Explicit completion, failure, cancellation, ordering, and tie-break policy.</param>
     /// <param name="next">Stable edge selected after the Join is satisfied.</param>
     /// <param name="result">Optional typed projection of selected partial-Join branch results.</param>
+    /// <param name="onCancellation">Optional recovery path for a settled all-join.</param>
     [JsonConstructor]
     public JoinProcessNode(
         ExecutionNodeId id,
         ExecutionNodeId fork,
         ProcessJoinPolicy policy,
         ProcessEdge next,
-        ProcessJoinResultProjection? result = null)
+        ProcessJoinResultProjection? result = null,
+        ProcessJoinRecovery? onCancellation = null)
         : base(id)
     {
         Fork = fork;
         Policy = policy;
         Next = next;
         Result = result;
+        OnCancellation = onCancellation;
     }
 
     /// <summary>Stable identity of the reciprocal Fork.</summary>
@@ -804,6 +834,10 @@ public sealed record JoinProcessNode : ProcessNode
     /// Optional typed projection populated from exactly the branches selected by a partial Join.
     /// </summary>
     public ProcessJoinResultProjection? Result { get; }
+
+    /// <summary>Alternate all-join exit selected when cancellation is being settled.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProcessJoinRecovery? OnCancellation { get; }
 }
 
 /// <summary>Durably registers a closed set of clauses and selects exactly one deterministic winner.</summary>

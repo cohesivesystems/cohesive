@@ -20,7 +20,9 @@ internal sealed class CompensationGraph<T>(bool cancellable) where T : class
 
     // The current effect needs a late-receipt correction. The previous effect's
     // ordinary receipt first needs a shared reverse path when a successor appears.
-    internal T? BeginEffect()
+    internal T? BeginEffect() => BeginParallel(1);
+
+    internal T? BeginParallel(int branches)
     {
         if (!cancellable) return null;
         var previous = IsEmpty ? null : corrections[corrections.Count - 1];
@@ -30,7 +32,7 @@ internal sealed class CompensationGraph<T>(bool cancellable) where T : class
             RequestCount++;
         }
         pendingPrefix = null;
-        RequestCount++;
+        RequestCount += branches;
         return previous;
     }
 
@@ -48,7 +50,6 @@ internal sealed class CompensationGraph<T>(bool cancellable) where T : class
     // committed group owns that same width on each later recovery path.
     internal void RegisterParallel(T group, int branches)
     {
-        if (cancellable) throw new InvalidOperationException("Parallel effects do not support receipt cancellation.");
         RequestCount += branches;
         width += branches;
         corrections.Add(group);

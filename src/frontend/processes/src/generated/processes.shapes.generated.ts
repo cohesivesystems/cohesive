@@ -344,6 +344,7 @@ export interface JoinProcessNode {
   policy: ProcessJoinPolicy;
   next: ProcessEdge;
   result?: ProcessJoinResultProjection | null;
+  onCancellation?: ProcessJoinRecovery | null;
   id: ExecutionNodeId;
 }
 
@@ -827,6 +828,11 @@ export interface ProcessJoinResultProjection {
   branches: ProcessJoinBranchResult[];
 }
 
+export interface ProcessJoinRecovery {
+  role: ProcessGroupRole;
+  edge: ProcessEdge;
+}
+
 export type ProcessAwaitArbitration = 'Unspecified' | 'ExclusivePriorityThenClauseId';
 
 export const processAwaitArbitrations = {
@@ -1158,6 +1164,20 @@ export interface ProcessJoinBranchResult {
   branch: ExecutionNodeId;
   result: Expr;
 }
+
+export type ProcessGroupRole = 'Unspecified' | 'Forward' | 'Correction';
+
+export const processGroupRoles = {
+  unspecified: 'Unspecified',
+  forward: 'Forward',
+  correction: 'Correction',
+} as const satisfies Record<string, ProcessGroupRole>;
+
+export const processGroupRoleLabels: Record<ProcessGroupRole, string> = {
+  Unspecified: 'Unspecified',
+  Forward: 'Forward',
+  Correction: 'Correction',
+};
 
 export type InteractionContractReference = {
   readonly $contract: 'domainEvent';

@@ -4017,10 +4017,9 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                         return StatementFailure(step.Syntax,
                             "the scope cannot compensate transitions, events, signals or replies. Move this operation outside the scope or use a scoped request with a correction");
                     case ParallelEffectsFlow group:
-                        if (scope.Cancelled != null)
-                            return StatementFailure(group.Syntax, "parallel effects cannot use CompensateOnCancellation");
                         if (!TryPrepareParallel(group)) return false;
                         graph.Recover();
+                        graph.BeginParallel(group.Branches.Length);
                         graph.RegisterParallel(group, group.Branches.Length);
                         hadEffect = true;
                         break;
