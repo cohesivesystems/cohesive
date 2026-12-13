@@ -333,7 +333,7 @@ public sealed class DurableTaskSequentialProcessOrchestrator
         var request = invocation.Request;
         var target = request.ChildTarget
             ?? throw new InvalidOperationException("A child sub-orchestration requires an exact child Request target.");
-        var child = catalog.GetExact(target.Definition).CanonicalPlan;
+        var binding = catalog.ResolveChild(request);
         var acceptedAtUtc = ToUtc(context.CurrentUtcDateTime);
         var authorization = new ProcessControlAuthorizationContext(
             "cohesive.adapters.durable-task.child-sub-orchestration",
@@ -347,7 +347,7 @@ public sealed class DurableTaskSequentialProcessOrchestrator
                 request.Context.AuthorityScope,
                 request.Context.CorrelationId,
                 request.Context.Delivery,
-                child.Document.Metadata.Provenance,
+                binding.Child.Document.Metadata.Provenance,
                 causationId: request.Context.EmissionId,
                 ordering: request.Context.Ordering),
             childRequest: request);
@@ -356,29 +356,6 @@ public sealed class DurableTaskSequentialProcessOrchestrator
             start,
             new TaskOptions().WithInstanceId(
                 DurableTaskSequentialProcessIdentities.OrchestrationInstance(start))).ConfigureAwait(true);
-        return ProjectChildTerminal(catalog, request, child, target, result);
-    }
-
-    static DurableTaskDurableOperationAttemptResult ProjectChildTerminal(
-        DurableTaskSequentialProcessPlanCatalog catalog,
-        RequestEnvelope request,
-        Cohesive.Processes.Compilation.CompiledProcessPlan child,
-        ProcessChildRequestTarget target,
-        DurableTaskSequentialProcessResult result)
-    {
-        if (result.State.Definition != target.Definition
-            || result.State.Continuation != target.Continuation)
-        {
-            throw new InvalidOperationException(
-                "A child sub-orchestration returned another definition or continuation identity.");
-        }
-        var terminal = result.State.Terminal;
-        if (terminal.Kind == ExecutionTerminalOutcomeKind.None
-            || terminal.Detail is { Disclosure: not ExecutionStatusDisclosure.Disclosed })
-        {
-            throw new InvalidOperationException(
-                "A child sub-orchestration did not return a materializable terminal outcome.");
-        }
         var terminalEvidence = result.Evidence
             .Where(evidence => evidence.Definition == target.Definition)
             .Reverse()
@@ -388,25 +365,8 @@ public sealed class DurableTaskSequentialProcessOrchestrator
                 "A child sub-orchestration returned no attributable terminal trace.");
         var terminalTrace = terminalEvidence.Trace.Last(trace => trace.Kind is
             ProcessTraceEventKind.TerminalReached or ProcessTraceEventKind.CancellationApplied);
-        var outcomeId = target.OutcomeMapping.For(terminal.Kind);
-        var outcomeContract = ResolveChildOutcomeContract(catalog, request, outcomeId);
-        RequestTerminalOutcome outcome = terminal.Kind switch
-        {
-            ExecutionTerminalOutcomeKind.Completed => new RequestResultOutcome(
-                outcomeId,
-                RequireCompletedChildResult(child, terminal, outcomeContract)),
-            ExecutionTerminalOutcomeKind.Failed => new RequestFailureOutcome(
-                outcomeId,
-                PortableValue.Concrete(
-                    outcomeContract,
-                    ObservationValue.FromObject(new ProcessChildFailure(terminalTrace.Node, result.Diagnostics)))),
-            ExecutionTerminalOutcomeKind.Cancelled or ExecutionTerminalOutcomeKind.Terminated =>
-                new RequestFailureOutcome(
-                    outcomeId,
-                    PortableValue.Concrete(outcomeContract, ObservationValue.FromObject(terminal.Kind))),
-            _ => throw new InvalidOperationException(
-                "A child sub-orchestration returned an unsupported terminal outcome.")
-        };
+        if (!binding.TryProject(target, result.State, terminalTrace.Node, out var outcome, result.Diagnostics))
+            throw new InvalidOperationException("The child sub-orchestration returned invalid terminal evidence.");
         var origin = new ProcessInteractionOrigin(
             target.Definition,
             terminalTrace.Node,
@@ -417,48 +377,6 @@ public sealed class DurableTaskSequentialProcessOrchestrator
         return new(
             new DurableOperationOutcomeObservation(outcome, replyOrigin: origin),
             deadlineElapsed: false);
-    }
-
-    static ValueContract ResolveChildOutcomeContract(
-        DurableTaskSequentialProcessPlanCatalog catalog,
-        RequestEnvelope request,
-        RequestTerminalOutcomeId outcome)
-    {
-        if (request.Context.Origin is not ProcessInteractionOrigin parentOrigin)
-        {
-            throw new InvalidOperationException(
-                "A child sub-orchestration Request requires an exact parent Process origin.");
-        }
-        var parent = catalog.GetExact(parentOrigin.Definition).CanonicalPlan;
-        var contracts = parent.ValidationContext.InteractionContracts
-            ?? throw new InvalidOperationException(
-                "A child sub-orchestration parent has no exact interaction-contract catalog.");
-        if (!contracts.TryResolve(request.Contract, out var definition)
-            || definition is not RequestContractDefinition requestDefinition
-            || requestDefinition.Response.Find(outcome) is not { } declared)
-        {
-            throw new InvalidOperationException(
-                "A child sub-orchestration terminal outcome is absent from its exact parent Request contract.");
-        }
-        return declared.Schema.Contract;
-    }
-
-    static PortableValue RequireCompletedChildResult(
-        Cohesive.Processes.Compilation.CompiledProcessPlan child,
-        ExecutionTerminalOutcome terminal,
-        ValueContract outcomeContract)
-    {
-        var value = terminal.Detail?.Value
-            ?? throw new InvalidOperationException(
-                "A completed child sub-orchestration did not return materializable terminal detail.");
-        if (outcomeContract != child.Definition.Result
-            || value.Contract != outcomeContract
-            || value.State is PortableValueState.Unknown or PortableValueState.Failed)
-        {
-            throw new InvalidOperationException(
-                "A completed child sub-orchestration returned terminal detail outside its exact result contract.");
-        }
-        return value;
     }
 
     static DateTimeOffset ToUtc(DateTime value) => new(

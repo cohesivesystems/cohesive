@@ -3,6 +3,7 @@ using Cohesive.Execution;
 using Cohesive.Model.Serialization;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.IR;
+using Cohesive.Processes.Execution;
 
 namespace Cohesive.Adapters.DurableTask;
 
@@ -38,6 +39,13 @@ public sealed class DurableTaskSequentialProcessPlanCatalog
 {
     readonly ImmutableDictionary<ExecutionDefinitionReference, DurableTaskProcessRealizationPlan> plans;
     readonly IDomainEventPublisherResolver domainEventPublisherResolver;
+    readonly Dictionary<(ExecutionDefinitionReference, ExecutionNodeId), ProcessChildTerminal> terminals = [];
+
+    internal ProcessChildTerminal ResolveChild(RequestEnvelope request) =>
+        request.Context.Origin is ProcessInteractionOrigin origin &&
+        terminals.TryGetValue((origin.Definition, origin.Node), out var binding) && binding.MatchesInvocation(request)
+            ? binding
+            : throw new InvalidOperationException("The child invocation does not match its registered parent occurrence.");
 
     /// <summary>Maximum retained identities per authority, tenant and process definition on this deployment.</summary>
     public int? MaximumRetainedInstances { get; }
@@ -64,8 +72,9 @@ public sealed class DurableTaskSequentialProcessPlanCatalog
     /// <exception cref="ArgumentNullException"><paramref name="plans"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
     /// An entry is null, repeats an exact reference, has a conflicting fingerprint, or was not compiled against the
-    /// exact executable profile; a Request lacks one exact compatible binding or external adapter capability; or a
-    /// directly emitted event lacks an exact target-deduplicating publisher.
+    /// exact executable profile. A Request lacks an exact compatible binding or external adapter capability,
+    /// a child has no exact deployed plan or projectable reply schemas, or a directly emitted event lacks
+    /// an exact target-deduplicating publisher.
     /// </exception>
     public DurableTaskSequentialProcessPlanCatalog(
         IEnumerable<DurableTaskProcessRealizationPlan> plans,
@@ -134,6 +143,17 @@ public sealed class DurableTaskSequentialProcessPlanCatalog
         }
 
         this.plans = builder.ToImmutable();
+        foreach (var parent in this.plans.Values.Select(plan => plan.CanonicalPlan))
+        {
+            foreach (var node in parent.Definition.Nodes)
+            {
+                if (!ProcessRequestSemantics.TryGetChildTarget(node, out var target, out _))
+                    continue;
+                if (!this.plans.TryGetValue(target, out var child))
+                    throw new ArgumentException($"Child '{node.Id.Value}' requires its exact compiled plan.", nameof(plans));
+                terminals.Add((parent.DefinitionReference, node.Id), new(parent, node.Id, child.CanonicalPlan));
+            }
+        }
         Definitions = [.. this.plans.Keys.OrderBy(reference => reference.DefinitionId.Value, StringComparer.Ordinal)
             .ThenBy(reference => reference.RevisionId.Value, StringComparer.Ordinal)];
         BindingResolver = bindingCatalog;

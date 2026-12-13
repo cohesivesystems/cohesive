@@ -567,25 +567,30 @@ public sealed class ProcessChildDurableOperationAdapterTests
     }
 
     [Fact]
-    public async Task Execute_InexactResolvedPlanFailsClosedBeforeCreatingChild()
+    public void RegistrationRejectsUnprojectableFailureSchema()
+    {
+        var fixture = CreateFixture();
+        // Valid portable IR can still require a custom adapter. Neither the child's
+        // string result nor a lifecycle enum supplies this boolean cancellation payload.
+        var contracts = DurableOperationTestFixture.Create(retry: RequestRetrySemantics.ReconcileBeforeRetry,
+            supportsChildOutcomes: true, childCancellationContract: new(new ScalarTypeRef(ScalarTypeKind.Bool)));
+        var (parent, _) = ParentRequest(contracts, fixture.ChildPlan);
+        var error = Assert.Throws<ArgumentException>(() => new ProcessChildDurableOperationAdapter(
+            fixture.ChildRuntime, new FixedPlanResolver(fixture.ChildPlan), parent));
+        Assert.Contains("partition", error.Message);
+        Assert.Contains("schemas", error.Message);
+    }
+
+    [Fact]
+    public async Task RegistrationRejectsInexactPlanBeforeCreatingChild()
     {
         var fixture = CreateFixture();
         var wrongPlan = CompileWorkerPlan(
             fixture.WorkerContracts,
             definitionId: "process/worker/wrong-plan");
-        var adapter = new ProcessChildDurableOperationAdapter(
-            fixture.ChildRuntime,
-            new FixedPlanResolver(wrongPlan),
-            [fixture.ParentContracts.RequestContract]);
-
-        var observation = await adapter.ExecuteAsync(
-            fixture.Context,
-            Invocation(fixture.ParentRequest, fixture.ParentContracts.Binding, ordinal: 1));
-
-        var failure = Assert.IsType<DurableOperationFailureObservation>(observation);
-        Assert.Equal(ProcessChildDurableOperationDiagnosticCodes.PlanInexact, failure.Failure.Code);
-        Assert.Equal(DurableOperationFailurePhase.PreCall, failure.Failure.Phase);
-        Assert.Equal(DurableOperationEffectEvidence.NotExecuted, failure.Failure.EffectEvidence);
+        var error = Assert.Throws<ArgumentException>(() => new ProcessChildDurableOperationAdapter(
+            fixture.ChildRuntime, new FixedPlanResolver(wrongPlan), fixture.ParentPlan));
+        Assert.Contains("partition", error.Message);
         var inspected = await fixture.ChildRuntime.InspectAsync(
             fixture.Context,
             fixture.ChildPlan,
@@ -628,20 +633,8 @@ public sealed class ProcessChildDurableOperationAdapterTests
         var childPlan = parallelWorkerRequests
             ? CompileParallelWorkerPlan(workerContracts, "process/worker/index-shards")
             : CompileWorkerPlan(workerContracts, "process/worker/index-shard");
-        ProcessContinuationIdentity childContinuation = new(
-            new("process-instance/worker/index-shard/a"),
-            new("process-attempt/worker/1"));
-        var childTarget = new ProcessChildRequestTarget(
-            childPlan.DefinitionReference,
-            childContinuation,
-            new(
-                new("result"),
-                new("failure"),
-                new("child-cancelled"),
-                new("child-terminated")),
-            ownerToken: new("token/parent"),
-            occurrence: 0);
-        var parentRequest = ParentRequest(parentContracts, childTarget);
+        var (parent, parentRequest) = ParentRequest(parentContracts, childPlan);
+        var childTarget = Assert.IsType<ProcessChildRequestTarget>(parentRequest.ChildTarget);
         store ??= new InMemoryProcessDurableStore();
         workerAdapter ??= new EchoWorkerAdapter(workerContracts.RequestContract);
         var runtime = new ProcessDurableRuntime(
@@ -656,6 +649,7 @@ public sealed class ProcessChildDurableOperationAdapterTests
         return new(
             workerContracts,
             parentContracts,
+            parent,
             childPlan,
             childTarget,
             parentRequest,
@@ -776,40 +770,39 @@ public sealed class ProcessChildDurableOperationAdapterTests
             ]);
     }
 
-    static RequestEnvelope ParentRequest(
-        DurableOperationTestFixture contracts,
-        ProcessChildRequestTarget childTarget)
+    // Obtain the actual request and wait identity instead of inventing a parent envelope.
+    static (CompiledProcessPlan Parent, RequestEnvelope Request) ParentRequest(
+        DurableOperationTestFixture contracts, CompiledProcessPlan child)
     {
-        ProcessContinuationIdentity parentContinuation = new(
-            new("process-instance/coordinator"),
-            new("process-attempt/coordinator/1"));
-        var origin = new ProcessInteractionOrigin(
-            ProcessDurabilityTestFixture.DefinitionReference("process/coordinator", 'c'),
-            new("partition"),
-            parentContinuation,
-            new("activation/coordinator/1"),
-            new("token/coordinator/partition-a"));
-        return new(
-            InteractionEnvelope.CurrentSchemaVersion,
-            new(
-                new("emission/coordinator/child-a"),
-                origin,
-                new("correlation/process-child-adapter-tests"),
-                causationId: null,
-                Authority,
-                new("idempotency/coordinator/child-a"),
-                ordering: null,
-                new(
-                    InteractionDurabilityDemand.Durable,
-                    InteractionVisibilityDemand.AfterOriginCommit),
-                Provenance("parent")),
-            contracts.RequestContract,
-            DurableOperationTestFixture.StringValue("partition/a"),
-            new ProcessTokenInteractionTarget(
-                parentContinuation,
-                new("token/coordinator/partition-a"),
-                new("wait/coordinator/partition-a")),
-            childTarget);
+        ProcessChildOutcomeMapping mapping = new(new("result"), new("failure"), new("child-cancelled"), new("child-terminated"));
+        var text = DurableOperationTestFixture.StringContract;
+        CanonicalProcessDefinition definition = new(text, text, new("partition"),
+        [
+            new InvokeProcessProcessNode(new("partition"), child.DefinitionReference, contracts.RequestContract,
+                mapping, Expr.BoundValue(ProcessBindingIds.Input), ProcessChildPurpose.Work,
+                ProcessChildCancellationPolicy.Propagate,
+                [Branch(mapping.Completed, "done"), Branch(mapping.Failed, "fail"),
+                    Branch(mapping.Cancelled, "fail"), Branch(mapping.Terminated, "fail")]),
+            new ReturnProcessNode(new("done"), Expr.Const("done")),
+            new FailProcessNode(new("fail"), Expr.Const("failed"))
+        ], ProcessRecoveryPolicy.ContinueAttempt);
+        var document = ProcessDefinitionDocuments.Create(new("process/coordinator"), new("revision/1"), definition, Provenance("parent"));
+        var compiled = ProcessStaticCompiler.Compile(document,
+            new ProcessDefinitionValidationContext(definitions: [child.DefinitionLink], interactionContracts: contracts.Catalog));
+        Assert.True(compiled.IsSuccessful, DurableOperationTestFixture.FormatDiagnostics(compiled.Validation));
+        var parent = compiled.Plan!;
+        var initial = ProcessReferenceInterpreter.Create(parent,
+            new ProcessContinuationIdentity(new("process-instance/coordinator"), new("process-attempt/coordinator/1")),
+            DurableOperationTestFixture.StringValue("partition/a"));
+        var started = ProcessReferenceInterpreter.Activate(parent, initial,
+            new ProcessActivation(new("activation/coordinator/1"), ProcessActivationCause.Start, ObservedAtUtc,
+                new(Authority, new("correlation/process-child-adapter-tests"),
+                    new(InteractionDurabilityDemand.Durable, InteractionVisibilityDemand.AfterOriginCommit),
+                    Provenance("parent"))), RejectingHost.Instance);
+        return (parent, Assert.IsType<RequestEnvelope>(Assert.Single(started.Emissions)));
+
+        static ProcessRequestOutcomeBranch Branch(RequestTerminalOutcomeId id, string target) =>
+            new(new("branch/" + id.Value), id, new(new(new("edge/" + id.Value), new(target))));
     }
 
     static DurableOperationInvocation Invocation(
@@ -899,6 +892,7 @@ public sealed class ProcessChildDurableOperationAdapterTests
     sealed record Fixture(
         DurableOperationTestFixture WorkerContracts,
         DurableOperationTestFixture ParentContracts,
+        CompiledProcessPlan ParentPlan,
         CompiledProcessPlan ChildPlan,
         ProcessChildRequestTarget ChildTarget,
         RequestEnvelope ParentRequest,
@@ -911,7 +905,7 @@ public sealed class ProcessChildDurableOperationAdapterTests
             new(
                 ChildRuntime,
                 new FixedPlanResolver(ChildPlan),
-                [ParentContracts.RequestContract],
+                ParentPlan,
                 options);
     }
 

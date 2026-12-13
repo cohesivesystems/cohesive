@@ -427,6 +427,34 @@ Renaming that child changes the identity of its reversal work. Keep the original
 definition available for in-flight attempts and deploy a rename as a new revision.
 A child that only completes has no separate reversal path.
 
+## Wait for owned children on cancellation
+
+For a batch such as carrier checks, use `ForEachPartition` with `AwaitAll` and `Propagate`.
+Register an exact `OnCancellation` Process on the parent to **wait for child closure**
+before acknowledging withdrawal. Without that finalizer, ordinary propagated cancellation
+can finish on the parent while children are still closing.
+
+The native adapter can take the compiled parent to bind the typed child protocols.
+
+```csharp
+var plans = new ProcessChildPlanCatalog([checkPlan, withdrawalPlan]);
+var adapter = new ProcessChildDurableOperationAdapter(childRuntime, plans, parentPlan);
+```
+
+Register the adapter and both durable Request bindings on the parent runtime.
+The compiled parent replaces the previous list of request references. If different
+child protocols run in separate stores, pass `request: check.Request` to restrict an
+adapter to one declared protocol. Both runtimes verify the deployed child and terminal
+schemas during registration. The token and wait identity are checked at dispatch.
+
+Resume `RunRequestsAsync` with the original start receipt. A cycle can consume every
+ready closure together. A child still awaiting a provider can require additional
+dispatch or reconciliation cycles. Inspect the parent control mode and child closures
+before reporting cancellation. Provider reconciliation remains separate.
+
+See the [owned child decision](../../docs/decisions/owned-child-processes.md) and
+[executable carrier checks](../Cohesive.Tests/ExecutionKernel/OwnedChildScopeTests.cs).
+
 ## Identity and durability
 
 Conventions are appropriate for local structural nodes. Explicit occurrence identities remain available when an
