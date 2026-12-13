@@ -34,7 +34,7 @@ public sealed record MigrationReference(ImmutableDictionary<string, ObservationV
         ArgumentNullException.ThrowIfNull(related);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRoots);
         var plan = mapping.Compile();
-        var root = plan.InputContract.Sources.Single();
+        var root = plan.InputContract.Sources[0];
         var rows = ImmutableDictionary.CreateBuilder<string, ObservationValue>(StringComparer.Ordinal);
         var gaps = ImmutableArray.CreateBuilder<MigrationGap>();
         HashSet<string> seen = new(StringComparer.Ordinal);
@@ -52,6 +52,7 @@ public sealed record MigrationReference(ImmutableDictionary<string, ObservationV
                 throw new InvalidOperationException($"Invalid or duplicate root '{key}'.");
             var fields = ImmutableArray.CreateBuilder<RelationQueryFieldEvidence>();
             var traversals = ImmutableArray.CreateBuilder<RelationQueryTraversalEvidence>();
+            var occurrenceOrdinal = 0;
             var prior = gaps.Count;
             var occurrence = Visit(root.Binding, root.Shape, key, value, root.Fields);
             if (prior != gaps.Count) continue;
@@ -60,27 +61,42 @@ public sealed record MigrationReference(ImmutableDictionary<string, ObservationV
                 fields: fields.ToImmutable(), traversals: traversals.ToImmutable(), capabilities: capabilities);
             var result = RelationQueryInMemoryInterpreter.Default.Execute(new(plan, evidence));
             if (!result.IsSuccessful || result.Relation is not { Rows.Length: 1 } output
-                || !output.Rows[0].IsComplete || output.Rows[0].Identity?.String != key)
+                || !output.Rows[0].IsComplete)
                 throw new InvalidOperationException($"Pullback failed for '{key}': {string.Join(", ", result.Diagnostics)}");
-            rows.Add(key, Observation.Create(mapping.Domain, output.Rows[0].Value).Value);
+            var summary = Observation.Create(mapping.Domain, output.Rows[0].Value).Value;
+            var targetKey = summary.GetProperty(mapping.TargetIdentity.Value).String;
+            if (targetKey != key || output.Rows[0].Identity?.String != targetKey)
+                throw new InvalidOperationException($"Output identity '{mapping.TargetIdentity}' must preserve root '{key}'.");
+            rows.Add(targetKey, summary);
 
             RelationQueryObservationOccurrence Visit(ValueBindingId binding, QualifiedShapeId shape, string identity,
                 ObservationValue row, ImmutableArray<RelationQueryFieldInputContract> inputs)
             {
                 var graph = mapping.Codomain.Graph;
+                // Report malformed required keys before shape admission can obscure the affected hop.
+                foreach (var edge in edges[binding])
+                    if (!row.TryGetField(edge.Definition.SourceReference, out var referenceValue)
+                        || referenceValue.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(referenceValue.String))
+                        throw new InvalidOperationException(
+                            $"Root '{key}' requires a nonempty reference for relationship '{edge.Definition.Id}' at '{edge.Definition.SourceReference}'.");
                 var admitted = Observation.Create(new(graph, shape.ShapeId), row).Value;
                 foreach (var field in graph.GetShape(shape).Fields)
                     if (field.Role == FieldRole.Identity && admitted.GetProperty(field.Name.Value).String != identity)
                         throw new InvalidOperationException($"Identity mismatch for '{shape}' at '{identity}'.");
-                var item = new RelationQueryObservationOccurrence(new(binding.Value), binding, shape, identity);
+                var item = new RelationQueryObservationOccurrence(new((++occurrenceOrdinal).ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                    binding, shape, identity);
                 foreach (var input in inputs)
-                    fields.Add(new(input.Input.Id, item.Id, RelationQueryFieldEvidenceState.Value,
-                        admitted.GetProperty(input.Input.Field.Path.Segments[0].Segment!)));
+                {
+                    if (!admitted.TryGetField(input.Input.Field.Path, out var fieldValue))
+                        throw new InvalidOperationException($"Root '{key}' lacks required field '{input.Input.Field.Path}'.");
+                    fields.Add(new(input.Input.Id, item.Id, RelationQueryFieldEvidenceState.Value, fieldValue));
+                }
                 foreach (var edge in edges[binding])
                 {
-                    var reference = admitted.GetProperty(edge.Definition.SourceReference.Segments[0].Segment!).String ?? throw new InvalidOperationException("Missing reference identity.");
+                    admitted.TryGetField(edge.Definition.SourceReference, out var referenceValue);
+                    var reference = referenceValue.String!;
                     if (!related.TryGetValue(edge.ResultShape, out var extent))
-                        throw new InvalidOperationException($"Missing extent '{edge.ResultShape}'.");
+                        throw new InvalidOperationException($"Missing extent '{edge.ResultShape}' for root '{key}', relationship '{edge.Definition.Id}'.");
                     if (!extent.TryGetValue(reference, out var target))
                     {
                         gaps.Add(new(key, edge.Definition.Id, reference));

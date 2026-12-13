@@ -121,15 +121,53 @@ public sealed class SchemaMappingDocument
     public FieldName TargetIdentity => domainKey;
 
     /// <summary>Compiles the derived pullback with the pinned schema and relationship snapshots.</summary>
+    /// <remarks>The single source must project its declared identity unchanged into the target identity.
+    /// Every path must consist of required, single-valued forward hops and direct field reads.</remarks>
     /// <returns>The full-demand reference plan.</returns>
     /// <exception cref="InvalidOperationException">The pullback failed semantic compilation.</exception>
     public CompiledRelationQueryPlan Compile()
     {
         var source = ShapeGraphDocument.FromGraph(Codomain.Graph);
-        var result = RelationQueryStaticCompiler.Compile(new(Pullback().CreateDocument(),
+        var pullback = Pullback();
+        ValidatePullback(pullback.Definition);
+        var result = RelationQueryStaticCompiler.Compile(new(pullback.CreateDocument(),
             Domain.Graph.Id == Codomain.Graph.Id ? [source] : [source, ShapeGraphDocument.FromGraph(Domain.Graph)],
             RelationshipCatalogDocument.FromCatalog(Relationships)));
         return result.Plan ?? throw new InvalidOperationException(string.Join(", ", result.Diagnostics));
+    }
+
+    // Check the emitted program as well as the mapping. Other relation programs may legitimately
+    // have several sources, optional hops or computed keys that this migration profile cannot admit.
+    internal void ValidatePullback(RelationDefinition relation)
+    {
+        var nodes = relation.Body.Nodes;
+        if (nodes.OfType<SourceQueryNode>().ToArray() is not [var root]
+            || root.Binding != relation.RootBinding || root.Shape != Codomain.QualifiedId)
+            throw new InvalidOperationException($"Mapping '{Id}' requires exactly one source rooted at '{Codomain.QualifiedId}'.");
+
+        foreach (var hop in nodes.OfType<TraverseRelationshipQueryNode>())
+        {
+            var edge = Relationships.GetRelationship(hop.Relationship);
+            if (hop.Requirement != QueryInputRequirement.Required || hop.JoinKind != JoinKind.Left
+                || hop.Direction != RelationshipTraversalDirection.Forward
+                || !edge.SourceReference.TryGetDirectFieldName(out var reference))
+                throw new InvalidOperationException($"Relationship '{hop.Relationship}' requires a direct, required forward left traversal.");
+            var field = Codomain.Graph.GetShape(edge.SourceShape).GetField(reference);
+            if (edge.GetForwardCardinality(field) != RelationshipTraversalCardinality.AtMostOne)
+                throw new InvalidOperationException($"Relationship '{hop.Relationship}' requires a single-valued reference.");
+        }
+
+        var target = FieldPath.FromField(TargetIdentity.Value);
+        var source = FieldPath.FromField(SourceIdentity.Value);
+        if (nodes.FirstOrDefault(node => node.Id == relation.Output.Node) is not ProjectQueryNode projection
+            || relation.Output.Mode != RelationOutputMode.OnePerRoot || relation.Output.Shape != Domain.QualifiedId
+            || relation.Output.Key != Expr.Field(projection.ResultBinding, target)
+            || !projection.Assignments.Any(a => a.Target == target && a.Value == Expr.Field(root.Binding, source)))
+            throw new InvalidOperationException($"Mapping '{Id}' must preserve root identity '{source}' as output key '{target}'.");
+        foreach (var assignment in projection.Assignments)
+            if (!assignment.Target.TryGetDirectFieldName(out _) || assignment.Value is not FieldExpr field
+                || !field.Path.TryGetDirectFieldName(out _))
+                throw new InvalidOperationException($"Mapping '{Id}' requires direct field paths for '{assignment.Target}'.");
     }
 
     /// <summary>Fingerprints the canonical document, including its governing schema snapshots.</summary>
