@@ -71,15 +71,16 @@ public sealed partial class PostgresRepositoryConformanceTests
             // Simulate a stopped v1 installation with a published generation.
             await Execute($"""
                 drop table {schema}.cohesive_root_pending;
+                alter table {schema}.cohesive_root_generations drop column lookup_routes;
                 update {schema}.cohesive_root_schema set version=1
                 """);
             var next = Routes(true);
             var current = Bind(next);
             await current.InitializeAsync();
-            Assert.Equal(2, await Scalar($"select version from {schema}.cohesive_root_schema"));
+            Assert.Equal(3, await Scalar($"select version from {schema}.cohesive_root_schema"));
             Assert.NotNull(await old.GetAsync("a"));
             await Assert.ThrowsAsync<InvalidOperationException>(() => current.GetAsync("a"));
-            await Assert.ThrowsAsync<InvalidOperationException>(() => current.ApplyAsync(null, stop));
+            await Assert.ThrowsAsync<RootedViewRevisionChangedException>(() => current.ApplyAsync(null, stop));
 
             // Reject the second page after its document insert. Only the first checkpoint may survive.
             await Execute($"""
@@ -96,6 +97,9 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.Equal(1, await old.ApplyAsync(null, stop));
             Assert.Equal("Updated", Assert.Single((await old.GetAsync("a"))!.Stops).Label);
             Assert.Equal(1L, await Scalar($"select count(*) from {schema}.cohesive_root_pending"));
+            // A legacy receipt cannot be translated without the original change images.
+            // Force the unlocked repair path to pick up the already-scanned root.
+            await Execute($"update {schema}.cohesive_root_pending set route='legacy-owner'");
             await Assert.ThrowsAsync<InvalidOperationException>(() => old.BackfillAsync());
             await sql.CloseAsync();
             await sql.OpenAsync();
@@ -251,7 +255,7 @@ public sealed partial class PostgresRepositoryConformanceTests
         await using var setup = new NpgsqlCommand($"""
             create schema {schema};
             create table {schema}.loads(id text collate "C" primary key);
-            insert into {schema}.loads values ('a'),('b');
+            insert into {schema}.loads values ('a'),('b'),('unrelated');
             """, sql);
         await setup.ExecuteNonQueryAsync(ct);
         try
@@ -265,13 +269,15 @@ public sealed partial class PostgresRepositoryConformanceTests
             await live.BackfillAsync(ct);
 
             // The candidate groups stops by Code instead of LoadId. Write both old lookup
-            // keys during the scan, then replace one receipt during the fallback pass.
+            // keys during the scan, then replace a receipt during optimistic replay.
             var logged = false;
             var replaced = false;
             Task<long>? queued = null;
             var writerPid = sql.ProcessID;
             var changed = new RootedPageSources().Bind<Stop>(async (keys, token) =>
             {
+                if (logged && keys.Contains("unrelated"))
+                    Assert.False(replaced, "The final drain must not rescan unrelated roots.");
                 var captured = stops.Where(s => keys.Contains(s.Code)).ToArray();
                 if (!logged && keys.Contains("b"))
                 {
@@ -293,10 +299,19 @@ public sealed partial class PostgresRepositoryConformanceTests
                     queued = live.ApplyAsync(null, stops[0], token);
                     await using var blockers = new NpgsqlCommand("select cardinality(pg_blocking_pids($1))", worker);
                     blockers.Parameters.AddWithValue(writerPid);
-                    while (await blockers.ExecuteScalarAsync(token) is 0)
+                    using var poll = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    poll.CancelAfter(TimeSpan.FromSeconds(2));
+                    try
                     {
-                        Assert.False(queued.IsCompleted);
-                        await Task.Delay(10, token);
+                        while (await blockers.ExecuteScalarAsync(poll.Token) is 0)
+                        {
+                            Assert.False(queued.IsCompleted, "Writer completed before publication released the gate.");
+                            await Task.Delay(10, poll.Token);
+                        }
+                    }
+                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                    {
+                        Assert.Fail("Writer did not wait on the publication gate within two seconds.");
                     }
                 }
                 return captured;
@@ -306,12 +321,61 @@ public sealed partial class PostgresRepositoryConformanceTests
             await candidate.BackfillAsync(ct);
             Assert.NotNull(queued);
             // The old writer must retry against the new revision after cutover.
-            var stale = await Assert.ThrowsAsync<InvalidOperationException>(() => queued);
-            Assert.Contains("published revision", stale.Message);
+            var stale = await Assert.ThrowsAsync<RootedViewRevisionChangedException>(() => queued);
+            Assert.Equal(live.Revision, stale.RequestedRevision);
+            Assert.Equal(candidate.Revision, stale.PublishedRevision);
+            Assert.Equal("routes", stale.ViewName);
             Assert.Equal(1, await candidate.ApplyAsync(null, stops[0], ct));
             await Assert.ThrowsAsync<InvalidOperationException>(() => live.GetAsync("b", ct));
             Assert.Equal("Updated", Assert.Single((await candidate.GetAsync("a", ct))!.Stops).Label);
             Assert.Null(await candidate.PendingBackfillAsync(ct));
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"drop schema {schema} cascade", sql);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresFact]
+    public async Task RootedViewReusesConfiguredOperatorDataSource()
+    {
+        var schema = "configured_" + Guid.NewGuid().ToString("N");
+        var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable));
+        var password = options.Password;
+        options.Password = null;
+        options.Enlist = false;
+        options.MaxPoolSize = 2;
+        var builder = new NpgsqlDataSourceBuilder(options.ConnectionString);
+        var initialized = new HashSet<int>();
+        builder.UsePasswordProvider(_ => throw new InvalidOperationException("Async credentials required."),
+            (_, _) => ValueTask.FromResult(password!));
+        builder.UsePhysicalConnectionInitializer(_ => throw new InvalidOperationException("Async initialization required."),
+            connection =>
+            {
+                initialized.Add(connection.ProcessID);
+                return Task.CompletedTask;
+            });
+        await using var database = builder.Build();
+        await using var sql = await database.OpenConnectionAsync();
+        await using var setup = new NpgsqlCommand($"""
+            create schema {schema};
+            create table {schema}.loads(id text collate "C" primary key);
+            insert into {schema}.loads values ('a');
+            """, sql);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var sources = new RootedPageSources().Bind<Stop>((_, _) => Task.FromResult<Stop[]>([]));
+            var view = new PostgresRootedView<Load, Route>(sql, "configured", Routes(false), sources,
+                "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), schema,
+                operatorDataSource: database);
+            await view.InitializeAsync();
+            await view.BackfillAsync();
+            Assert.False(await view.AbortBackfillAsync(Guid.NewGuid()));
+            await view.BackfillAsync();
+            Assert.NotNull(await view.GetAsync("a"));
+            Assert.Equal(2, initialized.Count);
         }
         finally
         {

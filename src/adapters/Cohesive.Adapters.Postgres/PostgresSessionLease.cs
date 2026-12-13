@@ -39,7 +39,7 @@ public sealed class PostgresSessionLease : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
         var options = new NpgsqlConnectionStringBuilder(template.ConnectionString)
             { Pooling = false, Multiplexing = false, Enlist = false };
-        var connection = template.CloneWith(options.ConnectionString);
+        var connection = await template.CloneWithAsync(options.ConnectionString, cancellationToken).ConfigureAwait(false);
         try
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);

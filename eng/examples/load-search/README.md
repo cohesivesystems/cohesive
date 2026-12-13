@@ -3,7 +3,7 @@
 Run `eng/examples/load-search/run.sh` with .NET 10 and Docker Compose. It creates disposable PostgreSQL and MongoDB services on loopback, runs [the checks](Program.cs) and removes the services. [LoadSearch.cs](LoadSearch.cs) contains the entire application binding and typed relation.
 
 ```csharp
-var view = LoadSearch.Bind(sql, facilities);
+var view = LoadSearch.Bind(sql, facilities, operatorDataSource: database);
 await view.InitializeAsync(ct);
 await view.BackfillAsync(ct);
 
@@ -29,19 +29,41 @@ Use a dedicated open PostgreSQL session per worker, including separate connectio
 | Rebuilding or interrupted | Serves the published plan | Updates the published plan and records pending lookups for the build |
 | Published and idle | Returns the document, or null for a missing or filtered root | Refreshes affected roots, including zero for an unrelated change |
 
+### Retrying a change across publication
+
+If a writer waited behind cutover, `RootedViewRevisionChangedException` identifies the view, the attempted revision and the revision now published. The rejected call wrote nothing. Keep the delivery unacknowledged, select the binding whose `Revision` matches `PublishedRevision`, and retry both original images in order. If the application lacks that binding, pause the consumer until it is deployed. Repeating the call on the stale binding cannot succeed.
+
+```csharp
+try
+{
+    await view.ApplyAsync(oldStop, newStop, ct);
+}
+catch (RootedViewRevisionChangedException change)
+{
+    // bindings is the application's registry of deployed plans for this view.
+    view = bindings[change.PublishedRevision];
+    await view.ApplyAsync(oldStop, newStop, ct);
+}
+// Only acknowledge after successful delivery.
+```
+
 ### Throughput and replay
 
 Deliver committed changes through the currently published plan. **One live change runs at a time per view.** The write lock covers provider reads, every affected page, and the pending keys for the build. This keeps the entire change atomic. A slow provider or high fan-out delays the next change, build registration, cutover and abort. With a mean lock hold of 200 ms, for example, the upper bound is about five changes per second for that view. This example assumes continuous demand and zero overhead between changes. Smaller pages bound memory but do not shorten the transaction to one page. Use provider timeouts and measure change latency at realistic fan-out.
 
-Private scans and optimistic replay read providers outside the write lock. The PostgreSQL view binding rejects ambiguous replay routes before any database work. The scan commits each page with its cursor. Each replay round captures the highest pending receipt and handles only receipts through that point. All incompatible lookup paths in that round share one paginated rescan. Root changes still replay individually so a deleted root cannot survive a scan of current data. A new change to a key being replayed gets a new receipt and stays pending for the next round.
+Private scans and optimistic replay read providers outside the write lock. The PostgreSQL view binding rejects ambiguous replay routes before any database work. The scan commits each page with its cursor. Each replay round captures the highest pending receipt and handles only receipts through that point. At registration the candidate records its lookup fields by source shape. For example, when ownership changes from LoadId to Code, the live writer uses LoadId for live reads and records both Code values for candidate replay. Both images must support the new lookup. Removed shapes need no invalidation. Untranslatable legacy receipts share one paginated rescan outside the gate. Root changes still replay individually so a deleted root cannot survive a scan of current data. A new change to a key being replayed gets a new receipt and stays pending for the next round.
 
-Publication checks the queue under the same write lock as change delivery. After `maxReplayRounds` optimistic rounds (default 8), the publisher keeps the lock and processes the remaining receipts in the publication transaction. This lets a busy view finish without waiting for a quiet interval. Writers queue during this final pass. The pause depends on provider latency, remaining fan-out and cleanup cost. An incompatible route can require a full rescan under the lock. Provider callbacks must never wait on an update to this same view. A failed final pass rolls back its acknowledgements and document changes, leaving the previous generation available and the build resumable.
+Publication checks the queue under the same write lock as change delivery. After `maxReplayRounds` optimistic rounds (default 8), the publisher keeps the lock and processes the remaining receipts in the publication transaction. This lets a busy view finish without waiting for a quiet interval. Writers queue during this final pass. The pause depends on provider latency, remaining fan-out and cleanup cost. The final drain only processes targeted keys. If an outdated writer supplies an unknown route after optimistic replay, publication rolls back. Stop the outdated writer and resume the build. Provider callbacks must never wait on an update to this same view. A failed final pass rolls back its acknowledgements and document changes, leaving the previous generation available and the build resumable.
 
 A successful cutover covers changes committed through this adapter before publication. Retry an unacknowledged change against the current plan if cutover won the race. The caller still owns feed delivery, ordering and acknowledgements. There is no cross-store snapshot or automatic CDC. Keep sources settled during initial load and for inputs only available to the new plan, or retain those events for delivery after publication. Budget for two generations, pending keys, and possible replay lag under sustained writes.
 
 ### Recovering an interrupted build
 
-A nonblocking PostgreSQL session lease permits one scanner per view. Backfill and abort each open one extra non-pooled PostgreSQL session cloned from the supplied connection settings. That session holds the lease and performs the protected root reads and writes. Closing it releases the lock even when an active reader prevents an unlock command. The caller retains its connection and pool. Account for the extra connection in server capacity. Use roles and settings that work on a fresh connection. Session-local settings and temporary tables on the supplied connection do not transfer. Source callbacks still use the resources bound by the application. A restart with the same revision resumes scan and replay. An idle build from another deployment can be inspected through the live binding. To deliberately discard that build, pass its observed generation ID.
+A nonblocking PostgreSQL session lease permits one scanner per view. Backfill and abort each need a separate session for the lease and protected root operations. Pass the configured `NpgsqlDataSource` as `operatorDataSource` for connection reuse, password providers, TLS settings, type mappings and physical connection initializers. Use the same database and role with session affinity, no ambient transaction, and sufficient spare pool capacity. An operator using the same pool as the live connection needs at least two slots. For stronger pool isolation use a separate identically configured operator pool.
+
+Without a data source, the adapter uses `CloneWithAsync` to open a new unpooled connection per operation. This fallback does not reproduce all data source settings. Temporary tables and caller session state do not transfer. Source callbacks still use the resources bound by the application.
+
+A restart with the same revision resumes scan and replay. An idle build from another deployment can be inspected through the live binding. To deliberately discard that build, pass its observed generation ID.
 
 ```csharp
 var pending = await view.PendingBackfillAsync(ct);
@@ -54,7 +76,7 @@ Abort refuses an active worker. A stale ID returns false. Deletion cascades to t
 
 ## Storage and bounds
 
-The target tables default to the root table's schema. Set `storageSchema` to select another existing schema. Initialize the adapter before use. Stop v1 workers before upgrading. Initialization migrates v1 to v2 under a transaction lock, preserving published rows and cursors. Unknown versions fail. For the unversioned draft from 1d39dece, use a fresh storage schema and backfill before switching readers. The old assembly-qualified keys cannot reliably identify traversal inputs. Initialization never drops or silently adopts those tables.
+The target tables default to the root table's schema. Set `storageSchema` to select another existing schema. Initialize the adapter before use. Stop v1 and v2 workers before upgrading. Initialization migrates either version to v3 under a transaction lock, preserving published rows and cursors. Unknown versions fail. For the unversioned draft from 1d39dece, use a fresh storage schema and backfill before switching readers. The old assembly-qualified keys cannot reliably identify traversal inputs. Initialization never drops or silently adopts those tables.
 
 `RootedPageLimits` separates root page size, rows per source, dependency pairs and interpreter execution rows. `ConcurrentReads` defaults to 1 for shared connections. Raise it for independent readers with their own connections. The runtime batches ready traversals, awaits their reads and admits results in deterministic order. Readers must reject incomplete responses. This example requests one extra row for overflow detection. Row bounds do not cap encoded bytes.
 

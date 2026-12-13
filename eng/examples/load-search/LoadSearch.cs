@@ -8,7 +8,7 @@ using Npgsql;
 public static class LoadSearch
 {
     public static PostgresRootedView<Load, Route> Bind(NpgsqlConnection sql, IMongoCollection<Facility> facilities,
-        string name = "load-search", int pageSize = 2)
+        string name = "load-search", int pageSize = 2, NpgsqlDataSource? operatorDataSource = null)
     {
         const int limit = 100;
         var sources = new RootedPageSources()
@@ -31,7 +31,8 @@ public static class LoadSearch
             });
 
         return new(sql, name, Routes(), sources, "loads", "id", row => new Load(row.GetString(row.GetOrdinal("id"))),
-            document => document.Id, new(Roots: pageSize, SourceRows: limit, Dependencies: 300));
+            document => document.Id, new(Roots: pageSize, SourceRows: limit, Dependencies: 300),
+            operatorDataSource: operatorDataSource);
     }
 
     static RootedRelation<Route> Routes()

@@ -65,6 +65,17 @@ public sealed partial class RootedRelation<TResult>
     /// fields as page admission. Supply both images for moves, only the surviving image for inserts or deletes.</summary>
     public string[] ChangeKeys<T>(T? before, T? after) where T : class
     {
+        if (!sourceTypes.TryGetValue(typeof(T), out var shape))
+            throw new ArgumentException($"Unknown source type {typeof(T)}.");
+        var edge = Plan.InputContract.Traversals.SingleOrDefault(t => t.ResultShape == shape);
+        return LookupKeys(before, after, edge?.Input.Direction == RelationshipTraversalDirection.Inverse
+            ? edge.Definition.SourceReference : null);
+    }
+
+    /// <summary>Resolve a rebuilding revision's lookup on the same source shape. A null owner
+    /// path selects observation identity. An inverse edge selects the owner from both images.</summary>
+    public string[] LookupKeys<T>(T? before, T? after, FieldPath? ownerPath) where T : class
+    {
         if (before is null && after is null)
             throw new ArgumentException("At least one change image is required.");
         if (!sourceTypes.TryGetValue(typeof(T), out var shape))
@@ -72,7 +83,7 @@ public sealed partial class RootedRelation<TResult>
         var root = shape == Plan.InputContract.Sources.Single().Shape;
         var admission = changeAdmission.Value;
         return new[] { before, after }.OfType<T>()
-            .Select(row => admission.ChangeKey(shape, root, row)).Distinct(StringComparer.Ordinal).ToArray();
+            .Select(row => admission.ChangeKey(shape, root, row, ownerPath)).Distinct(StringComparer.Ordinal).ToArray();
     }
 
     /// <summary>Hydrates one caller-selected page using the compiled relationships, then evaluates the original relation.

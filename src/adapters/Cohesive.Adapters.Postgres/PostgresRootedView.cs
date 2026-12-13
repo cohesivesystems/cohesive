@@ -3,12 +3,26 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using Cohesive.Relations.IR;
+using Cohesive.Model;
 using Cohesive.Adapters.Sql;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Compilation;
 using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
+
+/// <summary>A delivery targeted a different plan. Rebind to PublishedRevision and retry the same
+/// change images before acknowledging. The rejected call wrote nothing.</summary>
+public sealed class RootedViewRevisionChangedException(string viewName, string requestedRevision, string publishedRevision)
+    : InvalidOperationException($"View '{viewName}' changed revision. Rebind to '{publishedRevision}' and retry the change.")
+{
+    /// <summary>Logical view name.</summary>
+    public string ViewName { get; } = viewName;
+    /// <summary>Revision on the rejected binding.</summary>
+    public string RequestedRevision { get; } = requestedRevision;
+    /// <summary>Revision observed after acquiring the write gate.</summary>
+    public string PublishedRevision { get; } = publishedRevision;
+}
 
 /// <summary>PostgreSQL document index for one rooted relation over a table with a unique nonempty text key.
 /// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
@@ -27,6 +41,9 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     readonly long writeLock;
     readonly string view;
     readonly string revision;
+    /// <summary>Compiled fingerprint used to select a binding after cutover.</summary>
+    public string Revision => revision;
+    readonly NpgsqlDataSource? operatorDataSource;
     readonly string store;
     readonly string table;
     readonly string key;
@@ -35,11 +52,13 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     readonly RootedPageLimits limits;
 
     /// <summary>Bind the root table and document key. The view name identifies the partition and binding revision.
-    /// The compiled plan fingerprint additionally separates changes to relation semantics.</summary>
+    /// The compiled plan fingerprint additionally separates changes to relation semantics.
+    /// Pass operatorDataSource for configured authentication, plugins, connection initialization and pooling.
+    /// Use the same database and role with session affinity and capacity for a separate lease.</summary>
     public PostgresRootedView(NpgsqlConnection sql, string name, RootedRelation<TDocument> relation,
         RootedPageSources sources, string rootTable, string rootKey, Func<NpgsqlDataReader, TRoot> read,
         Func<TDocument, string> documentId, RootedPageLimits limits, string schema = "public", string? storageSchema = null,
-        int maxReplayRounds = 8)
+        int maxReplayRounds = 8, NpgsqlDataSource? operatorDataSource = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentNullException.ThrowIfNull(limits);
@@ -51,6 +70,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         this.documentId = documentId ?? throw new ArgumentNullException(nameof(documentId));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReplayRounds);
         this.maxReplayRounds = maxReplayRounds;
+        this.operatorDataSource = operatorDataSource;
         pageSize = limits.Roots;
         this.limits = limits;
         store = Quote(storageSchema ?? schema);
@@ -58,7 +78,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         key = Quote(rootKey);
         routes = CompileRoutes(relation.Plan.InputContract.Traversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
-            limits, schema, storageSchema, maxReplayRounds);
+            limits, schema, storageSchema, maxReplayRounds, operatorDataSource);
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
         view = name;
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
@@ -115,10 +135,22 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
                 """);
             await upgrade.ExecuteNonQueryAsync(ct);
         }
-        else if (version is not 2)
+        if (version is null or 1 or 2)
+        {
+            await using var upgrade = Command($"""
+                alter table {store}.cohesive_root_generations add column lookup_routes jsonb;
+                update {store}.cohesive_root_schema set version=3;
+                """);
+            await upgrade.ExecuteNonQueryAsync(ct);
+        }
+        else if (version is not 3)
             throw new InvalidOperationException($"Unsupported rooted view schema version {version}.");
         await transaction.CommitAsync(ct);
     }
+
+    Task<PostgresSessionLease> AcquireOperator(CancellationToken ct) => operatorDataSource is null
+        ? PostgresSessionLease.AcquireIsolatedAsync(sql, buildLock, ct)
+        : PostgresSessionLease.AcquireAsync(operatorDataSource, buildLock, ct);
 
     /// <summary>Return the unfinished generation identity for this view, including another revision.</summary>
     public async Task<Guid?> PendingBackfillAsync(CancellationToken ct = default)
@@ -131,7 +163,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// Throws if a worker holds the view lease. The published generation is never removed.</summary>
     public async Task<bool> AbortBackfillAsync(Guid generation, CancellationToken ct = default)
     {
-        await using var lease = await PostgresSessionLease.AcquireIsolatedAsync(sql, buildLock, ct);
+        await using var lease = await AcquireOperator(ct);
         return await onSession(lease.Connection).Discard(generation, ct);
     }
 
@@ -161,7 +193,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// After the configured optimistic rounds, remaining work runs under the write lock.</summary>
     public async Task<long> BackfillAsync(CancellationToken ct = default)
     {
-        await using var lease = await PostgresSessionLease.AcquireIsolatedAsync(sql, buildLock, ct);
+        await using var lease = await AcquireOperator(ct);
         return await onSession(lease.Connection).Build(ct);
     }
 
@@ -182,11 +214,15 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     {
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await Gate(ct);
+        // Register the candidate's lookup paths before scanning. A writer can then use both
+        // source images to invalidate the new owner keys even when its own plan uses other keys.
+        var lookupRoutes = routes.Values.ToDictionary(ShapeKey, LookupRoute.From);
         await using var begin = Command($"""
-            insert into {store}.cohesive_root_generations as g values ($1,$2,$3,'')
-            on conflict (name, (last_root is null)) do update set name=g.name
+            insert into {store}.cohesive_root_generations as g (id,name,revision,last_root,lookup_routes)
+            values ($1,$2,$3,'',$4::jsonb)
+            on conflict (name, (last_root is null)) do update set lookup_routes=excluded.lookup_routes
             where g.revision=excluded.revision returning id,last_root
-            """, Guid.NewGuid(), view, revision);
+            """, Guid.NewGuid(), view, revision, JsonSerializer.Serialize(lookupRoutes));
         (Guid, string) build;
         await using (var reader = await begin.ExecuteReaderAsync(ct))
         {
@@ -238,6 +274,17 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     // Input IDs belong to a plan. Carry the logical lookup across revisions and resolve the
     // new plan's input ID at replay. No CLR names or change payloads enter the store.
+    // Preserve typed path segments, including field names containing the path separator.
+    sealed record LookupRoute(string Id, FieldPath? Owner)
+    {
+        internal static LookupRoute From(RelationQueryTraversalInputContract edge) =>
+            new(Route(edge), edge.Input.Direction == RelationshipTraversalDirection.Inverse
+                ? edge.Definition.SourceReference : null);
+    }
+
+    static string ShapeKey(RelationQueryTraversalInputContract edge) =>
+        JsonSerializer.Serialize(new[] { edge.ResultShape.GraphId.Value, edge.ResultShape.ShapeId.Value });
+
     static string Route(RelationQueryTraversalInputContract edge) =>
         JsonSerializer.Serialize(new[] { edge.ResultShape.GraphId.Value, edge.ResultShape.ShapeId.Value,
             edge.Input.Direction == RelationshipTraversalDirection.Inverse ? edge.Definition.SourceReference.ToString() : null });
@@ -245,6 +292,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// <summary>Atomically refresh the published view and record lookup invalidations for any private build.
     /// Deliver changes through the published revision after source commit. Retry failures before acknowledging.
     /// One change per view can run at a time, including provider reads and all affected pages.</summary>
+    /// <exception cref="RootedViewRevisionChangedException">The published revision changed.
+    /// Rebind to the indicated revision and retry the unacknowledged delivery.</exception>
     public async Task<long> ApplyAsync<T>(T? before, T? after, CancellationToken ct = default) where T : class
     {
         var keys = relation.ChangeKeys(before, after);
@@ -257,17 +306,47 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await Gate(ct);
         await using var current = Command($"""
-            select id from {store}.cohesive_root_generations where name=$1 and revision=$2 and last_root is null
-            """, view, revision);
-        if (await current.ExecuteScalarAsync(ct) is not Guid generation)
-            throw new InvalidOperationException("Apply changes through the currently published revision.");
-        await using var log = Command($"""
-            insert into {store}.cohesive_root_pending(scope, route, lookup)
-            select id, $2, k from {store}.cohesive_root_generations cross join unnest($3::text[]) keys(k)
-            where name=$1 and last_root is not null
-            on conflict(scope, route, lookup) do update set receipt=default
-            """, view, edge == null ? "" : Route(edge), keys);
-        await log.ExecuteNonQueryAsync(ct);
+            select live.id, live.revision, build.id, build.lookup_routes is not null,
+                   build.lookup_routes ->> $2::text
+            from {store}.cohesive_root_generations live
+            left join {store}.cohesive_root_generations build on build.name=live.name and build.last_root is not null
+            where live.name=$1 and live.last_root is null
+            """, view, edge is null ? "" : ShapeKey(edge));
+        Guid generation;
+        Guid? building;
+        LookupRoute? candidateRoute;
+        await using (var reader = await current.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct))
+                throw new InvalidOperationException("Complete the initial backfill before applying changes.");
+            var published = reader.GetString(1);
+            if (published != revision)
+                throw new RootedViewRevisionChangedException(view, revision, published);
+            generation = reader.GetGuid(0);
+            building = reader.IsDBNull(2) ? null : reader.GetGuid(2);
+            // A resumed v2 build has no metadata until its first v3 registration. Retain
+            // the old invalidation so optimistic replay can repair it outside the gate.
+            if (edge == null)
+                candidateRoute = new("", null);
+            else if (!reader.GetBoolean(3))
+                candidateRoute = LookupRoute.From(edge);
+            else
+                candidateRoute = reader.IsDBNull(4) ? null
+                    : JsonSerializer.Deserialize<LookupRoute>(reader.GetString(4))
+                        ?? throw new InvalidOperationException("Invalid build lookup metadata.");
+        }
+        if (building is Guid target && candidateRoute != null)
+        {
+            var pendingKeys = edge != null && candidateRoute != LookupRoute.From(edge)
+                ? relation.LookupKeys(before, after, candidateRoute.Owner)
+                : keys;
+            await using var log = Command($"""
+                insert into {store}.cohesive_root_pending(scope, route, lookup)
+                select $1, $2, k from unnest($3::text[]) keys(k)
+                on conflict(scope, route, lookup) do update set receipt=default
+                """, target, candidateRoute.Id, pendingKeys);
+            await log.ExecuteNonQueryAsync(ct);
+        }
         long count;
         if (edge is null)
         {
@@ -296,7 +375,9 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         await using var check = Command($"select 1 {unmatched} limit 1", generation, through, known);
         if (await check.ExecuteScalarAsync(ct) != null)
         {
-            await Refresh(generation, "", null, [], mode, ct);
+            if (mode == WriteMode.Atomic)
+                throw new InvalidOperationException("An incompatible legacy writer is still active. Stop it and resume backfill.");
+            await Refresh(generation, "", null, [], WriteMode.Replay, ct);
             await using var clear = Command($"delete {unmatched}", generation, through, known);
             await clear.ExecuteNonQueryAsync(ct);
         }
