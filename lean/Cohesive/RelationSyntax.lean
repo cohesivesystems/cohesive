@@ -1,6 +1,6 @@
 import Cohesive.ExpressionSyntax
 import Cohesive.Datalog
-import Cohesive.Enrichment
+import Cohesive.MultiEnrichment
 
 namespace Cohesive.RelationSyntax
 open Lean Elab Term Meta
@@ -10,40 +10,48 @@ declare_syntax_cat projectionFields
 scoped syntax "{" (ident ":=" cohesiveExpr),* "}" : projectionFields
 scoped syntax projectionFields : cohesiveExpr
 scoped syntax "collect" projectionFields : cohesiveExpr
+scoped syntax "collect" "from" ident "on" cohesiveExpr "select" projectionFields : cohesiveExpr
 
 -- Report a misplaced label before it prevents inference of the input bindings.
 -- For an inferred intermediate shape, the name instead determines the output.
 scoped elab "projectField% " id:ident "(" v:term ")" "(" tail:term ")" : term <= expected => do
   let key := id.getId.toString
   let ty ← whnf (← instantiateMVars expected)
-  if ty.isAppOfArity ``Project 3 then
+  if ty.isAppOfArity ``Projection 2 then
     let shape ← whnf ty.appArg!
     if shape.isAppOfArity ``Shape.field 3 then
       if let .lit (.strVal name) ← whnf shape.getAppArgs[0]! then
         unless name == key do throwErrorAt id "expected projection '{name}', got '{key}'"
     if shape.isAppOf ``Shape.nil then throwErrorAt id "unexpected projection '{key}'"
-  elabTermEnsuringType (← `(Project.cons (name := $(quote key)) $v $tail)) expected
+  elabTermEnsuringType (← `(Projection.cons (name := $(quote key)) $v $tail)) expected
 
-private partial def projectFields (left : String) (right : Option String)
-    (fields : TSyntax `projectionFields) (collected : Option String := none) : MacroM Term := do
+private def buildFields (fields : TSyntax `projectionFields)
+    (lower : Ident → TSyntax `cohesiveExpr → MacroM Term) : MacroM Term := do
   let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := fields
     | Macro.throwUnsupported
-  let mut result ← `(Project.nil)
+  let mut result ← `(Projection.nil)
   let mut seen : List String := []
   for (name, value) in (names.zip values).reverse do
     let key := name.getId.toString
     if seen.contains key then Macro.throwErrorAt name s!"duplicate projection '{key}'"
     seen := key :: seen
-    let v ← match (⟨value⟩ : TSyntax `cohesiveExpr) with
-      | `(cohesiveExpr| collect $_:projectionFields) =>
-        if collected != some key then
-          Macro.throwErrorAt name "collect requires a top-level field in an expect many enrichment"
-        `(Expr.right Path.here)
-      | `(cohesiveExpr| $nested:projectionFields) =>
-        `(Project.record $(← projectFields left right nested))
-      | _ => ExpressionSyntax.lower left right ⟨value⟩
+    let v ← lower ⟨name⟩ ⟨value⟩
     result ← `(projectField% $(⟨name⟩) ($v) ($result))
   return result
+
+private partial def projectValue (left : String) (right : Option String)
+    (value : TSyntax `cohesiveExpr) : MacroM Term := do
+  match value with
+  | `(cohesiveExpr| $nested:projectionFields) =>
+    `(Project.record $(← buildFields nested (fun _ => projectValue left right)))
+  | `(cohesiveExpr| collect $_:projectionFields)
+  | `(cohesiveExpr| collect from $_:ident on $_:cohesiveExpr select $_:projectionFields) =>
+    Macro.throwErrorAt value "collect requires a top-level enrichment field"
+  | _ => ExpressionSyntax.lower left right value
+
+private def projectFields (left : String) (right : Option String)
+    (fields : TSyntax `projectionFields) : MacroM Term :=
+  buildFields fields (fun _ => projectValue left right)
 
 /-- A single-input projection with a named source binding. -/
 scoped macro "mapping" fs:projectionFields : term =>
@@ -87,8 +95,21 @@ scoped macro "enrichment" "{" "on" pred:cohesiveExpr "expect" "many"
     | Macro.throwErrorAt fs "expected a collected field"
   let p ← ExpressionSyntax.lower "source" (some "lookup") pred
   let item ← projectFields "source" (some "lookup") fields
-  let output ← projectFields "source" none fs (some name.getId.toString)
+  let output ← buildFields fs fun key value =>
+    if key.getId == name.getId then `(Expr.right Path.here)
+    else projectValue "source" none value
   `(CollectionEnrichment.mk _ (path% $name) $p $item $output rfl)
+
+/-- Each named relation supplies its own lookup binding. No cross product
+or dependency on the order of the collected fields is introduced. -/
+scoped macro "enrichment" "{" "select" fs:projectionFields "}" : term =>
+  buildFields fs fun _ value => do
+    match value with
+    | `(cohesiveExpr| collect from $rel:ident on $pred:cohesiveExpr select $items:projectionFields) =>
+      let p ← ExpressionSyntax.lower "source" (some "lookup") pred
+      let item ← projectFields "source" (some "lookup") items
+      `(EnrichmentField.gather (path% $rel) $p $item)
+    | _ => `(EnrichmentField.value $(← projectValue "source" none value))
 
 declare_syntax_cat relationBody
 scoped syntax "scan" : relationBody

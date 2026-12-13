@@ -27,7 +27,7 @@ private theorem reach_step (g : List (Record Edge)) (known : Record Edge → Pro
     reachable.step g known (a, c, ()) ↔
     (a, c, ()) ∈ g ∨ ∃ b, known (a, b, ()) ∧ (b, c, ()) ∈ g := by
   simp [Datalog.step, reachable, edges, Query.evalWith, List.mem_flatMap,
-    List.mem_map, List.mem_filter, Project.eval, Expr.eval, Path.read, Scalar.equal]
+    List.mem_map, List.mem_filter, Expr.eval, Path.read, Scalar.equal]
 
   constructor
   · rintro (⟨_, h⟩ | ⟨xs, valid, _, b, ⟨_, hx⟩, ⟨_, hg⟩, rfl⟩)

@@ -5,29 +5,47 @@ namespace Cohesive
 /-- A total row transformation with no lookup binding. -/
 abbrev Mapping (source target : Shape) := Project source .nil target
 
+namespace Projection
+
+variable {F : Contract → Type}
+  (descend : ∀ {s k}, Path s k → F (.object s) → F k)
+
+/-- Retrieve the definition of a field, delegating nested object reads to its language. -/
+def atPath : Path s k → Projection F s → F k
+  | .here, .cons v _ => v
+  | .next p, .cons _ vs => atPath p vs
+  | .down p q, vs => descend q (atPath p vs)
+
+theorem read_build (eval : ∀ {k}, F k → Value k)
+    (law : ∀ {s k} (q : Path s k) (v : F (.object s)), eval (descend q v) = q.read (eval v))
+    (p : Path s k) (vs : Projection F s) :
+    p.read (vs.build eval) = eval (atPath descend p vs) := by
+  induction p with
+  | here => cases vs; rfl
+  | next p ih => cases vs; exact ih _
+  | down p q ih _ => simp only [Path.read, atPath, law, ih]
+
+end Projection
+
 namespace Project
 
 /-- Package a projection as a nested object expression. -/
 def record : Project l r s → Expr l r (.object s)
   | .nil => .lit ()
-  | .cons v vs => .cons v vs.record
+  | .cons v vs => .cons v (record vs)
 
 theorem record_eval (p : Project l r s) (x : Record l) (y : Record r) :
     p.record.eval x y = p.eval x y := by
-  induction p <;> simp_all only [record, Expr.eval, eval]
+  induction p <;> simp_all only [record, Expr.eval, eval_nil, eval_cons]
 
 /-- Resolve a projected field without materializing the intermediate row. -/
-def field : Path s k → Project l r s → Expr l r k
-  | .here, .cons v _ => v
-  | .next p, .cons _ vs => field p vs
-  | .down p q, vs => .get q (field p vs)
+def field (p : Path s k) (vs : Project l r s) : Expr l r k :=
+  Projection.atPath (fun q v => Expr.get q v) p vs
 
 theorem field_eval (p : Path s k) (vs : Project l r s) (x : Record l) (y : Record r) :
-    (field p vs).eval x y = p.read (vs.eval x y) := by
-  induction p with
-  | here => cases vs; rfl
-  | next p ih => cases vs; exact ih _
-  | down p q ih _ => simp only [field, Expr.eval, ih, Path.read]
+    (field p vs).eval x y = p.read (vs.eval x y) :=
+  (Projection.read_build (fun q v => Expr.get q v) (fun a => a.eval x y)
+    (fun _ _ => rfl) p vs).symm
 
 private theorem emptyPath (p : Path s k) (h : s = .nil) : False := by
   induction p with
@@ -46,7 +64,7 @@ theorem fuse_eval (p : Project l r s) (m : Mapping s t) (x : Record l) (y : Reco
   induction m with
   | nil => rfl
   | cons v vs ih =>
-    simp only [fuse, eval, ih, Prod.mk.injEq, and_true]
+    simp only [fuse, eval_cons, ih, Prod.mk.injEq, and_true]
     apply Expr.subst_eval
     · exact p.record_eval x y
     · exact fun q => field_eval q p x y

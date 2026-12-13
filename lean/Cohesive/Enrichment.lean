@@ -112,6 +112,16 @@ theorem fusion (m : Mapping t u) (xs : List (Record s)) (index : Nat := 0) :
 
 end Enrichment
 
+/-- Shared ordered collection semantics for a single lookup and catalog lookups. -/
+def Project.gather (p : Project s l item) (pred : Expr s l flag)
+    (rows : List (Record l)) (x : Record s) : List (Record item) :=
+  (pred.matchingRows rows x).map fun y => p.eval x y
+
+theorem Project.gather_sublist (p : Project s l item) (pred : Expr s l flag)
+    {xs ys : List (Record l)} (h : xs.Sublist ys) (x : Record s) :
+    (p.gather pred xs x).Sublist (p.gather pred ys x) :=
+  (h.filter (fun y => pred.eval x y)).map (fun y => p.eval x y)
+
 /-- An ordered zero-to-many lookup. The outer projection binds the source
 and one computed list. Its designated field must expose that list unchanged. -/
 structure CollectionEnrichment (source lookup target : Shape) where
@@ -128,7 +138,7 @@ variable (e : CollectionEnrichment s l t) (rows : List (Record l))
 
 /-- Project exactly the matches, without sorting or deduplication. -/
 def items (x : Record s) : List (Record e.item) :=
-  (e.predicate.matchingRows rows x).map fun y => e.project.eval x y
+  e.project.gather e.predicate rows x
 
 def apply (x : Record s) : Record t := e.assemble.eval x (e.items rows x, ())
 
@@ -150,22 +160,22 @@ theorem read_apply (x : Record s) :
 theorem match_cardinality (x : Record s) :
     (e.destination.read (e.apply rows x)).length =
       rows.countP (fun y => e.predicate.eval x y) := by
-  rw [read_apply, items, List.length_map, List.countP_eq_length_filter]
+  rw [read_apply, items, Project.gather, List.length_map, List.countP_eq_length_filter]
   rfl
 
 theorem match_order (x : Record s) (i : Nat) :
     (e.destination.read (e.apply rows x))[i]? =
       (e.predicate.matchingRows rows x)[i]?.map (fun y => e.project.eval x y) := by
-  rw [read_apply, items, List.getElem?_map]
+  rw [read_apply, items, Project.gather, List.getElem?_map]
 
 /-- Ordered chunks may be evaluated separately and concatenated in input order. -/
 theorem append (more : List (Record l)) (x : Record s) :
     e.items (rows ++ more) x = e.items rows x ++ e.items more x := by
-  simp only [items, Expr.matchingRows, List.filter_append, List.map_append]
+  simp only [items, Project.gather, Expr.matchingRows, List.filter_append, List.map_append]
 
 theorem sublist {xs ys : List (Record l)} (h : xs.Sublist ys) (x : Record s) :
     (e.items xs x).Sublist (e.items ys x) :=
-  (h.filter (fun y => e.predicate.eval x y)).map (fun y => e.project.eval x y)
+  e.project.gather_sublist e.predicate h x
 
 end CollectionEnrichment
 end Cohesive

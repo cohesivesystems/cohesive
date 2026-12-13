@@ -206,7 +206,7 @@ theorem single_winner {st w t} (h : Reach server st w t) :
         by_cases hk : (0 : Int) = k
         · subst k; exact .inl rfl
         · right
-          simp [launch, Process.run, allowed, entries, Query.eval, Query.evalWith, snapshot, Project.eval,
+          simp [launch, Process.run, allowed, entries, Query.eval, Query.evalWith, snapshot,
             Transition.decide, startRun, Expr.eval, Path.read, Scalar.equal, scheduled, hk]
       rcases cases' with ha | ha
       · right

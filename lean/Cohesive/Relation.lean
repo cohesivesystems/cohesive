@@ -2,14 +2,33 @@ import Cohesive.Core
 
 namespace Cohesive
 
-/-- A typed projection builds one result row from two bindings. -/
-inductive Project (l r : Shape) : Shape → Type where
-  | nil : Project l r .nil
-  | cons : Expr l r k → Project l r tail → Project l r (.field name k tail)
+/-- A shape-indexed row of field definitions. The field language determines
+whether each slot is an expression or a correlated collection. -/
+inductive Projection (field : Contract → Type) : Shape → Type where
+  | nil : Projection field .nil
+  | cons : field k → Projection field tail → Projection field (.field name k tail)
 
-def Project.eval (x : Record l) (y : Record r) : Project l r s → Record s
+def Projection.build (interpret : ∀ {k}, field k → Value k) :
+    Projection field s → Record s
   | .nil => ()
-  | .cons a rest => (a.eval x y, rest.eval x y)
+  | .cons a rest => (interpret a, rest.build interpret)
+
+/-- A typed projection builds one result row from two bindings. -/
+abbrev Project (l r : Shape) := Projection (Expr l r)
+
+namespace Project
+export Projection (nil cons)
+end Project
+
+def Project.eval (x : Record l) (y : Record r) (p : Project l r s) : Record s :=
+  p.build (fun a => a.eval x y)
+
+@[simp] theorem Project.eval_nil (x : Record l) (y : Record r) :
+    Project.eval x y .nil = () := rfl
+
+@[simp] theorem Project.eval_cons (x : Record l) (y : Record r) (a : Expr l r k)
+    (rest : Project l r s) :
+    Project.eval x y (.cons (name := n) a rest) = (a.eval x y, rest.eval x y) := rfl
 
 /-- Positive relational algebra over a snapshot, optionally with one recursive
 predicate in scope. A closed query cannot read recursive facts. -/

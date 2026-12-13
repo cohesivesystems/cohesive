@@ -124,4 +124,58 @@ example : CollectionEnrichment Driver Run Label := enrichment {
   select { DriverId := source.Id, CarrierName := "none" }
 }
 
+abbrev Permit := shape { Owner : integer, Zone : integer }
+abbrev PermitDto := shape { Zone : integer }
+abbrev Catalog := shape { Trips : collection Run, Permits : collection Permit }
+abbrev Profile := shape {
+  DriverId : integer, Zones : collection PermitDto, Runs : collection RunDto
+}
+
+-- The output field order deliberately differs from the catalog order.
+def profiles : MultiEnrichment Driver Catalog Profile := enrichment {
+  select {
+    DriverId := source.Id,
+    Zones := collect from Permits on source.Id == lookup.Owner
+      select { Zone := lookup.Zone },
+    Runs := collect from Trips on source.Id == lookup.DriverId
+      select { Code := lookup.Code, Carrier := source.CarrierId }
+  }
+}
+
+-- Specialize the general independence proof to trips with arbitrary permit snapshots.
+open scoped ExpressionSyntax in
+theorem trips_independent (trips : List (Record Run)) (a b : List (Record Permit))
+    (drivers : List (Record Driver)) :
+    let dst : Path Profile (collection RunDto) := path% Runs
+    (profiles.applyAll (trips, a, ()) drivers).map dst.read =
+      (profiles.applyAll (trips, b, ()) drivers).map dst.read := by
+  intro dst
+  exact profiles.batch_independent (dst := dst) (rel := (path% Trips : Path Catalog (collection Run)))
+    (trips, a, ()) rfl (trips, b, ()) rfl drivers
+
+private def permits : List (Record Permit) := [(7, 6, ()), (9, 3, ()), (7, 2, ())]
+private def adaProfile : Record Profile :=
+  (7, [(6, ()), (2, ())], [("Z", 10, ()), ("A", 10, ()), ("Z", 10, ())], ())
+
+-- Two permits and three trips remain independent. Repeated sources remain repeated.
+example : profiles.applyAll (runs, permits, ()) [ada, maxDriver, ada] =
+    [adaProfile, (9, [(3, ())], [], ()), adaProfile] := rfl
+
+example : profiles.apply (runs, [], ()) ada = (7, [], adaProfile.2.2.1, ()) := rfl
+example : profiles.apply ([], [], ()) ada = (7, [], [], ()) := rfl
+
+/-- error: unknown field 'Missing' -/
+#guard_msgs in
+example : MultiEnrichment Driver Catalog (shape { Zones : collection PermitDto }) :=
+  enrichment { select {
+    Zones := collect from Missing on true select { Zone := 0 }
+  } }
+
+/-- error: unknown field 'Zone' -/
+#guard_msgs in
+example : MultiEnrichment Driver Catalog (shape { Zones : collection PermitDto }) :=
+  enrichment { select {
+    Zones := collect from Trips on true select { Zone := lookup.Zone }
+  } }
+
 end Cohesive.Examples.Fleet

@@ -224,7 +224,7 @@ example : schedules.applyAll runs [(7, ()), (9, ())] =
   [(7, [("Z", ()), ("A", ()), ("Z", ())], ()), (9, [], ())] := rfl
 ```
 
-The [enrichment IR](Cohesive/Enrichment.lean) requires a proof that the
+The single-relation [enrichment IR](Cohesive/Enrichment.lean) requires a proof that the
 destination field exposes the projected list unchanged. The macro supplies
 that proof for one top-level `collect` field per enrichment. Other output
 fields can include nested objects and existing collections.
@@ -243,6 +243,64 @@ order when callers need reproducible results. JSON uses arrays and reports
 zero-based indices on element errors. Scalar SMT predicates cannot inspect
 collection contents, so the solver uses an empty list as a representative
 during replay. The activation/v1 importer remains limited to flat scalars.
+
+## Independent collections from multiple relations
+
+Use [MultiEnrichment](Cohesive/MultiEnrichment.lean) when each output collection
+has its own lookup relation. The catalog is an ordinary shape. Each collection
+field holds an ordered snapshot, such as the result of a typed query.
+
+```lean
+import Cohesive
+open Cohesive
+open scoped Cohesive.RelationSyntax
+
+abbrev Driver := shape { Id : integer }
+abbrev Trip := shape { DriverId : integer, Code : text }
+abbrev Permit := shape { Owner : integer, Zone : integer }
+abbrev Catalog := shape { Trips : collection Trip, Permits : collection Permit }
+abbrev TripDto := shape { Code : text }
+abbrev ZoneDto := shape { Zone : integer }
+abbrev Profile := shape {
+  Id : integer, Runs : collection TripDto, Zones : collection ZoneDto
+}
+
+def profiles : MultiEnrichment Driver Catalog Profile := enrichment {
+  select {
+    Id := source.Id,
+    Runs := collect from Trips on source.Id == lookup.DriverId
+      select { Code := lookup.Code },
+    Zones := collect from Permits on source.Id == lookup.Owner
+      select { Zone := lookup.Zone }
+  }
+}
+
+def snapshots : Record Catalog :=
+  ([(7, "Z", ()), (7, "A", ()), (7, "Z", ())], [(7, 6, ()), (7, 2, ())], ())
+
+example : profiles.applyAll snapshots [(7, ()), (9, ())] =
+    [(7, [("Z", ()), ("A", ()), ("Z", ())], [(6, ()), (2, ())], ()),
+     (9, [], [], ())] := rfl
+```
+
+Each top-level `collect from` binds `lookup` to the named relation and
+`source` to the same parent row. Sibling collections cannot refer to one
+another. A missing match produces an empty list for that field alone.
+The evaluator scans each selected relation separately per parent and retains
+its input order. It never forms a Cartesian product of sibling matches.
+
+* `cardinality` and `source_order` prove one output per input occurrence
+  in the original order.
+* `read_gather`, `match_cardinality` and `match_order` establish the exact
+  list, length and indexed contents at each collected output path.
+* `independent` and `batch_independent` allow arbitrary changes to other
+  snapshots. `sublist` preserves the relative order of previous matches
+  under insertions into the selected snapshot.
+
+The [fleet examples](Cohesive/MappingExamples.lean) specialize independence
+to arbitrary permit changes and check invalid relation and field references.
+The catalog supplies snapshots directly. Fetching them and guaranteeing a
+consistent observation time remain the caller's responsibility.
 
 ## Recursive Datalog
 
