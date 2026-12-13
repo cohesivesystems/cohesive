@@ -64,6 +64,63 @@ The macro builds ordinary `Transition`, `Body`, `Expr` and `Path` terms.
 exercise the same interpreter and proofs as the constructor form.
 [TestSMT](TestSMT.lean) checks symbolic execution of a branching example.
 
+## Author relations and processes
+
+The [relation](Cohesive/RelationSyntax.lean) and [process](Cohesive/ProcessSyntax.lean)
+macros share the [expression grammar](Cohesive/ExpressionSyntax.lean) with
+transitions. This example uses the existing Run and Start shapes and joins
+two queries over the same immutable snapshot.
+
+```lean
+import Cohesive
+open Cohesive
+open Cohesive.Examples (Run Start startRun scheduled running)
+open scoped Cohesive.RelationSyntax Cohesive.ProcessSyntax
+
+def allRuns : Query Run Run := relation { scan }
+
+def eligible : Query Run (shape { id : text, attempt : integer }) := relation {
+  from allRuns
+  where row.Enabled && row.Status == "scheduled"
+  select { id := row.Id, attempt := row.Attempt }
+}
+
+def matchingRuns : Query Run (shape { id : text, attempt : integer }) := relation {
+  from eligible join allRuns on left.id == right.Id
+  select { id := left.id, attempt := right.Attempt }
+}
+
+def launch : Process Run Start Run text integer := process {
+  if exists eligible where row.attempt == cmd.ExpectedAttempt then {
+    invoke startRun then { return entity.Attempt } else { return -1 }
+  } else {
+    return -2
+  }
+}
+
+example : launch.run (0, ()) [scheduled 0] (scheduled 0) =
+  ⟨running 1, ["run/1"], 1⟩ := rfl
+```
+
+A scan returns every row. Use `from .scan` to query the snapshot directly,
+or name another query as the source. Omitting `where` keeps every row.
+Projection names, order and contracts must match the declared result shape.
+Joins preserve duplicates and iterate left rows first, then matching right rows.
+
+| Expression site | Available bindings |
+| --- | --- |
+| Filter and single-source projection | `row` |
+| Join condition and projection | `left`, `right` |
+| Process existence test | `row`, `cmd` |
+| Process return | `entity`, `cmd` |
+
+In this example any eligible row with the expected attempt allows invocation.
+The existence test cannot read the current entity. Each invocation receives
+the original command. Success passes the updated entity to the next step and
+retains emissions. Rejection takes the else branch with the prior entity.
+Every path must return. These macros cover the existing finite `Process` and
+positive `Query` constructors, with no change to their execution semantics.
+
 ## Run the C# → Lean → C# pilot
 
 From this directory with .NET 10 and the pinned Lean toolchain, run

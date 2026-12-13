@@ -1,3 +1,4 @@
+import Cohesive.RelationSyntax
 import Cohesive.TransitionSyntax
 import Cohesive.Json
 import Cohesive.ShapeSyntax
@@ -35,8 +36,10 @@ def driver : Record Driver := (7, ("Pine", "Seattle", "98101", ()), ())
 example (d : Record Driver) : decode Driver (encode Driver d) = .ok d :=
   decode_encode Driver d driverWF
 
-def cities : Query Driver (shape { city : text }) :=
-  .select .scan (.lit true) (.cons (.left driverCity) .nil)
+open scoped RelationSyntax in
+def cities : Query Driver (shape { city : text }) := relation {
+  from .scan select { city := row.address.city }
+}
 
 example : cities.eval [driver] = [("Seattle", ())] := rfl
 

@@ -1,3 +1,5 @@
+import Cohesive.RelationSyntax
+import Cohesive.ProcessSyntax
 import Cohesive.TransitionSyntax
 import Cohesive.ShapeSyntax
 import Cohesive.Analysis
@@ -70,20 +72,84 @@ example : startRun.decide (scheduled 0) (1, ()) = .error "stale-attempt" := by r
 
 abbrev Entry : Shape := shape { RunId : text, Allowed : flag }
 abbrev Key : Shape := shape { Id : text }
-def allowed : Query Entry Key :=
-  .select .scan (.left (.next .here)) (.cons (.left .here) .nil)
+section
+open scoped RelationSyntax ProcessSyntax
 
-def matching : Query Entry Key :=
-  .join allowed allowed (.eq (.left .here) (.right .here)) (.cons (.left .here) .nil)
+def entries : Query Entry Entry := relation { scan }
+
+def allowed : Query Entry Key := relation {
+  from entries
+  where row.Allowed
+  select { Id := row.RunId }
+}
+
+def matching : Query Entry Key := relation {
+  from allowed join allowed on left.Id == right.Id
+  select { Id := left.Id }
+}
 
 def snapshot : List (Record Entry) := [("run/1", true, ()), ("run/2", false, ())]
 example : matching.eval snapshot = [("run/1", ())] := by rfl
 
 /-- Specialize the policy to the fixture's single run. Expose rejection explicitly. -/
-def launch : Process Run Start Entry text text :=
-  .existsRow allowed (.eq (.left .here) (.lit "run/1"))
-    (.invoke startRun (.ret (.lit "completed")) (.ret (.lit "rejected")))
-    (.ret (.lit "denied"))
+def launch : Process Run Start Entry text text := process {
+  if exists allowed where row.Id == "run/1" then {
+    invoke startRun then { return "completed" } else { return "rejected" }
+  } else {
+    return "denied"
+  }
+}
+
+example : allowed = .select .scan (.left (.next .here)) (.cons (.left .here) .nil) := rfl
+example : matching =
+    .join allowed allowed (.eq (.left .here) (.right .here)) (.cons (.left .here) .nil) := rfl
+example : launch =
+    .existsRow allowed (.eq (.left .here) (.lit "run/1"))
+      (.invoke startRun (.ret (.lit "completed")) (.ret (.lit "rejected")))
+      (.ret (.lit "denied")) := rfl
+
+-- Read both join inputs and keep duplicates in snapshot order.
+private def attempts : Query Run (shape { n : integer, status : text }) := relation {
+  from .scan join .scan on left.Id == right.Id
+  select { n := left.Attempt, status := right.Status }
+}
+
+example : attempts.eval [scheduled 0, running 1] =
+    [(0, "scheduled", ()), (0, "running", ()), (1, "scheduled", ()), (1, "running", ())] := rfl
+
+-- A lookup sees the row and command. Success sees the updated entity.
+private def tryStart : Process Run Start Run text integer := process {
+  if exists attempts where row.n == cmd.ExpectedAttempt && row.status == "scheduled" then {
+    invoke startRun then { return entity.Attempt } else { return -1 }
+  } else { return cmd.ExpectedAttempt }
+}
+
+example : tryStart.run (0, ()) [scheduled 0] (scheduled 0) =
+    ⟨running 1, ["run/1"], 1⟩ := rfl
+example : tryStart.run (0, ()) [scheduled 0] (running 1) =
+    ⟨running 1, [], -1⟩ := rfl
+example : tryStart.run (3, ()) [] (scheduled 0) =
+    ⟨scheduled 0, [], 3⟩ := rfl
+
+/-- error: expected projection 'Id', got 'RunId' -/
+#guard_msgs in
+example : Query Entry Key := relation { from entries select { RunId := row.RunId } }
+
+/-- error: duplicate projection 'Id' -/
+#guard_msgs in
+example : Query Entry Key := relation { from entries select { Id := row.RunId, Id := row.RunId } }
+
+/-- error: expected row.field -/
+#guard_msgs in
+example : Query Entry Key := relation { from entries select { Id := cmd.RunId } }
+
+/-- error: expected row.field or cmd.field -/
+#guard_msgs in
+example : Process Run Start Entry text text := process {
+  if exists allowed where entity.Id == "run/1" then { return "ok" } else { return "denied" }
+}
+
+end
 
 example : launch.run (0, ()) [] (scheduled 0) =
     ⟨scheduled 0, [], "denied"⟩ := by rfl
@@ -140,7 +206,7 @@ theorem single_winner {st w t} (h : Reach server st w t) :
         by_cases hk : (0 : Int) = k
         · subst k; exact .inl rfl
         · right
-          simp [launch, Process.run, allowed, Query.eval, snapshot, Project.eval,
+          simp [launch, Process.run, allowed, entries, Query.eval, snapshot, Project.eval,
             Transition.decide, startRun, Expr.eval, Path.read, Scalar.equal, scheduled, hk]
       rcases cases' with ha | ha
       · right
