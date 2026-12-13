@@ -16,3 +16,13 @@ PostgreSQL 16 Alpine and the vnext-preview emulator ran on loopback with short s
 | Distinct customers | 1.700–1.745 s | 0.058–0.063 s | 8.8 MiB |
 
 Each trial reported 1,000 emulator write units and 11 read units. The recovery scenario injected an interruption after write 101, resumed from the first 100 acknowledged roots and matched all 101 keys and values.
+
+## Partitioned comparison
+
+Run `PartitionedMigrationTests` in isolation in Release with `COHESIVE_MIGRATION_SCALE=1` for the near-4-KiB profile. This compares 100,000 synthetic keys and canonical values in opposing orders. The small skew fixture forces more than eight runs into one bucket by reducing the sort buffer. The remaining fixtures cover missing, extra, swapped and duplicate rows, spill exhaustion, interrupted enumeration and resumption after bucket 79.
+
+Create one `PartitionedMigration` per `MigrationRun` and dispose it after verification. Supply complete reference and candidate streams through `VerifyAsync`. Callers must retain the same snapshot, exclude concurrent candidate mutations, and propagate source gaps or incomplete enumeration as errors. Pass the explicit maximum to the Cosmos scan when verifying more than 1,000 items. The offline transfer limit remains 1,000 roots.
+
+The verifier caps each side at 100,000 rows. It hashes strict UTF-8 keys to select one of 256 buckets, sorts under a 32 MiB estimated record budget and merges up to eight runs per side at a time. The 4 GiB spill limit counts live file contents. Checksums cover each chunk. Full key/value comparison emits a receipt for each bucket, including empty buckets. The verifier holds sealed chunk manifests and completed bucket receipts in process. A retry on that instance reads only unfinished sides and reuses sealed sides. Disposal releases temporary files. Process loss requires a new verifier and fresh scans.
+
+On the local host the near-4-KiB comparison ran in 4.91 seconds with 245,158,416 bytes of sampled managed growth using per-record memory streams. Writing the framed key and value directly to the file and hash took 4.40 seconds with 188,407,480 bytes of growth in the subsequent run. These single-run observations include local file I/O and synthetic input generation.
