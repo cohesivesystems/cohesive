@@ -302,10 +302,15 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         return true;
     }
 
-    internal static PostgresRelationQueryScalarType?[] ParameterTypes(PostgresRelationQueryCompiledArtifact artifact) =>
-        artifact.Statement.Parameters.Select(slot => slot.Kind == SqlParameterBindingKind.Runtime
-            ? (PostgresRelationQueryScalarType?)RequireScalar(artifact.Parameters.Single(binding => binding.Position == slot.Position).ValueContract)
+    internal static PostgresRelationQueryScalarType?[] ParameterTypes(PostgresRelationQueryCompiledArtifact artifact)
+    {
+        var contracts = artifact.Parameters.Select(p => (p.Position, p.ValueContract))
+            .Concat(artifact.SuppliedFields.Select(f => (f.Position, f.ValueContract)))
+            .ToDictionary(binding => binding.Position, binding => binding.ValueContract);
+        return artifact.Statement.Parameters.Select(slot => slot.Kind == SqlParameterBindingKind.Runtime
+            ? (PostgresRelationQueryScalarType?)RequireScalar(contracts[slot.Position])
             : ConstantScalar(slot.Constant!.Kind)).ToArray();
+    }
 
     internal static PostgresRelationQueryScalarType RequireScalar(ValueContract contract) =>
         PostgresRelationQueryScalarCatalog.TryFromSemanticType(contract.Type, out var scalar)
