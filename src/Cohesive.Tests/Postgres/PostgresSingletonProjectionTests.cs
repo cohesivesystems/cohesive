@@ -29,6 +29,22 @@ public sealed class PostgresSingletonProjectionTests
         }
     }
 
+    [Fact]
+    public async Task Read_session_rejects_overlap_and_returns_ownership_after_a_read()
+    {
+        var gate = new TaskCompletionSource<PostgresWebJson?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var session = new PostgresWebJsonSession<string>(new NpgsqlConnection(), (_, _) => gate.Task);
+        var pending = session.ReadAsync("first");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.ReadAsync("second"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.DisposeAsync().AsTask());
+        gate.SetResult(null);
+        Assert.Null(await pending);
+        Assert.Null(await session.ReadAsync("third"));
+        await session.DisposeAsync();
+        await session.DisposeAsync();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.ReadAsync("closed"));
+    }
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task Strict_readers_reject_canonical_fallback_without_changing_the_original_reader()
     {
@@ -76,6 +92,29 @@ public sealed class PostgresSingletonProjectionTests
             Assert.Null(await strict.ReadAsync("missing"));
             Assert.Equal(3, Assert.Single((await buffered.ReadAsync("ok"))!.Lines).Quantity);
             Assert.Equal(1, (await json("ok", default))!.Value.ChildCount);
+            // A sole connector must remain leased until disposal. Test cancellation
+            // and strict rejection without poisoning the next independent statement.
+            var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!)
+                { MaxPoolSize = 1 };
+            await using var pool = NpgsqlDataSource.Create(options.ConnectionString);
+            var isolated = bindings.Bind(pool, "session").QueryWithStreamingProjection(query, 10, long.MaxValue).RequireCompiledProjection();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                isolated.OpenKeyedWebJsonSessionAsync(cancellationToken: new(true)));
+            await using (var session = await isolated.OpenKeyedWebJsonSessionAsync(false, true))
+            {
+                Assert.Null(await session.ReadAsync("missing"));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.ReadAsync("ok", new(true)));
+                await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => session.ReadAsync("blank"));
+                var first = (await session.ReadAsync("ok"))!.Value;
+                await using var change = source.CreateCommand($"UPDATE {schema}.children SET quantity=7 WHERE parent_id='ok'");
+                await change.ExecuteNonQueryAsync();
+                var second = (await session.ReadAsync("ok"))!.Value;
+                Assert.Contains("\"quantity\":3", System.Text.Encoding.UTF8.GetString(first.Bytes.Span));
+                Assert.Contains("\"quantity\":7", System.Text.Encoding.UTF8.GetString(second.Bytes.Span));
+            }
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await using (var released = await pool.OpenConnectionAsync(timeout.Token))
+                Assert.Equal(System.Data.ConnectionState.Open, released.State);
             var expected = new Detail("nullable", null, [new Line("valid", 5)]);
             foreach (var reader in new[] { ordinary, buffered, strict })
             {

@@ -243,14 +243,20 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     internal PostgresFactoredProjection? PrepareFactoring(int[] parents) =>
         maximumBytes == long.MaxValue ? new(commandText, resultTypes, parents) : null;
 
+    internal ValueTask<NpgsqlConnection> OpenReadConnectionAsync(CancellationToken token)
+    {
+        CheckExecution(token);
+        return runtime.DataSource.OpenConnectionAsync(token);
+    }
+
     internal async Task<PostgresWebJson?> ReadJsonAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
         PostgresNestedProjection<TResult>.JsonPlan writer, TInput input, CancellationToken token,
-        PostgresFactoredProjection? factor, PostgresSingletonProjection? singleton = null)
+        PostgresFactoredProjection? factor, PostgresSingletonProjection? singleton = null, NpgsqlConnection? session = null)
     {
         var command = CreateCommand(reader.Definition, input, token, singleton?.ParameterCount);
         var stream = writer.Begin();
         if (factor is null)
-            await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, null, command, stream.Add, token, stream.TryBuffered, singleton).ConfigureAwait(false);
+            await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, null, command, stream.Add, token, stream.TryBuffered, singleton, session).ConfigureAwait(false);
         else
             await factor.ReadAsync(runtime.DataSource, command, stream.Add, stream.TryChild, token).ConfigureAwait(false);
         if (stream.TryFinish(token, out var value)) return value;

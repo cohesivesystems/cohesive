@@ -242,10 +242,13 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// <summary>Prepare a keyed reader with optional elimination of redundant outer join markers.</summary>
     /// <param name="omitRepeatedFields">Send the parent values only on the first row.</param>
     /// <param name="inferPresence">Use direct NOT NULL fields to infer presence when every marker
-    /// has a witness in the mapped product schema. Requires enforced database constraints.</param>
+    /// has a witness in the mapped product schema. Requires enforced database constraints.
+    /// Eligible repeated-parent queries also inline the joins. Use the three-argument overload to opt out.</param>
     /// <returns>A reusable reader with the same contract as PrepareWebJson().</returns>
     public Func<TInput, CancellationToken, Task<PostgresWebJson?>> PrepareKeyedWebJson(bool omitRepeatedFields, bool inferPresence) =>
-        PrepareKeyedWebJson(omitRepeatedFields, inferPresence, flattenJoins: false);
+        PrepareKeyedWebJson(omitRepeatedFields, inferPresence, InlineByDefault(omitRepeatedFields, inferPresence));
+
+    static bool InlineByDefault(bool omitRepeatedFields, bool inferPresence) => inferPresence && !omitRepeatedFields;
 
     /// <summary>Prepare a keyed reader with optional direct projection over a chain of joins.</summary>
     /// <param name="omitRepeatedFields">Send parent fields only on the first row.</param>
@@ -255,22 +258,45 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     public Func<TInput, CancellationToken, Task<PostgresWebJson?>> PrepareKeyedWebJson(
         bool omitRepeatedFields, bool inferPresence, bool flattenJoins)
     {
-        if (projection is not { CanStream: true, HasUnconditionalParent: true })
-        {
-            PostgresProjectionEvents.Log.Declined("KeyedParentUnavailable");
-            return PrepareWebJson();
-        }
-        var singleton = rows.PrepareSingleton(prepared.Registration.Bindings, Definition.CompilationRequest.DefinitionDocument.Definition.Body,
-            projection.ParentSlots(), projection.ParentIdentity, omitRepeatedFields, inferPresence, flattenJoins);
-        if (singleton is null)
-        {
-            PostgresProjectionEvents.Log.Declined("KeyedLookupUnavailable");
-            return PrepareWebJson();
-        }
-        if (inferPresence && singleton.PresenceSources.Length == 0) PostgresProjectionEvents.Log.Declined("PresenceInferenceUnavailable");
-        if (flattenJoins && singleton.ParameterCount is null) PostgresProjectionEvents.Log.Declined("FlatteningUnavailable");
-        var writer = projection.PrepareJson(singleton: singleton) ?? throw new NotSupportedException("Unsupported Web JSON projection.");
+        var (writer, singleton) = PrepareKeyed(omitRepeatedFields, inferPresence, flattenJoins);
         return (input, token) => rows.ReadJsonAsync(this, writer, input, token, null, singleton);
+    }
+
+    /// <summary>Lease one connection for a bounded sequence of independent keyed JSON reads.</summary>
+    /// <param name="omitRepeatedFields">Send parent fields only on the first row.</param>
+    /// <param name="inferPresence">Allow inferred presence and eligible join inlining on an enforced schema.</param>
+    /// <param name="cancellationToken">Cancels pool acquisition.</param>
+    /// <returns>An exclusively owned session. Dispose it before the data source.</returns>
+    /// <remarks>One statement snapshot per call. There is no transaction, retry or result cache.
+    /// Only use within one trust boundary. Server session state persists until disposal.</remarks>
+    public async Task<PostgresWebJsonSession<TInput>> OpenKeyedWebJsonSessionAsync(
+        bool omitRepeatedFields = true, bool inferPresence = false, CancellationToken cancellationToken = default)
+    {
+        var (writer, singleton) = PrepareKeyed(omitRepeatedFields, inferPresence, InlineByDefault(omitRepeatedFields, inferPresence));
+        var connection = await rows.OpenReadConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return new(connection, (input, token) => rows.ReadJsonAsync(this, writer, input, token, null, singleton, connection));
+    }
+
+    (PostgresNestedProjection<TResult>.JsonPlan Writer, PostgresSingletonProjection? Singleton)
+        PrepareKeyed(bool omitRepeatedFields, bool inferPresence, bool flattenJoins)
+    {
+        PostgresSingletonProjection? singleton = null;
+        if (projection is not { CanStream: true, HasUnconditionalParent: true })
+            PostgresProjectionEvents.Log.Declined("KeyedParentUnavailable");
+        else
+        {
+            singleton = rows.PrepareSingleton(prepared.Registration.Bindings, Definition.CompilationRequest.DefinitionDocument.Definition.Body,
+                projection.ParentSlots(), projection.ParentIdentity, omitRepeatedFields, inferPresence, flattenJoins);
+            if (singleton is null) PostgresProjectionEvents.Log.Declined("KeyedLookupUnavailable");
+            else
+            {
+                if (inferPresence && singleton.PresenceSources.Length == 0) PostgresProjectionEvents.Log.Declined("PresenceInferenceUnavailable");
+                if (flattenJoins && singleton.ParameterCount is null) PostgresProjectionEvents.Log.Declined("FlatteningUnavailable");
+            }
+        }
+        var writer = projection?.PrepareJson(singleton: singleton)
+            ?? throw new NotSupportedException("Web JSON requires a streaming single-parent projection with one collection of up to seven scalar fields.");
+        return (writer, singleton);
     }
 
     /// <summary>Executes the bounded native query and materializes its declared result.</summary>

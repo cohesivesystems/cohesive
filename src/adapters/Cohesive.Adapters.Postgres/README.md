@@ -309,11 +309,12 @@ children and canonical fallback. An unproven join or a mapping without a
 projected product schema keeps all markers. Apply and validate the schema
 before using this optimization. Preparation itself performs no catalog I/O.
 
-When statement parsing is material, opt in to a single SELECT over the same joins.
+The two-argument overload above now requests one SELECT over eligible joins.
+Use the explicit overload to keep the nested SQL for comparison.
 
 ```csharp
 var read = reader.PrepareKeyedWebJson(
-    omitRepeatedFields: false, inferPresence: true, flattenJoins: true);
+    omitRepeatedFields: false, inferPresence: true, flattenJoins: false);
 ```
 
 The adapter can inline direct column projections from a chain of inner and
@@ -326,6 +327,25 @@ The optimization uses SQL syntax retained on eligible in-memory artifacts.
 Rehydrated artifacts use their persisted statement. The persisted format and
 artifact fingerprint are unchanged. Benchmark separately with auto-prepare
 because prepared requests already amortize SQL parsing.
+
+For a bounded sequence of independent reads within one trust boundary, a
+session can avoid renting and returning a connection for every command.
+
+```csharp
+await using var session = await reader.OpenKeyedWebJsonSessionAsync(
+    omitRepeatedFields: false, inferPresence: true, cancellationToken: token);
+foreach (var id in ids)
+{
+    var value = await session.ReadAsync(id, token);
+    // Consume the owned JSON before reading the next item.
+}
+```
+
+A session takes one pool slot until disposal. Each call still owns its command
+and reads a fresh statement snapshot. Session state persists between calls.
+Finish each read before another read or disposal. Dispose the session on
+provider failure. For concurrent requests or unrelated callers, use the
+ordinary pooled delegate. It continues to lease per invocation.
 
 The experimental `PrepareWebJson(factorParent: true)` lowers a bounded query to
 one row per distinct parent tuple in each block of 1,024 source rows. It requires

@@ -135,13 +135,14 @@ internal static class PostgresNpgsqlExecution
     internal static async ValueTask ProjectAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,
         PostgresNpgsqlCommand command, Action<object?[]> accept, CancellationToken token,
         Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, bool>? tryBuffered = null,
-        PostgresSingletonProjection? singleton = null)
+        PostgresSingletonProjection? singleton = null, NpgsqlConnection? session = null)
     {
         // Use the same physical projection and header checks on either connection.
         var sql = singleton?.Sql ?? command.Text;
-        await using var native = transaction is null
-            ? source.CreateCommand(sql)
-            : TransactionCommand(transaction);
+        if (transaction is not null && session is not null)
+            throw new ArgumentException("A read session cannot borrow a transaction.", nameof(session));
+        await using var native = transaction is not null ? TransactionCommand(transaction)
+            : session is not null ? new NpgsqlCommand(sql, session) : source.CreateCommand(sql);
         var values = new object?[command.ResultTypes.Length];
         var seenParent = false;
         var physicalWidth = values.Length - (singleton?.PresenceSources.Length ?? 0);
