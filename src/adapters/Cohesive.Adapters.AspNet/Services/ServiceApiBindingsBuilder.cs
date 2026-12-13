@@ -195,18 +195,36 @@ public sealed class ServiceApiImplementation<TApi>
         return this;
     }
 
+    /// <summary>Binds an admission/poll pair without HTTP authorization requirements to a complete native service runtime.</summary>
+    /// <typeparam name="TRequest">Caller-owned command input.</typeparam><typeparam name="TResult">Terminal response view.</typeparam>
+    /// <param name="select">Linked endpoints belonging to this API contribution.</param>
+    /// <param name="runtime">Complete service runtime; owns admission and protected result reads.</param>
+    /// <param name="bind">Pure input and retry-identity projection.</param><param name="project">Pure authorized terminal projection.</param>
+    /// <returns>This contribution.</returns>
+    /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
+    /// <exception cref="ServiceBindingValidationException">The pair requires a policy resolver or does not match the runtime.</exception>
+    public ServiceApiImplementation<TApi> Bind<TRequest, TResult, TReceipt>(Func<TApi, ServiceAcceptedProcessApi<TRequest, TResult, TReceipt>> select,
+        ServiceRuntime runtime,
+        Func<HttpContext, TRequest, (ProcessControlCommandId Command, ProcessControlIdempotencyKey Idempotency,
+            ProcessContinuationIdentity Continuation, ObservationValue Input)> bind, Func<PortableValue, TResult> project)
+        where TRequest : class => Bind(select, runtime, bind, project, authorizationPolicyResolver: null);
+
     /// <summary>Binds a declared admission/poll pair to a complete native service runtime.</summary>
     /// <typeparam name="TRequest">Caller-owned command input.</typeparam><typeparam name="TResult">Terminal response view.</typeparam>
     /// <param name="select">Linked endpoints belonging to this API contribution.</param>
     /// <param name="runtime">Complete service runtime; owns admission and protected result reads.</param>
     /// <param name="bind">Pure input and retry-identity projection.</param><param name="project">Pure authorized terminal projection.</param>
     /// <returns>This contribution.</returns>
-    /// <exception cref="ServiceBindingValidationException">Endpoints are foreign, duplicated, or reference a different service.</exception>
+    /// <param name="authorizationPolicyResolver">Required for declared authorization requirements on either operation.
+    /// Resolves native policy names during authoring. The host registers the named ASP.NET policies.</param>
+    /// <exception cref="ServiceBindingValidationException">Endpoints are foreign, duplicated, reference a different service,
+    /// or lack a policy mapping for a declared requirement.</exception>
     /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
     public ServiceApiImplementation<TApi> Bind<TRequest, TResult, TReceipt>(Func<TApi, ServiceAcceptedProcessApi<TRequest, TResult, TReceipt>> select,
         ServiceRuntime runtime,
         Func<HttpContext, TRequest, (ProcessControlCommandId Command, ProcessControlIdempotencyKey Idempotency,
-            ProcessContinuationIdentity Continuation, ObservationValue Input)> bind, Func<PortableValue, TResult> project)
+            ProcessContinuationIdentity Continuation, ObservationValue Input)> bind, Func<PortableValue, TResult> project,
+        AspNetAuthorizationPolicyResolver? authorizationPolicyResolver)
         where TRequest : class
     {
         ArgumentNullException.ThrowIfNull(select); ArgumentNullException.ThrowIfNull(runtime);
@@ -219,7 +237,8 @@ public sealed class ServiceApiImplementation<TApi>
         model.Plan.Contribute(definition, () =>
         {
             model.Plan.ImplementProcess(definition, pair);
-            model.Add(_ => new([start, result], routes => routes.MapServiceAcceptedProcess(pair, runtime, bind, project), []));
+            var policies = ServiceProcessHttpAuthorization.Prepare(pair, authorizationPolicyResolver);
+            model.Add(_ => new([start, result], routes => routes.MapServiceAcceptedProcess(pair, runtime, bind, project, policies), []));
         });
         return this;
     }
@@ -349,8 +368,10 @@ public sealed class ServiceApiImplementation<TApi>
             model.Plan.RequireRepositories(service.Dependencies.RepositoryRequirements(process.Definition.Definition));
             model.Plan.RequireQueries(service.Dependencies);
             model.Plan.ImplementProcess(definition, pair);
-            var policies = authorizationPolicyResolver;
-            model.ConfigureServices(services => policies ??= ServiceProcessHttpAuthorization.Register(services, pair, authorization));
+            var policies = authorizationPolicyResolver is null ? null
+                : ServiceProcessHttpAuthorization.Prepare(pair, authorizationPolicyResolver);
+            if (authorizationPolicyResolver is null)
+                model.ConfigureServices(services => policies = ServiceProcessHttpAuthorization.Register(services, pair, authorization));
             model.Add((lifetime, persistence) =>
             {
                 var prepared = service.PrepareProcess(process.Definition, persistence.Repository, persistence: persistence);

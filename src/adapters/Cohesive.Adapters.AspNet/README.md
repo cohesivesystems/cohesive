@@ -494,6 +494,11 @@ runtime requires complete binding coverage. The multi-operation hosting follow-u
 
 `ServiceBuilder.AcceptedApi<TRequest, TResult>` declares a 202 native admission receipt and an independently
 authorized polling endpoint. `ServiceApiBindingsBuilder` binds the linked pair to a complete `ServiceRuntime`;
+For an existing runtime with protected operations, supply `authorizationPolicyResolver` to `Bind`.
+Register the mapped policies with ASP.NET. Missing mappings fail during contribution before host setup.
+`AcceptedProcessResponses.Location()` and `AcceptedProcessClient.PollAsync` provide a local receipt
+and deadline-bounded polling for the admission-only profile.
+
 For a public DTO with one retry key, bind the command with
 `AcceptedProcessIntent.FromRequestId(request.RequestId, input)`. This opt-in convention hashes the
 exact UTF-8 key into the command, idempotency and instance identities and selects the first attempt.

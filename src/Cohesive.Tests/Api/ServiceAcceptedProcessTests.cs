@@ -21,6 +21,8 @@ using Cohesive.Relations.Execution;
 using Cohesive.Storage;
 using Cohesive.Tests.ExecutionKernel;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Cohesive.Tests.Api;
@@ -91,6 +93,94 @@ public sealed class ServiceAcceptedProcessTests
             "start", "result", "/commands", "/results/{instanceId}", outcomes));
         Assert.Contains("Poll.Accepted", error.Message);
         Assert.Contains("Poll.NotFound", error.Message);
+    }
+
+    [Fact]
+    public async Task Protected_existing_runtime_requires_both_policies_before_mapping()
+    {
+        var fixture = new Fixture(requirement: "shared");
+        var bindings = new ServiceApiBindingsBuilder();
+        var missing = Assert.Throws<ServiceBindingValidationException>(() => bindings.Implement(fixture.Api,
+            api => api.Bind(pair => pair, fixture.Runtime, (_, _) => throw new InvalidOperationException(),
+                _ => throw new InvalidOperationException())));
+        Assert.Equal("services.api.authorizationPolicyMissing", Assert.Single(missing.Validation.Diagnostics).Code);
+        Assert.Contains("shared", missing.Message);
+
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddSingleton(OperationContext.Create());
+        builder.Services.AddAuthorization(options =>
+        {
+            options.AddPolicy("submit", policy => policy.RequireAuthenticatedUser());
+            options.AddPolicy("read", policy => policy.RequireAuthenticatedUser());
+        });
+        var calls = 0;
+        bindings.Implement(fixture.Api, api => api.Bind(pair => pair, fixture.Runtime,
+            (_, _) => throw new InvalidOperationException(), _ => throw new InvalidOperationException(),
+            authorizationPolicyResolver: (operation, _) =>
+            {
+                calls++;
+                return operation.Id == fixture.Api.Start.Id ? "submit" : "read";
+            }));
+        Assert.Equal(2, calls);
+        var model = bindings.Build(builder.Services, new NoPersistence());
+        await using var app = builder.Build();
+        app.MapServices(model);
+        var policies = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
+            .Select(route => route.Metadata.GetMetadata<IAuthorizeData>()!.Policy!).Order().ToArray();
+        Assert.Equal(["read", "submit"], policies);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task Unresolved_poll_policy_leaves_no_admission_route()
+    {
+        var fixture = new Fixture(requirement: "shared");
+        await using var app = WebApplication.CreateSlimBuilder().Build();
+        var error = Assert.Throws<ServiceBindingValidationException>(() => app.MapServiceAcceptedProcess(fixture.Api,
+            fixture.Runtime, (_, _) => throw new InvalidOperationException(), _ => throw new InvalidOperationException(),
+            (operation, _) => operation.Id == fixture.Api.Start.Id ? "submit" : " "));
+        Assert.Contains(fixture.Api.Result.Id.Value, error.Message);
+        Assert.Empty(((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints));
+    }
+
+    [Fact]
+    public void Location_preset_matches_explicit_public_contract()
+    {
+        var fixture = new Fixture();
+        var outcomes = AcceptedProcessResponses.Receipt(location => location.ResultLocation)
+            .IdentityConflict(409, "Conflict").InvalidRequest(400, "Invalid").AtCapacity(503).QuotaPolicyMismatch(503)
+            .Pending(202).Missing(404).ExecutionFailed(424, "Rejected").EngineFailed(500, "Failed").InfrastructureError(503, "Offline");
+        string Emit(AcceptedProcessResponses<string> rules) => new OpenApiEmitter().Emit(
+            fixture.Service.AcceptedApi<Command, string, string>("start", "result", "/commands", "/results/{instanceId}", rules)
+                .Definition).Documents[0].Text;
+        Assert.Equal(Emit(outcomes), Emit(AcceptedProcessResponses.Location()));
+    }
+
+    [Fact]
+    public async Task Location_receipt_can_be_polled_without_resubmitting_the_command()
+    {
+        var fixture = new Fixture();
+        var api = fixture.Service.AcceptedApi<Command, string, string>("start", "result", "/commands",
+            "/results/{instanceId}", AcceptedProcessResponses.Location());
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddSingleton(OperationContext.Create().WithIdentityContext(new IdentityContext(new("caller", PrincipalKind.User))));
+        await using var app = builder.Build();
+        app.MapServiceAcceptedProcess(api, fixture.Runtime,
+            (_, command) => AcceptedProcessIntent.FromRequestId(command.Id, ObservationValue.FromString(command.Text)),
+            value => value.Value!.Value.GetRequiredString());
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new(app.Urls.Single()) };
+        var command = new Command("one", "hello");
+        using var receipt = await client.PostAsJsonAsync("/commands", command);
+        Assert.Equal(HttpStatusCode.Accepted, receipt.StatusCode);
+        var location = await receipt.Content.ReadFromJsonAsync<string>();
+        Assert.Equal(receipt.Headers.Location!.OriginalString, location);
+        var intent = AcceptedProcessIntent.FromRequestId(command.Id, ObservationValue.FromString(command.Text));
+        fixture.Complete(intent.Continuation.ProcessInstanceId.Value);
+        using var reply = await AcceptedProcessClient.PollAsync(client, location!, TimeSpan.FromSeconds(5));
+        Assert.Equal("finished", await reply.Content.ReadFromJsonAsync<string>());
+        Assert.Equal(1, fixture.Starts);
     }
 
     [Fact]
@@ -577,15 +667,16 @@ public sealed class ServiceAcceptedProcessTests
         public int Starts;
         public bool ThrowAfterAdmission;
         public HostProcessWorker? Worker { get; }
-        public Fixture(bool hosted = false, ServiceProcessResponse? response = null)
+        public Fixture(bool hosted = false, ServiceProcessResponse? response = null, string? requirement = null)
         {
             var text = new ValueContract(new ScalarTypeRef(ScalarTypeKind.String));
             var document = ProcessDefinitionDocuments.Create(new("echo"), new("1"),
                 new(text, text, new("return"), [new ReturnProcessNode(new("return"), Expr.BoundValue(ProcessBindingIds.Input))],
                     ProcessRecoveryPolicy.ContinueAttempt), Provenance);
             Plan = ProcessStaticCompiler.Compile(document, new()).Plan!;
-            Service = Cohesive.Api.Execution.Services.Service.Define(new("accepted"), new("1"), Provenance)
-                .Operation("start").Run(Plan).ReturnAfterAdmission(hosted ? ProcessExecutionLifetime.Host : ProcessExecutionLifetime.Durable)
+            var service = Cohesive.Api.Execution.Services.Service.Define(new("accepted"), new("1"), Provenance);
+            if (requirement is not null) service = service.Require(new(requirement));
+            Service = service.Operation("start").Run(Plan).ReturnAfterAdmission(hosted ? ProcessExecutionLifetime.Host : ProcessExecutionLifetime.Durable)
                 .Operation("result").ReadResultOf(ProcessAuthoring.Project<string, string>(document));
             Api = Service.AcceptedApi<Command, string>("start", "result", "/commands", "/results/{instanceId}", response);
             if (hosted)
