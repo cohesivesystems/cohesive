@@ -293,12 +293,15 @@ public sealed partial class PostgresRepositoryConformanceTests(ITestOutputHelper
 
     sealed class PostgresFactAttribute : FactAttribute
     {
-        public PostgresFactAttribute(string? additionalConnection = null)
+        public PostgresFactAttribute(string? additionalConnection = null, bool requiresOwner = false)
         {
             if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(ConnectionVariable)))
                 Skip = $"Set {ConnectionVariable} to run PostgreSQL repository conformance.";
             else if (additionalConnection != null && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(additionalConnection)))
                 Skip = $"Set {additionalConnection} to test a second PostgreSQL instance.";
+            else if (requiresOwner && !string.Equals(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_OWNER"),
+                         "true", StringComparison.OrdinalIgnoreCase))
+                Skip = "Set COHESIVE_POSTGRES_TEST_OWNER=true with a PostgreSQL 14+ database owner login.";
         }
     }
 

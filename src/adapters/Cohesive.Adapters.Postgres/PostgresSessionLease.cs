@@ -12,22 +12,25 @@ public sealed class PostgresSessionLease : IAsyncDisposable
     PostgresSessionLease(NpgsqlConnection connection) => Connection = connection;
 
     /// <summary>Acquires an exclusive session lock without waiting.</summary>
-    /// <param name="database">Borrowed data source. Pooled sources supply a template for an
-    /// unpooled clone. Use an unpooled source for physical connection initializers.</param>
+    /// <param name="database">Borrowed unpooled data source with the operator's authentication and initialization.</param>
     /// <param name="key">Application-owned lock identity.</param>
     /// <param name="cancellationToken">Cancels acquisition.</param>
-    /// <returns>An owned lease; dispose before the pool.</returns>
+    /// <returns>An owned lease; dispose before the data source.</returns>
+    /// <exception cref="ArgumentException">The supplied data source enables pooling.</exception>
     /// <exception cref="InvalidOperationException">Another session owns the lock.</exception>
     public static async Task<PostgresSessionLease> AcquireAsync(NpgsqlDataSource database, long key,
         CancellationToken cancellationToken = default)
     {
-        if (new NpgsqlConnectionStringBuilder(database.ConnectionString).Pooling)
-        {
-            await using var template = database.CreateConnection();
-            return await AcquireIsolatedAsync(template, key, cancellationToken).ConfigureAwait(false);
-        }
+        RequireUnpooled(database, nameof(database));
         var connection = await database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         return await AcquireOwnedAsync(connection, key, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static void RequireUnpooled(NpgsqlDataSource database, string parameter)
+    {
+        ArgumentNullException.ThrowIfNull(database, parameter);
+        if (new NpgsqlConnectionStringBuilder(database.ConnectionString).Pooling)
+            throw new ArgumentException("Set Pooling=false so closing the operator session releases its advisory lock.", parameter);
     }
 
     // The caller's session may be busy when the operator unwinds. Take the lock and perform

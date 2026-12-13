@@ -190,12 +190,13 @@ public sealed class PostgresMaterializationStorage
     internal PostgresRelationQuerySourcePolicy ReadLimits => options.Reads;
 
     /// <summary>Bind a hosted catch-up worker to an initialized flat target whose selected field
-    /// is the identity of the prepared relation root. The target binding determines the durable generation and worker lease.</summary>
+    /// is the identity of the prepared relation root. The target binding determines the durable generation and worker lease. Use an unpooled worker data source.</summary>
     public async Task<PostgresRootedRowsWorker<TRow>> BindRowsWorkerAsync<TRow>(NpgsqlDataSource database,
         PostgresLogicalReplicationConnectionFactory replication, ReadOnlyMemory<byte> positionKey, string slotGeneration,
         PostgresMaterializedRows<TRow> target, System.Linq.Expressions.Expression<Func<TRow, string>> rootKey,
         TimeSpan interval, PostgresRowsSchedule? schedule = null, CancellationToken cancellationToken = default)
     {
+        PostgresSessionLease.RequireUnpooled(database, nameof(database));
         if (interval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(interval));
         var partition = await BindPartitionAsync(database, replication, positionKey, slotGeneration, cancellationToken);
         var digest = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(target.PublicationIdentity));

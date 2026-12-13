@@ -176,7 +176,8 @@ public sealed class FulfillmentShadowTests
     public async Task Rooted_rows_worker_republishes_both_orders_sharing_stock_and_preserves_unrelated_row()
     {
         var connection = Environment.GetEnvironmentVariable("COHESIVE_SHADOW_POSTGRES")!;
-        await using var database = NpgsqlDataSource.Create(connection);
+        await using var database = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection)
+            { Pooling = false, Enlist = false }.ConnectionString);
         var app = ModelActivator.Create<OrderMaterializationApplication>(services => services.AddSingleton(new FulfillmentHistoryPolicy()));
         var bindings = app.Orders.Storage.Bindings;
         await bindings.PrepareSchemaAsync(database);
@@ -263,6 +264,7 @@ public sealed class FulfillmentShadowTests
         try
         {
             settings.Database = name;
+            settings.Pooling = false;
             await using var database = NpgsqlDataSource.Create(settings.ConnectionString);
             await test(database, settings.ConnectionString);
         }

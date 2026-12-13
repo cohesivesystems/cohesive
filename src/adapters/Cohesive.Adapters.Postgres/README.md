@@ -597,6 +597,8 @@ continue through the ordinary state/history write path even when their field val
 
 Declare the flat row fields and their owning root with `RowsByRoot<TRow>().From(...).Key(...).Field(...).BuildRows(...)`.
 The mapped root identity is shared by typed reads, affected-root discovery and keyed publication. A second impact relation is unnecessary.
+Bind the worker’s persistence registration to an `NpgsqlDataSource` configured with `Pooling=false` and `Enlist=false`. The worker and `PostgresSessionLease.AcquireAsync` reject pooled sources before opening a lease. The lease uses the configured source directly, preserving authentication callbacks and physical connection initialization. Closing its session releases the advisory lock. Applications can use a separate pooled registration for ordinary reads.
+
 For a PostgreSQL partition, select asynchronous maintenance explicitly:
 
 ```csharp

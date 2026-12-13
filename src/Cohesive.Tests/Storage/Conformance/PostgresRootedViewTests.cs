@@ -437,35 +437,33 @@ public sealed partial class PostgresRepositoryConformanceTests
         Assert.Equal("operatorDataSource", error.ParamName);
     }
 
-    // xUnit 2 determines skips during discovery. Probe only this test's extra prerequisite.
-    sealed class DatabaseOwnerFactAttribute : FactAttribute
+    [Fact]
+    public async Task Operator_lease_rejects_pooled_sources_before_opening()
     {
-        public DatabaseOwnerFactAttribute()
-        {
-            var connection = Environment.GetEnvironmentVariable(ConnectionVariable);
-            if (string.IsNullOrWhiteSpace(connection))
-            {
-                Skip = $"Set {ConnectionVariable} to run the role test.";
-                return;
-            }
-            using var sql = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connection)
-                { Pooling = false, Enlist = false }.ConnectionString);
-            sql.Open();
-            if (sql.PostgreSqlVersion.Major < 14)
-            {
-                Skip = "pg_database_owner requires PostgreSQL 14 or later.";
-                return;
-            }
-            using var command = new NpgsqlCommand("set role pg_database_owner", sql);
-            try { command.ExecuteNonQuery(); }
-            catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.InsufficientPrivilege)
-            {
-                Skip = "The test login must be able to SET ROLE pg_database_owner.";
-            }
-        }
+        await using var pooled = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Pooling=true");
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => PostgresSessionLease.AcquireAsync(pooled, 1));
+        Assert.Equal("database", error.ParamName);
     }
 
-    [DatabaseOwnerFact]
+    [PostgresFact]
+    public async Task RootedViewReportsFailedLiveTransactionAndLeavesRollbackToCaller()
+    {
+        var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable))
+            { Pooling = false, Enlist = false };
+        await using var operators = NpgsqlDataSource.Create(options.ConnectionString);
+        await using var sql = await operators.OpenConnectionAsync();
+        var view = new PostgresRootedView<Load, Route>(sql, "configured", Routes(false), new RootedPageSources(),
+            "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5),
+            operatorDataSource: operators);
+        await using var caller = await sql.BeginTransactionAsync();
+        await using var fail = new NpgsqlCommand("select 1 / 0", sql, caller);
+        await Assert.ThrowsAsync<PostgresException>(() => fail.ExecuteScalarAsync());
+        var error = await Assert.ThrowsAsync<RootedViewOperatorMismatchException>(() => view.BackfillAsync());
+        Assert.Equal(PostgresErrorCodes.InFailedSqlTransaction, Assert.IsType<PostgresException>(error.InnerException).SqlState);
+        await caller.RollbackAsync();
+    }
+
+    [PostgresFact(requiresOwner: true)]
     public async Task RootedViewRequiresMatchingEffectiveRolesOnOneInstance()
     {
         var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable))
@@ -538,7 +536,7 @@ public sealed partial class PostgresRepositoryConformanceTests
     public async Task RootedViewBusyLeaseUsesUnpooledSessionAndPreservesFailure()
     {
         var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable))
-            { NoResetOnClose = true, Pooling = true, MaxPoolSize = 1 };
+            { Pooling = false, Enlist = false };
         await using var database = NpgsqlDataSource.Create(options.ConnectionString);
         await using var observer = new NpgsqlConnection(options.ConnectionString);
         await observer.OpenAsync();
@@ -546,8 +544,6 @@ public sealed partial class PostgresRepositoryConformanceTests
         var original = new ApplicationException("provider failure");
         var failure = await Assert.ThrowsAsync<ApplicationException>(async () =>
         {
-            // Keep the only pooled slot busy. Acquiring the lease must not need it.
-            await using var app = await database.OpenConnectionAsync();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             await using var lease = await PostgresSessionLease.AcquireAsync(database, key, timeout.Token);
             Assert.False(new NpgsqlConnectionStringBuilder(lease.Connection.ConnectionString).Pooling);

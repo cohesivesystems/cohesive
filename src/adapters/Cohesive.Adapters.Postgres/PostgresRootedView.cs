@@ -35,8 +35,15 @@ public sealed class RootedViewLegacyWriterException(string viewName, Guid genera
 }
 
 /// <summary>The operator session could not verify the live backend, database and effective role.</summary>
-public sealed class RootedViewOperatorMismatchException()
-    : InvalidOperationException("The operator session must use the same PostgreSQL instance, database and role as the view.");
+public sealed class RootedViewOperatorMismatchException : InvalidOperationException
+{
+    /// <summary>The operator and live session identities differ.</summary>
+    public RootedViewOperatorMismatchException()
+        : base("The operator session must use the same PostgreSQL instance, database and role as the view.") { }
+
+    internal RootedViewOperatorMismatchException(PostgresException error)
+        : base("Cannot verify the operator session. Roll back the failed live transaction before retrying.", error) { }
+}
 
 /// <summary>PostgreSQL document index for one rooted relation over a table with a unique nonempty text key.
 /// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
@@ -85,9 +92,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReplayRounds);
         this.maxReplayRounds = maxReplayRounds;
         this.operatorDataSource = operatorDataSource;
-        if (operatorDataSource is not null && new NpgsqlConnectionStringBuilder(operatorDataSource.ConnectionString).Pooling)
-            throw new ArgumentException("Set Pooling=false so closing the operator session releases its advisory lock.",
-                nameof(operatorDataSource));
+        if (operatorDataSource is not null)
+            PostgresSessionLease.RequireUnpooled(operatorDataSource, nameof(operatorDataSource));
         pageSize = limits.Roots;
         this.limits = limits;
         store = Quote(storageSchema ?? schema);
@@ -196,8 +202,15 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         check.Parameters.AddWithValue(reader.GetString(1));
         check.Parameters.AddWithValue(reader.GetInt32(3));
         check.Parameters.AddWithValue(probe);
-        if (await check.ExecuteScalarAsync(ct) is not true)
-            throw new RootedViewOperatorMismatchException();
+        try
+        {
+            if (await check.ExecuteScalarAsync(ct) is not true)
+                throw new RootedViewOperatorMismatchException();
+        }
+        catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.InFailedSqlTransaction)
+        {
+            throw new RootedViewOperatorMismatchException(error);
+        }
     }
 
     async Task<PostgresSessionLease> AcquireOperator(CancellationToken ct)
