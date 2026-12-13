@@ -12,10 +12,57 @@ open Cohesive.Examples
 #print axioms incompatible_winners
 ```
 
-This is a reference semantics for a resolved fragment of Cohesive. The C#
-authoring pipeline and its derived canonical IR remain authoritative for the
-application. The fixture here is a manually transcribed compiler test. There
-is no C# IR wire decoder, source mapping or proof of equivalence to C# yet.
+See the [architecture and roadmap](ROADMAP.md) for the integration strategy.
+The C# authoring pipeline and derived canonical IR remain authoritative. Most
+examples are manually transcribed compiler tests. The Driver bridge below
+imports a real, restricted canonical payload.
+
+## Run the C# → Lean → C# pilot
+
+From this directory with .NET 10 and the pinned Lean toolchain, run
+
+```sh
+lake build
+dotnet build Bridge -m:1
+dotnet Bridge/bin/Debug/net10.0/Bridge.dll
+```
+
+[Bridge/Program.cs](Bridge/Program.cs) builds a Driver reactivation transition
+using the repository projects. The C# host compiles and validates the document,
+then sends the definition payload, exact reference, policy field names and sample
+states to the local Lean executable through standard input. The response echoes
+the reference and policy for correlation. Lean trusts the host for their affinity
+and does not recompute the fingerprint or validate an untrusted wire envelope.
+
+[Import.lean](Cohesive/Import.lean) resolves the type table into a shape and
+typed direct paths. The activation/v1 profile accepts required single Bool and
+Int32 fields, an unused Boolean command, Boolean results, ordered guards on a
+flag or integer equality with zero, constant Boolean rejections, and one Boolean
+constant Set followed by a constant Applied return. Embedded invariants,
+nested paths, arithmetic, command reads and other effects are outside this
+profile. The host supplies typed samples. Lean interprets Int32 as Int for
+equality with zero only. No bounded arithmetic is performed.
+
+[Wp.lean](Cohesive/Wp.lean) proves an exact predicate transformer for all
+current Body constructors. The narrower activation policy requires the count
+to be zero whenever the designated flag is true after execution. Setting the
+flag to true derives `countEqualsZero`. Clearing it derives `true`.
+`Imported.applied_iff` proves necessity and sufficiency on admitted states
+of the elaborated transition, independently of the sample catalog.
+
+The C# fixture translates the returned condition into a typed builder predicate
+and compiles a separate revision. Replacing the original guard is intentional
+in this experiment. It can admit previously rejected requests, so an application
+that must retain additional business restrictions should conjoin its policy.
+The fixture compares decisions, outcomes, candidate states and safety values
+on 24 inputs per revision, including Int32 extrema. It distinguishes NoChange
+from Applied, checks a known violation and rejects four unsupported inputs.
+The original admits five unsafe samples from valid states. The repaired and
+deactivation revisions admit none in the catalog.
+
+The proof concerns typed Lean semantics. The parser, protocol, mapping back
+to C# and runtime comparisons are tested boundaries. This tool neither proves
+the C# interpreter correct nor establishes what a storage provider committed.
 
 ## Hierarchical records
 

@@ -1,5 +1,9 @@
 name = "cohesive"
-defaultTargets = ["Cohesive"]
+defaultTargets = ["Cohesive", "cohesive-check"]
 
 [[lean_lib]]
 name = "Cohesive"
+
+[[lean_exe]]
+name = "cohesive-check"
+root = "Main"
