@@ -243,6 +243,15 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     internal PostgresFactoredProjection? PrepareFactoring(int[] parents) =>
         maximumBytes == long.MaxValue ? new(commandText, resultTypes, parents) : null;
 
+    internal void ValidateReadConcurrency(int concurrency)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(concurrency);
+        if (concurrency == 1) return;
+        var settings = new NpgsqlConnectionStringBuilder(runtime.DataSource.ConnectionString);
+        if (settings.Pooling && concurrency > settings.MaxPoolSize)
+            throw new ArgumentOutOfRangeException(nameof(concurrency), "Concurrency exceeds the connection pool size.");
+    }
+
     internal ValueTask<NpgsqlConnection> OpenReadConnectionAsync(CancellationToken token)
     {
         CheckExecution(token);

@@ -33,7 +33,7 @@ public sealed class PostgresSingletonProjectionTests
     public async Task Read_session_rejects_overlap_and_returns_ownership_after_a_read()
     {
         var gate = new TaskCompletionSource<PostgresWebJson?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var session = new PostgresWebJsonSession<string>(new NpgsqlConnection(), (_, _) => gate.Task);
+        var session = new PostgresWebJsonSession<string>(new([new NpgsqlConnection()]), (_, _, _) => gate.Task);
         var pending = session.ReadAsync("first");
         await Assert.ThrowsAsync<InvalidOperationException>(() => session.ReadAsync("second"));
         await Assert.ThrowsAsync<InvalidOperationException>(() => session.DisposeAsync().AsTask());
@@ -41,6 +41,33 @@ public sealed class PostgresSingletonProjectionTests
         Assert.Null(await pending);
         Assert.Null(await session.ReadAsync("third"));
         await session.DisposeAsync();
+        await session.DisposeAsync();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.ReadAsync("closed"));
+    }
+
+    [Fact]
+    public async Task Parallel_session_owns_each_slot_until_its_caller_finishes()
+    {
+        var entered = new List<NpgsqlConnection>();
+        var gate = new TaskCompletionSource<PostgresWebJson?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var session = new PostgresWebJsonSession<string>(new([new NpgsqlConnection(), new NpgsqlConnection()]),
+            (connection, _, token) =>
+            {
+                entered.Add(connection);
+                return gate.Task.WaitAsync(token);
+            });
+        using var stop = new CancellationTokenSource();
+        var first = session.ReadAsync("first", stop.Token);
+        var other = session.ReadAsync("other");
+        Assert.NotSame(entered[0], entered[1]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.ReadAsync("excess"));
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        var next = session.ReadAsync("next");
+        Assert.Same(entered[0], entered[2]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.DisposeAsync().AsTask());
+        gate.SetResult(null);
+        await Task.WhenAll(other, next);
         await session.DisposeAsync();
         await Assert.ThrowsAsync<ObjectDisposedException>(() => session.ReadAsync("closed"));
     }
@@ -148,6 +175,18 @@ public sealed class PostgresSingletonProjectionTests
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             await using (var released = await pool.OpenConnectionAsync(timeout.Token))
                 Assert.Equal(System.Data.ConnectionState.Open, released.State);
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => isolated.OpenParallelKeyedWebJsonSessionAsync(0));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => isolated.OpenParallelKeyedWebJsonSessionAsync(2));
+            await using (var recovered = await pool.OpenConnectionAsync(timeout.Token))
+                Assert.Equal(System.Data.ConnectionState.Open, recovered.State);
+            await using (var parallel = await strict.OpenParallelKeyedWebJsonSessionAsync(2, false, true, timeout.Token))
+            {
+                var pair = await Task.WhenAll(parallel.ReadAsync("missing"), parallel.ReadAsync("ok"));
+                Assert.Null(pair[0]);
+                Assert.Contains("\"quantity\":7", System.Text.Encoding.UTF8.GetString(pair[1]!.Value.Bytes.Span));
+                await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => parallel.ReadAsync("blank"));
+                Assert.NotNull(await parallel.ReadAsync("ok"));
+            }
             var expected = new Detail("nullable", null, [new Line("valid", 5)]);
             foreach (var reader in new[] { ordinary, buffered, strict })
             {

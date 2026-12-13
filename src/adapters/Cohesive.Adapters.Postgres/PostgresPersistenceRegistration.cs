@@ -269,12 +269,42 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// <returns>An exclusively owned session. Dispose it before the data source.</returns>
     /// <remarks>One statement snapshot per call. There is no transaction, retry or result cache.
     /// Only use within one trust boundary. Server session state persists until disposal.</remarks>
-    public async Task<PostgresWebJsonSession<TInput>> OpenKeyedWebJsonSessionAsync(
-        bool omitRepeatedFields = true, bool inferPresence = false, CancellationToken cancellationToken = default)
+    public Task<PostgresWebJsonSession<TInput>> OpenKeyedWebJsonSessionAsync(
+        bool omitRepeatedFields = true, bool inferPresence = false, CancellationToken cancellationToken = default) =>
+        OpenParallelKeyedWebJsonSessionAsync(1, omitRepeatedFields, inferPresence, cancellationToken);
+
+    /// <summary>Reserve one connection per concurrent keyed read for a bounded operation.</summary>
+    /// <param name="concurrency">Positive number of slots. Leave pool capacity for other operations.</param>
+    /// <param name="omitRepeatedFields">Send parent fields only on the first row.</param>
+    /// <param name="inferPresence">Allow inferred presence and join inlining on an enforced schema.</param>
+    /// <param name="cancellationToken">Cancels acquisition, returning any partial lease.</param>
+    /// <returns>A session that rejects excess calls immediately. Dispose after all reads finish.</returns>
+    /// <remarks>Only use within one trust boundary. Each call executes a fresh statement. Session
+    /// state persists until disposal. Reserve capacity before starting work and avoid competing group
+    /// acquisitions on a small pool. Acquisition can time out if other operations hold connections.</remarks>
+    /// <exception cref="ArgumentOutOfRangeException">Invalid concurrency or larger than the pool.</exception>
+    /// <exception cref="InvalidOperationException">An ambient transaction is present.</exception>
+    public async Task<PostgresWebJsonSession<TInput>> OpenParallelKeyedWebJsonSessionAsync(
+        int concurrency, bool omitRepeatedFields = true, bool inferPresence = false, CancellationToken cancellationToken = default)
     {
+        rows.ValidateReadConcurrency(concurrency);
         var (writer, singleton) = PrepareKeyed(omitRepeatedFields, inferPresence, InlineByDefault(omitRepeatedFields, inferPresence));
-        var connection = await rows.OpenReadConnectionAsync(cancellationToken).ConfigureAwait(false);
-        return new(connection, (input, token) => rows.ReadJsonAsync(this, writer, input, token, null, singleton, connection));
+        var connections = new Stack<NpgsqlConnection>();
+        try
+        {
+            while (connections.Count < concurrency)
+            {
+                var connection = await rows.OpenReadConnectionAsync(cancellationToken).ConfigureAwait(false);
+                connections.Push(connection);
+            }
+            return new(connections, (connection, input, token) =>
+                rows.ReadJsonAsync(this, writer, input, token, null, singleton, connection));
+        }
+        catch
+        {
+            await PostgresWebJsonSession<TInput>.ReleaseAsync(connections).ConfigureAwait(false);
+            throw;
+        }
     }
 
     (PostgresNestedProjection<TResult>.JsonPlan Writer, PostgresSingletonProjection? Singleton)

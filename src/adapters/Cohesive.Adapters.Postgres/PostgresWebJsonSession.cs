@@ -2,20 +2,25 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
-/// <summary>Sequential JSON reads on one connection leased from the reader's own pool.</summary>
+/// <summary>Bounded keyed JSON reads on connections leased from the reader's own pool.</summary>
 /// <typeparam name="TInput">The prepared query input type.</typeparam>
-/// <remarks>Dispose promptly. Overlapping operations are rejected, never queued.
-/// Each invocation creates and disposes its own command and returns owned bytes.</remarks>
+/// <remarks>Use within one trust boundary and dispose promptly. Each call owns one
+/// connection until its command and reader finish. Server session state persists
+/// across uses of that connection. No result or statement snapshot is shared.
+/// If the transport fails, finish pending reads and dispose the session before
+/// opening a replacement. Failed statements are never replayed.</remarks>
 public sealed class PostgresWebJsonSession<TInput> : IAsyncDisposable
 {
-    const int Idle = 0, Reading = 1, Disposed = 2;
-    readonly NpgsqlConnection connection;
-    readonly Func<TInput, CancellationToken, Task<PostgresWebJson?>> read;
-    int state;
+    readonly Stack<NpgsqlConnection> available;
+    readonly int capacity;
+    readonly Func<NpgsqlConnection, TInput, CancellationToken, Task<PostgresWebJson?>> read;
+    Task? disposal;
 
-    internal PostgresWebJsonSession(NpgsqlConnection connection, Func<TInput, CancellationToken, Task<PostgresWebJson?>> read)
+    internal PostgresWebJsonSession(Stack<NpgsqlConnection> connections,
+        Func<NpgsqlConnection, TInput, CancellationToken, Task<PostgresWebJson?>> read)
     {
-        this.connection = connection;
+        available = connections;
+        capacity = connections.Count;
         this.read = read;
     }
 
@@ -24,21 +29,33 @@ public sealed class PostgresWebJsonSession<TInput> : IAsyncDisposable
     /// <param name="cancellationToken">Cancels command execution and reading.</param>
     /// <returns>Owned JSON or null for a missing parent.</returns>
     /// <exception cref="ObjectDisposedException">The lease has ended.</exception>
-    /// <exception cref="InvalidOperationException">A read is already in flight.</exception>
+    /// <exception cref="InvalidOperationException">All session connections are in use.</exception>
     public async Task<PostgresWebJson?> ReadAsync(TInput input, CancellationToken cancellationToken = default)
     {
-        var previous = Interlocked.CompareExchange(ref state, Reading, Idle);
-        ObjectDisposedException.ThrowIf(previous == Disposed, this);
-        if (previous != Idle) throw new InvalidOperationException("A session read is already in progress.");
-        try { return await read(input, cancellationToken).ConfigureAwait(false); }
-        finally { Volatile.Write(ref state, Idle); }
+        NpgsqlConnection connection;
+        // Only the ownership transfer is serialized. Never hold the lock across I/O.
+        lock (available)
+        {
+            ObjectDisposedException.ThrowIf(disposal is not null, this);
+            if (available.Count == 0) throw new InvalidOperationException("All session connections are in use.");
+            connection = available.Pop();
+        }
+        try { return await read(connection, input, cancellationToken).ConfigureAwait(false); }
+        finally { lock (available) available.Push(connection); }
     }
 
-    /// <summary>Return the connection to the pool. Finish the current read before disposing.</summary>
-    public ValueTask DisposeAsync() => Interlocked.CompareExchange(ref state, Disposed, Idle) switch
+    /// <summary>Return every connection to the pool. Finish all reads before disposing.</summary>
+    /// <exception cref="InvalidOperationException">A read is still in flight.</exception>
+    public ValueTask DisposeAsync()
     {
-        Idle => connection.DisposeAsync(),
-        Disposed => ValueTask.CompletedTask,
-        _ => throw new InvalidOperationException("Finish the current session read before disposal.")
-    };
+        lock (available)
+        {
+            if (available.Count != capacity)
+                throw new InvalidOperationException("Finish all session reads before disposal.");
+            return new(disposal ??= ReleaseAsync(available));
+        }
+    }
+
+    internal static Task ReleaseAsync(IEnumerable<NpgsqlConnection> connections) =>
+        Task.WhenAll(connections.Select(async connection => await connection.DisposeAsync().ConfigureAwait(false)));
 }
