@@ -698,3 +698,34 @@ Build checks scalar encodings, complete coverage and collisions including the ve
 collations, foreign keys, checks and schema initialization in the storage declaration. No migration is inferred.
 Declare `TransitionReceipts` there, then share `registration.ForServices(await bindings.PrepareReceiptsAsync(database))`
 across typed repository lookups. The registration retains the host's explicit authority.
+
+### Publish a per-input index on request
+
+By default the hosted worker finishes the first generation before startup returns. For a service
+that can keep answering from its source, configure the same worker before hosting it.
+
+```csharp
+var index = new PostgresPerInputIndex<Page[]>(database, binding)
+    .Watch<Stock>(stockTable)
+    .PublishOnDemand(error => error is ElasticMaterializationTransportException { Retryable: true }
+                              or NpgsqlException { IsTransient: true });
+services.AddHostedService(_ => index);
+// In the publication endpoint
+await index.RequestPublicationAsync(ct);
+```
+
+Startup installs transactional capture and pins the mode in the definition. Use a fresh target
+namespace when changing modes. Before a request, Active is zero and Building is null. The request
+commits the intent to build generation 1 without scanning inputs or contacting the target. On
+repeated requests the same generation remains scheduled or active. BeginAsync is for later rebuilds.
+
+The hosted loop retries classified failures at a fixed interval (one second by default). The
+predicate can log the exception. Other errors propagate, as do failures from manual RunOnceAsync.
+After a restart the worker reattaches to pending or active work. A failed preparation can repeat the
+key scan. A lost replacement acknowledgment can repeat a complete document write and increment
+its physical version. This is at-least-once delivery.
+
+Serve from the source until StatusAsync reports a nonzero Active. Applications that support reads
+during source outages should retain the active routing decision or read the published alias directly.
+A fixed parent is still required for WatchThrough. A changing assignment table needs its own
+invalidation strategy.
