@@ -15,11 +15,12 @@ public sealed class PartitionedMigrationTests(ITestOutputHelper output)
     public async Task Complete_scope_matches_in_reverse_order_and_covers_all_buckets()
     {
         using var verifier = new PartitionedMigration(Run);
-        var keys = Enumerable.Range(0, MaximumRows).Select(i => i.ToString());
+        const int count = 1024;
+        var keys = Enumerable.Range(0, count).Select(i => i.ToString());
         var result = await verifier.VerifyAsync(Rows(keys), Rows(keys.Reverse()));
         Assert.Equal(Run, result.Run);
         Assert.Equal(256, result.Buckets.Length);
-        Assert.Equal(MaximumRows, result.Buckets.Sum(bucket => bucket.Count));
+        Assert.Equal(count, result.Buckets.Sum(bucket => bucket.Count));
     }
 
     [ScaleFact]
@@ -54,8 +55,7 @@ public sealed class PartitionedMigrationTests(ITestOutputHelper output)
     [Fact]
     public async Task Skew_releases_intermediate_runs_and_detects_duplicates_across_runs()
     {
-        var keys = Enumerable.Range(0, int.MaxValue).Select(i => i.ToString())
-            .Where(key => SHA256.HashData(Encoding.UTF8.GetBytes(key))[0] == 42).Take(650).ToArray();
+        var keys = SkewedKeys(650);
         using var verifier = new PartitionedMigration(Run, bufferBytes: 32768, spillLimit: 8 * 1024 * 1024);
         var result = await verifier.VerifyAsync(Rows(keys, 3500), Rows(keys.Reverse(), 3500));
         output.WriteLine($"skew peak={verifier.PeakSpillBytes} read={verifier.ReadBytes}");
@@ -125,18 +125,65 @@ public sealed class PartitionedMigrationTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Active_workspace_excludes_disposal_and_sweeping()
+    public async Task Disposal_from_an_active_callback_defers_cleanup_until_verification_exits()
     {
         using var verifier = new PartitionedMigration(Run);
         await verifier.VerifyAsync(Rows(["a"]), Rows(["a"]), onVerified: bucket =>
         {
             if (bucket.Prefix != 0) return;
-            Assert.Throws<InvalidOperationException>(verifier.Dispose);
+            verifier.Dispose();
+            Assert.True(Directory.Exists(verifier.Workspace.FullName));
             Assert.False(PartitionedMigration.TryReclaim(verifier.Workspace));
         });
-        verifier.Dispose();
         Assert.False(Directory.Exists(verifier.Workspace.FullName));
         await Assert.ThrowsAsync<ObjectDisposedException>(() => verifier.ResumeAsync());
+    }
+
+    [Fact]
+    public async Task Failed_write_and_scan_cleanup_preserve_the_original_quota_error()
+    {
+        var blocked = true;
+        var attempts = 0;
+        // Each single-character key and JSON string uses 12 framed bytes. The third write fails.
+        using var verifier = new PartitionedMigration(Run, spillLimit: 24)
+        {
+            DeleteChunk = path =>
+            {
+                attempts++;
+                if (blocked) throw new IOException("Injected delete failure.");
+                File.Delete(path);
+            }
+        };
+        await Fails(MigrationVerificationFailure.SpillLimit, () =>
+            verifier.VerifyAsync(Rows(["a", "b", "c"]), Rows([])));
+        Assert.Equal(2, attempts);
+        Assert.Equal(3, verifier.Workspace.EnumerateFiles("*.chunk").Count());
+        await Assert.ThrowsAsync<IOException>(() => verifier.VerifyAsync(Rows(["a"]), Rows(["a"])));
+        blocked = false;
+        var result = await verifier.VerifyAsync(Rows(["a"]), Rows(["a"]));
+        Assert.Equal(1, result.Buckets.Sum(bucket => bucket.Count));
+        Assert.Empty(verifier.Workspace.EnumerateFiles("*.chunk"));
+    }
+
+    [Fact]
+    public async Task Failed_merge_deletion_retries_without_counting_detached_inputs_twice()
+    {
+        var keys = SkewedKeys(100);
+        var blocked = true;
+        using var verifier = new PartitionedMigration(Run, bufferBytes: 32768, spillLimit: 1_000_000)
+        {
+            DeleteChunk = path =>
+            {
+                if (blocked) throw new UnauthorizedAccessException("Injected delete failure.");
+                File.Delete(path);
+            }
+        };
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            verifier.VerifyAsync(Rows(keys, 3500), Rows(keys.Reverse(), 3500)));
+        blocked = false;
+        var receipt = await verifier.ResumeAsync();
+        Assert.Equal(keys.Length, receipt.Buckets[42].Count);
+        Assert.Empty(verifier.Workspace.EnumerateFiles("*.chunk"));
     }
 
     [Fact]
@@ -146,11 +193,13 @@ public sealed class PartitionedMigrationTests(ITestOutputHelper output)
         var unexpected = verifier.Workspace.CreateSubdirectory("unexpected");
         try
         {
-            Assert.ThrowsAny<IOException>(verifier.Dispose);
+            verifier.Dispose();
+            Assert.IsAssignableFrom<IOException>(verifier.CleanupFailure);
             await Assert.ThrowsAsync<ObjectDisposedException>(() => verifier.VerifyAsync(Rows([]), Rows([])));
         }
         finally { unexpected.Delete(); }
         verifier.Dispose();
+        Assert.Null(verifier.CleanupFailure);
         Assert.False(Directory.Exists(verifier.Workspace.FullName));
     }
 
@@ -194,10 +243,15 @@ public sealed class PartitionedMigrationTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Spill_and_row_limits_are_distinct_failures()
+    public async Task Spill_limit_is_a_distinct_failure()
     {
         using var full = new PartitionedMigration(Run, spillLimit: 10);
         await Fails(MigrationVerificationFailure.SpillLimit, () => full.VerifyAsync(Rows(["a"]), Rows(["a"])));
+    }
+
+    [ScaleFact]
+    public async Task Row_limit_is_a_distinct_failure()
+    {
         using var many = new PartitionedMigration(Run);
         await Fails(MigrationVerificationFailure.RowLimit, () =>
             many.VerifyAsync(Rows(Enumerable.Repeat("a", MaximumRows + 1)), Rows([])));
@@ -219,6 +273,9 @@ public sealed class PartitionedMigrationTests(ITestOutputHelper output)
             yield return new(new string('k', keyLength), ObservationValue.FromString(new string('v', valueLength)));
         }
     }
+
+    static string[] SkewedKeys(int count) => [.. Enumerable.Range(0, int.MaxValue).Select(i => i.ToString())
+        .Where(key => SHA256.HashData(Encoding.UTF8.GetBytes(key))[0] == 42).Take(count)];
 
     static async Task Fails(MigrationVerificationFailure reason, Func<Task> action) =>
         Assert.Equal(reason, (await Assert.ThrowsAsync<MigrationVerificationException>(action)).Reason);

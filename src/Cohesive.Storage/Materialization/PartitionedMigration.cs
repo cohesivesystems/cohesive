@@ -62,12 +62,16 @@ public sealed class PartitionedMigration : IDisposable
     readonly MigrationRun run;
     readonly int bufferBytes;
     readonly long spillLimit;
+    // Detached files cannot be read again. Drain them before allowing any more spill writes.
+    readonly Queue<string> retired = new();
+    internal Action<string> DeleteChunk { get; init; } = File.Delete;
     long used;
     internal long PeakSpillBytes { get; private set; }
     internal long ReadBytes { get; private set; }
     bool disposed;
     bool removed;
-    int busy;
+    readonly Lock lifecycle = new();
+    bool busy;
     bool complete;
     Manifest? expected;
     Manifest? actual;
@@ -165,33 +169,39 @@ public sealed class PartitionedMigration : IDisposable
         CancellationToken cancellationToken = default, Action<MigrationBucket>? onVerified = null) =>
         ExecuteAsync(null, candidate, cancellationToken, onVerified);
 
-    void Enter()
-    {
-        if (Interlocked.CompareExchange(ref busy, 1, 0) != 0)
-            throw new InvalidOperationException("Verification or disposal already running.");
-    }
-
     async Task<PartitionedMigrationReceipt> ExecuteAsync(IAsyncEnumerable<KeyValuePair<string, ObservationValue>>? reference,
         IAsyncEnumerable<KeyValuePair<string, ObservationValue>>? candidate, CancellationToken cancellationToken,
         Action<MigrationBucket>? onVerified)
     {
-        Enter();
-        try
+        lock (lifecycle)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            if (busy) throw new InvalidOperationException("Verification already running.");
+            busy = true;
+        }
+        try
+        {
             if (complete) throw new InvalidOperationException("A completed verifier cannot accept another scope.");
             if (expected is null ? reference is null : reference is not null)
                 throw new InvalidOperationException("Use VerifyAsync before the reference seals and ResumeAsync afterwards.");
             if (actual is null ? candidate is null : candidate is not null)
                 throw new InvalidOperationException("Supply the candidate exactly when its scan has not sealed.");
             cancellationToken.ThrowIfCancellationRequested();
+            DrainRetired();
             if (reference is not null) expected = await Scan(reference, cancellationToken).ConfigureAwait(false);
             if (candidate is not null) actual = await Scan(candidate, cancellationToken).ConfigureAwait(false);
             var receipt = Compare(expected!, actual!, cancellationToken, onVerified);
             complete = true;
             return receipt;
         }
-        finally { Volatile.Write(ref busy, 0); }
+        finally
+        {
+            lock (lifecycle)
+            {
+                busy = false;
+                if (disposed) Cleanup();
+            }
+        }
     }
 
     PartitionedMigrationReceipt Compare(Manifest reference, Manifest candidate, CancellationToken cancellationToken,
@@ -207,11 +217,12 @@ public sealed class PartitionedMigration : IDisposable
             Reduce(right, cancellationToken);
             var bucket = CompareBucket((byte)index, left, right, cancellationToken);
             verified[index] = bucket;
-            Remove(left);
+            Retire(left);
+            Retire(right);
             left.Clear();
-            Remove(right);
             right.Clear();
             onVerified?.Invoke(bucket);
+            DrainRetired();
         }
         cancellationToken.ThrowIfCancellationRequested();
         return new(run, [.. verified.Select(item => item!)]);
@@ -268,7 +279,8 @@ public sealed class PartitionedMigration : IDisposable
         }
         catch
         {
-            Remove(buckets.SelectMany(list => list));
+            Retire(buckets.SelectMany(list => list));
+            TryDrainAfterFailure();
             throw;
         }
 
@@ -296,7 +308,8 @@ public sealed class PartitionedMigration : IDisposable
             var merged = Write(Merge(group, token), token);
             chunks.Enqueue(merged);
             for (var i = 0; i < group.Length; i++) chunks.Dequeue();
-            Remove(group);
+            Retire(group);
+            DrainRetired();
         }
     }
 
@@ -344,9 +357,10 @@ public sealed class PartitionedMigration : IDisposable
         var path = Path.Combine(Workspace.FullName, Path.GetRandomFileName() + ".chunk");
         var count = 0;
         long size = 0;
+        var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         try
         {
-            using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            using var file = output;
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             foreach (var entry in entries)
             {
@@ -363,8 +377,9 @@ public sealed class PartitionedMigration : IDisposable
         }
         catch
         {
-            File.Delete(path);
             used -= size;
+            retired.Enqueue(path);
+            TryDrainAfterFailure();
             throw;
         }
     }
@@ -408,12 +423,30 @@ public sealed class PartitionedMigration : IDisposable
         }
     }
 
-    void Remove(IEnumerable<Chunk> chunks)
+    void Retire(IEnumerable<Chunk> chunks)
     {
         foreach (var chunk in chunks)
         {
-            File.Delete(chunk.Path);
             used -= chunk.Size;
+            retired.Enqueue(chunk.Path);
+        }
+    }
+
+    void DrainRetired()
+    {
+        while (retired.TryPeek(out var path))
+        {
+            DeleteChunk(path);
+            retired.Dequeue();
+        }
+    }
+
+    void TryDrainAfterFailure()
+    {
+        try { DrainRetired(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // Preserve the original failure. The queue still owns the failed path and all later paths.
         }
     }
 
@@ -446,27 +479,38 @@ public sealed class PartitionedMigration : IDisposable
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
 
-    /// <summary>Closes the verifier before removing its private spool. Retry disposal if deletion failed.</summary>
-    /// <exception cref="InvalidOperationException">A verification or disposal operation is running.</exception>
-    /// <exception cref="IOException">Spool deletion failed.</exception>
-    /// <exception cref="UnauthorizedAccessException">The spool could not be removed.</exception>
+    /// <summary>Last workspace cleanup error, or null if cleanup has not failed or a retry succeeded.</summary>
+    public Exception? CleanupFailure { get; private set; }
+
+    /// <summary>Closes admission immediately and removes the workspace when any active verification exits.</summary>
+    /// <remarks>Does not cancel or block an active call. After it finishes, inspect <see cref="CleanupFailure"/>
+    /// and call Dispose again to retry failed cleanup. Cleanup never replaces the verification failure.</remarks>
     public void Dispose()
     {
-        Enter();
+        lock (lifecycle)
+        {
+            disposed = true;
+            if (!busy) Cleanup();
+        }
+    }
+
+    void Cleanup()
+    {
+        if (removed) return;
         try
         {
-            if (removed) return;
-            disposed = true;
-            try
-            {
-                using (lease)
-                    foreach (var chunk in Workspace.EnumerateFiles("*.chunk")) chunk.Delete();
-                File.Delete(Path.Combine(Workspace.FullName, LeaseName));
-                Workspace.Delete();
-            }
-            catch (DirectoryNotFoundException) { }
-            removed = true;
+            using (lease)
+                foreach (var chunk in Workspace.EnumerateFiles("*.chunk")) chunk.Delete();
+            File.Delete(Path.Combine(Workspace.FullName, LeaseName));
+            Workspace.Delete();
         }
-        finally { Volatile.Write(ref busy, 0); }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            CleanupFailure = error;
+            return;
+        }
+        CleanupFailure = null;
+        removed = true;
     }
 }

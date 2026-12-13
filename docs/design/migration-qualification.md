@@ -46,11 +46,13 @@ Handle `MigrationVerificationException.Reason` directly. `Mismatch` and `Duplica
 
 The verifier allows 100,000 rows per side and 4 KiB each for the strict UTF-8 key and canonical JSON value. It partitions by the first SHA-256 byte of the key and sorts under a 32 MiB estimated record budget. Each merge opens at most eight input runs per side. The 4 GiB spill ceiling counts live file payloads including replacements. A completed merge replaces its inputs before their deletion. Files are hashed during decoding. A bucket yields evidence only after both streams are exhausted, checksums pass and every key and value matches. All 256 buckets, including empty buckets, contribute to the final receipt.
 
-Dispose after verification stops. Concurrent disposal is rejected. A deletion failure closes the verifier to further work and permits another disposal attempt. At application startup, call `PartitionedMigration.SweepAbandoned()` on a local filesystem that enforces exclusive file sharing. It reclaims marked workspaces whose leases can be acquired and skips active, unmarked, or unfamiliar directories. Legacy unmarked directories need separate operator cleanup. Spill contains plaintext candidate and reference records. Use private temporary storage suitable for those data.
+Failed scans and writes preserve their original exception if chunk deletion also fails. Retired files leave active spill accounting immediately, and the verifier retries pending deletions before allocating more space. A persistent filesystem error blocks the retry with the underlying I/O or permissions error.
+
+Disposal closes the verifier to new work. If a call is active, it finishes normally and then releases the workspace. Use the cancellation token to stop a call early. After the call and disposal finish, inspect `CleanupFailure` for a workspace deletion error and call `Dispose()` again to retry. At application startup, call `PartitionedMigration.SweepAbandoned()` on a local filesystem that enforces exclusive file sharing. It reclaims marked workspaces whose leases can be acquired and skips active, unmarked, or unfamiliar directories. Legacy unmarked directories need separate operator cleanup. Spill contains plaintext candidate and reference records. Use private temporary storage suitable for those data.
 
 ### Qualification
 
-Ordinary tests include a reverse-order 100,000-row comparison without performance gates. They also cover corrupt frames and values, duplicate keys on each side, oversized fields, spill exhaustion, retries and cleanup. For the machine-dependent profile run the following test by itself.
+Ordinary tests compare 1,024 rows in reverse order and cover all 256 buckets. They also cover corrupt frames and values, duplicate keys on each side, oversized fields, spill exhaustion, retries and cleanup. The 100,001-row rejection test and the 100,000-row comparison require `COHESIVE_MIGRATION_SCALE=1`. Run the comparison by itself to isolate memory sampling.
 
 ```sh
 COHESIVE_MIGRATION_SCALE=1 dotnet test src/Cohesive.Tests -c Release \
@@ -66,4 +68,4 @@ On the same local host, 650 keys in bucket 42 with 3,500 padding characters and 
 | Retained merge levels and separate checksum pass | 13,730,220 | 27,460,440 |
 | Incremental replacement and inline checksums | 5,964,078 | 11,860,730 |
 
-The isolated near-limit run completed locally in 3.97 seconds with 239,295,600 bytes of sampled managed growth. This single observation includes synthetic input generation and local file I/O.
+The isolated near-limit run completed locally in 4.32 seconds with 198,865,832 bytes of sampled managed growth. This single observation includes synthetic input generation and local file I/O.
