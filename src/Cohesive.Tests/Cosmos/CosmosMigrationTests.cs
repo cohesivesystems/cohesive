@@ -2,10 +2,11 @@ using Cohesive.Adapters.Cosmos;
 using Cohesive.Relations.Migrations;
 using Cohesive.Relations.TestFixtures;
 using Microsoft.Azure.Cosmos;
+using Xunit.Abstractions;
 
 namespace Cohesive.Tests.Cosmos;
 
-public sealed class CosmosMigrationTests
+public sealed class CosmosMigrationTests(ITestOutputHelper output)
 {
     internal static async Task<List<KeyValuePair<string, ObservationValue>>> Read(CosmosMigrationGeneration generation, int limit = 1000)
     {
@@ -26,17 +27,29 @@ public sealed class CosmosMigrationTests
             var second = await CosmosMigrationGeneration.CreateAsync(db, fixture.Mapping);
             var expected = MigrationReference.Evaluate(fixture.Mapping, fixture.Roots, fixture.Related);
             foreach (var (key, value) in expected.Rows)
-            {
                 await first.WriteAsync(key, value);
-                await first.WriteAsync(key, value);
-            }
-            await Assert.ThrowsAsync<InvalidOperationException>(() => first.WriteAsync("17",
+            using var restarted = MigrationCosmosFactAttribute.Client();
+            var reopened = await CosmosMigrationGeneration.OpenAsync(restarted.GetDatabase(db.Id), fixture.Mapping, first.Generation);
+            await reopened.WriteAsync("17", expected.Rows["17"]);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => reopened.WriteAsync("17",
                 ObservationValue.FromObject(new MigrationFixture.Summary("17", "OTHER"))));
-            expected.Verify(await Read(first));
+            expected.Verify(await Read(reopened));
             Assert.Empty(await Read(second));
             await Assert.ThrowsAsync<InvalidOperationException>(async () => await Read(first, 1));
+            await db.GetContainer(second.Generation.Value).CreateItemAsync(
+                new { id = "malformed", mapping = fixture.Mapping.Fingerprint() }, new PartitionKey("malformed"));
+            var invalid = await Assert.ThrowsAsync<InvalidOperationException>(() => Read(second));
+            Assert.Contains("summary", invalid.Message);
+            await second.DeleteAsync();
+            var missing = await Assert.ThrowsAsync<CosmosException>(() =>
+                CosmosMigrationGeneration.OpenAsync(db, fixture.Mapping, second.Generation));
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, missing.StatusCode);
         }
-        finally { await db.DeleteAsync(); }
+        finally
+        {
+            try { await db.DeleteAsync(); }
+            catch (Exception error) { output.WriteLine($"Cleanup failed for {db.Id}: {error.Message}"); }
+        }
     }
 }
 

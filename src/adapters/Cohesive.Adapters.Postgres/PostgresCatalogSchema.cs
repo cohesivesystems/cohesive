@@ -21,7 +21,23 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
     {
         ArgumentNullException.ThrowIfNull(database);
         await using var batch = database.CreateBatch();
-        Add("SELECT set_config('standard_conforming_strings','on',true)");
+        return await ValidateAsync(batch, policy, Scope.OwnedTable, token).ConfigureAwait(false);
+    }
+
+    // A read projection owns only its referenced columns. Leave caller transaction settings untouched.
+    internal async Task ValidateProjectionAsync(NpgsqlTransaction transaction, CancellationToken token)
+    {
+        if (tables.IsEmpty) return;
+        await using var batch = new NpgsqlBatch(transaction.Connection, transaction);
+        await ValidateAsync(batch, PostgresSchemaInitialization.ValidateOnly, Scope.Projection, token).ConfigureAwait(false);
+    }
+
+    enum Scope { OwnedTable, Projection }
+
+    async Task<Admission> ValidateAsync(NpgsqlBatch batch, PostgresSchemaInitialization policy, Scope scope, CancellationToken token)
+    {
+        var projection = scope == Scope.Projection;
+        if (!projection) Add("SELECT set_config('standard_conforming_strings','on',true)");
         var resultCounts = new int[tables.Length];
         var tableIndex = 0;
         foreach (var table in tables)
@@ -66,7 +82,7 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
             resultCounts[tableIndex++] = batch.BatchCommands.Count - start;
         }
         await using var reader = await batch.ExecuteReaderAsync(token).ConfigureAwait(false);
-        await reader.NextResultAsync(token).ConfigureAwait(false);
+        if (!projection) await reader.NextResultAsync(token).ConfigureAwait(false);
         var missing = 0;
         var fences = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         tableIndex = 0;
@@ -93,7 +109,7 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                     throw Failure(Diagnostic.ColumnMismatch, table.Sql, column.Name);
                 if (column.Identity is { } identity && actual.Identity != identity) throw Failure(Diagnostic.IdentityMismatch, table.Sql, column.Name);
             }
-            if (found.Count != table.Columns.Length) throw Failure(Diagnostic.UndeclaredColumns, table.Sql);
+            if (!projection && found.Count != table.Columns.Length) throw Failure(Diagnostic.UndeclaredColumns, table.Sql);
             await reader.NextResultAsync(token).ConfigureAwait(false);
             var matched = new bool[table.Keys.Length];
             var names = new HashSet<string>(StringComparer.Ordinal);
@@ -112,7 +128,7 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                 }
             }
             if (matched.Any(value => !value)) throw Failure(Diagnostic.KeyMismatch, table.Sql);
-            fences.Add(table.Sql, names);
+            if (!projection) fences.Add(table.Sql, names);
             await reader.NextResultAsync(token).ConfigureAwait(false);
             if (!table.References.IsDefaultOrEmpty)
                 foreach (var reference in table.References)

@@ -82,19 +82,26 @@ internal static class PostgresNpgsqlExecution
         PostgresNpgsqlCommand sourceCommand, CancellationToken cancellationToken)
     {
         return new(await ExecuteCommandRowsAsync(command, sourceCommand, DecodeRaw, cancellationToken).ConfigureAwait(false));
-        async ValueTask<ImmutableArray<object?>> DecodeRaw(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
-            CancellationToken token)
-        {
-            var row = ImmutableArray.CreateBuilder<object?>(sourceCommand.ResultTypes.Length);
-            for (var ordinal = 0; ordinal < sourceCommand.ResultTypes.Length; ordinal++)
-                row.Add(await reader.IsDBNullAsync(ordinal, token).ConfigureAwait(false) ? null
-                    : await PostgresRelationQueryScalarCatalog.ReadAsync(reader, ordinal,
-                        sourceCommand.ResultTypes[ordinal], budget, token).ConfigureAwait(false));
-            return row.MoveToImmutable();
-        }
+        ValueTask<ImmutableArray<object?>> DecodeRaw(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken token) => ReadRawRowAsync(reader, sourceCommand.ResultTypes, budget, token);
+    }
+
+    internal static async ValueTask<ImmutableArray<object?>> ReadRawRowAsync(NpgsqlDataReader reader,
+        ImmutableArray<PostgresRelationQueryScalarType> types, PostgresNpgsqlResultBudget budget, CancellationToken token)
+    {
+        var row = ImmutableArray.CreateBuilder<object?>(types.Length);
+        for (var ordinal = 0; ordinal < types.Length; ordinal++)
+            row.Add(await reader.IsDBNullAsync(ordinal, token).ConfigureAwait(false) ? null
+                : await PostgresRelationQueryScalarCatalog.ReadAsync(reader, ordinal,
+                    types[ordinal], budget, token).ConfigureAwait(false));
+        return row.MoveToImmutable();
     }
 
     internal static void BindParameters(NpgsqlCommand command, ImmutableArray<PostgresNpgsqlParameter> parameters,
+        ImmutableArray<PostgresRelationQueryScalarType> resultTypes, bool permitTemporalValues) =>
+        BindParameters(command.Parameters, parameters, resultTypes, permitTemporalValues);
+
+    internal static void BindParameters(NpgsqlParameterCollection destination, ImmutableArray<PostgresNpgsqlParameter> parameters,
         ImmutableArray<PostgresRelationQueryScalarType> resultTypes, bool permitTemporalValues)
     {
         var temporalMetadata = resultTypes.Any(IsTemporal);
@@ -112,7 +119,7 @@ internal static class PostgresNpgsqlExecution
         {
             if (parameter.ScalarType is null && (parameter.Value is not DBNull || parameter.IsArray))
                 throw new ArgumentException("An untyped PostgreSQL parameter must be a scalar SQL null.", nameof(parameters));
-            command.Parameters.Add(new NpgsqlParameter
+            destination.Add(new NpgsqlParameter
             {
                 NpgsqlDbType = parameter.ScalarType is { } type
                     ? PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(type, parameter.IsArray)
