@@ -1,0 +1,146 @@
+using Cohesive.Relations.Compilation;
+using Cohesive.Relations.Diagnostics;
+using Cohesive.Relations.Execution;
+using Cohesive.Relations.IR;
+using Cohesive.Relations.Model;
+
+namespace Cohesive.Relations.Authoring;
+
+/// <summary>A lookup that can invalidate a root, including a missing target or an empty child set.</summary>
+/// <remarks>Use target identity for forward edges and owner identity for inverse edges.
+/// Scope persisted keys to this relation revision and partition.</remarks>
+public readonly record struct RootDependency(string Root, Type Source, string Key);
+
+/// <summary>Successful mapped page and the lookup keys to replace alongside its documents.</summary>
+public sealed record RootedPage<TResult>(IReadOnlyList<TResult> Rows, IReadOnlyCollection<RootDependency> Dependencies);
+
+/// <summary>Provider bindings for complete, bounded lookups on a single rooted traversal tree.</summary>
+public sealed class RootedPageSources
+{
+    internal delegate Task Read(RelationQueryInMemorySources sources, IReadOnlyList<string> keys, CancellationToken token);
+    internal readonly Dictionary<Type, Read> Readers = [];
+
+    /// <summary>Reads all matching rows by target ID or inverse owner ID. Throw on incomplete reads.
+    /// Use global string row identities and enforce a provider-side limit with overflow detection.</summary>
+    public RootedPageSources Bind<T>(Func<IReadOnlyList<string>, CancellationToken, Task<T[]>> read) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(read);
+        Readers.Add(typeof(T), async (sources, keys, token) =>
+        {
+            T[] rows = keys.Count == 0 ? [] : await read(keys, token).ConfigureAwait(false);
+            sources.Bind(rows);
+        });
+        return this;
+    }
+}
+
+public sealed partial class RootedRelation<TResult>
+{
+    /// <summary>Hydrates one caller-selected page using the compiled relationships, then evaluates the original relation.
+    /// Accepts one root and a distinct CLR type per traversal. A failed read or evaluation never returns a partial page.</summary>
+    public async Task<RootedPage<TResult>> ReadPageAsync<TRoot>(
+        IEnumerable<TRoot> roots, RootedPageSources bindings, int maximumRows,
+        CancellationToken cancellationToken = default) where TRoot : notnull
+    {
+        ArgumentNullException.ThrowIfNull(roots);
+        ArgumentNullException.ThrowIfNull(bindings);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRows);
+        cancellationToken.ThrowIfCancellationRequested();
+        var contract = Plan.InputContract;
+        if (contract.Sources.Length != 1 || !sourceTypes.TryGetValue(typeof(TRoot), out var shape)
+            || shape != contract.Sources[0].Shape)
+            throw new ArgumentException("Supply the single authored root type.", nameof(roots));
+
+        var sources = new RelationQueryInMemorySources(Plan, sourceTypes, maximumRows, prepareScalarReaders: true)
+            .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull);
+        var admit = RootedInputAdmission<TRoot>.Prepare(sources.RootShape);
+        var identity = sources.DefaultRootIdentity;
+        var supplied = new List<RelationQuerySuppliedRoot>();
+        var identities = new HashSet<string>();
+        var rootRows = new List<PageRow>();
+        foreach (var root in roots)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (supplied.Count == maximumRows)
+                throw new ArgumentException("Root page exceeds its row limit.", nameof(roots));
+            var row = admit(root);
+            row.TryGetField(identity, out var key);
+            var id = RelationQueryEvaluationBuilder.RequireRootIdentity(key, identity);
+            if (!identities.Add(id))
+                throw new ArgumentException("Duplicate root identity.", nameof(roots));
+            supplied.Add(RelationQuerySuppliedRoot.FromObservation(id, row));
+            rootRows.Add(new(id, row.Value, [id]));
+        }
+
+        var inputs = new Dictionary<ValueBindingId, List<PageRow>> { [contract.Sources[0].Binding] = rootRows };
+        var dependencies = new HashSet<RootDependency>();
+        var pending = contract.Traversals.ToList();
+        var readers = new Dictionary<Type, RootedPageSources.Read>(bindings.Readers);
+        if (pending.Count != readers.Count || pending.Select(t => t.ResultShape).Distinct().Count() != pending.Count
+            || readers.Keys.Any(type => !sourceTypes.TryGetValue(type, out var bound)
+                || !pending.Any(edge => edge.ResultShape == bound)))
+            throw new ArgumentException("Bind exactly one distinct CLR type per traversal.", nameof(bindings));
+        while (pending.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var edge = pending.FirstOrDefault(t => inputs.ContainsKey(t.From))
+                ?? throw new NotSupportedException("Page reads require a rooted traversal tree.");
+            pending.Remove(edge);
+            var type = readers.Keys.Single(type => sourceTypes[type] == edge.ResultShape);
+            var read = readers[type];
+
+            // Retain the owners of each request even when the provider returns no matching row.
+            var requests = new Dictionary<string, HashSet<string>>();
+            var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
+            foreach (var parent in inputs[edge.From])
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var key = inverse ? parent.Id : Reference(parent.Value, edge);
+                if (key is null)
+                    continue;
+                if (!requests.TryGetValue(key, out var rootsForKey))
+                    requests.Add(key, rootsForKey = []);
+                foreach (var root in parent.Roots)
+                {
+                    if (!rootsForKey.Add(root))
+                        continue;
+                    dependencies.Add(new(root, type, key));
+                    if (dependencies.Count > maximumRows)
+                        throw new InvalidOperationException("Page dependency limit exceeded.");
+                }
+            }
+
+            await read(sources, requests.Keys.Order(StringComparer.Ordinal).ToArray(), cancellationToken).ConfigureAwait(false);
+            var children = new List<PageRow>();
+            foreach (var (id, value) in sources.Snapshot(edge.Input.Id))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var key = inverse ? Reference(value, edge) : id;
+                if (key is null || !requests.TryGetValue(key, out var affected))
+                    throw new InvalidOperationException($"Reader for {type} returned a row outside its requested keys.");
+                children.Add(new(id, value, affected));
+            }
+            inputs.Add(edge.Result, children);
+        }
+
+        var evaluator = sources.Build(Definition);
+        var evaluation = new RelationQueryEvaluationBuilder(Definition, new(Guid.NewGuid().ToString("N")))
+            .Supply(supplied).Build();
+        var outcome = await evaluator.EvaluateAsync(evaluation, cancellationToken).ConfigureAwait(false);
+        if (!outcome.IsSuccessful)
+            throw new InvalidOperationException($"Page evaluation failed: {outcome.Status}. " +
+                string.Join(" ", outcome.Diagnostics.Select(d => d.Message)));
+        return new(Materialize(outcome, cancellationToken), dependencies);
+    }
+
+    sealed record PageRow(string Id, ObservationValue Value, HashSet<string> Roots);
+
+    static string? Reference(ObservationValue value, RelationQueryTraversalInputContract edge)
+    {
+        if (!value.TryGetField(edge.Definition.SourceReference, out var key) || key.Kind == ObservationValueKind.Null)
+            return null;
+        if (key.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(key.String))
+            throw new NotSupportedException("Page reads require scalar string relationship keys.");
+        return key.String;
+    }
+}

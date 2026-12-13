@@ -46,6 +46,7 @@ public sealed class RelationQueryInMemorySources
     bool explicitPlacement;
     string? rootIdentityField;
     internal GraphShapeId RootShape => GetGraphShape(new(plan.InputContract.Sources.Single(s => s.Role == RelationQuerySourceInputRole.RelationRoot), null));
+    internal string DefaultRootIdentity => DefaultIdentityField(new(plan.InputContract.Sources.Single(), null));
     internal bool UsesDefaultPlacement => !explicitPlacement;
     internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input];
     internal bool HasScopedChildren(RelationQueryInputId input) => ownerScopedInputs.Contains(input);

@@ -13,7 +13,7 @@ namespace Cohesive.Relations.Authoring;
 /// <typeparam name="TResult">CLR projection of the declared nested result shape.</typeparam>
 /// <remarks>The retained relation is the shared definition. Keyed queries add only invocation selection;
 /// neither path owns a second set of joins, filters or field mappings.</remarks>
-public sealed class RootedRelation<TResult> where TResult : class
+public sealed partial class RootedRelation<TResult> where TResult : class
 {
     readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
     readonly Lazy<Func<ObservationValue, TResult?>> materializer = new(ObservationMaterializer.PrepareJsonValue<TResult>);

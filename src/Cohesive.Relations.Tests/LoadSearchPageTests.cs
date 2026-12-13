@@ -1,0 +1,111 @@
+using Cohesive.Relations.Authoring;
+using Cohesive.Relations.IR;
+using Cohesive.Relations.Model;
+
+namespace Cohesive.Relations.Tests;
+
+public sealed class LoadSearchPageTests
+{
+    public sealed record Load(string Id, string CustomerId, string? CarrierId, string? EquipmentId);
+    public sealed record Customer(string Id, string Name);
+    public sealed record Carrier(string Id, string Name);
+    public sealed record Equipment(string Id, string TypeId);
+    public sealed record EquipmentType(string Id, string Name);
+    public sealed record Preferences(string Id, string Name);
+    public sealed record Profile(string Id, string Name);
+    public sealed record Stop(string Id, string LoadId, string FacilityId);
+    public sealed record Facility(string Id, string Name);
+    public sealed record Shipment(string Id, string LoadId, string Name);
+    public sealed record TrackingEvent(string Id, string LoadId, string Name);
+    public sealed record DispatchNote(string Id, string LoadId, string Name);
+    public sealed record Item(string Id, string? Name);
+    public sealed record Document(string Id, string? Customer, string? Carrier, string? EquipmentType,
+        string? Preferences, string? Profile, IReadOnlyList<Item> Stops, IReadOnlyList<Item> Shipments,
+        IReadOnlyList<Item> Events, IReadOnlyList<Item> Notes);
+
+    static RootedRelation<Document> Search()
+    {
+        var a = RelationQuery.Expression();
+        var loads = a.Source<Load>();
+        var customer = a.Traverse(loads, loads.Binding,
+            a.Relationship<Load, Customer>(x => x.CustomerId, id: new("CustomerLink")),
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        var carrier = a.Traverse(customer, loads.Binding,
+            a.Relationship<Load, Carrier>(x => x.CarrierId, id: new("CarrierLink")),
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        var equipment = a.Traverse(carrier, loads.Binding,
+            a.Relationship<Load, Equipment>(x => x.EquipmentId, id: new("EquipmentLink")),
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        var equipmentType = a.Traverse(equipment, equipment.Binding,
+            a.Relationship<Equipment, EquipmentType>(x => x.TypeId, id: new("EquipmentTypeLink")),
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        var preferences = a.Traverse(equipmentType, customer.Binding,
+            a.Relationship<Customer, Preferences>(x => x.Id, id: new("PreferencesLink")),
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        var profile = a.Traverse(preferences, carrier.Binding,
+            a.Relationship<Carrier, Profile>(x => x.Id, id: new("ProfileLink")),
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        var stop = a.TraverseInverse(profile.Node, loads.Binding,
+            a.Relationship<Stop, Load>(x => x.LoadId, id: new("StopLink")),
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        var facility = a.Traverse(stop, stop.Binding,
+            a.Relationship<Stop, Facility>(x => x.FacilityId, id: new("FacilityLink")),
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        var shipment = a.TraverseInverse(facility.Node, loads.Binding,
+            a.Relationship<Shipment, Load>(x => x.LoadId, id: new("ShipmentLink")),
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        var trackingEvent = a.TraverseInverse(shipment.Node, loads.Binding,
+            a.Relationship<TrackingEvent, Load>(x => x.LoadId, id: new("TrackingEventLink")),
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        var dispatchNote = a.TraverseInverse(trackingEvent.Node, loads.Binding,
+            a.Relationship<DispatchNote, Load>(x => x.LoadId, id: new("DispatchNoteLink")),
+            joinKind: JoinKind.Left, requirement: QueryInputRequirement.Optional);
+        return a.SingleOrDefault<Document>().From(dispatchNote, loads, l => l.Id)
+            .Identity(r => r.Id)
+            .Field(r => r.Customer, customer, x => x.Name)
+            .Field(r => r.Carrier, carrier, x => x.Name)
+            .Field(r => r.EquipmentType, equipmentType, x => x.Name)
+            .Field(r => r.Preferences, preferences, x => x.Name)
+            .Field(r => r.Profile, profile, x => x.Name)
+            .Collection(r => r.Stops, stop, x => x.Id, i => i.Id,
+                child => child.Field(i => i.Name, facility, x => x.Name))
+            .Collection(r => r.Shipments, shipment, x => x.Id, i => i.Id,
+                child => child.Field(i => i.Name, shipment, x => x.Name))
+            .Collection(r => r.Events, trackingEvent, x => x.Id, i => i.Id,
+                child => child.Field(i => i.Name, trackingEvent, x => x.Name))
+            .Collection(r => r.Notes, dispatchNote, x => x.Id, i => i.Id,
+                child => child.Field(i => i.Name, dispatchNote, x => x.Name))
+            .BuildRelation(new("Search"));
+    }
+
+    [Fact]
+    public async Task TwelveInputsShareOneRootPageWithIndependentChildCollections()
+    {
+        var sources = new RootedPageSources()
+            .Bind<Customer>((_, _) => Task.FromResult<Customer[]>([new("c", "Alice")]))
+            .Bind<Carrier>((_, _) => Task.FromResult<Carrier[]>([new("r", "Truck")]))
+            .Bind<Equipment>((_, _) => Task.FromResult<Equipment[]>([new("e", "t")]))
+            .Bind<EquipmentType>((_, _) => Task.FromResult<EquipmentType[]>([new("t", "Van")]))
+            .Bind<Preferences>((_, _) => Task.FromResult<Preferences[]>([new("c", "Morning")]))
+            .Bind<Profile>((_, _) => Task.FromResult<Profile[]>([new("r", "Local")]))
+            .Bind<Stop>((_, _) => Task.FromResult<Stop[]>([new("1", "a", "f"), new("2", "a", "g")]))
+            .Bind<Facility>((_, _) => Task.FromResult<Facility[]>([new("f", "East"), new("g", "West")]))
+            .Bind<Shipment>((_, _) => Task.FromResult<Shipment[]>([new("3", "a", "Cargo"), new("4", "a", "Mail")]))
+            .Bind<TrackingEvent>((_, _) => Task.FromResult<TrackingEvent[]>([new("5", "a", "Arrival")]))
+            .Bind<DispatchNote>((_, _) => Task.FromResult<DispatchNote[]>([new("6", "a", "Fragile")]));
+        var page = await Search().ReadPageAsync<Load>([new("a", "c", "r", "e"), new("b", "c", null, null)], sources, 100);
+        var first = page.Rows[0];
+        Assert.Equal(("Alice", "Truck", "Van", "Morning", "Local"),
+            (first.Customer, first.Carrier, first.EquipmentType, first.Preferences, first.Profile));
+        Assert.Equal([new Item("1", "East"), new Item("2", "West")], first.Stops);
+        Assert.Equal([new Item("3", "Cargo"), new Item("4", "Mail")], first.Shipments);
+        Assert.Equal(new Item("5", "Arrival"), Assert.Single(first.Events));
+        Assert.Equal(new Item("6", "Fragile"), Assert.Single(first.Notes));
+        var second = page.Rows[1];
+        Assert.Null(second.EquipmentType);
+        Assert.Null(second.Profile);
+        Assert.Empty(second.Stops);
+        Assert.Contains(new("b", typeof(Preferences), "c"), page.Dependencies);
+        Assert.Contains(new("a", typeof(EquipmentType), "t"), page.Dependencies);
+    }
+}
