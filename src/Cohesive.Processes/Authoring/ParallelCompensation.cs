@@ -41,7 +41,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         }
 
         internal sealed record Member(string Name, ProcessValue<bool> Committed,
-            Func<ExecutionNodeId, ExecutionNodeId, ProcessValue<bool>> Undo);
+            Func<ExecutionNodeId, ExecutionNodeId, ExecutionNodeId?, ProcessValue<bool>> Undo);
 
         /// <summary>Validate a typed request pair before constructing either fork.</summary>
         public BranchPlan Branch<TRequest, TForward, TReceipt, TUndo>(string name,
@@ -62,10 +62,12 @@ public sealed partial class ProcessBuilder<TInput, TResult>
                 var required = builder.CanonicalValue<TReceipt>(
                     new CallExpr(ExprFunctionNames.RequireValue, [receipt.Value.Expression], result.Schema.Contract.Type),
                     result.Schema.Contract);
-                return new(name, Present(receipt), (reverse, next) =>
+                return new(name, Present(receipt), (reverse, next, cancelNext) =>
                 {
                     var ack = builder.Output<object>(BindingFor(reverse, "ack"), undoContract);
-                    Emit(reverse, compensate, required, new(next, next), settled: ack.RequireOutput());
+                    Emit(reverse, compensate, required, new(next, next),
+                        cancelNext is { } resume ? new(resume, NodeFor(scope, "intervention")) : null,
+                        settled: ack.RequireOutput());
                     return Present(ack);
                 });
             });
@@ -77,8 +79,6 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         /// <summary>Lower an independent group as one dependency level in the enclosing reverse path.</summary>
         public Action<ExecutionNodeId> Parallel(ExecutionNodeId id, BranchPlan[] branches, ProcessValue<TResult> onRefused)
         {
-            if (cancelled != null)
-                throw new InvalidOperationException("Parallel effects do not support receipt cancellation.");
             if (branches.Length < 2 || branches.Any(b => string.IsNullOrWhiteSpace(b.Name) || b.Name != b.Name.Trim() || b.Name.Contains('/'))
                 || branches.Select(b => b.Name).Distinct(StringComparer.Ordinal).Count() != branches.Length)
                 throw new ArgumentException("Parallel effects require at least two unique stable branch names.", nameof(branches));
@@ -95,28 +95,45 @@ public sealed partial class ProcessBuilder<TInput, TResult>
 
             // The committed subset is known only after all replies. A conditional sweep
             // avoids dispatching a correction with an absent receipt.
+            ExecutionNodeId? previous = cancelled is { } terminal
+                ? graph.BeginParallel(branches.Length)?.CancelPrefix ?? terminal : null;
             var partial = prior;
+            var cancelPartial = previous;
             foreach (var member in members)
             {
                 var undo = Operation(NodeFor(id, "partial"), member.Name);
                 var check = NodeFor(undo, "check");
-                var ack = member.Undo(undo, check);
+                var ack = member.Undo(undo, check, cancelPartial);
                 Decide(check, ack, partial, failed);
                 partial = Decide(NodeFor(undo, "eligible"), member.Committed, undo, partial);
+                // Cancellation during a partial sweep resumes at the next eligible
+                // member. It must never issue the current correction a second time.
+                if (cancelPartial is { } tail)
+                    cancelPartial = Decide(NodeFor(undo, "cancel-eligible"), member.Committed, undo, tail);
             }
 
-            graph.RegisterParallel(new((exit, next) =>
+            ExecutionNodeId ReverseGroup(ExecutionNodeId reverse, ExecutionNodeId next)
             {
-                var reverse = new ExecutionNodeId($"{scope.Value}/exit/{exit.Value}/compensate/{id.Value}");
                 var barrier = NodeFor(reverse, "join");
-                var acknowledgements = members.Select(m => m.Undo(Operation(reverse, m.Name), barrier)).ToArray();
-                var check = Decide(NodeFor(reverse, "check"), All(acknowledgements), next, failed);
-                Group(reverse, names, check);
+                var confirmed = All(members.Select(m => m.Undo(Operation(reverse, m.Name), barrier, null)));
+                var check = Decide(NodeFor(reverse, "check"), confirmed, next, failed);
+                ExecutionNodeId? onCancel = previous is { } resume
+                    ? resume == next ? check : Decide(NodeFor(reverse, "cancel-check"), confirmed, resume, failed)
+                    : null;
+                Group(reverse, names, check, ProcessGroupRole.Correction, onCancel);
                 return reverse;
-            }, null), members.Length);
+            }
 
-            return next => Group(id, names,
-                Decide(NodeFor(id, "check"), All(members.Select(m => m.Committed)), next, partial));
+            ExecutionNodeId? prefix = previous is { } priorCancel
+                ? ReverseGroup(NodeFor(id, "cancel-prefix"), priorCancel) : null;
+            graph.RegisterParallel(new((exit, next) =>
+                ReverseGroup(new($"{scope.Value}/exit/{exit.Value}/compensate/{id.Value}"), next), prefix), members.Length);
+
+            var committed = All(members.Select(m => m.Committed));
+            ExecutionNodeId? cancel = prefix is { } full && cancelPartial is { } subset
+                ? Decide(NodeFor(id, "cancel-check"), committed, full, subset) : null;
+            return next => Group(id, names, Decide(NodeFor(id, "check"), committed, next, partial),
+                ProcessGroupRole.Forward, cancel);
         }
 
         static ExecutionNodeId Operation(ExecutionNodeId group, string name) => NodeFor(NodeFor(group, "operation"), name);
@@ -134,7 +151,8 @@ public sealed partial class ProcessBuilder<TInput, TResult>
             return id;
         }
 
-        void Group(ExecutionNodeId id, string[] names, ExecutionNodeId next)
+        void Group(ExecutionNodeId id, string[] names, ExecutionNodeId next,
+            ProcessGroupRole role, ExecutionNodeId? cancel)
         {
             var join = NodeFor(id, "join");
             builder.Fork(id, [.. names.Select(name =>
@@ -142,9 +160,10 @@ public sealed partial class ProcessBuilder<TInput, TResult>
                 var branch = NodeFor(NodeFor(id, "branch"), name);
                 return builder.ForkBranch(branch, builder.Edge(branch, "start", Operation(id, name)));
             })], join);
-            builder.Join(join, id, new(ProcessJoinMode.All, 0, ProcessJoinFailurePolicy.FailFast,
+            builder.BuildJoin(join, id, new(ProcessJoinMode.All, 0, ProcessJoinFailurePolicy.FailFast,
                 ProcessJoinCancellationPolicy.AwaitRemaining, ProcessJoinCompletionOrder.Unobservable,
-                ProcessJoinTieBreak.BranchIdentity), builder.Edge(join, "next", next));
+                ProcessJoinTieBreak.BranchIdentity), builder.Edge(join, "next", next), null,
+                cancel is { } target ? new(role, builder.Edge(join, "cancel", target)) : null);
         }
     }
 }

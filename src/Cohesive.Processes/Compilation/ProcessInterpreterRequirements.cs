@@ -95,6 +95,9 @@ public static class ProcessInterpreterGuarantees
     /// <summary>Bind a typed nullable result from a definitively settled request.</summary>
     public static ProcessInterpreterRequirementKey SettledRequestResult { get; } = Guarantee("settledRequestResult");
 
+    /// <summary>Drain all issued siblings and select the declared cancellation exit at an all-join.</summary>
+    public static ProcessInterpreterRequirementKey ParallelReceiptCancellation { get; } = Guarantee("parallelReceiptCancellation");
+
     /// <summary>Settle a pending receipt and follow its declared cancellation continuation before closing control.</summary>
     public static ProcessInterpreterRequirementKey ReceiptCancellation { get; } = Guarantee("receiptCancellation");
 
@@ -145,6 +148,7 @@ public static class ProcessInterpreterGuarantees
         LifecycleControl,
         DurableRequestRecovery,
         ReceiptCancellation,
+        ParallelReceiptCancellation,
         SettledRequestResult,
         ExternalEffectDelivery,
         ForkJoinChildLineage,
@@ -391,6 +395,9 @@ public static class ProcessInterpreterRequirementCollector
 
         AddWhen(ProcessInterpreterGuarantees.SettledRequestResult,
             plan.Definition.Nodes.Where(static node => node is RequestProcessNode { SettledResult: not null }));
+
+        AddWhen(ProcessInterpreterGuarantees.ParallelReceiptCancellation,
+            plan.Definition.Nodes.OfType<JoinProcessNode>().Where(join => join.OnCancellation != null));
 
         AddWhen(ProcessInterpreterGuarantees.ReceiptCancellation,
             plan.Definition.Nodes.Where(node => plan.HasCancellationRoute(node.Id)));

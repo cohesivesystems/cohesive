@@ -161,6 +161,10 @@ public static class DurableTaskProcessTargetProfile
                 "bind-settled-request-at-join",
                 ["canonical-request-state", "sequential-interpreter"]),
             ComposedGuarantee(
+                ProcessInterpreterGuarantees.ParallelReceiptCancellation,
+                "settle-issued-siblings-before-recovery",
+                ["canonical-request-state", "canonical-control-state", "sequential-interpreter"]),
+            ComposedGuarantee(
                 ProcessInterpreterGuarantees.ReceiptCancellation,
                 "settle-emitted-request-before-cancellation",
                 ["canonical-request-state", "external-event", "canonical-control-state"]),
@@ -302,6 +306,10 @@ public static class DurableTaskProcessTargetProfile
                 ProcessInterpreterGuarantees.SettledRequestResult,
                 "bind-settled-request-at-join",
                 ["canonical-request-state", "sequential-interpreter"]),
+            ExecutableComposedGuarantee(
+                ProcessInterpreterGuarantees.ParallelReceiptCancellation,
+                "settle-issued-siblings-before-recovery",
+                ["canonical-request-state", "canonical-control-state", "sequential-interpreter"]),
             ExecutableComposedGuarantee(
                 ProcessInterpreterGuarantees.ReceiptCancellation,
                 "settle-emitted-request-before-cancellation",

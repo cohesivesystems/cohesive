@@ -148,6 +148,7 @@ static class DurableTaskSequentialProcessInterpreter
             else if (control.Mode == ProcessControlMode.Cancelling
                      && state.CancellationFinalization?.Phase is (ProcessCancellationFinalizationPhase.FinalizerActive
                         or ProcessCancellationFinalizationPhase.Compensating)
+                     && !state.Tokens.Any(static token => token.Disposition == ExecutionTokenDisposition.Ready)
                      && inputs.IsEmpty
                      && pendingOperations.Count != 0)
             {

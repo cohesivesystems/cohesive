@@ -2451,15 +2451,29 @@ public static class ProcessContinuationValidator
                 observed: $"tokens={liveTokens}; waits={activeWaits}; forks={liveForks}; children={liveChildren}; partitions={livePartitions}; recurrences={liveRecurrences}; requests={state.OutstandingRequests.Length}; buffered={state.BufferedInputs.Length}");
         }
 
+        bool HasCompensatingWork()
+        {
+            if (state.OutstandingRequests.IsDefaultOrEmpty || state.OutstandingRequests[0] is not { } first
+                || !plan.HasCancellationRoute(first.Node)) return false;
+            var live = state.Tokens.Where(token => token != null && !IsTerminal(token.Disposition));
+            if (plan.RecoveryJoin(first.Node) is not { } join)
+                return state.OutstandingRequests.Length == 1 && live.Count() == 1;
+
+            // Fork membership and wait ownership are independently validated above.
+            // Cancellation may wait for any subset of exactly one active group.
+            var active = state.Forks.Where(fork => fork is { Resolved: false }).ToArray();
+            return active is [var group] && group.Join == join.Id
+                && state.OutstandingRequests.All(r => r != null && plan.RecoveryJoin(r.Node)?.Id == join.Id)
+                && live.All(t => t.Id == group.Owner || t.ForkMembership?.RegistrationId == group.RegistrationId);
+        }
+
         void ValidateReceiptCancellation(ProcessCancellationFinalizationState finalization)
         {
             bool valid = finalization.Phase switch
             {
                 ProcessCancellationFinalizationPhase.Compensating =>
                     state.Terminal.Kind == ExecutionTerminalOutcomeKind.None &&
-                    state.OutstandingRequests.Length == 1 &&
-                    state.OutstandingRequests[0] is { } work && plan.HasCancellationRoute(work.Node) &&
-                    state.Tokens.Count(token => token != null && !IsTerminal(token.Disposition)) == 1,
+                    HasCompensatingWork(),
                 ProcessCancellationFinalizationPhase.Acknowledged =>
                     state.Terminal.Kind == ExecutionTerminalOutcomeKind.Cancelled && state.OutstandingRequests.IsEmpty,
                 ProcessCancellationFinalizationPhase.Failed =>

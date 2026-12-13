@@ -306,6 +306,8 @@ internal sealed class ProcessAuthoringContext
             case JoinProcessNode join:
                 AddConstruct(entries, join.Policy, path.Add("policy"), nodeSource);
                 AddEdge(entries, join.Next, path.Add("next"), nodeSource);
+                if (join.OnCancellation is { } recovery)
+                    AddEdge(entries, recovery.Edge, path.Add("onCancellation").Add("edge"), nodeSource);
                 if (join.Result is not null)
                 {
                     var resultPath = path.Add("result");

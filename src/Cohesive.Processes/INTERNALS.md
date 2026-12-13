@@ -226,14 +226,25 @@ dependencies until the relevant acknowledgements arrive. The group participates 
 one registration in the enclosing scope. For graph-size diagnostics its width equals
 the number of branches, including in a child scope transferred to a parent.
 
-For a sequential scope whose effects have typed corrections, use
+For a scope whose effects have typed corrections, use
 [`CompensateOnCancellation`](README.md#cancel-a-shipment-with-confirmed-receipts).
 Each request outcome declares a normal continuation and an optional `onCancellation`
 continuation. The compiler requires complete coverage and the `receiptCancellation`
 interpreter guarantee. Existing definitions omit this member.
 
-Acceptance retains the causal command, active request and attempt in the continuation.
-During `Compensating`, only the outstanding emission can make progress. A reply selects
+For a cancellable group the all-join owns a single `onCancellation` route and a role.
+Targets must also advertise `parallelReceiptCancellation`. Each member settles one
+request directly at that join. The fork must permit all branches to start within
+one activation so a deferred-admission cut cannot leave an empty set of waits.
+A ready forward member with no emission binds absence
+without fabricating a provider reply. An emitted member must settle against its original
+identity. The join selects recovery only after every member reaches the barrier.
+A correction group runs every member even while cancelling. A partial sweep shares
+its requests with the ordinary refusal path and switches only its remaining suffix.
+
+Acceptance retains the causal command, active requests and attempt in the continuation.
+During `Compensating`, the durable store admits only outstanding emissions.
+For a sequential step a reply selects
 one edge after normal contract validation. A late success binds its own receipt before
 undoing the current request. A refusal skips that correction. Both paths share the
 remaining reversals for earlier confirmed effects. For N consecutive paired effects,
