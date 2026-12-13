@@ -41,7 +41,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         }
 
         internal sealed record Member(string Name, ProcessValue<bool> Committed,
-            Func<ExecutionNodeId, ExecutionNodeId, ExecutionNodeId?, ProcessValue<bool>> Undo);
+            Func<ExecutionNodeId, ExecutionNodeId, ExecutionNodeId?, ProcessCompensationTrigger, ProcessValue<bool>> Undo);
 
         /// <summary>Validate a typed request pair before constructing either fork.</summary>
         public BranchPlan Branch<TRequest, TForward, TReceipt, TUndo>(string name,
@@ -58,14 +58,15 @@ public sealed partial class ProcessBuilder<TInput, TResult>
             return new(name, (node, join) =>
             {
                 var receipt = builder.Output<TReceipt>(BindingFor(node, "receipt"), forwardContract);
-                Emit(node, protocol, input, new(join, join), settled: receipt.RequireOutput());
+                var site = Site();
+                Emit(node, site, protocol, input, new(join, join), settled: receipt.RequireOutput());
                 var required = builder.CanonicalValue<TReceipt>(
                     new CallExpr(ExprFunctionNames.RequireValue, [receipt.Value.Expression], result.Schema.Contract.Type),
                     result.Schema.Contract);
-                return new(name, Present(receipt), (reverse, next, cancelNext) =>
+                return new(name, Present(receipt), (reverse, next, cancelNext, trigger) =>
                 {
                     var ack = builder.Output<object>(BindingFor(reverse, "ack"), undoContract);
-                    Emit(reverse, compensate, required, new(next, next),
+                    Emit(reverse, site.Correction(node, trigger), compensate, required, new(next, next),
                         cancelNext is { } resume ? new(resume, NodeFor(scope, "intervention")) : null,
                         settled: ack.RequireOutput());
                     return Present(ack);
@@ -85,7 +86,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
 
             var refused = NodeFor(id, "refused");
             builder.Fail(refused, onRefused);
-            var prior = Recover(refused);
+            var prior = Recover(refused, ProcessCompensationTrigger.Refusal);
             EnsureIntervention();
             var failed = NodeFor(scope, "intervention");
             var join = NodeFor(id, "join");
@@ -103,7 +104,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
             {
                 var undo = Operation(NodeFor(id, "partial"), member.Name);
                 var check = NodeFor(undo, "check");
-                var ack = member.Undo(undo, check, cancelPartial);
+                var ack = member.Undo(undo, check, cancelPartial, ProcessCompensationTrigger.Refusal);
                 Decide(check, ack, partial, failed);
                 partial = Decide(NodeFor(undo, "eligible"), member.Committed, undo, partial);
                 // Cancellation during a partial sweep resumes at the next eligible
@@ -112,10 +113,10 @@ public sealed partial class ProcessBuilder<TInput, TResult>
                     cancelPartial = Decide(NodeFor(undo, "cancel-eligible"), member.Committed, undo, tail);
             }
 
-            ExecutionNodeId ReverseGroup(ExecutionNodeId reverse, ExecutionNodeId next)
+            ExecutionNodeId ReverseGroup(ExecutionNodeId reverse, ExecutionNodeId next, ProcessCompensationTrigger trigger)
             {
                 var barrier = NodeFor(reverse, "join");
-                var confirmed = All(members.Select(m => m.Undo(Operation(reverse, m.Name), barrier, null)));
+                var confirmed = All(members.Select(m => m.Undo(Operation(reverse, m.Name), barrier, null, trigger)));
                 var check = Decide(NodeFor(reverse, "check"), confirmed, next, failed);
                 ExecutionNodeId? onCancel = previous is { } resume
                     ? resume == next ? check : Decide(NodeFor(reverse, "cancel-check"), confirmed, resume, failed)
@@ -125,9 +126,9 @@ public sealed partial class ProcessBuilder<TInput, TResult>
             }
 
             ExecutionNodeId? prefix = previous is { } priorCancel
-                ? ReverseGroup(NodeFor(id, "cancel-prefix"), priorCancel) : null;
-            graph.RegisterParallel(new((exit, next) =>
-                ReverseGroup(new($"{scope.Value}/exit/{exit.Value}/compensate/{id.Value}"), next), prefix), members.Length);
+                ? ReverseGroup(NodeFor(id, "cancel-prefix"), priorCancel, ProcessCompensationTrigger.Cancellation) : null;
+            graph.RegisterParallel(new((exit, next, trigger) =>
+                ReverseGroup(new($"{scope.Value}/exit/{exit.Value}/compensate/{id.Value}"), next, trigger), prefix), members.Length);
 
             var committed = All(members.Select(m => m.Committed));
             ExecutionNodeId? cancel = prefix is { } full && cancelPartial is { } subset

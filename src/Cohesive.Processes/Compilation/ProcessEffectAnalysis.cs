@@ -254,7 +254,8 @@ internal static class ProcessEffectAnalyzer
             {
                 AddEffect(node, ProcessEffectKind.DurableWait);
                 AddEffect(node, ProcessEffectKind.ExternalInteraction);
-                if (request.Outcomes.Any(branch => branch.OnCancellation != null))
+                if (node is RequestProcessNode { Compensation.Corrects: not null } ||
+                    request.Outcomes.Any(branch => branch.OnCancellation != null))
                     AddEffect(node, ProcessEffectKind.Compensation);
                 AddResource(node, request.Contract.Definition, ProcessResourceAccessKind.Coordinate);
                 continue;

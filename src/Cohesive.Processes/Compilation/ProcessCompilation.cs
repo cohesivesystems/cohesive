@@ -15,6 +15,7 @@ public sealed class CompiledProcessPlan
 {
     readonly IReadOnlyDictionary<ExecutionNodeId, CanonicalProcessNode> nodes;
     internal bool HasReceiptCancellation { get; }
+    internal ProcessCompensationIndex? Compensation { get; }
 
     internal bool HasCancellationRoute(ExecutionNodeId node) =>
         nodes.TryGetValue(node, out var value) && value is RequestProcessNode request
@@ -37,8 +38,10 @@ public sealed class CompiledProcessPlan
         CanonicalProcessDefinition definition,
         ProcessDefinitionValidationContext validationContext,
         ProcessCompilationOptions options,
-        ProcessEffectSummary effectSummary)
+        ProcessEffectSummary effectSummary,
+        ProcessCompensationIndex? compensation)
     {
+        Compensation = compensation;
         Document = document;
         Definition = definition;
         HasReceiptCancellation = definition.Nodes.Any(node => node is JoinProcessNode { OnCancellation: not null }
@@ -123,3 +126,9 @@ public sealed class ProcessCompilationResult
     /// <summary>Whether compilation produced a complete executable plan.</summary>
     public bool IsSuccessful => Plan is not null && Validation.IsValid;
 }
+
+// Present only for plans with scoped requests. The validation context owns no
+// other references to these maps after compilation.
+internal sealed record ProcessCompensationIndex(
+    IReadOnlyDictionary<ExecutionNodeId, RequestContractReference> Protocols,
+    ILookup<ExecutionNodeId, ExecutionNodeId> Successors);

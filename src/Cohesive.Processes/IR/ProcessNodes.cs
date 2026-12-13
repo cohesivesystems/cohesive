@@ -198,6 +198,7 @@ public sealed record RequestProcessNode : ProcessNode
     /// <param name="contract">Exact typed Request contract.</param>
     /// <param name="payload">Portable typed Request payload expression.</param>
     /// <param name="outcomes">Set-like terminal outcome branches keyed by Request-owned outcome identity.</param>
+    /// <param name="compensation">Optional scoped effect or correction and its exact association.</param>
     /// <param name="settledResult">Optional nullable binding populated on every outcome with the single result or null on refusal.</param>
     [JsonConstructor]
     public RequestProcessNode(
@@ -205,12 +206,14 @@ public sealed record RequestProcessNode : ProcessNode
         RequestContractReference contract,
         Expr payload,
         ImmutableArray<ProcessRequestOutcomeBranch> outcomes,
-        ProcessOutputBinding? settledResult = null)
+        ProcessOutputBinding? settledResult = null,
+        ProcessCompensationSite? compensation = null)
         : base(id)
     {
         Contract = contract;
         Payload = payload;
         SettledResult = settledResult;
+        Compensation = compensation;
         Outcomes = ProcessRequestSemantics.NormalizeOutcomes(outcomes);
     }
 
@@ -223,6 +226,10 @@ public sealed record RequestProcessNode : ProcessNode
     /// <summary>Single concrete result or explicit null on definitive refusal, available after an all-join.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ProcessOutputBinding? SettledResult { get; }
+
+    /// <summary>Scoped Request identity used for inspection independently of naming conventions.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProcessCompensationSite? Compensation { get; }
 
     internal static ValueContract SettlementContract(ValueContract result)
     {
@@ -244,6 +251,7 @@ public sealed record RequestProcessNode : ProcessNode
         && Contract == other.Contract
         && Payload == other.Payload
         && SettledResult == other.SettledResult
+        && Compensation == other.Compensation
         && Outcomes.SequenceEqual(other.Outcomes);
 
     /// <summary>Returns a structural hash code for complete Request semantics.</summary>
@@ -255,6 +263,7 @@ public sealed record RequestProcessNode : ProcessNode
         hash.Add(Contract);
         hash.Add(Payload);
         hash.Add(SettledResult);
+        hash.Add(Compensation);
         foreach (var outcome in Outcomes)
             hash.Add(outcome);
         return hash.ToHashCode();

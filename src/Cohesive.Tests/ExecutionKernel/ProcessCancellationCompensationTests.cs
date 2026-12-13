@@ -67,6 +67,9 @@ public sealed class ProcessCancellationCompensationTests
         var outside = ProcessReferenceInterpreter.Activate(plan, first.State,
             Activation(first.State, ProcessActivationCause.Interaction, start, inputs: [input]), RejectingHost.Instance);
         Assert.Equal(wait, Assert.Single(outside.State.Waits, w => w.Active).Kind);
+        var retained = Assert.Single(plan.InspectCompensation(outside.State).Effects);
+        Assert.Equal(ProcessReceiptStatus.Confirmed, retained.Forward.Status);
+        Assert.Equal(ProcessCorrectionStatus.NotEligible, retained.Status);
         if (wait == ProcessWaitKind.Request)
         {
             var pending = Assert.Single(outside.State.OutstandingRequests);

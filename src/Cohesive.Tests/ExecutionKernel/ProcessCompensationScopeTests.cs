@@ -165,6 +165,28 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             Assert.Equal(terminal is ShippingOutcome.Completed or ShippingOutcome.Withdrew ? ProcessActivationDisposition.Completed :
                 ProcessActivationDisposition.Failed, result.Disposition);
             Assert.Equal(ObservationValue.FromObject(terminal), result.State.Terminal.Detail?.Value?.Value);
+            var evidence = result.InspectCompensation(plan);
+            Assert.Equal(terminal == ShippingOutcome.InterventionRequired, evidence.RequiresIntervention);
+            foreach (var effect in evidence.Effects.Where(e => e.Correction != null))
+            {
+                var trigger = order switch
+                {
+                    "withdraw" or "withdraw-failed" => ProcessCompensationTrigger.Explicit,
+                    _ when effect.NestedScope == "provisional" => ProcessCompensationTrigger.Explicit,
+                    "short" or "stop" => ProcessCompensationTrigger.Failure,
+                    _ => ProcessCompensationTrigger.Refusal
+                };
+                Assert.Equal(trigger, effect.Trigger);
+                Assert.Equal(effect.Correction!.Contract.Definition.DefinitionId.Value == refuseUndo
+                    ? ProcessCorrectionStatus.InterventionRequired : ProcessCorrectionStatus.Compensated, effect.Status);
+            }
+            if (scenario == ShippingCase.ReplacePayment && refuse == "book")
+            {
+                var original = Assert.Single(evidence.Effects, e => e.NestedScope == "provisional");
+                var replacement = Assert.Single(evidence.Effects, e => e.NestedScope == "replacement");
+                Assert.NotEqual(original.Forward.Emission, replacement.Forward.Emission);
+                Assert.NotEqual(original.Correction!.Emission, replacement.Correction!.Emission);
+            }
             Assert.Equal(sequence, string.Join(" ", calls.Select(c => RecordShippingCall(c.Name, c.Payload))));
             Assert.Equal(calls.Count, calls.Select(c => c.Key).Distinct().Count());
             Assert.Equal(calls.Where(c => c.Name is "authorize" or "revoke").Select(c => c.Name), reconciled);
@@ -256,6 +278,9 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         var final = (await Resume(64)).Snapshot!.Checkpoint;
         var terminal = final.Continuation.Terminal;
         Assert.Equal(expected, string.Join(" ", provider.Calls));
+        var evidence = final.InspectCompensation(plan);
+        Assert.Equal(!resolved, evidence.RequiresIntervention);
+        if (!resolved) Assert.Contains(evidence.Effects, e => e.Status == ProcessCorrectionStatus.Unresolved);
         if (resolved)
         {
             Assert.Equal(ExecutionTerminalOutcomeKind.Failed, terminal.Kind);

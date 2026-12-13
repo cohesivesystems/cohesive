@@ -10,6 +10,7 @@ internal sealed class CompensationGraph<T>(bool cancellable) where T : class
     int width;
 
     internal long RequestCount { get; private set; }
+    internal string? NestedScope => nested.Count == 0 ? null : nested.Peek().Name;
     internal bool IsEmpty => corrections.Count == 0;
 
     internal IReadOnlyList<T> Recover()

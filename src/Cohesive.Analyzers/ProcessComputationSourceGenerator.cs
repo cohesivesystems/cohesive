@@ -4042,7 +4042,8 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                     case ActionFlow { Kind: ActionKind.Terminate } when scope.Automatic:
                         graph.Recover();
                         recoveringExits.Add(step.Identity);
-                        builderStatements.Add($"var {step.Identity.Variable}_unwind = __scope.Recover({step.Identity.Variable});");
+                        var trigger = step is ReturnFlow { Compensate: true } ? "Explicit" : "Failure";
+                        builderStatements.Add($"var {step.Identity.Variable}_unwind = __scope.Recover({step.Identity.Variable}, global::Cohesive.Processes.IR.ProcessCompensationTrigger.{trigger});");
                         break;
                 }
             }

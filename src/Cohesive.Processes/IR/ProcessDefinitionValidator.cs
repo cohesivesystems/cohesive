@@ -88,6 +88,9 @@ public static class ProcessDefinitionDiagnosticCodes
     /// <summary>A Request terminal outcome identity is missing or duplicated.</summary>
     public const string RequestOutcomeInvalid = "processes.ir.requestOutcomeInvalid";
 
+    /// <summary>Scoped request provenance conflicts with its receipt binding.</summary>
+    public const string CompensationSiteInvalid = "processes.ir.compensationSiteInvalid";
+
     /// <summary>A Request branch selects an outcome absent from the exact Request contract.</summary>
     public const string RequestOutcomeUnknown = "processes.ir.requestOutcomeUnknown";
 
@@ -260,11 +263,12 @@ public static class ProcessDefinitionValidator
     internal static DocumentValidationResult Validate(
         ProcessDefinition definition,
         ProcessDefinitionValidationContext? context,
-        ExecutionDefinitionReference currentDefinition)
+        ExecutionDefinitionReference currentDefinition,
+        Action<ProcessCompensationIndex>? capture = null)
     {
         ArgumentNullException.ThrowIfNull(definition);
         ArgumentNullException.ThrowIfNull(currentDefinition);
-        return new ValidationContext(definition, context, currentDefinition).Validate();
+        return new ValidationContext(definition, context, currentDefinition).Validate(capture);
     }
 
     sealed class ValidationContext(
@@ -281,6 +285,7 @@ public static class ProcessDefinitionValidator
         readonly Dictionary<ProcessEdgeId, string> edgeLocations = [];
         readonly List<EdgeInfo> edges = [];
         readonly Dictionary<ValueBindingId, BindingInfo> bindings = [];
+        readonly Dictionary<ExecutionNodeId, RequestContractReference> corrections = [];
         readonly Dictionary<ValueBindingId, string> localBindings = [];
         readonly List<ExpressionInfo> expressions = [];
         readonly List<RecurrenceDecisionExpressionInfo> recurrenceDecisionExpressions = [];
@@ -291,7 +296,7 @@ public static class ProcessDefinitionValidator
         readonly List<ChildReferenceInfo> childReferences = [];
         readonly List<NodeInfo> cancellationFinalizers = [];
 
-        public DocumentValidationResult Validate()
+        public DocumentValidationResult Validate(Action<ProcessCompensationIndex>? capture = null)
         {
             ValidateDefinition();
             ValidateProcessDependencies();
@@ -299,6 +304,10 @@ public static class ProcessDefinitionValidator
             ValidateGraph();
             ValidateBindingFlowAndExpressions();
             ValidateRequestObligationFlow();
+            // Reuse validated edges, including cancellation exits. No second
+            // traversal of the language or inference from generated names.
+            if (capture != null && nodes.Values.Any(n => n.Node is RequestProcessNode { Compensation: not null }))
+                capture(new(corrections, edges.ToLookup(e => e.Source, e => e.Edge.Target)));
             diagnostics.Sort(DocumentValidationDiagnosticComparer.Ordinal);
             return DocumentValidationResult.FromDiagnostics(diagnostics);
         }
@@ -926,6 +935,43 @@ public static class ProcessDefinitionValidator
             return [.. identities.Keys];
         }
 
+        void ValidateSite(RequestProcessNode node, ProcessCompensationSite site, string location)
+        {
+            bool valid = !string.IsNullOrWhiteSpace(site.Scope.Value)
+                && (site.NestedScope == null || !string.IsNullOrWhiteSpace(site.NestedScope))
+                && Enum.IsDefined(site.Trigger)
+                && (site.Corrects == null) == (site.Trigger == ProcessCompensationTrigger.None);
+            if (site.Corrects is { } id)
+            {
+                valid &= nodes.TryGetValue(id, out var info)
+                    && info.Node is RequestProcessNode { Compensation: { Corrects: null } source } forward
+                    && source.Scope == site.Scope && source.NestedScope == site.NestedScope
+                    && UsesReceipt(node.Payload, forward);
+                if (valid && !corrections.TryAdd(id, node.Contract) && corrections[id] != node.Contract)
+                {
+                    Error(ProcessDefinitionDiagnosticCodes.CompensationSiteInvalid,
+                        "Every recovery path for the same effect must use the same correction protocol.",
+                        Child(location, "contract"), subject: node.Id.Value);
+                    return;
+                }
+            }
+
+            if (!valid)
+                Error(ProcessDefinitionDiagnosticCodes.CompensationSiteInvalid,
+                    "A scoped correction must consume the exact receipt of its declared forward request in the same scope.",
+                    Child(location, "compensation"), subject: node.Id.Value);
+
+            static bool UsesReceipt(Expr payload, RequestProcessNode forward) => payload switch
+            {
+                CallExpr { Function: ExprFunctionNames.RequireValue, Arguments: [BindingExpr settled] } =>
+                    forward.SettledResult?.Binding == settled.Binding,
+                BindingExpr receipt => !forward.Outcomes.IsDefaultOrEmpty && forward.Outcomes.Any(branch =>
+                    branch?.Continuation?.Output?.Binding == receipt.Binding ||
+                    branch?.OnCancellation?.Output?.Binding == receipt.Binding),
+                _ => false
+            };
+        }
+
         void ValidateRequest(
             ProcessNode owner,
             ProcessRequestSemanticView request,
@@ -980,6 +1026,8 @@ public static class ProcessDefinitionValidator
                 return;
             }
 
+            if (owner is RequestProcessNode { Compensation: { } site } scoped)
+                ValidateSite(scoped, site, location);
             var settled = (owner as RequestProcessNode)?.SettledResult;
             if (settled is not null)
             {

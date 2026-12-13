@@ -70,11 +70,15 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         readonly ProcessValue<TResult> intervention;
         // Cancellation enters at a Request wait. The current receipt is bound on its cancellation
         // edge. Earlier receipts are already bound, so their reverse path can be shared.
-        sealed record Correction(Func<ExecutionNodeId, ExecutionNodeId, ExecutionNodeId> Build,
+        sealed record Correction(Func<ExecutionNodeId, ExecutionNodeId, ProcessCompensationTrigger, ExecutionNodeId> Build,
             ExecutionNodeId? CancelPrefix);
         readonly CompensationGraph<Correction> graph;
         readonly ExecutionNodeId? cancelled;
         bool interventionEmitted;
+
+        // Capture the declaring child during preparation. The delayed success edge
+        // and the reversal paths may be built after ownership moved to the parent.
+        ProcessCompensationSite Site() => new(scope, graph.NestedScope);
 
         internal CompensationPlan(ProcessBuilder<TInput, TResult> builder, ExecutionNodeId scope,
             DurableRequestBindingCatalog bindings, ProcessValue<TResult> intervention, ProcessValue<TResult>? cancelled)
@@ -109,7 +113,8 @@ public sealed partial class ProcessBuilder<TInput, TResult>
             // binds the receipt and can lead to subsequent steps that need this correction.
             var refused = NodeFor(id, "refused");
             builder.Fail(refused, onRefused);
-            var failure = Recover(refused);
+            var failure = Recover(refused, ProcessCompensationTrigger.Refusal);
+            var site = Site();
             Routes? recovery = null;
             ExecutionNodeId? prefix = null;
             Action? emitPrefix = null;
@@ -124,14 +129,15 @@ public sealed partial class ProcessBuilder<TInput, TResult>
                 prefix = NodeFor(id, "cancel-prefix");
                 emitPrefix = () => Undo(prefix.Value, receipt.Value, previous, previous);
             }
-            graph.Register(new((exit, next) =>
-                Undo(new($"{scope.Value}/exit/{exit.Value}/compensate/{id.Value}"), receipt.Value, next, recovery?.Refused), prefix), emitPrefix);
-            return next => Emit(id, protocol, input, new(next, failure, receipt.RequireOutput()), recovery);
+            graph.Register(new((exit, next, trigger) =>
+                Undo(new($"{scope.Value}/exit/{exit.Value}/compensate/{id.Value}"), receipt.Value, next, recovery?.Refused, trigger), prefix), emitPrefix);
+            return next => Emit(id, site, protocol, input, new(next, failure, receipt.RequireOutput()), recovery);
 
-            ExecutionNodeId Undo(ExecutionNodeId undo, ProcessValue<TReceipt> value, ExecutionNodeId next, ExecutionNodeId? cancelNext)
+            ExecutionNodeId Undo(ExecutionNodeId undo, ProcessValue<TReceipt> value, ExecutionNodeId next, ExecutionNodeId? cancelNext,
+                ProcessCompensationTrigger trigger = ProcessCompensationTrigger.Cancellation)
             {
                 var failed = NodeFor(scope, "intervention");
-                Emit(undo, compensate, value, new(next, failed), cancelNext is { } target ? new(target, failed) : null);
+                Emit(undo, site.Correction(id, trigger), compensate, value, new(next, failed), cancelNext is { } target ? new(target, failed) : null);
                 return undo;
             }
         }
@@ -146,13 +152,15 @@ public sealed partial class ProcessBuilder<TInput, TResult>
             Validate(protocol);
             var refused = NodeFor(id, "refused");
             builder.Fail(refused, onRefused);
-            var failure = Recover(refused);
-            return next => Emit(id, protocol, input, new(next, failure));
+            var failure = Recover(refused, ProcessCompensationTrigger.Refusal);
+            var site = Site();
+            return next => Emit(id, site, protocol, input, new(next, failure));
         }
 
         /// <summary>Build a reverse path to this exit preserving its domain result. A refused
         /// correction stops before earlier dependencies are released.</summary>
-        public ExecutionNodeId Recover(ExecutionNodeId exit) => Reverse(graph.Recover(), exit, exit);
+        public ExecutionNodeId Recover(ExecutionNodeId exit, ProcessCompensationTrigger trigger = ProcessCompensationTrigger.Failure) =>
+            Reverse(graph.Recover(), exit, exit, trigger);
 
         /// <summary>Capture the actual receipt boundary while constructing the plan.</summary>
         public void BeginNested(string name)
@@ -169,7 +177,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         {
             var child = graph.CompensateNested(name);
             var exit = new ExecutionNodeId($"{scope.Value}/nested/{name}");
-            return next => Reverse(child, exit, next);
+            return next => Reverse(child, exit, next, ProcessCompensationTrigger.Explicit);
         }
 
         void EnsureIntervention()
@@ -181,13 +189,14 @@ public sealed partial class ProcessBuilder<TInput, TResult>
             }
         }
 
-        ExecutionNodeId Reverse(IReadOnlyList<Correction> pending, ExecutionNodeId exit, ExecutionNodeId next)
+        ExecutionNodeId Reverse(IReadOnlyList<Correction> pending, ExecutionNodeId exit, ExecutionNodeId next,
+            ProcessCompensationTrigger trigger)
         {
             if (pending.Count == 0) return next;
             EnsureIntervention();
             // Prepending in source order makes the latest correction run first.
             foreach (var correct in pending)
-                next = correct.Build(exit, next);
+                next = correct.Build(exit, next, trigger);
             return next;
         }
 
@@ -220,7 +229,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
 
         readonly record struct Routes(ExecutionNodeId Committed, ExecutionNodeId Refused, ProcessOutputBinding? Receipt = null);
 
-        void Emit<T, TOutcomes>(ExecutionNodeId id, RequestProtocol<T, TOutcomes> protocol,
+        void Emit<T, TOutcomes>(ExecutionNodeId id, ProcessCompensationSite site, RequestProtocol<T, TOutcomes> protocol,
             ProcessValue<T> input, Routes normal, Routes? cancellation = null, ProcessOutputBinding? settled = null)
             where TOutcomes : notnull
         {
@@ -233,7 +242,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
                         committed ? routes.Receipt : null);
                 return builder.BuildRequestOutcome(branch, outcome.Id, Route(normal, "next"),
                     onCancellation: cancellation is { } recovery ? Route(recovery, "cancel") : null);
-            })], settled);
+            })], settled, site);
         }
     }
 }
