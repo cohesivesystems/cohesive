@@ -507,6 +507,10 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var tools = new DevelopmentTools(workspace, guide);
         // No export exists yet; the static guide is still available.
         Assert.Same(guide, tools.Learn());
+        var provider = tools.Learn("provider-requests");
+        Assert.Contains("BindIdempotentJson<RenderError>", provider.Content);
+        Assert.Contains(".Failure<RenderError>", provider.Content);
+        Assert.Contains("provider-requests", Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("typo")).Message);
         var example = tools.Learn("external-postgres");
         Assert.Contains("db.ReadTable<Reading>", example.Content);
         Assert.Contains("CREATE TABLE reading", example.Content);
@@ -580,6 +584,12 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var snapshot = discovery.StructuredContent!.Value.GetProperty("snapshotId").GetString()!;
         var index = discovery.StructuredContent.Value.GetProperty("result").GetProperty("authoringCapabilities");
         Assert.InRange(index.GetRawText().Length, 1, 900);
+        var integration = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "interaction");
+        Assert.Equal(0, integration.GetProperty("exportedCount").GetInt32());
+        var topic = integration.GetProperty("learnTopic").GetString();
+        Assert.Equal("provider-requests", topic);
+        var provider = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = topic }, cancellationToken: timeout.Token);
+        Assert.Contains("Decision.Rejected", provider.StructuredContent!.Value.GetProperty("content").GetString());
         var relation = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "relation-query");
         Assert.Equal("external-postgres", relation.GetProperty("learnTopic").GetString());
         Assert.Contains("GroupBy", relation.GetProperty("guidance").GetString());

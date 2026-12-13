@@ -291,6 +291,15 @@ public sealed class ServiceOperationBuilder
             throw new InvalidOperationException("This operation already selects Process execution; complete its execution policy first.");
     }
 
+    /// <summary>Declare a single finite operation and retain its typed model for HTTP projection.</summary>
+    /// <remarks>The model supplies the exact Process and generated attachments. No host is built here.</remarks>
+    public ServiceProcessEndpointBuilder<TInput, TResult> RunEphemerally<TInput, TResult>(
+        ProcessModel<TInput, TResult> model, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        return new(null, Run(model.Definition).ExecuteEphemerally(timeout), id, model);
+    }
+
     /// <summary>References typed canonical behavior; no compilation or infrastructure resolution occurs here.</summary>
     /// <exception cref="ArgumentException">The authored Process is invalid.</exception>
     public ServiceOperationBuilder Run<TInput, TResult>(Process<TInput, TResult> definition)

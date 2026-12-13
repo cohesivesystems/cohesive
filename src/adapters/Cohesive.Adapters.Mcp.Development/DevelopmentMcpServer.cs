@@ -23,6 +23,14 @@ public static class DevelopmentMcpServer
 {
     static readonly string Version = typeof(DevelopmentMcpServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
     internal const string ExternalPostgresTopic = "external-postgres";
+    internal const string ProviderTopic = "provider-requests";
+    internal static readonly DevelopmentGuide ProviderGuide = new(Version,
+        "Use Cohesive.Integrations for external keyed JSON commands. BindIdempotentJson checks the original key " +
+        "before submitting. Declare Failure<T> for a terminal business rejection on both submit and lookup. " +
+        "Transport errors, unmapped statuses and unreadable replies propagate. Keep the same key and payload " +
+        "for recovery. The host owns durable admission, scheduling and committing the local decision.\\n\\n" +
+        "Run this .NET 10 console program with Cohesive.Integrations installed. It prints Unsupported format twice " +
+        "with one POST. The second call recovers the rejection by key.\\n```csharp\\n" + ReadResource("ProviderRequests.cs") + "```");
     static readonly DevelopmentGuide DefaultGuide = new(Version, ReadResource("AuthoringGuide.md"));
     internal static readonly DevelopmentGuide ExternalPostgresGuide = new(Version,
         "Typed relation over externally owned PostgreSQL tables. The writer owns the DDL. " +

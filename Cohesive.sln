@@ -252,6 +252,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cohesive.Transitions.Assura
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cohesive.Adapters.OpenTelemetry.Assurance", "src\adapters\Cohesive.Adapters.OpenTelemetry.Assurance\Cohesive.Adapters.OpenTelemetry.Assurance.csproj", "{1A4EFBB6-13DB-4CF8-AED7-EC3AB95B2104}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cohesive.Adapters.Postgres.Integrations", "src\adapters\Cohesive.Adapters.Postgres.Integrations\Cohesive.Adapters.Postgres.Integrations.csproj", "{85D57973-9CFE-4388-AE15-049646DD5566}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -1678,11 +1680,24 @@ Global
 		{1A4EFBB6-13DB-4CF8-AED7-EC3AB95B2104}.Release|x64.Build.0 = Release|Any CPU
 		{1A4EFBB6-13DB-4CF8-AED7-EC3AB95B2104}.Release|x86.ActiveCfg = Release|Any CPU
 		{1A4EFBB6-13DB-4CF8-AED7-EC3AB95B2104}.Release|x86.Build.0 = Release|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Debug|x64.Build.0 = Debug|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Debug|x86.Build.0 = Debug|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Release|Any CPU.Build.0 = Release|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Release|x64.ActiveCfg = Release|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Release|x64.Build.0 = Release|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Release|x86.ActiveCfg = Release|Any CPU
+		{85D57973-9CFE-4388-AE15-049646DD5566}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
+		{85D57973-9CFE-4388-AE15-049646DD5566} = {E43C7668-D288-496F-90C4-887287F717D4}
 		{ADCE4F8C-91A4-405B-ACD7-AD0F35036C67} = {5751A714-1C63-4459-AE6F-B239AFE570E4}
 		{40E3DE5C-7B7B-4C08-94C3-3E7ADE73FC7F} = {5751A714-1C63-4459-AE6F-B239AFE570E4}
 		{2C80E5D8-D64A-471F-8961-28D4A75B4B93} = {E43C7668-D288-496F-90C4-887287F717D4}

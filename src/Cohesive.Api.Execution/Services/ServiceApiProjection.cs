@@ -186,6 +186,44 @@ public static class ServiceApiProjection
         return new ServiceProcessEndpoint<TRequest, TResponse>(projected, declaration, process.Reference, operationId);
     }
 
+    /// <summary>Declare empty HTTP alternatives from every terminal enum value of a subject command.</summary>
+    /// <remarks>The semantic result kinds supply both the route metadata and the runtime status table.
+    /// This does not start a durable worker. Accepted means the application recorded the request.</remarks>
+    public static SubjectProcessResponses<TOutcome> ProjectSubjectResponses<TOutcome>(
+        ExecutionDefinitionDocument declaration, string operationId,
+        Cohesive.Processes.Authoring.Process<string, TOutcome> process, HttpBinding http,
+        IReadOnlyDictionary<TOutcome, ApiResultKind> outcomes) where TOutcome : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(outcomes);
+        if (http.Body is not null || http.Query is not null || http.Method != "POST"
+            || http.Parameters is not [{ Source: HttpParameterSource.Route, IsOptional: false } subject]
+            || subject.Type != typeof(string))
+            throw new ArgumentException("Expected a bodyless subject POST.", nameof(http));
+        var original = ProjectEphemeralProcess(declaration, operationId, process, http).Operation;
+        if (GetOperation(declaration, operationId) is ServiceProcessOperation { ResultClassifier: not null })
+            throw new ArgumentException("The enum mapping must be the only classifier for this operation.", nameof(operationId));
+        var frozen = new Dictionary<TOutcome, ApiResultKind>(outcomes);
+        if (!Enum.GetValues<TOutcome>().ToHashSet().SetEquals(frozen.Keys))
+            throw new ArgumentException("Map every declared outcome and no undefined values.", nameof(outcomes));
+        var kinds = frozen.Values.Distinct().Order().ToArray();
+        if (kinds.Any(k => k is not (ApiResultKind.Accepted or ApiResultKind.NoContent or
+            ApiResultKind.NotFound or ApiResultKind.Conflict or ApiResultKind.PreconditionFailed))
+            || kinds.Count(k => k is ApiResultKind.Accepted or ApiResultKind.NoContent) != 1)
+            throw new ArgumentException("Declare one empty success kind and only supported business rejections.", nameof(outcomes));
+
+        var empty = kinds.Select(k => new ApiResultDefinition(k, typeof(void),
+            isPrimary: k is ApiResultKind.Accepted or ApiResultKind.NoContent,
+            http: new(ApiHttpResultConventions.DefaultStatusCode(k, typeof(void)), null))).ToArray();
+        var problems = original.Results.Where(r => r.Kind is ApiResultKind.Forbidden or ApiResultKind.ValidationFailed
+            or ApiResultKind.DomainError or ApiResultKind.InfrastructureError);
+        var operation = new ApiOperation(original.Name, original.Kind, original.RequestType, typeof(void),
+            http, original.Id, authorizationRequirements: original.AuthorizationRequirements,
+            results: [.. empty, .. problems]);
+        var statuses = empty.ToDictionary(r => r.Kind, r => r.Http!.StatusCode);
+        return new(new ApiEndpoint(operation), frozen.ToDictionary(pair => pair.Key, pair => statuses[pair.Value]));
+    }
+
     static ServiceOperation GetOperation(ExecutionDefinitionDocument declaration, string operationId)
     {
         ArgumentNullException.ThrowIfNull(declaration);
@@ -239,4 +277,23 @@ public static class ServiceApiProjection
         if (http is not null) projected = projected.WithHttp(http);
         return new ApiDefinition([projected]).Endpoints[0];
     }
+}
+
+/// <summary>Immutable registration-time projection of a bodyless subject command.</summary>
+public sealed class SubjectProcessResponses<TOutcome> where TOutcome : struct, Enum
+{
+    readonly Dictionary<TOutcome, int> statuses;
+
+    internal SubjectProcessResponses(ApiEndpoint endpoint, Dictionary<TOutcome, int> statuses)
+    {
+        Endpoint = endpoint;
+        this.statuses = statuses;
+    }
+
+    /// <summary>Endpoint with the exact declared empty results and standard infrastructure failures.</summary>
+    public ApiEndpoint Endpoint { get; }
+
+    /// <summary>Get the declared HTTP status or fail closed on an invalid enum value.</summary>
+    public int Status(TOutcome value) => statuses.TryGetValue(value, out var status)
+        ? status : throw new InvalidOperationException("The Process returned an undeclared outcome.");
 }

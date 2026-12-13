@@ -452,6 +452,20 @@ export const processRecoveryPolicyLabels: Record<ProcessRecoveryPolicy, string> 
   RestartAttempt: 'RestartAttempt',
 };
 
+export type ProcessIsolation = 'ReadCommitted' | 'Snapshot' | 'Serializable';
+
+export const processIsolations = {
+  readCommitted: 'ReadCommitted',
+  snapshot: 'Snapshot',
+  serializable: 'Serializable',
+} as const satisfies Record<string, ProcessIsolation>;
+
+export const processIsolationLabels: Record<ProcessIsolation, string> = {
+  ReadCommitted: 'ReadCommitted',
+  Snapshot: 'Snapshot',
+  Serializable: 'Serializable',
+};
+
 export interface NormalizedExecutionTrace {
   schemaVersion: ExecutionIrSchemaVersion;
   kind: ExecutionDefinitionKind;
@@ -1270,6 +1284,7 @@ export interface ProcessDefinition {
   entry: ExecutionNodeId;
   nodes: ProcessNode[];
   recoveryPolicy: ProcessRecoveryPolicy;
+  atomicIsolation?: ProcessIsolation | null;
 }
 
 export interface ProcessExecutionTraceArtifact {

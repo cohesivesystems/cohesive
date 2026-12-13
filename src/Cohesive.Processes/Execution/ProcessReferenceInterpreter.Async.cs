@@ -29,12 +29,20 @@ public static partial class ProcessReferenceInterpreter
     /// <exception cref="InvalidOperationException">
     /// A host returns null or invalid evidence, or one exact occurrence is materialized with conflicting evidence.
     /// </exception>
-    public static async ValueTask<ProcessActivationDecision> ActivateAsync(
+    public static ValueTask<ProcessActivationDecision> ActivateAsync(
         OperationContext context,
         CompiledProcessPlan plan,
         ProcessContinuationState state,
         ProcessActivation activation,
         IAsyncProcessReferenceHost host)
+    {
+        RequireOrdinaryActivation(plan);
+        return ReduceAsync(context, plan, state, activation, host);
+    }
+
+    // The ephemeral executor admits atomic plans only after the binding supplies the participant host.
+    internal static async ValueTask<ProcessActivationDecision> ReduceAsync(OperationContext context,
+        CompiledProcessPlan plan, ProcessContinuationState state, ProcessActivation activation, IAsyncProcessReferenceHost host)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(plan);
@@ -48,7 +56,7 @@ public static partial class ProcessReferenceInterpreter
             context.ThrowIfCancellationRequested();
             try
             {
-                return Activate(plan, state, activation, materialized);
+                return Reduce(plan, state, activation, materialized);
             }
             catch (PendingAsyncTransitionException pending)
             {

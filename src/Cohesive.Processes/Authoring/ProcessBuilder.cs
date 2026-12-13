@@ -725,7 +725,8 @@ public sealed partial class ProcessBuilder<TInput, TResult>
             context.ResultContract,
             entry.Value,
             [.. nodes],
-            context.Metadata.RecoveryPolicy);
+            context.Metadata.RecoveryPolicy,
+            context.Metadata.AtomicIsolation);
     }
 
     ProcessValue<bool> Binary<TValue>(

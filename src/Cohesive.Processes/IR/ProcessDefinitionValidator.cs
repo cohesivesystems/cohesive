@@ -305,6 +305,8 @@ public static class ProcessDefinitionValidator
             ValidateContract(definition.Input, "/input");
             ValidateContract(definition.Result, "/result");
             ValidateEnum(definition.RecoveryPolicy, "/recoveryPolicy");
+            if (definition.AtomicIsolation is { } isolation)
+                ValidateEnum(isolation, "/atomicIsolation");
 
             if (definition.Nodes.IsDefaultOrEmpty)
             {

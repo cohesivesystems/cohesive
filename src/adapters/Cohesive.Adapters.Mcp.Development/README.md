@@ -11,6 +11,9 @@ with a `learnTopic`, call `learn` with that `topic` to open its runnable example
 describes the server's catalog. Check the project's package references and versions before use.
 The index does not establish installation or target support and does not affect snapshot identity.
 
+For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
+bind keyed lookup and submit, and recover a typed business rejection. Check that Cohesive.Integrations is available.
+
 Use `lookup(symbol: "PostgresPersistenceBindings.ReadTables")` to check a method against
 the SDK version in this export. A type name also lists its public members. Exact names are
 case-sensitive. Use 1–180 characters, an offset starting at zero and a limit of 1–10

@@ -111,7 +111,9 @@ public static partial class ProcessStaticCompiler
         }
 
         var definition = preparedDefinition ?? document.GetDefinition<CanonicalProcessDefinition>();
-        var effectSummary = ProcessEffectAnalyzer.Analyze(definition);
+        if (definition.AtomicIsolation.HasValue && options.AtomicScope == ProcessAtomicScopeDemand.None)
+            options = new(ProcessAtomicScopeDemand.WholeDefinition, options.RequiredGuarantees);
+        var effectSummary = ProcessEffectAnalyzer.Analyze(definition, context.NonEmittingOperations);
         var scopeValidation = ProcessScopeAnalyzer.Validate(document, definition, effectSummary, options);
         if (!scopeValidation.IsValid)
         {

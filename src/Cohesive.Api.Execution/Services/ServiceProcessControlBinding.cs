@@ -116,7 +116,7 @@ public sealed partial class ServiceRuntime
     }
 
     async ValueTask<ExecutionApiInvocationContext?> AdmitProcessAsync(OperationContext context, ServiceOperation operation,
-        string authority, string action, ExecutionDefinitionReference process)
+        string authority, string action, ExecutionDefinitionReference process, InteractionAuthorityScope? atomicScope = null)
     {
         context.ThrowIfCancellationRequested();
         var scope = await authorization.AdmitAsync(context, operation).ConfigureAwait(false);
@@ -124,8 +124,13 @@ public sealed partial class ServiceRuntime
         if (scope is null || identity is null || identity.Actor.Kind == PrincipalKind.Anonymous
             || string.IsNullOrWhiteSpace(identity.Actor.Id) || identity.Subject is not null)
             return null;
+        var admitted = new InteractionAuthorityScope(authority, scope.Id);
+        // This atomic profile uses the tenant ID as its fixed physical partition.
+        // A grant for the logical tenant alone cannot authorize a different placement.
+        if (atomicScope is not null && (admitted != atomicScope || scope.ResolvePartitionKey() != atomicScope.Tenant))
+            return null;
         var now = context.UtcNow;
-        return new(new(identity.Actor.Id, new(authority, scope.Id),
+        return new(new(identity.Actor.Id, admitted,
                 $"service/{definitionReference.Fingerprint.Value}/operation/{operation.Id}"),
             Declaration.Metadata.Provenance, now, now,
             [ExecutionControlApiWireNames.AuthorizationRequirement(action)], expectedProcessDefinition: process);
