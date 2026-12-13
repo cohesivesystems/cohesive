@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Destructive rooted view fault injection for disposable PostgreSQL test databases only.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Npgsql" Version="10.0.3" />
+    <Compile Include="../../../src/Cohesive.Tests/Storage/Conformance/RootedViewTestFaults.cs" Link="RootedViewTestFaults.cs" />
+  </ItemGroup>
+</Project>

@@ -1,4 +1,5 @@
 using Cohesive.Adapters.Postgres;
+using Cohesive.Adapters.Postgres.Testing;
 using Cohesive.Relations.Authoring;
 using Npgsql;
 
@@ -11,28 +12,65 @@ public sealed partial class PostgresRepositoryConformanceTests
     public sealed record ChildDto(string Id, int Rank);
     public sealed record ParentDto(string Id, string? Label, IReadOnlyList<ChildDto> Children);
 
-    static RootedRelation<ParentDto> ParentPlan()
+    static RootedRelation<ParentDto> ParentPlan(bool ordered = false)
     {
         var branch = RelationQuery.Expression().Rooted<ParentRow>(p => p.Id);
         var children = branch.Children<ChildRow>(c => c.ParentId);
         return branch.Project<ParentDto>().Identity(d => d.Id)
             .Field(d => d.Label, branch.Root, p => p.Label)
             .Collection(d => d.Children, children, c => c.Id, d => d.Id,
-                child => child.Field(d => d.Rank, children, c => c.Rank))
+                child =>
+                {
+                    child.Field(d => d.Rank, children, c => c.Rank);
+                    if (ordered) child.OrderBy(d => d.Rank);
+                })
             .BuildRelation(new("Parents"));
     }
 
     [Fact]
-    public void RootedViewValidatesOrderingAndTableBindingsBeforeReading()
+    public void RootedViewValidatesTableBindingsBeforeReading()
     {
-        var plan = ParentPlan();
-        Assert.Throws<ArgumentException>(() => plan.OrderPageChildrenBy(nameof(ChildDto.Id)));
-        Assert.Throws<ArgumentException>(() => plan.OrderPageChildrenBy("absent"));
         using var sql = new NpgsqlConnection();
         Assert.Throws<ArgumentException>(() => PostgresRootedView.For<ParentRow>(sql, "parents",
             x => x.Id.Trim(), new(1, 1, 5)));
         Assert.Throws<ArgumentException>(() => PostgresRootedView.For<ParentRow>(sql, "parents",
             x => x.Id, new(1, 1, 5, ConcurrentReads: 2)));
+    }
+
+    [PostgresFact]
+    public async Task RootedViewTestFaultsRequireMatchingStateAndRejectNoOps()
+    {
+        var schema = "faults_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        await Execute($"create schema {schema}");
+        try
+        {
+            var view = PostgresRootedView.For<ParentRow>(sql, "parents", p => p.Id, new(1, 3, 10), schema)
+                .Table<ChildRow>("children", c => c.ParentId).Open("probe", ParentPlan(), d => d.Id);
+            await view.InitializeAsync();
+            var faults = new RootedViewTestFaults(sql, schema);
+            await Execute($"""
+                insert into {schema}.cohesive_root_generations(id,name,revision,last_root)
+                    values(gen_random_uuid(),'probe','test','a'),(gen_random_uuid(),'probe','test',null);
+                insert into {schema}.cohesive_root_documents
+                    select id,root,null from {schema}.cohesive_root_generations cross join
+                    (values ('a'),('b')) roots(root) where last_root is null;
+                insert into {schema}.cohesive_root_dependencies
+                    select scope,'leaf','shared',root from {schema}.cohesive_root_documents;
+                """);
+            Assert.Equal(["b"], await faults.TruncateOwnersAsync("probe", "shared", 1));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => faults.TruncateOwnersAsync("probe", "shared", 1));
+            await faults.AdvanceCursorAsync("probe", "a", "b");
+            await Assert.ThrowsAsync<InvalidOperationException>(() => faults.AdvanceCursorAsync("probe", "a", "b"));
+            await Execute($"update {schema}.cohesive_root_schema set version=4");
+            await Assert.ThrowsAsync<NotSupportedException>(() => faults.AdvanceCursorAsync("probe", "b", "c"));
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
     }
 
     [PostgresFact]
@@ -52,8 +90,7 @@ public sealed partial class PostgresRepositoryConformanceTests
                 insert into {schema}.children values('a','a',9),('z','a',-1),('x','a',-1);
                 """);
             var plan = ParentPlan();
-            var ordered = plan.OrderPageChildrenBy(nameof(ChildDto.Rank));
-            Assert.Null(plan.PageChildOrderField);
+            var ordered = ParentPlan(ordered: true);
             PostgresRootedView<ParentRow, ParentDto> Bind(RootedRelation<ParentDto> relation, int limit) =>
                 PostgresRootedView.For<ParentRow>(sql, "parents", p => p.Id, new(1, limit, 10), schema)
                     .Table<ChildRow>("children", c => c.ParentId).Open("parents", relation, d => d.Id);
