@@ -28,5 +28,5 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - name: Verify retained MongoDB changes against a clean PostgreSQL rebuild
-        run: bash eng/examples/load-search/run.sh
+      - name: Verify MongoDB and PostgreSQL change recovery against a clean rebuild
+        run: bash eng/examples/load-search/run.sh --adapter-tests
