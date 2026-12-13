@@ -16,6 +16,8 @@ namespace Cohesive.Adapters.Postgres;
 /// <summary>Overrides for a single-partition, baseline-plus-catch-up PostgreSQL target.</summary>
 public sealed record PostgresAsyncRowsOptions
 {
+    /// <summary>Borrowed lease source with Pooling=false and Enlist=false. Required for workers using pooled reads.</summary>
+    public NpgsqlDataSource? OperatorDataSource { get; init; }
     /// <summary>Preferred number of changes to process per page.</summary>
     public int PageSize { get; init; } = 100;
     /// <summary>Maximum fan-out admitted for one change.</summary>
@@ -91,7 +93,8 @@ public sealed partial class PostgresPersistenceRegistration
         var materialize = ObservationMaterializer.PrepareJsonValue<TRow>();
         var target = new PostgresMaterializedRows<TRow>(runtime.DataSource, "public", table, sql,
             sql.Bind(new Dictionary<QueryParameterId, ObservationValue>()), rows => rows.Select(row => materialize(row)!).ToArray());
-        return new(runtime.DataSource, storage, target, projection, options.ScheduleName ?? prefix, options.PollInterval);
+        return new(runtime.DataSource, storage, target, projection, options.ScheduleName ?? prefix, options.PollInterval,
+            options.OperatorDataSource);
     }
 }
 
@@ -99,6 +102,7 @@ public sealed partial class PostgresPersistenceRegistration
 public sealed class PostgresAsyncRows<TRow> where TRow : class
 {
     readonly NpgsqlDataSource database;
+    readonly NpgsqlDataSource operators;
     readonly PostgresMaterializationStorage storage;
     readonly PostgresMaterializedRows<TRow> target;
     readonly RootedRowProjection<TRow> projection;
@@ -106,8 +110,12 @@ public sealed class PostgresAsyncRows<TRow> where TRow : class
     readonly PostgresMaterializedLookup<string, TRow> lookup;
 
     internal PostgresAsyncRows(NpgsqlDataSource database, PostgresMaterializationStorage storage,
-        PostgresMaterializedRows<TRow> target, RootedRowProjection<TRow> projection, string schedule, TimeSpan interval)
+        PostgresMaterializedRows<TRow> target, RootedRowProjection<TRow> projection, string schedule, TimeSpan interval,
+        NpgsqlDataSource? operatorDataSource)
     {
+        if (operatorDataSource is not null)
+            PostgresSessionLease.RequireUnpooled(operatorDataSource, nameof(operatorDataSource));
+        operators = operatorDataSource ?? database;
         if (interval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(interval));
         (this.database, this.storage, this.target, this.projection, this.interval) = (database, storage, target, projection, interval);
         lookup = target.Lookup(projection.Key);
@@ -132,7 +140,7 @@ public sealed class PostgresAsyncRows<TRow> where TRow : class
     /// <summary>Bind the hosted worker with deployment-owned replication credentials and slot incarnation.</summary>
     public Task<PostgresRootedRowsWorker<TRow>> BindWorkerAsync(PostgresLogicalReplicationConnectionFactory replication,
         ReadOnlyMemory<byte> positionKey, string slotGeneration = "v1", CancellationToken token = default) =>
-        storage.BindRowsWorkerAsync(database, replication, positionKey, slotGeneration, target, projection.Key, interval, Schedule, token);
+        storage.BindRowsWorkerAsync(database, operators, replication, positionKey, slotGeneration, target, projection.Key, interval, Schedule, token);
 }
 
 /// <summary>Generic Host integration for rooted PostgreSQL row projections.</summary>

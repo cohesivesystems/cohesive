@@ -1,0 +1,9 @@
+services:
+  sql:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: local-example
+    ports: ["127.0.0.1::5432"]
+  documents:
+    image: mongo:8.0
+    ports: ["127.0.0.1::27017"]

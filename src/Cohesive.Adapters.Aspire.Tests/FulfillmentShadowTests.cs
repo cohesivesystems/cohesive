@@ -172,6 +172,9 @@ public sealed class FulfillmentShadowTests
         }
     }
 
+    static NpgsqlDataSource Operators(string connection) => NpgsqlDataSource.Create(
+        new NpgsqlConnectionStringBuilder(connection) { Pooling = false, Enlist = false }.ConnectionString);
+
     [RowsFact]
     public async Task Rooted_rows_worker_republishes_both_orders_sharing_stock_and_preserves_unrelated_row()
     {
@@ -204,9 +207,11 @@ public sealed class FulfillmentShadowTests
             await Execute("INSERT INTO cohesive_inventory(sku,partition_key,available,observation_version) VALUES ($1,'local',10,0),($2,'local',5,0)", sku,u);
             await Execute("INSERT INTO cohesive_reservations(reservation_id,order_id,sku,partition_key,quantity,observation_version) VALUES ($1,$1,$4,'local',1,0),($2,$2,$4,'local',1,0),($3,$3,$3,'local',1,0)", a,b,u,sku);
             await Execute("INSERT INTO cohesive_orders(order_id,partition_key,status,observation_version) VALUES ($1,'local','Draft',0)", "empty"+id);
+            await using var operators = Operators(connection);
             var target = bindings.Bind(database, "tests/rows").MaterializeAsyncRows(AvailabilityRows(app.Orders.Domain),
                 table, new(new("tenant/local"), FulfillmentDomain.PartitionField, "local"), new()
                 {
+                    OperatorDataSource = operators,
                     ScheduleName = table,
                     ConfigureStorage = options => options with
                     {
@@ -295,7 +300,8 @@ public sealed class FulfillmentShadowTests
     public Task Unfiltered_projection_scopes_root_and_join_scans_during_repair_and_catchup() =>
         InDatabase(async (database, connection) =>
         {
-            var target = await ScopedAvailability(database);
+            await using var operators = Operators(connection);
+            var target = await ScopedAvailability(database, new() { OperatorDataSource = operators });
             await using var seed = database.CreateCommand("""
                 INSERT INTO cohesive_orders(order_id,partition_key,status,observation_version)
                 VALUES ('A','local','Draft',0),('B','other','Draft',0);
@@ -386,8 +392,9 @@ public sealed class FulfillmentShadowTests
             var orders = query.Source(domain.Orders);
             var ids = query.RowsByRoot<OrderKey>().From(orders).Key(orders, o => o.Id, row => row.Id)
                 .BuildRows(new("test/ids"));
+            await using var operators = Operators(connection);
             var target = bindings.Bind(database, "ids").MaterializeAsyncRows(ids, "order_ids",
-                new(new("tenant/local"), FulfillmentDomain.PartitionField, "local"));
+                new(new("tenant/local"), FulfillmentDomain.PartitionField, "local"), new() { OperatorDataSource = operators });
             async Task Insert(string id)
             {
                 await using var insert = database.CreateCommand("INSERT INTO cohesive_orders(order_id,partition_key,status,observation_version) VALUES ($1,'local','Draft',0)");
@@ -423,6 +430,9 @@ public sealed class FulfillmentShadowTests
         Assert.Single(persistence.MaterializeAsyncRows(ids, "order_ids", partition).Impact.Routes);
         var availability = persistence.MaterializeAsyncRows(AvailabilityRows(app.Orders.Domain), "order_availability", partition);
         Assert.Equal(3, availability.Impact.Routes.Length);
+        var missingLease = await Assert.ThrowsAsync<ArgumentException>(() =>
+            availability.BindWorkerAsync(() => throw new InvalidOperationException("Unexpected connection"), new byte[32]));
+        Assert.Equal("operatorDataSource", missingLease.ParamName);
         var wrong = query.RowsByRoot<OrderKey>().From(orders).Key(orders, o => o.Partition, row => row.Id).BuildRows(new("test/wrong"));
         Assert.Contains("mapped identity", Assert.Throws<ArgumentException>(() =>
             persistence.MaterializeAsyncRows(wrong, "invalid", partition)).Message);

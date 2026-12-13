@@ -46,6 +46,27 @@ public sealed class RelationQueryInMemorySources
     bool explicitPlacement;
     string? rootIdentityField;
     internal GraphShapeId RootShape => GetGraphShape(new(plan.InputContract.Sources.Single(s => s.Role == RelationQuerySourceInputRole.RelationRoot), null));
+    internal string DefaultRootIdentity => DefaultIdentityField(new(plan.InputContract.Sources.Single(), null));
+    internal string ChangeKey<T>(QualifiedShapeId shape, bool root, T row, FieldPath? ownerPath) where T : notnull
+    {
+        var input = FindInput(shape, root, nameof(row));
+        // Live lookups follow page admission. Only an alternate owner can fall outside
+        // the live shape, so resolve that path on the full change image.
+        var value = ownerPath is { } candidate && input.Traversal?.Definition.SourceReference != candidate
+            ? ObservationValue.FromObject(row)
+            : RootedInputAdmission<T>.Prepare(GetGraphShape(input))(row).Value;
+        if (ownerPath is { } path)
+        {
+            if (!value.TryGetField(path, out var owner)
+                || owner.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(owner.String))
+                throw new ArgumentException($"An inverse change requires its owner key at '{path}'.", nameof(row));
+            return owner.String;
+        }
+        var field = DefaultIdentityField(input);
+        value.TryGetProperty(field, out var key);
+        return RelationQueryEvaluationBuilder.RequireRootIdentity(key, field);
+    }
+
     internal bool UsesDefaultPlacement => !explicitPlacement;
     internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input];
     internal bool HasScopedChildren(RelationQueryInputId input) => ownerScopedInputs.Contains(input);

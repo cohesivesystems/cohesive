@@ -104,11 +104,11 @@ public sealed class PostgresMaterializationStateStoreTests
     }
 
     [PostgresFact]
-    public async Task Operator_lease_releases_and_broken_unlock_does_not_mask_failure()
+    public async Task Operator_lease_releases_after_backend_termination()
     {
         var connection = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!;
         var name = "lease-" + Guid.NewGuid().ToString("N");
-        await using var database = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection) { ApplicationName = name }.ConnectionString);
+        await using var database = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection) { ApplicationName = name, Pooling = false, Enlist = false }.ConnectionString);
         await using var admin = NpgsqlDataSource.Create(connection);
         const long key = 394823419;
         await using (var lease = await PostgresSessionLease.AcquireAsync(database, key))
