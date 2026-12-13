@@ -319,8 +319,59 @@ No partial batch is returned. Single-relation APIs are unchanged.
 
 The [fleet examples](Cohesive/MappingExamples.lean) include a proof of totality
 for collection-only profiles, negative binding tests and failure precedence.
-Each lookup scans its own snapshot per source. Snapshot acquisition, ordering
+The reference interpreter scans each lookup snapshot per source. Snapshot acquisition, ordering
 and cross-relation consistency remain the caller's responsibility.
+
+## Indexed and batched enrichment execution
+
+Prepare a plan once per immutable snapshot and reuse it for individual rows
+or multiple batches. The [fleet example](Cohesive/MappingExamples.lean) has
+a required carrier, an optional permit and a collection of trips.
+
+```lean
+import Cohesive
+open Cohesive Cohesive.Examples.Fleet
+
+def catalog : Record Directory :=
+  ([acme], [(7, 6, ())], [(7, "Z", ()), (7, "A", ()), (7, "Z", ())], ())
+def plan := badges.prepare catalog
+
+#eval plan.access
+#eval plan.run ada
+#eval plan.runBatched [ada, ada, maxDriver] 2
+
+example (xs : List (Record Driver)) (n : Nat) (positive : 0 < n) :
+    plan.runBatched xs n positive = badges.applyAll catalog xs :=
+  badges.indexed_exact catalog xs n positive
+```
+
+The second batch reports a missing company at source index 2. The index
+counts from the start of the whole input. A failure discards partial output.
+Use `runBatched` for checked single and multi-relation enrichments and
+`mapBatched` for total collection enrichments. A batch size must be positive.
+
+[Preparation](Cohesive/Indexed.lean) recognizes equality between a source
+path and a lookup path in either order, including nested paths. Each eligible
+lookup builds a hash index over Boolean, integer or text keys. Buckets retain
+all occurrences in snapshot order. The executor projects each match against
+the current source even when several sources share a key. Other predicates
+use the reference scan. The `access` list reports these choices in lookup
+declaration order, omitting source-only fields.
+
+[Batch execution](Cohesive/Batched.lean) splits the source into consecutive
+chunks. It keeps the indexes and accumulated output in memory. The batch size
+bounds the number of source rows processed together.
+Each indexed lookup owns its buckets, including when two fields use the same
+key. Prepare a new plan when the snapshot changes. This interpreter performs
+no remote fetches or concurrent scheduling.
+
+* `Prepared.correct` proves per-row equality with the reference interpreter.
+* `Enrichment.batch_append` proves that a boundary preserves output order,
+  global offsets and the first error.
+* `indexed_exact` for each enrichment type proves equality of the entire
+  result at every positive chunk size, including nested lists and defaults.
+* `MultiEnrichment.indexed_order` and `indexed_failure` specialize that
+  result to batch length, source positions and exact failure diagnostics.
 
 ## Recursive Datalog
 

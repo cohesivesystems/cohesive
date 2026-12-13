@@ -1,3 +1,4 @@
+import Cohesive.Batched
 import Cohesive.Json
 import Cohesive.RelationSyntax
 import Cohesive.ShapeSyntax
@@ -237,5 +238,57 @@ example : MultiEnrichment Driver Directory PermitDto := enrichment {
       expect atMostOne select lookup.Zone otherwise lookup.Zone
   }
 }
+
+-- Execute the physical plan as well as checking its universal equivalence theorem.
+private def indexedBadges := badges.prepare directory
+
+#guard indexedBadges.access == [.hash .integer, .hash .integer, .hash .integer]
+#guard match indexedBadges.runBatched [] 1 with
+  | .ok [] => true
+  | _ => false
+
+-- Same trip key, different carrier. Share the bucket, never the projected result.
+private def moved : Record Driver := (7, 20, ())
+private def movedBadge : Record Badge :=
+  (7, beta, 6, [("Z", 20, ()), ("A", 20, ()), ("Z", 20, ())], ())
+#guard match indexedBadges.runBatched [ada, maxDriver, moved, ada, moved] 2 with
+  | .ok ys => ys == [adaBadge, (9, beta, -1, [], ()), movedBadge, adaBadge, movedBadge]
+  | _ => false
+
+#guard match (badges.prepare ([acme], [], runs, ())).runBatched [ada, ada, maxDriver] 2 with
+  | .error (2, "Company", .missing) => true
+  | _ => false
+
+-- A duplicate optional match at row 1 precedes a missing company at row 2.
+#guard match (badges.prepare ([acme, beta], permits, runs, ())).runBatched
+    [maxDriver, ada, (8, 99, ())] 1 with
+  | .error (1, "Zone", .ambiguous) => true
+  | _ => false
+
+#guard match (badges.prepare ([acme, acme], permits, runs, ())).runBatched [ada] 9 with
+  | .error (0, "Company", .ambiguous) => true
+  | _ => false
+
+#guard (schedules.prepare runs).mapBatched [ada, maxDriver, ada] 2 ==
+  [schedule, (9, [], true, ()), schedule]
+#guard match (withLabel.prepare [acme]).runBatched [maxDriver, ada] 1 with
+  | .ok ys => ys == [(9, "unassigned", ()), (7, "Acme", ())]
+  | _ => false
+
+-- The planner handles reversed nested text equality, Boolean keys and scan fallback.
+private def nameProbe := Indexed.probe [acme, beta, acme]
+  (s := Details) (.eq (.right (.next .here)) (.left (.down (.next .here) (.next .here))))
+#guard nameProbe.access == [.hash .text]
+#guard nameProbe.run (7, acme, ()) == [acme, acme]
+
+private def flagProbe := Indexed.probe (l := Schedule) (s := Schedule)
+  [schedule, (9, [], false, ())] (.eq (.left (.next (.next .here))) (.right (.next (.next .here))))
+#guard flagProbe.access == [.hash .flag]
+#guard flagProbe.run schedule == [schedule]
+
+private def rangeProbe := Indexed.probe (s := Driver) [acme, beta]
+  (.le (.left (.next .here)) (.right .here))
+#guard rangeProbe.access == [.scan]
+#guard rangeProbe.run maxDriver == [beta]
 
 end Cohesive.Examples.Fleet
