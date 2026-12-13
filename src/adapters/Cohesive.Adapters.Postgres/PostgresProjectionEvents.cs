@@ -30,6 +30,9 @@ internal sealed class PostgresProjectionEvents : EventSource
     [Event(1, Level = EventLevel.Informational)]
     public void Declined(string reason) => WriteEvent(1, reason);
 
+    [Event(3, Level = EventLevel.Verbose)]
+    public void CompactOrderUnavailable() => WriteEvent(3);
+
     [Event(2, Level = EventLevel.Informational)]
     public void Rejected(PostgresProjectionRejection reason) => WriteEvent(2, (int)reason);
 }

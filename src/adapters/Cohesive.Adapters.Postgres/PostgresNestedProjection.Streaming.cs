@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Immutable;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -62,10 +63,46 @@ internal sealed partial class PostgresNestedProjection<TResult>
         internal abstract ImmutableArray<Row> FallbackRows { get; }
     }
 
+    delegate TOutput OrderedWriter<T, TOutput>(Row row, List<T> items, ReadOnlySpan<ulong> order);
+
+    // The low position bits must not overlap the packed high prefix bytes.
+    const int PositionBits = 16;
+    const int PositionCapacity = 1 << PositionBits;
+    const ulong PositionMask = PositionCapacity - 1;
+    const int PrefixBytes = sizeof(ulong) - PositionBits / 8;
+
+    // A projected prefix is monotone under UTF-16 ordinal comparison. Sorting
+    // distinct prefixes proves both the order and uniqueness of the full keys.
+    // A collision (including padding or truncation) requires ordinary comparison.
+    static bool TryOrder<T>(List<T> items, Func<T, string> key, Span<ulong> order)
+    {
+        var first = key(items[0]).AsSpan();
+        var common = first.Length;
+        for (var i = 1; i < items.Count && common != 0; i++)
+            common = first[..common].CommonPrefixLength(key(items[i]).AsSpan());
+
+        for (var i = 0; i < items.Count; i++)
+        {
+            var suffix = key(items[i]).AsSpan(common);
+            ulong packed = (uint)i;
+            for (var j = 0; j < Math.Min(PrefixBytes, suffix.Length); j++)
+            {
+                if (suffix[j] > byte.MaxValue) return false;
+                packed |= (ulong)suffix[j] << (PositionBits + 8 * (PrefixBytes - j - 1));
+            }
+            order[i] = packed;
+        }
+        order.Sort();
+        for (var i = 1; i < order.Length; i++)
+            if ((order[i - 1] >> PositionBits) == (order[i] >> PositionBits)) return false;
+        return true;
+    }
+
     sealed class Items<T, TOutput>(PostgresNestedProjection<TResult> plan, Func<Row, T> child,
         Func<T, string> key, Func<Row, List<T>, TOutput> parent, Action<T, object?[]> restore,
         List<T>? buffer = null, BufferedChild<T>? decode = null,
-        Func<Array[], int, List<T>, bool>? append = null) : Accumulator<TOutput>
+        Func<Array[], int, List<T>, bool>? append = null,
+        OrderedWriter<T, TOutput>? ordered = null) : Accumulator<TOutput>
     {
         readonly List<T> items = buffer ?? [];
         Row first;
@@ -120,6 +157,26 @@ internal sealed partial class PostgresNestedProjection<TResult>
             result = default!;
             if (rejected is not null) return false;
             if (first.IsDefault) return true;
+            if (ordered is not null && items.Count is >= 32 and <= PositionCapacity)
+            {
+                var rented = ArrayPool<ulong>.Shared.Rent(items.Count);
+                var order = rented.AsSpan(0, items.Count);
+                try
+                {
+                    if (TryOrder(items, key, order))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        result = ordered(first, items, order);
+                        return true;
+                    }
+                    PostgresProjectionEvents.Log.CompactOrderUnavailable();
+                }
+                finally
+                {
+                    order.Clear();
+                    ArrayPool<ulong>.Shared.Return(rented);
+                }
+            }
             items.Sort((a, b) => string.CompareOrdinal(key(a), key(b)));
             // Keep every occurrence intact until we know no conflict needs canonical assembly.
             var firstDuplicate = items.Count;
