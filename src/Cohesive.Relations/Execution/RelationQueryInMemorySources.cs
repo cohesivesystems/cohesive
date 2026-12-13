@@ -305,8 +305,14 @@ public sealed class RelationQueryInMemorySources
 
     string DefaultIdentityField(MemoryInput input)
     {
-        var graphShape = GetGraphShape(input);
-        var shape = graphShape.Graph.GetShape(input.Shape);
+        var identity = DefaultStringIdentity(GetGraphShape(input).Graph.GetShape(input.Shape));
+        if (identity is not null) return identity;
+        var binding = input.Source?.Role == RelationQuerySourceInputRole.RelationRoot ? nameof(Root) : nameof(Bind);
+        throw new InvalidOperationException($"Source '{input.Node}' has no unambiguous default string identity. Specify its identity using {binding}.");
+    }
+
+    internal static string? DefaultStringIdentity(Shape shape)
+    {
         var declared = shape.Fields.Where(static field => field.Role == FieldRole.Identity).ToArray();
         var identity = declared.Length switch
         {
@@ -315,10 +321,8 @@ public sealed class RelationQueryInMemorySources
             1 => declared[0],
             _ => null
         };
-        if (identity is { Cardinality: FieldCardinality.Single, Type: ScalarTypeRef { Kind: ScalarTypeKind.String } })
-            return identity.Name.Value;
-        var binding = input.Source?.Role == RelationQuerySourceInputRole.RelationRoot ? nameof(Root) : nameof(Bind);
-        throw new InvalidOperationException($"Source '{input.Node}' has no unambiguous default string identity. Specify its identity using {binding}.");
+        return identity is { Cardinality: FieldCardinality.Single, Type: ScalarTypeRef { Kind: ScalarTypeKind.String } }
+            ? identity.Name.Value : null;
     }
 
     static string IdentityField<T>(ClrAuthoringShape<T> shape, Expression<Func<T, string>> identity) where T : notnull

@@ -410,21 +410,33 @@ The relation supplies the route for each image. A load uses its own identity.
 An inverse stop traversal uses `LoadId` on both images so moving a stop from A
 to B refreshes both loads. A facility uses its identity to find roots through
 the persisted traversal input, including lookups that were missing at backfill.
-A repeated shape cannot be selected unambiguously by type. Unknown or duplicate
-bindings and incompatible root identities fail during authoring. Missing feeds
-and insufficient provider guarantees produce diagnostics and no partial plan.
+When the root shape has a default string identity, `BuildRelation` rejects a
+different projection key. Both `From<T>` and `ChangeKeys<T>` require one input
+per shape across all roles. This excludes a load with a parent-load traversal
+as well as separate pickup and drop facility traversals. A typed change could
+affect both roles. Selecting just one would skip refreshes. A role-specific
+read can still select the parent traversal. Unknown or duplicate bindings fail
+during authoring. Missing feeds and insufficient provider guarantees produce
+diagnostics and no partial plan.
 
 Each source must prove bounded, at-least-once complete mutation delivery with
 before images and baseline catch-up. A provider may support a current resumable
 cut without exposing the start of its retained history. The selected evidence
-preserves that distinction, transaction limits and any explicit settlement
-requirement. For transaction-aligned feeds a whole transaction can exceed a
+preserves that distinction and transaction limits. A settlement decision is
+included only when the source advertises the `ExplicitSettlement` guarantee.
+For transaction-aligned feeds a whole transaction can exceed a
 page target within the provider's hard limits.
 
 The plan references the exact compiled relation revision. Its fingerprint covers
 the canonical input order, routes, feed and source identities, domains, bounds
-and selected evidence. Treat the JSON as a derived artifact. Recompile from
-source to change it. Compilation performs no I/O and cannot verify a live feed's
+and selected evidence. For a fixed profile ID, raising a selected provider limit
+changes the plan fingerprint even if the requested budget stays the same.
+Unselected evidence is excluded. The fingerprint identifies the exact proof
+used to compile the plan. A changed proof calls for revalidation and does
+not by itself invalidate stored positions. Checkpoint compatibility still
+depends on source continuity and dependency routes.
+
+Treat the JSON as a derived artifact. Recompile from source to change it. Compilation performs no I/O and cannot verify a live feed's
 image schema or retention window. Checkpointing, subscription and deployment
 validation still belong to the [Load Search example](../../eng/examples/load-search)
 pending the runtime work in [#698](https://github.com/cohesivesystems/cohesive/issues/698).

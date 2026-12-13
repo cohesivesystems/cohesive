@@ -202,7 +202,7 @@ public sealed partial class RootedRelation<TResult> where TResult : class
     /// <summary>Canonical parameter-free relation, shape snapshots and relationships used for hydration.</summary>
     public RelationQueryCompilationRequest Definition { get; }
 
-    static Expr RootKey(RelationDefinition relation, ProjectQueryNode projection) =>
+    internal static Expr RootKey(RelationDefinition relation, ProjectQueryNode projection) =>
         projection.Assignments.Single(assignment => assignment.Target == relation.Assembly!.Identity).Value;
 
     /// <summary>Derives a keyed live read without changing the relation's joins, filters or result assembly.</summary>

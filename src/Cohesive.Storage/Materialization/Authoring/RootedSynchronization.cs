@@ -84,7 +84,7 @@ public sealed class RootedSynchronizationBuilder<TResult> where TResult : class
     /// <returns>This builder for additional bindings.</returns>
     /// <exception cref="ArgumentException">Unknown or ambiguous type, duplicate input or feed, invalid identity, or null source.</exception>
     /// <exception cref="ArgumentOutOfRangeException">A requested page bound is outside the supported positive range.</exception>
-    /// <exception cref="InvalidOperationException">A string identity is ambiguous or the projected root key differs from the page identity.</exception>
+    /// <exception cref="InvalidOperationException">The input has no unambiguous string identity.</exception>
     public RootedSynchronizationBuilder<TResult> From<T>(MaterializationChangeFeedId feed,
         MaterializationSourceDescriptor source, int maximumItems, long maximumBytes) where T : class
     {
@@ -104,7 +104,8 @@ public sealed class RootedSynchronizationBuilder<TResult> where TResult : class
              MaterializationGuaranteeKind.BeforeImage],
             [new(MaterializationLimitKind.ChangeItems, maximumItems), new(MaterializationLimitKind.ReadBytes, maximumBytes)]);
         var match = MaterializationCapabilityMatcher.Match(
-            profile.Evidence.Any(e => e.Capability == MaterializationCapabilityKind.SourceSettlement)
+            profile.Evidence.Any(e => e.Capability == MaterializationCapabilityKind.SourceSettlement
+                && e.Guarantees.Contains(MaterializationGuaranteeKind.ExplicitSettlement))
                 ? [delivery, new(new($"{route.Input.Value}/settlement"), MaterializationCapabilityKind.SourceSettlement,
                     [MaterializationGuaranteeKind.ExplicitSettlement])]
                 : [delivery], profile);

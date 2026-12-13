@@ -25,7 +25,7 @@ public sealed class RootedSynchronizationTests
             .BuildRelation(new("Route"));
     }
 
-    static MaterializationSourceDescriptor Source(string source, bool before = true, bool settle = false)
+    static MaterializationSourceDescriptor Source(string source, bool before = true, bool? settle = null, int capacity = 32)
     {
         List<MaterializationGuaranteeKind> guarantees = [MaterializationGuaranteeKind.BaselinePlusCatchUp,
             MaterializationGuaranteeKind.AtLeastOnceDelivery,
@@ -33,10 +33,10 @@ public sealed class RootedSynchronizationTests
         if (before) guarantees.Add(MaterializationGuaranteeKind.BeforeImage);
         List<MaterializationCapabilityEvidence> evidence = [new(new("delivery"),
             MaterializationCapabilityKind.SourceChangeDelivery, CapabilityRealizationKind.Native, [.. guarantees],
-            [new(MaterializationLimitKind.ChangeItems, 32), new(MaterializationLimitKind.ReadBytes, 4096)], [source])];
-        if (settle)
+            [new(MaterializationLimitKind.ChangeItems, capacity), new(MaterializationLimitKind.ReadBytes, 4096)], [source])];
+        if (settle.HasValue)
             evidence.Add(new(new("settlement"), MaterializationCapabilityKind.SourceSettlement,
-                CapabilityRealizationKind.Native, [MaterializationGuaranteeKind.ExplicitSettlement], [], [source]));
+                CapabilityRealizationKind.Native, settle.Value ? [MaterializationGuaranteeKind.ExplicitSettlement] : [], [], [source]));
         return new(new(source), new("test-domain"), new(new(source), MaterializationEndpointRole.Source, source, [.. evidence]));
     }
 
@@ -122,14 +122,50 @@ public sealed class RootedSynchronizationTests
         Assert.Contains("exactly one change input", error.Message);
     }
 
+    public sealed record Node(string Id, string ParentId);
+
+    [Fact]
+    public void SelfReferenceRequiresAnExplicitRoleForChangeRouting()
+    {
+        var branch = RelationQuery.Expression().Rooted<Node>(n => n.Id);
+        var parent = branch.Optional<Node>(n => n.ParentId);
+        var relation = branch.Project<Item>().Identity(i => i.Id)
+            .Field(i => i.Name, parent, n => n.Id).BuildRelation(new("tree"));
+        Assert.Equal(relation.Plan.InputContract.Traversals.Single().Input.Id, relation.TraversalInput<Node>());
+        Assert.Throws<ArgumentException>(() => relation.ChangeKeys(null, new Node("child", "parent")));
+        Assert.Throws<ArgumentException>(() => Materialization.Synchronize(new("tree"), relation)
+            .From<Node>(new("nodes"), Source("nodes"), 16, 4096));
+    }
+
+    [Fact]
+    public void OptionalSettlementEvidenceDoesNotRequireAcknowledgementOrChangeThePlan()
+    {
+        var relation = Routes();
+        var result = Sql(relation).From<Facility>(new("facilities"), Source("facilities", settle: false),
+            16, 4096).Compile();
+        var plan = Assert.IsType<RootedSynchronizationPlan>(result.Artifact);
+        Assert.Single(plan.Inputs.Single(i => i.Feed.Value == "facilities").Decisions);
+        Assert.Equal(Compile(relation).Fingerprint, plan.Fingerprint);
+    }
+
+    [Fact]
+    public void IncreasingSelectedProviderCapacityChangesTheEvidenceFenceOnly()
+    {
+        var relation = Routes();
+        var plan = Compile(relation);
+        var larger = Sql(relation).From<Facility>(new("facilities"), Source("facilities", capacity: 64),
+            16, 4096).Compile().Artifact!;
+        Assert.Equal(plan.Revision, larger.Revision);
+        Assert.NotEqual(plan.Fingerprint, larger.Fingerprint);
+    }
+
     [Fact]
     public void DifferentProjectionAndAdmissionKeysAreRejected()
     {
         var branch = RelationQuery.Expression().Rooted<Facility>(f => f.Sign);
-        var relation = branch.Project<Item>().Identity(item => item.Id)
-            .Field(item => item.Name, branch.Root, f => f.Name).BuildRelation(new("signs"));
-        var error = Assert.Throws<InvalidOperationException>(() => Materialization.Synchronize(new("signs"), relation)
-            .From<Facility>(new("facilities"), Source("facilities"), 1, 4096));
+        var projection = branch.Project<Item>().Identity(item => item.Id)
+            .Field(item => item.Name, branch.Root, f => f.Name);
+        var error = Assert.Throws<ArgumentException>(() => projection.BuildRelation(new("signs")));
         Assert.Contains("page identity", error.Message);
     }
 

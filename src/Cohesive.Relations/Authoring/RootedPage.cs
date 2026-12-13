@@ -72,28 +72,16 @@ public sealed partial class RootedRelation<TResult>
     }
 
     /// <summary>Resolves the lookup used by change admission without reading a source row.</summary>
-    /// <typeparam name="T">Unique root or traversal row type.</typeparam>
+    /// <typeparam name="T">Row type unique across roots and traversals, including self-references.</typeparam>
     /// <returns>The canonical input and key required on each available image.</returns>
     /// <exception cref="ArgumentException">The type is absent or selects multiple inputs.</exception>
-    /// <exception cref="InvalidOperationException">A string identity is ambiguous or the projected root key differs from the page identity.</exception>
+    /// <exception cref="InvalidOperationException">The input has no unambiguous string identity.</exception>
     public RootedChangeRoute ChangeRoute<T>() where T : class
     {
         if (!sourceTypes.TryGetValue(typeof(T), out var shape))
             throw new ArgumentException($"Unknown source type {typeof(T)}.");
-        return ImmutableInterlocked.GetOrAdd(ref changeRoutes, shape, static (id, relation) => relation.ResolveChangeRoute(id), this);
-    }
-
-    RootedChangeRoute ResolveChangeRoute(QualifiedShapeId shape)
-    {
-        var route = changeAdmission.Value.ChangeRoute(shape);
-        if (route.Direction is null)
-        {
-            var relation = (RelationDefinition)Definition.DefinitionDocument.Definition;
-            var projection = (ProjectQueryNode)relation.Body.Nodes.Single(node => node.Id == relation.Output.Node);
-            if (RootKey(relation, projection) is not FieldExpr key || key.Path != route.Key)
-                throw new InvalidOperationException($"The root projection must use the page identity '{route.Key}'.");
-        }
-        return route;
+        return ImmutableInterlocked.GetOrAdd(ref changeRoutes, shape,
+            static (id, admission) => admission.Value.ChangeRoute(id), changeAdmission);
     }
 
     /// <summary>Extracts distinct lookup keys from change images using the same identity and owner

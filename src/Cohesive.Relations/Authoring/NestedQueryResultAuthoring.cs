@@ -236,7 +236,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
     /// <summary>Declares one parameter-free rooted relation, retaining the same portable nested-result mappings.</summary>
     /// <param name="id">Stable relation identity; its name defaults to this identity.</param>
     /// <returns>A typed relation from which keyed live reads and materialization hydration can be derived.</returns>
-    /// <exception cref="ArgumentException">The key is not a direct root field or the declaration contains parameters.</exception>
+    /// <exception cref="ArgumentException">The key is not a direct root field, differs from the inferred page identity, or the declaration contains parameters.</exception>
     /// <exception cref="InvalidOperationException">This builder is complete.</exception>
     public RootedRelation<TResult> BuildRelation(RelationId id)
     {
@@ -254,8 +254,17 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         if (!compilation.IsSuccessful)
             throw new ArgumentException(string.Join("; ", compilation.Diagnostics.Select(diagnostic =>
                 $"{diagnostic.Code} at {diagnostic.Location}: {diagnostic.Message}")), nameof(id));
+        // Check the shared identity convention without requiring in-memory placement for keyed reads.
+        var plan = compilation.Plan!;
+        var rootShape = plan.InputContract.Sources.Single(s => s.Role == RelationQuerySourceInputRole.RelationRoot).Shape;
+        var graphSnapshot = plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == rootShape.GraphId).Graph;
+        var projection = (ProjectQueryNode)definition.Body.Nodes.Single(n => n.Id == definition.Output.Node);
+        if (RelationQueryInMemorySources.DefaultStringIdentity(graphSnapshot.GetShape(rootShape)) is { } pageIdentity
+            && (RootedRelation<TResult>.RootKey(definition, projection) is not FieldExpr key
+                || key.Path != FieldPath.FromField(pageIdentity)))
+            throw new ArgumentException($"The root projection must use the page identity '{pageIdentity}'.", nameof(id));
         built = true;
-        return new(compilation, author.SnapshotSourceTypes(compilation.Plan!));
+        return new(compilation, author.SnapshotSourceTypes(plan));
     }
 
     /// <summary>Build a flat, parameter-free projection with a single declared root key.
