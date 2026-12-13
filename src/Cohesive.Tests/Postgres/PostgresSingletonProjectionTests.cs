@@ -46,6 +46,39 @@ public sealed class PostgresSingletonProjectionTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Suspended_projection_reads_isolate_callers_after_failure_and_cancellation()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(
+            Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")) { MaxPoolSize = 4 };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        var caller = new AsyncLocal<int>();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var command = new PostgresNpgsqlCommand("SELECT i FROM generate_series(1, 2) AS i", [],
+            [PostgresRelationQueryScalarType.Int32], long.MaxValue, 2);
+
+        // More independent operations than connections force suspension on a
+        // shared pool. Each loop exercises reuse after a partially read result.
+        await Task.WhenAll(Enumerable.Range(1, 32).Select(async id =>
+        {
+            caller.Value = id;
+            using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await PostgresNpgsqlExecution.ProjectAsync(db, null, command, _ => cancelled.Cancel(), cancelled.Token));
+            await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(async () =>
+                await PostgresNpgsqlExecution.ProjectAsync(db, null, command with { MaximumRows = 1 }, _ => { }, deadline.Token));
+
+            var values = new List<int>();
+            await PostgresNpgsqlExecution.ProjectAsync(db, null, command, row =>
+            {
+                Assert.Equal(id, caller.Value);
+                values.Add((int)row[0]!);
+            }, deadline.Token);
+            Assert.Equal([1, 2], values);
+        }));
+        Assert.Equal(0, caller.Value);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task Strict_readers_reject_canonical_fallback_without_changing_the_original_reader()
     {
         await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);

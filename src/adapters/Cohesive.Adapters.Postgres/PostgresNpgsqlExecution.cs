@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Immutable;
 using System.Data;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Cohesive.Model;
 using Npgsql;
 using NpgsqlTypes;
@@ -132,6 +133,10 @@ internal static class PostgresNpgsqlExecution
             rows.Add(await decode(reader, budget, token).ConfigureAwait(false));
     }
 
+    // These internal I/O operations have a single consumer. Each caller awaits
+    // the returned ValueTask once, so the runtime can recycle its suspended state.
+    // Public readers still return ordinary Tasks and own their results.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal static async ValueTask ProjectAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,
         PostgresNpgsqlCommand command, Action<object?[]> accept, CancellationToken token,
         Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, bool>? tryBuffered = null,
@@ -199,6 +204,8 @@ internal static class PostgresNpgsqlExecution
                 : await PostgresRelationQueryScalarCatalog.ReadAsync(reader, i, types[i], budget, token).ConfigureAwait(false);
     }
 
+    // As with ProjectAsync, never cache or re-await the returned ValueTask.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal static async ValueTask ConsumeRowsAsync(NpgsqlCommand command, PostgresNpgsqlCommand sourceCommand,
         Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, CancellationToken, ValueTask> consume,
         CancellationToken cancellationToken, CommandBehavior behavior = CommandBehavior.SequentialAccess, int? physicalWidth = null)
