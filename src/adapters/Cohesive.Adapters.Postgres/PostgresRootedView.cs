@@ -14,9 +14,11 @@ namespace Cohesive.Adapters.Postgres;
 /// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
 public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class where TDocument : class
 {
-    enum WriteMode { Scan, Replay, Apply }
+    enum WriteMode { Scan, Replay, Atomic }
 
     readonly NpgsqlConnection sql;
+    readonly Dictionary<string, RelationQueryTraversalInputContract> routes;
+    readonly Func<NpgsqlConnection, PostgresRootedView<TRoot, TDocument>> onSession;
     readonly RootedRelation<TDocument> relation;
     readonly RootedPageSources sources;
     readonly Func<NpgsqlDataReader, TRoot> read;
@@ -54,6 +56,9 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         store = Quote(storageSchema ?? schema);
         table = Quote(schema) + "." + Quote(rootTable);
         key = Quote(rootKey);
+        routes = CompileRoutes(relation.Plan.InputContract.Traversals);
+        onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
+            limits, schema, storageSchema, maxReplayRounds);
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
         view = name;
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
@@ -126,7 +131,12 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// Throws if a worker holds the view lease. The published generation is never removed.</summary>
     public async Task<bool> AbortBackfillAsync(Guid generation, CancellationToken ct = default)
     {
-        await using var lease = await PostgresSessionLease.AcquireAsync(sql, buildLock, false, ct);
+        await using var lease = await PostgresSessionLease.AcquireIsolatedAsync(sql, buildLock, ct);
+        return await onSession(lease.Connection).Discard(generation, ct);
+    }
+
+    async Task<bool> Discard(Guid generation, CancellationToken ct)
+    {
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await Gate(ct);
         await using var discard = Command($"""
@@ -139,7 +149,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     // One live change holds this gate across all reads and writes to keep its documents and
     // replay keys atomic. Build registration, cutover and abort wait behind it. Scan and
-    // replay read providers outside the gate.
+    // optimistic replay read outside the gate. The final drain runs inside it to guarantee progress.
     async Task Gate(CancellationToken ct)
     {
         await using var gate = Command("select pg_advisory_xact_lock($1)", writeLock);
@@ -148,21 +158,24 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     /// <summary>Build or resume under one session lease. Replay delivered changes before atomic cutover.
     /// The count includes scanned roots only. Concurrent workers must use separate connections.
-    /// If replay cannot catch up within the configured rounds, the build remains resumable.</summary>
+    /// After the configured optimistic rounds, remaining work runs under the write lock.</summary>
     public async Task<long> BackfillAsync(CancellationToken ct = default)
     {
-        await using var lease = await PostgresSessionLease.AcquireAsync(sql, buildLock, false, ct);
+        await using var lease = await PostgresSessionLease.AcquireIsolatedAsync(sql, buildLock, ct);
+        return await onSession(lease.Connection).Build(ct);
+    }
+
+    async Task<long> Build(CancellationToken ct)
+    {
         var (generation, cursor) = await BeginBuild(ct);
         var count = await Refresh(generation, cursor, null, [], WriteMode.Scan, ct);
         for (var round = 0; round < maxReplayRounds; round++)
         {
-            await ReplayRound(generation, ct);
-            if (await TryPublish(generation, ct))
+            await ReplayRound(generation, WriteMode.Replay, ct);
+            if (await TryPublish(generation, drain: round == maxReplayRounds - 1, ct))
                 return count;
         }
-        throw new InvalidOperationException(
-            $"Backfill {generation} still has pending changes after {maxReplayRounds} replay rounds. " +
-            "The published generation is unchanged. Resume with BackfillAsync or discard with AbortBackfillAsync.");
+        throw new InvalidOperationException("Final cutover did not publish.");
     }
 
     async Task<(Guid Id, string Cursor)> BeginBuild(CancellationToken ct)
@@ -185,13 +198,21 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         return build;
     }
 
-    async Task<bool> TryPublish(Guid generation, CancellationToken ct)
+    async Task<bool> TryPublish(Guid generation, bool drain, CancellationToken ct)
     {
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await Gate(ct);
         await using var pending = Command($"select 1 from {store}.cohesive_root_pending where scope=$1 limit 1", generation);
         if (await pending.ExecuteScalarAsync(ct) != null)
-            return false;
+        {
+            if (!drain)
+                return false;
+            // Apply takes this same gate before recording receipts. The tail is now finite,
+            // and its acknowledgements roll back with publication if a provider fails.
+            await ReplayRound(generation, WriteMode.Atomic, ct);
+            if (await pending.ExecuteScalarAsync(ct) != null)
+                throw new InvalidOperationException("Unexpected pending work under the publication lock.");
+        }
         await using var retire = Command($"delete from {store}.cohesive_root_generations where name=$1 and last_root is null", view);
         await retire.ExecuteNonQueryAsync(ct);
         await using var publish = Command($"update {store}.cohesive_root_generations set last_root=null where id=$1 and last_root is not null", generation);
@@ -199,6 +220,20 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             throw new InvalidOperationException("Build generation disappeared before publication.");
         await transaction.CommitAsync(ct);
         return true;
+    }
+
+    internal static Dictionary<string, RelationQueryTraversalInputContract> CompileRoutes(
+        IEnumerable<RelationQueryTraversalInputContract> traversals)
+    {
+        var result = new Dictionary<string, RelationQueryTraversalInputContract>(StringComparer.Ordinal);
+        foreach (var edge in traversals)
+        {
+            var route = Route(edge);
+            if (!result.TryAdd(route, edge))
+                throw new ArgumentException($"Ambiguous replay route for {edge.ResultShape}: inputs " +
+                    $"'{result[route].Input.Id.Value}' and '{edge.Input.Id.Value}'.", nameof(traversals));
+        }
+        return result;
     }
 
     // Input IDs belong to a plan. Carry the logical lookup across revisions and resolve the
@@ -237,16 +272,16 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (edge is null)
         {
             foreach (var chunk in keys.Chunk(pageSize))
-                await Replace(generation, [.. chunk], WriteMode.Apply, ct);
+                await Replace(generation, [.. chunk], WriteMode.Atomic, ct);
             count = keys.Length;
         }
         else
-            count = await Refresh(generation, "", edge.Input.Id.Value, keys, WriteMode.Apply, ct);
+            count = await Refresh(generation, "", edge.Input.Id.Value, keys, WriteMode.Atomic, ct);
         await transaction.CommitAsync(ct);
         return count;
     }
 
-    async Task ReplayRound(Guid generation, CancellationToken ct)
+    async Task ReplayRound(Guid generation, WriteMode mode, CancellationToken ct)
     {
         // Every new or repeated invalidation gets a later receipt. Never chase those in this round.
         await using var high = Command($"select max(receipt) from {store}.cohesive_root_pending where scope=$1", generation);
@@ -256,20 +291,20 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         // An owner key from a changed relationship may have no meaning in the new plan.
         // One scan covers all such invalidations. Root changes still need individual replay
         // because a scan of current rows cannot remove a deleted root.
-        string[] known = ["", .. relation.Plan.InputContract.Traversals.Select(Route)];
+        string[] known = ["", .. routes.Keys];
         var unmatched = $"from {store}.cohesive_root_pending where scope=$1 and receipt <= $2 and route <> all($3)";
         await using var check = Command($"select 1 {unmatched} limit 1", generation, through, known);
         if (await check.ExecuteScalarAsync(ct) != null)
         {
-            await Refresh(generation, "", null, [], WriteMode.Replay, ct);
+            await Refresh(generation, "", null, [], mode, ct);
             await using var clear = Command($"delete {unmatched}", generation, through, known);
             await clear.ExecuteNonQueryAsync(ct);
         }
-        while (await ReplayOne(generation, through, ct))
+        while (await ReplayOne(generation, through, mode, ct))
             ct.ThrowIfCancellationRequested();
     }
 
-    async Task<bool> ReplayOne(Guid generation, long through, CancellationToken ct)
+    async Task<bool> ReplayOne(Guid generation, long through, WriteMode mode, CancellationToken ct)
     {
         await using var next = Command($"""
             select receipt, route, lookup from {store}.cohesive_root_pending
@@ -286,11 +321,11 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             lookup = reader.GetString(2);
         }
         if (route.Length == 0)
-            await Replace(generation, [lookup], WriteMode.Replay, ct);
+            await Replace(generation, [lookup], mode, ct);
         else
         {
-            var edge = relation.Plan.InputContract.Traversals.Single(t => Route(t) == route);
-            await Refresh(generation, "", edge.Input.Id.Value, [lookup], WriteMode.Replay, ct);
+            var edge = routes[route];
+            await Refresh(generation, "", edge.Input.Id.Value, [lookup], mode, ct);
         }
         // A concurrent update to the same key gets a fresh receipt. Leave it for another pass.
         await using var ack = Command($"delete from {store}.cohesive_root_pending where scope=$1 and receipt=$2", generation, receipt);
@@ -367,8 +402,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (bodies.Keys.Any(id => !present.Contains(id)))
             throw new InvalidOperationException("A document identity must be its root key.");
 
-        // Apply already owns the transaction. Build and replay commit bounded, retryable pages.
-        await using var transaction = mode == WriteMode.Apply ? null : await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
+        // Live changes and the final drain own their transaction. Other passes commit per page.
+        await using var transaction = mode == WriteMode.Atomic ? null : await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await using var remove = Command($"delete from {store}.cohesive_root_documents where scope=$1 and root=any($2)", generation, ids.ToArray());
         await remove.ExecuteNonQueryAsync(ct);
         await using var write = Command($"""

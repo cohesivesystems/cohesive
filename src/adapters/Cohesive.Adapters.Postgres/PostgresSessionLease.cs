@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
@@ -7,18 +6,16 @@ namespace Cohesive.Adapters.Postgres;
 /// <remarks>This does not fence external writes after network partition or server failover.</remarks>
 public sealed class PostgresSessionLease : IAsyncDisposable
 {
-    // PostgreSQL permits recursive acquisition by the same session. Reject overlapping
-    // operator calls even if the caller accidentally reuses a borrowed connection.
-    static readonly ConditionalWeakTable<NpgsqlConnection, object> Borrowed = new();
-    readonly NpgsqlConnection connection;
     readonly long key;
-    readonly bool ownsConnection;
+    readonly bool pooled;
     bool disposed;
-    PostgresSessionLease(NpgsqlConnection connection, long key, bool ownsConnection)
+    internal NpgsqlConnection Connection { get; }
+
+    PostgresSessionLease(NpgsqlConnection connection, long key, bool pooled)
     {
-        this.connection = connection;
+        Connection = connection;
         this.key = key;
-        this.ownsConnection = ownsConnection;
+        this.pooled = pooled;
     }
 
     /// <summary>Acquires an exclusive session lock without waiting.</summary>
@@ -31,28 +28,39 @@ public sealed class PostgresSessionLease : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         var connection = await database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            return await AcquireAsync(connection, key, true, cancellationToken).ConfigureAwait(false);
-        }
-        catch { await connection.DisposeAsync().ConfigureAwait(false); throw; }
+        return await AcquireOwnedAsync(connection, key, cancellationToken).ConfigureAwait(false);
     }
 
-    // A borrowed connection keeps the lease on the session that performs the protected writes.
-    internal static async Task<PostgresSessionLease> AcquireAsync(NpgsqlConnection connection, long key,
-        bool ownsConnection, CancellationToken cancellationToken)
+    // The caller's session may be busy when the operator unwinds. Take the lock and perform
+    // all protected writes on a separate physical session whose lifetime we control.
+    internal static async Task<PostgresSessionLease> AcquireIsolatedAsync(NpgsqlConnection template, long key,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!ownsConnection && !Borrowed.TryAdd(connection, new object()))
-            throw new InvalidOperationException("This connection already owns an operator lease.");
-        var lease = new PostgresSessionLease(connection, key, ownsConnection);
+        var options = new NpgsqlConnectionStringBuilder(template.ConnectionString)
+            { Pooling = false, Multiplexing = false, Enlist = false };
+        var connection = template.CloneWith(options.ConnectionString);
+        try
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+        return await AcquireOwnedAsync(connection, key, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<PostgresSessionLease> AcquireOwnedAsync(NpgsqlConnection connection, long key,
+        CancellationToken cancellationToken)
+    {
+        var lease = new PostgresSessionLease(connection, key, new NpgsqlConnectionStringBuilder(connection.ConnectionString).Pooling);
         bool granted = false;
         try
         {
             await using var command = new NpgsqlCommand("SELECT pg_try_advisory_lock($1)", connection);
             command.Parameters.AddWithValue(key);
-            // This is a non-waiting operation. Observe cancellation either before dispatch
-            // or after the grant is known, so cancellation cannot strand an unknown grant.
             cancellationToken.ThrowIfCancellationRequested();
             granted = await command.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false) is true;
             cancellationToken.ThrowIfCancellationRequested();
@@ -64,34 +72,38 @@ public sealed class PostgresSessionLease : IAsyncDisposable
         {
             if (granted)
                 await lease.DisposeAsync().ConfigureAwait(false);
-            else if (!ownsConnection)
-                Borrowed.Remove(connection);
+            else
+                await connection.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
 
-    /// <summary>Releases the session lock without closing a borrowed session or clearing its pool.</summary>
+    /// <summary>Releases the owned session. A failed unlock cannot mask an operation failure.</summary>
     public async ValueTask DisposeAsync()
     {
         if (disposed) return;
         disposed = true;
         try
         {
-            await using var command = new NpgsqlCommand("SELECT pg_advisory_unlock($1)", connection);
-            command.Parameters.AddWithValue(key);
-            await command.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+            // Closing an unpooled backend releases every session lock, even with an active reader.
+            if (pooled)
+            {
+                await using var command = new NpgsqlCommand("SELECT pg_advisory_unlock($1)", Connection);
+                command.Parameters.AddWithValue(key);
+                await command.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+            }
         }
-        catch (Exception error) when (ownsConnection && error is NpgsqlException or InvalidOperationException)
+        catch (Exception error) when (error is NpgsqlException or InvalidOperationException)
         {
-            // Preserve the public pool-owned lease's broken-session recovery behavior.
-            NpgsqlConnection.ClearPool(connection);
+            NpgsqlConnection.ClearPool(Connection);
         }
         finally
         {
-            if (ownsConnection)
-                await connection.DisposeAsync().ConfigureAwait(false);
-            else
-                Borrowed.Remove(connection);
+            try { await Connection.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) when (error is NpgsqlException or InvalidOperationException)
+            {
+                System.Diagnostics.Trace.TraceWarning("PostgreSQL lease cleanup failed: {0}", error.Message);
+            }
         }
     }
 }
