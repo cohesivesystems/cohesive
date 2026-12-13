@@ -31,10 +31,39 @@ Each trial reported 1,000 emulator write units and 11 read units. The recovery s
 
 ## Partitioned comparison
 
-Run `PartitionedMigrationTests` in isolation in Release with `COHESIVE_MIGRATION_SCALE=1` for the near-4-KiB profile. This compares 100,000 synthetic keys and canonical values in opposing orders. The small skew fixture forces more than eight runs into one bucket by reducing the sort buffer. The remaining fixtures cover missing, extra, swapped and duplicate rows, spill exhaustion, interrupted enumeration and resumption after bucket 79.
+Create one `PartitionedMigration` per run. Keep the same source snapshot, prevent concurrent changes to the candidate, and let source gaps or incomplete enumeration fail the scan. Pass an explicit maximum to the Cosmos scan for more than 1,000 items. This larger verification profile leaves the default offline transfer ceiling at 1,000 roots.
 
-Create one `PartitionedMigration` per `MigrationRun` and dispose it after verification. Supply complete reference and candidate streams through `VerifyAsync`. Callers must retain the same snapshot, exclude concurrent candidate mutations, and propagate source gaps or incomplete enumeration as errors. Pass the explicit maximum to the Cosmos scan when verifying more than 1,000 items. The offline transfer limit remains 1,000 roots.
+| State | Next call |
+| --- | --- |
+| New verifier or reference enumeration failed | `VerifyAsync(reference, candidate)` with both full streams |
+| Reference sealed, candidate enumeration failed | `ResumeAsync(candidate)` with the full candidate stream |
+| Both scans sealed, comparison interrupted | `ResumeAsync()` without replacement streams |
+| Complete or a different scope is needed | Dispose and create a new verifier |
 
-The verifier caps each side at 100,000 rows. It hashes strict UTF-8 keys to select one of 256 buckets, sorts under a 32 MiB estimated record budget and merges up to eight runs per side at a time. The 4 GiB spill limit counts live file contents. Checksums cover each chunk. Full key/value comparison emits a receipt for each bucket, including empty buckets. The verifier holds sealed chunk manifests and completed bucket receipts in process. A retry on that instance reads only unfinished sides and reuses sealed sides. Disposal releases temporary files. Process loss requires a new verifier and fresh scans.
+The verifier rejects replacement streams for sealed inputs. Completed buckets retain their evidence in process. A callback runs after a bucket is recorded. If the callback throws, resumption starts with the next unfinished bucket. Process loss requires fresh scans.
 
-On the local host the near-4-KiB comparison ran in 4.91 seconds with 245,158,416 bytes of sampled managed growth using per-record memory streams. Writing the framed key and value directly to the file and hash took 4.40 seconds with 188,407,480 bytes of growth in the subsequent run. These single-run observations include local file I/O and synthetic input generation.
+Handle `MigrationVerificationException.Reason` directly. `Mismatch` and `DuplicateIdentity` identify data failures. `RowLimit`, `FieldLimit` and `SpillLimit` identify resource bounds. `CorruptChunk` means invalid framing, length, UTF-8 or checksum. Discard a corrupt workspace and rescan. Provider I/O errors and cancellation propagate separately.
+
+The verifier allows 100,000 rows per side and 4 KiB each for the strict UTF-8 key and canonical JSON value. It partitions by the first SHA-256 byte of the key and sorts under a 32 MiB estimated record budget. Each merge opens at most eight input runs per side. The 4 GiB spill ceiling counts live file payloads including replacements. A completed merge replaces its inputs before their deletion. Files are hashed during decoding. A bucket yields evidence only after both streams are exhausted, checksums pass and every key and value matches. All 256 buckets, including empty buckets, contribute to the final receipt.
+
+Dispose after verification stops. Concurrent disposal is rejected. A deletion failure closes the verifier to further work and permits another disposal attempt. At application startup, call `PartitionedMigration.SweepAbandoned()` on a local filesystem that enforces exclusive file sharing. It reclaims marked workspaces whose leases can be acquired and skips active, unmarked, or unfamiliar directories. Legacy unmarked directories need separate operator cleanup. Spill contains plaintext candidate and reference records. Use private temporary storage suitable for those data.
+
+### Qualification
+
+Ordinary tests include a reverse-order 100,000-row comparison without performance gates. They also cover corrupt frames and values, duplicate keys on each side, oversized fields, spill exhaustion, retries and cleanup. For the machine-dependent profile run the following test by itself.
+
+```sh
+COHESIVE_MIGRATION_SCALE=1 dotnet test src/Cohesive.Tests -c Release \
+  --filter FullyQualifiedName~Qualify_near_limit_values_in_isolation --logger 'console;verbosity=detailed'
+```
+
+The isolated test compares 100,000 records per side with near-4-KiB values. Its gates are 15 minutes elapsed and 256 MiB of sampled process-wide managed heap growth. The timer samples every 10 ms and can miss short-lived peaks.
+
+On the same local host, 650 keys in bucket 42 with 3,500 padding characters and a 32 KiB sort buffer produced the following results. Read volume counts logical file bytes consumed by the verifier. Peak spill counts live file payload, excluding filesystem metadata.
+
+| Implementation | Peak spill bytes | Chunk bytes read |
+| --- | ---: | ---: |
+| Retained merge levels and separate checksum pass | 13,730,220 | 27,460,440 |
+| Incremental replacement and inline checksums | 5,964,078 | 11,860,730 |
+
+The isolated near-limit run completed locally in 3.97 seconds with 239,295,600 bytes of sampled managed growth. This single observation includes synthetic input generation and local file I/O.

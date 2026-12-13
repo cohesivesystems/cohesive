@@ -100,7 +100,7 @@ public sealed class MigrationRecoveryTests(ITestOutputHelper output)
             var clock = Stopwatch.StartNew();
             var baseline = GC.GetTotalMemory(true);
             var peak = baseline;
-            using var sampler = new Timer(_ => RecordPeak(ref peak, GC.GetTotalMemory(false)), null, 0, 10);
+            using var sampler = new Timer(_ => MigrationMeasurement.RecordPeak(ref peak, GC.GetTotalMemory(false)), null, 0, 10);
             var position = await run.TransferAsync(Pages(), Write, Save, saved);
             Measure("transfer", charge);
             Assert.Equal(count + (interrupt ? 1 : 0), writes);
@@ -148,16 +148,6 @@ public sealed class MigrationRecoveryTests(ITestOutputHelper output)
         {
             try { await db.DeleteAsync(); }
             catch (Exception error) { output.WriteLine($"Cleanup failed for {db.Id}: {error.Message}"); }
-        }
-    }
-
-    static void RecordPeak(ref long peak, long sample)
-    {
-        var current = Volatile.Read(ref peak);
-        while (sample > current)
-        {
-            if (Interlocked.CompareExchange(ref peak, sample, current) == current) return;
-            current = Volatile.Read(ref peak);
         }
     }
 
