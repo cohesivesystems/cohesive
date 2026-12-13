@@ -10,6 +10,39 @@ namespace Cohesive.Tests.Analyzers;
 /// <summary>Compile-time coverage for C# Process computation-expression generation.</summary>
 public sealed class ProcessComputationGeneratorCompileTimeTests
 {
+    [Theory]
+    [InlineData("var other = process.Scope(\"two\", Bindings, \"review\");", "one compensation scope")]
+    [InlineData("if (input == \"yes\") { var receipt = await scope.Effect(Call, input, Call, \"refused\"); }", "straight-line")]
+    [InlineData("await scope.Compensate();", "prior committed")]
+    [InlineData("var receipt = await scope.Effect(Call, input, Call, \"refused\"); await scope.Compensate(); if (input == \"yes\") return receipt;", "follow Compensate")]
+    [InlineData("await scope.Effect(Call, input, \"refused\");", "successful return", "return process.Fail(input);")]
+    [InlineData("var first = await scope.Effect(Call, input, Call, \"refused\", id: new(\"same\")); " +
+        "await scope.Effect(Call, input, \"refused\", id: new(\"same\"));", "more than once")]
+    [InlineData("await scope.Effect(Call, input, Call, \"refused\");", "bind a compensable receipt")]
+    [InlineData("var ignored = scope.Compensate();", "must be awaited")]
+    public void CompensationScopesRejectUnsafeControlFlow(string body, string expected, string exit = "return input;")
+    {
+        var source = $$"""
+            using Cohesive.Execution;
+            using Cohesive.Processes.Authoring;
+            [Process("test/invalid-scope", revision: "1")]
+            public sealed partial class InvalidScope : ProcessModel<string, string>
+            {
+                static DurableRequestBindingCatalog Bindings => null!;
+                static RequestProtocol<string, string> Call => null!;
+                protected override async ProcessTask<string> Execute(ProcessContext process, string input)
+                {
+                    var scope = process.Scope("one", Bindings, "review");
+                    {{body}}
+                    {{exit}}
+                }
+            }
+            """;
+        var result = RunGenerator(CreateCompilation(source), out _);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.GetMessage().Contains(expected));
+        Assert.All(result.Results, generator => Assert.Null(generator.Exception));
+    }
+
     [Fact]
     public void Type_tag_generates_an_instance_definition_using_instance_declarations()
     {

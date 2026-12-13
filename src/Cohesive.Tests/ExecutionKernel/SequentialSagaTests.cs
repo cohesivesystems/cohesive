@@ -13,8 +13,6 @@ namespace Cohesive.Tests.ExecutionKernel;
 
 public sealed partial class DurableTaskSequentialProcessInterpreterTests
 {
-    sealed record Decisions(RequestProtocolOutcome<string> Committed, RequestProtocolOutcome<string> Refused);
-
     static RequestProtocol<string, Decisions> Protocol(string id) =>
         InteractionContractAuthoring.CreateRequestProtocol<string, Decisions>(
             new(id), new("1"), new($"{id}/input"),
@@ -34,9 +32,6 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             reconciliationTarget: new(DurableOperationTestFixture.DefinitionReference("reconcile", 'a'), new("lookup")),
             escalationTarget: new(DurableOperationTestFixture.DefinitionReference("intervention", 'b'), new("review")));
 
-    static ProcessAuthoringMetadata SagaMetadata() =>
-        new(new("shipping"), new("1"), ProcessRecoveryPolicy.ContinueAttempt, Provenance());
-
     static (CompiledProcessPlan Plan, DurableRequestBindingCatalog Bindings) ShippingSaga()
     {
         var reserve = Protocol("reserve");
@@ -46,10 +41,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         var book = Protocol("book");
         var protocols = new[] { reserve, release, authorize, revoke, book };
         var bindings = new DurableRequestBindingCatalog(protocols.Select(p => BindSagaRequest(p)));
-        var process = new SequentialSaga<string>(SagaMetadata(), bindings)
-            .Then(new("reserve"), reserve, release)
-            .Then(new("authorize"), authorize, revoke)
-            .CompleteWith(new("book"), book);
+        var process = new ShippingProcess(bindings, reserve, release, authorize, revoke, book).Definition;
         var validation = InteractionContractCatalog.TryCreate([.. protocols.SelectMany(p => p.Documents)], out var catalog);
         Assert.True(validation.IsValid, Format(validation.Diagnostics));
         var result = process.Compile(new(interactionContracts: catalog));
@@ -67,14 +59,14 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
                 outcomes.Failure<string>(new("refused"), new("release/reason"))),
             Policy(), Provenance());
         var bindings = new DurableRequestBindingCatalog([BindSagaRequest(reserve), BindSagaRequest(release)]);
-        var saga = new SequentialSaga<string>(SagaMetadata(), bindings);
-        var mismatch = Assert.Throws<ArgumentException>(() => saga.Then(new("reserve"), reserve, release));
+        var mismatch = Assert.Throws<ArgumentException>(() =>
+            new IncompatibleReceiptProcess(bindings, reserve, release).Definition);
         Assert.Contains("receipt", mismatch.Message);
 
         var missingLookup = reserve.BindDurably(3, TimeSpan.FromMinutes(1),
             DurableOperationIdempotencyEvidence.TargetDeduplication);
-        var unsafeSaga = new SequentialSaga<string>(SagaMetadata(), new([missingLookup]));
-        var missing = Assert.Throws<ArgumentException>(() => unsafeSaga.Then(new("reserve"), reserve, reserve));
+        var missing = Assert.Throws<ArgumentException>(() =>
+            new ShippingProcess(new([missingLookup]), reserve, reserve, reserve, reserve, reserve).Definition);
         Assert.Contains("Invalid binding", missing.Message);
     }
 
@@ -82,11 +74,28 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
     public void SagaRejectsMissingOrUnsafeBindingsBeforeExecution()
     {
         var request = Protocol("reserve");
-        var none = new SequentialSaga<string>(SagaMetadata(), new([]));
-        Assert.Throws<ArgumentException>(() => none.Then(new("reserve"), request, request));
+        var none = new ShippingProcess(new([]), request, request, request, request, request);
+        Assert.Throws<ArgumentException>(() => none.Definition);
         var unsafeBinding = BindSagaRequest(request, DurableOperationIdempotencyEvidence.None);
-        var unsafeSaga = new SequentialSaga<string>(SagaMetadata(), new([unsafeBinding]));
-        Assert.Throws<ArgumentException>(() => unsafeSaga.Then(new("reserve"), request, request));
+        var unsafeSaga = new ShippingProcess(new([unsafeBinding]), request, request, request, request, request);
+        Assert.Throws<ArgumentException>(() => unsafeSaga.Definition);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SagaRejectsAtomicOrRestartScopes(bool atomic)
+    {
+        var metadata = new ProcessAuthoringMetadata(new("shipping"), new("1"),
+            atomic ? ProcessRecoveryPolicy.ContinueAttempt : ProcessRecoveryPolicy.RestartAttempt, Provenance());
+        if (atomic)
+            metadata = metadata.RequireAtomicity(ProcessIsolation.ReadCommitted);
+        var error = Assert.Throws<ArgumentException>(() =>
+            ProcessAuthoring.Create<string, string>(metadata, builder =>
+            {
+                builder.CompensationScope("shipping", new([]), builder.Constant("review"));
+            }));
+        Assert.Contains("continuing attempt", error.Message);
     }
 
     [Theory]
@@ -96,11 +105,15 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
     [InlineData("book", "", SagaOutcome.Compensated, "reserve authorize book revoke release")]
     [InlineData("book", "revoke", SagaOutcome.InterventionRequired, "reserve authorize book revoke")]
     [InlineData("book", "release", SagaOutcome.InterventionRequired, "reserve authorize book revoke release")]
+    [InlineData("", "", SagaOutcome.OutOfStock, "reserve release", "short")]
+    [InlineData("", "", SagaOutcome.Withdrew, "reserve authorize revoke release", "withdraw")]
+    [InlineData("", "", SagaOutcome.OutOfStock, "reserve authorize revoke release", "withdraw-failed")]
+    [InlineData("", "revoke", SagaOutcome.InterventionRequired, "reserve authorize revoke", "withdraw")]
     public async Task SagaUsesOnlyConfirmedReceiptsAndReplaysStableIdentities(
-        string refuse, string refuseUndo, SagaOutcome terminal, string sequence)
+        string refuse, string refuseUndo, SagaOutcome terminal, string sequence, string order = "order-1")
     {
         var (plan, bindings) = ShippingSaga();
-        var start = Start(plan, "order-1");
+        var start = Start(plan, order);
         var calls = new List<(string Name, DurableOperationDeduplicationKey Key)>();
         var reconciled = new List<string>();
         async Task Run()
@@ -108,7 +121,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             var result = await DurableTaskSequentialProcessInterpreter.RunAsync(
                 plan, start, bindings, UnexpectedOperation, Attempt, UnexpectedChildProcess,
                 Reconcile, UnexpectedInteraction, TestDurableTimer, () => StartedAtUtc);
-            Assert.Equal(terminal == SagaOutcome.Completed ? ProcessActivationDisposition.Completed :
+            Assert.Equal(terminal is SagaOutcome.Completed or SagaOutcome.Withdrew ? ProcessActivationDisposition.Completed :
                 ProcessActivationDisposition.Failed, result.Disposition);
             Assert.Equal(ObservationValue.FromObject(terminal), result.State.Terminal.Detail?.Value?.Value);
             Assert.Equal(sequence, string.Join(" ", calls.Select(c => c.Name)));
@@ -125,7 +138,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
 
         RequestTerminalOutcome Decision(string name) => name == refuse || name == refuseUndo
             ? new RequestFailureOutcome(new("refused"), StringValue("declined"))
-            : new RequestResultOutcome(new("committed"), StringValue($"receipt/{name}"));
+            : new RequestResultOutcome(new("committed"), StringValue(order == "short" ? "short" : $"receipt/{name}"));
 
         Task<DurableTaskDurableOperationAttemptResult> Attempt(DurableOperationInvocation invocation)
         {
@@ -133,9 +146,9 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             calls.Add((name, invocation.DeduplicationKey));
             Assert.Equal(StringValue(name switch
             {
-                "release" => "receipt/reserve",
+                "release" => order == "short" ? "short" : "receipt/reserve",
                 "revoke" => "receipt/authorize",
-                _ => "order-1"
+                _ => order
             }), invocation.Request.Payload);
             // Lose acknowledgements on both the forward and corrective paths.
             return Task.FromResult(new DurableTaskDurableOperationAttemptResult(
@@ -206,7 +219,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         public int Lookups { get; private set; }
         public DurableOperationAdapterCapabilities Capabilities { get; } = new(
             DurableOperationIdempotencyEvidence.TargetDeduplication, DurableOperationReconciliationCapability.Supported,
-            [.. plan.Definition.Nodes.OfType<RequestProcessNode>().Select(node => node.Contract)]);
+            [.. plan.Definition.Nodes.OfType<RequestProcessNode>().Select(node => node.Contract).Distinct()]);
 
         public ValueTask<DurableOperationAttemptObservation> ExecuteAsync(
             OperationContext context, DurableOperationInvocation invocation)
@@ -238,6 +251,38 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         }
     }
 
+    [Theory]
+    [InlineData("retain", "reserve")]
+    [InlineData("undo", "reserve release")]
+    public async Task SagaWithoutAutomaticPolicyOnlyUnwindsOnExplicitFailureRequest(string order, string expected)
+    {
+        var reserve = Protocol("reserve");
+        var release = Protocol("release");
+        var bindings = new DurableRequestBindingCatalog([BindSagaRequest(reserve), BindSagaRequest(release)]);
+        var process = new ManualRecoveryProcess(bindings, reserve, release).Definition;
+        var validation = InteractionContractCatalog.TryCreate([.. reserve.Documents, .. release.Documents], out var catalog);
+        Assert.True(validation.IsValid, Format(validation.Diagnostics));
+        var compiled = process.Compile(new(interactionContracts: catalog));
+        Assert.True(compiled.IsSuccessful, Format(compiled.Validation.Diagnostics));
+        var plan = compiled.Plan!;
+        var calls = new List<string>();
+        var result = await DurableTaskSequentialProcessInterpreter.RunAsync(
+            plan, Start(plan, order), bindings, UnexpectedOperation, Attempt, UnexpectedChildProcess,
+            UnexpectedReconciliation, UnexpectedInteraction, TestDurableTimer, () => StartedAtUtc);
+        Assert.Equal(ProcessActivationDisposition.Failed, result.Disposition);
+        Assert.Equal(expected, string.Join(" ", calls));
+
+        Task<DurableTaskDurableOperationAttemptResult> Attempt(DurableOperationInvocation invocation)
+        {
+            var name = invocation.Request.Contract.Definition.DefinitionId.Value;
+            calls.Add(name);
+            Assert.Equal(StringValue(name == "release" ? "reservation" : order), invocation.Request.Payload);
+            return Task.FromResult(new DurableTaskDurableOperationAttemptResult(
+                new DurableOperationOutcomeObservation(new RequestResultOutcome(new("committed"),
+                    StringValue("reservation"))), deadlineElapsed: false));
+        }
+    }
+
     [Fact]
     public void SagaReferenceExecutionAssociatesRepeatedRequestsWithTheirOwnReceipts()
     {
@@ -246,10 +291,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         var book = Protocol("book");
         var protocols = new[] { reserve, release, book };
         var bindings = new DurableRequestBindingCatalog(protocols.Select(p => BindSagaRequest(p)));
-        var process = new SequentialSaga<string>(SagaMetadata(), bindings)
-            .Then(new("first"), reserve, release)
-            .Then(new("second"), reserve, release)
-            .CompleteWith(new("book"), book);
+        var process = new ShippingProcess(bindings, reserve, release, reserve, release, book).Definition;
         var validation = InteractionContractCatalog.TryCreate([.. protocols.SelectMany(p => p.Documents)], out var catalog);
         Assert.True(validation.IsValid, Format(validation.Diagnostics));
         var compiled = process.Compile(new(interactionContracts: catalog));
@@ -296,32 +338,14 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         Assert.Empty(decision.Emissions);
     }
 
-    [Fact]
-    public void SagaForbidsAtomicScopesRestartAndDuplicateIdentities()
-    {
-        var protocol = Protocol("reserve");
-        var catalog = new DurableRequestBindingCatalog([BindSagaRequest(protocol)]);
-        Assert.Throws<ArgumentException>(() =>
-            new SequentialSaga<string>(SagaMetadata().RequireAtomicity(ProcessIsolation.ReadCommitted), catalog));
-        var restart = new ProcessAuthoringMetadata(new("shipping"), new("1"),
-            ProcessRecoveryPolicy.RestartAttempt, Provenance());
-        Assert.Throws<ArgumentException>(() => new SequentialSaga<string>(restart, catalog));
-        var saga = new SequentialSaga<string>(SagaMetadata(), catalog);
-        Assert.Throws<InvalidOperationException>(() => saga.CompleteWith(new("book"), protocol));
-        saga.Then(new("reserve"), protocol, protocol);
-        Assert.Throws<ArgumentException>(() => saga.Then(new("reserve"), protocol, protocol));
-        Assert.Throws<ArgumentException>(() => saga.CompleteWith(new("reserve"), protocol));
-        Assert.Throws<ArgumentException>(() => saga.Then(new("saga/rejected"), protocol, protocol));
-    }
-
     [DurableTaskSchedulerFact]
     public async Task SchedulerEmulator_SagaRecoversLostReversalBeforeReleasingInventory()
     {
         var (plan, bindings) = ShippingSaga();
         var adapter = new ShippingProvider(plan, true);
         var catalog = new DurableTaskSequentialProcessPlanCatalog([Physical(plan)],
-            plan.Definition.Nodes.OfType<RequestProcessNode>().Select(node =>
-                bindings.TryResolve(node.Contract, out var binding) ? binding! : throw new InvalidOperationException()),
+            plan.Definition.Nodes.OfType<RequestProcessNode>().Select(node => node.Contract).Distinct().Select(contract =>
+                bindings.TryResolve(contract, out var binding) ? binding! : throw new InvalidOperationException()),
             operationAdapterCapabilities: new DurableOperationAdapterCatalog([adapter]));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         using var worker = SchedulerHost(Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")!,
@@ -337,5 +361,82 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         Assert.Equal(1, adapter.Lookups);
         Assert.Equal(OrchestrationRuntimeStatus.Failed, completed.RuntimeStatus);
         Assert.Contains(nameof(DurableTaskProcessFailedException), completed.FailureDetails?.ErrorType);
+    }
+}
+
+public enum SagaOutcome
+{
+    Completed = 1, Rejected, Compensated, InterventionRequired, OutOfStock, Withdrew
+}
+
+internal sealed record Decisions(RequestProtocolOutcome<string> Committed, RequestProtocolOutcome<string> Refused);
+
+[Process("shipping", revision: "1")]
+internal sealed partial class ShippingProcess(
+    DurableRequestBindingCatalog bindings,
+    RequestProtocol<string, Decisions> reserve,
+    RequestProtocol<string, Decisions> release,
+    RequestProtocol<string, Decisions> authorize,
+    RequestProtocol<string, Decisions> revoke,
+    RequestProtocol<string, Decisions> book) : ProcessModel<string, SagaOutcome>
+{
+    protected override async ProcessTask<SagaOutcome> Execute(ProcessContext process, string order)
+    {
+        var scope = process.Scope("shipping", bindings, SagaOutcome.InterventionRequired).CompensateOnFailure();
+        var reservation = await scope.Effect(reserve, order, compensate: release,
+            onRefused: SagaOutcome.Rejected, id: new("reserve"));
+        if (reservation == "short")
+            return process.Fail(SagaOutcome.OutOfStock);
+
+        var authorization = await scope.Effect(authorize, order, compensate: revoke,
+            onRefused: SagaOutcome.Compensated, id: new("authorize"));
+        if (order == "withdraw")
+        {
+            await scope.Compensate();
+            return SagaOutcome.Withdrew;
+        }
+
+        if (order == "withdraw-failed")
+        {
+            await scope.Compensate();
+            return process.Fail(SagaOutcome.OutOfStock);
+        }
+
+        await scope.Effect(book, order, onRefused: SagaOutcome.Compensated, id: new("book"));
+        return SagaOutcome.Completed;
+    }
+}
+
+[Process("shipping/invalid-receipt", revision: "1")]
+internal sealed partial class IncompatibleReceiptProcess(
+    DurableRequestBindingCatalog bindings,
+    RequestProtocol<string, Decisions> reserve,
+    RequestProtocol<int, Decisions> release) : ProcessModel<string, string>
+{
+    protected override async ProcessTask<string> Execute(ProcessContext process, string order)
+    {
+        var scope = process.Scope("shipping", bindings, "review").CompensateOnFailure();
+        var receipt = await scope.Effect(reserve, order, compensate: release, onRefused: "declined");
+        return process.Fail("failure");
+    }
+}
+
+[Process("shipping/manual", revision: "1")]
+internal sealed partial class ManualRecoveryProcess(
+    DurableRequestBindingCatalog bindings,
+    RequestProtocol<string, Decisions> reserve,
+    RequestProtocol<string, Decisions> release) : ProcessModel<string, string>
+{
+    protected override async ProcessTask<string> Execute(ProcessContext process, string order)
+    {
+        var scope = process.Scope("shipping", bindings, "review");
+        var reservation = await scope.Effect(reserve, order, compensate: release, onRefused: "refused");
+        if (order == "undo")
+        {
+            await scope.Compensate();
+            return process.Fail("withdrawn");
+        }
+
+        return process.Fail("retain for review");
     }
 }

@@ -138,43 +138,62 @@ ambient service survives into the persisted definition.
 
 ## Compensate committed requests
 
-Use a sequential saga when earlier providers can commit before a later provider refuses work.
-For example, a carrier refuses to book a shipment after the warehouse reserves inventory and
-the bank authorizes payment. Revoke the authorization first, then release the reservation.
+Declare a scope inside an existing `ProcessModel.Execute`. In this shipping example the warehouse
+reserves inventory and the bank authorizes payment before the carrier books a shipment.
 
 ```csharp
-var shipping = new SequentialSaga<OrderRequest>(metadata, bindings)
-    .Then(new("reserve"), reserve, release)
-    .Then(new("authorize"), authorize, revoke)
-    .CompleteWith(new("book"), book);
+var scope = process.Scope("shipping", bindings, SagaOutcome.InterventionRequired)
+    .CompensateOnFailure();
+
+var reservation = await scope.Effect(reserve, order, compensate: release,
+    onRefused: SagaOutcome.Rejected, id: new("reserve"));
+if (reservation == "short")
+    return process.Fail(SagaOutcome.OutOfStock);
+
+var authorization = await scope.Effect(authorize, order, compensate: revoke,
+    onRefused: SagaOutcome.Compensated, id: new("authorize"));
+if (order == "withdraw")
+{
+    await scope.Compensate();
+    return SagaOutcome.Withdrew;
+}
+
+await scope.Effect(book, order, onRefused: SagaOutcome.Compensated, id: new("book"));
+return SagaOutcome.Completed;
 ```
 
-Supply `ProcessRecoveryPolicy.ContinueAttempt` without a fixed entry or atomic isolation.
-Each forward protocol takes the original input. Its single result must attest a committed effect.
-The corresponding correction takes that result as its entire input, so include every key it needs.
-Each typed failure must mean the provider definitively refused the request without committing it.
-A timeout, lost response or unknown commit must stay ambiguous until reconciled.
-
-Build the durable binding catalog with each protocol's `BindDurably` and use the same bindings
-for execution. Supply idempotency evidence, reconciliation and an unresolved-outcome policy.
-Providers must actually honor the keys and retention window. Process history cannot enforce this.
-
-| Evidence | Process outcome |
+| Trigger | Recovery and outcome |
 |---|---|
-| Booking succeeds | Returns `Completed` |
-| Reservation refused | Fails with `Rejected` |
-| Later refusal, all earlier corrections confirmed | Fails with `Compensated` |
+| Reservation refused | Fails with `Rejected` without releasing anything |
+| Short reservation | Releases inventory and fails with `OutOfStock` |
+| Withdrawal after authorization | Revokes payment, releases inventory and returns `Withdrew` |
+| Booking refused | Revokes payment, releases inventory and fails with `Compensated` |
+| Booking succeeds | Returns `Completed` and keeps both commitments |
 | Correction refused | Fails with `InterventionRequired` before releasing earlier dependencies |
-| Ambiguous effect | Blocks for reconciliation or escalation without assuming success or refusal |
+| Ambiguous effect or correction | Waits for reconciliation or escalation before proceeding |
 
-The generated Process uses ordinary Request nodes. The result edge binds a receipt per occurrence.
-Each refusal edge points to its most recent committed predecessor. Trace the named forward nodes,
-their `/compensate/node` requests and the terminal edge in the existing Process trace.
-A physically failed orchestration alone cannot identify which recovery outcome occurred.
+A definitive refusal of a scoped request always unwinds earlier committed effects.
+`CompensateOnFailure()` extends recovery to authored failures and termination.
+Use `await scope.Compensate()` immediately before a return to request recovery explicitly.
+An explicit request followed by `return process.Fail(...)` unwinds once.
+The application owns the result type and the outcome names.
 
-This authoring surface supports one sequential scope and a definitive refusal trigger.
-Cancellation, nested ownership and parallel dependency ordering need separate policies.
-Corrections are observable operations and provide no global atomicity or isolation.
+Give each provider protocol one result attesting commitment and typed failures that guarantee
+no commitment. The correction takes the entire committed receipt, including every key it needs.
+Supply a durable binding catalog built with `BindDurably` and use the same bindings for execution.
+Providers must honor the declared idempotency keys, reconciliation lookup and retention window.
+A timeout or lost response cannot establish refusal.
+
+The generator emits ordinary Process request nodes. Each exit gets a reverse path through
+the receipts available at that point, so more exits can increase graph size. Trace the
+`/compensate/` requests and the terminal detail to distinguish compensation from intervention.
+A worker restart resumes the durable attempt. A crash alone does not trigger compensation.
+
+Use one sequential scope in the root body with `ProcessRecoveryPolicy.ContinueAttempt`.
+Register effects on the straight-line path. Branches can request recovery or return early.
+An unpaired final effect must lead directly to a successful return. Atomic database scopes,
+nested or parallel compensation and cancellation triggers are outside this model.
+Corrections are observable operations and provide no global isolation.
 See the [executable shipping fixture](../Cohesive.Tests/ExecutionKernel/SequentialSagaTests.cs).
 
 ## Identity and durability
