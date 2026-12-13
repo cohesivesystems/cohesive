@@ -179,7 +179,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         var childKey = AddSlot(source, key);
         var child = new NestedQueryChildBuilder<TResult, TChild>(this, author.ResultShape<TChild>(), childKey);
         configure(child);
-        collections.Add(new(path, childKey, child.Complete()));
+        collections.Add(new(path, childKey, child.Complete()) { OrderBy = child.OrderField });
         return this;
     }
 
@@ -351,6 +351,22 @@ public sealed class NestedQueryChildBuilder<TResult, TChild> where TResult : cla
     }
     internal NestedQueryChildBuilder(NestedQueryResultBuilder<TResult> owner, ClrAuthoringShape<TChild> shape, FieldPath identity)
     { this.owner = owner; this.shape = shape; this.identity = identity; }
+
+    internal FieldPath? OrderField { get; private set; }
+
+    /// <summary>Sort by a mapped Int32 field ascending, breaking ties by ordinal child identity.</summary>
+    public NestedQueryChildBuilder<TResult, TChild> OrderBy(Expression<Func<TChild, int>> key) => SetOrder(key);
+
+    /// <summary>Sort by a mapped Int64 field ascending, breaking ties by ordinal child identity.</summary>
+    public NestedQueryChildBuilder<TResult, TChild> OrderBy(Expression<Func<TChild, long>> key) => SetOrder(key);
+
+    NestedQueryChildBuilder<TResult, TChild> SetOrder<TKey>(Expression<Func<TChild, TKey>> key)
+    {
+        if (completed || OrderField is not null)
+            throw new InvalidOperationException("Specify child order once during collection configuration.");
+        OrderField = NestedQueryResultBuilder<TResult>.Target(shape, key);
+        return this;
+    }
 
     /// <summary>Maps the collection's selected identity without repeating its expression or projection slot.</summary>
     /// <param name="target">Direct string child property receiving the collection identity.</param>

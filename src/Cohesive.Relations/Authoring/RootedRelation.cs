@@ -67,18 +67,42 @@ public sealed partial class RootedRelation<TResult> where TResult : class
     /// <exception cref="ArgumentOutOfRangeException">The bound is not positive.</exception>
     /// <exception cref="InvalidOperationException">Sources or output values violate their contracts.</exception>
     /// <exception cref="OperationCanceledException">Mapping was cancelled.</exception>
-    public async ValueTask<RootedMappingResult<TResult>> MapInMemoryAsync<TRoot>(
+    public ValueTask<RootedMappingResult<TResult>> MapInMemoryAsync<TRoot>(
         IEnumerable<TRoot> roots, Action<RelationQueryInMemorySources> configure,
         int maximumRows = (int)RelationQueryEvaluator.DefaultMaximumRootRows,
-        CancellationToken cancellationToken = default) where TRoot : notnull
+        CancellationToken cancellationToken = default) where TRoot : notnull =>
+        MapCore(roots, configure, false, maximumRows, cancellationToken);
+
+    /// <summary>Maps roots in supplied order. Each collection follows its declared ordering.</summary>
+    /// <typeparam name="TRoot">CLR type of the supplied roots.</typeparam>
+    /// <param name="roots">Finite roots with distinct string identities, enumerated once.</param>
+    /// <param name="configure">Binds the acquired collections and gap policy.</param>
+    /// <param name="maximumRows">Positive admission and execution bound.</param>
+    /// <param name="cancellationToken">Cancels admission or mapping.</param>
+    /// <returns>Ordered DTOs on success and canonical detailed evidence for the same frozen inputs.</returns>
+    /// <exception cref="ArgumentException">Inputs or bindings violate their contracts.</exception>
+    /// <exception cref="ArgumentNullException">Roots or configuration are null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The bound is not positive.</exception>
+    /// <exception cref="InvalidOperationException">Placement or mapped values violate the relation contract.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation was requested.</exception>
+    public ValueTask<RootedMappingResult<TResult>> MapInInputOrderAsync<TRoot>(
+        IEnumerable<TRoot> roots, Action<RelationQueryInMemorySources> configure,
+        int maximumRows = (int)RelationQueryEvaluator.DefaultMaximumRootRows,
+        CancellationToken cancellationToken = default) where TRoot : notnull =>
+        MapCore(roots, configure, true, maximumRows, cancellationToken);
+
+    async ValueTask<RootedMappingResult<TResult>> MapCore<TRoot>(
+        IEnumerable<TRoot> roots, Action<RelationQueryInMemorySources> configure, bool inputOrder,
+        int maximumRows, CancellationToken cancellationToken) where TRoot : notnull
     {
         ArgumentNullException.ThrowIfNull(roots);
         var (sources, evaluator) = Bind(configure, maximumRows, cancellationToken, prepareScalarReaders: true);
         var id = new RelationQueryEvaluationId(Guid.NewGuid().ToString("N"));
         var identityField = evaluator.RequireRootIdentityField(Definition, nameof(configure));
         var admit = RootedInputAdmission<TRoot>.Prepare(sources.RootShape);
-        List<(string Id, Observation Value)> snapshot = [];
-        HashSet<string> identities = new(StringComparer.Ordinal);
+        var capacity = roots.TryGetNonEnumeratedCount(out var count) ? Math.Min(count, maximumRows) : 0;
+        List<(string Id, Observation Value)> snapshot = new(capacity);
+        HashSet<string> identities = new(capacity, StringComparer.Ordinal);
         foreach (var row in roots)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -89,7 +113,7 @@ public sealed partial class RootedRelation<TResult> where TResult : class
                 throw new ArgumentException("Supplied roots cannot repeat an observation identity.", nameof(roots));
             snapshot.Add((identity, value));
         }
-        snapshot.Sort(static (a, b) => string.CompareOrdinal(a.Id, b.Id));
+        if (!inputOrder) snapshot.Sort(static (a, b) => string.CompareOrdinal(a.Id, b.Id));
 
         Task<RelationQueryEvaluationOutcome> Evaluate(CancellationToken token)
         {
@@ -110,7 +134,9 @@ public sealed partial class RootedRelation<TResult> where TResult : class
         }
 
         var outcome = await Evaluate(cancellationToken).ConfigureAwait(false);
-        return new(outcome.IsSuccessful ? Materialize(outcome, cancellationToken) : [], outcome);
+        return new(outcome.IsSuccessful
+            ? MaterializeCore(outcome, cancellationToken, inputOrder ? snapshot : null)
+            : [], outcome);
     }
 
     (RelationQueryInMemorySources, RelationQueryInMemorySources.BoundEvaluator) Bind(
@@ -133,7 +159,11 @@ public sealed partial class RootedRelation<TResult> where TResult : class
     /// <exception cref="ArgumentException">The outcome belongs to another definition.</exception>
     /// <exception cref="InvalidOperationException">Evaluation failed or assembled values violate the result contract.</exception>
     /// <exception cref="OperationCanceledException">Cancellation was requested.</exception>
-    public TResult[] Materialize(RelationQueryEvaluationOutcome outcome, CancellationToken cancellationToken = default)
+    public TResult[] Materialize(RelationQueryEvaluationOutcome outcome, CancellationToken cancellationToken = default) =>
+        MaterializeCore(outcome, cancellationToken, null);
+
+    TResult[] MaterializeCore(RelationQueryEvaluationOutcome outcome, CancellationToken cancellationToken,
+        List<(string Id, Observation Value)>? inputOrder)
     {
         ArgumentNullException.ThrowIfNull(outcome);
         if (!ReferenceEquals(Definition, outcome.Evaluation.Compilation))
@@ -144,6 +174,17 @@ public sealed partial class RootedRelation<TResult> where TResult : class
         var rows = NestedQueryResultAssembler.AssembleRoots(assembly, relation.Rows, cancellationToken);
         var graph = Definition.ShapeDocuments.Single(snapshot => snapshot.Graph.Id == assembly.Shape.GraphId).Graph;
         var shape = graph.GetShape(assembly.Shape.ShapeId);
+        if (inputOrder is not null && rows.Length > 1)
+        {
+            var byIdentity = rows.ToDictionary(row => row.Root!.ObservationIdentity!, StringComparer.Ordinal);
+            var ordered = ImmutableArray.CreateBuilder<RelationQueryOutputRow>(rows.Length);
+            foreach (var root in inputOrder)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (byIdentity.TryGetValue(root.Id, out var row)) ordered.Add(row);
+            }
+            rows = ordered.MoveToImmutable();
+        }
         var results = new TResult[rows.Length];
         for (var i = 0; i < rows.Length; i++)
         {
