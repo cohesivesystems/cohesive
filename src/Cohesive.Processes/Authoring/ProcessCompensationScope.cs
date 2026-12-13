@@ -150,7 +150,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
             if (outcomes.Count(o => o.Definition is RequestResultDefinition) != 1 ||
                 !outcomes.Any(o => o.Definition is RequestFailureDefinition) ||
                 outcomes.Any(o => o.Definition is not (RequestResultDefinition or RequestFailureDefinition)))
-                throw new ArgumentException("A saga request needs one committed result and only definitive refusals.");
+                throw new ArgumentException("A scoped request needs one committed result and only definitive refusals.");
             return outcomes.Single(o => o.Definition is RequestResultDefinition);
         }
 

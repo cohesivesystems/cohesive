@@ -3431,7 +3431,28 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             }
         }
 
+        Diagnostic? loweringError;
+
+        // Nested emitters propagate failure. Preserve the first source diagnostic even if
+        // a parent also finds its continuation missing. A size warning is independent.
+        bool Fail(DiagnosticDescriptor descriptor, Location location, string detail)
+        {
+            loweringError ??= Diagnostic.Create(descriptor, location, method.Name, detail);
+            return false;
+        }
+
         public bool TryEmit(FlowBlock body, out GeneratedDefinition generated)
+        {
+            if (TryEmitCore(body, out generated))
+                return true;
+
+            productionContext.ReportDiagnostic(loweringError ?? Diagnostic.Create(
+                UnsupportedStatement, method.Locations[0], method.Name,
+                "the generator could not lower the Process definition"));
+            return false;
+        }
+
+        bool TryEmitCore(FlowBlock body, out GeneratedDefinition generated)
         {
             generated = null!;
             var identities = new List<string>();
@@ -3662,13 +3683,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 return false;
             if (entry is null)
             {
-                Report(
-                    productionContext,
-                    UnsupportedStatement,
-                    method.Locations[0],
-                    method.Name,
-                    "every reachable path must end in a return statement");
-                return false;
+                return Fail(UnsupportedStatement, method.Locations[0], "every reachable path must end in a return statement");
             }
 
             generated = new(
@@ -3702,13 +3717,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                     continue;
                 }
 
-                Report(
-                    productionContext,
-                    UnsupportedPureExpression,
-                    branch.Result.Syntax.GetLocation(),
-                    method.Name,
-                    $"typed ForkJoin branch '{branch.Name}' result is not portable: {failure}");
-                return false;
+                return Fail(UnsupportedPureExpression, branch.Result.Syntax.GetLocation(), $"typed ForkJoin branch '{branch.Name}' result is not portable: {failure}");
             }
 
             return true;
@@ -3785,13 +3794,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 return true;
             }
 
-            Report(
-                productionContext,
-                DuplicateExactIdentity,
-                explicitId.Syntax.GetLocation(),
-                method.Name,
-                value);
-            return false;
+            return Fail(DuplicateExactIdentity, explicitId.Syntax.GetLocation(), value);
         }
 
         bool TryLowerBlock(FlowBlock block, string? successor, out string? entry)
@@ -3836,6 +3839,10 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                         return StatementFailure(step.Syntax, "use scope.Effect inside a compensation scope so request refusals unwind committed effects");
                     case RequestFlow { Kind: RequestAuthoringKind.ChildProcess }:
                         return StatementFailure(step.Syntax, "child Process invocations inside a compensation scope have no scoped recovery policy");
+                    case AwaitFlow { Kind: AwaitKind.Transition or AwaitKind.TransitionWithReceipt }:
+                    case ActionFlow { Kind: ActionKind.Transition or ActionKind.EmitEvent or ActionKind.SendSignal or ActionKind.Reply }:
+                        return StatementFailure(step.Syntax,
+                            "the scope cannot compensate transitions, events, signals or replies. Move this operation outside the scope or use a scoped request with a correction");
                     case AwaitFlow { Kind: AwaitKind.Compensable } effect:
                         if (!TryPrepareEffect(effect, effect.Invocation, effect.OutputVariable)) return false;
                         // A refusal unwinds only the prefix already committed at this step.
@@ -4605,7 +4612,9 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 }
                 try
                 {
-                    if (!TryLowerBlock(outcome.Body, successor, out var branchEntry) || branchEntry is null)
+                    if (!TryLowerBlock(outcome.Body, successor, out var branchEntry))
+                        return false;
+                    if (branchEntry is null)
                     {
                         return StatementFailure(outcome.Syntax, $"Request outcome '{outcome.Name}' requires a reachable continuation");
                     }
@@ -4644,8 +4653,9 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                         var terminalOutcome = outcome.Declaration is null
                             ? null
                             : Argument(outcome.Declaration, "outcome");
-                        if (terminalOutcome is null
-                            || !TryEmitExactArgument(
+                        if (terminalOutcome is null)
+                            return StatementFailure(outcome.Syntax, $"Request outcome '{outcome.Name}' has no terminal outcome");
+                        if (!TryEmitExactArgument(
                                 terminalOutcome,
                                 outcome.Syntax,
                                 out terminalOutcomeExpression)
@@ -4667,9 +4677,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                     }
 
                     if (string.IsNullOrWhiteSpace(terminalOutcomeExpression))
-                    {
-                        return false;
-                    }
+                        return StatementFailure(outcome.Syntax, $"Request outcome '{outcome.Name}' has an empty terminal identity");
 
                     var edge = $"__builder.Edge(owner: {edgeOwner}, role: {role}, target: {branchEntry}, {SourceArguments(outcome.Source, method.Name)})";
                     var continuation = outcome.Output is null
@@ -5102,11 +5110,12 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         {
             var operation = decision.Kind.ToString();
             var value = string.Empty;
-            if (decision.Kind == DecisionAuthoringKind.Match
-                && (decision.Value is null
-                    || !TryEmitValue(decision.Value, decision.Value.Type!, decision.Source, out value)))
+            if (decision.Kind == DecisionAuthoringKind.Match)
             {
-                return false;
+                if (decision.Value is null)
+                    return StatementFailure(decision.Syntax, "Match requires a value to select an arm");
+                if (!TryEmitValue(decision.Value, decision.Value.Type!, decision.Source, out value))
+                    return false;
             }
 
             List<string> cases = [];
@@ -5534,7 +5543,9 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 && constant.TargetMethod.ContainingType.ToDisplayString() == "Cohesive.Processes.Authoring.ProcessContext")
             {
                 var argument = Argument(constant, "value");
-                if (argument is null || !TryEmitExactArgument(argument, operation.Syntax, out var literal))
+                if (argument is null)
+                    return StatementFailure(operation.Syntax, "Constant requires a value");
+                if (!TryEmitExactArgument(argument, operation.Syntax, out var literal))
                     return false;
                 valueVariable = $"__value_{valueOrdinal++.ToString(CultureInfo.InvariantCulture)}";
                 builderStatements.Add($"var {valueVariable} = __builder.Constant<{FormatType(type)}>({literal}, {SourceArguments(source, method.Name)});");
@@ -5554,13 +5565,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 projectedParameters);
             if (!translator.TryEmit(operation, out var expression, out var failure))
             {
-                Report(
-                    productionContext,
-                    UnsupportedPureExpression,
-                    operation.Syntax.GetLocation(),
-                    method.Name,
-                    failure);
-                return false;
+                return Fail(UnsupportedPureExpression, operation.Syntax.GetLocation(), failure);
             }
 
             valueVariable = $"__value_{valueOrdinal++.ToString(CultureInfo.InvariantCulture)}";
@@ -5574,13 +5579,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
 
         bool StatementFailure(SyntaxNode syntax, string reason)
         {
-            Report(
-                productionContext,
-                UnsupportedStatement,
-                syntax.GetLocation(),
-                method.Name,
-                reason);
-            return false;
+            return Fail(UnsupportedStatement, syntax.GetLocation(), reason);
         }
 
         readonly record struct OutputBindingRestore(

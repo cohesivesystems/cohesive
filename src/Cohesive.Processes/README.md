@@ -194,9 +194,14 @@ A worker restart resumes the durable attempt. A crash alone does not trigger com
 
 Use one sequential scope in the root body with `ProcessRecoveryPolicy.ContinueAttempt`.
 Register effects on the straight-line path. Branches can request recovery or return early.
-Use `scope.Effect` for every request after opening the scope. The compiler rejects ordinary
-`process.Effect` calls and child process invocations there because their own failure paths
-can bypass recovery. Ordinary requests before the declaration remain outside its ownership.
+Only confirmed `scope.Effect` receipts participate in compensation. The scope starts at its
+declaration and lasts until the process exits. Earlier operations remain outside its ownership.
+Inside the scope, the generator rejects plain `process.Effect` calls, child invocations,
+entity transitions, event emission, signal sends and replies. A transition receipt alone
+does not specify a correction. Put independent work outside the scope or express reversible
+work as a scoped request with its own correction. Reads and durable cuts can still occur
+between effects.
+
 An unpaired final effect must lead directly to a successful return. Atomic database scopes,
 nested or parallel compensation and cancellation triggers are outside this model.
 Corrections are observable operations and provide no global isolation.

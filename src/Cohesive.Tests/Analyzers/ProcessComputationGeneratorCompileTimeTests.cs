@@ -25,6 +25,12 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
             static DurableRequestBindingCatalog Bindings => null!;
             static RequestProtocol<string, string> Call => null!;
             static RequestContractReference Outbound => null!;
+            static ExecutionDefinitionReference Transition => null!;
+            static DomainEventContractReference Event => null!;
+            static SignalContractReference Signal => null!;
+            static ReplyContractReference Response => null!;
+            static ProcessRequestObligation Obligation => null!;
+            static string NonPortable(string input) => input;
             static RequestTerminalOutcomeId Completed => new("completed");
             static ExecutionDefinitionReference Child => null!;
             static ProcessChildOutcomeMapping Mapping => new(new("ok"), new("failed"), new("cancelled"), new("terminated"));
@@ -54,6 +60,12 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     [InlineData(OpenScope + Register + "if (input == \"x\") await process.ContinueAt(new(\"target\"));", "sequential control flow")]
     [InlineData(OpenScope + Register + "async ProcessTask A() { await process.DurableCut(); } " +
         "async ProcessTask B() { await process.DurableCut(); } await process.ForkJoin(new ExecutionNodeId(\"fork\"), A(), B());", "sequential control flow")]
+    [InlineData(OpenScope + Register + "await process.Transition(Transition, input, input);" + Finish, "cannot compensate")]
+    [InlineData(OpenScope + Register + "var outcome = await process.Transition<bool>(Transition, input, input);" + Finish, "cannot compensate")]
+    [InlineData(OpenScope + Register + "var outcome = await process.TransitionWithReceipt<bool, string>(Transition, input, input);" + Finish, "cannot compensate")]
+    [InlineData(OpenScope + Register + "await process.EmitEvent(Event, input);" + Finish, "cannot compensate")]
+    [InlineData(OpenScope + Register + "if (input == \"x\") await process.SendSignal(Signal, input, input);" + Finish, "cannot compensate")]
+    [InlineData(OpenScope + Register + "await process.Reply(Response, Obligation, input);" + Finish, "cannot compensate")]
     [InlineData(OpenScope + Register + PlainEffect + Finish, "scope.Effect")]
     [InlineData(OpenScope + Register + "if (input == \"x\") { " + PlainEffect + " }" + Finish, "scope.Effect")]
     [InlineData(OpenScope + Register + "async ProcessTask Done(string value) {} " +
@@ -92,6 +104,21 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
         Assert.All(result.Results, generator => Assert.Null(generator.Exception));
     }
 
+    [Theory]
+    [InlineData("var scope = process.Scope(\"one\", Bindings, NonPortable(input));" + Register + Finish)]
+    [InlineData(OpenScope + "var first = await scope.Effect(Call, NonPortable(input), Call, input);" + Finish)]
+    [InlineData("async ProcessTask Done(string value) { await process.EmitEvent(Event, NonPortable(value)); } " +
+        "await process.Effect(Outbound, input, [process.Outcome<string>(Completed, Done)]);")]
+    public void LoweringReportsOnlyTheOriginalExpressionError(string body)
+    {
+        var result = RunGenerator(CreateCompilation(ScopeSource(body + "return input;")), out _);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("COHPC004", diagnostic.Id);
+        var source = diagnostic.Location.SourceTree!.GetText().GetSubText(diagnostic.Location.SourceSpan);
+        Assert.StartsWith("NonPortable(", source.ToString());
+        Assert.Empty(Assert.Single(result.Results).GeneratedSources);
+    }
+
     [Fact]
     public void CompensationScopeRejectsUnscopedTypedEffectEvenWithAnExhaustiveSwitch()
     {
@@ -113,7 +140,8 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     [Fact]
     public void CompensationScopePermitsRequestsBeforeOpeningInAnExternalAssembly()
     {
-        var source = ScopeSource(PlainEffect + OpenScope + Register + Finish + "return reply;");
+        var source = ScopeSource(PlainEffect + "await process.EmitEvent(Event, reply);" +
+            OpenScope + Register + "await process.DurableCut();" + Finish + "return reply;");
         var result = RunGenerator(CreateCompilation(source), out var compilation);
         Assert.Empty(result.Diagnostics);
         Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
