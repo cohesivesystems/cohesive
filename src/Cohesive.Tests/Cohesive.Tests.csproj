@@ -22,6 +22,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../../eng/examples/rooted-view/PostgresRootedView.cs" Link="Storage/Examples/PostgresRootedView.cs" />
     <Compile Include="../../eng/examples/tender-acceptance/*.cs" Link="Machines/Distillation/%(Filename)%(Extension)" />
     <Using Include="Xunit" />
   </ItemGroup>

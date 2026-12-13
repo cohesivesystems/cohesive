@@ -1,5 +1,9 @@
 # Cohesive.Adapters.Postgres
 
+## Build a paged document view
+
+Start with the [PostgresRootedView quickstart](https://github.com/cohesivesystems/cohesive/blob/main/eng/examples/rooted-view/PostgresRootedView.cs), also included at `docs/PostgresRootedView.cs` in the NuGet package. It maps playlists to ordered tracks and batches an optional creator lookup. Use `Rooted<T>` to define the projection and `PostgresRootedView.For<T>` to bind its sources. After initialization and backfill, read the published documents with `GetAsync` and deliver committed changes with `ApplyAsync`.
+
 ## Instance composition
 
 `PostgresPersistenceBindings.Define(databaseId, configure)` accepts inline or extracted configuration through the existing native builder and freezes the result. `bindings.Entity(entity, mapping => mapping.Table(...).Identity(...).Partition(...))` removes the need for a parallel mapping-property catalog. `Mapping(entity)` exposes a declared immutable mapping and rejects a foreign entity authority. Runtime `Bind` still attaches a caller-owned Npgsql data source and shares the frozen mappings.
