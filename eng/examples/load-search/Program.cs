@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using Npgsql.Replication;
 using Cohesive.Adapters.Postgres;
 using MongoDB.Driver;
 using Npgsql;
@@ -16,8 +18,16 @@ await facilities.Database.CreateCollectionAsync(facilities.CollectionNamespace.C
     cancellationToken: ct);
 await new NpgsqlCommand($"""
     create schema {LoadSearch.StorageSchema};
-    create table loads(id text collate "C" primary key);
-    create table stops(id text primary key, load_id text, facility_id text);
+    create table loads(id text collate "C" primary key,
+        constraint ck_loads_id_ascii check (octet_length(id) = length(id)));
+    create table stops(id text collate "C" primary key, load_id text not null, facility_id text not null,
+        constraint ck_stops_id_ascii check (octet_length(id) = length(id)));
+    create table {LoadSearch.StorageSchema}.sql_positions (
+        source text primary key, dependencies text not null, revision text not null, checkpoint text not null);
+    alter table loads replica identity full;
+    alter table stops replica identity full;
+    create publication load_search_loads for table public.loads with (publish='insert, update, delete');
+    create publication load_search_stops for table public.stops with (publish='insert, update, delete');
     create index on stops(load_id);
     insert into loads values ('a'),('b'),('c'),('d'),('e');
     insert into stops values ('1','a','f'),('2','b','f'),('3','c','f'),('4','d','missing');
@@ -28,6 +38,16 @@ var sync = new FacilitySync(sql, facilities, operators);
 var view = sync.InitialView;
 await view.InitializeAsync(ct);
 await sync.ProvisionAsync(ct);
+// Install slots before the first scan. The disposable deployment owns one key across reconnects.
+var positionKey = RandomNumberGenerator.GetBytes(32);
+foreach (var slot in new[] { "load_search_loads", "load_search_stops" })
+{
+    await using var create = new NpgsqlCommand("select pg_create_logical_replication_slot($1, 'pgoutput')", sql);
+    create.Parameters.AddWithValue(slot);
+    await create.ExecuteNonQueryAsync(ct);
+}
+var changes = new SqlChanges(sql, database, Replication, positionKey);
+await changes.ProvisionAsync(view, ct);
 // Reject dependency publication on the second page after its documents have been written.
 await new NpgsqlCommand($"""
     alter table {LoadSearch.StorageSchema}.cohesive_root_dependencies add constraint fail_second_page check (root <> 'c')
@@ -41,6 +61,7 @@ catch (PostgresException e) when (e.ConstraintName == "fail_second_page") { }
 await using (var committed = new NpgsqlCommand($"select array_agg(root order by root) from {LoadSearch.StorageSchema}.cohesive_root_documents", sql))
     Check((await committed.ExecuteScalarAsync(ct)) is string[] roots && roots.SequenceEqual(["a", "b"]));
 // A source write while the build is interrupted must reach the already scanned roots.
+await new NpgsqlCommand("insert into loads values ('0')", sql).ExecuteNonQueryAsync(ct);
 await facilities.UpdateOneAsync(f => f.Id == "f", Builders<Facility>.Update.Set(f => f.Name, "Renamed"),
     cancellationToken: ct);
 await sql.CloseAsync();
@@ -55,6 +76,18 @@ view = sync.InitialView;
 Check(await view.BackfillAsync(ct) == 3);
 Check(await view.GetAsync("e", ct) is not null);
 Check((await view.GetAsync("a", ct))!.Stops.Single().Name == "Dock");
+
+// This load sorts behind the interrupted cursor. Only the retained WAL event can supply it.
+Check(await view.GetAsync("0", ct) is null);
+await changes.ProvisionAsync(view, ct);
+await using (var catchUp = changes.FollowAsync(view, ct).GetAsyncEnumerator())
+{
+    Check(await catchUp.MoveNextAsync() && catchUp.Current == (1, 0));
+    Check(await view.GetAsync("0", ct) is not null);
+    await new NpgsqlCommand("delete from loads where id='0'", sql).ExecuteNonQueryAsync(ct);
+    Check(await catchUp.MoveNextAsync() && catchUp.Current == (1, 0));
+    Check(await view.GetAsync("0", ct) is null);
+}
 
 // Fail inside the view transaction. Neither the document nor its position may advance.
 await new NpgsqlCommand($"""
@@ -83,7 +116,7 @@ foreach (var id in new[] { "a", "b", "c" })
     Check((await view.GetAsync(id, ct))!.Stops.Single().Name == "Renamed");
 await facilities.InsertOneAsync(new("missing", "New"), cancellationToken: ct);
 
-// Pull one receipt at a time so the subscriber is suspended during explicit SQL delivery.
+// Pull one receipt at a time so the two subscriptions share one SQL session safely.
 // Stream faults surface directly at the read that requested the change.
 var display = sync.Register(f => f.DisplayName);
 using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -93,8 +126,32 @@ await facilities.InsertOneAsync(new("irrelevant", "Other"), cancellationToken: c
 Check(await subscription.MoveNextAsync() && subscription.Current == 1);
 Check(await subscription.MoveNextAsync() && subscription.Current == 0);
 
+await using var beforeMove = new NpgsqlCommand("select pg_current_wal_insert_lsn()", sql);
+var boundary = (NpgsqlTypes.NpgsqlLogSequenceNumber)(await beforeMove.ExecuteScalarAsync(ct))!;
 await new NpgsqlCommand("update stops set load_id = 'e' where id = '1'", sql).ExecuteNonQueryAsync(ct);
-Check(await view.ApplyAsync(new Stop("1", "a", "f"), new Stop("1", "e", "f"), ct) == 2);
+// Reject the stop checkpoint after both roots were refreshed. Both must roll back.
+await new NpgsqlCommand($"""
+    alter table {LoadSearch.StorageSchema}.sql_positions add constraint reject_move
+        check (source <> 'stops') not valid
+    """, sql).ExecuteNonQueryAsync(ct);
+try
+{
+    var stops = await changes.StopsAsync(ct);
+    await stops.PollAsync(view, ct);
+    throw new InvalidOperationException("Expected stop checkpoint rejection.");
+}
+catch (PostgresException e) when (e.ConstraintName == "reject_move") { }
+Check((await view.GetAsync("a", ct))!.Stops.Single().Id == "1");
+Check((await view.GetAsync("e", ct))!.Stops.Count == 0);
+await new NpgsqlCommand($"alter table {LoadSearch.StorageSchema}.sql_positions drop constraint reject_move", sql)
+    .ExecuteNonQueryAsync(ct);
+
+// Simulate a crash after the durable retry but before feedback. A new reader
+// must settle that exact checkpoint and deliver the next transaction only.
+var retry = await changes.StopsAsync(ct);
+var committedMove = await retry.CommitPageAsync(view, ct);
+Check(committedMove.Affected == 2 && committedMove.Pending is not null);
+Check(!await MoveConfirmedAsync());
 Check((await view.GetAsync("a", ct))!.Stops.Count == 0);
 Check((await view.GetAsync("d", ct))!.Stops.Single().Name == "New");
 Check((await view.GetAsync("e", ct))!.Stops.Single() == new Item("1", "Renamed"));
@@ -105,8 +162,24 @@ await facilities.DeleteOneAsync(f => f.Id == "f", ct);
 Check(await subscription.MoveNextAsync() && subscription.Current == 3);
 Check((await view.GetAsync("e", ct))!.Stops.Single().Name is null);
 await new NpgsqlCommand("delete from loads where id='b'", sql).ExecuteNonQueryAsync(ct);
-Check(await view.ApplyAsync(new Load("b"), null, ct) == 1);
+await using var sqlChanges = changes.FollowAsync(view, ct).GetAsyncEnumerator();
+Check(await sqlChanges.MoveNextAsync() && sqlChanges.Current == (1, 0));
 Check(await view.GetAsync("b", ct) is null);
+Check(await MoveConfirmedAsync());
+
+// Separate slots converge by rereading current rows. No application change images.
+await new NpgsqlCommand("""
+    insert into loads values ('extra');
+    insert into stops values ('5','extra','missing')
+    """, sql).ExecuteNonQueryAsync(ct);
+Check(await sqlChanges.MoveNextAsync() && sqlChanges.Current == (1, 1));
+Check((await view.GetAsync("extra", ct))!.Stops.Single().Name == "New");
+await new NpgsqlCommand("delete from stops where id='5'", sql).ExecuteNonQueryAsync(ct);
+Check(await sqlChanges.MoveNextAsync() && sqlChanges.Current == (0, 1));
+Check((await view.GetAsync("extra", ct))!.Stops.Count == 0);
+await new NpgsqlCommand("delete from loads where id='extra'", sql).ExecuteNonQueryAsync(ct);
+Check(await sqlChanges.MoveNextAsync() && sqlChanges.Current == (1, 0));
+Check(await view.GetAsync("extra", ct) is null);
 
 var rebuilt = LoadSearch.Bind(sql, facilities, "fresh", pageSize: 3, operatorDataSource: operators);
 Check(await rebuilt.BackfillAsync(ct) == 4);
@@ -125,6 +198,20 @@ await facilities.InsertOneAsync(new("f", "Legacy", "New sign"), cancellationToke
 Check(await subscription.MoveNextAsync() && subscription.Current == 2);
 Check(ReferenceEquals(sync.InitialView, view));
 Check((await display.GetAsync("e", ct))!.Stops.Single().Name == "New sign");
+
+// The pinned SQL subscriber must not acknowledge the offline deletion under a stale projection.
+try
+{
+    await sqlChanges.MoveNextAsync();
+    throw new InvalidOperationException("Expected SQL subscriber revision rejection.");
+}
+catch (RootedViewRevisionChangedException e) when (e.PublishedRevision == display.Revision) { }
+await using (var rebound = changes.FollowAsync(display, ct).GetAsyncEnumerator())
+    Check(await rebound.MoveNextAsync() && rebound.Current == (1, 0));
+await using (var applied = new NpgsqlCommand($"""
+    select revision from {LoadSearch.StorageSchema}.sql_positions where source='loads'
+    """, sql))
+    Check(await applied.ExecuteScalarAsync(ct) as string == display.Revision);
 
 await stop.CancelAsync();
 try
@@ -173,7 +260,47 @@ await using (var incompatible = restarted.FollowAsync(ct).GetAsyncEnumerator())
 }
 Check((await resumedDisplay.GetAsync("e", ct))!.Stops.Single().Name == "Second sign");
 
-Console.WriteLine("Passed revision cutover, missing binding recovery, rollback, resume, automatic facility capture, checkpoint replay, shared rename, missing insert, unrelated change, move, deletes and rebuild parity.");
+// One oversized transaction must fail without publishing or checkpointing a prefix.
+var priorStopPosition = await StopPositionAsync();
+await using (var oversized = new NpgsqlCommand("""
+    insert into stops select 'batch-' || n, 'e', 'missing' from generate_series(1, $1) n
+    """, sql))
+{
+    oversized.Parameters.AddWithValue(PostgresSync<Stop>.PageSize + 1);
+    await oversized.ExecuteNonQueryAsync(ct);
+}
+try
+{
+    var stopFeed = await changes.StopsAsync(ct);
+    await stopFeed.PollAsync(resumedDisplay, ct);
+    throw new InvalidOperationException("Expected an oversized replication transaction.");
+}
+catch (PostgresLogicalReplicationException e) when (e.FailureKind == PostgresLogicalReplicationFailureKind.TransactionLimitExceeded) { }
+Check(await StopPositionAsync() == priorStopPosition);
+Check((await resumedDisplay.GetAsync("e", ct))!.Stops.Count == 1);
+
+Console.WriteLine("Passed PostgreSQL replay and feedback recovery, revision cutover, missing binding recovery, rollback, resume, automatic facility capture, checkpoint replay, shared rename, missing insert, unrelated change, move, deletes and rebuild parity.");
+
+async Task<string> StopPositionAsync()
+{
+    await using var command = new NpgsqlCommand($"""
+        select checkpoint from {LoadSearch.StorageSchema}.sql_positions where source='stops'
+        """, sql);
+    return await command.ExecuteScalarAsync(ct) as string
+        ?? throw new InvalidOperationException("Missing stop checkpoint.");
+}
+
+async Task<bool> MoveConfirmedAsync()
+{
+    await using var command = new NpgsqlCommand("""
+        select confirmed_flush_lsn > $1 from pg_replication_slots where slot_name='load_search_stops'
+        """, sql);
+    command.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.PgLsn, boundary);
+    return await command.ExecuteScalarAsync(ct) as bool?
+        ?? throw new InvalidOperationException("The stop replication slot disappeared.");
+}
+
+LogicalReplicationConnection Replication() => new(connectionString);
 
 async Task ExpectRejectedChange(string constraint)
 {
