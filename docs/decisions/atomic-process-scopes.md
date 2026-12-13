@@ -109,18 +109,29 @@ internal sealed partial class AdmitOrder : ProcessModel<string, Admission>
 }
 ```
 
-Bind the generated dependencies with `BindAtomicService`. The route takes its input from
-`{id}` and declares the empty responses in one place.
+The HTTP declaration retains the model, operation identity and generated dependencies.
+Declare it once and attach the host's persistence, trusted scope and authorization at startup.
 
 ```csharp
-app.MapServiceSubjectProcess(api, "admit", process.Definition, "/orders/{id}/admit",
-    new Dictionary<Admission, ApiResultKind>
-    {
-        [Admission.Accepted] = ApiResultKind.Accepted,
-        [Admission.Missing] = ApiResultKind.NotFound,
-        [Admission.Conflict] = ApiResultKind.Conflict
-    }, (_, requirement) => requirement.Id);
+var process = new AdmitOrder();
+var admit = Service.Define(new("orders"), new("1"), process.Provenance)
+    .Require(new("orders.confirm"))
+    .Operation("admit").RunEphemerally(process, TimeSpan.FromSeconds(5))
+    .PostSubject("/orders/{orderId}/admit", r => r
+        .Accepted(Admission.Accepted)
+        .NotFound(Admission.Missing)
+        .Conflict(Admission.Conflict), subject: "orderId");
+
+app.MapServiceSubjectProcess(admit, storage.ForServices(), scope, policy,
+    (_, requirement) => requirement.Id);
 ```
+
+The subject parameter defaults to `id`. The declaration supports a single finite operation.
+It reuses the same service document as `Run(process.Definition).ExecuteEphemerally(timeout)`.
+The automatic binding uses the model's own dependencies and requires an atomic target. PostgreSQL
+rejects configured receipt, history or outbox attachments that the local transaction cannot enlist.
+For an ordinary process, pass a separately prepared runtime to `MapServiceSubjectProcess(api, runtime)`.
+Its host owns resource authorization and must match the exact service declaration.
 
 Registration snapshots the complete enum mapping and rejects a second result classifier.
 Accepted (202) or NoContent (204) supplies the single success kind. The other options are

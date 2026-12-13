@@ -66,6 +66,18 @@ internal sealed partial class AdmitOrder : ProcessModel<string, Admission>
     }
 }
 
+[Process("shop/inspect", "1")]
+internal sealed partial class InspectOrder : ProcessModel<string, Admission>
+{
+    protected override async ProcessTask<Admission> Execute(ProcessContext process, string input)
+    {
+        var found = await process.PointRead(Orders, input);
+        if (found.Entity == null)
+            return Admission.Missing;
+        return Admission.Accepted;
+    }
+}
+
 public sealed class PostgresAtomicProcessTests
 {
     static readonly ProcessAuthoringMetadata Metadata = new(new("shop/process"), new("1"),
@@ -278,26 +290,93 @@ public sealed class PostgresAtomicProcessTests
         }
     }
 
+    static ServiceProcessEndpointBuilder<string, Admission> Operation(ProcessModel<string, Admission> model) =>
+        Service.Define(new("orders"), new("1"), model.Provenance).Require(new("orders.confirm"))
+            .Operation("admit").RunEphemerally(model, TimeSpan.FromSeconds(5));
+
+    static ServiceSubjectApi<Admission> AdmissionApi(ProcessModel<string, Admission> model) =>
+        Operation(model).PostSubject("/orders/{orderId}/admit", r => r
+            .Accepted(Admission.Accepted)
+            .NotFound(Admission.Missing)
+            .Conflict(Admission.Conflict), subject: "orderId");
+
+    [Fact]
+    public void SubjectDeclarationRejectsIncompleteOrDuplicateMappingsAndMissingAtomicity()
+    {
+        var model = new AdmitOrder();
+        var operation = Operation(model);
+        Assert.Throws<ArgumentException>(() => operation.PostSubject("/{id}", r => r.Accepted(Admission.Accepted)));
+        var duplicate = Assert.Throws<ArgumentException>(() => operation.PostSubject("/{id}",
+            r => r.Conflict(Admission.Missing).NotFound(Admission.Missing)));
+        Assert.Contains("Missing", duplicate.Message);
+        var api = AdmissionApi(model);
+        var document = Service.Define(new("orders"), new("1"), model.Provenance).Require(new("orders.confirm"))
+            .Operation("admit").Run(model.Definition).ExecuteEphemerally(TimeSpan.FromSeconds(5)).Build();
+        Assert.Equal(document.Reference, api.Declaration.Reference);
+        Assert.Equal("orderId", Assert.Single(api.Responses.Endpoint.Operation.Http!.Parameters).Name);
+        var failure = Assert.Throws<ServiceBindingValidationException>(() =>
+            api.BindAtomic(new ServicePersistenceBuilder().Build(), Scope, new IdentityServiceInvocationAuthorization("tenant", new("Tenant"))));
+        Assert.Equal("services.binding.atomicityUnsupported", Assert.Single(failure.Validation.Diagnostics).Code);
+    }
+
+    [Fact]
+    public void AtomicModelCannotBypassExistingReceiptStorage()
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var receipts = new PostgresTransitionReceiptStorage(new("public", "receipts", "local"), db, []);
+        var persistence = Storage(db, "stock", "orders").ForServices(receipts);
+        var api = AdmissionApi(new AdmitOrder());
+        var policy = new IdentityServiceInvocationAuthorization("tenant", new("Tenant"));
+        Assert.Throws<NotSupportedException>(() => api.BindAtomic(persistence, Scope, policy));
+    }
+
+    [Fact]
+    public async Task UnscopedModelRequiresItsOwnRuntimeAndDecodesNamedTerminalEnum()
+    {
+        var repository = new InMemoryEntityOutboxRepository(Orders.Definition, EntityPartitionKeyPolicy.Fixed("local", "Tenant"), []);
+        var storage = new ServicePersistenceBuilder().Repository(repository).Build();
+        var policy = new IdentityServiceInvocationAuthorization("tenant", new("Tenant"));
+        var model = new InspectOrder();
+        var api = AdmissionApi(model);
+        Assert.Throws<ServiceBindingValidationException>(() => api.BindAtomic(storage, Scope, policy));
+        var runtime = Service.Bind(api.Declaration, model.Definition, new ServiceDependencies().Process(model), repository)
+            .Build("shop", policy).Runtime;
+        var actor = new PrincipalRef("alice", PrincipalKind.User);
+        var tenant = new ScopeRef("local", "tenant");
+        var context = OperationContext.Create().WithIdentityContext(new IdentityContext(actor,
+            EffectiveScope: new([tenant], ScopeSelectionMode.Single, ScopeSelectionSource.Ambient),
+            Grants: [new(actor, tenant, ["orders.confirm"], "tests")]));
+        var input = ObservationValue.FromString("unknown");
+        var result = await runtime.ExecuteProcessAsync(context, api.OperationId, Attempt, input);
+        Assert.Equal(ApiResultKind.Success, result.Kind);
+        Assert.Equal(Admission.Missing, result.Outcome!.Decision.State.Terminal.RequireOutput<Admission>());
+        await using var app = WebApplication.CreateSlimBuilder().Build();
+        Assert.Throws<ArgumentException>(() => app.MapServiceSubjectProcess(AdmissionApi(new AdmitOrder()), runtime));
+        app.MapServiceSubjectProcess(api, runtime, (_, requirement) => requirement.Id);
+    }
+
     static async Task AssertAdmissionRoute(PostgresPersistenceRegistration storage,
         OperationContext context, IServiceInvocationAuthorization policy)
     {
-        var process = new AdmitOrder();
-        var declaration = Service.Define(new("orders"), new("1"), process.Provenance).Require(new("orders.confirm"))
-            .Operation("admit").Run(process.Definition).ExecuteEphemerally(TimeSpan.FromSeconds(5)).Build();
-        var api = storage.BindAtomicService(declaration, process.Definition, Scope, process.Dependencies, policy);
         var builder = WebApplication.CreateSlimBuilder();
         builder.Services.AddSingleton(context);
         await using var app = builder.Build();
-        var outcomes = Responses();
-        app.MapServiceSubjectProcess(api, "admit", process.Definition, "/orders/{id}/admit",
-            outcomes, (_, requirement) => requirement.Id);
-        outcomes.Clear();
+        var process = new AdmitOrder();
+        var persistence = storage.ForServices();
+        var malformed = Operation(process).PostSubject("/orders/{other}/admit", r => r
+            .Accepted(Admission.Accepted).Conflict(Admission.Conflict).NotFound(Admission.Missing));
+        Assert.Throws<ArgumentException>(() => app.MapServiceSubjectProcess(malformed, persistence, Scope, policy));
+        var admission = AdmissionApi(process);
+        var denied = await admission.BindAtomic(persistence, Scope, policy).ExecuteProcessAsync(
+            OperationContext.Create(), admission.OperationId, Attempt, ObservationValue.FromString("pending"));
+        Assert.Equal(ApiResultKind.Forbidden, denied.Kind);
+        app.MapServiceSubjectProcess(admission, persistence, Scope, policy, (_, requirement) => requirement.Id);
         var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(s => s.Endpoints).OfType<RouteEndpoint>().Single();
         foreach (var (id, status) in new[] { ("missing", 404), ("pending", 202), ("pending", 409) })
         {
             var http = new DefaultHttpContext { RequestServices = app.Services, TraceIdentifier = $"admit/{status}" };
             http.Request.Method = "POST";
-            http.Request.RouteValues["id"] = id;
+            http.Request.RouteValues["orderId"] = id;
             http.Response.Body = new MemoryStream();
             await endpoint.RequestDelegate!(http);
             Assert.Equal(status, http.Response.StatusCode);
