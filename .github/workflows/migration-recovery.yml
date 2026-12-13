@@ -1,0 +1,61 @@
+name: Migration recovery
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/migration-recovery.yml'
+      - 'src/Cohesive.Relations/Migrations/**'
+      - 'src/Cohesive.Storage/Materialization/MigrationRun.cs'
+      - 'src/Cohesive.Storage/Materialization/MaterializationStableIdentity.cs'
+      - 'src/adapters/Cohesive.Adapters.Cosmos/CosmosMigrationGeneration.cs'
+      - 'src/adapters/Cohesive.Adapters.Postgres/PostgresMigration.cs'
+      - 'src/Cohesive.Tests/**/*Migration*Tests.cs'
+  workflow_dispatch:
+    inputs:
+      qualify:
+        description: Run machine-dependent time and heap qualification
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: migration-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build migration tests
+        run: dotnet build src/Cohesive.Tests/Cohesive.Tests.csproj -c Release
+      - name: Start disposable Cosmos emulator
+        run: |
+          docker run -d --name migration-cosmos -p 127.0.0.1:8081:8081 -p 127.0.0.1:8080:8080 \
+            mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator@sha256:a8b93e25520e999d867ed3949e7de7f4ff3ddab23ca95fa6f90230de5dd9729b \
+            --protocol https --enable-explorer false --enable-telemetry false
+          curl --retry 30 --retry-delay 2 --retry-all-errors --max-time 5 -fsS http://127.0.0.1:8080/ready
+      - name: Verify replay and recovery at a repeatable cut
+        env:
+          COHESIVE_POSTGRES_TEST_CONNECTION_STRING: Host=127.0.0.1;Port=5432;Database=postgres;Username=postgres;Password=migration-test-only
+          COHESIVE_MIGRATION_EMULATOR: https://localhost:8081
+          COHESIVE_MIGRATION_QUALIFY: ${{ inputs.qualify && '1' || '0' }}
+        run: >-
+          dotnet test src/Cohesive.Tests/Cohesive.Tests.csproj -c Release --no-build
+          --filter 'FullyQualifiedName~MigrationRunTests|FullyQualifiedName~MigrationRecoveryTests|FullyQualifiedName~PostgresMigrationTests|FullyQualifiedName~CosmosMigration'
+          --logger 'console;verbosity=detailed'
+      - name: Remove disposable emulator
+        if: always()
+        run: docker rm -f migration-cosmos

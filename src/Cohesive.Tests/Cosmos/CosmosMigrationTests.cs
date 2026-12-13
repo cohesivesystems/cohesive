@@ -8,7 +8,7 @@ namespace Cohesive.Tests.Cosmos;
 
 public sealed class CosmosMigrationTests(ITestOutputHelper output)
 {
-    internal static async Task<List<KeyValuePair<string, ObservationValue>>> Read(CosmosMigrationGeneration generation, int limit = 1000)
+    internal static async Task<List<KeyValuePair<string, ObservationValue>>> Read(CosmosMigrationGeneration generation, int limit = MigrationReference.DefaultMaximumRoots)
     {
         List<KeyValuePair<string, ObservationValue>> rows = [];
         await foreach (var row in generation.ScanAsync(limit)) rows.Add(row);
