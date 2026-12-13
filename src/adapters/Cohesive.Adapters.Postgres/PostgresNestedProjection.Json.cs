@@ -188,6 +188,17 @@ internal sealed partial class PostgresNestedProjection<TResult>
     static void ChargeText(PostgresNpgsqlResultBudget budget, string value) =>
         budget.Consume(SqlUtf8.GetByteCount(value, nameof(value)));
 
+    // One exclusive scratch writer per prepared plan. An overlapping or large
+    // response writes directly to its own array, without waiting or copying.
+    sealed class JsonScratch
+    {
+        internal const int Capacity = 4096;
+        internal readonly ArrayBufferWriter<byte> Buffer = new(Capacity);
+        internal readonly Utf8JsonWriter Writer;
+
+        internal JsonScratch() => Writer = new(Buffer);
+    }
+
     JsonPlan CreateJsonPlan<T>(Func<Row, T> child, Func<T, string> key, Action<T, object?[]> restore,
         Action<Utf8JsonWriter, T> write, bool factored, PostgresSingletonProjection? singleton)
     {
@@ -198,6 +209,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
         var buffered = factored ? null : PrepareBuffered(key, singleton);
         var append = factored ? PrepareColumns(key) : null;
         List<T>? spare = null;
+        JsonScratch? scratch = new();
         Func<Row, List<T>, PostgresWebJson?> ordinary = (row, items) => Finish(row, items, default);
         OrderedWriter<T, PostgresWebJson?> ordered = Finish;
         return new(() => new Items<T, PostgresWebJson?>(this, child, key, ordinary, restore,
@@ -205,9 +217,54 @@ internal sealed partial class PostgresNestedProjection<TResult>
 
         PostgresWebJson? Finish(Row row, List<T> items, ReadOnlySpan<ulong> order)
         {
+            var capacity = 256 + Math.Min(items.Count, 4096) * 96;
+            var slot = capacity <= JsonScratch.Capacity ? Interlocked.Exchange(ref scratch, null) : null;
+            ReadOnlyMemory<byte> body;
+            if (slot is null)
+            {
+                var bytes = new ArrayBufferWriter<byte>(capacity);
+                using var writer = new Utf8JsonWriter(bytes);
+                Write(writer, row, items, order);
+                body = bytes.WrittenMemory;
+            }
+            else
+            {
+                var reusable = false;
+                try
+                {
+                    Write(slot.Writer, row, items, order);
+                    // Escaping a long string can grow the backing array. In that
+                    // case transfer ownership instead of copying a large response.
+                    reusable = slot.Buffer.Capacity == JsonScratch.Capacity;
+                    body = reusable ? slot.Buffer.WrittenSpan.ToArray() : slot.Buffer.WrittenMemory;
+                }
+                finally
+                {
+                    if (reusable)
+                    {
+                        slot.Writer.Reset();
+                        slot.Buffer.Clear();
+                    }
+                    else
+                    {
+                        slot.Writer.Dispose();
+                        slot = new JsonScratch();
+                    }
+                    Interlocked.Exchange(ref scratch, slot);
+                }
+            }
+            var count = items.Count;
+            if (items.Capacity <= 4096)
+            {
+                items.Clear();
+                Interlocked.CompareExchange(ref spare, items, null);
+            }
+            return new(body, count);
+        }
+
+        void Write(Utf8JsonWriter writer, Row row, List<T> items, ReadOnlySpan<ulong> order)
+        {
             var parent = construct(row, [], 0);
-            var bytes = new ArrayBufferWriter<byte>(256 + Math.Min(items.Count, 4096) * 96);
-            using var writer = new Utf8JsonWriter(bytes);
             writer.WriteStartObject();
             foreach (var property in properties)
             {
@@ -229,13 +286,6 @@ internal sealed partial class PostgresNestedProjection<TResult>
             }
             writer.WriteEndObject();
             writer.Flush();
-            var count = items.Count;
-            if (items.Capacity <= 4096)
-            {
-                items.Clear();
-                Interlocked.CompareExchange(ref spare, items, null);
-            }
-            return new(bytes.WrittenMemory, count);
         }
 
         PostgresWebJson? Fallback(TResult value)

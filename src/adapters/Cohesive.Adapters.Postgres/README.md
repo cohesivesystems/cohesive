@@ -253,7 +253,10 @@ var payload = await readJson(orderId, cancellationToken);
 
 A missing parent returns null. Check the returned `ChildCount` and `Bytes.Length` against
 application limits before sending the complete UTF-8 body. The writer buffers the body
-to allow validation before any response bytes leave the server.
+to allow validation before any response bytes leave the server. Each prepared plan can
+reuse one 4 KiB scratch writer for small bodies. The caller owns the returned bytes
+even after later reads. Large bodies and calls that overlap serialization write to
+independent buffers. A growing buffer leaves the cache with its response.
 
 This opt-in contract requires pure, value-preserving constructors for the parent and
 children. The fast path constructs a parent with an empty list and skips child constructors.

@@ -302,6 +302,32 @@ public sealed class PostgresNestedProjectionTests
     }
 
     [Fact]
+    public void Web_json_reuse_preserves_owned_bytes_after_growth_and_reset()
+    {
+        var plan = Prepare(Query(), Names, stream: true)!.PrepareJson()!;
+        string[] codes = ["small", new string('<', 8192), "after", "other"];
+        var snapshots = new List<ReadOnlyMemory<byte>>();
+        foreach (var code in codes)
+        {
+            var stream = plan.Begin();
+            stream.Add([1, code, "parent", "open", true, true]);
+            Assert.True(stream.TryFinish(default, out var result));
+            var bytes = result!.Value.Bytes;
+            if (code.Length < 10)
+            {
+                Assert.True(System.Runtime.InteropServices.MemoryMarshal.TryGetArray(bytes, out var segment));
+                Assert.Equal(bytes.Length, segment.Array!.Length);
+            }
+            snapshots.Add(bytes);
+        }
+        for (var i = 0; i < codes.Length; i++)
+        {
+            var expected = new Detail("parent", State.Open, [new Item(codes[i], 1)]);
+            Assert.Equal(JsonSerializer.SerializeToUtf8Bytes(expected, JsonSerializerOptions.Web), snapshots[i].ToArray());
+        }
+    }
+
+    [Fact]
     public void Web_json_reuse_keeps_overlapping_calls_and_returned_bytes_independent()
     {
         var plan = Prepare(Query(), Names, stream: true)!.PrepareJson()!;
