@@ -213,6 +213,19 @@ return `ProcessCancellationAcknowledgement` for the cancelled attempt. Mutable a
 reacquired inside the child through ordinary canonical operations. Nested declarations and protocols for a
 different root input type are rejected at the source site.
 
+A [parallel compensation group](README.md#reverse-independent-effects-together) lowers to
+an ordinary fork, an all-join and a choice. A `RequestProcessNode` with `settledResult`
+defines one nullable binding on every outgoing edge. A validated committed result
+supplies the concrete value. Definitive refusal supplies null. An unresolved request
+has no edge to the join. Targets must advertise `settledRequestResult`. Existing
+request nodes omit the field and require no new guarantee.
+
+On group refusal, `/partial/` nodes check each receipt before dispatch. On later
+failure, `/compensate/` nodes form a second fork and join. Both paths keep all prior
+dependencies until the relevant acknowledgements arrive. The group participates as
+one registration in the enclosing scope. For graph-size diagnostics its width equals
+the number of branches, including in a child scope transferred to a parent.
+
 For a sequential scope whose effects have typed corrections, use
 [`CompensateOnCancellation`](README.md#cancel-a-shipment-with-confirmed-receipts).
 Each request outcome declares a normal continuation and an optional `onCancellation`

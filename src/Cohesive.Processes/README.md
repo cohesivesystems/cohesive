@@ -196,9 +196,9 @@ graph, independent of how many requests run for one order. Trace the
 `/compensate/` requests and the terminal detail to distinguish compensation from intervention.
 A worker restart resumes the durable attempt. A crash alone does not trigger compensation.
 
-Use one sequential root scope in the Process body with `ProcessRecoveryPolicy.ContinueAttempt`.
+Use one root scope in the Process body with `ProcessRecoveryPolicy.ContinueAttempt`.
 Register effects on the straight-line path. Branches can request recovery or return early.
-Only confirmed `scope.Effect` receipts participate in compensation. By default the scope runs
+Only confirmed receipts participate in compensation. By default the scope runs
 from its declaration to process exit. To continue with independent work, call
 `await scope.Complete()` once in the root body. Completion ends recovery ownership on the
 success path. Receipt values stay readable and the process can now emit events, send replies
@@ -216,9 +216,50 @@ work as a scoped request with its own correction. Reads and durable cuts can sti
 between effects.
 
 An unpaired final effect must lead directly to a successful return or `scope.Complete()`.
-Atomic database scopes and parallel compensation are outside this model.
+Atomic database scopes cannot include these effects.
 Corrections are observable operations and provide no global isolation.
 See the [executable shipping fixture](../Cohesive.Tests/ExecutionKernel/ProcessCompensationScopeTests.cs).
+
+### Reverse independent effects together
+
+Once stock is reserved, the bank can authorize payment while the carrier holds a slot.
+Booking needs both. Declare that dependency by putting the independent requests in one
+group between the reservation and booking.
+
+```csharp
+var shipping = process.Scope("shipping", bindings, "review").CompensateOnFailure();
+var stock = await shipping.Effect(reserve, order, release, "unavailable");
+await shipping.Parallel([
+    shipping.Branch("payment", authorize, stock, revoke),
+    shipping.Branch("carrier", hold, stock, drop)
+], "declined", id: new("checkout"));
+await shipping.Effect(book, order, "no carrier");
+await shipping.Complete();
+return "shipped";
+```
+
+| What happens | Recovery |
+|---|---|
+| Payment refused, carrier reply lost | Reconcile the hold. Drop the slot only if confirmed, then release stock. |
+| Both refuse | Release stock without issuing either group correction. |
+| Booking refused | Revoke payment and drop the slot in parallel. Release stock after both confirm. |
+| One reversal refused | Wait for its sibling. Stop at `review` and retain stock. |
+| A result stays ambiguous | Keep the original operation for reconciliation or intervention. Never infer refusal from a timeout. |
+
+Use at least two uniquely named inline branches. Each takes its own typed request and
+correction. The group owns the receipts and exposes no individual return values.
+Receipt and acknowledgement contracts must require non-null results. The group ID and
+branch names participate in durable identity. Keep them stable across replay.
+
+A fully committed group reverses as one dependency level. A partially committed group
+checks its members in reverse ordinal name order, skipping refusals and stopping at the
+first refused correction. The local `RunRequestsAsync` driver admits sibling requests
+and dispatches one at a time. The Durable Task worker can execute both concurrently.
+Groups support nested ownership and explicit failure recovery. `CompensateOnCancellation`
+still requires a sequential scope. No isolation or global rollback is implied.
+
+See the [parallel shipping tests](../Cohesive.Tests/ExecutionKernel/ParallelCompensationTests.cs)
+for nested ownership, replay, native restart and scheduler overlap.
 
 ### Replace an authorization while keeping inventory reserved
 

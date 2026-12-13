@@ -246,6 +246,8 @@ internal sealed class ProcessAuthoringContext
                 AddContinuation(entries, relation.Continuation, path.Add("continuation"), nodeSource);
                 break;
             case RequestProcessNode request:
+                if (request.SettledResult is { } settled)
+                    AddOutput(entries, settled, path.Add("settledResult"), nodeSource);
                 AddConstruct(entries, request.Payload, path.Add("payload"), nodeSource);
                 AddOutcomes(entries, request.Outcomes, path.Add("outcomes"), nodeSource);
                 break;

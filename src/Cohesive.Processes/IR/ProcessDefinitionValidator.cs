@@ -977,6 +977,24 @@ public static class ProcessDefinitionValidator
                 return;
             }
 
+            var settled = (owner as RequestProcessNode)?.SettledResult;
+            if (settled is not null)
+            {
+                var path = Child(location, "settledResult");
+                RegisterBinding(settled, path, owner.Id, edge: null);
+                if (contract is not null)
+                {
+                    var declarations = contract.Response.TerminalOutcomes;
+                    var results = declarations.OfType<RequestResultDefinition>().ToArray();
+                    if (results.Length != 1 || declarations.Any(o => o is not (RequestResultDefinition or RequestFailureDefinition))
+                        || results[0].Schema.Contract is not { Presence: FieldPresence.Required, Nullability: FieldNullability.NonNullable } result
+                        || settled.Contract != RequestProcessNode.SettlementContract(result))
+                        Error(ProcessDefinitionDiagnosticCodes.OutputContractMismatch,
+                            "A settled request must bind the nullable form of one required result and accept only definitive refusals.",
+                            path, subject: owner.Id.Value);
+                }
+            }
+
             var compensating = request.Outcomes.Any(branch => branch?.OnCancellation != null);
             if (compensating && (owner is not RequestProcessNode || cancellationFinalizers.Count != 0 ||
                 definition.AtomicIsolation != null || definition.RecoveryPolicy != ProcessRecoveryPolicy.ContinueAttempt ||
@@ -1029,15 +1047,17 @@ public static class ProcessDefinitionValidator
                     observed.Add(branch.Outcome);
                 }
 
-                RegisterContinuation(
+                var normal = RegisterContinuation(
                     branch.Continuation,
                     Child(branchLocation, "continuation"),
                     owner.Id,
                     expected);
+                if (settled is not null) normal?.ProducedBindings.Add(settled.Binding);
                 if (branch.OnCancellation is { } recovery)
                 {
                     var path = Child(branchLocation, "onCancellation");
-                    RegisterContinuation(recovery, path, owner.Id, expected);
+                    var alternate = RegisterContinuation(recovery, path, owner.Id, expected);
+                    if (settled is not null) alternate?.ProducedBindings.Add(settled.Binding);
                     if (recovery.Edge is { } edge && nodes.TryGetValue(edge.Target, out var target)
                         && target.Node is not (ReturnProcessNode or FailProcessNode)
                         && !(target.Node is RequestProcessNode next && !next.Outcomes.IsDefaultOrEmpty

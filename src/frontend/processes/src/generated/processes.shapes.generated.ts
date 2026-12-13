@@ -294,6 +294,7 @@ export interface RequestProcessNode {
   id: ExecutionNodeId;
   contract: RequestContractReference;
   payload: Expr;
+  settledResult?: ProcessOutputBinding | null;
   outcomes: ProcessRequestOutcomeBranch[];
 }
 

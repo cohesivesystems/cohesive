@@ -133,12 +133,19 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         ImmutableArray<ProcessRequestOutcomeBranch> outcomes,
         [CallerFilePath] string sourceFile = "",
         [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") =>
+        BuildRequest(id, contract, payload, outcomes, null, sourceFile, sourceLine, sourceMember);
+
+    ProcessBuilder<TInput, TResult> BuildRequest<TPayload>(
+        ExecutionNodeId id, RequestContractReference contract, ProcessValue<TPayload> payload,
+        ImmutableArray<ProcessRequestOutcomeBranch> outcomes, ProcessOutputBinding? settled,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
         [CallerMemberName] string sourceMember = "")
     {
         ArgumentNullException.ThrowIfNull(contract);
         context.RequireValue(payload);
         var source = context.Source(sourceFile, sourceLine, sourceMember, $"Request '{id.Value}'");
-        return Add(new RequestProcessNode(id, contract, payload.Expression, outcomes), source);
+        return Add(new RequestProcessNode(id, contract, payload.Expression, outcomes, settled), source);
     }
 
     /// <summary>Adds one typed domain-event emission.</summary>
