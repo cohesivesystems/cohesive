@@ -141,6 +141,7 @@ public sealed class PostgresSingletonProjectionTests
     [Theory]
     [InlineData("key", true)]
     [InlineData("schema", true)]
+    [InlineData("reverse", false)]
     [InlineData("missingPartition", false)]
     [InlineData("wrongColumn", false)]
     [InlineData("disjunction", false)]
@@ -153,7 +154,7 @@ public sealed class PostgresSingletonProjectionTests
         var reference = children.References(c => c.ParentId, parents);
         var bindings = PostgresPersistenceBindings.Define(new("db"), b =>
         {
-            if (variant == "schema") b.Schema();
+            if (variant is "schema" or "reverse") b.Schema();
             b.Entity(parents, PostgresEntityRepositoryMapping.For(parents).Table("public", "parents")
                 .Identity(p => p.Id, "parent_id").Partition(p => p.Partition, "tenant").Column(p => p.Note, "note").Build());
             b.Entity(children, PostgresEntityRepositoryMapping.For(children).Table("public", "children")
@@ -165,6 +166,7 @@ public sealed class PostgresSingletonProjectionTests
             var source = q.Source(parents);
             var root = variant switch
             {
+                "reverse" => source.Where(p => id.Value == p.Id && "other" != p.Partition),
                 "missingPartition" => source.Where(p => p.Id == id.Value),
                 "wrongColumn" => source.Where(p => p.Note == id.Value && p.Partition == "local"),
                 "disjunction" => source.Where(p => p.Id == id.Value || p.Partition == "local"),
@@ -180,6 +182,17 @@ public sealed class PostgresSingletonProjectionTests
         });
 
         var artifact = bindings.Prepare(query.CompilationRequest);
+        if (variant is "key" or "schema" or "reverse")
+        {
+            // Only the schema-backed lookup can rely on the column for both the
+            // runtime id and the literal tenant. A join needs a common collation.
+            var sql = artifact.Statement.Text;
+            Assert.Equal(variant == "key", sql.Contains("$1 COLLATE"));
+            Assert.Equal(variant == "key", sql.Contains("$2 COLLATE"));
+            Assert.Contains("COLLATE", sql);
+            Assert.Equal(artifact.Fingerprint, PostgresRelationQueryArtifactJsonSerializer.DeserializeTrusted(
+                PostgresRelationQueryArtifactJsonSerializer.Serialize(artifact)).Fingerprint);
+        }
         using var database = NpgsqlDataSource.Create("Host=localhost;Database=test");
         var runtime = new PostgresNpgsqlRuntimeBinding(new("db"), database, "test");
         var reader = new PostgresQueryRowsReader(artifact, runtime, 8, long.MaxValue);

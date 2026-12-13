@@ -107,7 +107,16 @@ The existing constructor remains available; neither API owns schema creation or 
 `PostgresEntityRepositoryMapping.For(domainEntity)` accepts a typed domain handle. Once a canonical
 query is compiled and its inputs placed, `.Table(placedInput, repositoryMapping)` projects the existing
 physical table and demanded columns into its native binding. No second column catalog is required.
-Text columns use explicit C-collation equality; this projection does not assert ordinal ordering,
+Standalone bindings use explicit C-collation equality. When persistence bindings select a product schema,
+direct text equality and inequality against a parameter or literal inherit the column's collation.
+This lets PostgreSQL match ordinary indexes on both database-default and explicitly collated columns.
+Schema preparation checks `pg_collation.collisdeterministic` on every mapped text column, including
+non-key fields. A case-insensitive nondeterministic collation fails with `ColumnMismatch`. Prepare
+the schema before serving queries. Offline compilation and synchronous `Bind` do no catalog IO.
+Joins and computed expressions keep an explicit common collation because their inputs may disagree.
+Ordering still requires independent collation and domain evidence.
+
+This projection does not assert ordinal ordering,
 global identity uniqueness, foreign keys or partition isolation. Those remain explicit query/schema
 obligations. The [fulfillment example](../../../eng/examples/aspire-first/README.md) demonstrates the full pipeline.
 
@@ -479,13 +488,9 @@ initial DDL, prepared once with the mappings. It does not generate migrations or
 
 Use `schema.ForeignKey(domain.Reference)` to explicitly enforce a direct observation-identity relationship
 within the same database and partition. Cross-database endpoints, cyclic FK graphs and mismatched source/target
-key types or collations (including partition columns) are rejected offline. Mapped text partitions default to `pg_catalog."C"`, matching the equality used in repository queries.
-For example, a lookup on `(tenant, id)` can use the leading tenant key with `COLLATE "C"`
-even when the database uses a different default. Other fields retain their existing collation defaults.
-Declare an explicit collation on both sides of a relationship to override this behavior.
-Existing tables need a reviewed migration of partition columns and dependent keys, or an explicit
-`"default"` declaration to retain the database collation. Schema preparation validates existing
-columns and never rewrites them. An override can prevent a C-collated predicate from using the index.
+key types or collations (including partition columns) are rejected offline. New columns including text partitions inherit the
+database default unless explicitly configured. An existing deterministic collation is accepted for
+an unspecified field. An explicit mapping must match the catalog exactly.
 Query correlation alone does not select a database constraint. `schema.Collation(entity, x => x.Field, "C")`
 attaches a native collation without repeating physical column names. Scalar type names come from the existing
 PostgreSQL scalar catalog; a single metadata row owns each type's semantic kind, native name/OIDs, encoding,

@@ -137,7 +137,7 @@ public sealed class PostgresEntitySchemaBuilder
     /// <typeparam name="T">Entity type.</typeparam>
     /// <param name="entity">Exact mapped entity.</param>
     /// <param name="field">Direct canonical field selector.</param>
-    /// <param name="collation">Native collation identifier in pg_catalog. Overrides the C default for text partitions.</param>
+    /// <param name="collation">Native collation identifier in pg_catalog.</param>
     /// <returns>This builder.</returns>
     /// <exception cref="ArgumentException">Field is not direct, duplicated, or collation is invalid.</exception>
     /// <exception cref="InvalidOperationException">The builder is frozen.</exception>
@@ -173,6 +173,8 @@ public sealed class PostgresEntitySchema
     readonly ImmutableArray<Check> checks;
     readonly ImmutableArray<Table> tables;
     readonly ImmutableArray<Reference> references;
+    internal bool Covers(QualifiedShapeId shape) => tables.Any(table => table.Shape == shape);
+
     internal PostgresEntitySchema(Dictionary<QualifiedShapeId, (EntityDefinition Entity, PostgresEntityRepositoryMapping Mapping)> mappings,
         Action<PostgresEntitySchemaBuilder>? configure)
     {
@@ -189,11 +191,7 @@ public sealed class PostgresEntitySchema
             foreach (var field in mapping.Fields.OrderBy(x => x.Column.Value, StringComparer.Ordinal))
             {
                 var semantic = entity.Fields.Single(x => x.Name.Value == field.FieldName);
-                // Partition leads the composite primary key. Its index must support the
-                // comparison selected by the repository query binding, even for renamed fields.
-                if (!builder.Collations.TryGetValue((shape, field.FieldName), out var collation)
-                    && field.FieldName == mapping.PartitionField && field.ScalarType == PostgresRelationQueryScalarType.Text)
-                    collation = PostgresRepositoryQueryBindingExtensions.TextEqualityCollation;
+                builder.Collations.TryGetValue((shape, field.FieldName), out var collation);
                 if (collation is not null && field.ScalarType != PostgresRelationQueryScalarType.Text)
                     throw new ArgumentException($"Collation requires a text field: {field.FieldName}.");
                 int? defaultValue = builder.Defaults.TryGetValue((shape, field.FieldName), out var value) ? value : null;
@@ -298,7 +296,8 @@ public sealed class PostgresEntitySchema
             [.. references.Where(reference => reference.Source == table).Select(reference => new PostgresCatalogSchema.Reference(
                 [table.Partition, reference.Field], reference.Target.Sql, [reference.Target.Partition, reference.Target.Identity], reference.Field))],
             [.. checks.Where(check => check.Table == table).Select(check => new PostgresCatalogSchema.Check(check.Field, check.Operator, check.DeparsedLiteral))],
-            [.. indexes.Where(index => index.Shape == table.Shape).Select(index => index.Definition)], table.Partition))]);
+            [.. indexes.Where(index => index.Shape == table.Shape).Select(index => index.Definition)],
+            RequireDeterministicText: true))]);
     }
     /// <summary>Deterministic native initial DDL; contains no ALTER, backfill or destructive migration.</summary>
     public string CreateSql { get; }

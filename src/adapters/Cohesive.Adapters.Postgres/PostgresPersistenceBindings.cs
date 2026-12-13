@@ -204,13 +204,13 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     }
 
     PostgresRelationQueryCompiledArtifact PrepareCore(RelationQueryCompilationRequest request) =>
-        CompileQuery(request, new PostgresRelationQueryCompiler());
+        CompileQuery(request, new PostgresRelationQueryCompiler(productSchema));
 
     internal PostgresRelationQueryCompiledArtifact PreparePartitionRows(RelationQueryCompilationRequest request,
         PostgresRelationQueryPartitionScope scope)
     {
         // Constrain each physical scan before joining, preserving unmatched left-join rows.
-        return CompileQuery(request, new PostgresRelationQueryCompiler((table, alias) =>
+        return CompileQuery(request, new PostgresRelationQueryCompiler(productSchema, (table, alias) =>
         {
             var mapping = Mapping(table.Shape);
             if (mapping.PartitionField != scope.SourceSelector)

@@ -16,7 +16,7 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
     internal sealed record Index(string Name, string Key, ImmutableArray<string> Include);
     internal sealed record Table(string Sql, ImmutableArray<Column> Columns, ImmutableArray<Key> Keys,
         ImmutableArray<Reference> References = default, ImmutableArray<Check> Checks = default,
-        ImmutableArray<Index> Indexes = default, string? Partition = null);
+        ImmutableArray<Index> Indexes = default, bool RequireDeterministicText = false);
     internal sealed record Admission(int MissingCount, Dictionary<string, HashSet<string>> FenceNames);
 
     internal async Task<Admission> ValidateAsync(NpgsqlDataSource database, PostgresSchemaInitialization policy, CancellationToken token)
@@ -32,7 +32,7 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
             Add("SELECT to_regclass($1) IS NOT NULL", table.Sql);
             Add("""
                 SELECT a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,c.collname,n.nspname,a.attidentity::text,
-                    CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin,d.adrelid) END
+                    CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin,d.adrelid) END, c.collisdeterministic
                 FROM pg_attribute a LEFT JOIN pg_collation c ON c.oid=a.attcollation
                 LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
                 LEFT JOIN pg_namespace n ON n.oid=c.collnamespace
@@ -104,21 +104,23 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                 continue;
             }
             await reader.NextResultAsync(token).ConfigureAwait(false);
-            var found = new Dictionary<string, (string Type, bool Required, string? Collation, string? Schema, string Identity, string? Default)>();
+            var found = new Dictionary<string, (string Type, bool Required, string? Collation, string? Schema, string Identity, string? Default, bool Deterministic)>();
             while (await reader.ReadAsync(token).ConfigureAwait(false))
-                found.Add(reader.GetString(0), (reader.GetString(1), reader.GetBoolean(2), reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4), reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6)));
+                found.Add(reader.GetString(0), (reader.GetString(1), reader.GetBoolean(2),
+                    reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4),
+                    reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6),
+                    !reader.IsDBNull(7) && reader.GetBoolean(7)));
             foreach (var column in table.Columns)
             {
                 if (!found.TryGetValue(column.Name, out var actual) || actual.Type != column.Type || actual.Required != column.Required)
                     throw Failure(Diagnostic.ColumnMismatch, table.Sql, column.Name);
+                // A deterministic text collation breaks ties by bytes, even under a linguistic locale.
+                if (table.RequireDeterministicText && column.Type == "text" && !actual.Deterministic)
+                    throw new PostgresSchemaValidationException(PostgresSchemaDiagnosticCodes.ColumnMismatch, table.Sql,
+                        $"Column {table.Sql}.{column.Name} requires a deterministic collation for exact text equality. " +
+                        $"Review the column and its indexes before migrating from {actual.Schema}.{actual.Collation}.", column.Name);
                 if (column.Collation is { } collation && (actual.Collation != collation || actual.Schema != "pg_catalog"))
-                {
-                    if (table.Partition == column.Name && actual is { Collation: "default", Schema: "pg_catalog" })
-                        throw new PostgresSchemaValidationException(PostgresSchemaDiagnosticCodes.ColumnMismatch, table.Sql,
-                            $"Partition {table.Sql}.{column.Name} uses the database default. Migrate to {collation} or " +
-                            "declare schema.Collation(entity, x => x.Partition, \"default\") on both sides of each foreign key.", column.Name);
                     throw Failure(Diagnostic.ColumnMismatch, table.Sql, column.Name);
-                }
                 if (column.DefaultValue is int value)
                 {
                     var literal = value.ToString(System.Globalization.CultureInfo.InvariantCulture);

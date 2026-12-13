@@ -87,7 +87,7 @@ public sealed class PostgresEntitySchemaTests
     }
 
     [Fact]
-    public void Text_partition_uses_query_collation_unless_explicitly_overridden()
+    public void Text_partition_preserves_the_schema_default_and_explicit_overrides()
     {
         var domain = new DomainModelBuilder();
         var parent = domain.Entity<Parent>("schema/parent");
@@ -97,15 +97,16 @@ public sealed class PostgresEntitySchemaTests
             b => b.Entity(parent, mapping).Schema(configure: configure)).ProductSchema!.CreateSql;
 
         var inferred = Sql(_ => { });
-        Assert.Contains("\"tenant\" text COLLATE pg_catalog.\"C\" NOT NULL", inferred);
+        Assert.Contains("\"tenant\" text NOT NULL", inferred);
         Assert.Contains("\"note\" text NOT NULL", inferred);
-        Assert.Equal(inferred, Sql(schema => schema.Collation(parent, x => x.Partition, "C")));
+        Assert.Contains("\"tenant\" text COLLATE pg_catalog.\"C\" NOT NULL",
+            Sql(schema => schema.Collation(parent, x => x.Partition, "C")));
         Assert.Contains("\"tenant\" text COLLATE pg_catalog.\"default\" NOT NULL",
             Sql(schema => schema.Collation(parent, x => x.Partition, "default")));
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
-    public async Task Existing_default_partition_requires_explicit_compatibility_or_migration()
+    public async Task Preparation_accepts_deterministic_columns_and_rejects_case_insensitive_equality()
     {
         await using var db = Npgsql.NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var table = $"partition_{Guid.NewGuid():N}";
@@ -116,21 +117,34 @@ public sealed class PostgresEntitySchemaTests
             PostgresPersistenceBindings.Define(new("db"), b => b.Entity(parent, mapping)
                 .Schema(PostgresSchemaInitialization.CreateIfMissing, configure));
 
-        var legacy = Define(schema => schema.Collation(parent, x => x.Partition, "default"));
+        var bindings = Define(_ => { });
         try
         {
-            await legacy.PrepareSchemaAsync(db);
-            var error = await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => Define(_ => { }).PrepareSchemaAsync(db));
+            await bindings.PrepareSchemaAsync(db);
+            await Define(s => s.Collation(parent, p => p.Partition, "default")).PrepareSchemaAsync(db);
+            await using var change = db.CreateCommand($"""
+                ALTER TABLE public.{table} ALTER COLUMN tenant TYPE text COLLATE "C";
+                CREATE COLLATION public.{table}_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+                """);
+            await change.ExecuteNonQueryAsync();
+            await bindings.PrepareSchemaAsync(db);
+            await Define(s => s.Collation(parent, p => p.Partition, "C")).PrepareSchemaAsync(db);
+            var mismatch = await Assert.ThrowsAsync<PostgresSchemaValidationException>(() =>
+                Define(s => s.Collation(parent, p => p.Partition, "default")).PrepareSchemaAsync(db));
+            Assert.Equal("tenant", mismatch.Column);
+
+            // A non-key text field can also be used in an equality predicate.
+            await using var drift = db.CreateCommand($"ALTER TABLE public.{table} ALTER COLUMN note TYPE text COLLATE public.{table}_ci");
+            await drift.ExecuteNonQueryAsync();
+            var error = await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => bindings.PrepareSchemaAsync(db));
             Assert.Equal(PostgresSchemaDiagnosticCodes.ColumnMismatch, error.Code);
-            Assert.Equal("tenant", error.Column);
-            Assert.Contains("Migrate to C", error.Message);
-            Assert.Contains("schema.Collation", error.Message);
-            Assert.Contains("\"default\"", error.Message);
-            await legacy.ProductSchema!.ValidateAsync(db);
+            Assert.Equal("note", error.Column);
+            Assert.Contains("deterministic collation", error.Message);
+            Assert.Contains($"{table}_ci", error.Message);
         }
         finally
         {
-            await using var cleanup = db.CreateCommand($"DROP TABLE IF EXISTS public.{table}");
+            await using var cleanup = db.CreateCommand($"DROP TABLE IF EXISTS public.{table}; DROP COLLATION IF EXISTS public.{table}_ci");
             await cleanup.ExecuteNonQueryAsync();
         }
     }
@@ -154,8 +168,8 @@ public sealed class PostgresEntitySchemaTests
                 schema.ForeignKey(child.References(x => x.ParentId, parent));
                 if (partition)
                 {
-                    schema.Collation(child, x => x.Partition, "default");
-                    if (align) schema.Collation(parent, x => x.Partition, "default");
+                    schema.Collation(child, x => x.Partition, "C");
+                    if (align) schema.Collation(parent, x => x.Partition, "C");
                 }
                 else
                 {

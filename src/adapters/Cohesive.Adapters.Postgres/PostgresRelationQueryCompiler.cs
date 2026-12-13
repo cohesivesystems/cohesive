@@ -27,9 +27,14 @@ public sealed partial class PostgresRelationQueryCompiler
     public const string CompilerProfile = "cohesive.adapters.postgres.sql/compiler-v3";
 
     readonly Func<PostgresRelationQueryTableBinding, string, SqlExpression>? scanPredicate;
+    readonly PostgresEntitySchema? schema;
 
-    internal PostgresRelationQueryCompiler(Func<PostgresRelationQueryTableBinding, string, SqlExpression> scanPredicate) =>
+    internal PostgresRelationQueryCompiler(PostgresEntitySchema? schema,
+        Func<PostgresRelationQueryTableBinding, string, SqlExpression>? scanPredicate = null)
+    {
+        this.schema = schema;
         this.scanPredicate = scanPredicate;
+    }
 
     /// <summary>Creates a canonical PostgreSQL relation/query compiler.</summary>
     public PostgresRelationQueryCompiler()
@@ -183,7 +188,7 @@ public sealed partial class PostgresRelationQueryCompiler
         {
             try
             {
-                artifacts.Add(new BranchCompiler(context, storageBinding, branch, scanPredicate).Compile(request));
+                artifacts.Add(new BranchCompiler(context, storageBinding, branch, this).Compile(request));
             }
             catch (BranchCompilationException exception)
             {
@@ -288,7 +293,7 @@ public sealed partial class PostgresRelationQueryCompiler
             {
                 try
                 {
-                    new BranchCompiler(context, storageBinding, branch, scanPredicate).Validate();
+                    new BranchCompiler(context, storageBinding, branch, this).Validate();
                 }
                 catch (BranchCompilationException exception)
                 {
@@ -831,14 +836,14 @@ public sealed partial class PostgresRelationQueryCompiler
         readonly SqlAliasAllocator resultAliases = new(PostgresSqlDialect.StandardMaxUtf8ByteLength, StringComparer.Ordinal);
         PostgresRelationQueryPagingContract? paging;
 
-        readonly Func<PostgresRelationQueryTableBinding, string, SqlExpression>? scanPredicate;
+        readonly PostgresRelationQueryCompiler compiler;
 
         public BranchCompiler(
             CompilationContext request,
             PostgresRelationQueryStorageBinding storageBinding,
-            RelationQueryNativeResultBranch branch, Func<PostgresRelationQueryTableBinding, string, SqlExpression>? scanPredicate)
+            RelationQueryNativeResultBranch branch, PostgresRelationQueryCompiler compiler)
         {
-            this.scanPredicate = scanPredicate;
+            this.compiler = compiler;
             this.request = request;
             this.storageBinding = storageBinding;
             this.branch = branch;
@@ -2521,15 +2526,22 @@ public sealed partial class PostgresRelationQueryCompiler
                     && (compilingRankedEligibility || (IsRequiredNonNull(equalityLeft.Contract) && IsRequiredNonNull(equalityRight.Contract)
                         && IsDirectOperand(binary.Left) && IsDirectOperand(binary.Right)))
                     && equalityLeft.PresenceDependencies.IsDefaultOrEmpty && equalityRight.PresenceDependencies.IsDefaultOrEmpty;
-                var (leftKey, rightKey) = PrepareComparison(equalityLeft, equalityRight, node, ordering: false);
                 var op = binary.Operator == BinaryOperator.Eq
                     ? (nonNull ? SqlBinaryOperator.Equal : SqlBinaryOperator.IsNotDistinctFrom)
                     : (nonNull ? SqlBinaryOperator.NotEqual : SqlBinaryOperator.IsDistinctFrom);
+                // A parameter or literal takes the column's collation. Admission verifies that
+                // it preserves byte equality. Keep explicit evidence for unverified mappings,
+                // computed operands and joins, where two different collations can meet.
+                var columnEquality = equalityLeft.Encoding == PostgresRelationQueryValueEncoding.Text
+                    && (IsColumnLookup(binary.Left, equalityLeft, binary.Right)
+                        || IsColumnLookup(binary.Right, equalityRight, binary.Left));
+                var (leftKey, rightKey) = PrepareComparison(equalityLeft, equalityRight, node,
+                    ordering: false, columnEquality: columnEquality);
                 var comparison = SqlExpression.Binary(op, leftKey.Expression, rightKey.Expression);
                 // PostgreSQL's built-in default collation is deterministic: text equality
                 // compares bytes. Ordinary indexes can serve these predicates. For joins
                 // expose both collations so either side can use its bound index.
-                if (compilingRankedEligibility && op == SqlBinaryOperator.Equal && leftKey.Text?.Equality == PostgresRelationQueryTextEqualitySemantics.Ordinal
+                if (!columnEquality && compilingRankedEligibility && op == SqlBinaryOperator.Equal && leftKey.Text?.Equality == PostgresRelationQueryTextEqualitySemantics.Ordinal
                     && binary.Left is FieldExpr && binary.Right is FieldExpr or ParameterExpr or LiteralExpr)
                 {
                     var databaseEquality = SqlExpression.Binary(SqlBinaryOperator.Equal,
@@ -2586,6 +2598,11 @@ public sealed partial class PostgresRelationQueryCompiler
             throw Fail(PostgresRelationQueryCompilationDiagnosticCodes.UnsupportedExpression,
                 $"Binary operator '{binary.Operator}' is outside the exact current PostgreSQL compiler closure.", node);
         }
+
+        bool IsColumnLookup(Expr field, CompiledExpression column, Expr value) =>
+            field is FieldExpr or FieldRefExpr && value is ParameterExpr or ConstantExpr or LiteralExpr
+            && column.Placement is { } placement && column.Assignment is null
+            && compiler.schema?.Covers(storageBinding.ResolveTable(placement).Shape) == true;
 
         static void RequireCompatibleNullEquality(
             CompiledExpression left,
@@ -2779,7 +2796,8 @@ public sealed partial class PostgresRelationQueryCompiler
             CompiledExpression left,
             CompiledExpression right,
             QueryNodeId node,
-            bool ordering)
+            bool ordering,
+            bool columnEquality = false)
         {
             if (left.Encoding != right.Encoding)
             {
@@ -2798,6 +2816,10 @@ public sealed partial class PostgresRelationQueryCompiler
                 var orderingDomain = evidence.OrderingDomain!;
                 RequireOrderingDomain(left, orderingDomain, node);
                 RequireOrderingDomain(right, orderingDomain, node);
+            }
+            else if (columnEquality)
+            {
+                return (left, right);
             }
             return (
                 left with { Expression = SqlExpression.Collate(left.Expression, evidence.Collation), Text = evidence },
@@ -3329,7 +3351,7 @@ public sealed partial class PostgresRelationQueryCompiler
         {
             alias = RelationAlias(table.TableName);
             var builder = new SqlSelectBuilder(new SqlQualifiedTable(table.SchemaName, table.TableName), alias);
-            if (scanPredicate is not null) builder.Where(scanPredicate(table, alias));
+            if (compiler.scanPredicate is { } predicate) builder.Where(predicate(table, alias));
             return builder;
         }
 
