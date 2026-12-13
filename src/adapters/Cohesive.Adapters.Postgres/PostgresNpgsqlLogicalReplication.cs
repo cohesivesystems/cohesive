@@ -751,32 +751,48 @@ internal sealed class PostgresNpgsqlLogicalReplicationProtocol : IPostgresLogica
                     walLocation: ToNpgsql(prior))
                 .GetAsyncEnumerator(streamCancellation.Token);
             Task<bool>? pendingMove = null;
-            while (FromNpgsql(replicationConnection.LastReceivedLsn) < position)
+            try
             {
-                pendingMove ??= messages.MoveNextAsync().AsTask();
-                var delay = Task.Delay(
-                    confirmationPollInterval,
-                    timeoutCancellation.Token);
-                var completed = await Task.WhenAny(pendingMove, delay).ConfigureAwait(false);
-                if (completed != pendingMove)
-                    continue;
-                if (!await pendingMove.ConfigureAwait(false))
+                while (FromNpgsql(replicationConnection.LastReceivedLsn) < position)
                 {
-                    throw Failure(
-                        PostgresLogicalReplicationFailureKind.SettlementUnconfirmed,
-                        "settle/stream-ended",
-                        isTransient: true);
+                    timeoutCancellation.Token.ThrowIfCancellationRequested();
+                    pendingMove ??= messages.MoveNextAsync().AsTask();
+                    var delay = Task.Delay(
+                        confirmationPollInterval,
+                        timeoutCancellation.Token);
+                    var completed = await Task.WhenAny(pendingMove, delay).ConfigureAwait(false);
+                    if (completed != pendingMove)
+                        continue;
+                    if (!await pendingMove.ConfigureAwait(false))
+                    {
+                        throw Failure(
+                            PostgresLogicalReplicationFailureKind.SettlementUnconfirmed,
+                            "settle/stream-ended",
+                            isTransient: true);
+                    }
+                    await ConsumeSettlementMessageAsync(
+                        messages.Current,
+                        timeoutCancellation.Token).ConfigureAwait(false);
+                    pendingMove = null;
                 }
-                await ConsumeSettlementMessageAsync(
-                    messages.Current,
-                    timeoutCancellation.Token).ConfigureAwait(false);
-                pendingMove = null;
-            }
 
-            replicationConnection.SetReplicationStatus(ToNpgsql(position));
-            await replicationConnection
-                .SendStatusUpdate(timeoutCancellation.Token)
-                .ConfigureAwait(false);
+                replicationConnection.SetReplicationStatus(ToNpgsql(position));
+                await replicationConnection
+                    .SendStatusUpdate(timeoutCancellation.Token)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                // A cancelled delay or failed status update can leave MoveNext in flight.
+                // Never dispose Npgsql's iterator concurrently with that read. Preserve
+                // the original failure after observing the cancelled read.
+                if (pendingMove is { IsCompleted: false })
+                {
+                    streamCancellation.Cancel();
+                    await ((Task)pendingMove).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                }
+                throw;
+            }
             streamCancellation.Cancel();
             if (pendingMove is not null)
             {
