@@ -21,8 +21,9 @@ public sealed class RelationQuery<TInput, TResult>
 
     internal RelationQuery(RelationQueryCompilationRequest request, QueryParameterId? parameter,
         Func<ImmutableArray<ObservationValue>, TResult> project, bool isDirectRowArray = false,
-        ImmutableDictionary<Type, QualifiedShapeId>? sourceTypes = null)
+        ImmutableDictionary<Type, QualifiedShapeId>? sourceTypes = null, ShapeGraph? nestedResultGraph = null)
     {
+        NestedResultGraph = nestedResultGraph;
         this.sourceTypes = sourceTypes ?? ImmutableDictionary<Type, QualifiedShapeId>.Empty;
         CompilationRequest = request;
         localCompilation = new(() => RelationQueryStaticCompiler.Compile(request));
@@ -30,6 +31,9 @@ public sealed class RelationQuery<TInput, TResult>
         this.project = project;
         IsDirectRowArray = isDirectRowArray;
     }
+
+    // Only the canonical nested builder opts in. Never substitute an arbitrary result callback.
+    internal ShapeGraph? NestedResultGraph { get; }
 
     /// <summary>True when typed assembly preserves each projected row without a custom result transformation.</summary>
     public bool IsDirectRowArray { get; }

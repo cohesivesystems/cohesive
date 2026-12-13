@@ -6,6 +6,62 @@ namespace Cohesive.Tests.Postgres;
 public sealed class PostgresSqlConstructionTests
 {
     [Fact]
+    public void Lookup_flattening_requires_a_marker_and_an_unfiltered_unique_right_source()
+    {
+        static SqlExpression Equal(SqlExpression left, SqlExpression right) =>
+            SqlExpression.Binary(SqlBinaryOperator.Equal, left, right);
+        static SqlSelectBuilder Children(string alias = "c") =>
+            new SqlSelectBuilder(new SqlQualifiedTable("children"), alias)
+                .Select(SqlExpression.Column(alias, "owner"), "parent")
+                .Select(SqlExpression.Constant(true), "present");
+        static SqlSelectQuery Lookup(SqlSelectBuilder children, string trailing = "present") =>
+            new SqlSelectBuilder(new SqlQualifiedTable("parents"), "p")
+                .Join(children.BuildQuery(), "lines", SqlJoinKind.Left,
+                    Equal(SqlExpression.Column("p", "id"), SqlExpression.Column("lines", "parent")))
+                .Select(SqlExpression.Column("p", "id"), "parent")
+                .Select(SqlExpression.Column("lines", trailing), "marker").BuildQuery();
+
+        var flat = Lookup(Children()).FlattenLookup(1);
+        Assert.NotNull(flat);
+        Assert.Equal("""SELECT "p"."id" AS "c0" FROM "parents" AS "p" LEFT JOIN "children" AS "c" ON ("p"."id" = "c"."owner")""",
+            flat.ToCommandTemplate(PostgresSqlDialect.Instance).Text);
+        Assert.Null(Lookup(Children().Where(Equal(SqlExpression.Column("c", "owner"), SqlExpression.Constant("id")))).FlattenLookup(1));
+        Assert.Null(Lookup(Children().Limit(1)).FlattenLookup(1));
+        Assert.Null(Lookup(Children().Distinct()).FlattenLookup(1));
+        Assert.Null(Lookup(Children("p")).FlattenLookup(1));
+        Assert.Null(Lookup(Children(), "parent").FlattenLookup(1));
+        Assert.Null(Lookup(Children()).FlattenLookup(2));
+    }
+
+    [Fact]
+    public void ColumnProjectionFoldingPreservesOutputOrderAndRespectsBarriers()
+    {
+        static SqlSelectBuilder Source() => new SqlSelectBuilder(new SqlQualifiedTable("roots"), "r")
+            .Select(SqlExpression.Column("r", "id"), "key")
+            .Select(SqlExpression.Column("r", "name"), "label");
+        static SqlSelectQuery Rename(SqlSelectQuery input) => new SqlSelectBuilder(input, "q")
+            .Select(SqlExpression.Column("q", "label"), "title")
+            .Select(SqlExpression.Column("q", "key"), "id").BuildQuery();
+
+        var renamed = Rename(Source().BuildQuery());
+        var reordered = new SqlSelectBuilder(new SqlQualifiedTable("roots"), "r")
+            .Select(SqlExpression.Column("r", "name"), "title")
+            .Select(SqlExpression.Column("r", "id"), "id").BuildTemplate(PostgresSqlDialect.Instance);
+        Assert.Equal(reordered.Text, renamed.FoldResultProjections().ToCommandTemplate(PostgresSqlDialect.Instance).Text);
+        var query = new SqlSelectBuilder(renamed, "s")
+            .Select(SqlExpression.Column("s", "title"), "result").BuildQuery();
+        var expected = new SqlSelectBuilder(new SqlQualifiedTable("roots"), "r")
+            .Select(SqlExpression.Column("r", "name"), "result").BuildTemplate(PostgresSqlDialect.Instance);
+        Assert.Equal(expected.Text, query.FoldResultProjections().ToCommandTemplate(PostgresSqlDialect.Instance).Text);
+        foreach (var source in new[] { Source().Distinct(), Source().Limit(1),
+            Source().OrderBy(SqlExpression.Column("r", "id")), Source().Select(SqlExpression.Constant(true), "present") })
+        {
+            var barrier = Rename(source.BuildQuery());
+            Assert.Same(barrier, barrier.FoldResultProjections());
+        }
+    }
+
+    [Fact]
     public void ForUpdateLocksABaseTableAndRejectsUnsupportedQueryShapes()
     {
         static SqlSelectBuilder Query() => new SqlSelectBuilder(new SqlQualifiedTable("public", "roots"), "r")

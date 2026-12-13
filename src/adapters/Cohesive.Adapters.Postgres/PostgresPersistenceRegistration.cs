@@ -91,7 +91,23 @@ public sealed partial class PostgresPersistenceRegistration
         ArgumentNullException.ThrowIfNull(query);
         var rows = new PostgresQueryRowsReader(bindings.Prepare(query.CompilationRequest), runtime, maximumRows, maximumBytes,
             temporalSemantics);
-        return new(this, query, rows.Artifact, rows);
+        return new(this, query, rows);
+    }
+
+    /// <summary>Allow the reader to construct child DTOs during bounded PostgreSQL decoding.</summary>
+    /// <remarks>Child constructors must be pure, preserve all supplied property values and tolerate
+    /// construction in provider order, including duplicates and results later rejected by a limit.
+    /// Unsupported shapes use the ordinary buffered projection. No partial result escapes.</remarks>
+    /// <param name="query">Canonical nested query with value-preserving child DTOs.</param>
+    /// <param name="maximumRows">Complete-result row bound.</param>
+    /// <param name="maximumBytes">Decoded scalar byte bound including presence flags.</param>
+    /// <returns>A reusable reader reporting its selected strategy through UsesStreamingProjection.</returns>
+    public PostgresQueryReader<TInput, TResult> QueryWithStreamingProjection<TInput, TResult>(
+        RelationQuery<TInput, TResult> query, int maximumRows, long maximumBytes)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        var rows = new PostgresQueryRowsReader(bindings.Prepare(query.CompilationRequest), runtime, maximumRows, maximumBytes);
+        return new(this, query, rows, stream: true);
     }
 
     /// <summary>Prepares a canonical row query, including a derived subplan, using native PostgreSQL compilation.</summary>
@@ -120,30 +136,69 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
 {
     /// <inheritdoc />
     public RelationQueryConsistency Consistency => RelationQueryConsistency.SingleSnapshot;
-    readonly PostgresQueryRowsReader rows;
-    readonly PostgresPersistenceRegistration registration;
+    sealed record Prepared(PostgresPersistenceRegistration Registration, RelationQuery<TInput, TResult> Definition,
+        PostgresQueryRowsReader Rows, PostgresNestedProjection<TResult>? Projection);
+
+    readonly Prepared prepared;
+    readonly bool requireCompiled;
+    PostgresQueryRowsReader rows => prepared.Rows;
+    PostgresNestedProjection<TResult>? projection => prepared.Projection;
+
+    /// <summary>Whether preparation bound a nested DTO factory. Unsupported rows retain canonical assembly.</summary>
+    public bool HasCompiledProjection => projection is not null;
+
+    /// <summary>True when admitted children can be constructed directly into the final list.</summary>
+    public bool UsesStreamingProjection => projection?.CanStream == true;
+
     /// <inheritdoc />
-    public RelationQuery<TInput, TResult> Definition { get; }
+    public RelationQuery<TInput, TResult> Definition => prepared.Definition;
     /// <summary>Retains the exact definition and execution artifacts produced together by registration.</summary>
     /// <param name="registration">Registration owning the prepared query and its transaction scopes.</param>
     /// <param name="query">Canonical query authority and local result projection.</param>
-    /// <param name="artifact">Native artifact compiled from that definition.</param>
     /// <param name="rows">Complete-row execution binding prepared for the artifact.</param>
-    internal PostgresQueryReader(PostgresPersistenceRegistration registration, RelationQuery<TInput, TResult> query, PostgresRelationQueryCompiledArtifact artifact,
-        PostgresQueryRowsReader rows)
+    /// <param name="stream">Permit early value-preserving child construction.</param>
+    internal PostgresQueryReader(PostgresPersistenceRegistration registration, RelationQuery<TInput, TResult> query,
+        PostgresQueryRowsReader rows, bool stream = false)
+        : this(new Prepared(registration, query, rows, rows.PrepareProjection(query, stream)), false)
     {
-        this.registration = registration;
-        Definition = query;
-        Artifact = artifact;
-        this.rows = rows;
+        if (projection is null) PostgresProjectionEvents.Log.Declined("CompiledProjectionUnavailable");
+        else if (stream && !projection.CanStream) PostgresProjectionEvents.Log.Declined("StreamingUnavailable");
     }
+
+    PostgresQueryReader(Prepared prepared, bool requireCompiled)
+    {
+        this.prepared = prepared;
+        this.requireCompiled = requireCompiled;
+    }
+
+    /// <summary>Return a reader that never delegates rejected results to canonical assembly.</summary>
+    /// <remarks>The original reader and its delegates remain unchanged. The requirement applies
+    /// to ordinary reads, transactions and JSON delegates prepared from the returned reader.
+    /// It does not require a particular SQL or decoding optimization.</remarks>
+    /// <returns>A reader sharing this reader's prepared plan and result budgets.</returns>
+    /// <exception cref="NotSupportedException">No compiled nested projection was prepared.</exception>
+    /// <exception cref="PostgresProjectionRejectedException">A subsequent read requires canonical assembly.</exception>
+    public PostgresQueryReader<TInput, TResult> RequireCompiledProjection()
+    {
+        if (projection is null) throw new NotSupportedException("This query has no compiled nested projection.");
+        return requireCompiled ? this : new(prepared, requireCompiled: true);
+    }
+
+    // All DTO and Web JSON paths share the same policy at the sole canonical handoff.
+    internal TResult AssembleFallback(PostgresNpgsqlCommandResult raw, PostgresProjectionRejection reason)
+    {
+        if (projection is not null) PostgresProjectionEvents.Log.Rejected(reason);
+        if (requireCompiled) throw new PostgresProjectionRejectedException(reason);
+        return Definition.AssembleResult(rows.Observe(raw));
+    }
+
     /// <summary>Prepared artifact, retained for inspection and provenance.</summary>
-    public PostgresRelationQueryCompiledArtifact Artifact { get; }
+    public PostgresRelationQueryCompiledArtifact Artifact => rows.Artifact;
     /// <summary>Execute the same bounded typed query inside the registration's current local transaction.</summary>
     public Task<TResult> ReadAsync(PostgresLocalTransaction scope, TInput input, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        return ReadAsync(scope.Borrow(registration), input, cancellationToken);
+        return ReadAsync(scope.Borrow(prepared.Registration), input, cancellationToken);
     }
 
     /// <summary>Read using the snapshot of an active caller-owned transaction on the mapped database.</summary>
@@ -151,10 +206,71 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     public async Task<TResult> ReadAsync(NpgsqlTransaction transaction, TInput input, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(transaction);
-        var connection = transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active.");
-        var execute = PostgresNpgsqlExecution.CreateTransactionExecutor(connection, transaction);
-        return Definition.AssembleResult(await rows.ReadValuesAsync(
-            Definition.BindParameters(input), execute, cancellationToken).ConfigureAwait(false));
+        return await rows.ReadTypedAsync(this, projection, input, transaction, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Prepares a Web-default JSON reader that skips constructing child DTOs.</summary>
+    /// <remarks>Opt in only for transparent DTOs whose constructors preserve the mapped values
+    /// without side effects. The delegate returns null for a missing parent. Bytes are buffered
+    /// until the complete result has passed identity, presence and provider budget checks.</remarks>
+    /// <returns>A concurrent reader accepting an input and cancellation token.</returns>
+    /// <exception cref="NotSupportedException">The streaming projection cannot be represented by this writer.</exception>
+    public Func<TInput, CancellationToken, Task<PostgresWebJson?>> PrepareWebJson() => PrepareWebJson(false);
+
+    /// <summary>Prepares the streaming JSON writer with optional parent factoring.</summary>
+    /// <param name="factorParent">Group equal parent fields and transfer aligned child arrays.
+    /// Finite provider byte budgets retain the sequential decoder.</param>
+    /// <returns>The same complete JSON contract as PrepareWebJson().</returns>
+    public Func<TInput, CancellationToken, Task<PostgresWebJson?>> PrepareWebJson(bool factorParent)
+    {
+        var factor = factorParent && projection is not null ? rows.PrepareFactoring(projection.ParentSlots()) : null;
+        if (factorParent && factor is null) PostgresProjectionEvents.Log.Declined("FactoringUnavailable");
+        var writer = projection?.PrepareJson(factor is not null) ?? throw new NotSupportedException(
+            "Web JSON requires a streaming single-parent projection with one collection of up to seven scalar fields.");
+        return (input, token) => rows.ReadJsonAsync(this, writer, input, token, factor);
+    }
+
+    /// <summary>Stream the parent once when the query fixes its entire mapped primary key.</summary>
+    /// <remarks>Requires the mapped partition and identity key to be enforced in PostgreSQL.
+    /// Unproven queries and finite byte budgets retain the ordinary Web JSON reader.</remarks>
+    /// <param name="omitRepeatedFields">Emit parent values only on the first wire row.
+    /// When false, keep the original SQL and decode the parent just once.</param>
+    /// <returns>A reusable reader with the same contract as PrepareWebJson().</returns>
+    public Func<TInput, CancellationToken, Task<PostgresWebJson?>> PrepareKeyedWebJson(bool omitRepeatedFields = true) =>
+        PrepareKeyedWebJson(omitRepeatedFields, inferPresence: false);
+
+    /// <summary>Prepare a keyed reader with optional elimination of redundant outer join markers.</summary>
+    /// <param name="omitRepeatedFields">Send the parent values only on the first row.</param>
+    /// <param name="inferPresence">Use direct NOT NULL fields to infer presence when every marker
+    /// has a witness in the mapped product schema. Requires enforced database constraints.</param>
+    /// <returns>A reusable reader with the same contract as PrepareWebJson().</returns>
+    public Func<TInput, CancellationToken, Task<PostgresWebJson?>> PrepareKeyedWebJson(bool omitRepeatedFields, bool inferPresence) =>
+        PrepareKeyedWebJson(omitRepeatedFields, inferPresence, flattenJoins: false);
+
+    /// <summary>Prepare a keyed reader with optional direct projection over a chain of joins.</summary>
+    /// <param name="omitRepeatedFields">Send parent fields only on the first row.</param>
+    /// <param name="inferPresence">Infer join presence from enforced non-nullable fields when possible.</param>
+    /// <param name="flattenJoins">Inline eligible projections when presence is inferred and parent fields repeat.</param>
+    /// <returns>A reusable reader. Unsupported shapes retain their existing SQL.</returns>
+    public Func<TInput, CancellationToken, Task<PostgresWebJson?>> PrepareKeyedWebJson(
+        bool omitRepeatedFields, bool inferPresence, bool flattenJoins)
+    {
+        if (projection is not { CanStream: true, HasUnconditionalParent: true })
+        {
+            PostgresProjectionEvents.Log.Declined("KeyedParentUnavailable");
+            return PrepareWebJson();
+        }
+        var singleton = rows.PrepareSingleton(prepared.Registration.Bindings, Definition.CompilationRequest.DefinitionDocument.Definition.Body,
+            projection.ParentSlots(), projection.ParentIdentity, omitRepeatedFields, inferPresence, flattenJoins);
+        if (singleton is null)
+        {
+            PostgresProjectionEvents.Log.Declined("KeyedLookupUnavailable");
+            return PrepareWebJson();
+        }
+        if (inferPresence && singleton.PresenceSources.Length == 0) PostgresProjectionEvents.Log.Declined("PresenceInferenceUnavailable");
+        if (flattenJoins && singleton.ParameterCount is null) PostgresProjectionEvents.Log.Declined("FlatteningUnavailable");
+        var writer = projection.PrepareJson(singleton: singleton) ?? throw new NotSupportedException("Unsupported Web JSON projection.");
+        return (input, token) => rows.ReadJsonAsync(this, writer, input, token, null, singleton);
     }
 
     /// <summary>Executes the bounded native query and materializes its declared result.</summary>
@@ -162,8 +278,18 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// <param name="cancellationToken">Cancellation for native IO.</param>
     /// <returns>The query's typed result, including its declared empty-result policy.</returns>
     /// <remarks>No compilation or retry occurs here. Provider, validation and result-projection failures propagate.</remarks>
-    public async Task<TResult> ReadAsync(TInput input, CancellationToken cancellationToken = default) =>
-        Definition.AssembleResult(await rows.ReadAsync(Definition.BindParameters(input), cancellationToken).ConfigureAwait(false));
+    public Task<TResult> ReadAsync(TInput input, CancellationToken cancellationToken = default) =>
+        rows.ReadTypedAsync(this, projection, input, null, cancellationToken);
+}
+
+/// <summary>A strict reader could not admit a complete result through its compiled projection.</summary>
+public sealed class PostgresProjectionRejectedException : InvalidOperationException
+{
+    internal PostgresProjectionRejectedException(PostgresProjectionRejection reason)
+        : base($"Compiled PostgreSQL projection rejected the result ({reason}). Canonical fallback is disabled.") => Reason = reason;
+
+    /// <summary>Admission failure without provider values or user data.</summary>
+    public PostgresProjectionRejection Reason { get; }
 }
 
 /// <summary>Registration failed to prepare a query, retaining exact compiler diagnostics.</summary>

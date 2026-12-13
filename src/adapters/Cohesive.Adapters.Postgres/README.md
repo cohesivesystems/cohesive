@@ -133,6 +133,12 @@ retain their result objects in `PostgresQueryPreparationException`, while placem
 the existing artifact-authoring diagnostics. This convenience covers entity-backed inputs on one database;
 use the lower-level APIs for custom placement, acquisition or physical bindings.
 
+At registration, the relation compiler folds chains of simple column renames into the
+underlying SELECT. It preserves final aliases and ordinals, keeps filters and joins in their
+original scope, and stops at computed expressions, DISTINCT, grouping, ordering, paging and
+locking. In particular, a presence marker stays inside the nullable side of a left join.
+Intermediate SQL aliases may disappear. Use the artifact's result field bindings for decoding.
+
 Keep the returned `PostgresQueryReader<TInput,TResult>` for the host lifetime. HTTP code consumes its
 `IRelationQueryReader<TInput,TResult>` contract and exact `Definition`, while native composition can inspect
 its PostgreSQL artifact. `ReadAsync` performs no
@@ -140,6 +146,184 @@ compilation; it binds the input, reads bounded native rows and invokes the query
 projection. Its `Artifact` remains inspectable. The builder is registration-local and mutable, while readers
 retain immutable prepared artifacts and require concurrency-safe projection callbacks. Native data-source
 ownership remains with the caller. PostgreSQL configuration stays outside the semantic query declaration.
+
+For a canonical single-parent query with one child collection, registration can bind the
+projected column ordinals and outer-join presence flags directly to CLR constructors.
+`HasCompiledProjection` reports whether the reader prepared this factory. It supports
+unconstrained structural DTOs with ordinary string, Int32, Int64, Boolean and supported
+string-enum properties. The default JSON constructor rules still apply. Custom result callbacks,
+unsupported layouts, additional collections and constrained shapes retain generic assembly.
+
+Both ordinary and transaction-bound reads use the same bounded provider decoder.
+By default all rows are buffered and checked before invoking user constructors. Rejected
+rows go to the canonical assembler on the same snapshot. The factory sorts children by
+ordinal identity and collapses equal copies. Conflicting copies fail the read.
+
+### Reuse command text across reads
+
+Direct equality and inequality comparisons use ordinary SQL operators when both the
+semantic and mapped operands are required, non-null and independent of outer presence.
+The compiler retains null-safe comparisons when a value can be absent or null and
+rejects incompatible null meanings. The selected ordinal collation remains explicit.
+
+Preparing an unpaged row reader fixes its SQL, result column order and overflow bound.
+The validated integer maximum plus one is emitted once as a decimal literal so a
+generic PostgreSQL plan sees the bound. Runtime inputs still use typed parameters.
+A paged query retains its own SQL and ordering. A contributor-bearing query places
+presence and contributor columns before the visible fields. Each invocation still
+owns its parameter values, command and result budget. This reuse is independent
+of Npgsql auto-prepare and does not retain a connection or cache query results.
+
+For a single text, Boolean, Int32 or Int64 parameter, the reader can bind directly
+at its compiled position. It copies the immutable parameter template per invocation,
+applies the canonical default, value and ordering checks, then validates the provider
+encoding. Other inputs, including byte-array constants, retain general binding.
+
+### Construct children while decoding
+
+When child DTO constructors are pure, total and preserve every supplied property value,
+the caller can opt into early construction at registration.
+
+```csharp
+var reader = registration.QueryWithStreamingProjection(
+    query, maximumRows: 1_000, maximumBytes: 8_000_000);
+var details = await reader.ReadAsync(orderId, cancellationToken);
+```
+
+`UsesStreamingProjection` indicates whether the compiler selected this path. It requires
+a projected string child identity and reversible scalar child fields. Enum properties on
+the parent are supported. Other shapes keep buffered execution. The reader constructs
+children in provider order, potentially including duplicates and rows later rejected by a
+limit. Use `Query` for effectful or normalizing constructors.
+
+With `maximumBytes: long.MaxValue` and only supported text, Boolean, Int32 and Int64
+columns, Npgsql fetches each complete row asynchronously. The adapter then reads its fields
+with typed getters. Other budgets retain sequential access so oversized values can fail
+during decoding. Both paths charge UTF-8 payloads and presence flags to the result budget.
+
+Each call reuses a single scratch row, retains one parent row and sorts the final child list
+in place. A late admission failure reconstructs the mapped values of previously accepted
+children for canonical processing without another SQL command. The provider enforces
+row and byte limits on the entire input before returning a result, including duplicates,
+absence markers and rejected rows. HTTP response size limits remain application policy.
+When the declared query result already matches the response contract, returning it directly
+also avoids a second sort and DTO copy.
+
+### Require compiled assembly
+
+Call `var strict = reader.RequireCompiledProjection();` to exclude canonical assembly.
+This fails immediately with `NotSupportedException` if no compiled nested projection exists.
+If a later row cannot be admitted, the read throws `PostgresProjectionRejectedException`
+before calling the canonical assembler. This also applies to transaction reads and Web JSON
+delegates prepared from `strict`. The original reader keeps its fallback behavior. This
+option leaves SQL placement, keyed decoding and other optimizations independent.
+
+Inspect `PostgresProjectionRejectedException.Reason` for the rejected identity, field or
+conflict category. Nullable parent and child strings accept explicit SQL NULL in both modes.
+Missing join bindings remain distinct from explicit nulls. Identical repeated children collapse to one item.
+Conflicting children go to canonical validation in ordinary mode and produce
+`ConflictingChild` in strict mode, including JSON reads.
+
+Enable the `Cohesive-Postgres-Projection` EventSource at Informational level to observe
+unavailable strategies (`Declined`) and row admission failures (`Rejected`). Events omit
+parameters, SQL and row values.
+
+Row and byte overruns throw `PostgresNpgsqlResultRowLimitExceededException` and
+`PostgresNpgsqlResultByteLimitExceededException` respectively. Both extend
+`InvalidOperationException` and expose the configured bound.
+
+### Prepare an optional Web JSON projection
+
+When the HTTP body is exactly the query DTO under `JsonSerializerOptions.Web`, prepare a
+writer once on a streaming reader. The normal `ReadAsync` path stays available.
+
+```csharp
+var readJson = reader.PrepareWebJson();
+var payload = await readJson(orderId, cancellationToken);
+```
+
+A missing parent returns null. Check the returned `ChildCount` and `Bytes.Length` against
+application limits before sending the complete UTF-8 body. The writer buffers the body
+to allow validation before any response bytes leave the server.
+
+This opt-in contract requires pure, value-preserving constructors for the parent and
+children. The fast path constructs a parent with an empty list and skips child constructors.
+It supports one collection with a string key and up to seven scalar fields of type string,
+Int32, Int64 or Boolean. Unsupported projections fail at preparation. Serialization callbacks
+and application-specific serializer options are outside this contract.
+
+The first row uses normal provider decoding. On fully buffered rows with a repeated text
+parent and present child fields, typed getters can supply the sort tuple directly. Other
+rows use the checked scratch decoder, including all rows with a finite byte budget. The
+writer preserves ordinal ordering, duplicate checks and canonical fallback. A reader can reuse one cleared
+sort list of at most 4,096 entries.
+Each output buffer belongs to its invocation. Measure this path on the target workload
+before enabling it. It trades additional preparation for potential allocation savings.
+
+For single-parent lookups, `PrepareKeyedWebJson(omitRepeatedFields: false)`
+keeps the flat query and decodes the parent once. Passing `true` also suppresses
+the parent payload after the first row. All rows share a parent, so any child can carry
+the header. The outer query orders by the unique row number used to choose that header.
+The provider uses identical SQL and checks for missing or misplaced headers with or
+without a transaction. Ordinary transaction-bound DTO reads do not request header
+suppression. The returned children always use ordinal key order.
+
+Both keyed strategies rely on PostgreSQL enforcing the mapped primary key on
+partition and identity. Preparation inspects the mapping and canonical query
+without querying the live catalog. Use them only with an enforced key. The
+current proof accepts a source with both fields fixed by conjunctive equalities,
+followed by zero or more inner or left relationship traversals and a projection
+whose parent fields refer directly to that source. Unproven shapes and finite
+byte budgets use the regular Web JSON reader. All strategies retain the original
+row limit and the writer's checks on child values and duplicates.
+
+The keyed reader can also omit redundant left-join columns when the projected
+product schema enforces the relevant NOT NULL constraints.
+
+```csharp
+var read = reader.PrepareKeyedWebJson(omitRepeatedFields: false, inferPresence: true);
+```
+
+The example keeps the original parent columns and decodes them once. For each
+outer join, preparation looks for a selected, unmodified NOT NULL field from
+that binding alone. A null value on that field means the join missed. If every
+join qualifies, the terminal projection omits the hidden presence columns.
+The decoder restores the original logical slots for the first row, incomplete
+children and canonical fallback. An unproven join or a mapping without a
+projected product schema keeps all markers. Apply and validate the schema
+before using this optimization. Preparation itself performs no catalog I/O.
+
+When statement parsing is material, opt in to a single SELECT over the same joins.
+
+```csharp
+var read = reader.PrepareKeyedWebJson(
+    omitRepeatedFields: false, inferPresence: true, flattenJoins: true);
+```
+
+The adapter can inline direct column projections from a chain of inner and
+left joins. It preserves the key and partition filters, collation, join order,
+result ordinals and the extra row for overflow detection. It drops only trailing
+true constants for proven presence markers. Remaining parameter slots must match
+the original binder exactly. A filtered right side, a repeated physical alias,
+a computed projection or an unsupported predicate keeps the original query.
+The optimization uses SQL syntax retained on eligible in-memory artifacts.
+Rehydrated artifacts use their persisted statement. The persisted format and
+artifact fingerprint are unchanged. Benchmark separately with auto-prepare
+because prepared requests already amortize SQL parsing.
+
+The experimental `PrepareWebJson(factorParent: true)` lowers a bounded query to
+one row per distinct parent tuple in each block of 1,024 source rows. It requires
+an exposed parent identity, unconditional parent slots and supported buffered
+scalar types. Grouping uses all parent fields, with C collation for text. Ordered
+child arrays retain nulls and presence flags. The reader counts logical rows before
+deduplication and checks each group against the first parent. With a finite provider
+byte budget the reader retains the ordinary sequential path.
+
+Factoring trades server sorting and aggregation for fewer repeated parent fields
+on the wire. The block size limits array cardinality only. The database can still
+sort the entire bounded result and a single large array can exceed PostgreSQL's
+field size limit. Use the default flat reader unless measurements on the target
+database justify the tradeoff.
 
 The persistence registration is shared: `.Repository(entity)` uses the same attached entity definition,
 mapping and runtime as `.Query(...)`. Query dependencies are resolved from the compiled input contract;
@@ -219,7 +403,7 @@ Receipt validation intentionally retains canonical reserialization and hashing: 
 `src/Cohesive.Relations.Benchmarks/RESULTS.md`, separately from SQL and network latency.
 
 `PostgresQueryRowsReader` executes a prepared unpaged row artifact through the shared
-Npgsql executor. Parameters and the overflow limit have explicit provider types; results
+Npgsql executor. Parameters have explicit provider types. Results
 use sequential decoding and one-pass immutable row assembly. Its byte budget counts all
 retrieved scalar values, including presence columns and suppressed fields. Raw rows are
 bounded and invocation-owned. See [qualification](../../../docs/performance/repeated-representation-work.md).
@@ -294,6 +478,18 @@ Query correlation alone does not select a database constraint. `schema.Collation
 attaches a native collation without repeating physical column names. Scalar type names come from the existing
 PostgreSQL scalar catalog; a single metadata row owns each type's semantic kind, native name/OIDs, encoding,
 parameter type and TOAST policy. Domain nullability and mapping key selections remain authoritative.
+
+Use `schema.Index(domain.Reservations, r => r.OrderId, "reservations_by_order")` to request a
+non-unique B-tree on a mapped column in the initial DDL. The column inherits its configured
+collation. Catalog admission checks the table, name, validity, access method, key, ordering,
+collation, operator class and ordered payload. A missing or incompatible declaration raises
+`PostgresSchemaDiagnosticCodes.IndexMismatch`. Undeclared indexes are ignored. Apply a reviewed
+migration before adding an index declaration to an existing table.
+
+For a read-heavy workload, `schema.Index(domain.Reservations, r => r.OrderId, "reservations_by_order",
+r => r.Id, r => r.Sku, r => r.Quantity)` adds the three mapped columns as `INCLUDE` payload.
+Only the order ID is a search key. Payload increases index size and maintenance cost, and
+recently updated pages may still require heap visits. Check the plan under representative writes.
 
 Declare simple native checks without repeating physical names or policy values:
 

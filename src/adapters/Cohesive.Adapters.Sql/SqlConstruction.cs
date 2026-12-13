@@ -673,7 +673,7 @@ public abstract partial record SqlExpression
 
     internal abstract void WriteTo(SqlRenderContext context, StringBuilder builder);
 
-    sealed record ColumnExpression(
+    internal sealed record ColumnExpression(
         SqlIdentifier? SourceAlias,
         SqlIdentifier ColumnName) : SqlExpression
     {
@@ -1344,7 +1344,7 @@ public sealed class SqlStatement
 }
 
 /// <summary>Immutable SQL SELECT tree that may be rendered directly or used as a derived table.</summary>
-public sealed class SqlSelectQuery
+public sealed partial class SqlSelectQuery
 {
     readonly SqlFromItem? from;
     readonly ImmutableArray<SqlSelectItem> selections;
@@ -1356,6 +1356,42 @@ public sealed class SqlSelectQuery
     readonly bool forUpdate;
     readonly int? limit;
     readonly int? offset;
+
+    /// <summary>Composes consecutive column-only result projections, retaining the final aliases and order.</summary>
+    /// <returns>The original query when no outer projection can be eliminated.</returns>
+    public SqlSelectQuery FoldResultProjections()
+    {
+        var result = this;
+        while (result.IsPlainSelect && result.joins.IsEmpty && result.predicates.IsEmpty
+            && result.from is SqlDerivedFromItem { Query: var input } source && input.IsPlainSelect)
+        {
+            // Never drop or duplicate computed expressions, including parameter slots and presence markers.
+            var columns = new Dictionary<SqlIdentifier, SqlExpression>(input.selections.Length);
+            foreach (var item in input.selections)
+            {
+                if (item.Expression is not SqlExpression.ColumnExpression { SourceAlias: not null }
+                    || !columns.TryAdd(item.Alias, item.Expression))
+                    return result;
+            }
+
+            var projected = ImmutableArray.CreateBuilder<SqlSelectItem>(result.selections.Length);
+            foreach (var item in result.selections)
+            {
+                if (item.Expression is not SqlExpression.ColumnExpression column
+                    || column.SourceAlias != source.Alias
+                    || !columns.TryGetValue(column.ColumnName, out var expression))
+                    return result;
+                projected.Add(new(expression, item.Alias));
+            }
+
+            result = new(input.from, projected.MoveToImmutable(), input.joins, input.predicates,
+                [], [], distinct: false, limit: null, offset: null, forUpdate: false);
+        }
+        return result;
+    }
+
+    bool IsPlainSelect => !distinct && !forUpdate && limit is null && offset is null
+        && groupings.IsEmpty && orderings.IsEmpty;
 
     internal void RequireScalarSubquery()
     {

@@ -1,0 +1,315 @@
+using Cohesive.Adapters.Postgres;
+using Npgsql;
+using System.Diagnostics.Tracing;
+using System.Text.Json;
+
+namespace Cohesive.Tests.Postgres;
+
+public sealed class PostgresSingletonProjectionTests
+{
+    public sealed record Parent(string Id, string Partition, string Note);
+    public sealed record Child(string Id, string Partition, string ParentId, int Quantity);
+    public sealed record Line(string Id, int Quantity);
+    public sealed record Detail(string Id, string? Note, IReadOnlyList<Line> Lines);
+    public sealed record SourceRow(string Id, string? Tenant, string ParentId, int Quantity);
+
+    sealed class Decisions : EventListener
+    {
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<string> Reasons = new();
+
+        protected override void OnEventSourceCreated(EventSource source)
+        {
+            if (source.Name == "Cohesive-Postgres-Projection")
+                EnableEvents(source, EventLevel.Informational);
+        }
+
+        protected override void OnEventWritten(EventWrittenEventArgs e)
+        {
+            if (e.EventName == "Declined") Reasons.Enqueue((string)e.Payload![0]!);
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Strict_readers_reject_canonical_fallback_without_changing_the_original_reader()
+    {
+        await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "strict_" + Guid.NewGuid().ToString("N");
+        // SQL NULL encodes an explicit null. Every source column is present.
+        var definition = ObjectEntityDefinition.For<SourceRow>(new("strict/row"));
+        var child = new DomainEntity<SourceRow>(new EntityDefinition(definition.Name,
+            [.. definition.Fields.Select(field => new FieldDefinition(field.Name, field.Type,
+                presence: FieldPresence.Required, nullability: field.Nullability))]));
+        var bindings = PostgresPersistenceBindings.Define(new("strict"), b =>
+            b.Entity(child, PostgresEntityRepositoryMapping.For(child).Table(schema, "children")
+                .Identity(c => c.Id, "id").Partition(c => c.ParentId, "parent_id")
+                .Column(c => c.Tenant, "tenant").Column(c => c.Quantity, "quantity").Build()));
+        var query = new QueryModelBuilder().WithInput<string>("id").SingleOrDefault<Detail>("details", (q, id, output) =>
+        {
+            var rows = q.Source(child).Where(c => c.ParentId == id.Value);
+            return output.From(rows).Key(rows, c => c.ParentId, d => d.Id)
+                .Field(d => d.Note, rows, c => c.Tenant)
+                .Collection(d => d.Lines, rows, c => c.Id, line => line.Id,
+                    fields => fields.Field(line => line.Quantity, rows, c => c.Quantity));
+        });
+        var store = bindings.Bind(source, "test");
+        var descriptions = new QueryModelBuilder().WithInput<string>("id").SingleOrDefault<EnrichedDetail>("notes", (q, id, output) =>
+        {
+            var rows = q.Source(child).Where(c => c.ParentId == id.Value);
+            return output.From(rows).Key(rows, c => c.ParentId, d => d.Id)
+                .Collection(d => d.Lines, rows, c => c.Id, line => line.Id,
+                    fields => fields.Field(line => line.Description, rows, c => c.Tenant));
+        });
+        var ordinary = store.QueryWithStreamingProjection(query, 10, long.MaxValue);
+        var strict = ordinary.RequireCompiledProjection();
+        var buffered = store.Query(query, 10, 256).RequireCompiledProjection();
+        var json = strict.PrepareWebJson();
+        await using var setup = source.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.children (id text, tenant text, parent_id text COLLATE "C", quantity integer NOT NULL, PRIMARY KEY (parent_id, id));
+            INSERT INTO {schema}.children VALUES ('item', 'local', 'ok', 3), (' ', 'local', 'blank', 4), ('valid', NULL, 'nullable', 5),
+                ('first', 'text', 'mixed', 6), ('second', NULL, 'mixed', 7);
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            Assert.Same(strict, strict.RequireCompiledProjection());
+            Assert.Null(await strict.ReadAsync("missing"));
+            Assert.Equal(3, Assert.Single((await buffered.ReadAsync("ok"))!.Lines).Quantity);
+            Assert.Equal(1, (await json("ok", default))!.Value.ChildCount);
+            var expected = new Detail("nullable", null, [new Line("valid", 5)]);
+            foreach (var reader in new[] { ordinary, buffered, strict })
+            {
+                var accepted = await reader.ReadAsync("nullable");
+                Assert.Null(accepted!.Note);
+                Assert.Equal(expected.Lines, accepted.Lines);
+            }
+            Assert.Equal(JsonSerializer.SerializeToUtf8Bytes(expected, JsonSerializerOptions.Web),
+                (await json("nullable", default))!.Value.Bytes.ToArray());
+            var mixed = store.QueryWithStreamingProjection(descriptions, 10, long.MaxValue).RequireCompiledProjection();
+            var lines = new EnrichedDetail("mixed", [new EnrichedLine("first", "text"), new EnrichedLine("second", null)]);
+            Assert.Equal(lines.Lines, (await mixed.ReadAsync("mixed"))!.Lines);
+            Assert.Equal(lines.Lines, (await store.Query(descriptions, 10, 256).RequireCompiledProjection().ReadAsync("mixed"))!.Lines);
+            foreach (var read in new[] { mixed.PrepareWebJson(), mixed.PrepareWebJson(factorParent: true) })
+                Assert.Equal(JsonSerializer.SerializeToUtf8Bytes(lines, JsonSerializerOptions.Web),
+                    (await read("mixed", default))!.Value.Bytes.ToArray());
+
+            var invalid = await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => buffered.ReadAsync("blank"));
+            Assert.Equal(PostgresProjectionRejection.InvalidChildIdentity, invalid.Reason);
+            await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => strict.ReadAsync("blank"));
+            await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => json("blank", default));
+            await using var connection = await source.OpenConnectionAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            Assert.Null((await strict.ReadAsync(transaction, "nullable"))!.Note);
+            await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => strict.ReadAsync(transaction, "blank"));
+            await transaction.RollbackAsync();
+            // A whitespace identity is outside compiled admission. Canonical assembly owns its semantics.
+            var canonical = await Assert.ThrowsAsync<InvalidOperationException>(() => ordinary.ReadAsync("blank"));
+            Assert.Contains("nonempty ordinal strings", canonical.Message);
+        }
+        finally
+        {
+            await using var cleanup = source.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Transaction_uses_singleton_sql_and_rejects_misplaced_headers()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var connection = await db.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        bool[] mask = [true, false];
+        const string rows = "VALUES ('parent'::text, 2), ('parent'::text, 1)";
+        var command = new PostgresNpgsqlCommand(rows, [],
+            [PostgresRelationQueryScalarType.Text, PostgresRelationQueryScalarType.Int32], long.MaxValue, 2);
+        var plan = new PostgresSingletonProjection(PostgresSingletonProjection.HeaderSql(rows, mask, 2), mask, 0, true, []);
+        var decoded = new List<(string, int)>();
+        await PostgresNpgsqlExecution.ProjectAsync(db, transaction, command,
+            row => decoded.Add(((string)row[0]!, (int)row[1]!)), default, singleton: plan);
+        Assert.Equal([("parent", 1), ("parent", 2)], decoded.OrderBy(row => row.Item2));
+        foreach (var invalid in new[] { "SELECT NULL::text, 1", rows })
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                PostgresNpgsqlExecution.ProjectAsync(db, transaction, command, _ => { }, default,
+                    singleton: plan with { Sql = invalid }).AsTask());
+            Assert.Contains("singleton parent header", error.Message);
+        }
+        await transaction.RollbackAsync();
+    }
+
+    [Theory]
+    [InlineData("key", true)]
+    [InlineData("schema", true)]
+    [InlineData("missingPartition", false)]
+    [InlineData("wrongColumn", false)]
+    [InlineData("disjunction", false)]
+    [InlineData("childNote", false)]
+    public void Requires_a_complete_key_and_direct_root_assignments(string variant, bool admitted)
+    {
+        var domain = new DomainModelBuilder();
+        var parents = domain.Entity<Parent>("singleton/parent");
+        var children = domain.Entity<Child>("singleton/child");
+        var reference = children.References(c => c.ParentId, parents);
+        var bindings = PostgresPersistenceBindings.Define(new("db"), b =>
+        {
+            if (variant == "schema") b.Schema();
+            b.Entity(parents, PostgresEntityRepositoryMapping.For(parents).Table("public", "parents")
+                .Identity(p => p.Id, "parent_id").Partition(p => p.Partition, "tenant").Column(p => p.Note, "note").Build());
+            b.Entity(children, PostgresEntityRepositoryMapping.For(children).Table("public", "children")
+                .Identity(c => c.Id, "child_id").Partition(c => c.Partition, "tenant")
+                .Column(c => c.ParentId, "parent_id").Column(c => c.Quantity, "quantity").Build());
+        });
+        var query = new QueryModelBuilder().WithInput<string>("id").SingleOrDefault<Detail>("details", (q, id, output) =>
+        {
+            var source = q.Source(parents);
+            var root = variant switch
+            {
+                "missingPartition" => source.Where(p => p.Id == id.Value),
+                "wrongColumn" => source.Where(p => p.Note == id.Value && p.Partition == "local"),
+                "disjunction" => source.Where(p => p.Id == id.Value || p.Partition == "local"),
+                _ => source.Where(p => p.Id == id.Value && p.Partition == "local")
+            };
+            var lines = root.TraverseInverse(reference);
+            var result = output.From(lines).Key(root, p => p.Id, d => d.Id);
+            result = variant == "childNote"
+                ? result.Field(d => d.Note, lines, c => c.Partition)
+                : result.Field(d => d.Note, root, p => p.Note);
+            return result.Collection(d => d.Lines, lines, c => c.Id, l => l.Id,
+                items => items.Field(l => l.Quantity, lines, c => c.Quantity));
+        });
+
+        var artifact = bindings.Prepare(query.CompilationRequest);
+        using var database = NpgsqlDataSource.Create("Host=localhost;Database=test");
+        var runtime = new PostgresNpgsqlRuntimeBinding(new("db"), database, "test");
+        var reader = new PostgresQueryRowsReader(artifact, runtime, 8, long.MaxValue);
+        var projection = reader.PrepareProjection(query, stream: true)!;
+        var body = query.CompilationRequest.DefinitionDocument.Definition.Body;
+        if (variant == "childNote")
+        {
+            Assert.False(projection.HasUnconditionalParent);
+            return;
+        }
+        var slots = projection.ParentSlots();
+        var identity = projection.ParentIdentity;
+        var plan = reader.PrepareSingleton(bindings, body, slots, identity, true);
+        var decode = reader.PrepareSingleton(bindings, body, slots, identity, false);
+        Assert.Equal(admitted, plan is not null);
+        Assert.Equal(admitted, decode is not null);
+        var inferred = reader.PrepareSingleton(bindings, body, slots, identity, false, inferPresence: true);
+        Assert.Equal(admitted, inferred is not null);
+        if (!admitted) return;
+        Assert.Null(decode!.Sql);
+        Assert.Contains("LIMIT 9", plan!.Sql);
+        Assert.DoesNotContain("GROUP BY", plan.Sql);
+        Assert.Equal(slots, Enumerable.Range(0, plan.ParentSlots.Length).Where(i => plan.ParentSlots[i]));
+        Assert.Null(reader.PrepareSingleton(bindings, body, slots, slots.Single(i => i != identity), true));
+        var bounded = new PostgresQueryRowsReader(artifact, runtime, 8, 1024);
+        using var events = new Decisions();
+        var store = bindings.Bind(database, "test");
+        _ = store.QueryWithStreamingProjection(query, 8, 1024).PrepareKeyedWebJson();
+        Assert.Contains("KeyedLookupUnavailable", events.Reasons);
+        Assert.Null(bounded.PrepareSingleton(bindings, body, slots, identity, true));
+        Assert.Null(bounded.PrepareSingleton(bindings, body, slots, identity, false, inferPresence: true));
+        if (variant == "key")
+        {
+            Assert.Empty(inferred!.PresenceSources);
+            Assert.Null(inferred.Sql);
+            return;
+        }
+
+        var witness = Assert.Single(inferred!.PresenceSources);
+        Assert.DoesNotContain(witness, slots);
+        var marker = Assert.Single(artifact.PresenceBindings);
+        Assert.Equal(marker.Binding, Assert.Single(artifact.ResultFields[witness].PresenceDependencies));
+        Assert.Contains("LIMIT 9", inferred.Sql);
+        var terminal = inferred.Sql!.Split(" FROM (", 2)[0];
+        Assert.DoesNotContain(marker.Alias, terminal);
+        Assert.Contains($"FROM ({artifact.Statement.Text}) AS bounded_result LIMIT 9", inferred.Sql);
+        var flat = reader.PrepareSingleton(bindings, body, slots, identity, false, inferPresence: true, flattenJoins: true)!;
+        Assert.Equal(2, flat.ParameterCount);
+        Assert.Equal(inferred.PresenceSources, flat.PresenceSources);
+        Assert.EndsWith(" LIMIT 9", flat.Sql);
+        Assert.DoesNotContain("FROM (", flat.Sql);
+        Assert.Contains("LEFT JOIN", flat.Sql);
+        Assert.Contains("COLLATE", flat.Sql);
+        Assert.Contains("$1", flat.Sql);
+        Assert.Contains("$2", flat.Sql);
+        Assert.DoesNotContain("$3", flat.Sql);
+        var combined = reader.PrepareSingleton(bindings, body, slots, identity, true, inferPresence: true)!;
+        Assert.True(combined.HasHeader);
+        Assert.EndsWith("ORDER BY r.n", combined.Sql);
+        Assert.Equal(inferred.PresenceSources, combined.PresenceSources);
+        var values = new object?[artifact.ResultFields.Length + 1];
+        values[witness] = "present";
+        inferred.RestorePresence(values);
+        Assert.Equal(true, values[^1]);
+        values[witness] = null;
+        inferred.RestorePresence(values);
+        Assert.Null(values[^1]);
+    }
+
+    public sealed record Item(string Id, string Partition, string? Description);
+    public sealed record EnrichedLine(string Id, string? Description);
+    public sealed record EnrichedDetail(string Id, IReadOnlyList<EnrichedLine> Lines);
+
+    [Fact]
+    public void Nullable_payload_cannot_replace_the_marker_for_a_second_join()
+    {
+        var domain = new DomainModelBuilder();
+        var parents = domain.Entity<Parent>("lookup/parent");
+        var children = domain.Entity<Child>("lookup/child");
+        // The CLR convention treats string? as optional. Declare an always
+        // present, nullable column explicitly for this compiler test.
+        var definition = ObjectEntityDefinition.For<Item>(new("lookup/item"));
+        var items = new DomainEntity<Item>(new EntityDefinition(definition.Name,
+            [.. definition.Fields.Select(field => new FieldDefinition(field.Name, field.Type,
+                presence: FieldPresence.Required, nullability: field.Nullability))]));
+        var owner = children.References(c => c.ParentId, parents);
+        var lookup = children.References(c => c.Id, items);
+        var bindings = PostgresPersistenceBindings.Define(new("db"), b =>
+        {
+            b.Schema();
+            b.Entity(parents, PostgresEntityRepositoryMapping.For(parents).Table("public", "parents")
+                .Identity(p => p.Id, "id").Partition(p => p.Partition, "tenant").Column(p => p.Note, "note").Build());
+            b.Entity(children, PostgresEntityRepositoryMapping.For(children).Table("public", "children")
+                .Identity(c => c.Id, "id").Partition(c => c.Partition, "tenant")
+                .Column(c => c.ParentId, "parent_id").Column(c => c.Quantity, "quantity").Build());
+            b.Entity(items, PostgresEntityRepositoryMapping.For(items).Table("public", "items")
+                .Identity(i => i.Id, "id").Partition(i => i.Partition, "tenant").Column(i => i.Description, "description").Build());
+        });
+        var query = new QueryModelBuilder().WithInput<string>("id").SingleOrDefault<EnrichedDetail>("enriched", (q, id, output) =>
+        {
+            var root = q.Source(parents).Where(p => p.Id == id.Value && p.Partition == "local");
+            var lines = root.TraverseInverse(owner);
+            var product = lines.Traverse(lookup);
+            return output.From(product).Key(root, p => p.Id, d => d.Id)
+                .Collection(d => d.Lines, lines, c => c.Id, l => l.Id,
+                    fields => fields.Field(l => l.Description, product, item => item.Description));
+        });
+        var artifact = bindings.Prepare(query.CompilationRequest);
+        var body = query.CompilationRequest.DefinitionDocument.Definition.Body;
+        Assert.Equal(2, artifact.PresenceBindings.Length);
+        var rootSlot = Assert.Single(artifact.ResultFields.Select((f, i) => (f, i)),
+            pair => pair.f.PresenceDependencies.IsEmpty).i;
+        var plan = PostgresSingletonProjection.Prepare(bindings, body, artifact, 8, [rootSlot], rootSlot, false, true);
+        Assert.NotNull(plan);
+        Assert.Empty(plan.PresenceSources);
+        Assert.Null(plan.Sql);
+    }
+
+    [Fact]
+    public void Independent_outer_joins_restore_their_own_markers_in_native_order()
+    {
+        var plan = new PostgresSingletonProjection(null, [true, false, false, false, false], 0, false, [2, 1]);
+        object?[] values = ["parent", "child", null, null, null];
+        plan.RestorePresence(values);
+        Assert.Null(values[3]);
+        Assert.Equal(true, values[4]);
+        values[1] = null;
+        values[2] = 0;
+        plan.RestorePresence(values);
+        Assert.Equal(true, values[3]);
+        Assert.Null(values[4]);
+    }
+}
