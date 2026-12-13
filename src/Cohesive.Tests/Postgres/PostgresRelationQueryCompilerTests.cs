@@ -53,7 +53,7 @@ public sealed class PostgresRelationQueryCompilerTests
             var id = artifact.ResultFields.Single(field => field.Field.Path.ToString() == "id").Field.Path;
             Assert.True(rows[0].TryGetField(id, out var first));
             Assert.Equal("a", first.String);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => new PostgresQueryRowsReader(artifact, runtime, 1, 1024).ReadAsync(parameters));
+            await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() => new PostgresQueryRowsReader(artifact, runtime, 1, 1024).ReadAsync(parameters));
             await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => new PostgresQueryRowsReader(artifact, runtime, 2, 1).ReadAsync(parameters));
             using var cancelled = new CancellationTokenSource();
             cancelled.Cancel();
@@ -102,7 +102,7 @@ public sealed class PostgresRelationQueryCompilerTests
         var parameter = Assert.Single(artifact.Parameters);
         var parameters = new Dictionary<QueryParameterId, ObservationValue> { [parameter.Parameter] = ObservationValue.FromString("ready") };
         if (overflow)
-            await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(parameters));
+            await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() => reader.ReadAsync(parameters));
         else
         {
             var row = Assert.Single(await reader.ReadAsync(parameters));

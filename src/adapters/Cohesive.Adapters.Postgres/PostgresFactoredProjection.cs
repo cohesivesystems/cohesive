@@ -58,7 +58,7 @@ internal sealed class PostgresFactoredProjection
                     _ => throw new NotSupportedException()
                 };
             var count = columns[children[0]].Length;
-            if (count > remaining) throw new InvalidOperationException("Native query exceeded its complete-result row bound.");
+            if (count > remaining) throw new PostgresNpgsqlResultRowLimitExceededException(command.MaximumRows!.Value);
             remaining -= count;
             if (count is < 1 or > Chunk || children.Any(i => columns[i].Length != count))
                 throw new InvalidOperationException("Invalid factored column lengths.");

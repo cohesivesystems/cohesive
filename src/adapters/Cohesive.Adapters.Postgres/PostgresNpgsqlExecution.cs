@@ -219,7 +219,7 @@ internal static class PostgresNpgsqlExecution
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             if (sourceCommand.MaximumRows is { } maximumRows && count == maximumRows)
-                throw new InvalidOperationException("Native query exceeded its complete-result row bound.");
+                throw new PostgresNpgsqlResultRowLimitExceededException(maximumRows);
             await consume(reader, budget, cancellationToken).ConfigureAwait(false);
             count++;
         }
@@ -269,7 +269,18 @@ internal static class PostgresNpgsqlExecution
         or PostgresRelationQueryScalarType.TimestampWithTimeZone;
 }
 
-internal sealed class PostgresNpgsqlResultByteLimitExceededException : InvalidOperationException
+/// <summary>The complete PostgreSQL result would exceed the configured row bound.</summary>
+public sealed class PostgresNpgsqlResultRowLimitExceededException : InvalidOperationException
+{
+    internal PostgresNpgsqlResultRowLimitExceededException(int maximumRows)
+        : base("Native query exceeded its complete-result row bound.") => MaximumRows = maximumRows;
+
+    /// <summary>The largest permitted number of rows in the complete result.</summary>
+    public int MaximumRows { get; }
+}
+
+/// <summary>The complete PostgreSQL result would exceed the decoded byte budget.</summary>
+public sealed class PostgresNpgsqlResultByteLimitExceededException : InvalidOperationException
 {
     internal PostgresNpgsqlResultByteLimitExceededException(long maximumBytes)
         : base($"The PostgreSQL provider result exceeds its physical {maximumBytes.ToString(CultureInfo.InvariantCulture)}-byte retention bound.")
@@ -277,7 +288,8 @@ internal sealed class PostgresNpgsqlResultByteLimitExceededException : InvalidOp
         MaximumBytes = maximumBytes;
     }
 
-    internal long MaximumBytes { get; }
+    /// <summary>The configured byte budget for the complete result.</summary>
+    public long MaximumBytes { get; }
 }
 
 internal sealed class PostgresNpgsqlResultBudget

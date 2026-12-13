@@ -163,6 +163,39 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
         this.rows = rows;
         projection = rows.PrepareProjection(query, stream);
     }
+
+    readonly bool requireCompiled;
+
+    PostgresQueryReader(PostgresQueryReader<TInput, TResult> source)
+    {
+        registration = source.registration;
+        Definition = source.Definition;
+        Artifact = source.Artifact;
+        rows = source.rows;
+        projection = source.projection;
+        requireCompiled = true;
+    }
+
+    /// <summary>Return a reader that never delegates rejected results to canonical assembly.</summary>
+    /// <remarks>The original reader and its delegates remain unchanged. The requirement applies
+    /// to ordinary reads, transactions and JSON delegates prepared from the returned reader.
+    /// It does not require a particular SQL or decoding optimization.</remarks>
+    /// <returns>A reader sharing this reader's prepared plan and result budgets.</returns>
+    /// <exception cref="NotSupportedException">No compiled nested projection was prepared.</exception>
+    /// <exception cref="PostgresProjectionRejectedException">A subsequent read requires canonical assembly.</exception>
+    public PostgresQueryReader<TInput, TResult> RequireCompiledProjection()
+    {
+        if (projection is null) throw new NotSupportedException("This query has no compiled nested projection.");
+        return requireCompiled ? this : new(this);
+    }
+
+    // All DTO and Web JSON paths share the same policy at the sole canonical handoff.
+    internal TResult AssembleFallback(PostgresNpgsqlCommandResult raw)
+    {
+        if (requireCompiled) throw new PostgresProjectionRejectedException();
+        return Definition.AssembleResult(rows.Observe(raw));
+    }
+
     /// <summary>Prepared artifact, retained for inspection and provenance.</summary>
     public PostgresRelationQueryCompiledArtifact Artifact { get; }
     /// <summary>Execute the same bounded typed query inside the registration's current local transaction.</summary>
@@ -177,7 +210,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     public async Task<TResult> ReadAsync(NpgsqlTransaction transaction, TInput input, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(transaction);
-        return await rows.ReadTypedAsync(Definition, projection, input, transaction, cancellationToken).ConfigureAwait(false);
+        return await rows.ReadTypedAsync(this, projection, input, transaction, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Prepares a Web-default JSON reader that skips constructing child DTOs.</summary>
@@ -197,7 +230,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
         var factor = factorParent && projection is not null ? rows.PrepareFactoring(projection.ParentSlots()) : null;
         var writer = projection?.PrepareJson(factor is not null) ?? throw new NotSupportedException(
             "Web JSON requires a streaming single-parent projection with one collection of up to seven scalar fields.");
-        return (input, token) => rows.ReadJsonAsync(Definition, writer, input, token, factor);
+        return (input, token) => rows.ReadJsonAsync(this, writer, input, token, factor);
     }
 
     /// <summary>Stream the parent once when the query fixes its entire mapped primary key.</summary>
@@ -230,7 +263,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
             projection.ParentSlots(), projection.ParentIdentity, omitRepeatedFields, inferPresence, flattenJoins);
         if (singleton is null) return PrepareWebJson();
         var writer = projection.PrepareJson(singleton: singleton) ?? throw new NotSupportedException("Unsupported Web JSON projection.");
-        return (input, token) => rows.ReadJsonAsync(Definition, writer, input, token, null, singleton);
+        return (input, token) => rows.ReadJsonAsync(this, writer, input, token, null, singleton);
     }
 
     /// <summary>Executes the bounded native query and materializes its declared result.</summary>
@@ -239,7 +272,14 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// <returns>The query's typed result, including its declared empty-result policy.</returns>
     /// <remarks>No compilation or retry occurs here. Provider, validation and result-projection failures propagate.</remarks>
     public Task<TResult> ReadAsync(TInput input, CancellationToken cancellationToken = default) =>
-        rows.ReadTypedAsync(Definition, projection, input, null, cancellationToken);
+        rows.ReadTypedAsync(this, projection, input, null, cancellationToken);
+}
+
+/// <summary>A strict reader could not admit a complete result through its compiled projection.</summary>
+public sealed class PostgresProjectionRejectedException : InvalidOperationException
+{
+    internal PostgresProjectionRejectedException()
+        : base("The compiled PostgreSQL projection rejected the result and canonical fallback is disabled.") { }
 }
 
 /// <summary>Registration failed to prepare a query, retaining exact compiler diagnostics.</summary>

@@ -209,6 +209,19 @@ absence markers and rejected rows. HTTP response size limits remain application 
 When the declared query result already matches the response contract, returning it directly
 also avoids a second sort and DTO copy.
 
+### Require compiled assembly
+
+Call `var strict = reader.RequireCompiledProjection();` to exclude canonical assembly.
+This fails immediately with `NotSupportedException` if no compiled nested projection exists.
+If a later row cannot be admitted, the read throws `PostgresProjectionRejectedException`
+before calling the canonical assembler. This also applies to transaction reads and Web JSON
+delegates prepared from `strict`. The original reader keeps its fallback behavior. This
+option leaves SQL placement, keyed decoding and other optimizations independent.
+
+Row and byte overruns throw `PostgresNpgsqlResultRowLimitExceededException` and
+`PostgresNpgsqlResultByteLimitExceededException` respectively. Both extend
+`InvalidOperationException` and expose the configured bound.
+
 ### Prepare an optional Web JSON projection
 
 When the HTTP body is exactly the query DTO under `JsonSerializerOptions.Web`, prepare a
