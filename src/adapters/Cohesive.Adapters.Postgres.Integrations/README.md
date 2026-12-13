@@ -25,3 +25,26 @@ var intent = await exports.ReadAsync(jobId, ct);
 - Use a provider that deduplicates concurrent submissions and retains dispositions for the entire retry horizon. Set a finite client timeout and size the lease for normal latency. Network failures, unexpected HTTP statuses and invalid JSON leave work pending. The worker logs and retries them after lease expiry. Throw `JsonException` for unknown responses. Other projection errors propagate. Monitor pending age and intervene on persistent failures.
 - Keep scopes, provider account, wire settings and projection semantics stable. A scope pins the request revision, fingerprint and CLR type names. Drain pending work and migrate retained identities before changing semantics. A new scope creates independent keys. Store immutable, round-trippable records with deterministic default JSON serialization. Treat stored inputs and outputs as sensitive. Rows remain until explicitly retired by the operator.
 - Admission commits independently and rejects ambient transactions. Check stable prerequisites in the application. Use a transactional outbox when a mutable business update and an external intent must commit together. This adapter handles one keyed interaction per intent.
+
+## Deliver from an existing entity
+
+Use `DeliverFrom` when the business transaction already persists the work, input and provider keys on a mapped entity. For example, a studio admits a render and may request publication. The job's render receipt becomes the input to publication.
+
+```csharp
+services.AddHostedService(_ => storage.DeliverFrom(jobs, "studio-a", logger, routes =>
+{
+    routes.Request(exports.Render.BindIdempotentJson(client, "render", "renders"),
+        key: j => j.RenderKey, input: j => new(j.Id), record: recordRender,
+        receipt: j => j.Rendered, reference: r => r.Reference);
+    routes.Request(exports.Publish.BindIdempotentJson(client, "publish", "publications"),
+        key: j => j.PublishKey, input: j => new(j.Rendered), record: recordPublication,
+        receipt: j => j.Published, reference: r => r.Reference,
+        enabled: j => j.Publish, prerequisite: j => j.Rendered);
+}));
+```
+
+- Store non-null text keys and receipts, using the empty string for a missing receipt. Keep a separate unmapped `next_attempt timestamptz NOT NULL DEFAULT now()` on the same table. Choose another column with `PostgresDeliveryOptions.DueColumn`. No extra intent table or admission call is needed.
+- Selectors name direct mapped fields. The first eligible request in declaration order wins for each due row. Eligibility requires an empty receipt and, when configured, a true flag and a nonempty prerequisite. Keep input and reference projections pure. Supply a trusted worker identity through `context` when required.
+- Each pass claims up to `Parallelism` rows (default 32) in the specified partition, skipping locked rows. The claim advances only the due time. It commits before HTTP. Choose `RetryAfter` to cover lookup, submission and receipt recording. A second step can run when the row is due again. `RunOnceAsync` counts claims, including deferred attempts.
+- Lookup precedes submission. Network errors, timeouts and invalid responses leave work pending. A replacement reuses the stored key. The worker checks the claim's row version under lock before applying the transition. A superseded reply is ignored. Failure to retain the exact key and receipt rolls the transition back and raises an error.
+- The application must keep each request's key, input, provider and meaning stable across retries and upgrades. Retain pending rows. The provider must deduplicate concurrent attempts and retain results throughout recovery. These guarantees allow repeated delivery attempts. They do not make HTTP atomic with PostgreSQL.
