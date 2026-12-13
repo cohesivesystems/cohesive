@@ -50,6 +50,39 @@ public sealed class PostgresNestedProjectionTests
     }
 
     [Fact]
+    public void Json_order_preserves_ordinal_keys_and_falls_back_on_ambiguous_prefixes()
+    {
+        var plan = Prepare(Query(), Names, stream: true)!.PrepareJson()!;
+        var random = new Random(635);
+        foreach (var size in new[] { 31, 32, 512 })
+        {
+            var keys = Enumerable.Range(0, size).Select(i => $"group-{i:D4}").ToArray();
+            random.Shuffle(keys);
+            Check(keys);
+            Check([.. keys, "a", "a\0", "abcdef-two", "abcdef-one"]);
+            Check([.. keys, "\uE000", "\U00010000"]);
+            Check([.. keys, keys[0]]);
+            var conflict = plan.Begin();
+            foreach (var code in keys) conflict.Add([1, code, "parent", "open", true, true]);
+            conflict.Add([2, keys[0], "parent", "open", true, true]);
+            Assert.False(conflict.TryFinish(default, out _));
+            Assert.Equal(PostgresProjectionRejection.ConflictingChild, conflict.Rejection);
+        }
+
+        void Check(string[] keys)
+        {
+            var stream = plan.Begin();
+            foreach (var code in keys) stream.Add([code.Length, code, "parent", "open", true, true]);
+            var lines = keys.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)
+                .Select(code => new Item(code, code.Length)).ToArray();
+            var expected = new Detail("parent", State.Open, lines);
+            Assert.True(stream.TryFinish(default, out var result));
+            Assert.Equal(lines.Length, result!.Value.ChildCount);
+            Assert.Equal(JsonSerializer.SerializeToUtf8Bytes(expected, JsonSerializerOptions.Web), result.Value.Bytes.ToArray());
+        }
+    }
+
+    [Fact]
     public void Compiled_projection_matches_portable_assembly_for_empty_shuffled_and_repeated_children()
     {
         var query = Query();

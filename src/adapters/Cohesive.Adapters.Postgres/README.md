@@ -255,7 +255,13 @@ and application-specific serializer options are outside this contract.
 The first row uses normal provider decoding. On fully buffered rows with a repeated text
 parent and present child fields, typed getters can supply the sort tuple directly. Other
 rows use the checked scratch decoder, including all rows with a finite byte budget. The
-writer preserves ordinal ordering, duplicate checks and canonical fallback. A reader can reuse one cleared
+writer preserves ordinal ordering, duplicate checks and canonical fallback. For 32
+through 65,536 children it can sort pooled 64-bit entries instead of moving tuples.
+Each entry stores the original position and up to six one-byte code units after the
+common key prefix. If a selected code unit exceeds 255 or two prefixes tie, the
+writer uses the full ordinal comparison and duplicate checks. Distinct prefixes
+prove uniqueness, so the writer can emit tuples in index order without compacting
+the list. The pooled span is cleared on return. A reader can reuse one cleared
 sort list of at most 4,096 entries.
 Each output buffer belongs to its invocation. Measure this path on the target workload
 before enabling it. It trades additional preparation for potential allocation savings.

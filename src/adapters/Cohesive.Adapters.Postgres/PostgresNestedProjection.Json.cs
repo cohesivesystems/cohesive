@@ -192,10 +192,12 @@ internal sealed partial class PostgresNestedProjection<TResult>
         var buffered = factored ? null : PrepareBuffered(key, singleton);
         var append = factored ? PrepareColumns(key) : null;
         List<T>? spare = null;
-        return new(() => new Items<T, PostgresWebJson?>(this, child, key, Finish, restore,
-            Interlocked.Exchange(ref spare, null), buffered, append), Fallback);
+        Func<Row, List<T>, PostgresWebJson?> ordinary = (row, items) => Finish(row, items, default);
+        OrderedWriter<T, PostgresWebJson?> ordered = Finish;
+        return new(() => new Items<T, PostgresWebJson?>(this, child, key, ordinary, restore,
+            Interlocked.Exchange(ref spare, null), buffered, append, ordered), Fallback);
 
-        PostgresWebJson? Finish(Row row, List<T> items)
+        PostgresWebJson? Finish(Row row, List<T> items, ReadOnlySpan<ulong> order)
         {
             var parent = construct(row, [], 0);
             var bytes = new ArrayBufferWriter<byte>(256 + Math.Min(items.Count, 4096) * 96);
@@ -210,8 +212,9 @@ internal sealed partial class PostgresNestedProjection<TResult>
                     continue;
                 }
                 writer.WriteStartArray();
-                foreach (var item in items)
+                for (var i = 0; i < items.Count; i++)
                 {
+                    var item = items[order.IsEmpty ? i : (int)(order[i] & 0xffff)];
                     writer.WriteStartObject();
                     write(writer, item);
                     writer.WriteEndObject();
