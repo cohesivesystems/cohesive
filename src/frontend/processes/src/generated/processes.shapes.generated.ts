@@ -734,6 +734,7 @@ export interface ProcessRequestOutcomeBranch {
   id: ExecutionNodeId;
   outcome: RequestTerminalOutcomeId;
   continuation: ProcessContinuation;
+  onCancellation?: ProcessContinuation | null;
 }
 
 export interface DomainEventContractReference {

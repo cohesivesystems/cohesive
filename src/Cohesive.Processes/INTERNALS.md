@@ -213,6 +213,21 @@ return `ProcessCancellationAcknowledgement` for the cancelled attempt. Mutable a
 reacquired inside the child through ordinary canonical operations. Nested declarations and protocols for a
 different root input type are rejected at the source site.
 
+For a sequential scope whose effects have typed corrections, use
+[`CompensateOnCancellation`](README.md#cancel-a-shipment-with-confirmed-receipts).
+Each request outcome declares a normal continuation and an optional `onCancellation`
+continuation. The compiler requires complete coverage and the `receiptCancellation`
+interpreter guarantee. Existing definitions omit this member.
+
+Acceptance retains the causal command, active request and attempt in the continuation.
+During `Compensating`, only the outstanding emission can make progress. A reply selects
+one edge after normal contract validation. A late success binds its own receipt before
+undoing the current request. A refusal skips that correction. Both paths share the
+remaining reversals for earlier confirmed effects. For N consecutive paired effects,
+cancellation adds N late-receipt corrections and N − 1 shared corrections. Returning
+through that path closes control as `Cancelled`. Failure closes it as `CancellationFailed`.
+No additional scheduler or persisted stack is involved.
+
 Typed Request protocols can also project heterogeneous terminal outcomes into an ordinary closed C# family:
 
 ```csharp

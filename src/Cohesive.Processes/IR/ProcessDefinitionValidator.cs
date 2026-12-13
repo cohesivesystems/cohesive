@@ -334,6 +334,13 @@ public static class ProcessDefinitionValidator
                     cancellationFinalizers.Add(new(node, location));
             }
 
+            if (nodes.Values.Any(info => info.Node is RequestProcessNode request &&
+                    !request.Outcomes.IsDefaultOrEmpty && request.Outcomes.Any(branch => branch?.OnCancellation != null)) &&
+                nodes.Values.Any(info => info.Node is ForkProcessNode or ForEachPartitionProcessNode or InvokeProcessProcessNode))
+                Error(ProcessDefinitionDiagnosticCodes.CancellationFinalizerInvalid,
+                    "Receipt cancellation currently requires a single sequential Process without child invocations.",
+                    "/nodes");
+
             if (cancellationFinalizers.Count > 1)
             {
                 foreach (var finalizer in cancellationFinalizers.Skip(1))
@@ -967,6 +974,13 @@ public static class ProcessDefinitionValidator
                 return;
             }
 
+            var compensating = request.Outcomes.Any(branch => branch?.OnCancellation != null);
+            if (compensating && (owner is not RequestProcessNode || cancellationFinalizers.Count != 0 ||
+                definition.AtomicIsolation != null || definition.RecoveryPolicy != ProcessRecoveryPolicy.ContinueAttempt ||
+                request.Outcomes.Any(branch => branch?.OnCancellation == null)))
+                Error(ProcessDefinitionDiagnosticCodes.CancellationFinalizerInvalid,
+                    "Receipt cancellation requires a continuing, non-atomic ordinary Request with cancellation routes for every outcome and no child finalizer.",
+                    location, subject: owner.Id.Value);
             Dictionary<RequestTerminalOutcomeId, string> outcomes = [];
             HashSet<RequestTerminalOutcomeId> observed = [];
             for (var index = 0; index < request.Outcomes.Length; index++)
@@ -1017,6 +1031,18 @@ public static class ProcessDefinitionValidator
                     Child(branchLocation, "continuation"),
                     owner.Id,
                     expected);
+                if (branch.OnCancellation is { } recovery)
+                {
+                    var path = Child(branchLocation, "onCancellation");
+                    RegisterContinuation(recovery, path, owner.Id, expected);
+                    if (recovery.Edge is { } edge && nodes.TryGetValue(edge.Target, out var target)
+                        && target.Node is not (ReturnProcessNode or FailProcessNode)
+                        && !(target.Node is RequestProcessNode next && !next.Outcomes.IsDefaultOrEmpty
+                            && next.Outcomes.All(b => b?.OnCancellation != null)))
+                        Error(ProcessDefinitionDiagnosticCodes.CancellationFinalizerInvalid,
+                            "A cancellation route must end or continue with a cancellation-aware Request.",
+                            path, subject: owner.Id.Value);
+                }
             }
 
             if (contract is null)

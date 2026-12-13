@@ -693,6 +693,7 @@ public sealed class InMemoryProcessDurableStore : IProcessDurableStore, IProcess
 
         var operation = checkpoint.DurableOperations.FirstOrDefault(candidate =>
             candidate.OperationId == operationId);
+        if (checkpoint.IsCompensationRequest(operationId)) return true;
         if (operation?.Request.ChildTarget is not { } target)
         {
             return false;

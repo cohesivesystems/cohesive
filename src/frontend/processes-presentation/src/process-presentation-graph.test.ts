@@ -155,6 +155,32 @@ describe('canonical Process presentation projection', () => {
     }))
   })
 
+  it('shows the cancellation path separately from the normal receipt path', () => {
+    const document = createDocument([
+      {
+        $node: 'request',
+        id: 'reserve',
+        contract: { definition: requestContractReference },
+        payload: expression,
+        outcomes: [{
+          id: 'receipt',
+          outcome: 'accepted',
+          continuation: { edge: { id: 'next', target: 'book' } },
+          onCancellation: { edge: { id: 'undo', target: 'release' } },
+        }],
+      },
+      { $node: 'return', id: 'book', result: expression },
+      { $node: 'return', id: 'release', result: expression },
+    ], 'reserve')
+    const result = projectCanonicalProcessDocument(document)
+    expect(result.diagnostics).toEqual([])
+    expect(result.graph?.edges).toContainEqual(expect.objectContaining({
+      canonicalEdgeId: 'undo',
+      role: 'on cancellation',
+      target: processPresentationElementId('process-node', 'release'),
+    }))
+  })
+
   it('keeps unknown future constructs visible and diagnoses them', () => {
     const document = createDocument([
       { $node: 'futureNode', id: 'future' },

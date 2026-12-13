@@ -1955,6 +1955,7 @@ public sealed partial class ProcessDurableRuntime
         && origin.Continuation.ProcessAttemptId == checkpoint.Control.CurrentAttempt.AttemptId
         && checkpoint.Continuation.Terminal.Kind == ExecutionTerminalOutcomeKind.None
         && (checkpoint.Control.Mode == ProcessControlMode.Running
+            || checkpoint.IsCompensationRequest(operation.OperationId)
             || IsActiveCancellationFinalizer(checkpoint, operation)
             || IsCancellationRequestedChild(checkpoint, operation))
         && checkpoint.Control.CurrentAttempt.Disposition == ProcessControlAttemptDisposition.Current;

@@ -92,6 +92,9 @@ public static class ProcessInterpreterGuarantees
     /// <summary>Preserve durable Request dispatch, recovery, arbitration, reconciliation, and terminal obligations.</summary>
     public static ProcessInterpreterRequirementKey DurableRequestRecovery { get; } = Guarantee("durableRequestRecovery");
 
+    /// <summary>Settle a pending receipt and follow its declared cancellation continuation before closing control.</summary>
+    public static ProcessInterpreterRequirementKey ReceiptCancellation { get; } = Guarantee("receiptCancellation");
+
     /// <summary>Preserve external-effect identity and require idempotency or authored reconciliation when delivery repeats.</summary>
     public static ProcessInterpreterRequirementKey ExternalEffectDelivery { get; } = Guarantee("externalEffectDelivery");
 
@@ -138,6 +141,7 @@ public static class ProcessInterpreterGuarantees
         InputAdmissionAndDisposition,
         LifecycleControl,
         DurableRequestRecovery,
+        ReceiptCancellation,
         ExternalEffectDelivery,
         ForkJoinChildLineage,
         BoundedWorkAndRecurrence,
@@ -380,6 +384,9 @@ public static class ProcessInterpreterRequirementCollector
                 or InvokeProcessProcessNode
                 or ForEachPartitionProcessNode
                 or CancellationFinalizerProcessNode));
+
+        AddWhen(ProcessInterpreterGuarantees.ReceiptCancellation,
+            plan.Definition.Nodes.Where(node => plan.HasCancellationRoute(node.Id)));
 
         var externalNodes = plan.EffectSummary.Effects
             .Where(static effect => effect.Kind == ProcessEffectKind.ExternalInteraction)

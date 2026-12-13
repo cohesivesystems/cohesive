@@ -386,7 +386,7 @@ public sealed partial class ProcessDurableRuntime
 
             var checkpoint = snapshot.Checkpoint;
             var controlExecutor = ControlExecutor(plan);
-            var cancellationPolicy = CancellationPolicy(plan);
+            var cancellationPolicy = plan.CancellationPolicy;
             var begun = controlExecutor.BeginActivation(
                 checkpoint.Control,
                 new(
@@ -582,7 +582,7 @@ public sealed partial class ProcessDurableRuntime
             }
 
             var controller = ControlExecutor(plan);
-            var cancellationPolicy = CancellationPolicy(plan);
+            var cancellationPolicy = plan.CancellationPolicy;
             var decisionObservedAtUtc = context.UtcNow;
             var preview = controller.Apply(
                 loaded.Checkpoint.Control,
@@ -781,7 +781,7 @@ public sealed partial class ProcessDurableRuntime
             }
 
             var controller = ControlExecutor(plan);
-            var cancellationPolicy = CancellationPolicy(plan);
+            var cancellationPolicy = plan.CancellationPolicy;
             var decisionObservedAtUtc = context.UtcNow;
             var preview = controller.Apply(
                 loaded.Checkpoint.Control,
@@ -1609,11 +1609,6 @@ public sealed partial class ProcessDurableRuntime
         ?? (decision.Evidence.Trace.IsEmpty
             ? plan.Definition.Entry
             : decision.Evidence.Trace[^1].Node);
-
-    static ProcessCancellationCompletionPolicy CancellationPolicy(CompiledProcessPlan plan) =>
-        plan.Definition.Nodes.Any(static node => node is CancellationFinalizerProcessNode)
-            ? ProcessCancellationCompletionPolicy.AuthoredFinalization
-            : ProcessCancellationCompletionPolicy.Immediate;
 
     static ProcessControlState CompleteCancellationIfTerminal(
         ProcessControlReferenceExecutor controller,

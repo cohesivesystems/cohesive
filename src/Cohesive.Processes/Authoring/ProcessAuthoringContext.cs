@@ -402,6 +402,8 @@ internal sealed class ProcessAuthoringContext
             var outcomePath = path.Add(Index(index));
             var source = AddConstruct(entries, outcome, outcomePath, fallback);
             AddContinuation(entries, outcome.Continuation, outcomePath.Add("continuation"), source);
+            if (outcome.OnCancellation is { } recovery)
+                AddContinuation(entries, recovery, outcomePath.Add("onCancellation"), source);
         }
     }
 

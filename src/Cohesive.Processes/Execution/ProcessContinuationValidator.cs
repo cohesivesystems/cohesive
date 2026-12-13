@@ -2470,6 +2470,29 @@ public static class ProcessContinuationValidator
                 return;
             }
 
+            if (plan.HasReceiptCancellation)
+            {
+                bool valid = finalization.Phase switch
+                {
+                    ProcessCancellationFinalizationPhase.Compensating =>
+                        state.Terminal.Kind == ExecutionTerminalOutcomeKind.None &&
+                        state.OutstandingRequests.Length == 1 &&
+                        state.OutstandingRequests[0] is { } work && plan.HasCancellationRoute(work.Node) &&
+                        state.Tokens.Count(token => token != null && !IsTerminal(token.Disposition)) == 1,
+                    ProcessCancellationFinalizationPhase.Acknowledged =>
+                        state.Terminal.Kind == ExecutionTerminalOutcomeKind.Cancelled && state.OutstandingRequests.IsEmpty,
+                    ProcessCancellationFinalizationPhase.Failed =>
+                        state.Terminal.Kind == ExecutionTerminalOutcomeKind.Failed && state.OutstandingRequests.IsEmpty,
+                    _ => false
+                };
+                if (!valid || finalization.Intent?.CommandId is null ||
+                    finalization.Intent.AttemptId != state.Continuation.ProcessAttemptId ||
+                    finalization.RequestedAtUtc == default || finalization.RequestedAtUtc.Offset != TimeSpan.Zero)
+                    Error(ProcessContinuationDiagnosticCodes.CancellationFinalizationInvalid,
+                        "Receipt cancellation needs the exact attempt, causal command and scoped wait or terminal evidence.",
+                        "/cancellationFinalization");
+                return;
+            }
             if (declaration is null
                 || finalization.Intent is null
                 || finalization.Intent.CommandId is null
@@ -2625,6 +2648,8 @@ public static class ProcessContinuationValidator
                         foreach (var outcome in request.Outcomes)
                         {
                             Add(contracts, outcome.Continuation.Output);
+                            if (outcome.OnCancellation != null)
+                                Add(contracts, outcome.OnCancellation.Output);
                         }
                         break;
                     case InvokeProcessProcessNode child:

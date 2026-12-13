@@ -378,7 +378,10 @@ public enum ProcessCancellationFinalizationPhase
     Acknowledged = 3,
 
     /// <summary>The finalizer failed, was cancelled or terminated, or returned invalid acknowledgement evidence.</summary>
-    Failed = 4
+    Failed = 4,
+
+    /// <summary>Settle an emitted scoped Request and follow only its receipt cancellation routes.</summary>
+    Compensating = 5
 }
 
 /// <summary>Portable retained state of one authored cancellation-finalization occurrence.</summary>

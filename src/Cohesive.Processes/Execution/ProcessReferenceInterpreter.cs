@@ -419,10 +419,14 @@ public static partial class ProcessReferenceInterpreter
             }
 
             AdmitInputs();
-            if (cancellationFinalization is not null)
+            if (cancellationFinalization is { Phase: ProcessCancellationFinalizationPhase.Compensating } pending)
             {
-                return ContinueCancellationFinalization();
+                if (activation.Cancellation is { } repeated && repeated != pending.Intent)
+                    return Rejected(Diagnostic(ProcessExecutionDiagnosticCodes.ActivationInvalid,
+                        "Cancellation conflicts with the retained compensation command.", node: null));
             }
+            else if (cancellationFinalization is not null && !plan.HasReceiptCancellation)
+                return ContinueCancellationFinalization();
             if (!activation.ChildCancellationClosures.IsEmpty)
             {
                 return Rejected(Diagnostic(
@@ -430,9 +434,26 @@ public static partial class ProcessReferenceInterpreter
                     "Child cancellation-closure evidence requires an active authored cancellation-finalization occurrence.",
                     node: null));
             }
-            if (activation.Cancellation is not null)
+            if (activation.Cancellation is { } intent && cancellationFinalization is null)
             {
-                return ApplyCancellation();
+                if (!plan.HasReceiptCancellation) return ApplyCancellation();
+                if (intent.CommandId is null)
+                    return Rejected(Diagnostic(ProcessExecutionDiagnosticCodes.ActivationInvalid,
+                        "Receipt cancellation requires the causal command identity.", node: null));
+                if (requests.Count != 1 || !plan.HasCancellationRoute(requests[0].Node))
+                {
+                    // Outside the authored scope, retain normal immediate cancellation semantics.
+                    cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Acknowledged,
+                        activation.ObservedAtUtc);
+                    return ApplyCancellation();
+                }
+
+                // A durable emission is already an obligation. Keep its exact wait, even when the
+                // cancellation and terminal reply arrive in the same activation.
+                cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Compensating,
+                    activation.ObservedAtUtc);
+                AddTrace(ProcessTraceEventKind.CancellationApplied, GetToken(requests[0].Token),
+                    requests[0].Node, detail: "settle-scoped-request");
             }
 
             if (terminal.Kind != ExecutionTerminalOutcomeKind.None)
@@ -533,6 +554,17 @@ public static partial class ProcessReferenceInterpreter
                 }
             }
             return null;
+        }
+
+        void ResolveReceiptCancellation(ProcessCancellationFinalizationState pending,
+            ProcessTokenState token, DocumentValidationDiagnostic? failure)
+        {
+            cancellationFinalization = new(pending.Intent,
+                failure == null ? ProcessCancellationFinalizationPhase.Acknowledged : ProcessCancellationFinalizationPhase.Failed,
+                pending.RequestedAtUtc, failure);
+            safePointNode = token.Node;
+            AddTrace(ProcessTraceEventKind.CancellationFinalizerResolved, token, token.Node,
+                detail: failure == null ? "compensated" : "intervention");
         }
 
         ProcessActivationDecision ApplyCancellation()
@@ -1297,7 +1329,10 @@ public static partial class ProcessReferenceInterpreter
                     reply.Context.EmissionId,
                     "request-reply",
                     requestOutcome: reply.Outcome.Id);
-                Resume(token, branch.Continuation, reply.Outcome.Value);
+                var continuation = cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                    ? branch.OnCancellation ?? throw new InvalidOperationException("Missing cancellation route.")
+                    : branch.Continuation;
+                Resume(token, continuation, reply.Outcome.Value);
                 DispositionOtherRequestResults(
                     token.Id,
                     outstanding.Emission,
@@ -2857,6 +2892,12 @@ public static partial class ProcessReferenceInterpreter
             });
             CancelLiveTokens(token.Id);
             CloseAllTokenWork();
+            if (cancellationFinalization is { Phase: ProcessCancellationFinalizationPhase.Compensating } retained)
+            {
+                if (kind == ExecutionTerminalOutcomeKind.Completed)
+                    kind = ExecutionTerminalOutcomeKind.Cancelled;
+                ResolveReceiptCancellation(retained, token, failure);
+            }
             terminal = new(kind, activation.ObservedAtUtc, ExecutionStatusValue.Disclose(value));
             AddTrace(ProcessTraceEventKind.TerminalReached, token, node, detail: kind.ToString());
         }
@@ -3297,6 +3338,8 @@ public static partial class ProcessReferenceInterpreter
                 return;
             }
 
+            if (cancellationFinalization is { Phase: ProcessCancellationFinalizationPhase.Compensating } pending)
+                ResolveReceiptCancellation(pending, token, diagnostic);
             terminal = new(ExecutionTerminalOutcomeKind.Failed, activation.ObservedAtUtc);
             CancelLiveTokens(token.Id);
             CloseAllTokenWork();

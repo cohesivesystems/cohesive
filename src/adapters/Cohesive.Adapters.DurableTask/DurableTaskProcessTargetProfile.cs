@@ -157,6 +157,10 @@ public static class DurableTaskProcessTargetProfile
                 "canonical-control-over-external-events",
                 ["canonical-control-state-receipts-intents", "external-event", "custom-status"]),
             ComposedGuarantee(
+                ProcessInterpreterGuarantees.ReceiptCancellation,
+                "settle-emitted-request-before-cancellation",
+                ["canonical-request-state", "external-event", "canonical-control-state"]),
+            ComposedGuarantee(
                 ProcessInterpreterGuarantees.DurableRequestRecovery,
                 "canonical-request-recovery",
                 ["activity", "canonical-request-state", "durable-timer", "external-event"]),
@@ -290,6 +294,10 @@ public static class DurableTaskProcessTargetProfile
                 ProcessInterpreterGuarantees.LifecycleControl,
                 "canonical-lifecycle-control",
                 ["sequential-interpreter", "canonical-control-state", "external-event", "custom-status"]),
+            ExecutableComposedGuarantee(
+                ProcessInterpreterGuarantees.ReceiptCancellation,
+                "settle-emitted-request-before-cancellation",
+                ["canonical-request-state", "external-event", "canonical-control-state"]),
             ExecutableComposedGuarantee(
                 ProcessInterpreterGuarantees.DurableRequestRecovery,
                 "canonical-request-recovery",

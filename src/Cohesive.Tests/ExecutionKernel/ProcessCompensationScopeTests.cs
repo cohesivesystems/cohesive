@@ -130,7 +130,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         scenario == ShippingCase.ReplacePayment ? new(["provisional", "replacement"]) : new(["original"]);
 
     static string RecordShippingCall(string name, PortableValue payload) =>
-        name is "revoke" or "release" or "lookup" ? $"{name}({payload.Value.GetValueOrDefault().String})" : name;
+        name is "revoke" or "release" or "unbook" or "lookup" ? $"{name}({payload.Value.GetValueOrDefault().String})" : name;
 
     [Theory]
     [InlineData("", "", ShippingOutcome.Completed, "reserve authorize book")]

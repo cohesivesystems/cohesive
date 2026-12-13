@@ -16,6 +16,7 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     const string Register = """var first = await scope.Effect(Call, input, Call, "refused");""";
     const string Finish = """await scope.Effect(Call, input, "refused");""";
     const string CloseScope = "await scope.Complete();";
+    const string Cancellable = """var scope = process.Scope("one", Bindings, "review").CompensateOnCancellation("cancelled");""";
     const string OpenChild = """var child = scope.Nested("payment");""";
     const string ChildEffect = """var receipt = await child.Effect(Call, input, Call, "refused");""";
     const string CloseChild = "await child.Complete();";
@@ -57,6 +58,10 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     [InlineData("var scope = process.Scope(input, Bindings, \"review\");", "stable nonempty name")]
     [InlineData("var scope = process.Scope(\" \", Bindings, \"review\");", "stable nonempty name")]
     [InlineData(OpenScope, "register at least one")]
+    [InlineData(Cancellable + Register + Finish, "only paired Request effects")]
+    [InlineData(Cancellable + Register + "await process.DurableCut();", "only paired Request effects")]
+    [InlineData("var scope = process.Scope(\"one\", Bindings, input).CompensateOnCancellation(input).CompensateOnCancellation(input);",
+        "duplicate cancellation policy")]
     [InlineData(OpenScope + Register + "var child = scope.Nested(\"pay\").CompensateOnFailure();", "inherit the root")]
     [InlineData(OpenScope + OpenChild + Register, "scope 'scope' has active child 'child'")]
     [InlineData(OpenScope + OpenChild + OpenExtra + ChildEffect, "scope 'child' has active child 'extra'")]
@@ -277,6 +282,19 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
         Assert.Contains("""__scope.BeginNested("add-on")""", code);
         Assert.Contains("""__scope.CompleteNested("add-on")""", code);
         Assert.Contains("""__scope.CompensateNested("payment")""", code);
+    }
+
+    [Fact]
+    public void CompensationScopeIncludesSharedCancellationRequestsInGraphWarning()
+    {
+        // 105 ordinary refusal corrections, 15 late receipts and 14 shared prefixes.
+        var effects = Enumerable.Range(1, 15).Select(i => $"var r{i} = await scope.Effect(Call, input, Call, input);");
+        var source = ScopeSource(Cancellable + string.Join("\n", effects) + "return input;");
+        var result = RunGenerator(CreateCompilation(source), out var compilation);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("COHPC008", diagnostic.Id);
+        Assert.Contains("134 corrective requests", diagnostic.GetMessage());
     }
 
     [Theory]

@@ -674,6 +674,9 @@ function projectRequestOutcomes(
 
     addContainmentEdge(owner, outcome, 'outcome', outcomePath, context)
     addContinuation(outcome, rawOutcome.continuation, role, [...outcomePath, 'continuation'], context)
+    if (rawOutcome.onCancellation) {
+      addContinuation(outcome, rawOutcome.onCancellation, 'on cancellation', [...outcomePath, 'onCancellation'], context)
+    }
   })
 }
 

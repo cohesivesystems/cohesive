@@ -583,6 +583,12 @@ public sealed class ProcessDurableCheckpoint
     /// <summary>Complete canonical lifecycle-control state.</summary>
     public ProcessControlState Control { get; }
 
+    // During cancellation only the exact scoped request being settled can make progress.
+    internal bool IsCompensationRequest(EmissionId emission) =>
+        Control.Mode == ProcessControlMode.Cancelling &&
+        Continuation.CancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating &&
+        Continuation.OutstandingRequests is [var pending] && pending.Emission == emission;
+
     /// <summary>Committed activation replay ledger ordered by attempt lineage and attempt-local sequence.</summary>
     public ImmutableArray<ProcessActivationCommitReceipt> Activations { get; }
 
