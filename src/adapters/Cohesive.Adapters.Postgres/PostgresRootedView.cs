@@ -24,6 +24,16 @@ public sealed class RootedViewRevisionChangedException(string viewName, string r
     public string PublishedRevision { get; } = publishedRevision;
 }
 
+/// <summary>A legacy receipt arrived during cutover. Stop outdated writers and resume this build.</summary>
+public sealed class RootedViewLegacyWriterException(string viewName, Guid generation)
+    : InvalidOperationException($"View '{viewName}' received an incompatible route. Stop legacy writers and resume build '{generation}'.")
+{
+    /// <summary>Logical view name.</summary>
+    public string ViewName { get; } = viewName;
+    /// <summary>Unpublished generation retained for recovery.</summary>
+    public Guid Generation { get; } = generation;
+}
+
 /// <summary>PostgreSQL document index for one rooted relation over a table with a unique nonempty text key.
 /// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
 public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class where TDocument : class
@@ -93,6 +103,11 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// tables are never adopted. Initialize once before using a store.</summary>
     public async Task InitializeAsync(CancellationToken ct = default)
     {
+        if (operatorDataSource is not null)
+        {
+            await using var session = await operatorDataSource.OpenConnectionAsync(ct);
+            await ValidateOperator(session, ct);
+        }
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await using var metadata = Command($"""
             create table if not exists {store}.cohesive_root_schema (
@@ -148,9 +163,38 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         await transaction.CommitAsync(ct);
     }
 
-    Task<PostgresSessionLease> AcquireOperator(CancellationToken ct) => operatorDataSource is null
-        ? PostgresSessionLease.AcquireIsolatedAsync(sql, buildLock, ct)
-        : PostgresSessionLease.AcquireAsync(operatorDataSource, buildLock, ct);
+    async Task ValidateOperator(NpgsqlConnection session, CancellationToken ct)
+    {
+        static async Task<(string Database, string Role)> Identity(NpgsqlConnection connection, CancellationToken ct)
+        {
+            await using var command = new NpgsqlCommand("select current_database(), current_user", connection);
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            await reader.ReadAsync(ct);
+            return (reader.GetString(0), reader.GetString(1));
+        }
+
+        if (await Identity(sql, ct) != await Identity(session, ct))
+            throw new InvalidOperationException("The operator session must use the same PostgreSQL database and role as the view.");
+    }
+
+    async Task<PostgresSessionLease> AcquireOperator(CancellationToken ct)
+    {
+        if (operatorDataSource is null)
+            return await PostgresSessionLease.AcquireIsolatedAsync(sql, buildLock, ct);
+
+        // Initialization can happen on another worker. Check the actual session before taking the lease.
+        var connection = await operatorDataSource.OpenConnectionAsync(ct);
+        try
+        {
+            await ValidateOperator(connection, ct);
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+        return await PostgresSessionLease.AcquireOwnedAsync(connection, buildLock, ct, operatorDataSource);
+    }
 
     /// <summary>Return the unfinished generation identity for this view, including another revision.</summary>
     public async Task<Guid?> PendingBackfillAsync(CancellationToken ct = default)
@@ -191,6 +235,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// <summary>Build or resume under one session lease. Replay delivered changes before atomic cutover.
     /// The count includes scanned roots only. Concurrent workers must use separate connections.
     /// After the configured optimistic rounds, remaining work runs under the write lock.</summary>
+    /// <exception cref="RootedViewLegacyWriterException">An incompatible route arrived during
+    /// publication. Stop outdated writers and resume the retained generation.</exception>
     public async Task<long> BackfillAsync(CancellationToken ct = default)
     {
         await using var lease = await AcquireOperator(ct);
@@ -376,7 +422,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (await check.ExecuteScalarAsync(ct) != null)
         {
             if (mode == WriteMode.Atomic)
-                throw new InvalidOperationException("An incompatible legacy writer is still active. Stop it and resume backfill.");
+                throw new RootedViewLegacyWriterException(view, generation);
             await Refresh(generation, "", null, [], WriteMode.Replay, ct);
             await using var clear = Command($"delete {unmatched}", generation, through, known);
             await clear.ExecuteNonQueryAsync(ct);

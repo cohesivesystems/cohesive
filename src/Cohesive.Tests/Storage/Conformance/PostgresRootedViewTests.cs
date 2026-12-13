@@ -39,11 +39,16 @@ public sealed partial class PostgresRepositoryConformanceTests
         await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
         await sql.OpenAsync();
         var stop = new Stop("1", "a", "Dock", "D");
-        var sources = new RootedPageSources().Bind<Stop>((keys, _) =>
-            Task.FromResult<Stop[]>(keys.Contains(stop.LoadId) ? [stop] : []));
+        var legacyWriter = false;
+        var sources = new RootedPageSources().Bind<Stop>(async (keys, _) =>
+        {
+            if (legacyWriter && keys.Contains("a"))
+                await Execute($"update {schema}.cohesive_root_pending set receipt=default");
+            return keys.Contains(stop.LoadId) ? [stop] : [];
+        });
         PostgresRootedView<Load, Route> Bind(RootedRelation<Route> relation) =>
             new(sql, "routes", relation, sources, "loads", "id", row => new Load(row.GetString(0)),
-                route => route.Id, new(1, 3, 5), schema);
+                route => route.Id, new(1, 3, 5), schema, maxReplayRounds: 1);
         async Task Execute(string text)
         {
             await using var command = new NpgsqlCommand(text, sql);
@@ -105,7 +110,14 @@ public sealed partial class PostgresRepositoryConformanceTests
             await sql.OpenAsync();
             await Execute($"alter table {schema}.cohesive_root_dependencies drop constraint fail_page");
             current = Bind(Routes(true));
-            Assert.Equal(1, await current.BackfillAsync());
+            // A v2 writer replaces the legacy receipt during the unlocked repair scan.
+            legacyWriter = true;
+            var blocked = await Assert.ThrowsAsync<RootedViewLegacyWriterException>(() => current.BackfillAsync());
+            Assert.Equal("routes", blocked.ViewName);
+            Assert.Equal(blocked.Generation, await current.PendingBackfillAsync());
+            Assert.Equal("Updated", Assert.Single((await old.GetAsync("a"))!.Stops).Label);
+            legacyWriter = false;
+            Assert.Equal(0, await current.BackfillAsync());
             Assert.Equal("U", Assert.Single((await current.GetAsync("a"))!.Stops).Label);
             await Assert.ThrowsAsync<InvalidOperationException>(() => old.GetAsync("a"));
             Assert.Equal(1L, await Scalar($"select count(*) from {schema}.cohesive_root_generations"));
@@ -289,7 +301,8 @@ public sealed partial class PostgresRepositoryConformanceTests
                 {
                     replaced = true;
                     var old = stops[1];
-                    stops[1] = old with { Name = "Updated" };
+                    // Code is absent from the live query. Only the candidate sees a move.
+                    stops[1] = old with { Name = "Updated", Code = "b" };
                     await live.ApplyAsync(old, stops[1], token);
                 }
                 else if (replaced && queued is null && keys.Contains("a"))
@@ -325,9 +338,10 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.Equal(live.Revision, stale.RequestedRevision);
             Assert.Equal(candidate.Revision, stale.PublishedRevision);
             Assert.Equal("routes", stale.ViewName);
+            Assert.Empty((await candidate.GetAsync("a", ct))!.Stops);
+            Assert.Contains((await candidate.GetAsync("b", ct))!.Stops, item => item.Label == "Updated");
             Assert.Equal(1, await candidate.ApplyAsync(null, stops[0], ct));
             await Assert.ThrowsAsync<InvalidOperationException>(() => live.GetAsync("b", ct));
-            Assert.Equal("Updated", Assert.Single((await candidate.GetAsync("a", ct))!.Stops).Label);
             Assert.Null(await candidate.PendingBackfillAsync(ct));
         }
         finally
@@ -366,7 +380,17 @@ public sealed partial class PostgresRepositoryConformanceTests
         await setup.ExecuteNonQueryAsync();
         try
         {
-            var sources = new RootedPageSources().Bind<Stop>((_, _) => Task.FromResult<Stop[]>([]));
+            var sawInitializedLease = false;
+            var sources = new RootedPageSources().Bind<Stop>(async (_, token) =>
+            {
+                await using var check = new NpgsqlCommand("""
+                    select exists(select from pg_locks where locktype='advisory' and granted
+                        and pid <> pg_backend_pid() and pid = any($1))
+                    """, sql);
+                check.Parameters.AddWithValue(initialized.ToArray());
+                sawInitializedLease = await check.ExecuteScalarAsync(token) is true;
+                return [];
+            });
             var view = new PostgresRootedView<Load, Route>(sql, "configured", Routes(false), sources,
                 "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), schema,
                 operatorDataSource: database);
@@ -375,13 +399,51 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.False(await view.AbortBackfillAsync(Guid.NewGuid()));
             await view.BackfillAsync();
             Assert.NotNull(await view.GetAsync("a"));
-            Assert.Equal(2, initialized.Count);
+            Assert.NotEmpty(initialized);
+            Assert.True(sawInitializedLease);
         }
         finally
         {
             await using var drop = new NpgsqlCommand($"drop schema {schema} cascade", sql);
             await drop.ExecuteNonQueryAsync();
         }
+    }
+
+    [PostgresFact]
+    public async Task RootedViewRejectsMismatchedOperatorDatabaseBeforeStoreAccess()
+    {
+        var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await using var sql = new NpgsqlConnection(options.ConnectionString);
+        await sql.OpenAsync();
+        options.Database = sql.Database == "template1" ? "postgres" : "template1";
+        await using var other = NpgsqlDataSource.Create(options.ConnectionString);
+        var view = new PostgresRootedView<Load, Route>(sql, "configured", Routes(false), new RootedPageSources(),
+            "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), "missing_schema",
+            operatorDataSource: other);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => view.InitializeAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => view.BackfillAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => view.AbortBackfillAsync(Guid.NewGuid()));
+    }
+
+    [PostgresFact]
+    public async Task RootedViewBusyPooledLeaseReleasesLockAndPreservesFailure()
+    {
+        var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable))
+            { NoResetOnClose = true, Pooling = true };
+        await using var database = NpgsqlDataSource.Create(options.ConnectionString);
+        await using var observer = new NpgsqlConnection(options.ConnectionString);
+        await observer.OpenAsync();
+        long key = Random.Shared.NextInt64();
+        var original = new ApplicationException("provider failure");
+        var failure = await Assert.ThrowsAsync<ApplicationException>(async () =>
+        {
+            await using var lease = await PostgresSessionLease.AcquireAsync(database, key);
+            await using var command = new NpgsqlCommand("select generate_series(1, 100)", lease.Connection);
+            _ = await command.ExecuteReaderAsync();
+            throw original;
+        });
+        Assert.Same(original, failure);
+        await using var retry = await PostgresSessionLease.AcquireIsolatedAsync(observer, key, default);
     }
 
     [PostgresFact]

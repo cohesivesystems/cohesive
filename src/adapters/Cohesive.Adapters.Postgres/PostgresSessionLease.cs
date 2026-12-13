@@ -7,15 +7,15 @@ namespace Cohesive.Adapters.Postgres;
 public sealed class PostgresSessionLease : IAsyncDisposable
 {
     readonly long key;
-    readonly bool pooled;
+    readonly NpgsqlDataSource? pool;
     bool disposed;
     internal NpgsqlConnection Connection { get; }
 
-    PostgresSessionLease(NpgsqlConnection connection, long key, bool pooled)
+    PostgresSessionLease(NpgsqlConnection connection, long key, NpgsqlDataSource? pool)
     {
         Connection = connection;
         this.key = key;
-        this.pooled = pooled;
+        this.pool = pool;
     }
 
     /// <summary>Acquires an exclusive session lock without waiting.</summary>
@@ -28,7 +28,7 @@ public sealed class PostgresSessionLease : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         var connection = await database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        return await AcquireOwnedAsync(connection, key, cancellationToken).ConfigureAwait(false);
+        return await AcquireOwnedAsync(connection, key, cancellationToken, database).ConfigureAwait(false);
     }
 
     // The caller's session may be busy when the operator unwinds. Take the lock and perform
@@ -53,24 +53,26 @@ public sealed class PostgresSessionLease : IAsyncDisposable
     }
 
     internal static async Task<PostgresSessionLease> AcquireOwnedAsync(NpgsqlConnection connection, long key,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, NpgsqlDataSource? pool = null)
     {
-        var lease = new PostgresSessionLease(connection, key, new NpgsqlConnectionStringBuilder(connection.ConnectionString).Pooling);
-        bool granted = false;
+        var lease = new PostgresSessionLease(connection, key, pool);
+        bool mayHoldLock = false;
         try
         {
             await using var command = new NpgsqlCommand("SELECT pg_try_advisory_lock($1)", connection);
             command.Parameters.AddWithValue(key);
             cancellationToken.ThrowIfCancellationRequested();
-            granted = await command.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false) is true;
+            // If the response is lost after dispatch, still attempt release on this session.
+            mayHoldLock = true;
+            mayHoldLock = await command.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false) is true;
             cancellationToken.ThrowIfCancellationRequested();
-            if (!granted)
+            if (!mayHoldLock)
                 throw new InvalidOperationException("Another PostgreSQL session owns the operator lease.");
             return lease;
         }
         catch
         {
-            if (granted)
+            if (mayHoldLock)
                 await lease.DisposeAsync().ConfigureAwait(false);
             else
                 await connection.DisposeAsync().ConfigureAwait(false);
@@ -86,7 +88,7 @@ public sealed class PostgresSessionLease : IAsyncDisposable
         try
         {
             // Closing an unpooled backend releases every session lock, even with an active reader.
-            if (pooled)
+            if (pool is not null)
             {
                 await using var command = new NpgsqlCommand("SELECT pg_advisory_unlock($1)", Connection);
                 command.Parameters.AddWithValue(key);
@@ -95,7 +97,9 @@ public sealed class PostgresSessionLease : IAsyncDisposable
         }
         catch (Exception error) when (error is NpgsqlException or InvalidOperationException)
         {
-            NpgsqlConnection.ClearPool(Connection);
+            // Clear the owning data source. A separately built pool need not be
+            // registered with the connection-string based ClearPool API.
+            pool!.Clear();
         }
         finally
         {

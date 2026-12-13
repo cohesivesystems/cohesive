@@ -49,15 +49,16 @@ public sealed class RelationQueryInMemorySources
     internal string DefaultRootIdentity => DefaultIdentityField(new(plan.InputContract.Sources.Single(), null));
     internal string ChangeKey<T>(QualifiedShapeId shape, bool root, T row, FieldPath? ownerPath) where T : notnull
     {
-        var input = FindInput(shape, root, nameof(row));
-        var value = RootedInputAdmission<T>.Prepare(GetGraphShape(input))(row).Value;
         if (ownerPath is { } path)
         {
-            if (!value.TryGetField(path, out var owner)
+            // A candidate may group by a field the published projection omits.
+            if (!ObservationValue.FromObject(row).TryGetField(path, out var owner)
                 || owner.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(owner.String))
                 throw new ArgumentException("An inverse change requires its owner key.", nameof(row));
             return owner.String;
         }
+        var input = FindInput(shape, root, nameof(row));
+        var value = RootedInputAdmission<T>.Prepare(GetGraphShape(input))(row).Value;
         var field = DefaultIdentityField(input);
         value.TryGetProperty(field, out var key);
         return RelationQueryEvaluationBuilder.RequireRootIdentity(key, field);
