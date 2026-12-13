@@ -30,6 +30,41 @@ public sealed class ServiceAcceptedProcessTests
     public sealed record Command(string Id, string Text);
     static readonly ExecutionProvenance Provenance = new(new("tests"), new("tests/accepted"), DocumentOrigin.Generated);
 
+    [Theory]
+    [InlineData("write", true, false)]
+    [InlineData("read", false, true)]
+    [InlineData("other", false, false)]
+    public async Task Direct_authorization_checks_the_request_context_per_operation(
+        string capability, bool canStart, bool canRead)
+    {
+        var process = ProcessAuthoring.Create<string, string>(
+            new(new("echo"), new("1"), new("reply"), ProcessRecoveryPolicy.ContinueAttempt, Provenance),
+            flow => flow.Return(new("reply"), flow.Input.Value));
+        var service = Service.Define(new("messages"), new("1"), Provenance)
+            .Operation("send").Require(new("write")).Run(process).ReturnAfterDurableAdmission()
+            .Operation("poll").Require(new("read")).ReadResultOf(process);
+        var api = service.AcceptedApi<Command, string>("send", "poll", "/send", "/poll/{instanceId}");
+        var actor = new PrincipalRef("caller", PrincipalKind.User);
+        var scope = new ScopeRef("one", "team", PartitionKey: "one");
+        var services = new ServiceCollection().AddLogging();
+        services.AddSingleton(OperationContext.Create().WithIdentityContext(new IdentityContext(actor,
+            EffectiveScope: new([scope], ScopeSelectionMode.Single, ScopeSelectionSource.Ambient),
+            Grants: [new(actor, scope, [capability], "test")])));
+        var resolver = services.AddAcceptedProcessAuthorization(api,
+            new IdentityServiceInvocationAuthorization("team", new("Team")));
+        using var provider = services.BuildServiceProvider();
+        var http = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = provider };
+        var principal = http.User;
+        var auth = provider.GetRequiredService<Microsoft.AspNetCore.Authorization.IAuthorizationService>();
+        var start = resolver(api.Start.Operation, default!)!;
+        var poll = resolver(api.Result.Operation, default!)!;
+        Assert.NotEqual(start, poll);
+        Assert.Equal(canStart, (await auth.AuthorizeAsync(principal, http, start)).Succeeded);
+        Assert.Equal(canRead, (await auth.AuthorizeAsync(principal, http, poll)).Succeeded);
+        Assert.False((await auth.AuthorizeAsync(principal, null, start)).Succeeded);
+        Assert.Same(principal, http.User);
+    }
+
     [Fact]
     public void Reusing_response_configuration_keeps_existing_routes_isolated()
     {
