@@ -909,7 +909,8 @@ public sealed class PostgresRelationQueryCompiledArtifact
         }
 
         foreach (var binding in Parameters)
-            values.Add(binding.RuntimeBinding, BindParameter(binding, parameters));
+            values.Add(binding.RuntimeBinding, BindParameter(binding,
+                parameters.TryGetValue(binding.Parameter, out var supplied) ? supplied : ObservationValue.Undefined));
 
         return Statement.Bind(PostgresSqlDialect.Instance, values);
     }
@@ -917,24 +918,23 @@ public sealed class PostgresRelationQueryCompiledArtifact
     // The artifact and the prepared native reader share defaulting, validation and
     // conversion. Callers establish the exact set of allowed keys before binding.
     internal static object? BindParameter(PostgresRelationQueryParameterBinding binding,
-        IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters)
+        in ObservationValue supplied)
     {
         ObservationValue value;
-        if (parameters.TryGetValue(binding.Parameter, out var supplied)
-            && supplied.Kind != ObservationValueKind.Undefined)
+        if (supplied.Kind != ObservationValueKind.Undefined)
             value = supplied;
         else if (binding.Definition.DefaultKind == QueryParameterDefaultKind.Value)
             value = binding.Definition.DefaultValue ?? ObservationValue.Null;
         else
             throw new ArgumentException(
                 $"Canonical query parameter '{binding.Parameter.Value}' is required by this artifact.",
-                nameof(parameters));
+                "parameters");
 
         if (!binding.ValueContract.IsSatisfiedByConstant(value))
             throw new ArgumentException(
                 $"Canonical query parameter '{binding.Parameter.Value}' does not satisfy its compiled value contract.",
-                nameof(parameters));
-        ValidateRuntimeOrderingDomain(value, binding.OrderingDomain, binding.Parameter.Value, nameof(parameters));
+                "parameters");
+        ValidateRuntimeOrderingDomain(value, binding.OrderingDomain, binding.Parameter.Value, "parameters");
         return PostgresRelationQueryValueConverter.Convert(value, binding.Encoding, binding.Parameter.Value);
     }
 

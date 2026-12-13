@@ -200,7 +200,9 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     internal async Task<ImmutableArray<ObservationValue>> ReadValuesAsync(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
         PostgresNpgsqlCommandExecutor execute, CancellationToken cancellationToken)
     {
-        return Observe(await ReadRawAsync(parameters, execute, cancellationToken).ConfigureAwait(false));
+        RequireUnattributed();
+        var command = CreateCommand(parameters, cancellationToken);
+        return Observe(await ReadRawAsync(command, execute, cancellationToken).ConfigureAwait(false));
     }
 
     internal PostgresNestedProjection<TResult>? PrepareProjection<TInput, TResult>(RelationQuery<TInput, TResult> query, bool stream)
@@ -215,10 +217,10 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     internal async Task<TResult> ReadTypedAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
         PostgresNestedProjection<TResult>? projection, TInput input, NpgsqlTransaction? transaction, CancellationToken token)
     {
-        var parameters = reader.Definition.BindParameters(input);
+        RequireUnattributed();
+        var command = CreateCommand(reader.Definition, input, token);
         if (projection is { CanStream: true })
         {
-            var command = CreateCommand(parameters, token);
             var stream = projection.Begin();
             await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, transaction, command, stream.Add, token).ConfigureAwait(false);
             if (stream.TryFinish(token, out var value)) return value;
@@ -226,7 +228,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         }
         var execute = transaction is null ? executeCommand : PostgresNpgsqlExecution.CreateTransactionExecutor(
             transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active."), transaction);
-        var raw = await ReadRawAsync(parameters, execute, token).ConfigureAwait(false);
+        var raw = await ReadRawAsync(command, execute, token).ConfigureAwait(false);
         var reason = PostgresProjectionRejection.Unavailable;
         if (projection is not null && projection.TryProject(raw.Rows, token, out var result, out reason)) return result;
         return reader.AssembleFallback(raw, reason);
@@ -245,7 +247,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         PostgresNestedProjection<TResult>.JsonPlan writer, TInput input, CancellationToken token,
         PostgresFactoredProjection? factor, PostgresSingletonProjection? singleton = null)
     {
-        var command = CreateCommand(reader.Definition.BindParameters(input), token, singleton?.ParameterCount);
+        var command = CreateCommand(reader.Definition, input, token, singleton?.ParameterCount);
         var stream = writer.Begin();
         if (factor is null)
             await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, null, command, stream.Add, token, stream.TryBuffered, singleton).ConfigureAwait(false);
@@ -255,12 +257,15 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         return writer.Fallback(reader.AssembleFallback(new(stream.FallbackRows), stream.Rejection));
     }
 
-    async Task<PostgresNpgsqlCommandResult> ReadRawAsync(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
-        PostgresNpgsqlCommandExecutor execute, CancellationToken cancellationToken)
+    void RequireUnattributed()
     {
         if (!artifact.Contributors.IsEmpty)
             throw new InvalidOperationException("Use ReadRowsAsync to retain contributor-bearing query results.");
-        var command = CreateCommand(parameters, cancellationToken);
+    }
+
+    async Task<PostgresNpgsqlCommandResult> ReadRawAsync(PostgresNpgsqlCommand command,
+        PostgresNpgsqlCommandExecutor execute, CancellationToken cancellationToken)
+    {
         var raw = await execute(command, cancellationToken).ConfigureAwait(false);
         if (raw.Rows.Length > maximumRows) throw new PostgresNpgsqlResultRowLimitExceededException(maximumRows);
         foreach (var row in raw.Rows)
@@ -278,26 +283,47 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         return result.MoveToImmutable();
     }
 
-    PostgresNpgsqlCommand CreateCommand(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
+    PostgresNpgsqlCommand CreateCommand<TInput, TResult>(RelationQuery<TInput, TResult> query, TInput input,
         CancellationToken cancellationToken, int? parameterCount = null)
+    {
+        // The typed query declares exactly one key or none. Only bypass its dictionary
+        // when the compiled artifact expects the very same scalar.
+        if (scalarTemplate is null || query.InvocationParameter != artifact.Parameters[0].Parameter)
+            return CreateCommand(query.BindParameters(input), cancellationToken, parameterCount);
+
+        var supplied = ObservationValue.FromObject(input);
+        CheckExecution(cancellationToken);
+        return BindScalar(scalarTemplate, supplied, parameterCount);
+    }
+
+    static void CheckExecution(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (Transaction.Current is not null) throw new InvalidOperationException("Native query execution does not enlist in an ambient transaction.");
-        // A single canonical key with the default comparer needs no name sets,
-        // intermediate SQL dictionary or boxed template round trip.
+    }
+
+    PostgresNpgsqlCommand BindScalar(PostgresNpgsqlParameter[] template, in ObservationValue supplied, int? parameterCount)
+    {
+        var binding = artifact.Parameters[0];
+        var value = PostgresRelationQueryCompiledArtifact.BindParameter(binding, supplied);
+        if (value is string text) SqlUtf8.RequireText(text, "parameters");
+        PostgresSqlDialect.Instance.ValidateParameter(value);
+        // Flattened queries can discard trailing constants. Always own the mutable slots.
+        var slots = template[..(parameterCount ?? template.Length)];
+        slots[binding.Position - 1] = new(value ?? DBNull.Value, parameterTypes[binding.Position - 1], IsArray: false);
+        return new(commandText, System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(slots),
+            resultTypes, maximumBytes, maximumRows, PermitTemporalValues: permitTemporalValues);
+    }
+
+    PostgresNpgsqlCommand CreateCommand(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
+        CancellationToken cancellationToken, int? parameterCount = null)
+    {
+        CheckExecution(cancellationToken);
         if (scalarTemplate is not null && parameters is Dictionary<QueryParameterId, ObservationValue> { Count: 1 } input
             && input.Comparer == EqualityComparer<QueryParameterId>.Default
-            && input.ContainsKey(artifact.Parameters[0].Parameter))
-        {
-            var binding = artifact.Parameters[0];
-            var value = PostgresRelationQueryCompiledArtifact.BindParameter(binding, parameters);
-            if (value is string text) SqlUtf8.RequireText(text, nameof(parameters));
-            PostgresSqlDialect.Instance.ValidateParameter(value);
-            var slots = parameterCount is { } count ? scalarTemplate[..count] : (PostgresNpgsqlParameter[])scalarTemplate.Clone();
-            slots[binding.Position - 1] = new(value ?? DBNull.Value, parameterTypes[binding.Position - 1], IsArray: false);
-            return new(commandText, System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(slots),
-                resultTypes, maximumBytes, maximumRows, PermitTemporalValues: permitTemporalValues);
-        }
+            && input.TryGetValue(artifact.Parameters[0].Parameter, out var supplied))
+            return BindScalar(scalarTemplate, supplied, parameterCount);
+
         var statement = artifact.Bind(parameters);
         var length = parameterCount ?? statement.Parameters.Length;
         var bound = ImmutableArray.CreateBuilder<PostgresNpgsqlParameter>(length);
