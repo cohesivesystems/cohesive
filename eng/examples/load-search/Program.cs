@@ -25,7 +25,7 @@ await new NpgsqlCommand($"""
 await facilities.InsertOneAsync(new("f", "Dock"), cancellationToken: ct);
 
 var sync = new FacilitySync(sql, facilities, operators);
-var view = sync.View;
+var view = sync.InitialView;
 await view.InitializeAsync(ct);
 await sync.ProvisionAsync(ct);
 // Reject dependency publication on the second page after its documents have been written.
@@ -51,7 +51,7 @@ await new NpgsqlCommand($"""
 // Retry provisioning after a write. Resetting the token here would lose the rename.
 sync = new FacilitySync(sql, facilities, operators);
 await sync.ProvisionAsync(ct);
-view = sync.View;
+view = sync.InitialView;
 Check(await view.BackfillAsync(ct) == 3);
 Check(await view.GetAsync("e", ct) is not null);
 Check((await view.GetAsync("a", ct))!.Stops.Single().Name == "Dock");
@@ -85,6 +85,7 @@ await facilities.InsertOneAsync(new("missing", "New"), cancellationToken: ct);
 
 // Pull one receipt at a time so the subscriber is suspended during explicit SQL delivery.
 // Stream faults surface directly at the read that requested the change.
+var display = sync.Register(f => f.DisplayName);
 using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
 await using var subscription = sync.FollowAsync(stop.Token).GetAsyncEnumerator();
 // The first receipt must be the missing lookup, not the acknowledged rename.
@@ -118,12 +119,11 @@ Check(await view.BackfillAsync(ct) == 3);
 await facilities.DeleteOneAsync(f => f.Id == "missing", ct);
 Check(await view.GetAsync("d", ct) is null && await subscription.MoveNextAsync() && subscription.Current == 0);
 // Publish a projection using the same facility feed while the cursor is open.
-var display = sync.Register(f => f.DisplayName);
 Check(display.Revision != view.Revision);
 Check(await display.BackfillAsync(ct) == 3);
 await facilities.InsertOneAsync(new("f", "Legacy", "New sign"), cancellationToken: ct);
 Check(await subscription.MoveNextAsync() && subscription.Current == 2);
-Check(sync.View.Revision == display.Revision);
+Check(ReferenceEquals(sync.InitialView, view));
 Check((await display.GetAsync("e", ct))!.Stops.Single().Name == "New sign");
 
 await stop.CancelAsync();
@@ -133,11 +133,16 @@ try
     throw new InvalidOperationException("Expected subscriber cancellation.");
 }
 catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-// A process missing the published binding must leave the original event available.
-await facilities.ReplaceOneAsync(f => f.Id == "f", new Facility("f", "Legacy", "Second sign"), cancellationToken: ct);
+// A registration after the first read belongs to the next subscription.
 var stale = new FacilitySync(sql, facilities, operators);
+Check(await stale.InitialView.BackfillAsync(ct) == 3);
 await using (var rejected = stale.FollowAsync(ct).GetAsyncEnumerator())
 {
+    await facilities.InsertOneAsync(new("unused", "Unused"), cancellationToken: ct);
+    Check(await rejected.MoveNextAsync() && rejected.Current == 0);
+    var late = stale.Register(f => f.DisplayName);
+    Check(await late.BackfillAsync(ct) == 3);
+    await facilities.ReplaceOneAsync(f => f.Id == "f", new Facility("f", "Legacy", "Second sign"), cancellationToken: ct);
     try
     {
         await rejected.MoveNextAsync();
@@ -147,10 +152,26 @@ await using (var rejected = stale.FollowAsync(ct).GetAsyncEnumerator())
 }
 Check((await display.GetAsync("e", ct))!.Stops.Single().Name == "New sign");
 var restarted = new FacilitySync(sql, facilities, operators);
-restarted.Register(f => f.DisplayName);
+var resumedDisplay = restarted.Register(f => f.DisplayName);
 await using (var resumed = restarted.FollowAsync(ct).GetAsyncEnumerator())
     Check(await resumed.MoveNextAsync() && resumed.Current == 2);
-Check((await restarted.View.GetAsync("e", ct))!.Stops.Single().Name == "Second sign");
+Check((await resumedDisplay.GetAsync("e", ct))!.Stops.Single().Name == "Second sign");
+
+// Even a matching collection name cannot authorize a checkpoint with different dependencies.
+await new NpgsqlCommand($"""
+    update {LoadSearch.StorageSchema}.load_search_facilities set dependencies='incompatible'
+    """, sql).ExecuteNonQueryAsync(ct);
+await facilities.DeleteOneAsync(f => f.Id == "f", ct);
+await using (var incompatible = restarted.FollowAsync(ct).GetAsyncEnumerator())
+{
+    try
+    {
+        await incompatible.MoveNextAsync();
+        throw new InvalidOperationException("Expected an incompatible checkpoint.");
+    }
+    catch (InvalidOperationException error) when (error.Message.StartsWith("Missing or incompatible facility checkpoint", StringComparison.Ordinal)) { }
+}
+Check((await resumedDisplay.GetAsync("e", ct))!.Stops.Single().Name == "Second sign");
 
 Console.WriteLine("Passed revision cutover, missing binding recovery, rollback, resume, automatic facility capture, checkpoint replay, shared rename, missing insert, unrelated change, move, deletes and rebuild parity.");
 

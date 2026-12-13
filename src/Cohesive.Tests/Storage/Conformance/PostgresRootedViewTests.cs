@@ -49,6 +49,22 @@ public sealed partial class PostgresRepositoryConformanceTests
         Assert.Equal(["x", "y"], alternate.ChangeKeys(before, after));
     }
 
+    [Fact]
+    public void RootedViewDependencyFingerprintSeparatesRoutesAndRootKeysFromProjectionChanges()
+    {
+        using var sql = new NpgsqlConnection();
+        PostgresRootedView<Load, Route> Bind(RootedRelation<Route> relation, string key = "id") =>
+            new(sql, "routes", relation, new RootedPageSources(), "loads", key, row => new(row.GetString(0)),
+                route => route.Id, new(1, 3, 5));
+
+        var baseline = Bind(Routes(false));
+        var projection = Bind(Routes(true));
+        Assert.NotEqual(baseline.Revision, projection.Revision);
+        Assert.Equal(baseline.DependencyFingerprint, projection.DependencyFingerprint);
+        Assert.NotEqual(baseline.DependencyFingerprint, Bind(Routes(false, byCode: true)).DependencyFingerprint);
+        Assert.NotEqual(baseline.DependencyFingerprint, Bind(Routes(false), key: "alternate_id").DependencyFingerprint);
+    }
+
     [PostgresFact]
     public async Task RootedViewRefreshParticipatesInCallerRollbackAndCommit()
     {

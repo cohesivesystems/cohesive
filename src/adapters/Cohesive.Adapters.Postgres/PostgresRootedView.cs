@@ -61,6 +61,13 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     readonly string revision;
     /// <summary>Compiled fingerprint used to select a binding after cutover.</summary>
     public string Revision => revision;
+
+    /// <summary>Conservative fingerprint of the view partition, SQL root key, compiled shape
+    /// snapshots (including identities), relationship catalog and traversal routes. Output
+    /// field selection alone can change without invalidating a retained source position.</summary>
+    /// <remarks>Callers must separately verify provider identity, retention and the behavior of
+    /// application-supplied readers and key selectors. This does not identify a published revision.</remarks>
+    public string DependencyFingerprint { get; }
     readonly NpgsqlDataSource? operatorDataSource;
     readonly string store;
     readonly string table;
@@ -105,6 +112,22 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         buildLock = BinaryPrimitives.ReadInt64LittleEndian(hash);
         writeLock = BinaryPrimitives.ReadInt64LittleEndian(hash.AsSpan(8));
         revision = RelationQueryCompiledPlanReferenceFingerprinter.Compute(plan).Value;
+        var inputs = relation.Plan.InputContract;
+        DependencyFingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Profile = "cohesive/rooted/dependencies/v1",
+            store, view, table, key,
+            plan.CompilerProfile,
+            plan.ShapeSnapshotsFingerprint,
+            plan.RelationshipCatalogFingerprint,
+            Roots = inputs.Sources.Select(source => new { source.Shape, source.Binding, source.Role }),
+            Routes = inputs.Traversals.Select(edge => new
+            {
+                edge.From, edge.FromShape, edge.Result, edge.ResultShape,
+                edge.Input.Relationship, edge.Input.Direction, edge.Definition.SourceReference,
+                edge.JoinKind, edge.Cardinality, edge.Requirement
+            })
+        })));
     }
 
     static string Quote(string value) => PostgresSqlDialect.Identifier(value).ToSql(PostgresSqlDialect.Instance);
