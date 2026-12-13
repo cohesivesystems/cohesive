@@ -37,6 +37,18 @@ public sealed record PostgresLogicalReplicationSourcePolicy
     /// <summary>Conventional polling interval while confirming slot settlement.</summary>
     public static TimeSpan DefaultSettlementConfirmationPollInterval { get; } = TimeSpan.FromMilliseconds(100);
 
+    /// <summary>Maximum wait for settlement cleanup. An unfinished read retains its session until completion.</summary>
+    public TimeSpan SettlementDrainTimeout
+    {
+        get;
+        init
+        {
+            if (value <= TimeSpan.Zero || value.TotalMilliseconds > uint.MaxValue - 1)
+                throw new ArgumentOutOfRangeException(nameof(SettlementDrainTimeout));
+            field = value;
+        }
+    } = TimeSpan.FromSeconds(2);
+
     /// <summary>Conventional retained-WAL warning threshold.</summary>
     public const long DefaultRetentionDangerBytes = 8L * 1024 * 1024 * 1024;
 

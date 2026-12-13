@@ -144,13 +144,16 @@ internal sealed class PostgresNpgsqlLogicalReplicationProtocol : IPostgresLogica
     readonly PostgresNpgsqlRuntimeBinding runtimeBinding;
     readonly PostgresLogicalReplicationBinding binding;
     readonly PostgresRelationQueryTableBinding table;
+    readonly TimeSpan drainTimeout;
     PostgresLogicalReplicationDeployment? inspectedDeployment;
 
     internal PostgresNpgsqlLogicalReplicationProtocol(
         PostgresNpgsqlRuntimeBinding runtimeBinding,
         PostgresLogicalReplicationBinding binding,
-        PostgresRelationQueryTableBinding table)
+        PostgresRelationQueryTableBinding table,
+        PostgresLogicalReplicationSourcePolicy? policy = null)
     {
+        drainTimeout = (policy ?? PostgresLogicalReplicationSourcePolicy.Default).SettlementDrainTimeout;
         this.runtimeBinding = Guard.RequireNotNull(runtimeBinding);
         this.binding = Guard.RequireNotNull(binding);
         this.table = Guard.RequireNotNull(table);
@@ -772,7 +775,7 @@ internal sealed class PostgresNpgsqlLogicalReplicationProtocol : IPostgresLogica
                         await Task.Delay(confirmationPollInterval, token).ConfigureAwait(false);
                     }
                 },
-                confirmationPollInterval, drainTimeout: TimeSpan.FromSeconds(2),
+                confirmationPollInterval, drainTimeout,
                 timeoutCancellation.Token, cancellationToken).ConfigureAwait(false);
         }
         catch (PostgresLogicalReplicationProtocolException)
@@ -918,29 +921,33 @@ internal sealed class PostgresNpgsqlLogicalReplicationProtocol : IPostgresLogica
 
             feedback = await sendAndConfirm(token).ConfigureAwait(false);
         }
-        catch (Exception failure)
+        catch (OperationCanceledException error) when (token.IsCancellationRequested && !callerCancellation.IsCancellationRequested)
         {
-            var drained = await DrainAsync(sent: false).ConfigureAwait(false);
-            if (!drained && !callerCancellation.IsCancellationRequested)
-                throw Failure(PostgresLogicalReplicationFailureKind.SettlementDrainPending,
-                    "settle/drain-pending", isTransient: false, failure);
+            await DrainAsync(sent: false).ConfigureAwait(false);
+            throw Failure(PostgresLogicalReplicationFailureKind.SettlementUnconfirmed,
+                "settle/confirmation-timeout", isTransient: true, error);
+        }
+        catch
+        {
+            await DrainAsync(sent: false).ConfigureAwait(false);
             throw;
         }
         await DrainAsync(sent: true).ConfigureAwait(false);
         return feedback;
 
-        async Task<bool> DrainAsync(bool sent)
+        async Task DrainAsync(bool sent)
         {
-            var cleanup = CloseAsync(sent);
-            if (await Task.WhenAny(cleanup, Task.Delay(drainTimeout)).ConfigureAwait(false) != cleanup)
+            // Observe the close even if the deadline expires. The next attempt checks
+            // the slot in PostgreSQL before opening a new stream, including on restart.
+            var cleanup = ObserveAsync(CloseAsync(sent));
+            try
             {
-                _ = ObserveAsync(cleanup);
-                System.Diagnostics.Trace.TraceWarning("PostgreSQL settlement cleanup still owns the replication session.");
-                return false;
+                await cleanup.WaitAsync(drainTimeout).ConfigureAwait(false);
             }
-            // A close error cannot supersede confirmed progress or the original failure.
-            await ObserveAsync(cleanup).ConfigureAwait(false);
-            return true;
+            catch (TimeoutException)
+            {
+                System.Diagnostics.Trace.TraceWarning("PostgreSQL settlement cleanup still owns the replication session.");
+            }
         }
 
         static async Task ObserveAsync(Task cleanup) =>
@@ -1685,15 +1692,15 @@ internal sealed class PostgresNpgsqlLogicalReplicationProtocol : IPostgresLogica
     static NpgsqlLogSequenceNumber ToNpgsql(PostgresLogicalReplicationWalPosition position) =>
         new(position.Value);
 
-    static PostgresLogicalReplicationProtocolException ProviderFailure(
+    internal static PostgresLogicalReplicationProtocolException ProviderFailure(
         string evidenceReference,
         Exception exception)
     {
-        // A previous session can still be draining. Reconnecting immediately
-        // cannot acquire a replication slot in use by another backend.
-        if (exception is PostgresException { SqlState: PostgresErrorCodes.ObjectInUse })
-            return Failure(PostgresLogicalReplicationFailureKind.SlotUnavailable,
-                "slot/active", isTransient: false, exception);
+        // A backend may acquire the slot between inspection and START_REPLICATION.
+        if (evidenceReference is "read/provider" or "settle/provider"
+            && exception is PostgresException { SqlState: PostgresErrorCodes.ObjectInUse })
+            return Failure(PostgresLogicalReplicationFailureKind.SlotBusy,
+                "slot/active", isTransient: true, exception);
         var isTransient = exception is NpgsqlException { IsTransient: true };
         return new(
             isTransient

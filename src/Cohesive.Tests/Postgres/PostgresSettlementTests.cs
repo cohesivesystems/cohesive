@@ -1,14 +1,18 @@
 using Cohesive.Adapters.Postgres;
+using Npgsql;
 using Npgsql.Replication.PgOutput.Messages;
 
 namespace Cohesive.Tests.Postgres;
 
 public sealed class PostgresSettlementTests
 {
-    [Fact]
-    public async Task CallerCancellationLeavesStalledReadOwnedUntilItFinishes()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StalledReadDistinguishesCallerCancellationFromConfirmationTimeout(bool cancelCaller)
     {
-        using var timeout = new CancellationTokenSource();
+        using var caller = new CancellationTokenSource();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(caller.Token);
         var read = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var iterator = new PendingIterator(read.Task);
@@ -21,15 +25,25 @@ public sealed class PostgresSettlementTests
             received: () => false,
             sendAndConfirm: _ => throw new InvalidOperationException("Unexpected feedback."),
             pollInterval: TimeSpan.FromMinutes(1), drainTimeout: TimeSpan.FromMilliseconds(50),
-            timeout.Token, callerCancellation: timeout.Token);
+            timeout.Token, callerCancellation: caller.Token);
 
         Assert.True(iterator.Started);
-        timeout.Cancel();
+        if (cancelCaller) caller.Cancel();
+        else timeout.Cancel();
         try
         {
-            var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                () => settlement.WaitAsync(TimeSpan.FromSeconds(5)));
-            Assert.Equal(timeout.Token, error.CancellationToken);
+            if (cancelCaller)
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => settlement.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            else
+            {
+                var error = await Assert.ThrowsAsync<PostgresLogicalReplicationProtocolException>(
+                    () => settlement.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal(PostgresLogicalReplicationFailureKind.SettlementUnconfirmed, error.FailureKind);
+                Assert.True(error.IsTransient);
+                Assert.IsAssignableFrom<OperationCanceledException>(error.InnerException);
+            }
             Assert.True(iterator.Token.IsCancellationRequested);
             Assert.False(iterator.Disposed);
             Assert.False(closed.Task.IsCompleted);
@@ -45,18 +59,20 @@ public sealed class PostgresSettlementTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task StalledReadPreservesConfirmationOrRequiresBackoff(bool confirmed)
+    public async Task StalledReadPreservesConfirmationOrOriginalFailure(bool confirmed)
     {
         var read = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var iterator = new PendingIterator(read.Task);
+        var original = new PostgresLogicalReplicationProtocolException(
+            PostgresLogicalReplicationFailureKind.SettlementUnconfirmed, true, "tests/confirmation");
         var settlement = PostgresNpgsqlLogicalReplicationProtocol.RunSettlementStreamAsync(
             new Session(closed), _ => Task.FromResult<IAsyncEnumerator<PgOutputReplicationMessage>>(iterator),
             received: () => iterator.Started,
             sendAndConfirm: _ => confirmed
                 ? Task.FromResult(new PostgresLogicalReplicationFeedback(
                     PostgresLogicalReplicationFeedbackDisposition.Confirmed, new(1), new(2)))
-                : throw new TimeoutException("Catalog confirmation timed out."),
+                : throw original,
             pollInterval: TimeSpan.FromMilliseconds(1), drainTimeout: TimeSpan.FromMilliseconds(50),
             CancellationToken.None);
 
@@ -72,9 +88,8 @@ public sealed class PostgresSettlementTests
             {
                 var error = await Assert.ThrowsAsync<PostgresLogicalReplicationProtocolException>(
                     () => settlement.WaitAsync(TimeSpan.FromSeconds(5)));
-                Assert.Equal(PostgresLogicalReplicationFailureKind.SettlementDrainPending, error.FailureKind);
-                Assert.False(error.IsTransient);
-                Assert.IsType<TimeoutException>(error.InnerException);
+                Assert.Same(original, error);
+                Assert.True(error.IsTransient);
             }
             Assert.False(closed.Task.IsCompleted);
         }
@@ -84,6 +99,31 @@ public sealed class PostgresSettlementTests
         }
         await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(iterator.Disposed);
+    }
+
+    [Theory]
+    [InlineData("read/provider")]
+    [InlineData("settle/provider")]
+    public void SlotInUseIsRetryableOnlyForReplicationStreams(string operation)
+    {
+        var busy = new PostgresException("slot active", "ERROR", "ERROR", PostgresErrorCodes.ObjectInUse);
+        var failure = PostgresNpgsqlLogicalReplicationProtocol.ProviderFailure(operation, busy);
+        Assert.Equal(PostgresLogicalReplicationFailureKind.SlotBusy, failure.FailureKind);
+        Assert.True(failure.IsTransient);
+        Assert.Same(busy, failure.InnerException);
+        Assert.NotEqual(PostgresLogicalReplicationFailureKind.SlotBusy,
+            PostgresNpgsqlLogicalReplicationProtocol.ProviderFailure("snapshot/export/provider", busy).FailureKind);
+    }
+
+    [Fact]
+    public void SettlementDrainTimeoutIsBoundedAndConfigurable()
+    {
+        var policy = PostgresLogicalReplicationSourcePolicy.Default;
+        Assert.Equal(TimeSpan.FromSeconds(2), policy.SettlementDrainTimeout);
+        var tuned = policy with { SettlementDrainTimeout = TimeSpan.FromMilliseconds(10) };
+        Assert.Equal(TimeSpan.FromMilliseconds(10), tuned.SettlementDrainTimeout);
+        Assert.Throws<ArgumentOutOfRangeException>(() => policy with { SettlementDrainTimeout = TimeSpan.Zero });
+        Assert.Throws<ArgumentOutOfRangeException>(() => policy with { SettlementDrainTimeout = TimeSpan.MaxValue });
     }
 
     sealed class PendingIterator(Task<bool> read) : IAsyncEnumerator<PgOutputReplicationMessage>

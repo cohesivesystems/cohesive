@@ -479,9 +479,11 @@ and authority from the declaration, admits an attached target, and returns
 are implicit in binding. Host/client ownership and target-specific configuration
 remain at their existing native boundaries.
 
-Settlement succeeds when PostgreSQL reports a confirmed flush position at or beyond the requested LSN. Sending feedback alone is insufficient. A pending replication read owns its iterator and connection until it finishes. Cleanup waits up to two seconds before returning control. A slow close preserves confirmed progress. If confirmation failed and cleanup is still pending, `SettlementDrainPending` stops automatic reconnects. Explicit caller cancellation still propagates. A subsequent slot-in-use error (SQLSTATE `55006`) reports `SlotUnavailable`.
+Settlement succeeds when PostgreSQL confirms a flush position at or beyond the requested LSN. The adapter waits up to `PostgresLogicalReplicationSourcePolicy.SettlementDrainTimeout` (default two seconds) for cleanup. A pending read keeps its iterator and session until it finishes. A slow close preserves confirmed progress, caller cancellation and the original classification of any failure.
 
-Before retrying, check `pg_replication_slots.active` for this slot. Wait for the previous reader to release it and retry from the durable checkpoint. A permanently stalled read can retain the session and slot until the connection ends.
+When PostgreSQL still reports the slot active, or starting replication races with another reader (SQLSTATE `55006`), the adapter reports `SlotBusy`. Binding and source operations recheck availability using `MaximumReconnectAttempts` and `ReconnectDelay`. An active slot prevents a second stream from opening. An incompatible or missing slot still fails with `SlotUnavailable`.
+
+Startup requires a successful initial pass. After startup, if the source exhausts its retries on a busy slot, the rows worker releases its lease and waits one second before polling again. Consecutive busy passes double that delay up to 30 seconds. A successful pass resets it. Check `pg_replication_slots.active_pid` if contention persists. The adapter does not terminate another backend.
 
 The source's `Reads.PartitionScope.CanonicalValue` also determines the physical
 placement subject; there is no independent Partition option to drift. Database

@@ -151,7 +151,7 @@ public static class PostgresAsyncRowsHosting
         ReadOnlyMemory<byte> positionKey, string slotGeneration = "v1") where TRow : class =>
         services.AddSingleton<IHostedService>(_ => new HostedRows<TRow>(target, replication, positionKey, slotGeneration));
 
-    internal sealed class HostedRows<TRow>(PostgresAsyncRows<TRow> target, PostgresLogicalReplicationConnectionFactory replication,
+    sealed class HostedRows<TRow>(PostgresAsyncRows<TRow> target, PostgresLogicalReplicationConnectionFactory replication,
         ReadOnlyMemory<byte> positionKey, string slotGeneration) : BackgroundService, IHostedLifecycleService where TRow : class
     {
         PostgresRootedRowsWorker<TRow>? worker;

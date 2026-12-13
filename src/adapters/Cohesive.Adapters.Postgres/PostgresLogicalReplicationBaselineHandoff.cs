@@ -137,7 +137,8 @@ public sealed class PostgresLogicalReplicationBaselineHandoff :
         var protocol = new PostgresNpgsqlLogicalReplicationProtocol(
             runtimeBinding,
             binding,
-            table);
+            table,
+            policy);
         return CreateAsync(
             context,
             reader,

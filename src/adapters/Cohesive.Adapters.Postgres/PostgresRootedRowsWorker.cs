@@ -129,10 +129,27 @@ public sealed class PostgresRootedRowsWorker<TRow> : BackgroundService
         await PollAsync(stoppingToken);
     }
 
-    internal async Task PollAsync(CancellationToken stoppingToken)
+    internal Task PollAsync(CancellationToken stoppingToken) => PollAsync(interval, RunOnceAsync, stoppingToken);
+
+    internal static async Task PollAsync(TimeSpan interval, Func<CancellationToken, Task> runOnce,
+        CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(interval);
+        var backoffSeconds = 1;
         while (await timer.WaitForNextTickAsync(stoppingToken))
-            await RunOnceAsync(stoppingToken);
+        {
+            try
+            {
+                await runOnce(stoppingToken);
+                backoffSeconds = 1;
+            }
+            catch (PostgresLogicalReplicationException error) when (error.FailureKind == PostgresLogicalReplicationFailureKind.SlotBusy)
+            {
+                // RunOnce has released the worker lease. Resume from the last durable
+                // checkpoint on a later tick after the source's retry budget ran out.
+                await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), stoppingToken);
+                backoffSeconds = Math.Min(30, backoffSeconds * 2);
+            }
+        }
     }
 }
