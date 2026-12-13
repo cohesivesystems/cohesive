@@ -10,8 +10,8 @@ namespace Cohesive.Relations.Migrations;
 /// <summary>A required relationship that failed to resolve for an order or other migration root.</summary>
 /// <param name="Root">Logical root identity.</param>
 /// <param name="Relationship">First absent relationship on this path.</param>
-/// <param name="Reference">Requested observation identity.</param>
-public sealed record MigrationGap(string Root, Model.RelationshipId Relationship, string Reference);
+/// <param name="Reference">Requested observation identity when visible to the reader.</param>
+public sealed record MigrationGap(string Root, Model.RelationshipId Relationship, string? Reference);
 
 /// <summary>Reference evaluation of a finite, completely enumerated mapping scope.</summary>
 /// <param name="Rows">Complete canonical outputs keyed by root identity.</param>

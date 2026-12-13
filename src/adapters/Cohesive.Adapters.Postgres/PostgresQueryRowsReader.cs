@@ -281,7 +281,9 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
 
     internal static PostgresRelationQueryScalarType?[] ParameterTypes(PostgresRelationQueryCompiledArtifact artifact) =>
         artifact.Statement.Parameters.Select(slot => slot.Kind == SqlParameterBindingKind.Runtime
-            ? (PostgresRelationQueryScalarType?)RequireScalar(artifact.Parameters.Single(binding => binding.Position == slot.Position).ValueContract)
+            ? (PostgresRelationQueryScalarType?)RequireScalar(
+                artifact.SuppliedFields.FirstOrDefault(binding => binding.Position == slot.Position)?.ValueContract
+                ?? artifact.Parameters.Single(binding => binding.Position == slot.Position).ValueContract)
             : ConstantScalar(slot.Constant!.Kind)).ToArray();
 
     internal static PostgresRelationQueryScalarType RequireScalar(ValueContract contract) =>
