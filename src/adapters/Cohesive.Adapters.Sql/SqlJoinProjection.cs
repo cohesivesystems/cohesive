@@ -23,9 +23,12 @@ public abstract partial record SqlExpression
 
 public sealed partial class SqlSelectQuery
 {
-    // Flatten a left-deep lookup after the consumer has proven it can drop
-    // the trailing markers. Never move a right-side filter through a left join.
-    internal SqlSelectQuery? FlattenLookup(int width)
+    /// <summary>Flattens a left-deep lookup whose trailing presence markers the caller can reconstruct.</summary>
+    /// <param name="width">Number of leading data columns to keep. Remaining columns must be true markers.</param>
+    /// <returns>A lookup with data aliases c0, c1, …, or null for an unsupported shape or width.</returns>
+    /// <remarks>Never moves right-side filters across a left join. Rebind the returned query's
+    /// parameters because removed markers can change the parameter slots.</remarks>
+    public SqlSelectQuery? FlattenLookup(int width)
     {
         if (width <= 0 || width >= selections.Length) return null;
         var tables = new HashSet<SqlIdentifier>();
