@@ -2,6 +2,26 @@
 
 ASP.NET Core endpoint and request-binding adapters for Cohesive APIs, entities, relations, processes, and identity context.
 
+## Accepted processes with a trusted request context
+
+For direct mapping, reuse the service authorization for both HTTP policies. With
+`using Cohesive.Adapters.AspNet.Services;` register before building the host.
+
+```csharp
+var policies = builder.Services.AddAcceptedProcessAuthorization(api, authorization);
+// After Build, run authentication and trusted request enrichment before authorization.
+app.UseAuthentication();
+app.UseRequestOperationContext();
+app.UseAuthorization();
+app.MapServiceAcceptedProcess(api, runtime, bind, project, policies);
+```
+
+Use the same authorization when binding the runtime. Register AddRequestOperationContext
+and configure the host's authentication and denial handling. The final request context
+supplies actor, scope and grants. Keep the original authenticated principal unchanged.
+A fixed local identity is for isolated demos only. Do not issue local permission claims
+to incoming callers. Admission and polling check their own declared requirements.
+
 ## Secure service operations
 
 For service operations declared with `.Require(new("notes.write"))` and
