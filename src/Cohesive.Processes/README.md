@@ -256,6 +256,20 @@ Only the innermost scope can issue effects. Each child inherits the root binding
 policy and intervention outcome. Give each child effect a correction and close the child
 before returning success. Only completion of the root ends recovery ownership.
 
+### Inspect nested recovery
+
+The plan builder records the current receipt boundary when each child opens. Completing
+a child leaves its receipts with the parent. Compensating the child detaches only those
+receipts and builds ordinary corrective requests. Neither `Nested()` nor `Complete()`
+adds a node or a durable checkpoint, so the trace shows requests and their outcomes
+without separate scope-open or scope-close events.
+
+Treat the name passed to `Nested` as a stable identifier. Explicit child reversal puts
+that name in the request node IDs, for example `/nested/provisional/compensate/`.
+Renaming that child changes the identity of its reversal work. Keep the original
+definition available for in-flight attempts and deploy a rename as a new revision.
+A child that only completes has no separate reversal path.
+
 ## Identity and durability
 
 Conventions are appropriate for local structural nodes. Explicit occurrence identities remain available when an

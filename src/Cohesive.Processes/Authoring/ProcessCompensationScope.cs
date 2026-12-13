@@ -64,6 +64,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         readonly DurableRequestBindingCatalog bindings;
         readonly ProcessValue<TResult> intervention;
         readonly List<Func<ExecutionNodeId, ExecutionNodeId, ExecutionNodeId>> corrections = [];
+        readonly Stack<(string Name, int Start)> nested = new();
         bool interventionEmitted;
 
         internal CompensationPlan(ProcessBuilder<TInput, TResult> builder, ExecutionNodeId scope,
@@ -124,18 +125,34 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         /// correction stops before earlier dependencies are released.</summary>
         public ExecutionNodeId Recover(ExecutionNodeId exit) => Reverse(corrections, exit, exit);
 
-        /// <summary>Detach a child's committed suffix during forward lowering. The reverse
-        /// pass attaches its continuation once the next parent operation is known.</summary>
-        public Func<ExecutionNodeId, ExecutionNodeId> CompensateNested(string name, int count)
+        /// <summary>Capture the actual receipt boundary while constructing the plan.</summary>
+        public void BeginNested(string name)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(name);
-            if (count <= 0 || count > corrections.Count)
-                throw new ArgumentOutOfRangeException(nameof(count));
-            var first = corrections.Count - count;
+            nested.Push((name, corrections.Count));
+        }
+
+        /// <summary>Leave the child's receipts eligible for parent recovery.</summary>
+        public void CompleteNested(string name) => CloseNested(name);
+
+        /// <summary>Detach only the active child's receipts before preparing the next request.</summary>
+        public Func<ExecutionNodeId, ExecutionNodeId> CompensateNested(string name)
+        {
+            int first = CloseNested(name);
+            int count = corrections.Count - first;
             var child = corrections.GetRange(first, count);
             corrections.RemoveRange(first, count);
             var exit = new ExecutionNodeId($"{scope.Value}/nested/{name}");
             return next => Reverse(child, exit, next);
+        }
+
+        int CloseNested(string name)
+        {
+            if (!nested.TryPeek(out var child) || child.Name != name)
+                throw new InvalidOperationException($"Cannot close inactive compensation scope '{name}'.");
+            if (child.Start == corrections.Count)
+                throw new InvalidOperationException($"Compensation scope '{name}' owns no receipts.");
+            return nested.Pop().Start;
         }
 
         ExecutionNodeId Reverse(List<Func<ExecutionNodeId, ExecutionNodeId, ExecutionNodeId>> pending,
