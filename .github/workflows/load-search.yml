@@ -1,0 +1,22 @@
+name: load-search
+on:
+  pull_request:
+    paths:
+      - 'eng/examples/load-search/**'
+      - 'src/Cohesive.Relations/Authoring/Rooted*.cs'
+      - 'src/adapters/Cohesive.Adapters.Postgres/PostgresRootedView.cs'
+      - '.github/workflows/load-search.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  facility-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Verify retained MongoDB changes against a clean PostgreSQL rebuild
+        run: bash eng/examples/load-search/run.sh

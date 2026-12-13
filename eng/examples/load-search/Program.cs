@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using MongoDB.Driver;
 using Npgsql;
 
@@ -6,8 +7,13 @@ var connectionString = $"Host=127.0.0.1;Port={args[0].Split(':').Last()};Usernam
 await using var database = NpgsqlDataSource.Create(connectionString);
 await using var operators = NpgsqlDataSource.Create(connectionString + ";Pooling=false;Enlist=false");
 await using var sql = await database.OpenConnectionAsync();
-using var mongo = new MongoClient($"mongodb://{args[1]}");
+using var mongo = new MongoClient($"mongodb://{args[1]}/?directConnection=true&replicaSet=loadSearch");
 var facilities = mongo.GetDatabase("example").GetCollection<Facility>($"facilities_{Guid.NewGuid():N}");
+using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+var ct = deadline.Token;
+await facilities.Database.CreateCollectionAsync(facilities.CollectionNamespace.CollectionName,
+    new CreateCollectionOptions { ChangeStreamPreAndPostImagesOptions = new() { Enabled = true } },
+    cancellationToken: ct);
 await new NpgsqlCommand("""
     create table loads(id text collate "C" primary key);
     create table stops(id text primary key, load_id text, facility_id text);
@@ -17,8 +23,10 @@ await new NpgsqlCommand("""
     """, sql).ExecuteNonQueryAsync();
 await facilities.InsertOneAsync(new("f", "Dock"));
 
-var view = LoadSearch.Bind(sql, facilities, operatorDataSource: operators);
-await view.InitializeAsync();
+var sync = new FacilitySync(sql, facilities, operators);
+var view = sync.View;
+await view.InitializeAsync(ct);
+await sync.ProvisionAsync(ct);
 // Reject dependency publication on the second page after its documents have been written.
 await new NpgsqlCommand("""
     alter table public.cohesive_root_dependencies add constraint fail_second_page check (root <> 'c')
@@ -31,48 +39,116 @@ try
 catch (PostgresException e) when (e.ConstraintName == "fail_second_page") { }
 await using (var committed = new NpgsqlCommand("select array_agg(root order by root) from public.cohesive_root_documents", sql))
     Check((await committed.ExecuteScalarAsync()) is string[] roots && roots.SequenceEqual(["a", "b"]));
+// A source write while the build is interrupted must reach the already scanned roots.
+await facilities.UpdateOneAsync(f => f.Id == "f", Builders<Facility>.Update.Set(f => f.Name, "Renamed"),
+    cancellationToken: ct);
 await sql.CloseAsync();
 await sql.OpenAsync();
 await new NpgsqlCommand("""
     alter table public.cohesive_root_dependencies drop constraint fail_second_page
     """, sql).ExecuteNonQueryAsync();
-view = LoadSearch.Bind(sql, facilities, operatorDataSource: operators);
+view = new FacilitySync(sql, facilities, operators).View;
 Check(await view.BackfillAsync() == 3);
 Check(await view.GetAsync("e") is not null);
-var old = new Facility("f", "Dock");
-var renamed = new Facility("f", "Renamed");
-await facilities.ReplaceOneAsync(f => f.Id == "f", renamed);
-Check(await view.ApplyAsync(old, renamed) == 3);
+Check((await view.GetAsync("a"))!.Stops.Single().Name == "Dock");
+
+// Fail inside the view transaction. Neither the document nor its position may advance.
+await new NpgsqlCommand("""
+    alter table public.cohesive_root_dependencies add constraint reject_refresh check (false) not valid
+    """, sql).ExecuteNonQueryAsync(ct);
+await ExpectRejectedChange("reject_refresh");
+Check((await view.GetAsync("a"))!.Stops.Single().Name == "Dock");
+await new NpgsqlCommand("alter table public.cohesive_root_dependencies drop constraint reject_refresh", sql)
+    .ExecuteNonQueryAsync(ct);
+
+// Lose the acknowledgement after publication. The next subscriber must replay.
+await new NpgsqlCommand("""
+    alter table public.load_search_facilities add constraint reject_ack check (false) not valid
+    """, sql).ExecuteNonQueryAsync(ct);
+await ExpectRejectedChange("reject_ack");
+Check((await view.GetAsync("a"))!.Stops.Single().Name == "Renamed");
+await sql.CloseAsync();
+await sql.OpenAsync(ct);
+await new NpgsqlCommand("alter table public.load_search_facilities drop constraint reject_ack", sql)
+    .ExecuteNonQueryAsync(ct);
+
+// Acknowledge the replay, disconnect and queue another write before restarting.
+await using (var replay = new FacilitySync(sql, facilities, operators).FollowAsync(ct).GetAsyncEnumerator())
+    Check(await replay.MoveNextAsync() && replay.Current == 3);
 foreach (var id in new[] { "a", "b", "c" })
     Check((await view.GetAsync(id))!.Stops.Single().Name == "Renamed");
-var added = new Facility("missing", "New");
-await facilities.InsertOneAsync(added);
-Check(await view.ApplyAsync(null, added) == 1);
-Check(await view.ApplyAsync(null, new Facility("irrelevant", "Other")) == 0);
+await facilities.InsertOneAsync(new("missing", "New"), cancellationToken: ct);
 
-await new NpgsqlCommand("update stops set load_id = 'e' where id = '1'", sql).ExecuteNonQueryAsync();
-Check(await view.ApplyAsync(new Stop("1", "a", "f"), new Stop("1", "e", "f")) == 2);
-Check((await view.GetAsync("a"))!.Stops.Count == 0);
-Check((await view.GetAsync("d"))!.Stops.Single().Name == "New");
-Check((await view.GetAsync("e"))!.Stops.Single() == new Item("1", "Renamed"));
-await facilities.DeleteOneAsync(f => f.Id == "f");
-Check(await view.ApplyAsync(renamed, null) == 3);
-Check((await view.GetAsync("e"))!.Stops.Single().Name is null);
-await new NpgsqlCommand("delete from loads where id='b'", sql).ExecuteNonQueryAsync();
-Check(await view.ApplyAsync(new Load("b"), null) == 1);
-Check(await view.GetAsync("b") is null);
-Check(await view.ApplyAsync(renamed, null) == 2);
+// The subscription runs independently. Only the checks need the receipt channel.
+await using var workerSql = await database.OpenConnectionAsync(ct);
+using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+var receipts = Channel.CreateBounded<long>(capacity: 4);
+var worker = FollowFacilities(stop.Token);
+try
+{
+    // The first receipt must be the missing lookup, not the acknowledged rename.
+    await facilities.InsertOneAsync(new("irrelevant", "Other"), cancellationToken: ct);
+    Check(await receipts.Reader.ReadAsync(ct) == 1);
+    Check(await receipts.Reader.ReadAsync(ct) == 0);
 
-var rebuilt = LoadSearch.Bind(sql, facilities, "fresh", pageSize: 3, operatorDataSource: operators);
-Check(await rebuilt.BackfillAsync() == 4);
-foreach (var id in new[] { "a", "b", "c", "d", "e" })
-    Check(System.Text.Json.JsonSerializer.Serialize(await view.GetAsync(id)) ==
-          System.Text.Json.JsonSerializer.Serialize(await rebuilt.GetAsync(id)));
-// An offline root deletion is reconciled by the next full scan, even without a change image.
-await new NpgsqlCommand("delete from loads where id='d'", sql).ExecuteNonQueryAsync();
-Check(await view.BackfillAsync() == 3);
-Check(await view.GetAsync("d") is null && await view.ApplyAsync(added, null) == 0);
-Console.WriteLine("Passed rollback, resume, shared rename, missing insert, unrelated change, move, deletes and rebuild parity.");
+    await new NpgsqlCommand("update stops set load_id = 'e' where id = '1'", sql).ExecuteNonQueryAsync();
+    Check(await view.ApplyAsync(new Stop("1", "a", "f"), new Stop("1", "e", "f")) == 2);
+    Check((await view.GetAsync("a"))!.Stops.Count == 0);
+    Check((await view.GetAsync("d"))!.Stops.Single().Name == "New");
+    Check((await view.GetAsync("e"))!.Stops.Single() == new Item("1", "Renamed"));
+    await facilities.ReplaceOneAsync(f => f.Id == "f", new Facility("f", "Moved"), cancellationToken: ct);
+    Check(await receipts.Reader.ReadAsync(ct) == 3);
+    Check((await view.GetAsync("e"))!.Stops.Single().Name == "Moved");
+    await facilities.DeleteOneAsync(f => f.Id == "f", ct);
+    Check(await receipts.Reader.ReadAsync(ct) == 3);
+    Check((await view.GetAsync("e"))!.Stops.Single().Name is null);
+    await new NpgsqlCommand("delete from loads where id='b'", sql).ExecuteNonQueryAsync();
+    Check(await view.ApplyAsync(new Load("b"), null) == 1);
+    Check(await view.GetAsync("b") is null);
+
+    var rebuilt = LoadSearch.Bind(sql, facilities, "fresh", pageSize: 3, operatorDataSource: operators);
+    Check(await rebuilt.BackfillAsync() == 4);
+    foreach (var id in new[] { "a", "b", "c", "d", "e" })
+        Check(System.Text.Json.JsonSerializer.Serialize(await view.GetAsync(id)) ==
+              System.Text.Json.JsonSerializer.Serialize(await rebuilt.GetAsync(id)));
+    // An offline root deletion is reconciled by the next full scan, even without a change image.
+    await new NpgsqlCommand("delete from loads where id='d'", sql).ExecuteNonQueryAsync();
+    Check(await view.BackfillAsync() == 3);
+    await facilities.DeleteOneAsync(f => f.Id == "missing", ct);
+    Check(await view.GetAsync("d") is null && await receipts.Reader.ReadAsync(ct) == 0);
+}
+finally
+{
+    await stop.CancelAsync();
+    await worker;
+}
+Console.WriteLine("Passed rollback, resume, automatic facility capture, checkpoint replay, shared rename, missing insert, unrelated change, move, deletes and rebuild parity.");
+
+async Task FollowFacilities(CancellationToken token)
+{
+    try
+    {
+        var subscription = new FacilitySync(workerSql, facilities, operators);
+        await foreach (var affected in subscription.FollowAsync(token))
+            await receipts.Writer.WriteAsync(affected, token);
+    }
+    catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    finally
+    {
+        receipts.Writer.Complete();
+    }
+}
+
+async Task ExpectRejectedChange(string constraint)
+{
+    await using var interrupted = new FacilitySync(sql, facilities, operators).FollowAsync(ct).GetAsyncEnumerator();
+    try
+    {
+        await interrupted.MoveNextAsync();
+        throw new InvalidOperationException($"Expected {constraint} to reject delivery.");
+    }
+    catch (PostgresException e) when (e.ConstraintName == constraint) { }
+}
 
 static void Check(bool condition)
 {
