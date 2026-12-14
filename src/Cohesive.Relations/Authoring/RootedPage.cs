@@ -39,7 +39,14 @@ public sealed class RootedPageSources
 {
     internal readonly record struct Lookup(Type Type, string[] Keys);
     internal delegate Task<Action<RelationQueryInMemorySources>[]> Read(int limit, Lookup[] requests, CancellationToken token);
-    internal readonly Dictionary<Type, Read> Readers = [];
+    internal Dictionary<Type, Read> Readers { get; private set; } = [];
+
+    internal RootedPageSources ForPage()
+    {
+        var page = (RootedPageSources)MemberwiseClone();
+        page.Readers = new(Readers);
+        return page;
+    }
 
     /// <summary>Reads all matching rows by target ID or inverse owner ID. Throw on incomplete reads.
     /// Use global string row identities and enforce a provider-side limit with overflow detection.</summary>
@@ -83,11 +90,15 @@ public sealed partial class RootedRelation<TResult>
     /// <exception cref="InvalidOperationException">The input has no unambiguous string identity.</exception>
     public RootedChangeRoute ChangeRoute<T>() where T : class
     {
-        if (!sourceTypes.TryGetValue(typeof(T), out var shape))
-            throw new ArgumentException($"Unknown source type {typeof(T)}.");
+        var type = typeof(T);
+        if (!sourceTypes.TryGetValue(type, out var shape))
+            throw new ArgumentException($"Unknown source type {type}.");
         return ImmutableInterlocked.GetOrAdd(ref changeRoutes, shape,
             static (id, admission) => admission.Value.ChangeRoute(id), changeAdmission);
     }
+
+    internal RootedChangeRoute? ForwardLookup(Type type) =>
+        sourceTypes.TryGetValue(type, out var shape) ? changeAdmission.Value.ForwardLookup(shape) : null;
 
     /// <summary>Extracts distinct lookup keys from change images using the same identity and owner
     /// fields as page admission. Supply both images for moves, only the surviving image for inserts or deletes.</summary>

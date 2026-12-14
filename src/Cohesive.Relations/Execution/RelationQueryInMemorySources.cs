@@ -47,6 +47,18 @@ public sealed class RelationQueryInMemorySources
     string? rootIdentityField;
     internal GraphShapeId RootShape => GetGraphShape(new(plan.InputContract.Sources.Single(s => s.Role == RelationQuerySourceInputRole.RelationRoot), null));
     internal string DefaultRootIdentity => DefaultIdentityField(new(plan.InputContract.Sources.Single(), null));
+    // Join planning is optional. An ambiguous change route must not prevent
+    // opening a view or make a non-forward input require a scalar identity.
+    internal RootedChangeRoute? ForwardLookup(QualifiedShapeId shape)
+    {
+        if (Inputs.Where(input => input.Shape == shape).Take(2).ToArray() is not [var input]
+            || input.Traversal?.Input.Direction != RelationshipTraversalDirection.Forward)
+            return null;
+        var identity = DefaultStringIdentity(GetGraphShape(input).Graph.GetShape(shape));
+        return identity is null ? null : new(input.Id, shape, RelationshipTraversalDirection.Forward,
+            FieldPath.FromField(identity));
+    }
+
     internal RootedChangeRoute ChangeRoute(QualifiedShapeId shape)
     {
         var matches = Inputs.Where(input => input.Shape == shape).Take(2).ToArray();
