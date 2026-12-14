@@ -67,26 +67,45 @@ impl Compiler {
     }
 }
 
+// An editor can truncate and rewrite the entry in place. Require two equal
+// samples before invoking Lean. Recheck after both success and failure so an
+// obsolete diagnostic cannot be mistaken for the result of the latest save.
+fn compile_edit<T>(
+    previous: &mut Vec<u8>,
+    mut read: impl FnMut() -> Option<Vec<u8>>,
+    compile: impl FnOnce() -> T,
+) -> Option<T> {
+    let candidate = read()?;
+    if candidate == *previous {
+        return None;
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    if read()? != candidate {
+        return None;
+    }
+    let result = compile();
+    if read()? != candidate {
+        return None;
+    }
+    *previous = candidate;
+    Some(result)
+}
+
 fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>, files: Vec<String>) {
     // Poll only the application entry. Compile off the request executor.
     let executor = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(75));
-            let Ok(current) = fs::read(&compiler.entry) else {
+            let started = Instant::now();
+            let Some(compiled) = compile_edit(
+                &mut previous,
+                || fs::read(&compiler.entry).ok(),
+                || compiler.compile(),
+            ) else {
                 continue;
             };
-            if previous == current {
-                continue;
-            }
-            previous = current;
-            let started = Instant::now();
-            // An edit during verification supersedes the result. Leave the old
-            // revision live and let the next poll compile the newest source.
-            let result = compiler.compile().and_then(|(_, plan)| {
-                if fs::read(&compiler.entry).as_ref().ok() != Some(&previous) {
-                    return Err("source changed during compilation".into());
-                }
+            let result = compiled.and_then(|(_, plan)| {
                 executor.block_on(async { host.publish(database::bind(plan, &files)?).await })
             });
             match result {
@@ -184,4 +203,38 @@ fn publish(path: &Path, artifact: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     println!("built {}", path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compile_edit;
+
+    #[test]
+    fn partial_save_never_reaches_lean() {
+        let mut previous = b"old".to_vec();
+        let mut reads = [vec![], b"complete".to_vec()].into_iter();
+        assert_eq!(
+            compile_edit(&mut previous, || reads.next(), || panic!("partial edit")),
+            None::<()>
+        );
+        assert_eq!(previous, b"old");
+    }
+
+    #[test]
+    fn superseded_results_do_not_consume_the_next_edit() {
+        for result in [Ok("plan"), Err("unknown declaration 'main'")] {
+            let mut previous = b"old".to_vec();
+            let mut reads = [vec![], vec![], b"new".to_vec()].into_iter();
+            assert_eq!(
+                compile_edit(&mut previous, || reads.next(), || result),
+                None
+            );
+            assert_eq!(previous, b"old");
+            assert_eq!(
+                compile_edit(&mut previous, || Some(b"new".to_vec()), || result),
+                Some(result)
+            );
+            assert_eq!(previous, b"new");
+        }
+    }
 }
