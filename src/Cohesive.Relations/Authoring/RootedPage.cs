@@ -115,9 +115,16 @@ public sealed partial class RootedRelation<TResult>
 
     /// <summary>Hydrates one caller-selected page using the compiled relationships, then evaluates the original relation.
     /// Accepts one root and a distinct CLR type per traversal. A failed read or evaluation never returns a partial page.</summary>
-    public async Task<RootedPage<TResult>> ReadPageAsync<TRoot>(
+    public Task<RootedPage<TResult>> ReadPageAsync<TRoot>(
         IEnumerable<TRoot> roots, RootedPageSources bindings, RootedPageLimits limits,
-        CancellationToken cancellationToken = default) where TRoot : notnull
+        CancellationToken cancellationToken = default) where TRoot : notnull =>
+        ReadPageAsync(roots, bindings, limits, null, cancellationToken);
+
+    // Only a storage adapter with its own reverse lookup may omit dependency records.
+    // Omission never changes source admission, downstream ownership or the page budget.
+    internal async Task<RootedPage<TResult>> ReadPageAsync<TRoot>(
+        IEnumerable<TRoot> roots, RootedPageSources bindings, RootedPageLimits limits,
+        Func<RelationQueryInputId, bool>? retainDependency, CancellationToken cancellationToken) where TRoot : notnull
     {
         ArgumentNullException.ThrowIfNull(roots);
         ArgumentNullException.ThrowIfNull(bindings);
@@ -154,7 +161,8 @@ public sealed partial class RootedRelation<TResult>
         }
 
         var inputs = new Dictionary<ValueBindingId, List<PageRow>> { [contract.Sources[0].Binding] = rootRows };
-        var dependencies = new HashSet<RootDependency>();
+        List<RootDependency>? dependencies = null;
+        var dependencyCount = 0;
         var pending = contract.Traversals.ToList();
         var readers = new Dictionary<Type, RootedPageSources.Read>(bindings.Readers);
         if (pending.Count != readers.Count || pending.Select(t => t.ResultShape).Distinct().Count() != pending.Count
@@ -190,7 +198,9 @@ public sealed partial class RootedRelation<TResult>
         (RelationQueryTraversalInputContract Edge, RootedPageSources.Lookup Lookup, Dictionary<string, PageOwners> Requests)
             Prepare(RelationQueryTraversalInputContract edge)
         {
-            // Retain the owners of each request even when the provider returns no matching row.
+            var retain = retainDependency?.Invoke(edge.Input.Id) ?? true;
+            // One request map per input. Its owners already identify unique (input, key, root)
+            // triples, including repeated visits to an absent target.
             var requests = new Dictionary<string, PageOwners>();
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
             foreach (var parent in inputs[edge.From])
@@ -207,18 +217,20 @@ public sealed partial class RootedRelation<TResult>
 
             void Request(string key, string root)
             {
-                // The dependency set already deduplicates repeated visits, including
-                // those to a missing target. Most requests have just one owner.
-                if (!dependencies.Add(new(root, edge.Input.Id, key)))
-                    return;
-                if (dependencies.Count > limits.Dependencies)
-                    throw new InvalidOperationException("Page dependency limit exceeded.");
                 if (!requests.TryGetValue(key, out var owners))
                     requests.Add(key, new(root));
-                else if (owners.Others is { } others)
-                    others.Add(root);
-                else
+                else if (owners.First == root)
+                    return;
+                else if (owners.Others is null)
                     requests[key] = new(owners.First, [root]);
+                else if (!owners.Others.Add(root))
+                    return;
+
+                if (dependencyCount == limits.Dependencies)
+                    throw new InvalidOperationException("Page dependency limit exceeded.");
+                dependencyCount++;
+                if (retain)
+                    (dependencies ??= []).Add(new(root, edge.Input.Id, key));
             }
 
             return (edge, new(types[edge.ResultShape], requests.Keys.Order(StringComparer.Ordinal).ToArray()), requests);
@@ -239,6 +251,7 @@ public sealed partial class RootedRelation<TResult>
             inputs.Add(edge.Result, children);
         }
 
+        IReadOnlyCollection<RootDependency> retained = dependencies is null ? [] : dependencies;
         // Validate source coverage and placement even when projection bypasses the interpreter.
         var prepared = sources.PrepareEvaluation(Definition);
         // Reuse the admitted page on fallback. Neither provider reads nor dependencies are replayed.
@@ -250,7 +263,7 @@ public sealed partial class RootedRelation<TResult>
                 cancellationToken.ThrowIfCancellationRequested();
                 documents[i] = ToDto(projected[i]);
             }
-            return new(documents, dependencies, identities);
+            return new(documents, retained, identities);
         }
 
         // Only canonical evaluation needs portable, sorted evidence. Reuse validated
@@ -263,10 +276,10 @@ public sealed partial class RootedRelation<TResult>
         if (!outcome.IsSuccessful)
             throw new InvalidOperationException($"Page evaluation failed: {outcome.Status}. " +
                 string.Join(" ", outcome.Diagnostics.Select(d => d.Message)));
-        return new(Materialize(outcome, cancellationToken), dependencies, identities);
+        return new(Materialize(outcome, cancellationToken), retained, identities);
     }
 
-    readonly record struct PageOwners(string First, List<string>? Others = null)
+    readonly record struct PageOwners(string First, HashSet<string>? Others = null)
     {
         public string Single() => Others is null ? First
             : throw new InvalidOperationException("A direct child must belong to exactly one root.");

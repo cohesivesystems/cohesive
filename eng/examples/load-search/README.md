@@ -217,7 +217,10 @@ Deliver every committed change, including root deletes and both images of owner 
 If a stop moves from A to Z and a facility update arrives first, a source lookup can
 refresh Z while A still contains the stop. Delivering the move refreshes both. A lost
 move can leave A stale until a rebuild. Keep persisted lookup for inputs requiring
-the published owner set. Source lookups still enforce the in-memory dependency budget.
+the published owner set. The adapter materializes dependency records only for
+stored routes. The page budget still counts each distinct root, input and key
+combination, including source lookups and missing targets. Calling ReadPageAsync
+directly still returns the full dependency collection.
 
 Changing the effective routes changes the view revision. Backfill the new revision
 while delivering changes through the published binding, then rebind writers at

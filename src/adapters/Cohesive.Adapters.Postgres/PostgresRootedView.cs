@@ -58,6 +58,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// <summary>Traversal input IDs resolved against current source rows instead of published memberships.</summary>
     public IEnumerable<string> SourceLookupInputs => sourceQueries.Keys;
 
+    readonly Func<RelationQueryInputId, bool>? retainDependency;
+
     internal ImmutableSortedDictionary<string, SourceQuery> SourceQueries
     {
         init
@@ -65,6 +67,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             sourceQueries = value;
             // A persisted writer must never bind to a generation that omitted its dependency rows.
             if (value.Count == 0) return;
+            retainDependency = value.Count == routes.Count ? static _ => false : input => !value.ContainsKey(input.Value);
             revision = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
                 new { Profile = "cohesive/rooted/source/v1", revision, Queries = value })));
         }
@@ -720,7 +723,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     async Task ReplacePage(Guid generation, List<string> ids, List<TRoot> roots, WriteMode mode, CancellationToken ct)
     {
-        var page = await relation.ReadPageAsync(roots, sources, limits, ct);
+        var page = await relation.ReadPageAsync(roots, sources, limits, retainDependency, ct);
         var present = page.RootIds.ToHashSet(StringComparer.Ordinal);
         if (!present.IsSubsetOf(ids.ToHashSet(StringComparer.Ordinal)))
             throw new InvalidOperationException("Root reader returned unrelated identities.");
@@ -749,11 +752,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             """, generation, JsonSerializer.Serialize(present.Select(root => new { root, body = bodies.GetValueOrDefault(root) })));
 
         if (StoresDependencies)
-        {
-            if (sourceQueries.Count != 0)
-                dependencies = dependencies.Where(d => !sourceQueries.ContainsKey(d.Input.Value)).ToArray();
             AddDependencies(batch, mode, generation, present, dependencies);
-        }
         var advance = mode == WriteMode.Scan ? Add(batch, $"""
             update {store}.cohesive_root_generations set last_root=$2 where id=$1 and last_root is not null
             """, generation, ids[^1]) : null;
