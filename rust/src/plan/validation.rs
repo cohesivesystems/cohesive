@@ -94,6 +94,7 @@ impl Refinements {
             .ok()
             .map(|i| &self.schemas[i])
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn same_state(&self, other: &Self) -> bool {
         self.state == other.state
             && self
@@ -401,5 +402,27 @@ impl Plan {
         };
         self.command
             .decode(obj, &self.enums, self.validation.as_ref())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Shape {
+    /// Materialize JSON only when a caller requests the normalized command.
+    pub(crate) fn normalized(&self, row: Row) -> Object {
+        self.0
+            .iter()
+            .zip(row)
+            .map(|((name, k), value)| {
+                let json = match (k, value) {
+                    (Kind::Collection(item), Value::Records(rows)) => Json::Array(
+                        rows.into_iter()
+                            .map(|r| Json::Object(item.normalized(r)))
+                            .collect(),
+                    ),
+                    (_, scalar) => serde_json::to_value(scalar).expect("admitted scalar"),
+                };
+                (name.clone(), json)
+            })
+            .collect()
     }
 }

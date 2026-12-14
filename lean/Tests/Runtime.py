@@ -388,6 +388,9 @@ def check_validation(directory):
     ]:
         write_model(bad, model | {"refinements": specs | patch})
         run(RUNTIME, "run", bad, error=diagnostic)
+    huge = quantity | {"bounds": {"range": [1, 2 ** 53]}}
+    write_model(bad, model | {"refinements": specs | {"schemas": [huge, note]}})
+    run(CLI, "types", bad, error="safe JavaScript integers")
     write_model(bad, model | {"version": 3})
     run(RUNTIME, "run", bad, error="refinements require")
     for invalid in [{"low": 0}, {"note": "too long!"}]:

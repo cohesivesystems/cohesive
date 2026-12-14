@@ -3,12 +3,15 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 mod entities;
 mod expressions;
 mod model;
 mod transitions;
+#[cfg(not(target_arch = "wasm32"))]
+mod typescript;
 mod validation;
 
 use expressions::{Bindings, Expr};
@@ -52,6 +55,8 @@ struct Artifact<'a> {
 }
 
 /// Immutable, validated executable revision for the in-memory target.
+// The browser prepares the same validated contract but never mounts routes or stores seeds.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub struct Plan {
     pub(crate) revision: String,
     enums: Catalog,
@@ -66,6 +71,7 @@ pub struct Plan {
     domain: Option<entities::Prepared>,
     pub(crate) seeds: BTreeMap<(String, String), Row>,
     pub(crate) route: String,
+    outputs: Option<Outputs>,
     responses: BTreeMap<String, Response>,
     invariant: Expr<usize>,
     guards: Vec<(Expr<usize>, String)>,
@@ -84,6 +90,7 @@ pub fn package(model: &str) -> String {
 impl Plan {
     /// Check integrity, schema, references and target support before admission.
     pub fn load(bytes: &[u8]) -> Check<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
         let start = Instant::now();
         let artifact: Artifact =
             serde_json::from_slice(bytes).map_err(|e| format!("artifact: {e}"))?;
@@ -92,11 +99,13 @@ impl Plan {
             return Err("model SHA-256 mismatch".into());
         }
         let model: Model = serde_json::from_str(raw).map_err(|e| format!("model: {e}"))?;
+        #[cfg(not(target_arch = "wasm32"))]
         let decoded = Instant::now();
         let source = model.source.clone();
         let plan = model
             .prepare(artifact.sha256)
             .map_err(|e| format!("{source}: {e}"))?;
+        #[cfg(not(target_arch = "wasm32"))]
         eprintln!(
             "{} {} revision={} bytes={} decode_hash={:?} prepare={:?}",
             plan.source,
@@ -245,6 +254,7 @@ impl Model {
             command: self.command,
             seeds,
             route: self.post,
+            outputs: self.outputs,
             responses,
             invariant,
             guards,
@@ -264,6 +274,12 @@ impl Plan {
         self.validation.is_some()
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn snapshot(&self, obj: Object) -> Check<Row> {
+        self.state.read(obj, &self.enums)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn same_state(&self, other: &Self) -> bool {
         self.domain == other.domain
             && self.state == other.state
@@ -274,6 +290,7 @@ impl Plan {
             )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn same_kind(&self, k: &Kind, other: &Self) -> bool {
         match k {
             Kind::Enum(id) => self.enums[id] == other.enums[id],

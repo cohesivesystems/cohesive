@@ -104,7 +104,7 @@ Write event fields and response cases in declaration order. Lean checks names,
 types and completeness, even for enum members the current body never returns.
 The portable target accepts flat scalar event fields and literal enum returns
 and rejections. The two-argument `Application` keeps legacy text outputs.
-[HTTP examples](../rust/README.md#partitioned-entities) show
+[HTTP and browser examples](../rust/README.md#partitioned-entities) show
 how the same decisions use enum wire tokens. Run
 `lake env lean --run Examples/Fulfillment.lean fixtures` to inspect them.
 
@@ -198,7 +198,7 @@ export as unresolved. Predicate satisfiability alone cannot establish that
 the full contract has an inhabitant.
 
 Run `lake build Cohesive.Portable` and `lake env lean --run Examples/Stock.lean fixtures`
-for the 60 reference cases. See the [HTTP example](../rust/README.md#validate-a-stock-command)
+for the 60 reference cases. See the [HTTP and WebAssembly example](../rust/README.md#validate-a-stock-command)
 for the deployed behavior.
 
 ## Closed enums

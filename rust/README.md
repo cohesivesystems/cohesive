@@ -13,6 +13,7 @@ Azure or application-specific Rust code.
 | [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
 | [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
 | [host](src/host/mod.rs) and [HTTP](src/host/http.rs) | Publish revisions, own in-memory rows and commit under a per-key lock |
+| [TypeScript](src/plan/typescript.rs) and [Wasm](src/wasm.rs) | Generate bindings and run the shared interpreter locally |
 | [cohesive](src/bin/cohesive.rs) and [cohesive-runtime](src/bin/cohesive-runtime.rs) | Build and watch sources, or run an existing artifact |
 
 ## Run the sample
@@ -74,6 +75,7 @@ From `lean/` with the CLI and solver on PATH run
 
 ```sh
 cohesive build Examples/Orders.lean orders.cohesive
+cohesive types orders.cohesive
 cohesive-runtime run orders.cohesive
 ```
 
@@ -90,7 +92,12 @@ The current policy requires an explicit restart, which loses in-memory state.
 Enum applications without validation or collections use IR v2. Its `enums` catalog binds each ID to
 one revision with unique case IDs and JSON strings. Fields reference the ID.
 Literal expressions carry the ID and case ID. Preparation checks both and
-resolves the wire code once. The interpreter supports IR versions 1 through 7.
+resolves the wire code once. The generated TypeScript `EnumValues` maps IDs
+to unions of accepted JSON strings. The existing Driver artifact stays on v1.
+The interpreter supports IR versions 1 through 7. Run `bash rust/browser.sh
+rust/target/orders.cohesive` after packaging to select the order example for
+the static demo. Run the script without arguments to restore the Driver demo
+before running the browser suite.
 
 ## Partitioned entities
 
@@ -129,7 +136,20 @@ rejection and HTTP mapping names a stable case ID in the outcome schema.
 response per declared case in order. The decision uses the catalog's JSON
 token. Earlier formats continue to use text emissions and outcomes.
 
-Decisions project reference keys from the
+Build the browser bundle with `bash rust/browser.sh rust/target/fulfillment.cohesive`
+from the repository root. The generated TypeScript exports `Command`, `Event`,
+`Outcome`, `domain`, `Key` and `References`. Given a same-origin host, a caller can use
+
+```ts
+import { app, type Key } from "./application.js";
+
+const key: Key = { partition: "west", id: "r1" };
+const result = await app.invoke(location.origin, key, { reason: "OrderCancelled" });
+for (const event of result.emissions) console.log(event.sku, event.quantity, event.reason);
+console.log(result.references.sku); // example/inventory, revision 4, west, sku1
+```
+
+Both native decisions and local previews project reference keys from the
 resulting row. A key includes the entity ID, revision, partition and local ID.
 Cross-entity queries and referential integrity checks are outside this slice.
 
@@ -152,9 +172,14 @@ IR v7 enables `add` and `sub` in transition guards and bodies. The compiler
 checks [every evaluated intermediate](../lean/Cohesive/Portable/Arithmetic.lean)
 over the admitted input and state domain, including computations in events.
 The [shared evaluator](src/plan/expressions.rs) uses checked signed 64-bit
-operations. If a malformed producer supplies an
+operations in both native Rust and Wasm. If a malformed producer supplies an
 overflowing computation despite the verification marker, the host returns
-HTTP 500 and discards the entire candidate and its events. Arithmetic in input predicates and invariants fails plan preparation.
+HTTP 500 and discards the entire candidate and its events. Preview reports
+an error. Arithmetic in input predicates and invariants fails plan preparation.
+
+Build the browser client with `bash rust/browser.sh rust/target/inventory.cohesive`.
+The TypeScript transport requires safe JavaScript integers on input and output.
+Every stock quantity and resulting balance in this example fits that range.
 
 ## Validate a stock command
 
@@ -193,7 +218,7 @@ contains a revision, code, message and either integer range or text length.
 The ordered `refinements.state` and `refinements.command` bindings pair field
 names with IDs. A definition is stored once and participates in the model
 digest. Preparation rejects unresolved IDs, duplicate bindings and
-incompatible base kinds. The runtime checks initial rows
+incompatible base kinds. The runtime checks initial rows, browser snapshots
 and candidate states against their refinements and the explicit invariant.
 Changing a retained state's binding or definition requires an explicit
 restart. This in-memory adapter discards data on restart.
@@ -217,6 +242,97 @@ Text length counts UTF-16 code units.
 * A domain rejection remains a decision with `applied: false`, even if a
   declared outcome also uses HTTP 422. Older v1 and v2 applications keep
   their original HTTP 400 response for malformed commands.
+* Build the sample browser with `bash rust/browser.sh rust/target/stock.cohesive`
+  from the repository root after packaging. The generated `Command` type
+  references `RefinedValues`, which maps each ID to its wire type. The exported
+  `refinements` metadata supplies limits and messages to the generated number
+  and text controls. Edit the JSON directly to supply null, omit fields or
+  change recipients. TypeScript generation rejects integer bounds or revisions
+  outside the safe JavaScript range. The local validator accepts unknown JSON
+  data without requiring a state snapshot. A successful result narrows
+  `note` to a required string. Preview and HTTP submission independently
+  enforce validation and surface structured failures as `ValidationError`
+  with an `issues` property.
+
+```ts
+const result = local.validate({ low: 1, high: 2, notify: [{ name: "Jo" }] });
+if (result.valid) {
+  console.log(result.value.note.length);
+} else {
+  for (const { path, code, message } of result.errors) console.log(path, code, message);
+}
+```
+
+The browser can provide early feedback. The native host rechecks the exact
+revision against its own state. [Follow-up #717](https://github.com/cohesivesystems/cohesive/issues/717)
+covers richer forms, OpenAPI projections and checks that need other records.
+
+## Browser and TypeScript
+
+[Browser integration #708](https://github.com/cohesivesystems/cohesive/issues/708)
+has two independent entry points. The generated TypeScript client can submit
+commands over HTTP without loading WebAssembly. For local evaluation, a browser
+or worker loads the same verified artifact into a WebAssembly build of the
+Rust interpreter. A preview takes a caller-owned snapshot, returns a candidate
+and ordered emissions, and has no storage or delivery authority.
+
+After building the sample with `bash rust/package.sh`, run these commands at
+the repository root with the workspace TypeScript compiler installed. Set
+`TSC` to another path to the same compiler if needed.
+
+```sh
+rustup target add wasm32-unknown-unknown
+bash rust/browser.sh rust/target/fleet.cohesive
+python3 -m http.server 8080 --bind 127.0.0.1 --directory rust/target/browser
+```
+
+Open [the preview](http://127.0.0.1:8080/) to select a seed, edit the state
+or command, and inspect the local decision. The browser archive
+`rust/target/cohesive-browser.tar.gz` includes the static page, interpreter,
+artifact, generated ESM, TypeScript sources and declarations. Only distribute
+artifacts whose entire model, including seeds and rules, is safe to disclose.
+For a server-only model, deploy just `application.js`, `runtime.js` and their
+type declarations.
+
+```ts
+import { app, type State, type Command } from "./application.js";
+
+const snapshot: State = { Active: false, RemainingBlockers: 0, Label: "pending" };
+const command: Command = { ExpectedBlockers: 0 };
+const bytes = async (path: string) => (await fetch(path)).arrayBuffer();
+const local = await app.load(await bytes("./cohesive.wasm"), await bytes("./application.cohesive"));
+const candidate = local.preview(snapshot, command);
+
+// Explicit user action, with the API mounted on the same origin
+const committed = await app.invoke(location.origin, "ready", command);
+```
+
+The static preview only runs locally. To use `invoke` in a browser, route the
+declared POST path to the native host on the same origin and forward the
+`x-cohesive-revision` header both ways. The host checks a supplied revision
+under its publication lease before evaluation and returns 412 on mismatch.
+The revision identifies rules. Row versions are separate. The server always reads
+its own current snapshot. Reconcile against the returned decision. Avoid
+automatic retries after a transport or decoding failure because a write may
+already have committed.
+
+`cohesive types FILE` projects the validated plan to TypeScript on stdout.
+Rebuild the bundle on each new artifact revision. Browser code checks the
+revision before preview, and domain rejections remain typed results. Numeric
+inputs and outputs must be safe JavaScript integers. The original artifact
+crosses the boundary as bytes so JavaScript never reconstructs the signed
+integer literals or the bytes covered by the hash.
+
+[wasm.rs](src/wasm.rs) exposes a synchronous, instance-owned byte buffer and
+three versioned calls for loading, validation and preview. The wrapper copies a request before each call and consumes
+the result immediately. It refreshes views after potential memory growth.
+Use a worker for large or frequent synchronous previews. No external Wasm
+binding library, Lean installation or server is required in the browser.
+
+Run `python3 rust/browser/test.py` after building both bundles. Set `CHROME`
+if Chrome is outside the usual locations. The test uses an isolated headless
+profile, compares the packaged interpreter with the Lean fixtures, exercises
+the preview page and proxies real commands to the native host.
 
 ## What crosses the boundary
 

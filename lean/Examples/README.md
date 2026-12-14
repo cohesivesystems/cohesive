@@ -18,6 +18,7 @@ For an extracted SDK, run `export PATH="$PWD/bin:$PATH"` from its root.
 ```sh
 cohesive verify Examples/Stock.lean
 cohesive build Examples/Stock.lean stock.cohesive
+cohesive types stock.cohesive
 cohesive-runtime run stock.cohesive
 ```
 
@@ -81,5 +82,5 @@ under `Proofs/`. Put shared declarations under `Shared/`, such as
 at startup. Restart the watcher after editing shared files. The package script builds each top-level entry using its
 lowercase filename stem. Reserve stdout for the verified model. Supply a
 `fixtures` mode with deterministic Lean results and exercise it against
-the relevant native interpreter. For example, run
+the relevant native and browser interpreters. For example, run
 `lake env lean --run Examples/Stock.lean fixtures`.

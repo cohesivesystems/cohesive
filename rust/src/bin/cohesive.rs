@@ -99,9 +99,17 @@ async fn main() -> std::process::ExitCode {
 async fn drive() -> Result<(), String> {
     let started = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [mode, path] = args.as_slice()
+        && mode == "types"
+    {
+        let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        print!("{}", Plan::load(&bytes)?.typescript()?);
+        return Ok(());
+    }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
-    let usage =
-        format!("usage: cohesive dev|verify|build [{DEFAULT_ENTRY}] [fleet.cohesive (build only)]");
+    let usage = format!(
+        "usage: cohesive dev|verify|build [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive types FILE"
+    );
     let Some(mode) = args.first() else {
         return Err(usage);
     };

@@ -13,6 +13,7 @@ pub(super) struct Outputs {
 
 pub(super) struct Response {
     pub(super) wire: String,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) code: u16,
 }
 
@@ -210,6 +211,7 @@ impl Plan {
 }
 
 impl Decision<'_> {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn status(&self) -> u16 {
         self.outcome.code
     }

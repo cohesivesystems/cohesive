@@ -54,6 +54,7 @@ fn selector(shape: &Shape, field: &str) -> Check<usize> {
 
 impl Domain {
     /// Include referenced shapes when checking whether retained rows are compatible.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn kinds(&self) -> impl Iterator<Item = &Kind> {
         self.entities
             .iter()

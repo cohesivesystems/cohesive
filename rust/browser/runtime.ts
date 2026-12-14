@@ -1,0 +1,143 @@
+/** Shared ESM entry for browsers, workers and TypeScript clients. */
+export interface Decision<State, Outcome extends string, Event = string> {
+  readonly applied: boolean;
+  readonly after: State;
+  readonly emissions: readonly Event[];
+  readonly outcome: Outcome;
+}
+
+/** Paths use JSON Pointer. Codes remain stable when messages are localized. */
+export interface InputIssue {
+  readonly path: string;
+  readonly code: string;
+  readonly message: string;
+}
+
+interface Issues {
+  readonly errors: readonly InputIssue[];
+  readonly truncated: boolean;
+}
+
+export type ValidationResult<Command> =
+  | { readonly valid: true; readonly value: { readonly [K in keyof Command]-?: NonNullable<Command[K]> } }
+  | ({ readonly valid: false } & Issues);
+
+export class ValidationError extends Error {
+  constructor(readonly issues: Issues) {
+    super(issues.errors.map(e => `${e.path} ${e.message}`).join("\n"));
+    this.name = "ValidationError";
+  }
+}
+
+/** Same local IDs can address different rows in different partitions. */
+export interface PartitionKey<Entity extends string = string> {
+  readonly entity?: Entity;
+  readonly partition: string;
+  readonly id: string;
+}
+
+export type ReferenceKeys<Links extends readonly {
+  field: string; target: string; revision: number;
+}[]> = {
+  readonly [L in Links[number] as L["field"]]: Required<PartitionKey<L["target"]>> & {
+    readonly revision: L["revision"];
+  };
+};
+
+interface Binding {
+  readonly entity: string;
+  readonly operation: string;
+  readonly revision: string;
+  readonly post: string;
+}
+
+interface Interpreter extends WebAssembly.Exports {
+  memory: WebAssembly.Memory;
+  input(length: number): number;
+  output(): number;
+  load_v1(): number;
+  preview_v1(): number;
+  validate_v1(): number;
+}
+
+const utf8 = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+// The native target supports i64. Never let a rounded number drive a decision.
+function exact(_key: string, value: unknown): unknown {
+  if (typeof value === "number" && (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER)) {
+    throw new RangeError("Cohesive integers must be safe JavaScript integers");
+  }
+  return value;
+}
+
+/** Bind generated application types to one exact model revision. */
+export function bind<State, Command, Outcome extends string,
+  Key extends string | PartitionKey = string, References = never, Event = string>(binding: Binding) {
+  const { revision, post } = binding;
+  type Result = Decision<State, Outcome, Event> &
+    ([References] extends [never] ? unknown : { readonly references: References });
+
+  /** Load the raw artifact once. No network or storage operations occur during preview. */
+  async function load(wasm: ArrayBuffer, artifact: ArrayBuffer) {
+    const { instance } = await WebAssembly.instantiate(wasm);
+    const api = instance.exports as Interpreter;
+    function exchange(bytes: Uint8Array, call: () => number) {
+      const ptr = api.input(bytes.length);
+      // Either call may grow linear memory and detach the previous view.
+      new Uint8Array(api.memory.buffer, ptr, bytes.length).set(bytes);
+      const size = call();
+      const reply = decoder.decode(new Uint8Array(api.memory.buffer, api.output(), Math.abs(size)));
+      if (size < 0) throw new Error(reply);
+      return JSON.parse(reply, exact);
+    }
+    if (exchange(new Uint8Array(artifact), api.load_v1) !== revision) {
+      throw new Error("Application revision changed. Regenerate the TypeScript bindings.");
+    }
+    return {
+      revision,
+      /** Check untrusted JSON before a snapshot or server is available. */
+      validate(input: unknown): ValidationResult<Command> {
+        const json = JSON.stringify(input, exact);
+        if (json === undefined) throw new TypeError("Expected a JSON value");
+        const result = exchange(utf8.encode(json), api.validate_v1);
+        return { valid: !("errors" in result), ...result };
+      },
+      preview(snapshot: State, command: Command): Result {
+        const result = exchange(utf8.encode(JSON.stringify([snapshot, command], exact)), api.preview_v1);
+        if ("errors" in result) throw new ValidationError(result);
+        return result;
+      },
+    };
+  }
+
+  /** The server re-evaluates the command against its own row under the pinned revision. */
+  async function invoke(origin: string, key: Key, command: Command, signal?: AbortSignal): Promise<Result> {
+    const valid = (s: string) => typeof s === "string" && /^[a-zA-Z0-9_-]+$/.test(s);
+    const id = typeof key === "string" ? key : key?.id;
+    if (!valid(id)) throw new Error("Invalid entity ID");
+    let path = post.replace("{id}", id);
+    if (post.includes("{partition}")) {
+      if (typeof key === "string" || !valid(key.partition)) throw new Error("Invalid entity partition");
+      if (key.entity !== undefined && key.entity !== binding.entity) throw new Error("Wrong entity type");
+      path = path.replace("{partition}", key.partition);
+    } else if (typeof key !== "string") {
+      throw new Error("Unexpected partitioned key");
+    }
+    const response = await fetch(new URL(origin).origin + path, {
+      method: "POST", signal, redirect: "error",
+      headers: { "content-type": "application/json", "x-cohesive-revision": revision },
+      body: JSON.stringify(command, exact),
+    });
+    if (response.headers.get("x-cohesive-revision") !== revision) {
+      throw new Error("Server revision mismatch. Refresh the application before retrying.");
+    }
+    const result = JSON.parse(await response.text(), exact);
+    // Domain rejections (including 409 and 422) are ordinary typed decisions.
+    if ("errors" in result) throw new ValidationError(result);
+    if ("error" in result) throw new Error(result.error);
+    return result;
+  }
+
+  return Object.freeze({ ...binding, load, invoke });
+}

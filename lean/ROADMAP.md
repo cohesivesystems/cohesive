@@ -32,13 +32,13 @@ TypeScript or HTTP handlers would create an additional source of behavior.
 
 1. **Entity catalog** ([#711](https://github.com/cohesivesystems/cohesive/issues/711)).
    The first slice binds one operation to Reservation and resolves Order
-   and InventoryItem as reference targets. Native tests exercise
+   and InventoryItem as reference targets. Native and browser tests exercise
    two partitions sharing a local ID. Further work will bind several operations
    to the same catalog and execute reads across entities.
 2. **Typed operations and arithmetic** ([#712](https://github.com/cohesivesystems/cohesive/issues/712),
    [#713](https://github.com/cohesivesystems/cohesive/issues/713)).
    MarkReleased exercises schema-indexed commands, events and outcomes with
-   exhaustive HTTP mappings in native Rust. Inventory checks signed
+   exhaustive HTTP mappings in native Rust and Wasm. Inventory checks signed
    64-bit intermediates at export and execution. Its [Lean proofs](Examples/Proofs/Inventory.lean)
    cover stock bounds and immediate compensation. The next step is to bind
    the inventory operation to the fulfillment process and its reservation facts.
@@ -63,7 +63,8 @@ TypeScript or HTTP handlers would create an additional source of behavior.
    contextual validation, authorization and concurrency at the native commit.
 
 For each slice, add an example under [Examples](Examples) and use Lean to
-generate expected results. Extend [native tests](Tests/Runtime.py) where supported. Include invalid
+generate expected results. Extend [native tests](Tests/Runtime.py) and
+[browser tests](../rust/browser/test.mjs) where supported. Include invalid
 artifacts and unsupported capabilities. Demonstrate deterministic regeneration
 and explain any deliberate change to the wire version or fingerprint.
 
