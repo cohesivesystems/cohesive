@@ -290,6 +290,18 @@ public sealed class PostgresArrayProjectionTests
             Assert.Equal("é", Assert.Single(await latinStore.Query(query, 2, 11).RequireCompiledProjection().ReadAsync(2)).Identifier);
             await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() =>
                 latinStore.Query(query, 2, 10).RequireCompiledProjection().ReadAsync(2));
+
+            // Force multiple receives in the first row. Later fields and the next row
+            // must still be decoded once and charged to the same page budget.
+            await using var expand = db.CreateCommand($"UPDATE {schema}.entries SET id=repeat('π', 65536) WHERE number=3");
+            await expand.ExecuteNonQueryAsync();
+            const int bytes = 2 * 65536 + 1 + 2 * (sizeof(int) + 5);
+            var wide = new Entry(3, "local", new string('π', 65536));
+            var exact = store.Query(query, 2, bytes).RequireCompiledProjection();
+            Assert.Equal(new[] { wide, expected[1] }, await exact.ReadAsync(0));
+            var shortPage = store.Query(query, 2, bytes - 1).RequireCompiledProjection();
+            await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => shortPage.ReadAsync(0));
+            Assert.Equal(wide, Assert.Single(await shortPage.ReadAsync(2)));
         }
         finally
         {

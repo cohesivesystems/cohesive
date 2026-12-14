@@ -226,21 +226,54 @@ internal static class PostgresNpgsqlExecution
         return ConsumeProjectionAsync(source, transaction, invocation, token, null, reusable, buffered,
             command.ResultTypes.Length, Decode);
 
-        async ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
+        ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
         {
             cancellation.ThrowIfCancellationRequested();
             var row = page.NextRow();
             if (row.Length != command.ResultTypes.Length)
                 throw new InvalidOperationException("The native row width differs from its compiled projection.");
+            // Most rows are already resident. Only suspend once a header or payload
+            // actually needs I/O, then resume at that exact ordinal.
             for (var i = 0; i < row.Length; i++)
             {
-                if (buffered ? reader.IsDBNull(i) : await reader.IsDBNullAsync(i, cancellation).ConfigureAwait(false))
-                    row[i] = default;
-                else
-                    row[i] = await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i,
-                        command.ResultTypes[i], budget, cancellation, buffered, page.ScalarBytes, utf8Text, page.Modes).ConfigureAwait(false);
+                var cell = ReadCell(reader, budget, cancellation, i);
+                if (!cell.IsCompletedSuccessfully)
+                    return FinishRowAsync(reader, budget, cancellation, row, i, cell);
+                row[i] = cell.Result;
             }
+            return ValueTask.CompletedTask;
         }
+
+        async ValueTask FinishRowAsync(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken cancellation, PostgresArrayCell[] row, int i, ValueTask<PostgresArrayCell> pending)
+        {
+            row[i] = await pending.ConfigureAwait(false);
+            for (i++; i < row.Length; i++)
+                row[i] = await ReadCell(reader, budget, cancellation, i).ConfigureAwait(false);
+        }
+
+        ValueTask<PostgresArrayCell> ReadCell(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken cancellation, int i)
+        {
+            if (buffered)
+                return reader.IsDBNull(i) ? default : ReadValue(reader, budget, cancellation, i);
+
+            var header = reader.IsDBNullAsync(i, cancellation);
+            if (!header.IsCompletedSuccessfully)
+                return AfterHeaderAsync(header, reader, budget, cancellation, i);
+            return header.Result ? default : ReadValue(reader, budget, cancellation, i);
+        }
+
+        async ValueTask<PostgresArrayCell> AfterHeaderAsync(Task<bool> header, NpgsqlDataReader reader,
+            PostgresNpgsqlResultBudget budget, CancellationToken cancellation, int i) =>
+            await header.ConfigureAwait(false)
+                ? default
+                : await ReadValue(reader, budget, cancellation, i).ConfigureAwait(false);
+
+        ValueTask<PostgresArrayCell> ReadValue(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken cancellation, int i) =>
+            PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i,
+                command.ResultTypes[i], budget, cancellation, buffered, page.ScalarBytes, utf8Text, page.Modes);
     }
 
     internal static ValueTask ProjectAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,
