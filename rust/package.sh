@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Build a host-platform developer bundle and a minimal standalone deployment.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo build --manifest-path rust/Cargo.toml --release --locked
+out="$PWD/rust/target"
+export PATH="$out/release:$PATH"
+(
+  cd lean
+  for entry in Examples/*.lean; do
+    name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
+    cohesive build --browser "$entry" "$out/$name.cohesive"
+  done
+)
+tar -czf "$out/cohesive-service.tar.gz" -C "$out" fleet.cohesive -C "$out/release" cohesive-runtime
+mkdir -p "$out/sdk/bin"
+cp "$out/release/cohesive" "$out/release/cohesive-runtime" "$out/sdk/bin/"
+tar -czf "$out/cohesive-sdk.tar.gz" \
+  -C "$out/sdk" bin/cohesive bin/cohesive-runtime \
+  -C "$PWD/lean" lean-toolchain lakefile.toml lake-manifest.json Cohesive Cohesive.lean Bridge/Main.lean Examples Examples.lean Tests/Entities.lean Tests/Enums.lean Tests/SMT.lean Tests/Runtime.py
+echo "Created $out/cohesive-{sdk,service}.tar.gz"

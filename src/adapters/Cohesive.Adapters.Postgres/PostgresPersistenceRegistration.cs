@@ -18,6 +18,7 @@ public sealed partial class PostgresPersistenceRegistration
 {
     readonly PostgresNpgsqlRuntimeBinding runtime;
     readonly PostgresPersistenceBindings bindings;
+    internal PostgresNpgsqlRuntimeBinding Runtime => runtime;
     Dictionary<QualifiedShapeId, (EntityDefinition Entity, PostgresEntityRepositoryMapping Mapping)> tables => bindings.Tables;
 
     internal PostgresPersistenceRegistration(PostgresNpgsqlRuntimeBinding runtime, PostgresPersistenceBindings bindings)
