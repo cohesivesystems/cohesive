@@ -125,6 +125,23 @@ public sealed class ServiceImplementationPlan
         });
     }
 
+    /// <summary>Admits an atomic subject command and the repositories selected by its generated dependencies.</summary>
+    /// <typeparam name="T">The finite command outcomes.</typeparam>
+    /// <param name="definition">Owning API.</param>
+    /// <param name="command">Subject projection retaining the exact atomic process.</param>
+    public void ImplementProcess<T>(ApiDefinition definition, ServiceSubjectApi<T> command) where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        var process = command.AtomicModel;
+        var dependencies = new ServiceDependencies().Process(process);
+        Contribute(definition, () =>
+        {
+            RequireRepositories(dependencies.RepositoryRequirements(process.Definition.Definition));
+            RequireQueries(dependencies);
+            ImplementServiceOperation(definition, command.Responses.Endpoint, command.Declaration, command.OperationId);
+        });
+    }
+
     /// <summary>Admits a typed terminal process endpoint against its exact service authority.</summary>
     /// <typeparam name="TRequest">Command input.</typeparam><typeparam name="TResult">Terminal result.</typeparam>
     /// <param name="definition">Owning API.</param><param name="endpoint">Original typed process endpoint.</param>

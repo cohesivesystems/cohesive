@@ -81,6 +81,41 @@ public sealed class ServiceApiBindingsBuilder
         });
     }
 
+    /// <summary>Registers subject commands sharing a transaction authority and an admission policy.</summary>
+    /// <typeparam name="T">Terminal outcomes declared by the commands.</typeparam>
+    /// <param name="scope">Trusted authority and partition for each independent transaction.</param>
+    /// <param name="authorization">Checks the selected operation and each accessed resource.</param>
+    /// <param name="commands">One or more PostSubject declarations. The batch is admitted as a unit.</param>
+    /// <returns>This builder for subsequent contributions.</returns>
+    public ServiceApiBindingsBuilder BindAtomic<T>(InteractionAuthorityScope scope,
+        IServiceInvocationAuthorization authorization, params ServiceSubjectApi<T>[] commands) where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(authorization);
+        ArgumentNullException.ThrowIfNull(commands);
+        if (commands.Length == 0 || Array.Exists(commands, command => command is null))
+            throw new ArgumentException("Provide at least one command and no null entries.", nameof(commands));
+
+        var definition = new ApiDefinition(commands.Select(command => command.Responses.Endpoint).ToArray());
+        return Implement(commands, definition, _ =>
+        {
+            foreach (var command in commands)
+            {
+                Plan.ImplementProcess(definition, command);
+                var endpoint = command.Responses.Endpoint;
+                AspNetAuthorizationPolicyResolver? policies = null;
+                ConfigureServices(services => policies = ServiceProcessHttpAuthorization.Register(
+                    services, endpoint, command.Operation, authorization));
+                Add(storage =>
+                {
+                    var runtime = command.BindAtomic(storage, scope, authorization);
+                    return new([endpoint], routes => routes.MapServiceSubjectProcess(command, runtime, policies)
+                        .WithMetadata(command.Operation), []);
+                });
+            }
+        });
+    }
+
     internal void Add(Func<IServicePersistence, PreparedApiContribution> prepare) => state.Edit(() => { contributions.Add((_, persistence) => prepare(persistence)); return this; });
     internal void Add(Func<IServiceProcessLifetime, IServicePersistence, PreparedApiContribution> prepare) =>
         state.Edit(() => { contributions.Add(prepare); return this; });

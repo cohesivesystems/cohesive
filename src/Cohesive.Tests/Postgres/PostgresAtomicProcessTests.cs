@@ -125,7 +125,7 @@ public sealed class PostgresAtomicProcessTests
             id => id, project ?? (s => s!.Units)))
     ];
 
-    static PostgresPersistenceRegistration Storage(NpgsqlDataSource database, string stock, string orders) =>
+    internal static PostgresPersistenceRegistration Storage(NpgsqlDataSource database, string stock, string orders) =>
         PostgresPersistenceBindings.Define(new("shop"), b =>
         {
             b.Entity(Stocks, PostgresEntityRepositoryMapping.For(Stocks).Table("public", stock)
