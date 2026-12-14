@@ -4,6 +4,7 @@ using System.Collections.Immutable;
 using System.Data;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Text;
 using Cohesive.Model;
 using Npgsql;
 using NpgsqlTypes;
@@ -426,13 +427,12 @@ internal static class PostgresNpgsqlBoundedResult
         ArgumentNullException.ThrowIfNull(budget);
         cancellationToken.ThrowIfCancellationRequested();
 
-        List<CharacterSegment> segments = [];
+        List<CharacterSegment>? segments = null;
         char[]? current = null;
-        var encoded = ArrayPool<byte>.Shared.Rent(
-            SqlUtf8.GetMaximumByteCount(CharacterSegmentLength));
+        byte[]? encoded = null;
         var currentLength = 0;
         var totalLength = 0;
-        var encoder = SqlUtf8.CreateEncoder();
+        Encoder? encoder = null;
         try
         {
             while (true)
@@ -441,18 +441,26 @@ internal static class PostgresNpgsqlBoundedResult
                 var read = await source.ReadAsync(
                     current.AsMemory(currentLength, CharacterSegmentLength - currentLength),
                     cancellationToken).ConfigureAwait(false);
+                // ASCII has one byte per character. After the first non-ASCII
+                // chunk the encoder must see every chunk, including a possible
+                // low surrogate at the start of the next provider read.
+                var chunk = current.AsSpan(currentLength, read);
+                if (encoder is null && Ascii.IsValid(chunk))
+                    budget.Consume(read);
+                else
+                {
+                    encoder ??= SqlUtf8.CreateEncoder();
+                    encoded ??= ArrayPool<byte>.Shared.Rent(SqlUtf8.GetMaximumByteCount(CharacterSegmentLength));
+                    encoder.Convert(chunk, encoded, flush: read == 0, out var chars, out var bytes, out var complete);
+                    if (!complete || chars != chunk.Length)
+                        throw new InvalidOperationException("The bounded UTF-8 encoder did not consume its maximum-sized input buffer.");
+                    budget.Consume(bytes);
+                }
+
                 if (read == 0)
                 {
-                    encoder.Convert(
-                        ReadOnlySpan<char>.Empty,
-                        encoded,
-                        flush: true,
-                        out _,
-                        out var terminalBytes,
-                        out var terminalComplete);
-                    if (!terminalComplete)
-                        throw new InvalidOperationException("The bounded UTF-8 encoder did not flush into its maximum-sized buffer.");
-                    budget.Consume(terminalBytes);
+                    if (segments is null)
+                        return SqlUtf8.RequireText(new string(current, 0, currentLength), nameof(source));
                     if (currentLength > 0)
                     {
                         segments.Add(new(current, currentLength));
@@ -461,20 +469,11 @@ internal static class PostgresNpgsqlBoundedResult
                     break;
                 }
 
-                encoder.Convert(
-                    current.AsSpan(currentLength, read),
-                    encoded,
-                    flush: false,
-                    out var charactersEncoded,
-                    out var encodedBytes,
-                    out var encodingComplete);
-                if (charactersEncoded != read || !encodingComplete)
-                    throw new InvalidOperationException("The bounded UTF-8 encoder did not consume its maximum-sized input buffer.");
-                budget.Consume(encodedBytes);
                 currentLength = checked(currentLength + read);
                 totalLength = checked(totalLength + read);
                 if (currentLength == CharacterSegmentLength)
                 {
+                    segments ??= [];
                     segments.Add(new(current, currentLength));
                     current = null;
                     currentLength = 0;
@@ -495,11 +494,13 @@ internal static class PostgresNpgsqlBoundedResult
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(encoded);
+            if (encoded is not null)
+                ArrayPool<byte>.Shared.Return(encoded);
             if (current is not null)
                 ArrayPool<char>.Shared.Return(current);
-            foreach (var segment in segments)
-                ArrayPool<char>.Shared.Return(segment.Buffer);
+            if (segments is not null)
+                foreach (var segment in segments)
+                    ArrayPool<char>.Shared.Return(segment.Buffer);
         }
     }
 

@@ -4,6 +4,39 @@ namespace Cohesive.Tests.Postgres;
 
 public sealed class PostgresNpgsqlExecutionTests
 {
+    [Theory]
+    [InlineData(0, "")]
+    [InlineData(8, "key")]
+    [InlineData(4095, "😀a")]
+    [InlineData(4096, "")]
+    [InlineData(8192, "é")]
+    public async Task BoundedTextCountsUtf8AcrossShortAndSegmentedReads(int prefix, string suffix)
+    {
+        var value = new string('a', prefix) + suffix;
+        var expected = System.Text.Encoding.UTF8.GetByteCount(value);
+        var budget = new PostgresNpgsqlResultBudget(maximumBytes: expected + 1);
+        budget.Consume(1);
+        using var reader = new StringReader(value);
+        Assert.Equal(value, await PostgresNpgsqlBoundedResult.ReadTextAsync(reader, budget, default));
+        Assert.Equal(expected + 1, budget.ConsumedBytes);
+    }
+
+    [Fact]
+    public async Task ShortTextStillRejectsOverBudgetAndInvalidCharacters()
+    {
+        var budget = new PostgresNpgsqlResultBudget(maximumBytes: 2);
+        using var oversized = new StringReader("abc");
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+            await PostgresNpgsqlBoundedResult.ReadTextAsync(oversized, budget, default));
+        Assert.Equal(0, budget.ConsumedBytes);
+        using var invalid = new StringReader("\uD800");
+        await Assert.ThrowsAsync<System.Text.EncoderFallbackException>(async () =>
+            await PostgresNpgsqlBoundedResult.ReadTextAsync(invalid, budget, default));
+        using var zero = new StringReader("\0");
+        await Assert.ThrowsAnyAsync<ArgumentException>(async () =>
+            await PostgresNpgsqlBoundedResult.ReadTextAsync(zero, budget, default));
+    }
+
     [Fact]
     public async Task BoundedReadersShareOneCumulativeProviderResultBudget()
     {
