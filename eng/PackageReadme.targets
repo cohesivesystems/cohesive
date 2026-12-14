@@ -18,7 +18,12 @@
         {
             // Every importing package lives at src/<package>. Leave links between
             // local guides relative, including those in nested directories.
-            var relative = guide.ItemSpec.Replace('\\', '/');
+            var relative = guide.GetMetadata("GuidePath").Replace('\\', '/');
+            if (Path.IsPathRooted(relative) || relative.StartsWith("../", StringComparison.Ordinal))
+            {
+                Log.LogError("Package guide must be under its project directory: " + relative);
+                continue;
+            }
             var up = string.Concat(Enumerable.Repeat("../", relative.Split('/').Length - 1));
             var text = File.ReadAllText(guide.GetMetadata("FullPath"))
                 .Replace("](" + up + "../../", "](" + root)
@@ -38,11 +43,16 @@
       <_DocsRevision Condition="'$(_DocsRevision)' == ''">$(SourceRevisionId)</_DocsRevision>
       <_DocsRevision Condition="'$(_DocsRevision)' == ''">main</_DocsRevision>
     </PropertyGroup>
+    <ItemGroup>
+      <PackageGuide Include="@(None)" Condition="'%(None.Pack)' == 'true' and '%(None.Extension)' == '.md'">
+        <GuidePath>$([MSBuild]::MakeRelative('$(MSBuildProjectDirectory)', '%(None.FullPath)'))</GuidePath>
+      </PackageGuide>
+    </ItemGroup>
     <PrepareCohesiveGuides Guides="@(PackageGuide)" Revision="$(_DocsRevision)"
                            OutputDir="$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'package'))" />
     <ItemGroup>
-      <None Remove="$(MSBuildProjectDirectory)/README.md" />
-      <None Include="$(IntermediateOutputPath)package/%(PackageGuide.Identity)" Pack="true" PackagePath="%(PackageGuide.Identity)" />
+      <None Remove="@(PackageGuide)" />
+      <None Include="$(IntermediateOutputPath)package/%(PackageGuide.GuidePath)" Pack="true" PackagePath="%(PackageGuide.GuidePath)" />
     </ItemGroup>
   </Target>
 </Project>
