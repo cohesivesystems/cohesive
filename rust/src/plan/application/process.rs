@@ -83,9 +83,10 @@ struct Join {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-enum Iteration {
+enum Iteration<K> {
     Sequential,
     Parallel { limit: std::num::NonZeroU32 },
+    Partitioned { limit: std::num::NonZeroU32, key: K },
 }
 
 #[derive(Deserialize)]
@@ -94,7 +95,7 @@ enum Flow {
     Fetch(String, Target, BTreeMap<String, Arg>, Box<Self>),
     Nonempty(String, String, Box<Self>),
     One(String, String, String, Box<Self>),
-    ForEach(String, Iteration, Box<Self>, Box<Self>),
+    ForEach(String, Iteration<String>, Box<Self>, Box<Self>),
     Advance,
     Return(String),
     Fail(String),
@@ -165,7 +166,7 @@ enum Node {
     },
     ForEach {
         slot: usize,
-        policy: Iteration,
+        policy: Iteration<usize>,
         action: Box<Prepared>,
         next: Box<Self>,
     },
@@ -431,12 +432,27 @@ impl<'a> Compiler<'a> {
                 let slot = self.binding(&name)?;
                 let scope = match policy {
                     Iteration::Sequential => Scope::Iteration,
-                    Iteration::Parallel { .. } => Scope::ParallelRow,
+                    _ => Scope::ParallelRow,
+                };
+                let action = self.row_program(slot, scope, *body)?;
+                let policy = match policy {
+                    Iteration::Sequential => Iteration::Sequential,
+                    Iteration::Parallel { limit } => Iteration::Parallel { limit },
+                    Iteration::Partitioned { limit, key } => {
+                        // Only the captured columns follow the request slots.
+                        // Resolve against the same layout used for row operands.
+                        let (slot, kind) = action.input.resolve(&format!("$row.{key}"))?;
+                        expect(kind, Kind::Text)?;
+                        Iteration::Partitioned {
+                            limit,
+                            key: slot - self.input.0.len(),
+                        }
+                    }
                 };
                 return Ok(Node::ForEach {
                     slot,
                     policy,
-                    action: self.row_program(slot, scope, *body)?,
+                    action,
                     next: Box::new(self.flow(*next)?),
                 });
             }
@@ -602,17 +618,52 @@ fn parallel<E: Send>(
     Ok(count)
 }
 
+// First-fit by position is equivalent to scanning pending rows in order
+// and skipping keys already admitted in the current batch. The cursor
+// advances at most once per batch, even on a long run of identical keys.
+// Keep only positions, so no row payload is copied to build the schedule.
+fn keyed_batches<'a>(
+    keys: impl IntoIterator<Item = &'a str>,
+    limit: std::num::NonZeroU32,
+) -> Check<Vec<Vec<usize>>> {
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut next = BTreeMap::new();
+    let mut first = 0;
+    for (index, key) in keys.into_iter().enumerate() {
+        // Reject empty or entirely ASCII whitespace keys, including VT.
+        if key.bytes().all(|b| matches!(b, b' ' | b'\t'..=b'\r')) {
+            return Err(format!("blank iteration key at position {index}"));
+        }
+        let available = next.entry(key).or_insert(0);
+        let batch = first.max(*available);
+        if batch == batches.len() {
+            batches.push(Vec::new());
+        }
+        batches[batch].push(index);
+        *available = batch + 1;
+        while first < batches.len() && batches[first].len() == limit.get() as usize {
+            first += 1;
+        }
+    }
+    Ok(batches)
+}
+
 // A declared batch is one admission decision. Worker availability only
 // affects physical scheduling. Drain the entire batch even when it exceeds
 // local capacity. An adapter fault outranks any domain exit, then the
 // earliest input position wins. Keep only one physical chunk of futures.
-async fn parallel_rows<T: Sync, R: Send, E: Send, F: Future<Output = Result<Option<R>, E>>>(
-    rows: &[T],
-    limit: std::num::NonZeroU32,
+async fn parallel_rows<
+    'b,
+    T: Sync + 'b,
+    R: Send,
+    E: Send,
+    F: Future<Output = Result<Option<R>, E>>,
+>(
+    batches: impl IntoIterator<Item = &'b [T]>,
     run: impl Fn(&T) -> F + Sync,
     local: bool,
 ) -> Result<Option<R>, E> {
-    for batch in rows.chunks(limit.get() as usize) {
+    for batch in batches {
         let mut outcome = Ok(None);
         for chunk in batch.chunks(EXTRA_WORKERS + 1) {
             let results = if local && chunk.len() > 1 {
@@ -637,26 +688,62 @@ async fn parallel_rows<T: Sync, R: Send, E: Send, F: Future<Output = Result<Opti
     Ok(None)
 }
 
-// One application fixes the partition. Different branches or row positions
-// can share a root and key only if all their accesses are reads.
+// After two different owners read the same entity, any write conflicts.
+// Retain both positions because a later row can revisit the first key.
+#[derive(Clone, Copy)]
+enum Ownership {
+    Exclusive { first: usize, writes: bool },
+    Shared { first: usize, other: usize },
+}
+
+impl Ownership {
+    fn claim(self, index: usize, write: bool, same: impl Fn(usize) -> bool) -> Result<Self, usize> {
+        match self {
+            Self::Exclusive { first, writes } if same(first) => Ok(Self::Exclusive {
+                first,
+                writes: writes || write,
+            }),
+            Self::Exclusive { first, writes } if writes || write => Err(first),
+            Self::Exclusive { first, .. } => Ok(Self::Shared {
+                first,
+                other: index,
+            }),
+            Self::Shared { first, other } if write => Err(if same(first) { other } else { first }),
+            Self::Shared { .. } => Ok(self),
+        }
+    }
+}
+
+// One application fixes the storage partition. Scheduling keys affect
+// independence within this loop only. They never override repository scope.
 #[derive(Default)]
-struct Owners<'a>(BTreeMap<(usize, &'a str), (usize, bool)>);
+struct Owners<'a>(BTreeMap<(usize, &'a str), Ownership>);
 
 impl<'a> Owners<'a> {
-    fn claim(&mut self, app: &Application, index: usize, step: &Step, key: &'a Value) -> Check<()> {
+    fn claim(
+        &mut self,
+        app: &Application,
+        index: usize,
+        step: &Step,
+        key: &'a Value,
+        same: impl Fn(usize) -> bool,
+    ) -> Check<()> {
         let Value::Text(key) = key else {
             unreachable!("admitted text key")
         };
         let root = app.ops[step.operation].root;
-        let writes = step.payload.is_some();
-        let (first, written) = self.0.entry((root, key)).or_insert((index, false));
-        if *first != index && (*written || writes) {
-            return Err(format!(
-                "parallel work conflicts on entity '{}' at positions {first} and {index}",
-                app.root(root).entity
-            ));
-        }
-        *written |= writes;
+        let state = self.0.entry((root, key)).or_insert(Ownership::Exclusive {
+            first: index,
+            writes: false,
+        });
+        *state = state
+            .claim(index, step.payload.is_some(), same)
+            .map_err(|prior| {
+                format!(
+                    "parallel work conflicts on entity '{}' at positions {prior} and {index}",
+                    app.root(root).entity
+                )
+            })?;
         Ok(())
     }
 }
@@ -730,7 +817,7 @@ impl<'a> Request<'a> {
                 for &i in tasks {
                     let step = &self.program.steps[i];
                     let Some(slot) = step.key else { continue };
-                    seen.claim(app, branch, step, &self.input[slot])?;
+                    seen.claim(app, branch, step, &self.input[slot], |i| i == branch)?;
                 }
             }
         }
@@ -746,7 +833,7 @@ impl<'a> Request<'a> {
         app: &Application,
         action: &Prepared,
         rows: &[Row],
-        policy: &Iteration,
+        policy: &Iteration<usize>,
     ) -> Check<Row> {
         let mut input = self.input.clone();
         let mut owners = Owners::default();
@@ -754,14 +841,18 @@ impl<'a> Request<'a> {
             input.extend_from_slice(row);
             input = action.bind_row(app, input)?.input;
             input.truncate(self.input.len());
-            if let Iteration::Parallel { .. } = policy {
+            if !matches!(policy, Iteration::Sequential) {
+                let same = |prior: usize| match policy {
+                    Iteration::Partitioned { key, .. } => rows[prior][*key] == row[*key],
+                    _ => prior == index,
+                };
                 for step in &action.steps {
                     let Some(slot) = step.key else { continue };
                     let key = self
                         .input
                         .get(slot)
                         .unwrap_or_else(|| &row[slot - self.input.len()]);
-                    owners.claim(app, index, step, key)?;
+                    owners.claim(app, index, step, key, same)?;
                 }
             }
         }
@@ -878,7 +969,7 @@ impl<'a> Request<'a> {
                                 input.truncate(self.input.len());
                             }
                         }
-                        Iteration::Parallel { limit } => {
+                        Iteration::Parallel { limit } | Iteration::Partitioned { limit, .. } => {
                             let local = action.steps.iter().all(|step| step.key.is_some());
                             let run = |row: &Row| {
                                 let mut input = self.input.clone();
@@ -888,7 +979,24 @@ impl<'a> Request<'a> {
                                     Box::pin(bound.walk(app, apply, read, invalid)).await
                                 }
                             };
-                            if let Some(exit) = parallel_rows(rows, *limit, run, local).await? {
+                            let outcome = if let Iteration::Partitioned { key, .. } = policy {
+                                let keys = rows.iter().map(|row| {
+                                    let Value::Text(value) = &row[*key] else {
+                                        unreachable!("admitted partition column")
+                                    };
+                                    value.as_str()
+                                });
+                                let batches = keyed_batches(keys, *limit).map_err(invalid)?;
+                                parallel_rows(
+                                    batches.iter().map(Vec::as_slice),
+                                    |&i| run(&rows[i]),
+                                    local,
+                                )
+                                .await?
+                            } else {
+                                parallel_rows(rows.chunks(limit.get() as usize), run, local).await?
+                            };
+                            if let Some(exit) = outcome {
                                 return Ok(Some(exit));
                             }
                         }
@@ -946,17 +1054,63 @@ impl<'a> Request<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXTRA_WORKERS, parallel, parallel_rows};
+    use super::{EXTRA_WORKERS, Ownership, keyed_batches, parallel, parallel_rows};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
+
+    #[test]
+    fn keyed_batches_match_a_stable_scan_of_pending_rows() {
+        // Direct model of skipping saturated keys. Include duplicates,
+        // case distinctions, empty input and widths larger than the key set.
+        for n in 0..=7 {
+            for pattern in 0..3usize.pow(n) {
+                let keys: Vec<_> = (0..n)
+                    .map(|i| ["x", "X", "Y"][pattern / 3usize.pow(i) % 3])
+                    .collect();
+                for limit in 1..=4usize {
+                    let mut pending: Vec<_> = (0..keys.len()).collect();
+                    let mut expected = Vec::new();
+                    while !pending.is_empty() {
+                        let mut batch = Vec::new();
+                        pending.retain(|&i| {
+                            if batch.len() == limit || batch.iter().any(|&j| keys[i] == keys[j]) {
+                                true
+                            } else {
+                                batch.push(i);
+                                false
+                            }
+                        });
+                        expected.push(batch);
+                    }
+                    let width = (limit as u32).try_into().unwrap();
+                    assert_eq!(
+                        keyed_batches(keys.iter().copied(), width).unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
+        for blank in ["", " \t", "\x0b", "\x0c"] {
+            assert!(keyed_batches(["x", blank], 2u32.try_into().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn revisiting_the_first_key_cannot_write_after_a_shared_read() {
+        let first = Ownership::Exclusive {
+            first: 0,
+            writes: false,
+        };
+        let reads = first.claim(1, false, |i| i == 1).unwrap();
+        assert!(matches!(reads.claim(2, true, |i| i == 0), Err(1)));
+    }
 
     #[tokio::test]
     async fn concurrent_rows_drain_and_choose_by_position() {
         let (send, recv) = mpsc::channel();
         let recv = Mutex::new(recv);
         let result = parallel_rows(
-            &[0, 1, 2],
-            2.try_into().unwrap(),
+            [0, 1, 2].chunks(2),
             |&i| {
                 // Force the second worker to be running before the first can exit.
                 std::future::ready(match i {
@@ -984,8 +1138,7 @@ mod tests {
         let rows: Vec<_> = (0..=width).collect();
         let observed = Mutex::new(Vec::new());
         let result = parallel_rows(
-            &rows,
-            (width as u32).try_into().unwrap(),
+            rows.chunks(width),
             |&i| {
                 observed.lock().unwrap().push(i);
                 std::future::ready(if i == 0 {

@@ -122,13 +122,22 @@ validates and sorts identities, registers children, tracks active work
 and caps starts per activation and capacity domain. The [partition tests](../src/Cohesive.Tests/ExecutionKernel/ProcessHigherOrderReferenceInterpreterTests.cs)
 cover malformed identities, partial starts, cancellation and checkpoint restore.
 
+The [typed authoring API](../src/Cohesive.Processes/Authoring/ProcessComputationAuthoring.cs)
+distinguishes a unique progress identity from a potentially shared capacity
+identity. The [validator](../src/Cohesive.Processes/IR/ProcessDefinitionValidator.cs)
+checks that selector in item scope. The [continuation validator](../src/Cohesive.Processes/Execution/ProcessContinuationValidator.cs)
+rechecks persisted identities. With one permit each for A and B, the C#
+test starts the first and third children for keys A, A, B, B. The local scheduler
+uses this same rule within a batch, using captured position for progress.
+
 | Concern | Local query loop |
 | --- | --- |
 | Identity | A single validated result fixes the order. Position distinguishes duplicates within one invocation. It is unsuitable as a durable identifier across fresh reads. |
 | Limits | The reader bounds total rows, bytes and time. The model bounds admission with a positive literal. Rust can use fewer workers. |
-| Preflight | Check all derived keys and payloads before the pass. Across distinct positions, shared reads are legal and a conflicting write rejects the pass. |
+| Capacity | `partition by` selects one direct text column. Each observed key gets one slot per batch within this pass. No static domain list, cross-request lock or tenant routing is implied. |
+| Preflight | Check all derived keys and payloads before the pass. Unkeyed positions or distinct scheduling keys may share reads. Conflicting writes fail before dispatch, even across batches. |
 | Failure | C# supports cancelling sibling work or continuing admission after failure. The local loop drains its admitted batch and stops further admission. Faults precede domain exits, then the lowest position wins. |
-| Recovery | Each transition commits independently. The local row body has no child registration, activation checkpoint, cancellation propagation or capacity-domain policy. Lean's scheduled `forEachPartition` effect remains separate. |
+| Recovery | Each transition commits independently. The local row body has no child registration, activation checkpoint, cancellation propagation or durable capacity accounting. Lean's scheduled `forEachPartition` effect remains separate. |
 
 ## Remaining differences
 

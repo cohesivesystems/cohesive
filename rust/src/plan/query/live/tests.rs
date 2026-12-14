@@ -131,7 +131,7 @@ async fn admission_precedes_io_and_a_failed_read_never_publishes_a_prefix() {
 // A single acquisition supplies both passes. Observe each row via a downstream
 // query so a repeated acquisition, reordering or deduplication changes the trace.
 #[tokio::test]
-async fn workflow_reuses_one_ordered_bag_for_two_passes() {
+async fn workflow_reuses_one_ordered_bag_across_iteration_policies() {
     use crate::plan::application::{Action, Application};
     let spec = lookup_spec();
     let lookup = &spec["query"];
@@ -150,7 +150,9 @@ async fn workflow_reuses_one_ordered_bag_for_two_passes() {
             "source":"Test.lean:2","input":[["key","text"]],"outcomes":["done","missing"],
             "recovery":"ephemeral","continuations":[],
             "entry":{"fetch":["items",lookup,args(json!({"input":"key"})),
-                visit(json!("sequential"),visit(json!({"parallel":{"limit":2}}),json!({"return":"done"})))]}
+                visit(json!("sequential"),
+                    visit(json!({"parallel":{"limit":2}}),
+                        visit(json!({"partitioned":{"key":"id","limit":3}}),json!({"return":"done"}))))]}
         }]]
     }))
     .unwrap();
@@ -173,18 +175,19 @@ async fn workflow_reuses_one_ordered_bag_for_two_passes() {
             |_, _, _| panic!("unexpected entity step"),
             |_, args| {
                 let Value::Text(key) = &args[1] else { panic!() };
-                calls.lock().unwrap().push(key.clone());
-                // Make every read suspend. Serial execution peaks at one,
-                // unrestricted fan-out at three, and this policy at two.
-                async {
+                let key = key.clone();
+                let (calls, active, peak) = (&calls, &active, &peak);
+                // Suspend each read so the next poll can observe overlap.
+                async move {
                     let current = active.fetch_add(1, Ordering::Relaxed) + 1;
+                    calls.lock().unwrap().push((key, current));
                     peak.fetch_max(current, Ordering::Relaxed);
                     tokio::task::yield_now().await;
                     active.fetch_sub(1, Ordering::Relaxed);
                     Ok(vec![
                         json!({"id":"b"}),
-                        json!({"id":"a"}),
                         json!({"id":"b"}),
+                        json!({"id":"a"}),
                     ])
                 }
             },
@@ -195,12 +198,15 @@ async fn workflow_reuses_one_ordered_bag_for_two_passes() {
     assert_eq!(result, ("done", false));
     assert_eq!(peak.load(Ordering::Relaxed), 2);
     assert_eq!(active.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        calls.into_inner().unwrap(),
-        ["start", "b", "a", "b", "b", "a", "b"]
-    );
+    let calls = calls.into_inner().unwrap();
+    let observed: Vec<_> = calls.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+    assert_eq!(observed[0], ("start", 1));
+    assert_eq!(observed[1..4], [("b", 1), ("b", 1), ("a", 1)]);
+    assert_eq!(observed[4..7], [("b", 1), ("b", 2), ("a", 1)]);
+    // With a limit of three, the second b waits while a runs beside b.
+    assert_eq!(observed[7..], [("b", 1), ("a", 2), ("b", 1)]);
 
-    // Both unguarded loops skip an empty bag and reach the next statement.
+    // All unguarded loops skip an empty bag and reach the next statement.
     let reads = AtomicUsize::new(0);
     let empty = request
         .run(

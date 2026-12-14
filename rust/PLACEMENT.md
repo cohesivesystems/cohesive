@@ -76,6 +76,11 @@ runner. `cohesive-runtime query` is always the explicit local interpreter.
 The [shared lookup planner](src/plan/query/access.rs) accepts a direct
 text-field equality with a named parameter on a scoped scan, followed by
 a flat projection or a left join on text fields with direct projections.
+An optional conjunction can also compare a direct Boolean column to a
+flag literal. For example, [active lines](../lean/Examples/Demand.lean)
+exclude released reservations before packing. The source evaluates this
+test even in a split plan. A filter-only column requires a validated
+mapping and stays out of the transfer.
 Both sources need a declared index beginning with partition and lookup key.
 Database execution requires one domain and the same adapter profile.
 Index evidence checks access eligibility. Each engine still chooses its own

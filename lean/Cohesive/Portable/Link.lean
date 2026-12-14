@@ -163,8 +163,8 @@ private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input resul
     return Json.mkObj [("one", .arr #[.str name, .str empty.wire, .str multiple.wire, tail])]
   | .forEach name q policy action next => do
     checkResult symbols scope name q
-    ofExcept policy.check
-    let context := match policy with | .sequential => Context.iteration | .parallel _ => .parallelRow
+    let policy ← ofExcept policy.lower
+    let context := match policy with | .sequential => Context.iteration | _ => .parallelRow
     let body ← flow symbols {context} action
     return Json.mkObj [("forEach", .arr #[.str name, toJson policy, body, ← flow symbols scope next])]
   | .advance => do

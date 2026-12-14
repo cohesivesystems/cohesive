@@ -155,8 +155,10 @@ scoped syntax:lead atomic(requestKeyword term:max "else" "fail") "." ident : ter
 scoped syntax:lead "emit" term:max term:max : term
 /-- Wait for a typed signal or fail at a deadline read from the request. -/
 scoped syntax:lead "await" term:max &"until" ident &"retainMs" num "else" "fail" "." ident : term
-/-- Admit bounded batches of independent rows. Each body runs sequentially. -/
-scoped syntax:lead "parallel" "for" ident "in" ident &"limit" num "do" doSeq : term
+/-- Admit bounded batches of independent rows. An optional direct text field
+serializes equal keys in result order. Each body runs sequentially. -/
+scoped syntax:lead "parallel" "for" ident "in" ident
+  (&"partition" "by" ident)? &"limit" num "do" doSeq : term
 /-- Named scheduled branches, each an ordinary Lean program returning Unit. -/
 scoped syntax:lead "parallel" &"all" "{" (ident ":=" term),+ "}" : term
 
@@ -211,10 +213,17 @@ macro_rules
   | `(await $signal:term until $due:ident retainMs $ms:num else fail .$outcome:ident) => do
     if ms.getNat == 0 then Macro.throwErrorAt ms "expected positive retention in milliseconds"
     `(Workflow.Script.waitFor $signal $(← key due) $ms $(← terminal outcome))
-  | `(parallel for $x:ident in $rows:ident limit $n:num do $body:doSeq) => do
-    if let .error message := (Workflow.Iteration.parallel n.getNat).check then
+  | `(parallel for $x:ident in $rows:ident $[partition by $field:ident]? limit $n:num do $body:doSeq) => do
+    if let .error message := Workflow.Iteration.checkLimit n.getNat then
       Macro.throwErrorAt n message
-    `(Workflow.Rows.iterate $rows (.parallel $n) fun $x => do $body:doSeq)
+    let policy ← match field with
+      | none => `(Workflow.Iteration.parallel $n)
+      | some id => do
+        let (receiver, column) ← ExpressionSyntax.splitField id "expected a partition column on the loop row"
+        unless receiver.getId == x.getId do
+          Macro.throwErrorAt id s!"partition by must select a field of '{x.getId}'"
+        withRef id `(Workflow.Iteration.partitioned $n (path% $column))
+    `(Workflow.Rows.iterate $rows $policy fun $x => do $body:doSeq)
   | `(parallel all { $[$names:ident := $actions:term],* }) => do
     Schema.checkFieldNames names
     if names.size < 2 then Macro.throwError "parallel requires at least two named branches"

@@ -940,6 +940,7 @@ already fetched result without issuing another read.
 | `require nonempty lines else .empty` | Return `.empty` for zero rows. Continue for any positive count. |
 | `for line in lines do` | Run the body sequentially in result order, including duplicates. Skip it for zero rows. |
 | `parallel for line in lines limit 4 do` | Admit up to four independent rows together. Continue after all batches succeed. |
+| `parallel for line in lines partition by line.sku limit 4 do` | Run up to four distinct SKUs together. Process every occurrence of each SKU in result order. |
 | `let line ← require one lines empty .absent many .multiple` | Bind exactly one row for the rest of the block. Otherwise return the corresponding outcome. |
 | `require line.units <= request.capacity else .oversized` | Return `.oversized` from the workflow if the predicate is false, even inside a loop. |
 
@@ -959,12 +960,23 @@ fetched result. The positive literal after `limit` bounds the number of
 iterations admitted together. The query budget bounds the total result.
 Both loops skip empty results. Use `require nonempty` to reject them.
 
+Use [keyed iteration](../rust/DATABASES.md#pack-repeated-skus-in-order)
+when repeated rows need to update the same entity. The selector must
+be a direct text field on the loop row. With keys X, X, Y and limit two,
+the first X runs alongside Y. The second X waits for the next batch.
+Keys compare exactly, including case. Empty and ASCII-whitespace-only
+keys fail before dispatch. A key applies only within this pass and leaves
+the application's storage partition unchanged.
+
 - Before starting the pass, check all potential keys and command payloads.
-  Parallel rows can read the same key. If either writes it, the entire
-  pass is rejected before any of its commands run, even at limit one.
-- Each row runs its statements in order. Batches follow result order,
-  including duplicates. If row two rejects in a batch of four, the other
-  three finish and row five never starts. Successful writes stay committed.
+  Unkeyed parallel rows must be independent across positions. Keyed rows
+  must be independent across distinct keys. Shared reads are allowed.
+  A write that violates independence rejects the whole pass before its
+  first command, even at limit one.
+- Each row runs its statements in order. Unkeyed batches use consecutive
+  positions. Keyed batches scan pending rows in order, skipping keys
+  already admitted to that batch. After any rejection, finish the batch
+  and skip all later batches. Successful writes stay committed.
 - Within the batch, adapter faults take precedence over business outcomes.
   The earliest position wins within each category. Lean runs each batch in
   position order. Rust can overlap independent rows.

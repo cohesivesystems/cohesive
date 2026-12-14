@@ -5,9 +5,9 @@ open Cohesive Cohesive.Portable Fulfillment
 
 #guard !({ reads with queries := [coverage] } : Application).checkLinks.isOk
 
-#guard !({ reads with queries := [coverage, CatalogQuery.Packed.pack { demand with revision := 2 }] }
+#guard !({ reads with queries := [coverage, CatalogQuery.Packed.pack { demand with revision := 2 }, reservations] }
   : Application).checkLinks.isOk
-#guard !({ reads with queries := [coverage, CatalogQuery.Packed.pack { demand with plan := correlatedDemand }] }
+#guard !({ reads with queries := [coverage, CatalogQuery.Packed.pack { demand with plan := correlatedDemand }, reservations] }
   : Application).checkLinks.isOk
 
 -- Only this test supplies physical data. Recover the existential source
@@ -85,6 +85,34 @@ example : True := by
         return .present
   trivial
 
+-- The scheduling key is a direct text field of the bound row. A request
+-- field is out of scope even if its name and type match a result field.
+example : True := by
+  fail_if_success
+    let _ : Workflow DemandFilter DemandStatus :=
+      workflow "bad" 1 fun input => do
+        let rows ← fetch demand { orderId := input.orderId, minimum := input.minimum }
+        parallel for x in rows partition by input.orderId limit 2 do
+          require x.units <= input.minimum else .absent
+        return .present
+  fail_if_success
+    let _ : Workflow DemandFilter DemandStatus :=
+      workflow "bad" 1 fun input => do
+        let rows ← fetch demand { orderId := input.orderId, minimum := input.minimum }
+        parallel for x in rows partition by x.units limit 2 do
+          require x.units <= input.minimum else .absent
+        return .present
+  trivial
+
+#guard (Workflow.keyedBatches 2 #["X", "X", "Y", "Y", "Z"]).toOption ==
+  some #[#[0,2], #[1,3], #[4]]
+#guard (Workflow.keyedBatches 2 #["X", "X", "X", "Y", "Z"]).toOption ==
+  some #[#[0,3], #[1,4], #[2]]
+#guard (Workflow.keyedBatches 1 #["X", "X", "Y"]).toOption == some #[#[0], #[1], #[2]]
+#guard (Workflow.keyedBatches 4 #["x", "X", "x"]).toOption == some #[#[0,1], #[2]]
+#guard ["", " \t", "\x0b", "\x0c"].all fun blank =>
+  !(Workflow.keyedBatches 2 #["x", blank]).isOk
+
 -- Empty results are valid unless the author opts into a cardinality guard.
 -- A nonempty result still enters the body and can exit the whole workflow.
 private def scan : Workflow DemandFilter DemandStatus :=
@@ -146,8 +174,15 @@ private def batch : Workflow DemandFilter Review :=
       require item.sku == "ok" else .bulk
     return .standard
 
-private def attempt (keys : List String) : Except String String × List String :=
-  let (outcome, log) := (batch.run "west" ("A", 0, ()) attempted (sampleRows keys)).run.run []
+private def keyedBatch : Workflow DemandFilter Review :=
+  workflow "test/keyed-batch" 1 fun input => do
+    let rows ← fetch demand { orderId := input.orderId, minimum := input.minimum }
+    parallel for item in rows partition by item.sku limit 2 do
+      require call assign(item.sku) { orderId := input.orderId, units := item.units } else .absent
+    return .standard
+
+private def attempt (keys : List String) (program := batch) : Except String String × List String :=
+  let (outcome, log) := (program.run "west" ("A", 0, ()) attempted (sampleRows keys)).run.run []
   (outcome.map (·.outcome.wire), log.reverse)
 
 #guard (attempt ["reject", "large", "late"]) matches (.ok "Absent", ["reject", "large"])
@@ -155,6 +190,10 @@ private def attempt (keys : List String) : Except String String × List String :
 #guard (attempt ["reject", "fault", "late"]) matches (.error "unavailable", ["reject", "fault"])
 #guard (attempt ["ok", "other", "ok"]) matches (.error _, [])
 #guard (attempt []) matches (.ok "Standard", [])
+
+-- A deferred duplicate cannot start after a different key stops the batch.
+#guard (attempt ["ok", "ok", "reject"] keyedBatch) matches (.ok "Absent", ["ok", "reject"])
+#guard (attempt ["ok", "ok", "fault"] keyedBatch) matches (.error "unavailable", ["ok", "fault"])
 
 -- Reads of one shared key are legal. Reusing that same key for a write
 -- in another iteration must fail preflight, before the first point read.
@@ -177,6 +216,37 @@ private def readAndAssign (keys : List String) : Except String String × List St
 #guard (readAndAssign ["Y", "Z"]) matches (.ok "Standard", ["X", "Y", "X", "Z"])
 #guard (readAndAssign ["Y", "X"]) matches (.error _, [])
 
+-- Run the declared transition against local slot snapshots. Only the
+-- heterogeneous step boundary erases the row type. Emit point projections
+-- so the live tests compare committed state as well as terminal outcomes.
+private abbrev Slots := Std.TreeMap String Lean.Json
+
+private def packStep : Workflow.Step → StateT Slots (Except String) Bool
+  | .call (root := root) op key payload => do
+    let some raw := (← get)[key.id]? | return false
+    let row ← ofExcept (decode root.schema.shape raw)
+    unless root.key row == key do return false
+    match op.action.decide row payload with
+    | .error _ => return false
+    | .ok result =>
+      modify (·.insert key.id (encode root.schema.shape result.after))
+      return true
+  | _ => throw "unexpected packing read"
+
+private def tracePacking (id : String) (capacity : Int) : IO Lean.Json := do
+  let args := (id, capacity, ())
+  let initial : Slots := Std.TreeMap.ofList (picks.seeds.map fun row =>
+    ((picks.root.key row).id, encode picks.schema.shape row))
+  let reader : Workflow.Reader (StateT Slots (Except String)) :=
+    fun q partition params => ofExcept (observe q partition params)
+  let (result, slots) ← IO.ofExcept ((packOrder.run reads.partition args packStep reader).run initial)
+  let projections ← ["X", "Y"].mapM fun sku => do
+    let row ← IO.ofExcept (decode PickSlot.schema.shape slots[sku]!)
+    let some summary := pickSummary.eval [row] (PickSlot.key row) | throw (IO.userError "missing pick slot")
+    pure (encode pickSummary.result summary)
+  return Lean.Json.mkObj [("args", encode PickingRequest args), ("outcome", .str result.outcome.wire),
+    ("slots", Lean.toJson projections)]
+
 -- Emit actual Lean workflow observations for the HTTP differential test.
 #eval do
   unless (← runRead scan ("C", 0, ())) == "Absent" &&
@@ -187,4 +257,5 @@ private def readAndAssign (keys : List String) : Except String String × List St
       let args := (id, Int.ofNat minimum, ())
       let outcomes := [← runRead checkDemand args, ← runRead checkOrder args, ← runRead review args]
       IO.println (Lean.Json.mkObj [("args", encode DemandFilter args),
-        ("outcomes", Lean.toJson outcomes), ("picks", ← tracePicks id (Int.ofNat minimum))]).compress
+        ("outcomes", Lean.toJson outcomes), ("picks", ← tracePicks id (Int.ofNat minimum)),
+        ("packing", ← tracePacking id (Int.ofNat minimum + 1))]).compress

@@ -20,6 +20,9 @@ or build its checks with `lake build Examples.Proofs.Demand`.
 on HTTP and calls the same queries from sequential and parallel workflow
 guards. `review` handles empty, single and multiple groups. `planPicks`
 reuses one read for a capacity check and [slot assignments](Shared/Picking.lean).
+`packOrder` processes individual reservations with
+[`partition by line.sku`](../../rust/DATABASES.md#pack-repeated-skus-in-order)
+so repeated SKUs update their slots in order.
 Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
 for a runnable example.
 

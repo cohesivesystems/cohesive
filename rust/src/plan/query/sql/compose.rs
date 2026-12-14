@@ -75,10 +75,7 @@ impl Env {
         let sql = match e {
             Expr::Entity(p) => return self.field(&self.x, p),
             Expr::Command(p) => return self.field(&self.y, p),
-            Expr::Lit(Value::Flag(v)) => match self.dialect {
-                Dialect::Sqlite => u8::from(*v).to_string(),
-                Dialect::Postgres => v.to_string(),
-            },
+            Expr::Lit(Value::Flag(v)) => self.dialect.flag(*v),
             Expr::Eq(a, b) | Expr::Le(a, b) | Expr::Both(a, b) => {
                 let op = match e {
                     Expr::Eq(..) => "=",

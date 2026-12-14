@@ -53,6 +53,16 @@ def build(directory):
         reject(lambda e: assignments(e)[1]["parallel"].update(limit=limit), "invalid process node")
     reject(lambda e: assignments(e)[1]["parallel"].update(policy="unbounded"), "unknown field")
 
+    # The selector belongs to the query result and is required. Forged
+    # policies must never fall back to unkeyed execution.
+    packing = json.loads(app.read_bytes())["model"]["workflows"][4][1]["entry"]
+    assert loop(packing)[1] == {"partitioned": {"key": "sku", "limit": 2}}
+    for field, reason in (("missing", "unknown field"), ("capacity", "unknown field"),
+                          ("quantity", "expected Text"), (None, "invalid process node")):
+        reject(lambda e: loop(e)[1]["partitioned"].update(key=field), reason, workflow=4)
+    reject(lambda e: loop(e)[1]["partitioned"].pop("key"), "missing field", workflow=4)
+    reject(lambda e: loop(e)[1]["partitioned"].update(limit=0), "invalid process node", workflow=4)
+
     fork = json.loads(app.read_bytes())["model"]["workflows"][1][1]["entry"]
     reject(lambda e: assignments(e).__setitem__(2, fork), "nested parallel work is unsupported")
     reject(lambda e: guard(e).__setitem__(0, "unknown"), "unbound query result")
@@ -75,6 +85,7 @@ def build(directory):
     source = Path("Examples/OrderQueries.lean").read_text()
     variant = directory / "Conflict.lean"
     variant.write_text(source.replace("assign(line.sku)", "assign(request.orderId)")
+                       .replace("packLine(line.sku)", "packLine(request.orderId)")
                        .replace("limit 4 do", "limit 1 do"))
     run(CLI, "build", variant, conflict)
     shared = directory / "shared.cohesive"
@@ -94,7 +105,19 @@ def check(application, deployment, env, suites, seed):
         report = json.loads(run(RUNTIME, "explain", path, deployment).stdout)
         assert reports[report["query"]["id"]] == report
     pins = {name: plan["physical"] for name, plan in reports.items()}
-    assert len(pins) == 2 and all(p["location"] == "database" for p in reports.values())
+    assert len(pins) == 3 and all(p["location"] == "database" for p in reports.values())
+    # The release flag is a filter-only column of the ordered lookup.
+    # An adapter cannot omit its mapping or apply that predicate locally.
+    incomplete = json.loads(deployment.read_text())
+    adapter = next(b["adapter"] for b in incomplete["bindings"] if b["id"] == "example/reservation")
+    adapter["columns"] = [c for c in adapter["columns"] if c["field"] != "released"]
+    bad = directory / "missing-flag.json"
+    bad.write_text(json.dumps(incomplete))
+    denied = run(RUNTIME, "explain-queries", app, bad)
+    lookup = json.loads(denied.stdout)["fulfillment/active-lines"]
+    assert lookup["location"] == "unavailable" and not lookup["stages"]
+    assert lookup["rejected"][0]["code"] == "missingColumn"
+
     approved = directory / "pins.json"
 
     def lines(values, requests=(), failure=None, artifact=app, **settings):
@@ -144,6 +167,30 @@ def check(application, deployment, env, suites, seed):
         by_sku = {c["sku"]: c["body"] for c in expected["commands"]}
         assert [r["body"] for r in replies[1:]] == [by_sku.get(k, vacant) for k in ("X", "Y")]
 
+        expected = case["packing"]
+        replies = lines(pins, [{"method": "packOrder", "body": expected["args"]}] + read_slots)
+        assert all(r["status"] == 200 for r in replies), replies
+        assert replies[0]["body"] == {"outcome": expected["outcome"]}, replies
+        assert [r["body"] for r in replies[1:]] == expected["slots"], replies
+
+    # With adjacent X lines, Y can start beside the first X even if that
+    # first X rejects. A second X must wait. A later failure leaves the
+    # first quantity visible. Identical lines still count twice.
+    def pack(capacity):
+        return {"method": "packOrder", "body": {"orderId": "A", "capacity": capacity}}
+
+    for quantities, capacity, status, units in [
+            ([2, 3], 1, "Unavailable", 0), ([2, 3], 4, "Unavailable", 2),
+            ([3, 2], 4, "Unavailable", 3), ([2, 2], 4, "Packed", 4)]:
+        seed(fixture | {"reservations": [
+            ("r1", "west", "A", "X", quantities[0], False, 0),
+            ("r2", "west", "A", "X", quantities[1], False, 1),
+            ("r3", "west", "A", "Y", 1, False, 2)]})
+        replies = lines(pins, [pack(capacity)] + read_slots)
+        assert [r["body"] for r in replies] == [
+            {"outcome": status}, {"orderId": "A", "units": units} if units else vacant,
+            {"orderId": "A", "units": 1}], replies
+
     # A bad second row must be rejected before the first assignment, even
     # when the first SKU's payload and key are valid.
     candidate = pick(workflows[5])
@@ -167,6 +214,12 @@ def check(application, deployment, env, suites, seed):
         collision = lines(pins, actions, artifact=artifact)
         assert collision[0]["status"] == 422 and "positions 0 and 1" in str(collision[0]["body"]), collision
         assert [r["body"] for r in collision[1:]] == [vacant, vacant]
+
+    # Distinct SKU keys can never grant permission to write a shared slot.
+    keyed = [{"method": "packOrder", "body": actions[0]["body"]}] + read_slots
+    collision = lines(pins, keyed, artifact=conflict)
+    assert collision[0]["status"] == 422 and "positions 0 and 1" in str(collision[0]["body"]), collision
+    assert [r["body"] for r in collision[1:]] == [vacant, vacant]
 
     # Sharing only reads of X allows the Y assignment to commit even
     # though the other assignment addresses a missing slot.
@@ -204,6 +257,7 @@ def check(application, deployment, env, suites, seed):
                 expect(route, case["args"], {"outcome": outcome})
         expect("pick", candidate["body"], {"outcome": "Assigned"})
         expect("pick", candidate["body"], {"outcome": "Unavailable"})
+        expect("pack", pack(10)["body"], {"outcome": "Packed"})
         for malformed in (args | {"partition": "east"}, args | {"rows": {}},
                           args | {"minimum": True}, {"orderId": "A"}):
             assert post(port, "", malformed, "/orders/demand")[0] == 422
@@ -240,5 +294,5 @@ def check(application, deployment, env, suites, seed):
             assert post(port, "", args, "/orders/coverage")[0] == 404
 
     print(f"{deployment.stem} linked HTTP matched {len(coverage)} reads and "
-          f"{3*len(workflows)} workflow decisions plus {len(workflows)} picking cases. "
+          f"{3*len(workflows)} workflow decisions plus {len(workflows)} picking and {len(workflows)} packing cases. "
           "JSON Lines, errors and pins passed.")

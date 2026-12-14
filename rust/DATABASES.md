@@ -80,9 +80,11 @@ handle, query-only mode, a 250 ms busy timeout and a VM progress callback.
 
 ## Serve a linked application
 
-[OrderQueries.lean](../lean/Examples/OrderQueries.lean) registers two typed
+[OrderQueries.lean](../lean/Examples/OrderQueries.lean) registers three typed
 catalog operations from [shared declarations](../lean/Examples/Shared/Queries.lean).
-Their standalone and embedded placement reports are identical. The same `demand` definition backs an HTTP read, a
+Coverage and demand have identical standalone and embedded placement
+reports. The third query supplies active reservation lines to packing.
+The same `demand` definition backs an HTTP read, a
 workflow guard and a typed result binding. The endpoint name and URL stay out of the query plan.
 
 ```lean
@@ -195,6 +197,46 @@ curl -fsS http://127.0.0.1:8787/picks/X
 On a fresh host these return `Multiple`, `Standard`, `Assigned` and
 `{"orderId":"A","units":2}`. Repeating the pick returns `Unavailable`.
 The SQL data stays unchanged. Restarting clears the local assignments.
+
+### Pack repeated SKUs in order
+
+The [packing workflow](../lean/Examples/OrderQueries.lean) reads individual
+reservations. The database uses a scoped order lookup, filters out released
+lines and returns the rest in ordinal order. A slot can receive several
+lines for the same SKU.
+
+```lean
+def packOrder : Workflow PickingRequest PackingResult :=
+  workflow "fulfillment/pack-order" 1 fun request => do
+    let lines ← fetch reservations { orderId := request.orderId, minimum := 0 }
+    require nonempty lines else .empty
+    parallel for line in lines partition by line.sku limit 2 do
+      require call packLine(line.sku) {
+        orderId := request.orderId, units := line.quantity, capacity := request.capacity
+      } else .unavailable
+    return .packed
+```
+
+With an empty host, consider lines X × 2, X × 3, Y × 1 and capacity four.
+The first batch packs two units of X and one of Y. The second X would
+raise the total to five, so the workflow returns `Unavailable`. Both
+earlier writes remain. Reversing the X lines leaves three units of X.
+The limit bounds concurrent rows across SKUs. Each SKU has one place
+in a batch, and different keys must still access independent writable
+entities. This rule applies within one loop invocation.
+
+To try the successful path, continue on the running host from the picking
+example. Its fixture has one X line and one Y line. Packing adds each
+quantity to the existing assignment.
+
+```sh
+curl -fsS -H 'Content-Type: application/json' -d '{"orderId":"A","capacity":4}' http://127.0.0.1:8787/orders/pack
+curl -fsS http://127.0.0.1:8787/picks/X
+```
+
+Expect `Packed` and `{"orderId":"A","units":4}`. The example demonstrates
+incremental commits. Replaying a successful request can add the same
+quantities again if capacity permits.
 
 ### What the host checks
 

@@ -167,6 +167,13 @@ impl Dialect {
         Ok(())
     }
 
+    fn flag(self, value: bool) -> String {
+        match self {
+            Self::Sqlite => u8::from(value).to_string(),
+            Self::Postgres => value.to_string(),
+        }
+    }
+
     fn binary(self, lhs: String) -> String {
         let collation = match self {
             Self::Postgres => "\"C\"",
@@ -238,11 +245,14 @@ impl Dialect {
         // Scope is the first parameter in either the ON or WHERE clause.
         let scope = slots.bind(Parameter::Partition);
         let argument = slots.bind(Parameter::Argument(plan.arg.into()));
-        let predicate = format!(
+        let mut predicate = format!(
             "{} AND {}",
             self.equality(left.column(plan.left.partition), scope),
             self.equality(left.column(plan.left.key), argument)
         );
+        if let Some((slot, value)) = plan.flag {
+            predicate += &format!(" AND {} = {}", left.column(slot), self.flag(value));
+        }
         let mut from = left.table_name();
         let mut order = left.ordinal();
         let (node, select, probe) = if let Some((fields, rows)) = transfer {

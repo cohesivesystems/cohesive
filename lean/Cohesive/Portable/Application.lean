@@ -294,20 +294,32 @@ structure Workflow.Branch (input : Shape) where
 /-- A lexical row scope preserves the immutable request as its tail. -/
 abbrev Workflow.Focus (input row : Shape) := Shape.field "$row" (object row) input
 
-/-- A captured query already bounds the item count. Parallel iteration admits
-contiguous batches of at most `limit` occurrences and drains each before
-admitting another. A sequential pass permits repeated writes to the same key. -/
-inductive Workflow.Iteration where
-  /-- Run one occurrence at a time, stopping immediately on a terminal result. -/
+/-- Iteration over a bounded observation. A partition selector starts as a
+typed row path. The wire representation keeps its direct field name. -/
+inductive Workflow.Iteration (Key : Type) where
+  /-- Stop immediately on a terminal result. Repeated writes are legal. -/
   | sequential
-  /-- Check independence across the whole pass, including different batches. -/
+  /-- Every position is independent, including across batches. -/
   | parallel (limit : Nat)
+  /-- Equal keys run in result order. Distinct keys must be independent. -/
+  | partitioned (limit : Nat) (key : Key)
   deriving Lean.ToJson
 
 /-- The wire limit must fit a positive unsigned 32-bit count on every target. -/
-def Workflow.Iteration.check : Iteration → Except String Unit
-  | .sequential => pure ()
-  | .parallel n => unless 0 < n && n < 2^32 do throw "parallel for limit must be in 1..4294967295"
+def Workflow.Iteration.checkLimit (n : Nat) : Except String Unit := do
+  unless 0 < n && n < 2^32 do throw "parallel for limit must be in 1..4294967295"
+
+/-- Resolve the selector once during linking. Only direct text columns
+are schedulable in the local profile. -/
+def Workflow.Iteration.lower : Iteration (Path row text) → Except String (Iteration String)
+  | .sequential => pure .sequential
+  | .parallel limit => do
+    checkLimit limit
+    return .parallel limit
+  | .partitioned limit key => do
+    checkLimit limit
+    let some name := key.directName | throw "partition by requires a direct text column"
+    return .partitioned limit name
 
 /-- Structured control flow. Each fork owns exactly one reciprocal join.
 External instructions resume through explicit labels in the same workflow. -/
@@ -323,7 +335,7 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
       (empty multiple : Case result) (next : Body (Workflow.Focus input row) result) : Body input result
   /-- Visit each occurrence under the declared policy. Empty results skip to the next step. -/
   | forEach {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
-      (policy : Workflow.Iteration) (action : Body (Workflow.Focus input row) result)
+      (policy : Workflow.Iteration (Path row text)) (action : Body (Workflow.Focus input row) result)
       (next : Body input result) : Body input result
   /-- Complete one iteration. Legal only in a row action. -/
   | advance : Body input result
@@ -391,18 +403,28 @@ def Workflow.checkLocal (limits : IR.Process.WorkLimits) (join : IR.Process.Join
   if need == 0 || need > count then throw "invalid join threshold"
 
 private abbrev Workflow.Access := String × String × Bool
-private abbrev Workflow.Owners := Std.HashMap (String × String) (Nat × Bool)
+-- Remember a second distinct reader. With interleaved keys a later write
+-- can belong to the first reader and still conflict with the second.
+private inductive Workflow.Ownership where
+  | exclusive (first : Nat) (writes : Bool)
+  | shared (first other : Nat)
 
--- A branch or row may revisit its own key. Across distinct owners the
--- only legal overlap is read/read, regardless of scheduling or batching.
-private def Workflow.claim (owners : Owners) (index : Nat) (accesses : List Access) :
-    Except String Owners := do
+private abbrev Workflow.Owners := Std.HashMap (String × String) Ownership
+
+private def Workflow.claim (owners : Owners) (index : Nat) (accesses : List Access)
+    (same : Nat → Bool := (· == index)) : Except String Owners := do
   let mut seen := owners
   for (root, key, write) in accesses do
-    let (first, writes) := seen.getD (root, key) (index, false)
-    if first != index && (writes || write) then
-      throw s!"parallel work conflicts on entity '{root}' at positions {first} and {index}"
-    seen := seen.insert (root, key) (first, writes || write)
+    let conflict := fun (earlier : Nat) => s!"parallel work conflicts on entity '{root}' at positions {earlier} and {index}"
+    let current := seen.getD (root, key) (.exclusive index false)
+    match current with
+    | .exclusive first writes =>
+      if same first then
+        seen := seen.insert (root, key) (.exclusive first (writes || write))
+      else if writes || write then throw (conflict first)
+      else seen := seen.insert (root, key) (.shared first index)
+    | .shared first other =>
+      if write then throw (conflict (if same first then other else first))
   return seen
 
 -- Check all possible paths, including a compensation payload or conflict
@@ -430,7 +452,7 @@ private def Workflow.checkBody {i : Shape} (request : Record i) (inParallelRow :
   | .done _ | .fail _ | .advance => pure []
   | .fetch _ _ _ next | .nonempty _ _ _ next => checkBody request inParallelRow next
   | .forEach _ _ policy _ next => do
-    policy.check
+    discard policy.lower
     checkBody request inParallelRow next
   | .one .. => pure [] -- The continuation is checked once its singleton is known.
   | .effect _ => throw "workflow requires a process adapter"
@@ -463,6 +485,27 @@ parameters. Failures belong to the host monad, never to an empty bag. -/
 abbrev Workflow.Reader (m : Type → Type) :=
   ∀ {db : Catalog} {params row : Shape}, CatalogQuery db params row → String →
     Record params → m (List (Record row))
+
+/-- Assign each position to the earliest batch that has space and follows
+its key's previous occurrence. A busy key cannot block other eligible rows.
+Batch contents retain input order, which also fixes rejection precedence. -/
+def Workflow.keyedBatches (limit : Nat) (keys : Array String) : Except String (Array (Array Nat)) := do
+  Iteration.checkLimit limit
+  let mut next : Std.HashMap String Nat := {}
+  let mut batches : Array (Array Nat) := #[]
+  let mut first := 0
+  for key in keys, index in [:keys.size] do
+    -- Use the same ASCII range on every target, including VT and FF.
+    if key.all (fun c => c == ' ' || ('\t' <= c && c <= '\r')) then
+      throw s!"blank iteration key at position {index}"
+    let batch := max first (next.getD key 0)
+    if batch == batches.size then batches := batches.push #[]
+    batches := batches.modify batch (·.push index)
+    next := next.insert key (batch + 1)
+    for _ in [first:batches.size] do
+      if batches[first]!.size < limit then break
+      first := first + 1
+  return batches
 
 /-- Execute the finite profile using the canonical branch order as a reference
 schedule. An adapter exception exits the process without taking a rejection edge.
@@ -509,27 +552,47 @@ where
     | .forEach (row := row) name _ policy action next => do
       let data ← observation bags name
       let rows ← ofExcept (data.mapM (decode row))
-      let concurrent := policy matches .parallel _
+      let keys := match policy with
+        | .partitioned _ key => (rows.map key.read).toArray
+        | _ => #[]
       let mut seen : Owners := {}
       for value in rows, index in [:rows.length] do
-        let accesses ← ofExcept (checkBody (value, x) concurrent action)
-        if concurrent then seen ← ofExcept (claim seen index accesses)
-      -- The oracle serializes each admitted batch in position order. A fault
-      -- outranks a domain exit. Within each category the first position wins.
-      let width := match policy with | .sequential => 1 | .parallel limit => limit
-      let mut outcome := none
-      let mut fault := none
-      for value in rows, index in [:rows.length] do
-        let exit ← tryCatchThe String (Except.ok <$> go (value, x) bags action)
-          (fun error => pure (.error error))
-        match exit with
-        | .error error => fault := fault.orElse fun _ => some error
-        | .ok result => outcome := outcome.orElse fun _ => result
-        if (index + 1) % width == 0 then
-          if let some e := fault then throwThe String e
-          if outcome.isSome then return outcome
-      if let some e := fault then throwThe String e
-      if outcome.isSome then return outcome
+        let accesses ← ofExcept (checkBody (value, x) (!(policy matches .sequential)) action)
+        match policy with
+        | .sequential => pure ()
+        | .parallel _ => seen ← ofExcept (claim seen index accesses)
+        | .partitioned .. => seen ← ofExcept (claim seen index accesses (keys[·]! == keys[index]!))
+      -- Each admitted batch drains in position order, even after a failure.
+      -- A fault outranks a domain exit and the earliest position breaks ties.
+      let runBatch := fun (batch : Array (Record row)) => do
+        let mut outcome := none
+        let mut fault := none
+        for value in batch do
+          let exit ← tryCatchThe String (Except.ok <$> go (value, x) bags action)
+            (fun error => pure (.error error))
+          match exit with
+          | .error error => fault := fault.orElse fun _ => some error
+          | .ok result => outcome := outcome.orElse fun _ => result
+        if let some e := fault then throwThe String e
+        pure outcome
+      match policy with
+      | .partitioned limit _ =>
+        let batches ← ofExcept (keyedBatches limit keys)
+        let values := rows.toArray
+        for batch in batches do
+          let items ← batch.mapM fun index => do
+            let some value := values[index]? | throwThe String "invalid iteration position"
+            pure value
+          if let some exit ← runBatch items then return some exit
+      | _ =>
+        let width := match policy with | .parallel n => n | _ => 1
+        let mut batch := #[]
+        for value in rows do
+          batch := batch.push value
+          if batch.size == width then
+            if let some exit ← runBatch batch then return some exit
+            batch := #[]
+        if let some exit ← runBatch batch then return some exit
       go x bags next
     | .perform task yes no => do if ← perform x task then go x bags yes else go x bags no
     | .choice test yes no => if test.eval x () then go x bags yes else go x bags no

@@ -53,6 +53,8 @@ pub(super) struct Lookup<'a> {
     pub join: Option<Join<'a>>,
     pub required: &'a Columns<Expr<Path>>,
     pub arg: &'a str,
+    // A direct flag test stays at the source even for split acquisition.
+    pub flag: Option<(usize, bool)>,
     // Include all intermediate result and correlation fields. Scope and
     // filter-only fields stay at their source unless explicitly projected.
     left_slots: BTreeSet<usize>,
@@ -151,7 +153,28 @@ impl<'a> Lookup<'a> {
         let Filter(scan, p) = &**driver else {
             return Err(unsupported(driver, path));
         };
-        let (key, param) = equality(p, path)?;
+        // Preserve the mandatory indexed lookup. Only a conjunction with
+        // a direct Boolean equality can refine it, in either order.
+        let flag_test = |expr: &Expr<Path>| {
+            if let Expr::Eq(a, b) = expr
+                && let (Expr::Entity(p), Expr::Lit(Value::Flag(v)))
+                | (Expr::Lit(Value::Flag(v)), Expr::Entity(p)) = (&**a, &**b)
+                && let [slot] = p.as_slice()
+            {
+                Some((*slot, *v))
+            } else {
+                None
+            }
+        };
+        let (lookup, flag) = match p {
+            Expr::Both(a, b) => match (flag_test(a), flag_test(b)) {
+                (Some(f), None) => (&**b, Some(f)),
+                (None, Some(f)) => (&**a, Some(f)),
+                _ => (p, None),
+            },
+            _ => (p, None),
+        };
+        let (key, param) = equality(lookup, path)?;
         let left = input(
             scan,
             key,
@@ -185,12 +208,17 @@ impl<'a> Lookup<'a> {
             right_slots.insert(j.right.key);
             j.right.validate(q, &right_slots)?;
         }
+        let filter_only = flag.filter(|(slot, _)| left_slots.insert(*slot));
         left.validate(q, &left_slots)?;
+        if let Some((slot, _)) = filter_only {
+            left_slots.remove(&slot);
+        }
         Ok(Self {
             left,
             join,
             required,
             arg: &q.params.0[param].0,
+            flag,
             left_slots,
             right_slots,
         })

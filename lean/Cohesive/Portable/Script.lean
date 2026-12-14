@@ -200,7 +200,7 @@ def Rows.requireNonempty (rows : Rows i r db params row) (empty : Case r) : Scri
 
 /-- Iterate a captured result once per occurrence. The empty case does no work.
 A terminal outcome stops further admission after the current batch drains. -/
-def Rows.iterate (rows : Rows i r db params row) (policy : Iteration)
+def Rows.iterate (rows : Rows i r db params row) (policy : Iteration (Path row text))
     (action : Item i row → Script (Focus i row) r Unit) : Script i r Unit :=
   ⟨fun k label => do
     let ((_, body), _) := ((action ⟨⟩).lower

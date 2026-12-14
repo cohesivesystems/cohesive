@@ -179,13 +179,20 @@ Conflicting accesses across branches reject the request with 400 if either
 one writes the same root and key. Read-only sharing is allowed.
 
 **Bounded row iteration** uses the same access conflict rule as named
-branches. Check every potential access across all row positions before
-dispatch, including rejection paths and later batches. Conflicting
-row-derived accesses return 422. Repeated access within a row is allowed.
+branches. Check every potential access before dispatch, including
+rejection paths and later batches. Owners may share reads. A write to an
+entity accessed by a different owner returns 422 before the pass starts.
 
 The result position identifies an occurrence within this invocation.
-Admit consecutive batches of at most the declared limit. Each iteration
-is sequential. Reject nested parallel work. The local host shares eight
+By default each position owns its accesses and batches are consecutive.
+With [keyed iteration](DATABASES.md#pack-repeated-skus-in-order), equal
+keys share ownership and run in result order. Each batch admits the
+earliest pending occurrence of each distinct key up to the declared limit.
+The scheduler stores positions and a next-batch index per key.
+It never changes storage scope or coordinates separate requests.
+
+Each iteration is sequential. Nested parallel work is rejected.
+The local host shares eight
 extra worker permits with named branches. It processes an admitted batch
 in chunks of at most nine rows, so a large limit cannot allocate an
 unbounded number of futures or threads. Local operations can run on
@@ -282,8 +289,10 @@ The linked workflow encoding separates `nonempty`, `one` and `forEach`.
 Only a loop body can `advance`. A singleton continuation must produce a
 workflow outcome. The `forEach` operands are the captured binding, the
 iteration policy, the row body and the continuation. The policy is
-`"sequential"` or `{"parallel":{"limit":4}}` with a positive unsigned
-32-bit limit. Rebuild earlier `visit` and three-operand `forEach` artifacts
+`"sequential"`, `{"parallel":{"limit":4}}` or
+`{"partitioned":{"key":"sku","limit":2}}`. A limit must fit a positive
+unsigned 32-bit integer. The linker resolves the direct text column once.
+Rebuild earlier `visit` and three-operand `forEach` artifacts
 with the matching [Lean SDK](../lean/README.md#group-rows-and-correlate-subqueries).
 Bind approved physical pins with `Runtime::with_queries` before serving.
 The [C# comparison](RELATIONS-PARITY.md#services-and-processes)

@@ -12,4 +12,7 @@ def coverage := CatalogQuery.mk "fulfillment/order-coverage" 1 location% orderCo
 /-- A nonempty bag means at least one SKU reaches the requested threshold. -/
 def demand := CatalogQuery.mk "fulfillment/active-demand" 1 location% activeDemand
 
+/-- Individual reservations in result order, including repeated SKUs. -/
+def reservations := CatalogQuery.mk "fulfillment/active-lines" 1 location% activeLines
+
 end Fulfillment
