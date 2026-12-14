@@ -9,7 +9,7 @@ namespace Cohesive.Tests.Storage.Conformance;
 public sealed partial class PostgresRepositoryConformanceTests
 {
     public sealed record ParentRow(string Id, string? Label);
-    public sealed record ChildRow(string Id, string ParentId, int Rank);
+    public sealed record ChildRow(string Id, [property: System.Text.Json.Serialization.JsonPropertyName("owner")] string ParentId, int Rank);
     public sealed record ChildDto(string Id, int Rank);
     public sealed record ParentDto(string Id, string? Label, IReadOnlyList<ChildDto> Children);
 
@@ -32,6 +32,8 @@ public sealed partial class PostgresRepositoryConformanceTests
     public void RootedViewValidatesTableBindingsBeforeReading()
     {
         using var sql = new NpgsqlConnection();
+        Assert.Throws<ArgumentException>(() => PostgresRootedView.For<ParentRow>(sql, "parents", new(1, 1, 5))
+            .Table<LeftRow>("unused").Open("probe", ParentPlan(), d => d.Id));
         Assert.Throws<ArgumentException>(() => PostgresRootedView.For<ParentRow>(sql, "parents",
             x => x.Id.Trim(), new(1, 1, 5)));
         Assert.Throws<ArgumentException>(() => PostgresRootedView.For<ParentRow>(sql, "parents",
@@ -158,10 +160,10 @@ public sealed partial class PostgresRepositoryConformanceTests
             .Collection(d => d.Children, children, c => c.Id, c => c.Id,
                 item => item.Field(c => c.Rank, children, c => c.Rank))
             .BuildRelation(new("Pairs"));
-        var view = PostgresRootedView.For<PairRow>(sql, "pairs", r => r.Id, new(1, 1, 3), schema)
-            .Table<LeftRow>("lefts", r => r.Id)
-            .Table<RightRow>("rights", r => r.Id)
-            .Table<ChildRow>("children", r => r.ParentId)
+        var view = PostgresRootedView.For<PairRow>(sql, "pairs", new(1, 1, 3), schema)
+            .Table<LeftRow>("lefts")
+            .Table<RightRow>("rights")
+            .Table<ChildRow>("children")
             .Open("pairs", plan, d => d.Id, data);
         await Execute($"create schema {schema}");
         try

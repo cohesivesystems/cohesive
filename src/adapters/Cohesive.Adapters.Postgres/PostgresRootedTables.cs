@@ -2,6 +2,7 @@ using System.Linq.Expressions;
 using System.Reflection;
 using System.Text.Json;
 using Cohesive.Adapters.Sql;
+using Cohesive.Model.Authoring;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Execution;
 using Npgsql;
@@ -15,7 +16,12 @@ public static class PostgresRootedView
     /// Use the explicit PostgresRootedView constructor for other mappings or parallel providers.</summary>
     public static PostgresRootedTables<T> For<T>(NpgsqlConnection sql, string table,
         Expression<Func<T, string>> key, RootedPageLimits limits, string schema = "public") where T : class =>
-        new(sql, table, key, limits, schema);
+        new(sql, table, key ?? throw new ArgumentNullException(nameof(key)), limits, schema);
+
+    /// <summary>Infer the unique C-collated text root column from the relation when opening the view.</summary>
+    public static PostgresRootedTables<T> For<T>(NpgsqlConnection sql, string table,
+        RootedPageLimits limits, string schema = "public") where T : class =>
+        new(sql, table, null, limits, schema);
 }
 
 /// <summary>Single-use binding for one view. Record constructor parameters map by CLR property name.
@@ -25,15 +31,15 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
     readonly NpgsqlConnection sql;
     readonly string table;
     readonly string schema;
-    readonly string key;
+    readonly string? key;
     readonly RootedPageLimits limits;
     readonly RootedPageSources sources = new();
     delegate Task<Action<RelationQueryInMemorySources>> ReadResult(NpgsqlDataReader? rows, int limit, CancellationToken ct);
-    sealed record TableRead(string Sql, ReadResult Read);
+    sealed record TableRead(string Sql, Func<RootedChangeRoute, string>? Infer, ReadResult Read);
     readonly Dictionary<Type, TableRead> tables = [];
     bool built;
 
-    internal PostgresRootedTables(NpgsqlConnection sql, string table, Expression<Func<TRoot, string>> key,
+    internal PostgresRootedTables(NpgsqlConnection sql, string table, Expression<Func<TRoot, string>>? key,
         RootedPageLimits limits, string schema)
     {
         ArgumentNullException.ThrowIfNull(sql);
@@ -45,7 +51,7 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
         this.sql = sql;
         this.schema = schema;
         this.table = table;
-        this.key = Column(key);
+        this.key = key is null ? null : Column(key);
         this.limits = limits;
     }
 
@@ -61,15 +67,21 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
     static string Quote(string value) => PostgresSqlDialect.Identifier(value).ToSql(PostgresSqlDialect.Instance);
 
     /// <summary>Read records by target ID or inverse owner ID in a single bounded array lookup.</summary>
-    public PostgresRootedTables<TRoot> Table<T>(string table, Expression<Func<T, string>> lookup) where T : class
+    public PostgresRootedTables<TRoot> Table<T>(string table, Expression<Func<T, string>> lookup) where T : class =>
+        AddTable<T>(table, Column(lookup));
+
+    /// <summary>Infer the target identity or inverse owner column from the traversal at Open.</summary>
+    public PostgresRootedTables<TRoot> Table<T>(string table) where T : class => AddTable<T>(table, null);
+
+    PostgresRootedTables<TRoot> AddTable<T>(string table, string? column) where T : class
     {
-        var column = Column(lookup);
         var read = RecordReader<T>.Create();
-        var query = $"select {string.Join(",", read.Columns.Select(Quote))} from {Quote(schema)}.{Quote(table)} " +
-            $"where {Quote(column)}=any($1) limit $2";
+        var select = $"select {string.Join(",", read.Columns.Select(Quote))} from {Quote(schema)}.{Quote(table)} ";
+        string Query(string key) => $"{select}where {Quote(key)}=any($1) limit $2";
         if (built) throw new InvalidOperationException("The view is already bound.");
         sources.Readers.Add(typeof(T), ReadTables);
-        tables.Add(typeof(T), new(query, async (rows, limit, ct) =>
+        tables.Add(typeof(T), new(column is null ? "" : Query(column),
+            column is null ? route => Query(read.LookupColumn(route, root: false)) : null, async (rows, limit, ct) =>
         {
             List<T> result = [];
             while (rows is not null && await rows.ReadAsync(ct).ConfigureAwait(false))
@@ -132,7 +144,12 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
     {
         if (built) throw new InvalidOperationException("The view is already bound.");
         var reader = RecordReader<TRoot>.Create();
-        var view = new PostgresRootedView<TRoot, TDocument>(sql, name, relation, sources, table, key,
+        ArgumentNullException.ThrowIfNull(relation);
+        var rootKey = key ?? reader.LookupColumn(relation.ChangeRoute<TRoot>(), root: true);
+        foreach (var (type, lookup) in tables)
+            if (lookup.Infer is { } infer)
+                tables[type] = lookup with { Sql = infer(relation.ChangeRoute(type)) };
+        var view = new PostgresRootedView<TRoot, TDocument>(sql, name, relation, sources, table, rootKey,
             reader.Map, documentId, limits, schema, storageSchema, operatorDataSource: operatorDataSource);
         built = true;
         return view;
@@ -144,6 +161,21 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
         // can have additional columns and PostgreSQL column order need not match the constructor.
         static readonly Lazy<RecordReader<T>> Cached = new(Compile);
         internal static RecordReader<T> Create() => Cached.Value;
+
+        internal string LookupColumn(RootedChangeRoute route, bool root)
+        {
+            if ((route.Direction is null) != root || !route.Key.TryGetDirectFieldName(out var field))
+                throw new ArgumentException($"Expected a direct {(root ? "root" : "traversal")} key for {typeof(T)}.");
+            // Semantic field names may be renamed in JSON. SQL follows the record constructor.
+            var matches = typeof(T).GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(p => DefaultClrTypeRefMapper.GetSerializedMemberName(p) == field).ToArray();
+            if (matches is [var property] && property.PropertyType == typeof(string))
+            {
+                var column = JsonNamingPolicy.SnakeCaseLower.ConvertName(property.Name);
+                if (Columns.Contains(column)) return column;
+            }
+            throw new ArgumentException($"Cannot infer a string column for {typeof(T)} field '{field}'. Supply a selector.");
+        }
 
         static RecordReader<T> Compile()
         {
