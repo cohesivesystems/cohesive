@@ -96,39 +96,52 @@ public sealed partial class RootedRelation<TResult>
 
         // Count traversal occurrences, including repeated uses of shared targets. Tight bounds
         // and missing forward targets go through canonical acquisition and gap analysis.
-        internal ObservationValue[]? TryProject(Dictionary<ValueBindingId, List<PageRow>> inputs,
+        internal ObservationValue[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
             int limit, CancellationToken token)
         {
-            var roots = inputs[parent.Start];
-            long occurrences = (long)roots.Count * (1 + parent.Lookups.Count);
+            var roots = inputs[parent.Start].Rows;
+            long occurrences = (long)roots.Length * (1 + parent.Lookups.Count);
             foreach (var child in children)
-                occurrences += (long)inputs[child.Start].Count * (1 + child.Lookups.Count);
+                occurrences += (long)inputs[child.Start].Rows.Length * (1 + child.Lookups.Count);
             if (occurrences > limit) return null;
 
-            var targets = new Dictionary<ValueBindingId, Dictionary<string, PageRow>>();
+            var targets = new Dictionary<ValueBindingId, (PageInput Input, Dictionary<string, int> Index)>();
             foreach (var branch in children.Prepend(parent))
                 foreach (var edge in branch.Lookups)
-                    targets.Add(edge.Result, inputs[edge.Result].ToDictionary(r => r.Id, StringComparer.Ordinal));
-            // Attach records exactly one owner for each direct inverse row. Forward rows may be shared.
-            var byOwner = children.Select(c => inputs[c.Start].ToLookup(r => r.Roots.Single(), StringComparer.Ordinal)).ToArray();
+                {
+                    var input = inputs[edge.Result];
+                    var rows = input.Rows;
+                    var index = new Dictionary<string, int>(rows.Length, StringComparer.Ordinal);
+                    for (var i = 0; i < rows.Length; i++) index.Add(rows[i].Id, i);
+                    targets.Add(edge.Result, (input, index));
+                }
+            // Group positions, keeping each admitted value in its original snapshot.
+            var byOwner = children.Select(c =>
+            {
+                var input = inputs[c.Start];
+                var positions = Enumerable.Range(0, input.Rows.Length)
+                    .ToLookup(i => input.Owners(i).Single(), StringComparer.Ordinal);
+                return (Input: input, Positions: positions);
+            }).ToArray();
             token.ThrowIfCancellationRequested();
             var bound = new Dictionary<ValueBindingId, ObservationValue>();
             // All slots of the current branch are overwritten before use. Only the final
             // dictionaries escape the page, so concurrent readers never share scratch state.
             var slots = new ObservationValue[Math.Max(parent.Slots.Count, children.Max(c => c.Slots.Count))];
-            var documents = new ObservationValue[roots.Count];
+            var documents = new ObservationValue[roots.Length];
             var items = children.Select(_ => new NestedQueryResultAssembler.ChildCollection()).ToArray();
             var position = 0;
             foreach (var root in roots.OrderBy(r => r.Id, StringComparer.Ordinal))
             {
-                if (!Read(parent, root) || slots[parent.Identity].String != root.Id) return null;
+                if (!Read(parent, root.Value) || slots[parent.Identity].String != root.Id) return null;
                 var fields = Project(parent, children.Length);
                 for (var i = 0; i < children.Length; i++)
                 {
                     var branch = children[i];
-                    foreach (var child in byOwner[i][root.Id])
+                    var (input, positions) = byOwner[i];
+                    foreach (var child in positions[root.Id])
                     {
-                        if (!Read(branch, child)) return null;
+                        if (!Read(branch, input.Rows[child].Value)) return null;
                         var key = NestedQueryResultAssembler.IdentityKey(slots[branch.Identity]);
                         if (key is not null)
                             items[i].Add(key, ProjectChild(branch));
@@ -140,15 +153,16 @@ public sealed partial class RootedRelation<TResult>
             }
             return documents;
 
-            bool Read(Branch branch, PageRow source)
+            bool Read(Branch branch, ObservationValue source)
             {
                 token.ThrowIfCancellationRequested();
-                bound[branch.Start] = source.Value;
+                bound[branch.Start] = source;
                 foreach (var edge in branch.Lookups)
                 {
                     var key = Reference(bound[edge.From], edge);
-                    if (key is null || !targets[edge.Result].TryGetValue(key, out var target)) return false;
-                    bound[edge.Result] = target.Value;
+                    var (input, index) = targets[edge.Result];
+                    if (key is null || !index.TryGetValue(key, out var target)) return false;
+                    bound[edge.Result] = input.Rows[target].Value;
                 }
                 for (var i = 0; i < branch.Slots.Count; i++)
                 {

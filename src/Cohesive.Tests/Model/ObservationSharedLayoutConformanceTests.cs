@@ -172,6 +172,7 @@ public sealed class ObservationSharedLayoutConformanceTests
             slots[1] = ObservationValue.FromInt64(number);
             Assert.True(guard(slots));
             Assert.Equal(CanonicalRow(), admission.Admit([.. slots]));
+            Assert.Equal(CanonicalRow().Value, admission.AdmitValue([.. slots]));
         }
 
         var before = GC.GetAllocatedBytesForCurrentThread();
@@ -202,6 +203,7 @@ public sealed class ObservationSharedLayoutConformanceTests
             Assert.False(guard(slots));
             var expected = Assert.Throws<ArgumentException>(() => CanonicalRow());
             Assert.Equal(expected.Message, Assert.Throws<ArgumentException>(() => admission.Admit([.. slots])).Message);
+            Assert.Equal(expected.Message, Assert.Throws<ArgumentException>(() => admission.AdmitValue([.. slots])).Message);
         }
     }
 

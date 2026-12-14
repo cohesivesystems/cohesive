@@ -143,24 +143,27 @@ public sealed partial class RootedRelation<TResult>
         var sources = new RelationQueryInMemorySources(Plan, sourceTypes, limits.ExecutionRows, prepareScalarReaders: true)
             .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull);
         var rootShape = sources.RootShape;
-        var admit = RootedInputAdmission<TRoot>.Prepare(rootShape);
+        var admit = RootedInputAdmission<TRoot>.PrepareValue(rootShape);
         var identity = sources.DefaultRootIdentity;
         var identities = new HashSet<string>();
-        var rootRows = new List<PageRow>();
+        var capacity = roots switch { TRoot[] array => array.Length, List<TRoot> list => list.Count, _ => 0 };
+        var rootRows = ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>(
+            capacity <= limits.Roots ? capacity : 0);
         foreach (var root in roots)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (rootRows.Count == limits.Roots)
                 throw new ArgumentException("Root page exceeds its row limit.", nameof(roots));
             var row = admit(root);
-            row.TryGetField(identity, out var key);
+            row.TryGetProperty(identity, out var key);
             var id = RelationQueryEvaluationBuilder.RequireRootIdentity(key, identity);
             if (!identities.Add(id))
                 throw new ArgumentException("Duplicate root identity.", nameof(roots));
-            rootRows.Add(new(id, row.Value, new(id)));
+            rootRows.Add((id, row));
         }
 
-        var inputs = new Dictionary<ValueBindingId, List<PageRow>> { [contract.Sources[0].Binding] = rootRows };
+        var admittedRoots = rootRows.DrainToImmutable();
+        var inputs = new Dictionary<ValueBindingId, PageInput> { [contract.Sources[0].Binding] = new(admittedRoots, null) };
         List<RootDependency>? dependencies = null;
         var dependencyCount = 0;
         var pending = contract.Traversals.ToList();
@@ -203,14 +206,17 @@ public sealed partial class RootedRelation<TResult>
             // triples, including repeated visits to an absent target.
             var requests = new Dictionary<string, PageOwners>();
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
-            foreach (var parent in inputs[edge.From])
+            var parents = inputs[edge.From];
+            for (var i = 0; i < parents.Rows.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                var parent = parents.Rows[i];
                 var key = inverse ? parent.Id : Reference(parent.Value, edge);
                 if (key is null)
                     continue;
-                Request(key, parent.Roots.First);
-                if (parent.Roots.Others is { } others)
+                var owners = parents.Owners(i);
+                Request(key, owners.First);
+                if (owners.Others is { } others)
                     foreach (var root in others)
                         Request(key, root);
             }
@@ -239,16 +245,18 @@ public sealed partial class RootedRelation<TResult>
         void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, PageOwners> requests)
         {
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
-            var children = new List<PageRow>();
-            foreach (var (id, value) in sources.Snapshot(edge.Input.Id))
+            var rows = sources.Snapshot(edge.Input.Id);
+            var owners = new PageOwners[rows.Length];
+            for (var i = 0; i < rows.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                var (id, value) = rows[i];
                 var key = inverse ? Reference(value, edge) : id;
                 if (key is null || !requests.TryGetValue(key, out var affected))
                     throw new InvalidOperationException($"Reader for {edge.Input.Id.Value} returned a row outside its requested keys.");
-                children.Add(new(id, value, affected));
+                owners[i] = affected;
             }
-            inputs.Add(edge.Result, children);
+            inputs.Add(edge.Result, new(rows, owners));
         }
 
         IReadOnlyCollection<RootDependency> retained = dependencies is null ? [] : dependencies;
@@ -269,7 +277,7 @@ public sealed partial class RootedRelation<TResult>
         // Only canonical evaluation needs portable, sorted evidence. Reuse validated
         // observations so fallback never re-enumerates roots or reads CLR members again.
         var evaluator = prepared.Bind();
-        var supplied = rootRows.Select(r => new RelationQuerySuppliedRoot(r.Id, rootShape.QualifiedId, r.Value.Fields!));
+        var supplied = admittedRoots.Select(r => new RelationQuerySuppliedRoot(r.Id, rootShape.QualifiedId, r.Value.Fields!));
         var evaluation = new RelationQueryEvaluationBuilder(Definition, new(Guid.NewGuid().ToString("N")))
             .Supply(supplied).Build();
         var outcome = await evaluator.EvaluateAsync(evaluation, cancellationToken).ConfigureAwait(false);
@@ -285,7 +293,12 @@ public sealed partial class RootedRelation<TResult>
             : throw new InvalidOperationException("A direct child must belong to exactly one root.");
     }
 
-    sealed record PageRow(string Id, ObservationValue Value, PageOwners Roots);
+    // Keep the admitted snapshot authoritative. Only traversal owners need parallel storage.
+    sealed class PageInput(ImmutableArray<(string Id, ObservationValue Value)> rows, PageOwners[]? owners)
+    {
+        public ImmutableArray<(string Id, ObservationValue Value)> Rows => rows;
+        public PageOwners Owners(int index) => owners is null ? new(rows[index].Id) : owners[index];
+    }
 
     static string? Reference(ObservationValue value, RelationQueryTraversalInputContract edge)
     {

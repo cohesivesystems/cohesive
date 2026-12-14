@@ -79,6 +79,30 @@ public sealed class LoadSearchPageTests
     }
 
     [Fact]
+    public async Task SnapshotPositionsPreserveSharedLeavesAndInterleavedOwners()
+    {
+        var sources = new RootedPageSources()
+            .Bind<Customer>((_, _) => Task.FromResult<Customer[]>([new("c", "Alice")]))
+            .Bind<Carrier>((_, _) => Task.FromResult<Carrier[]>([new("r", "Truck")]))
+            .Bind<Equipment>((_, _) => Task.FromResult<Equipment[]>([new("e", "t")]))
+            .Bind<EquipmentType>((_, _) => Task.FromResult<EquipmentType[]>([new("t", "Van")]))
+            .Bind<Preferences>((_, _) => Task.FromResult<Preferences[]>([new("c", "Morning")]))
+            .Bind<Profile>((_, _) => Task.FromResult<Profile[]>([new("r", "Local")]))
+            .Bind<Stop>((_, _) => Task.FromResult<Stop[]>([new("3", "b", "f"), new("1", "a", "f"), new("2", "b", "g")]))
+            .Bind<Facility>((_, _) => Task.FromResult<Facility[]>([new("g", "West"), new("f", "East")]))
+            .Bind<Shipment>((_, _) => Task.FromResult<Shipment[]>([new("4", "b", "Mail"), new("5", "a", "Box")]))
+            .Bind<TrackingEvent>((_, _) => Task.FromResult<TrackingEvent[]>([]))
+            .Bind<DispatchNote>((_, _) => Task.FromResult<DispatchNote[]>([]));
+        var page = await Search().ReadPageAsync<Load>([new("b", "c", "r", "e"), new("a", "c", "r", "e")],
+            sources, new(2, 3, 100));
+        Assert.Equal(["a", "b"], page.Rows.Select(row => row.Id));
+        Assert.Equal(new Item("1", "East"), Assert.Single(page.Rows[0].Stops));
+        Assert.Equal([new Item("2", "West"), new Item("3", "East")], page.Rows[1].Stops);
+        Assert.Equal(["Box", "Mail"], page.Rows.Select(row => Assert.Single(row.Shipments).Name));
+        Assert.Equal(["a", "b"], page.Dependencies.Where(d => d.Key == "f").Select(d => d.Root).Order());
+    }
+
+    [Fact]
     public async Task TwelveInputsShareOneRootPageWithIndependentChildCollections()
     {
         // Both reads must have started before either can return. No timing comparison is needed.

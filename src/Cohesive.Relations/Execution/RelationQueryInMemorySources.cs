@@ -67,7 +67,7 @@ public sealed class RelationQueryInMemorySources
         // the live shape, so resolve that path on the full change image.
         var value = ownerPath is { } candidate && input.Traversal?.Definition.SourceReference != candidate
             ? ObservationValue.FromObject(row)
-            : RootedInputAdmission<T>.Prepare(GetGraphShape(input))(row).Value;
+            : RootedInputAdmission<T>.PrepareValue(GetGraphShape(input))(row);
         if (ownerPath is { } path)
         {
             if (!value.TryGetField(path, out var owner)
@@ -219,7 +219,7 @@ public sealed class RelationQueryInMemorySources
         if (sources.ContainsKey(input.Id))
             throw new InvalidOperationException($"Source '{input.Node}' is already configured.");
         var graphShape = GetGraphShape(input);
-        var admit = prepareScalarReaders ? RootedInputAdmission<T>.Prepare(graphShape) : null;
+        var admit = prepareScalarReaders ? RootedInputAdmission<T>.PrepareValue(graphShape) : null;
         var children = ownerScoped && prepareScalarReaders
             ? new OwnerScopedChildIndex(rows.TryGetNonEnumeratedCount(out var size) ? Math.Min(size, maximumRows) : 0)
             : null;
@@ -234,7 +234,7 @@ public sealed class RelationQueryInMemorySources
             if ((children?.Count ?? snapshot!.Count) == maximumRows)
                 throw new ArgumentException($"Source '{input.Node}' exceeds its row limit of {maximumRows}.", nameof(rows));
             ArgumentNullException.ThrowIfNull(row);
-            var value = (admit is null ? Observation.Create(graphShape, ObservationValue.FromObject(row)) : admit(row)).Value;
+            var value = admit is null ? Observation.Create(graphShape, ObservationValue.FromObject(row)).Value : admit(row);
             string id;
             if (rowKey is not null)
                 id = rowKey(value);

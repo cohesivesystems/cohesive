@@ -179,11 +179,14 @@ public sealed class Observation : IEquatable<Observation>, IObservationFieldRead
 
         internal ObservationLayout Layout { get; }
 
-        internal Observation Admit(ImmutableArray<ObservationValue> values)
+        internal Observation Admit(ImmutableArray<ObservationValue> values) =>
+            new(Layout.ShapeId, AdmitValue(values));
+
+        internal ObservationValue AdmitValue(ImmutableArray<ObservationValue> values)
         {
             if (scalarGuard is null || ImmutableCollectionsMarshal.AsArray(values) is not { } slots || !scalarGuard(slots))
                 Validate(values.AsSpan());
-            return new(Layout.ShapeId, ObservationValue.FromOrdinalFields(new(Layout, values, values.Length)));
+            return ObservationValue.FromOrdinalFields(new(Layout, values, values.Length));
         }
 
         internal void Validate(ReadOnlySpan<ObservationValue> values)
