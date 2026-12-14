@@ -217,6 +217,9 @@ With `maximumBytes: long.MaxValue` and only supported text, Boolean, Int32 and I
 columns, Npgsql fetches each complete row asynchronously. The adapter then reads its fields
 with typed getters. Other budgets retain sequential access so oversized values can fail
 during decoding. Both paths charge UTF-8 payloads and presence flags to the result budget.
+For bounded text, the sequential reader awaits the column header with `IsDBNullAsync`
+before opening the text reader at that ordinal. Npgsql can then reuse buffered text
+or expose the column stream. Reading the payload remains asynchronous and cancellable.
 
 Each call reuses a single scratch row, retains one parent row and sorts the final child list
 in place. A late admission failure reconstructs the mapped values of previously accepted

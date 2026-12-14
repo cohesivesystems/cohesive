@@ -217,7 +217,7 @@ internal static class PostgresNpgsqlExecution
     {
         for (var i = 0; i < values.Length; i++)
             values[i] = await reader.IsDBNullAsync(i, token).ConfigureAwait(false) ? null
-                : await PostgresRelationQueryScalarCatalog.ReadAsync(reader, i, types[i], budget, token).ConfigureAwait(false);
+                : await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, i, types[i], budget, token).ConfigureAwait(false);
     }
 
     // As with ProjectAsync, never cache or re-await the returned ValueTask.
@@ -906,7 +906,9 @@ internal static class PostgresRelationQueryScalarCatalog
         }
     }
 
-    internal static async ValueTask<object> ReadAsync(
+    // The caller must first await IsDBNullAsync on this ordinal. That advances
+    // the sequential reader through the field header without consuming its value.
+    internal static async ValueTask<object> ReadPositionedAsync(
         NpgsqlDataReader reader,
         int ordinal,
         PostgresRelationQueryScalarType scalarType,
@@ -928,7 +930,10 @@ internal static class PostgresRelationQueryScalarCatalog
                     budget.Consume(SqlUtf8.GetByteCount(value, nameof(value)));
                     return value;
                 }
-                using (var text = await reader.GetTextReaderAsync(ordinal, cancellationToken).ConfigureAwait(false))
+                // Npgsql 10 opens a reader over buffered text or the column stream
+                // at the current position. Avoid a Task<TextReader> per field.
+                // All payload reads that may need more data remain asynchronous.
+                using (var text = reader.GetTextReader(ordinal))
                 {
                     return await PostgresNpgsqlBoundedResult
                         .ReadTextAsync(text, budget, cancellationToken)

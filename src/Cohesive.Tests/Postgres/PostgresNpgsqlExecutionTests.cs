@@ -1,9 +1,43 @@
 using Cohesive.Adapters.Postgres;
+using Npgsql;
+using Scalar = Cohesive.Adapters.Postgres.PostgresRelationQueryScalarType;
 
 namespace Cohesive.Tests.Postgres;
 
 public sealed class PostgresNpgsqlExecutionTests
 {
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task SequentialTextSpanningProviderBuffersKeepsBoundariesAndTheCumulativeBudget()
+    {
+        var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!)
+        {
+            ReadBufferSize = 4096,
+            MaxPoolSize = 1
+        };
+        await using var db = NpgsqlDataSource.Create(options.ConnectionString);
+        var large = new string('a', 4095) + "😀" + new string('π', 16384);
+        var bytes = System.Text.Encoding.UTF8.GetByteCount(large) + sizeof(int) + 4;
+        await Check(bytes);
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => Check(bytes - 1));
+        // The same connector must remain usable after a failed read midway through a large field.
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => Check(128));
+        await Check(bytes);
+
+        async Task Check(int limit)
+        {
+            await using var cmd = db.CreateCommand("SELECT NULL::text, ''::text, $1::text, 42, 'tail'::text");
+            cmd.Parameters.AddWithValue(large);
+            await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+            Assert.True(await reader.ReadAsync());
+            var budget = new PostgresNpgsqlResultBudget(limit);
+            var row = await PostgresNpgsqlExecution.ReadRawRowAsync(reader,
+                [Scalar.Text, Scalar.Text, Scalar.Text, Scalar.Int32, Scalar.Text], budget, default);
+            Assert.Equal(new object?[] { null, "", large, 42, "tail" }, row);
+            Assert.Equal(bytes, budget.ConsumedBytes);
+            Assert.False(await reader.ReadAsync());
+        }
+    }
+
     [Theory]
     [InlineData(0, "")]
     [InlineData(8, "key")]

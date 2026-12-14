@@ -383,7 +383,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             {
                 var column = index;
                 if (!await reader.IsDBNullAsync(column, token).ConfigureAwait(false))
-                    present[index] = (bool)await PostgresRelationQueryScalarCatalog.ReadAsync(reader, column,
+                    present[index] = (bool)await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, column,
                         PostgresRelationQueryScalarType.Boolean, budget, token).ConfigureAwait(false);
             }
             ObservationValue? outputIdentity = null;
@@ -397,7 +397,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
                 if (absent != isNull)
                     throw new InvalidOperationException("Contributor identity disagrees with source presence.");
                 if (absent) continue;
-                var raw = await PostgresRelationQueryScalarCatalog.ReadAsync(reader, column, contributorTypes[index], budget, token).ConfigureAwait(false);
+                var raw = await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, column, contributorTypes[index], budget, token).ConfigureAwait(false);
                 var identity = PostgresRelationQueryScalarCatalog.FormatKey(raw, contributorTypes[index]);
                 if (string.IsNullOrWhiteSpace(identity)) throw new InvalidOperationException("Contributor identity is empty.");
                 if (contributor.Binding == artifact.Branch.Binding) outputIdentity = ObservationValue.FromString(identity);
@@ -411,7 +411,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
                 var column = present.Length + contributorTypes.Length + index;
                 var value = await reader.IsDBNullAsync(column, token).ConfigureAwait(false) ? ObservationValue.Null
                     : PostgresRelationQueryScalarCatalog.ToObservationValue(
-                        await PostgresRelationQueryScalarCatalog.ReadAsync(reader, column, scalarTypes[index], budget, token).ConfigureAwait(false), scalarTypes[index]);
+                        await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, column, scalarTypes[index], budget, token).ConfigureAwait(false), scalarTypes[index]);
                 var field = artifact.ResultFields[index];
                 var available = true;
                 foreach (var dependency in presenceOrdinals[index]) available &= present[dependency - scalarTypes.Length];

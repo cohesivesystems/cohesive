@@ -15,7 +15,7 @@ namespace Cohesive.Adapters.Postgres;
 // Direct arrays and nested DTOs share the same exact, JSON-compatible scalar subset.
 internal static class PostgresDtoScalar
 {
-    internal static Func<object?, bool>? Bind(TypeRef semantic, Type target, FieldNullability nullability)
+    internal static Func<object?, bool>? Bind(TypeRef? semantic, Type target, FieldNullability nullability)
     {
         if (semantic is not ScalarTypeRef { Format: PrimitiveFormat.None } scalar
             || !DefaultClrTypeRefMapper.TryMapScalarTypeKind(target, out var kind) || kind != scalar.Kind)
