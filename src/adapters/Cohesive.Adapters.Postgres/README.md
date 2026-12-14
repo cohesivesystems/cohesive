@@ -218,12 +218,12 @@ columns, Npgsql fetches each complete row asynchronously. The adapter then reads
 with typed getters. Other budgets retain sequential access so oversized values can fail
 during decoding. Both paths charge UTF-8 payloads and presence flags to the result budget.
 For bounded text, the sequential reader awaits the column header with `IsDBNullAsync`
-before checking the wire length at that ordinal. If the length fits the remaining
-budget and Npgsql has already decoded the field, the adapter reuses that string.
-The charge is always the decoded value's strict UTF-8 size, even if the connection
-uses a different encoding. Npgsql 10.0.3 exposes unbuffered text as a `StreamReader`.
-Those reads and fields outside the length check keep the incremental, cancellable
-decoder. Recheck that distinction when upgrading the provider.
+before opening the text reader. Npgsql 10.0.3 exposes unbuffered text as a
+`StreamReader`. These fields keep incremental, cancellable reads. The other
+provider reader already holds a decoded string, so the adapter reuses it directly
+without another length lookup or asynchronous operation. SQL text validation
+returns the exact UTF-8 byte charge even when the wire encoding differs.
+Recheck the provider's reader types before upgrading Npgsql.
 
 Each call reuses a single scratch row, retains one parent row and sorts the final child list
 in place. A late admission failure reconstructs the mapped values of previously accepted

@@ -7,6 +7,28 @@ namespace Cohesive.Tests.Postgres;
 public sealed class PostgresNpgsqlExecutionTests
 {
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task PreparedTextCompletesInlineAndReleasesItsReaderWhenTheBudgetRejectsIt()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var cmd = db.CreateCommand("SELECT '😀'::text, 'ok'::text, ''::text");
+        await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+        Assert.True(await reader.ReadAsync());
+        var budget = new PostgresNpgsqlResultBudget(2);
+        Assert.False(await reader.IsDBNullAsync(0));
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+            await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, 0, Scalar.Text, budget, default));
+        Assert.Equal(0, budget.ConsumedBytes);
+        for (int ordinal = 1; ordinal <= 2; ordinal++)
+        {
+            Assert.False(await reader.IsDBNullAsync(ordinal));
+            var read = PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, ordinal, Scalar.Text, budget, default);
+            Assert.True(read.IsCompletedSuccessfully);
+            Assert.Equal(ordinal == 1 ? "ok" : "", await read);
+            Assert.Equal(2, budget.ConsumedBytes);
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task OneByteOnTheWireCanExceedTheRemainingUtf8Budget()
     {
         var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!)
@@ -19,7 +41,7 @@ public sealed class PostgresNpgsqlExecutionTests
         await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
         Assert.True(await reader.ReadAsync());
         var budget = new PostgresNpgsqlResultBudget(3);
-        // Both columns fit the wire-length check. Each decoded é costs two bytes.
+        // Each decoded é costs two bytes even on a single-byte connection.
         await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
             await PostgresNpgsqlExecution.ReadRawRowAsync(reader, [Scalar.Text, Scalar.Text], budget, default));
         Assert.Equal(2, budget.ConsumedBytes);

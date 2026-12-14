@@ -908,7 +908,7 @@ internal static class PostgresRelationQueryScalarCatalog
 
     // The caller must first await IsDBNullAsync on this ordinal. That advances
     // the sequential reader through the field header without consuming its value.
-    internal static async ValueTask<object> ReadPositionedAsync(
+    internal static ValueTask<object> ReadPositionedAsync(
         NpgsqlDataReader reader,
         int ordinal,
         PostgresRelationQueryScalarType scalarType,
@@ -918,36 +918,41 @@ internal static class PostgresRelationQueryScalarCatalog
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(budget);
         cancellationToken.ThrowIfCancellationRequested();
+        if (scalarType != PostgresRelationQueryScalarType.Text ||
+            budget.MaximumBytes - budget.ConsumedBytes >= int.MaxValue)
+            return ReadScalarAsync(reader, ordinal, scalarType, budget, cancellationToken);
+
+        // Npgsql 10.0.3 gives us either a StreamReader over the column or a
+        // prepared reader over an already decoded string. The latter never
+        // needs I/O or a wire-length probe. Charge the actual UTF-8 size once.
+        var text = reader.GetTextReader(ordinal);
+        if (text is StreamReader stream)
+            return ReadStreamAsync(stream, budget, cancellationToken);
+        using (text)
+        {
+            var value = text.ReadToEnd();
+            budget.Consume(SqlUtf8.GetTextByteCount(value, nameof(value)));
+            return new(value);
+        }
+
+        static async ValueTask<object> ReadStreamAsync(StreamReader stream,
+            PostgresNpgsqlResultBudget budget, CancellationToken token)
+        {
+            using (stream)
+                return await PostgresNpgsqlBoundedResult.ReadTextAsync(stream, budget, token).ConfigureAwait(false);
+        }
+    }
+
+    static async ValueTask<object> ReadScalarAsync(NpgsqlDataReader reader, int ordinal,
+        PostgresRelationQueryScalarType scalarType, PostgresNpgsqlResultBudget budget, CancellationToken cancellationToken)
+    {
         switch (scalarType)
         {
             case PostgresRelationQueryScalarType.Text:
-                // A UTF-8 PostgreSQL field has a signed 32-bit wire length. If even
-                // that upper bound fits, avoid renting buffers to copy each string.
-                // Smaller budgets must still reject oversized text while streaming.
-                if (budget.MaximumBytes - budget.ConsumedBytes >= int.MaxValue)
-                {
-                    var value = await reader.GetFieldValueAsync<string>(ordinal, cancellationToken).ConfigureAwait(false);
-                    budget.Consume(SqlUtf8.GetByteCount(value, nameof(value)));
-                    return value;
-                }
-                // At the positioned column GetBytes(null) reads only the length.
-                // Wire size is an admission hint, never the charge for decoded text.
-                var wireBytes = reader.GetBytes(ordinal, 0, null, 0, 0);
-                using (var text = reader.GetTextReader(ordinal))
-                {
-                    // Npgsql 10 returns a StreamReader for unbuffered values. Its
-                    // prepared reader already owns a string and ReadToEnd at offset
-                    // zero returns that instance. Keep all stream I/O asynchronous.
-                    if (text is not StreamReader && wireBytes <= budget.MaximumBytes - budget.ConsumedBytes)
-                    {
-                        var value = text.ReadToEnd();
-                        budget.Consume(SqlUtf8.GetByteCount(value, nameof(value)));
-                        return SqlUtf8.RequireText(value, nameof(value));
-                    }
-                    return await PostgresNpgsqlBoundedResult
-                        .ReadTextAsync(text, budget, cancellationToken)
-                        .ConfigureAwait(false);
-                }
+                // The remaining budget covers even the signed 32-bit wire length limit.
+                var value = await reader.GetFieldValueAsync<string>(ordinal, cancellationToken).ConfigureAwait(false);
+                budget.Consume(SqlUtf8.GetByteCount(value, nameof(value)));
+                return value;
             case PostgresRelationQueryScalarType.Bytea:
                 await using (var bytes = await reader.GetStreamAsync(ordinal, cancellationToken).ConfigureAwait(false))
                 {
