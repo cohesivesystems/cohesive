@@ -9,15 +9,17 @@ using Cohesive.Processes.IR;
 using Cohesive.Storage;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Transitions.IR;
+using Cohesive.Transitions.Execution;
 using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
 public sealed partial class PostgresPersistenceRegistration
 {
-    /// <summary>Prepare an atomic Process over existing mapped entities in one trusted tenant partition.</summary>
+    /// <summary>Prepare an atomic Process over mapped entities in one trusted tenant partition.</summary>
     /// <remarks>Only registered point reads and non-emitting transitions participate. No connection is opened
-    /// during preparation. Authorization runs against each locked snapshot before it is used.</remarks>
+    /// during preparation. Authorization runs against each locked snapshot before use and each validated
+    /// creation candidate before insert (with a default concurrency token). Creation requires absence.</remarks>
     public IAtomicProcessBinding BindAtomic<TInput, TResult>(Process<TInput, TResult> process,
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph = null)
@@ -61,24 +63,42 @@ public sealed partial class PostgresPersistenceRegistration
         {
             var repository = storage.ResolveRepository(transition.Definition.Observation);
             var plan = storage.PrepareLocalPlan(repository.EntityDefinition, transition);
+            var creates = plan.Definition.SubjectCreation is not null;
+            if (creates)
+                repository.CreationCapabilities.Require(EntityCreationPolicy.IfAbsent);
             Links.Add(new(transition.Reference, ProcessDefinitionLinkKind.Transition, plan.Definition.Input, plan.Definition.Outcome));
             Writes.Add(transition.Reference, async (tx, context, invocation) =>
             {
                 var id = invocation.Subject.Value?.GetRequiredString();
                 ArgumentException.ThrowIfNullOrWhiteSpace(id);
-                var applied = await repository.ApplyLocalAsync(tx, context, partition, id, plan,
-                    invocation.Input, invocation.Activation, authorize).ConfigureAwait(false);
-                if (applied is not { } result)
-                    return Failure("processes.atomic.subjectMissing", "The subject does not exist in the admitted partition.");
-                return result.Decision.Kind switch
+                TransitionDecision? decision;
+                if (creates)
                 {
-                    TransitionDecisionKind.Applied or TransitionDecisionKind.NoChange =>
-                        ProcessOperationResult.Completed(result.Decision.Outcome ?? throw new InvalidOperationException("Missing transition outcome.")),
+                    decision = await repository.CreateLocalAsync(tx, context, partition, id, plan,
+                        invocation.Input, invocation.Activation, authorize).ConfigureAwait(false);
+                    if (decision is null)
+                        return Failure("processes.atomic.conflict", "The subject already exists in the admitted partition.");
+                }
+                else
+                {
+                    var applied = await repository.ApplyLocalAsync(tx, context, partition, id, plan,
+                        invocation.Input, invocation.Activation, authorize).ConfigureAwait(false);
+                    if (applied is not { } result)
+                        return Failure("processes.atomic.subjectMissing", "The subject does not exist in the admitted partition.");
+                    decision = result.Decision;
+                }
+                return decision.Kind switch
+                {
+                    TransitionDecisionKind.NoChange when !creates => Completed(decision),
+                    TransitionDecisionKind.Applied => Completed(decision),
                     TransitionDecisionKind.AdmissionRejected or TransitionDecisionKind.DomainRejected =>
                         Failure("processes.atomic.transitionRejected", "The transition rejected the command."),
                     TransitionDecisionKind.Conflict => Failure("processes.atomic.conflict", "The observation is stale."),
-                    _ => throw new InvalidOperationException($"Invalid transition decision {result.Decision.Kind}.")
+                    _ => throw new InvalidOperationException($"Invalid transition decision {decision.Kind}.")
                 };
+
+                static ProcessOperationResult Completed(TransitionDecision decision) =>
+                    ProcessOperationResult.Completed(decision.Outcome ?? throw new InvalidOperationException("Missing transition outcome."));
 
                 ProcessOperationResult Failure(string code, string message) =>
                     ProcessOperationResult.Failed(new(code, DiagnosticSeverity.Error, message, invocation.Node.Value));

@@ -22,6 +22,8 @@ public sealed partial class PostgresPersistenceRegistration
             || !ReferenceEquals(attachment.Entity, entity.Definition))
             throw new ArgumentException("The entity must belong to this persistence registration.", nameof(entity));
         var plan = PrepareLocalPlan(entity.Definition, transition);
+        if (plan.Definition.SubjectCreation is not null)
+            throw new ArgumentException("PrepareTransition requires an existing entity. Bind creation through an atomic Process.", nameof(transition));
         return new(this, new(entity.Definition, runtime, attachment.Mapping), plan);
     }
 
@@ -34,8 +36,8 @@ public sealed partial class PostgresPersistenceRegistration
         var compiled = transition.Compile();
         if (!compiled.IsSuccessful) throw new ArgumentException(string.Join("; ", compiled.Validation.Diagnostics), nameof(transition));
         var plan = compiled.Plan!;
-        if (plan.Definition.SubjectCreation is not null || plan.Definition.Observation != ValueContract.FromShape(entity.Shape))
-            throw new ArgumentException("Expected a transition on this existing entity.", nameof(transition));
+        if (plan.Definition.Observation != ValueContract.FromShape(entity.Shape))
+            throw new ArgumentException("Expected a transition on this mapped entity.", nameof(transition));
         if (plan.Analysis.Requirements.OfType<TransitionEmissionRequirement>().Any())
             throw new NotSupportedException("Use an outbox-enabled execution binding for transitions that emit interactions.");
         EntityMachineBinding.RequireSame(entity, plan.Definition.MachineBinding);
@@ -147,11 +149,47 @@ public sealed partial class PostgresEntityRepository
         return await reader.ReadAsync(token).ConfigureAwait(false) ? ReadSnapshot(reader, null) : null;
     }
 
+    // A null decision means another creation won the identity fence. There is no
+    // operation receipt in this binding, so identical input alone cannot prove replay.
+    internal async Task<TransitionDecision?> CreateLocalAsync(
+        NpgsqlTransaction transaction, OperationContext context, string partition, string id,
+        CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
+    {
+        var decision = TransitionReferenceInterpreter.DecideCreation(plan, invocation, input);
+        if (!decision.Emissions.IsEmpty)
+            throw new NotSupportedException("Local creation cannot dispatch emitted interactions.");
+        if (decision.Kind != TransitionDecisionKind.Applied)
+            return decision;
+
+        var candidate = TransitionStateProjector.ApplyToEntity(EntityDefinition, id, decision).Snapshot;
+        var write = new EntityWriteRequest(candidate);
+        ValidateLocalWrite(partition, write);
+        // Authorization sees the complete candidate before any SQL. Only a persisted
+        // row has a PostgreSQL concurrency token.
+        if (!await authorize(context, new(candidate, partition, default)).ConfigureAwait(false))
+            throw new UnauthorizedAccessException("Access to the proposed entity was denied.");
+        try
+        {
+            await UpsertCore(context, transaction.Connection!, transaction, write, createOnly: true).ConfigureAwait(false);
+            return decision;
+        }
+        catch (ObservationConcurrencyConflictException)
+        {
+            return null;
+        }
+    }
+
     internal Task<EntitySnapshot> WriteLocalRow(OperationContext context, NpgsqlTransaction transaction, string partition, EntityWriteRequest write)
+    {
+        ValidateLocalWrite(partition, write);
+        return UpsertCore(context, transaction.Connection!, transaction, write);
+    }
+
+    void ValidateLocalWrite(string partition, EntityWriteRequest write)
     {
         ValidateWrite(write);
         if (!StringComparer.Ordinal.Equals(GetPartitionKey(write.Entity), partition))
             throw new InvalidOperationException("A local transition must preserve the locked partition.");
-        return UpsertCore(context, transaction.Connection!, transaction, write);
     }
 }
