@@ -67,6 +67,7 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
         Declaration = operation.Declaration;
         OperationId = operation.OperationId;
         model = operation.Model;
+        Operation = (ServiceProcessOperation)Declaration.GetDefinition<ServiceDefinition>().Operations.Single();
         Responses = responses;
     }
 
@@ -74,6 +75,13 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
     public ExecutionDefinitionDocument Declaration { get; }
     /// <summary>The single selected operation.</summary>
     public string OperationId { get; }
+    /// <summary>The exact operation selected for authorization and execution.</summary>
+    public ServiceProcessOperation Operation { get; }
+
+    internal ProcessModel<string, T> AtomicModel => model.Definition.Definition.AtomicIsolation is not null ? model
+        : throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.ExecutionMismatch,
+            $"Operation '{OperationId}' declares no atomic scope. Supply a prepared runtime.", "/bindings/process");
+
     /// <summary>HTTP metadata and status mapping from the same declaration.</summary>
     public SubjectProcessResponses<T> Responses { get; }
 
@@ -83,14 +91,11 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
         ArgumentNullException.ThrowIfNull(storage);
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(authorization);
-        if (model.Definition.Definition.AtomicIsolation is null)
-            throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.ExecutionMismatch,
-                $"Operation '{OperationId}' declares no atomic scope. Supply a prepared runtime.", "/bindings/process");
+        var process = AtomicModel;
         if (storage is not IAtomicServicePersistence target)
             throw ServiceBindingValidationException.Error("services.binding.atomicityUnsupported",
                 $"Operation '{OperationId}' requires a transactional persistence target.", "/bindings/process");
-        var operation = (ServiceProcessOperation)Declaration.GetDefinition<ServiceDefinition>().Operations.Single();
-        var binding = target.BindAtomic(model, scope, operation, authorization);
+        var binding = target.BindAtomic(process, scope, Operation, authorization);
         if (binding.Scope != scope)
             throw ServiceBindingValidationException.Error("services.binding.scopeMismatch",
                 "Atomic persistence returned a different authority or tenant.", "/bindings/process");

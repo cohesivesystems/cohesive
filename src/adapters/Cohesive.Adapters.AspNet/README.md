@@ -546,6 +546,49 @@ capability-name collisions. Supplying `authorizationPolicyResolver` explicitly r
 Identity acquisition and authentication remain host responsibilities. Custom transport contracts retain the
 explicit `bind`/`project` overloads. No additional encoding or compilation is introduced per request.
 
+### Register atomic subject commands
+
+Group bodyless `PostSubject` commands with the same outcome enum, authority scope and authorization evaluator.
+The declarations retain their own routes, grants, atomic isolation and HTTP outcome rules.
+
+```csharp
+sealed class OrderCommands : ApiBindingModel
+{
+    public OrderCommands(ServiceSubjectApi<Admission> reserve, ServiceSubjectApi<Admission> release)
+    {
+        Bindings.BindAtomic(new("shop", "local"),
+            new IdentityServiceInvocationAuthorization("tenant", new("Tenant")),
+            reserve, release);
+    }
+}
+```
+
+Register with the existing service host. This example obtains an already configured atomic persistence
+target through DI. The host also configures authentication and a trusted request identity.
+
+```csharp
+builder.Services.AddRequestOperationContext();
+builder.Services.AddCohesiveServices(new OrderCommands(reserve, release),
+    (provider, _) => new(provider.GetRequiredService<IServicePersistence>()));
+
+var app = builder.Build();
+app.UseRequestOperationContext();
+app.UseAuthorization();
+await app.MapServicesAsync<OrderCommands>();
+```
+
+Each request gets its own transaction. The implementation plan includes the command's process and repository
+requirements. A non-atomic command fails registration. A persistence target that cannot bind it fails before
+mapping publishes the routes. Use another `BindAtomic` call for a different outcome type or authority.
+
+Each protected route evaluates its exact service operation against the request's `OperationContext` before
+execution. The runtime still checks scope and resource ownership. Keep the evaluator safe for repeated checks.
+For local hosts using `AddFixedRequestIdentity`, a denied generated policy returns 403 when no challenge
+scheme exists. Configured challenge schemes and custom middleware result handlers retain control.
+Direct `MapServiceSubjectProcess` remains available for hosts supplying their own policy resolver.
+
+### Composing service bindings
+
 `ApiBindingModel` is an optional constructor-authoring shell over `ServiceApiBindingsBuilder`. Contribute
 through protected `Bindings`; activation freezes recipes and validates their complete API coverage before
 infrastructure consumers inspect `Plan`. Runtime `Build(services, persistence)` remains explicit and cached

@@ -39,12 +39,16 @@ public static class OperationContextApplicationBuilderExtensions
         if (services.Any(d => d.ImplementationType == typeof(Identity.RequestIdentityContextEnricher)))
             throw new InvalidOperationException("Fixed and resolved request identities cannot be combined.");
         services.AddSingleton<IHttpOperationContextEnricher>(new FixedIdentityEnricher(identity));
+        Services.ServiceProcessHttpAuthorization.UseFixedIdentity(services);
         return services;
     }
 
+    internal static bool HasFixedIdentity(IServiceCollection services) =>
+        services.Any(d => !d.IsKeyedService && d.ImplementationInstance is FixedIdentityEnricher);
+
     internal static void RequireNoFixedIdentity(IServiceCollection services)
     {
-        if (services.Any(d => d.ImplementationInstance is FixedIdentityEnricher))
+        if (HasFixedIdentity(services))
             throw new InvalidOperationException("A fixed request identity is already registered.");
     }
 
