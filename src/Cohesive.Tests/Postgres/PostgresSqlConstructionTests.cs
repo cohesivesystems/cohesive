@@ -62,6 +62,46 @@ public sealed class PostgresSqlConstructionTests
     }
 
     [Fact]
+    public void ResultProjectionCanRepeatAnOrderedPageButCannotChangeItsBoundary()
+    {
+        var source = new SqlQualifiedTable("entries");
+        var id = SqlExpression.Column("e", "id");
+        var name = SqlExpression.Column("e", "name");
+        var page = new SqlSelectBuilder(source, "e")
+            .Select(id, "key").Select(name, "value").Select(id, "hidden")
+            .Where(SqlExpression.Binary(SqlBinaryOperator.GreaterThan, id, SqlExpression.RuntimeParameter("after")))
+            .OrderBy(name, SqlSortDirection.Descending, SqlNullPlacement.First)
+            .OrderBy(id).OffsetLimit(3, 8).BuildQuery();
+        SqlSelectBuilder Result() => new SqlSelectBuilder(page, "q")
+            .Select(SqlExpression.Column("q", "value"), "title")
+            .Select(SqlExpression.Column("q", "key"), "number");
+        SqlSelectBuilder Ordered() => Result().OrderBy(SqlExpression.Column("q", "value"),
+            SqlSortDirection.Descending, SqlNullPlacement.First);
+
+        var query = Ordered().OrderBy(SqlExpression.Column("q", "hidden")).BuildQuery();
+        var expected = new SqlSelectBuilder(source, "e")
+            .Select(name, "title").Select(id, "number")
+            .Where(SqlExpression.Binary(SqlBinaryOperator.GreaterThan, id, SqlExpression.RuntimeParameter("after")))
+            .OrderBy(name, SqlSortDirection.Descending, SqlNullPlacement.First)
+            .OrderBy(id).OffsetLimit(3, 8).BuildTemplate(PostgresSqlDialect.Instance);
+        var actual = query.FoldResultProjections().ToCommandTemplate(PostgresSqlDialect.Instance);
+        Assert.Equal(expected.Text, actual.Text);
+
+        var key = SqlExpression.Column("q", "hidden");
+        foreach (var barrier in new[]
+        {
+            Result(), Ordered(), Ordered().OrderBy(key, SqlSortDirection.Descending),
+            Ordered().OrderBy(key, nullPlacement: SqlNullPlacement.First),
+            Ordered().OrderBy(SqlExpression.Column("q", "value")),
+            Ordered().OrderBy(key).Limit(1), Ordered().OrderBy(key).Distinct()
+        })
+        {
+            var original = barrier.BuildQuery();
+            Assert.Same(original, original.FoldResultProjections());
+        }
+    }
+
+    [Fact]
     public void ForUpdateLocksABaseTableAndRejectsUnsupportedQueryShapes()
     {
         static SqlSelectBuilder Query() => new SqlSelectBuilder(new SqlQualifiedTable("public", "roots"), "r")
