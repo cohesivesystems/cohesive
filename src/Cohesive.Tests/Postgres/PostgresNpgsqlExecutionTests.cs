@@ -207,6 +207,39 @@ public sealed class PostgresNpgsqlExecutionTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task PositionedUtf8ChargesLongFieldsBeforeReadingAndPreservesBom()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var cmd = db.CreateCommand("SELECT $1::text, $2::text, $3::text, $4::text, 37::int4");
+        var values = new[] { 129, 8192, 8193, 65537 }
+            .Select(length => "\uFEFF" + new string('a', length - 7) + "😀").ToArray();
+        foreach (var value in values) cmd.Parameters.AddWithValue(value);
+        var scratch = new byte[128];
+        await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+        Assert.True(await reader.ReadAsync());
+        var budget = new PostgresNpgsqlResultBudget(129 + 8192 + 8193);
+        for (var i = 0; i < values.Length; i++)
+        {
+            Assert.False(await reader.IsDBNullAsync(i));
+            if (i == values.Length - 1)
+            {
+                var tooSmall = new PostgresNpgsqlResultBudget(65536);
+                await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+                    await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i, Scalar.Text,
+                        tooSmall, default, false, scratch, utf8Text: true));
+                Assert.Equal(0, tooSmall.ConsumedBytes);
+                continue;
+            }
+            var cell = await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i, Scalar.Text,
+                budget, default, false, scratch, utf8Text: true);
+            Assert.Equal(values[i], cell.Reference);
+        }
+        Assert.Equal(129 + 8192 + 8193, budget.ConsumedBytes);
+        Assert.False(await reader.IsDBNullAsync(4));
+        Assert.Equal(37, reader.GetInt32(4));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task PositionedUtf8ChecksBytesBeforeCopyingAndPreservesFollowingColumns()
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);

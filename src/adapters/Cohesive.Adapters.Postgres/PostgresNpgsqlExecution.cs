@@ -451,17 +451,22 @@ internal sealed class PostgresNpgsqlResultBudget
 
     internal void Consume(int byteCount)
     {
+        EnsureAvailable(byteCount);
+        ConsumedBytes += byteCount;
+    }
+
+    internal void EnsureAvailable(int byteCount)
+    {
         if (byteCount < 0)
             throw new ArgumentOutOfRangeException(nameof(byteCount), byteCount, "A retained byte count cannot be negative.");
         if (byteCount > MaximumBytes - ConsumedBytes)
             throw new PostgresNpgsqlResultByteLimitExceededException(MaximumBytes);
-        ConsumedBytes += byteCount;
     }
 }
 
 internal static class PostgresNpgsqlBoundedResult
 {
-    const int ByteSegmentLength = 8 * 1024;
+    internal const int ByteSegmentLength = 8 * 1024;
     const int CharacterSegmentLength = 4 * 1024;
 
     internal static async ValueTask<byte[]> ReadBytesAsync(
@@ -1066,21 +1071,23 @@ internal static class PostgresRelationQueryScalarCatalog
             if (modes is not null) modes[ordinal] = mode;
         }
 
-        if (mode != PostgresArrayReadMode.Provider)
+        if (mode == PostgresArrayReadMode.Utf8)
         {
-            // The header is resident after IsDBNullAsync. The payload can still
-            // span receives, even for a four-byte integer.
-            var length = mode switch
+            // Opening a sequential stream makes the field non-resumable. Keep
+            // the length probe when even a short value could exceed the budget.
+            var remaining = budget.MaximumBytes - budget.ConsumedBytes;
+            if (remaining < scalarBytes.Length)
+                budget.EnsureAvailable(checked((int)reader.GetBytes(ordinal, 0, null, 0, 0)));
+            return ReadWireCellAsync(reader, ordinal, scalarBytes, mode, token,
+                previousRow?[ordinal].Reference as string, budget);
+        }
+        if (mode is PostgresArrayReadMode.Int32 or PostgresArrayReadMode.Int64)
+        {
+            var width = mode == PostgresArrayReadMode.Int32 ? sizeof(int) : sizeof(long);
+            if (width <= scalarBytes.Length)
             {
-                PostgresArrayReadMode.Int32 => sizeof(int),
-                PostgresArrayReadMode.Int64 => sizeof(long),
-                _ => checked((int)reader.GetBytes(ordinal, 0, null, 0, 0))
-            };
-            if (length <= scalarBytes.Length)
-            {
-                budget.Consume(length);
-                var previous = mode == PostgresArrayReadMode.Utf8 ? previousRow?[ordinal].Reference as string : null;
-                return ReadWireCellAsync(reader, ordinal, scalarBytes.AsMemory(0, length), mode, token, previous);
+                budget.Consume(width);
+                return ReadWireCellAsync(reader, ordinal, scalarBytes.AsMemory(0, width), mode, token, null, budget);
             }
         }
         if (type is PostgresRelationQueryScalarType.Int32 or PostgresRelationQueryScalarType.Int64)
@@ -1099,7 +1106,8 @@ internal static class PostgresRelationQueryScalarCatalog
     static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     static ValueTask<PostgresArrayCell> ReadWireCellAsync(NpgsqlDataReader reader, int ordinal,
-        Memory<byte> bytes, PostgresArrayReadMode mode, CancellationToken token, string? previous)
+        Memory<byte> bytes, PostgresArrayReadMode mode, CancellationToken token, string? previous,
+        PostgresNpgsqlResultBudget budget)
     {
         // A positioned field header guarantees its size, not that its bytes
         // have arrived. Transfer ownership to the async path on a short read.
@@ -1107,7 +1115,17 @@ internal static class PostgresRelationQueryScalarCatalog
         ValueTask<int> read;
         try
         {
-            if (stream.Length != bytes.Length)
+            var length = checked((int)stream.Length);
+            if (mode == PostgresArrayReadMode.Utf8)
+            {
+                // The exact UTF-8 wire size is also the retained text charge.
+                // Reject before copying or renting storage, including on reuse.
+                budget.Consume(length);
+                if (length > bytes.Length)
+                    return ReadLongTextAsync(stream, length, token);
+                bytes = bytes[..length];
+            }
+            else if (length != bytes.Length)
                 throw new InvalidDataException("The PostgreSQL field length differs from the expected wire width.");
             read = stream.ReadAsync(bytes, token);
         }
@@ -1124,6 +1142,33 @@ internal static class PostgresRelationQueryScalarCatalog
             return FinishAsync(stream, bytes, new ValueTask<int>(count), mode, token, previous);
         stream.Dispose();
         return new(Decode(bytes.Span, mode, previous));
+
+        static async ValueTask<PostgresArrayCell> ReadLongTextAsync(Stream stream, int length, CancellationToken token)
+        {
+            await using (stream.ConfigureAwait(false))
+            {
+                // Never rent a field-sized byte array for a large permitted value.
+                if (length > PostgresNpgsqlBoundedResult.ByteSegmentLength)
+                {
+                    using var text = new StreamReader(stream, StrictUtf8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+                    var value = await text.ReadToEndAsync(token).ConfigureAwait(false);
+                    if (SqlUtf8.GetTextByteCount(value, nameof(value)) != length)
+                        throw new EndOfStreamException("Incomplete PostgreSQL text field.");
+                    return PostgresArrayCell.FromText(value);
+                }
+
+                var rented = ArrayPool<byte>.Shared.Rent(length);
+                try
+                {
+                    await stream.ReadExactlyAsync(rented.AsMemory(0, length), token).ConfigureAwait(false);
+                    return Decode(rented.AsSpan(0, length), PostgresArrayReadMode.Utf8, null);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+                }
+            }
+        }
 
         static async ValueTask<PostgresArrayCell> FinishAsync(Stream stream, Memory<byte> bytes,
             ValueTask<int> pending, PostgresArrayReadMode mode, CancellationToken token, string? previous)
