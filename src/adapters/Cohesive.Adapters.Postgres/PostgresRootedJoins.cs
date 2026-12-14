@@ -34,10 +34,10 @@ public sealed partial class PostgresRootedTables<TRoot>
         // budgets require the independent bounded readers and their overflow row.
         if (limits.Roots > limits.SourceRows) return null;
         var inputs = relation.Plan.InputContract;
-        var byInput = tables.Select(pair => (Route: relation.ChangeRoute(pair.Key), Table: pair.Value))
-            .Where(item => item.Route.Key.TryGetDirectFieldName(out var name)
+        var byInput = tables.Select(pair => (Route: relation.ForwardLookup(pair.Key), Table: pair.Value))
+            .Where(item => item.Route is { } route && route.Key.TryGetDirectFieldName(out var name)
                 && JsonNamingPolicy.SnakeCaseLower.ConvertName(name) == item.Table.Key)
-            .ToDictionary(item => item.Route.Input, item => item.Table);
+            .ToDictionary(item => item.Route!.Input, item => item.Table);
         var parents = new Dictionary<ValueBindingId, (string Alias, string[] Columns)>
         {
             [inputs.Sources[0].Binding] = ("r", rootColumns)
@@ -79,7 +79,12 @@ public sealed partial class PostgresRootedTables<TRoot>
         // objects. A transformed CLR reference must use the regular lookup instead.
         page.Readers[typeof(T)] = (limit, requests, token) =>
         {
-            if (!requested.SetEquals(requests.Single().Keys)) return ReadTables(limit, requests, token);
+            // CompileJoins requires Roots <= SourceRows and the outer reader
+            // rejects multiplied roots. One distinct target per root fits without
+            // an overflow row. Recheck the actual admission budget before reuse.
+            if (requests is not [var request] || request.Type != typeof(T)
+                || found.Count > limit || !requested.SetEquals(request.Keys))
+                return ReadTables(limit, requests, token);
             return Task.FromResult<Action<RelationQueryInMemorySources>[]>(
                 [sources => sources.Bind(found.Values)]);
         };

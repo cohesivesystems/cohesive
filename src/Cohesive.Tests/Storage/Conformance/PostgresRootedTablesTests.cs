@@ -250,6 +250,93 @@ public sealed partial class PostgresRepositoryConformanceTests
     public sealed record LinkRow(string Id, string TargetId);
     public sealed record LinkDto(string Id, string? Name);
 
+    public sealed record LocationsDto(string Id, string? Origin, string? Destination);
+
+    [Fact]
+    public async Task RootedViewStillRejectsAmbiguousForwardReplayRoutes()
+    {
+        await using var sql = new NpgsqlConnection();
+        var roots = RelationQuery.Expression().Rooted<PairRow>(p => p.Id);
+        var origin = roots.Optional<LeftRow>(p => p.LeftId);
+        var destination = roots.Optional<LeftRow>(p => p.RightId);
+        var plan = roots.Project<LocationsDto>().Identity(d => d.Id)
+            .Field(d => d.Origin, origin, t => t.Name)
+            .Field(d => d.Destination, destination, t => t.Name)
+            .BuildRelation(new("Locations"));
+        var error = Assert.Throws<ArgumentException>(() =>
+            PostgresRootedView.For<PairRow>(sql, "pairs", p => p.Id, new(2, 2, 6))
+                .Table<LeftRow>("locations", c => c.Id).Open("locations", plan, d => d.Id));
+        Assert.Contains("Ambiguous replay route", error.Message);
+        Assert.Throws<ArgumentException>(() => plan.ChangeRoute<LeftRow>());
+    }
+
+    public sealed record MixedDto(string Id, int? Rank, IReadOnlyList<ChildDto> Children);
+
+    [Fact]
+    public async Task RootedViewSkipsAmbiguousForwardAndInverseTableWithoutChangingAdmission()
+    {
+        await using var sql = new NpgsqlConnection();
+        var roots = RelationQuery.Expression().Rooted<PairRow>(p => p.Id);
+        var selected = roots.Optional<ChildRow>(p => p.LeftId);
+        var children = roots.Children<ChildRow>(c => c.ParentId);
+        var plan = roots.Project<MixedDto>().Identity(d => d.Id)
+            .Field(d => d.Rank, selected, c => c.Rank)
+            .Collection(d => d.Children, children, c => c.Id, d => d.Id,
+                item => item.Field(d => d.Rank, children, c => c.Rank))
+            .BuildRelation(new("Mixed"));
+        var limits = new RootedPageLimits(2, 2, 6);
+        var view = PostgresRootedView.For<PairRow>(sql, "pairs", p => p.Id, limits)
+            .Table<ChildRow>("children", c => c.Id).Open("mixed", plan, d => d.Id);
+        Assert.Null(view.Joins);
+        Assert.Throws<ArgumentException>(() => plan.ChangeRoute<ChildRow>());
+        var bindings = new RootedPageSources().Bind<ChildRow>((_, _) => Task.FromResult(Array.Empty<ChildRow>()));
+        var error = await Assert.ThrowsAsync<ArgumentException>(() =>
+            plan.ReadPageAsync(new[] { new PairRow("a", "x", null) }, bindings, limits));
+        Assert.Contains("distinct CLR type", error.Message);
+    }
+
+    public sealed record TrimmedRow(string Id, string TargetId)
+    {
+        public string TargetId { get; } = TargetId.Trim();
+    }
+
+    [PostgresFact]
+    public async Task RootedViewReadsAdmittedKeysWhenJoinedKeysDiffer()
+    {
+        var schema = "trimmed_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        var roots = RelationQuery.Expression().Rooted<TrimmedRow>(p => p.Id);
+        var target = roots.Optional<RightRow>(p => p.TargetId);
+        var plan = roots.Project<LinkDto>().Identity(d => d.Id)
+            .Field(d => d.Name, target, t => t.Name).BuildRelation(new("Trimmed"));
+        var view = PostgresRootedView.For<TrimmedRow>(sql, "links", p => p.Id, new(1, 1, 2), schema)
+            .Table<RightRow>("targets", t => t.Id).Open("trimmed", plan, d => d.Id);
+        Assert.NotNull(view.Joins);
+        await Execute($"create schema {schema}");
+        try
+        {
+            await Execute($"""
+                create table {schema}.links(id text collate "C" primary key, target_id text);
+                create table {schema}.targets(id text primary key, name text);
+                insert into {schema}.links values ('a',' x ');
+                insert into {schema}.targets values (' x ','Raw'),('x','Trimmed');
+                """);
+            await view.InitializeAsync();
+            Assert.Equal(1, await view.BackfillAsync());
+            Assert.Equal("Trimmed", (await view.GetAsync("a"))!.Name);
+            await Execute($"delete from {schema}.targets");
+            Assert.Equal(0, await view.ApplyAsync<RightRow>(new(" x ", "Raw"), null));
+            Assert.Equal(1, await view.ApplyAsync<RightRow>(new("x", "Trimmed"), null));
+            Assert.Null((await view.GetAsync("a"))!.Name);
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
     [PostgresFact]
     public async Task RootedViewJoinedChainTracksMissingAndSharedTargets()
     {
@@ -286,6 +373,13 @@ public sealed partial class PostgresRepositoryConformanceTests
             await Execute($"insert into {schema}.links values ('late','y')");
             Assert.Equal(1, await view.ApplyAsync<LinkRow>(null, new("y", "late")));
             Assert.Equal("Dock", (await view.GetAsync("c"))!.Name);
+            await Execute($"alter table {schema}.targets drop constraint targets_pkey; " +
+                $"insert into {schema}.targets values ('Duplicate','late')");
+            var duplicate = await Assert.ThrowsAsync<InvalidOperationException>(() => view.BackfillAsync());
+            Assert.Contains("lookup uniqueness", duplicate.Message);
+            Assert.Equal("Dock", (await view.GetAsync("c"))!.Name);
+            await Execute($"delete from {schema}.targets where name='Duplicate'");
+            Assert.Equal(3, await view.BackfillAsync());
             await Execute($"delete from {schema}.targets");
             Assert.Equal(3, await view.ApplyAsync<RightRow>(new("late", "Dock"), null));
             Assert.Null((await view.GetAsync("b"))!.Name);

@@ -577,8 +577,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (Joins is not null)
         {
             text = Joins.Query(text, scan ? $" order by r.{key} collate \"C\"" : "");
-            bindings = new RootedPageSources();
-            foreach (var binding in sources.Readers) bindings.Readers.Add(binding.Key, binding.Value);
+            bindings = sources.ForPage();
         }
         var roots = new List<TRoot>();
         await using (var query = scan ? Command(text, cursor!, pageSize) : Command(text, ids.ToArray(), (long)ids.Count + 1))
