@@ -36,16 +36,25 @@ public static class NestedQueryResultAssembler
             if (Key(row, definition.Identity, required: true) != parentId || !Matches(row, definition.Fields, parent))
                 throw new InvalidOperationException("Nested result contains multiple parents or conflicting parent fields.");
             for (var index = 0; index < definition.Collections.Length; index++)
-            {
-                var collection = definition.Collections[index];
-                var key = Key(row, collection.Identity, required: false);
-                if (key is null) continue;
-                var child = Project(row, collection.Fields);
-                if (children[index].TryGetValue(key, out var existing) && !existing.Equals(child))
-                    throw new InvalidOperationException("Nested result contains conflicting fields for a repeated child identity.");
-                children[index][key] = child;
-            }
+                AddChild(definition.Collections[index], row, children[index]);
         }
+        return Finish(definition, parent, children);
+    }
+
+    internal static void AddChild(QueryResultCollectionAssembly collection, ObservationValue row,
+        SortedDictionary<string, ObservationValue> children)
+    {
+        var key = Key(row, collection.Identity, required: false);
+        if (key is null) return;
+        var child = Project(row, collection.Fields);
+        if (children.TryGetValue(key, out var existing) && !existing.Equals(child))
+            throw new InvalidOperationException("Nested result contains conflicting fields for a repeated child identity.");
+        children[key] = child;
+    }
+
+    internal static ObservationValue Finish(NestedQueryResultAssembly definition, ObservationValue parent,
+        SortedDictionary<string, ObservationValue>[] children)
+    {
         for (var index = 0; index < definition.Collections.Length; index++)
         {
             var collection = definition.Collections[index];
@@ -114,7 +123,7 @@ public static class NestedQueryResultAssembler
         return true;
     }
 
-    static ObservationValue Project(ObservationValue row, ImmutableArray<QueryResultFieldMapping> fields)
+    internal static ObservationValue Project(ObservationValue row, ImmutableArray<QueryResultFieldMapping> fields)
     {
         var values = new Dictionary<string, ObservationValue>(fields.Length, StringComparer.Ordinal);
         foreach (var field in fields)

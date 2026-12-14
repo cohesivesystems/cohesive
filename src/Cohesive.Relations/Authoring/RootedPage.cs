@@ -219,6 +219,18 @@ public sealed partial class RootedRelation<TResult>
         }
 
         var evaluator = sources.Build(Definition);
+        // Reuse the admitted page on fallback. Neither provider reads nor dependencies are replayed.
+        if (!NeedsEvaluationTelemetry && independent.Value?.TryProject(inputs, limits.ExecutionRows, cancellationToken) is { } projected)
+        {
+            var documents = new TResult[projected.Length];
+            for (var i = 0; i < projected.Length; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                documents[i] = ToDto(projected[i]);
+            }
+            return new(documents, dependencies, identities);
+        }
+
         var evaluation = new RelationQueryEvaluationBuilder(Definition, new(Guid.NewGuid().ToString("N")))
             .Supply(supplied).Build();
         var outcome = await evaluator.EvaluateAsync(evaluation, cancellationToken).ConfigureAwait(false);
