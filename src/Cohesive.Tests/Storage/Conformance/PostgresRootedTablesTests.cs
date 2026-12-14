@@ -59,13 +59,13 @@ public sealed partial class PostgresRepositoryConformanceTests
                     select id,root,null from {schema}.cohesive_root_generations cross join
                     (values ('a'),('b')) roots(root) where last_root is null;
                 insert into {schema}.cohesive_root_dependencies
-                    select scope,'leaf','shared',root from {schema}.cohesive_root_documents;
+                    select scope,root,array['4:leafshared','4:leafother'] from {schema}.cohesive_root_documents;
                 """);
             Assert.Equal(["b"], await faults.TruncateOwnersAsync("probe", "shared", 1));
             await Assert.ThrowsAsync<InvalidOperationException>(() => faults.TruncateOwnersAsync("probe", "shared", 1));
             await faults.AdvanceCursorAsync("probe", "a", "b");
             await Assert.ThrowsAsync<InvalidOperationException>(() => faults.AdvanceCursorAsync("probe", "a", "b"));
-            await Execute($"update {schema}.cohesive_root_schema set version=4");
+            await Execute($"update {schema}.cohesive_root_schema set version=5");
             await Assert.ThrowsAsync<NotSupportedException>(() => faults.AdvanceCursorAsync("probe", "b", "c"));
         }
         finally
@@ -120,6 +120,50 @@ public sealed partial class PostgresRepositoryConformanceTests
     public sealed record LeftRow(string Id, string Name);
     public sealed record RightRow(string Id, string Name);
     public sealed record PairDto(string Id, string? LeftName, string? RightName, IReadOnlyList<ChildDto> Children);
+
+    public sealed record OptionalDto(string Id, string? LeftName);
+
+    [PostgresFact]
+    public async Task RootedViewClearsLastLookupAndTracksLateReattachment()
+    {
+        var schema = "optional_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        var branch = RelationQuery.Expression().Rooted<PairRow>(p => p.Id);
+        var left = branch.Optional<LeftRow>(p => p.LeftId);
+        var plan = branch.Project<OptionalDto>().Identity(d => d.Id)
+            .Field(d => d.LeftName, left, l => l.Name).BuildRelation(new("Optional"));
+        var view = PostgresRootedView.For<PairRow>(sql, "pairs", p => p.Id, new(2, 2, 2), schema)
+            .Table<LeftRow>("lefts", l => l.Id).Open("optional", plan, d => d.Id);
+        await Execute($"create schema {schema}");
+        try
+        {
+            await Execute($"""
+                create table {schema}.pairs(id text collate "C" primary key, left_id text, right_id text);
+                create table {schema}.lefts(id text primary key, name text);
+                insert into {schema}.pairs values ('A','é:1',null), ('a',null,null);
+                """);
+            await view.InitializeAsync();
+            Assert.Equal(2, await view.BackfillAsync());
+            var attached = new PairRow("A", "é:1", null);
+            var detached = attached with { LeftId = null };
+            await Execute($"update {schema}.pairs set left_id=null where id='A'");
+            await view.ApplyAsync(attached, detached);
+            var late = new LeftRow("é:1", "Late");
+            await Execute($"insert into {schema}.lefts values ('é:1','Late')");
+            Assert.Equal(0, await view.ApplyAsync<LeftRow>(null, late));
+            await Execute($"update {schema}.pairs set left_id='é:1' where id='A'");
+            await view.ApplyAsync(detached, attached);
+            Assert.Equal(1, await view.ApplyAsync<LeftRow>(null, late));
+            Assert.Equal("Late", (await view.GetAsync("A"))!.LeftName);
+            Assert.Null((await view.GetAsync("a"))!.LeftName);
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
 
     [PostgresFact]
     public async Task RootedViewBatchesReadyTablesAndRetainsUnchangedDependencies()
@@ -197,13 +241,13 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.Equal("1", Assert.Single(b.Children).Id);
 
             await Execute($"""
-                create table {schema}.changes(op text, lookup text);
+                create table {schema}.changes(op text);
                 create function {schema}.observe() returns trigger language plpgsql as $$
                 begin
-                    insert into {schema}.changes values (tg_op,coalesce(new.lookup,old.lookup));
+                    insert into {schema}.changes values (tg_op);
                     return null;
                 end $$;
-                create trigger observe after insert or delete on {schema}.cohesive_root_dependencies
+                create trigger observe after insert or update or delete on {schema}.cohesive_root_dependencies
                     for each row execute function {schema}.observe();
                 update {schema}.lefts set name='New' where id='x';
                 """);
@@ -217,8 +261,8 @@ public sealed partial class PostgresRepositoryConformanceTests
             await Execute($"update {schema}.pairs set right_id='x' where id='b'");
             await view.ApplyAsync(old, old with { RightId = "x" });
             Assert.Equal("Right", (await view.GetAsync("b"))!.RightName);
-            Assert.Equal("DELETE missing,INSERT x", await new NpgsqlCommand(
-                $"select string_agg(op || ' ' || lookup, ',' order by op) from {schema}.changes", sql).ExecuteScalarAsync());
+            Assert.Equal("UPDATE", await new NpgsqlCommand(
+                $"select string_agg(op, ',') from {schema}.changes", sql).ExecuteScalarAsync());
             Assert.Equal(0, await view.ApplyAsync<RightRow>(null, new("missing", "Late")));
             Assert.Equal(2, await view.ApplyAsync<RightRow>(null, new("x", "Right")));
         }

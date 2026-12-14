@@ -17,15 +17,17 @@ public sealed class RootedViewTestFaults(NpgsqlConnection sql, string schema = "
         await RequireVersion();
         await using var command = new NpgsqlCommand($"""
             with owners as (
-                select d.scope,d.input_id,d.root from {store}.cohesive_root_dependencies d
+                select d.scope,token,d.root from {store}.cohesive_root_dependencies d
                 join {store}.cohesive_root_generations g on g.id=d.scope
-                where g.name=$1 and g.last_root is null and d.lookup=$2
+                cross join lateral unnest(d.keys) k(token)
+                where g.name=$1 and g.last_root is null
+                    and substr(token, strpos(token, ':') + 1 + split_part(token, ':', 1)::int)=$2
             ), excess as (
-                select * from owners where (select count(distinct input_id) from owners)=1
+                select * from owners where (select count(distinct token) from owners)=1
                 order by root offset $3
             )
-            delete from {store}.cohesive_root_dependencies d using excess e
-            where d.scope=e.scope and d.input_id=e.input_id and d.lookup=$2 and d.root=e.root
+            update {store}.cohesive_root_dependencies d set keys=array_remove(d.keys,e.token) from excess e
+            where d.scope=e.scope and d.root=e.root
             returning d.root
             """, sql, tx);
         command.Parameters.AddWithValue(view);
@@ -61,7 +63,7 @@ public sealed class RootedViewTestFaults(NpgsqlConnection sql, string schema = "
     async Task RequireVersion()
     {
         await using var command = new NpgsqlCommand($"select version from {store}.cohesive_root_schema where singleton", sql);
-        if (await command.ExecuteScalarAsync() is not 3)
-            throw new NotSupportedException("Rooted view faults require store version 3.");
+        if (await command.ExecuteScalarAsync() is not 4)
+            throw new NotSupportedException("Rooted view faults require store version 4.");
     }
 }

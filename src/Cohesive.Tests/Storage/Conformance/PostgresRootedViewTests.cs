@@ -175,6 +175,14 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.Null(await old.GetAsync("absent"));
             // Simulate a stopped v1 installation with a published generation.
             await Execute($"""
+                drop table {schema}.cohesive_root_dependencies;
+                create table {schema}.cohesive_root_dependencies (
+                    scope uuid, input_id text, lookup text, root text collate "C",
+                    primary key(scope,input_id,lookup,root),
+                    foreign key(scope,root) references {schema}.cohesive_root_documents on delete cascade);
+                insert into {schema}.cohesive_root_dependencies
+                    select scope,'{Routes(false).Plan.InputContract.Traversals.Single().Input.Id.Value}',root,root
+                    from {schema}.cohesive_root_documents;
                 drop table {schema}.cohesive_root_pending;
                 alter table {schema}.cohesive_root_generations drop column lookup_routes;
                 update {schema}.cohesive_root_schema set version=1
@@ -182,7 +190,7 @@ public sealed partial class PostgresRepositoryConformanceTests
             var next = Routes(true);
             var current = Bind(next);
             await current.InitializeAsync();
-            Assert.Equal(3, await Scalar($"select version from {schema}.cohesive_root_schema"));
+            Assert.Equal(4, await Scalar($"select version from {schema}.cohesive_root_schema"));
             Assert.NotNull(await old.GetAsync("a"));
             await Assert.ThrowsAsync<InvalidOperationException>(() => current.GetAsync("a"));
             await Assert.ThrowsAsync<RootedViewRevisionChangedException>(() => current.ApplyAsync(null, stop));
@@ -223,8 +231,8 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.Equal(1L, await Scalar($"select count(*) from {schema}.cohesive_root_generations"));
             Assert.Equal(0L, await Scalar($"select count(*) from {schema}.cohesive_root_pending"));
             Assert.Equal(2L, await Scalar($"select count(*) from {schema}.cohesive_root_dependencies"));
-            Assert.Equal(next.Plan.InputContract.Traversals.Single().Input.Id.Value,
-                await Scalar($"select distinct input_id from {schema}.cohesive_root_dependencies"));
+            var input = next.Plan.InputContract.Traversals.Single().Input.Id.Value;
+            Assert.Equal(2L, await Scalar($"select count(*) from {schema}.cohesive_root_dependencies where keys=array['{input.Length}:{input}' || root]"));
 
             var before = stop;
             stop = stop with { LoadId = "b" };

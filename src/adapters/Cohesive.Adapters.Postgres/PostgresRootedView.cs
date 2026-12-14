@@ -154,7 +154,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         var version = await check.ExecuteScalarAsync(ct);
         if (version is null)
         {
-            // Install v1 atomically. Future migrations run under the same lock before advancing the version.
+            // Install the shared foundation. Fresh stores skip the legacy dependency table.
             await using var install = Command($"""
                 create table {store}.cohesive_root_generations (
                     id uuid primary key, name text not null, revision text not null, last_root text);
@@ -163,12 +163,6 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
                 create table {store}.cohesive_root_documents (
                     scope uuid references {store}.cohesive_root_generations on delete cascade,
                     root text collate "C", body jsonb, primary key(scope, root));
-                create table {store}.cohesive_root_dependencies (
-                    scope uuid, input_id text, lookup text, root text collate "C",
-                    primary key(scope, input_id, lookup, root),
-                    foreign key(scope, root) references {store}.cohesive_root_documents on delete cascade);
-                create index cohesive_root_dependencies_by_root
-                    on {store}.cohesive_root_dependencies(scope, root);
                 insert into {store}.cohesive_root_schema values (true, 1);
                 """);
             await install.ExecuteNonQueryAsync(ct);
@@ -193,7 +187,38 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
                 """);
             await upgrade.ExecuteNonQueryAsync(ct);
         }
-        else if (version is not 3)
+        if (version is null or 1 or 2 or 3)
+        {
+            // Offline upgrade under the metadata lock. Include private generations and roots
+            // with no dependencies. Use PostgreSQL character counts for non-ASCII input IDs.
+            await using var create = Command($"""
+                create table {store}.cohesive_root_owners (
+                    scope uuid, root text collate "C", keys text[] collate "C" not null,
+                    primary key(scope, root),
+                    foreign key(scope, root) references {store}.cohesive_root_documents on delete cascade);
+                """);
+            await create.ExecuteNonQueryAsync(ct);
+            if (version is not null)
+            {
+                await using var copy = Command($"""
+                    insert into {store}.cohesive_root_owners
+                    select scope, root, {OwnerKeys}
+                    from {store}.cohesive_root_documents
+                    left join {store}.cohesive_root_dependencies using(scope, root)
+                    group by scope, root;
+                    drop table {store}.cohesive_root_dependencies;
+                    """);
+                await copy.ExecuteNonQueryAsync(ct);
+            }
+            await using var finish = Command($"""
+                alter table {store}.cohesive_root_owners rename to cohesive_root_dependencies;
+                create index cohesive_root_dependency_keys on {store}.cohesive_root_dependencies
+                    using gin(keys) with(fastupdate=off);
+                update {store}.cohesive_root_schema set version=4;
+                """);
+            await finish.ExecuteNonQueryAsync(ct);
+        }
+        else if (version is not 4)
             throw new InvalidOperationException($"Unsupported rooted view schema version {version}.");
         await transaction.CommitAsync(ct);
     }
@@ -562,11 +587,10 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         {
             List<string> ids = [];
             await using (var page = Command($"""
-                select distinct d.root from unnest($4::text[]) k(lookup)
-                cross join lateral (
-                    select root from {store}.cohesive_root_dependencies
-                    where scope=$1 and input_id=$5 and lookup=k.lookup and root > $2 order by root limit $3
-                ) d order by d.root limit $3
+                select root from {store}.cohesive_root_dependencies
+                where scope=$1 and root > $2 and keys && array(
+                    select length($5::text)::text || ':' || $5 || lookup from unnest($4::text[]) k(lookup))
+                order by root limit $3
                 """, generation, cursor, pageSize, keys, input))
             await using (var reader = await page.ExecuteReaderAsync(ct))
             {
@@ -606,6 +630,13 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         await Persist(generation, ids, mode, present, bodies, page.Dependencies, ct);
     }
 
+    // The length prefix separates arbitrary input IDs and keys without reserving a delimiter.
+    // Canonical order makes an unchanged set a no-op even if provider row order changes.
+    const string OwnerKeys = """
+        coalesce(array_agg(length(input_id)::text || ':' || input_id || lookup
+            order by input_id collate "C", lookup collate "C") filter (where input_id is not null), array[]::text[])
+        """;
+
     async Task Persist(Guid generation, List<string> ids, WriteMode mode, HashSet<string> present,
         Dictionary<string, TDocument> bodies, IReadOnlyCollection<RootDependency> dependencies, CancellationToken ct)
     {
@@ -644,22 +675,15 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             owners[position] = dependency.Root;
             position++;
         }
-        // The write gate (live) or generation lease (rebuild) serializes changes. Compare
-        // only this page against one snapshot, so retained keys require no delete or insert.
+        // A surviving root with no remaining lookups must replace its previous set too.
         Add($"""
-            with wanted as (
-                select input_id, lookup, root collate "C" as root
-                from unnest($2::text[], $3::text[], $4::text[]) d(input_id, lookup, root)
-            ), existing as (
-                select input_id, lookup, root from {store}.cohesive_root_dependencies
-                where scope=$1 and root=any($5)
-            ), removed as (
-                delete from {store}.cohesive_root_dependencies d
-                using (select * from existing except select * from wanted) stale
-                where d.scope=$1 and (d.input_id,d.lookup,d.root)=(stale.input_id,stale.lookup,stale.root)
-            )
-            insert into {store}.cohesive_root_dependencies (scope, input_id, lookup, root)
-            select $1, added.* from (select * from wanted except select * from existing) added
+            insert into {store}.cohesive_root_dependencies as owners (scope, root, keys)
+            select $1, root, {OwnerKeys}
+            from (select id collate "C" as root from unnest($5::text[]) p(id)) roots
+            left join unnest($2::text[], $3::text[], $4::text[]) d(input_id, lookup, root) using(root)
+            group by root
+            on conflict (scope, root) do update set keys=excluded.keys
+            where owners.keys is distinct from excluded.keys
             """, generation, inputs, lookups, owners, present.ToArray());
         var advance = mode == WriteMode.Scan ? Add($"""
             update {store}.cohesive_root_generations set last_root=$2 where id=$1 and last_root is not null
