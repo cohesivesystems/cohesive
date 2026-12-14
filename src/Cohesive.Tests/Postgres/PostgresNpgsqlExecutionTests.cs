@@ -7,6 +7,58 @@ namespace Cohesive.Tests.Postgres;
 public sealed class PostgresNpgsqlExecutionTests
 {
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task PositionedIntegersReuseScratchWithoutConsumingAdjacentFields()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var cmd = db.CreateCommand("""
+            SELECT repeat('x', 8192 + offset_bytes), '-2147483648'::int4, 2147483647::int4,
+                   NULL::int4, -17::int2, 0::int4, 'tail'::text
+            FROM generate_series(0, 7) AS offset_bytes
+            """);
+        await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+        var bytes = new byte[sizeof(int)];
+        for (var row = 0; row < 8; row++)
+        {
+            Assert.True(await reader.ReadAsync());
+            var budget = new PostgresNpgsqlResultBudget(20);
+            foreach (var (column, expected) in new[] { (1, int.MinValue), (2, int.MaxValue), (4, -17), (5, 0) })
+            {
+                if (column == 4) Assert.True(await reader.IsDBNullAsync(3));
+                Assert.False(await reader.IsDBNullAsync(column));
+                var value = await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, column,
+                    Scalar.Int32, budget, default, bytes);
+                Assert.Equal(expected, Assert.IsType<int>(value));
+            }
+            Assert.False(await reader.IsDBNullAsync(6));
+            Assert.Equal("tail", await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, 6, Scalar.Text, budget, default, bytes));
+            Assert.Equal(20, budget.ConsumedBytes);
+        }
+        Assert.False(await reader.ReadAsync());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task CancellationAndBudgetRejectionLeavePositionedIntegerUnread()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var cmd = db.CreateCommand("SELECT 16909060::int4");
+        await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+        Assert.True(await reader.ReadAsync());
+        Assert.False(await reader.IsDBNullAsync(0));
+        var bytes = new byte[sizeof(int)];
+        var budget = new PostgresNpgsqlResultBudget(4);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, 0, Scalar.Int32, budget, new(true), bytes));
+        Assert.Equal(0, budget.ConsumedBytes);
+        var tooSmall = new PostgresNpgsqlResultBudget(3);
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+            await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, 0, Scalar.Int32, tooSmall, default, bytes));
+        Assert.Equal(0, tooSmall.ConsumedBytes);
+        Assert.Equal(16909060, await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, 0, Scalar.Int32, budget, default, bytes));
+        Assert.Equal(new byte[] { 1, 2, 3, 4 }, bytes);
+        Assert.Equal(4, budget.ConsumedBytes);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task PreparedTextCompletesInlineAndReleasesItsReaderWhenTheBudgetRejectsIt()
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);

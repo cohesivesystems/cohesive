@@ -64,7 +64,10 @@ public sealed class PostgresArrayProjectionTests
         overlapping.Accept(["independent"]);
         var snapshot = first.Snapshot();
         var scratch = first[0];
+        first.IntegerBytes[0] = 42;
+        Assert.NotSame(first.IntegerBytes, overlapping.IntegerBytes);
         first.Dispose();
+        Assert.Equal(0, first.IntegerBytes[0]);
         Assert.Null(scratch[0]);
         using (var next = projection.Begin())
         {

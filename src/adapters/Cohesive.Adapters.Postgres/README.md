@@ -191,7 +191,10 @@ uses the same projection policy. Internal operations can reuse suspended async
 state. Each public task remains safe to await again and each page owns its data.
 Compiled direct arrays retain at most one cleared workspace per projection, up
 to 1,024 reference slots including the row list. Concurrent reads use independent
-storage. All rows pass admission before DTO construction. Canonical fallback
+storage. For sequential binary PostgreSQL `integer` fields, the projection
+reads four bytes asynchronously into this workspace after charging the budget.
+Other physical types keep Npgsql's conversion path. All rows pass admission
+before DTO construction. Canonical fallback
 receives its own copy on rejection. Larger pages remain subject to the declared
 limits and their workspace is discarded after use.
 

@@ -1,5 +1,6 @@
 using Cohesive.Adapters.Sql;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.Data;
 using System.Globalization;
@@ -156,7 +157,7 @@ internal static class PostgresNpgsqlExecution
     internal static async ValueTask ProjectAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,
         PostgresNpgsqlCommand command, Action<object?[]> accept, CancellationToken token,
         Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, bool>? tryBuffered = null,
-        PostgresSingletonProjection? singleton = null, NpgsqlCommand? session = null)
+        PostgresSingletonProjection? singleton = null, NpgsqlCommand? session = null, byte[]? integerBytes = null)
     {
         // Use the same physical projection and header checks on either connection.
         var sql = singleton?.Sql ?? command.Text;
@@ -209,17 +210,17 @@ internal static class PostgresNpgsqlExecution
         async ValueTask DecodeSequentialAsync(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
             CancellationToken cancellation)
         {
-            await DecodeValuesAsync(reader, command.ResultTypes, budget, values, cancellation).ConfigureAwait(false);
+            await DecodeValuesAsync(reader, command.ResultTypes, budget, values, cancellation, integerBytes).ConfigureAwait(false);
             accept(values);
         }
     }
 
     static async ValueTask DecodeValuesAsync(NpgsqlDataReader reader, ImmutableArray<PostgresRelationQueryScalarType> types,
-        PostgresNpgsqlResultBudget budget, object?[] values, CancellationToken token)
+        PostgresNpgsqlResultBudget budget, object?[] values, CancellationToken token, byte[]? integerBytes = null)
     {
         for (var i = 0; i < values.Length; i++)
             values[i] = await reader.IsDBNullAsync(i, token).ConfigureAwait(false) ? null
-                : await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, i, types[i], budget, token).ConfigureAwait(false);
+                : await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, i, types[i], budget, token, integerBytes).ConfigureAwait(false);
     }
 
     // As with ProjectAsync, never cache or re-await the returned ValueTask.
@@ -915,11 +916,18 @@ internal static class PostgresRelationQueryScalarCatalog
         int ordinal,
         PostgresRelationQueryScalarType scalarType,
         PostgresNpgsqlResultBudget budget,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        byte[]? integerBytes = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(budget);
         cancellationToken.ThrowIfCancellationRequested();
+        // Only the compiled array reader supplies exclusive scratch and uses the
+        // provider's binary result format. Leave coercions to Npgsql.
+        if (scalarType == PostgresRelationQueryScalarType.Int32 && integerBytes is { Length: sizeof(int) }
+            && AcceptsPostgresType(scalarType, reader.GetDataTypeOID(ordinal))
+            && reader.GetFieldType(ordinal) == typeof(int))
+            return ReadBinaryInt32Async(reader, ordinal, integerBytes, budget, cancellationToken);
         if (scalarType != PostgresRelationQueryScalarType.Text ||
             budget.MaximumBytes - budget.ConsumedBytes >= int.MaxValue)
             return ReadScalarAsync(reader, ordinal, scalarType, budget, cancellationToken);
@@ -943,6 +951,19 @@ internal static class PostgresRelationQueryScalarCatalog
             using (stream)
                 return await PostgresNpgsqlBoundedResult.ReadTextAsync(stream, budget, token).ConfigureAwait(false);
         }
+    }
+
+    static async ValueTask<object> ReadBinaryInt32Async(NpgsqlDataReader reader, int ordinal,
+        byte[] bytes, PostgresNpgsqlResultBudget budget, CancellationToken token)
+    {
+        budget.Consume(sizeof(int));
+        // IsDBNullAsync has positioned the field, but the four payload bytes
+        // can straddle receives. Read exactly this column without blocking.
+        await using var stream = reader.GetStream(ordinal);
+        if (stream.Length != sizeof(int))
+            throw new InvalidDataException("A PostgreSQL binary integer must contain four bytes.");
+        await stream.ReadExactlyAsync(bytes, token).ConfigureAwait(false);
+        return BinaryPrimitives.ReadInt32BigEndian(bytes);
     }
 
     static async ValueTask<object> ReadScalarAsync(NpgsqlDataReader reader, int ordinal,

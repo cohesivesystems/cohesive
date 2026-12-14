@@ -101,6 +101,7 @@ internal sealed class PostgresArrayProjection<TResult>
         readonly List<object?[]> rows = [];
         readonly PostgresArrayProjection<TResult> owner;
         internal Action<object?[]> Accept { get; }
+        internal byte[] IntegerBytes { get; } = new byte[sizeof(int)];
 
         internal Buffer(PostgresArrayProjection<TResult> owner)
         {
@@ -128,6 +129,7 @@ internal sealed class PostgresArrayProjection<TResult>
 
         public void Dispose()
         {
+            Array.Clear(IntegerBytes);
             if ((long)rows.Count * owner.checks.Length + rows.Capacity > MaximumRetainedSlots)
             {
                 rows.Clear();
