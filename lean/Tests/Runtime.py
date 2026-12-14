@@ -136,8 +136,10 @@ def inline_shared(entry):
     # The watcher observes only the entry. These examples already import Cohesive.Portable.
     def source(match):
         module = (EXAMPLES / "Shared" / (match[1] + ".lean")).read_text()
-        return re.sub(r"^import .*\n", "", module, flags=re.M)
-    return re.sub(r"^import Examples\.Shared\.(\w+)$", source, entry.read_text(), flags=re.M)
+        return re.sub(r"^import .*\n", "", expand(module), flags=re.M)
+    def expand(text):
+        return re.sub(r"^import Examples\.Shared\.(\w+)$", source, text, flags=re.M)
+    return expand(entry.read_text())
 
 
 def check_enums(directory):
@@ -303,6 +305,96 @@ def check_entities(directory):
             status, result, revision = mark("west")
             assert revision == active and status == 409 and result["outcome"] == "AlreadyMarked"
     print("8 Lean release decisions, typed contracts, references and partition isolation passed")
+
+
+def check_order_service(directory):
+    entry = EXAMPLES / "OrderService.lean"
+    artifact = directory / "orderservice.cohesive"
+    run(CLI, "build", "--browser", entry, artifact)
+    doc = json.loads(artifact.read_bytes())
+    model, revision = doc["model"], doc["sha256"]
+    collection = model["collection"]
+    initial = collection["initial"]
+    for edit, message in [
+        ({"targetRevision": 99}, "unresolved root"),
+        ({"initial": initial | {"partition": "other"}}, "initializer key"),
+        ({"initial": initial | {"id": "chosen"}}, "initializer key"),
+        ({"initial": initial | {"status": "unknown"}}, "unknown orders/status"),
+        ({"path": "/orders/one/submit"}, "overlapping POST"),
+        ({"path": "/orders/.."}, "literal create path"),
+    ]:
+        write_model(artifact, model | {"collection": collection | edit})
+        run(RUNTIME, "run", artifact, error=message)
+    for edit, message in [
+        ({"pointRead": None}, "requires a point read"),
+        ({"command": [["request", "text"]]}, "command must be empty"),
+        ({"invariant": {"lit": False}}, "unsafe collection initializer"),
+        ({"responses": [["submitted", 409], ["notDraft", 200]]}, "2xx success"),
+    ]:
+        write_model(artifact, model | edit)
+        run(RUNTIME, "run", artifact, error=message)
+
+    def call(method, path, body=None, pin=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, path, body, {"x-cohesive-revision": pin or revision})
+            response = conn.getresponse()
+            assert response.getheader("x-cohesive-revision") == revision
+            assert response.getheader("cache-control") == "no-store"
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    # The adapter must skip a colliding seed without replacing it.
+    seed = initial | {"id": "1", "status": "Submitted"}
+    write_model(artifact, model | {"seeds": [["1", seed]]})
+    revision = json.loads(artifact.read_bytes())["sha256"]
+    with serve(directory, RUNTIME, "run", artifact) as (_, _, port):
+        assert call("POST", "/orders", pin="stale")[0] == 412
+        assert call("POST", "/orders", b'{"partition":"other"}')[0] == 400
+        assert call("GET", "/orders")[0] == 405
+        assert call("GET", "/orders/missing")[0] == 404
+        assert call("POST", "/orders/missing/submit")[0] == 404
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            created = list(pool.map(lambda _: call("POST", "/orders"), range(24)))
+            assert all(status == 201 and set(body) == {"id"} for status, body in created)
+            ids = {body["id"] for _, body in created}
+            assert len(ids) == 24 and "1" not in ids
+            assert call("GET", "/orders/1") == (200, {"id": "1", "status": "Submitted"})
+            for key in ids:
+                assert call("GET", f"/orders/{key}") == (200, {"id": key, "status": "Draft"})
+            key = created[0][1]["id"]
+            url = f"/orders/{key}"
+            submit = url + "/submit"
+            assert call("POST", submit, b"{}")[0] == 400
+            assert call("POST", submit, pin="stale")[0] == 412
+            results = list(pool.map(lambda _: call("POST", submit), range(24)))
+        accepted, rejected = map(json.loads, run("lake", "env", "lean", "--run", entry,
+                                                "fixtures", key).stdout.splitlines())
+        projected = {"id": key, "status": accepted["after"]["status"]}
+        assert results.count((200, projected)) == 1
+        assert results.count((409, {"code": rejected["outcome"]})) == 23
+        assert call("GET", url + "?partition=other") == (200, projected)
+    # Reload a new route without losing dynamic rows or resetting ID allocation.
+    temp = directory / "OrderService.lean"
+    source = inline_shared(entry)
+    temp.write_text(source.replace('path := "/orders"', 'path := "/orders/x/submit"'))
+    run(CLI, "verify", temp, error="overlapping POST")
+    temp.write_text(source)
+    with serve(directory, CLI, "dev", temp) as (proc, log, port):
+        def create(path):
+            status, result, rev = post(port, "", b"", path)
+            assert status == 201
+            return result["id"], rev
+        key, previous = create("/orders")
+        start = len(log.read_text())
+        temp.write_text(source.replace('path := "/orders"', 'path := "/new"'))
+        wait_for(proc, log, "published", start)
+        new, revision = create("/new")
+        assert new != key and revision != previous
+        assert call("GET", f"/orders/{key}") == (200, {"id": key, "status": "Draft"})
+        assert call("POST", "/new", pin=previous)[0] == 412
+    print("Order creation, scoped projection, direct submission, concurrency and reload passed")
 
 
 def check_inventory(directory):
@@ -658,5 +750,6 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
     check_validation(directory)
     check_entities(directory)
     check_inventory(directory)
+    check_order_service(directory)
     check_live(directory, entry, artifact)
     print("portable application checks passed")

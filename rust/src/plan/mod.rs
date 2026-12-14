@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "host")]
 use std::time::Instant;
 
+mod collection;
 mod entities;
 mod expressions;
 mod model;
@@ -48,6 +49,7 @@ struct Model {
     post: String,
     #[serde(rename = "pointRead")]
     read: Option<reads::Get>,
+    collection: Option<collection::Spec>,
     responses: Vec<(String, u16)>,
     seeds: Vec<(String, Object)>,
 }
@@ -62,7 +64,7 @@ struct Artifact<'a> {
 
 /// An immutable application revision with checked expressions and resolved field slots.
 ///
-/// Each revision describes one transition and optionally one point read. State
+/// A transition can share its root with a point read and a collection initializer. State
 /// belongs to the host or preview caller. The Wasm build validates seeds during
 /// admission and discards them. Loading a plan never binds a port or commits a row.
 pub struct Plan {
@@ -81,6 +83,7 @@ pub struct Plan {
     pub(crate) seeds: BTreeMap<(String, String), Row>,
     pub(crate) route: String,
     pub(crate) read: Option<reads::Prepared>,
+    pub(crate) collection: Option<collection::Prepared>,
     outputs: Option<Outputs>,
     responses: BTreeMap<String, Response>,
     invariant: Expr<usize>,
@@ -196,7 +199,11 @@ impl Model {
             .validation
             .map(|v| v.prepare(&self.command, &enums, &refinements))
             .transpose()?;
-        validate_path("POST", &self.post, domain.is_some())?;
+        validate_path(
+            "POST",
+            &self.post,
+            domain.is_some() && self.collection.is_none(),
+        )?;
         let read = self
             .read
             .map(|g| g.prepare(&self.entity, domain.as_ref(), &state, &enums))
@@ -255,7 +262,7 @@ impl Model {
                 return Err(format!("invalid, duplicate or unsafe seed '{id}'"));
             }
         }
-        Ok(Plan {
+        let mut plan = Plan {
             revision,
             enums,
             validation,
@@ -271,12 +278,15 @@ impl Model {
             seeds,
             route: self.post,
             read,
+            collection: None,
             outputs: self.outputs,
             responses,
             invariant,
             guards,
             body,
-        })
+        };
+        plan.collection = self.collection.map(|c| c.prepare(&plan)).transpose()?;
+        Ok(plan)
     }
 }
 
@@ -377,8 +387,11 @@ impl Plan {
     }
 
     pub(crate) fn safe(&self, row: &Row) -> bool {
-        self.domain.as_ref().is_none_or(|d| d.valid(row))
-            && self.invariant.test(row, &[]) == Ok(true)
+        self.domain.as_ref().is_none_or(|d| d.valid(row)) && self.safe_fields(row)
+    }
+
+    fn safe_fields(&self, row: &Row) -> bool {
+        self.invariant.test(row, &[]) == Ok(true)
             && !self.state_rules.iter().any(|rule| rule.failed(row, false))
     }
 }

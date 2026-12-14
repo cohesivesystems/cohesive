@@ -23,7 +23,6 @@ pub(super) struct Get {
 /// Output field names and types in projection order. Each native slot indexes
 /// the source row at the matching output position, including renamed fields.
 pub(crate) struct Prepared {
-    #[cfg(feature = "host")]
     pub(crate) partition: String,
     pub(crate) path: String,
     pub(super) result: Shape,
@@ -66,7 +65,6 @@ impl Get {
         }
         result.validate(enums, false)?;
         Ok(Prepared {
-            #[cfg(feature = "host")]
             partition: self.partition,
             path: self.path,
             result,

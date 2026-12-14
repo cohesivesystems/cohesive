@@ -100,6 +100,28 @@ can still fail if another caller reserves stock in between. Keep the stock check
 in the transition. The reference trace recomputes the projection after each
 decision, including rejected commands and changes to the other partition.
 
+## Create a row and submit it directly
+
+[OrderService](Examples/OrderService.lean) shares the [order declaration](Examples/Shared/Order.lean)
+with the reservation example. Its `IR.Create` holds a typed draft with a vacant
+identity. Give the Lean reference evaluator an explicit ID to replay the adapter's
+choice. Run `lake build Examples.OrderService` before trying this in a Lean file.
+
+```lean
+import Examples.OrderService
+
+#eval (draftOrder.eval [] "o1").map fun row =>
+  (Order.key row, (draftOrder.eval [row] "o1").isNone)
+```
+
+The first create yields the key in the local partition. Reusing the key returns
+no candidate. The HTTP `Collection` binding requires a point read over that same
+root and partition. The command uses its projection on success and the declared
+outcome token on rejection. The [host](../rust/README.md#collection-bindings)
+checks both the template and each generated row. The example also proves row
+safety for every supplied ID. The SMT check covers transition preservation.
+See the [HTTP walkthrough](Examples/README.md#create-and-submit-an-order).
+
 ## Typed events and closed outcomes
 
 [Fulfillment](Examples/Fulfillment.lean) uses a command shape, one record

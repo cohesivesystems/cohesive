@@ -79,3 +79,21 @@ export async function reserveTwo() {
   const available: number = result.after.available;
   return available;
 }
+
+import { app as service } from "./orderservice.js";
+export async function submitDraft(origin: string) {
+  const { id } = await service.create(origin);
+  const result = await service.invoke(origin, id);
+  if (!result) return;
+  if ("code" in result) {
+    const code: "OrderNotDraft" = result.code;
+    return code;
+  }
+  // @ts-expect-error A projected response does not disclose the stored partition.
+  result.partition;
+  // @ts-expect-error The service supplies the partition.
+  await service.invoke(origin, { partition: "local", id });
+  // @ts-expect-error Stock has no creation operation.
+  await inventory.create(origin);
+  return result.status;
+}
