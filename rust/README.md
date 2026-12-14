@@ -93,7 +93,7 @@ Enum applications without validation or collections use IR v2. Its `enums` catal
 one revision with unique case IDs and JSON strings. Fields reference the ID.
 Literal expressions carry the ID and case ID. Preparation checks both and
 resolves the wire code once. The generated TypeScript `EnumValues` maps IDs
-to unions of accepted JSON strings. The existing Driver artifact stays on v1.
+to unions of accepted JSON strings. Driver now uses v4 signed 32-bit blocker refinements. Native v1 artifacts remain readable.
 The interpreter supports IR versions 1 through 7. Run `bash rust/browser.sh
 rust/target/orders.cohesive` after packaging to select the order example for
 the static demo. Run the script without arguments to restore the Driver demo
@@ -316,7 +316,20 @@ its own current snapshot. Reconcile against the returned decision. Avoid
 automatic retries after a transport or decoding failure because a write may
 already have committed.
 
-`cohesive types FILE` projects the validated plan to TypeScript on stdout.
+Use `cohesive build --browser ENTRY FILE` to require browser compatibility
+before publishing. `cohesive types FILE` applies the same checks. Native
+builds retain signed 64-bit support. State integers require a safe refinement
+or unconditional literal bounds in the invariant. Command integers require
+a safe refinement. Nested unbounded integers and arithmetic event outputs
+without range evidence are rejected. Events may copy checked inputs and
+state fields. Validation covers both applied and rejected decisions.
+
+The default Cargo feature `host` enables the native binaries and HTTP
+dependencies. The browser script selects a cdylib only for the Wasm build.
+`cargo test --locked` exercises the mailbox on the native test target.
+A Wasm trap retires that instance. Call `app.load` again to start fresh.
+An HTTP error without a revision reports its status. Treat a failed response
+after dispatch as an unknown outcome.
 Rebuild the bundle on each new artifact revision. Browser code checks the
 revision before preview, and domain rejections remain typed results. Numeric
 inputs and outputs must be safe JavaScript integers. The original artifact

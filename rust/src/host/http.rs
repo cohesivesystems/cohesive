@@ -1,6 +1,6 @@
 //! HTTP routing, revision pinning and single-key command execution.
 use super::Host;
-use crate::plan::valid_id;
+use crate::plan::{Failure, valid_id};
 use axum::{
     Router,
     body::Bytes,
@@ -68,10 +68,17 @@ async fn request(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    bytes: Bytes,
+    bytes: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
-    let Ok(live) = host.0.read() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let live = match host.0.read() {
+        Ok(live) => live,
+        Err(poison) => {
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"application unavailable"}),
+                &poison.get_ref().plan.revision,
+            );
+        }
     };
     let plan = &live.plan;
     let error = |code, message: &str| reply(code, json!({"error":message}), &plan.revision);
@@ -93,23 +100,24 @@ async fn request(
     let Some(entry) = live.rows.get(&id) else {
         return error(StatusCode::NOT_FOUND, "unknown entity");
     };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(e) => return error(e.status(), &e.body_text()),
+    };
     let raw = match serde_json::from_slice(&bytes) {
         Ok(raw) => raw,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
-    let cmd = match plan.command_row(raw) {
-        Ok(cmd) => cmd,
-        Err(issues) if plan.structured_errors() => {
+    let (mut row, decision) = match plan.execute(raw, || {
+        entry.lock().map_err(|_| "repository unavailable".into())
+    }) {
+        Ok(result) => result,
+        Err(Failure::Input(issues)) => {
             return reply(StatusCode::UNPROCESSABLE_ENTITY, issues, &plan.revision);
         }
-        Err(issues) => return error(StatusCode::BAD_REQUEST, &issues.first()),
-    };
-    let Ok(mut row) = entry.lock() else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "repository unavailable");
-    };
-    let decision = match plan.decide(&row, &cmd) {
-        Ok(d) => d,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Err(Failure::Malformed(e)) => return error(StatusCode::BAD_REQUEST, &e),
+        Err(Failure::Snapshot(e)) => return error(StatusCode::SERVICE_UNAVAILABLE, &e),
+        Err(Failure::Execution(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
     // The lock is the adapter's single-key transaction boundary. Never await I/O here.
     let response = reply(

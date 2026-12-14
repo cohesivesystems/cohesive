@@ -76,7 +76,7 @@
       if (spec.bounds.range) {
         input.type = "number";
         [input.min, input.max] = spec.bounds.range;
-        draft[name] = spec.bounds.range[0];
+        draft[name] = Math.min(spec.bounds.range[1], Math.max(spec.bounds.range[0], draft[name]));
       } else {
         const [min, max] = spec.bounds.length;
         input.setAttribute("minlength", min);

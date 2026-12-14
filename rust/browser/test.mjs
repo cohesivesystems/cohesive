@@ -38,6 +38,21 @@ async function run() {
   const wasm = await bytes("cohesive.wasm");
   const artifact = await bytes("application.cohesive");
   const runtime = await app.load(wasm, artifact);
+  // Inject one trap at the ABI boundary. An ordinary diagnostic must remain recoverable.
+  const instantiate = WebAssembly.instantiate;
+  try {
+    WebAssembly.instantiate = async (...args) => {
+      const { instance } = await instantiate(...args);
+      return { instance: { exports: { ...instance.exports,
+        preview_v1() { throw new WebAssembly.RuntimeError("simulated trap"); },
+      } } };
+    };
+    const broken = await app.load(wasm, artifact);
+    await rejects(() => broken.preview({}, {}), /Wasm trapped/);
+    await rejects(() => broken.validate({}), /unusable after trap/);
+  } finally {
+    WebAssembly.instantiate = instantiate;
+  }
   const cases = await (await fetch("fixtures.json")).json();
   compare(runtime, cases, 12);
   const order = await orders.load(wasm, await bytes("orders.cohesive"));
@@ -115,6 +130,20 @@ async function run() {
   check(runtime.preview(before, command).outcome === "ok", "preview mutated state");
 
   await rejects(() => stale.invoke(location.origin, "ready", command), /revision mismatch/);
+  const unknown = bind({ ...app, revision: "1".repeat(64) });
+  await rejects(() => unknown.invoke(location.origin, "ready", command), /HTTP 502/);
+  const network = globalThis.fetch;
+  try {
+    for (const [status, headers, pattern] of [
+      [503, {}, /HTTP 503/], [404, {}, /HTTP 404/],
+      [200, {"x-cohesive-revision": app.revision}, /invalid Cohesive JSON/],
+    ]) {
+      globalThis.fetch = async () => new Response("<html>", {status, headers});
+      await rejects(() => app.invoke(location.origin, "ready", command), pattern);
+    }
+  } finally {
+    globalThis.fetch = network;
+  }
   const first = await app.invoke(location.origin, "ready", command);
   check(first.outcome === "ok", "stale invocation committed");
   check((await app.invoke(location.origin, "ready", command)).outcome === "already-active", "missing commit");

@@ -3,14 +3,13 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "host")]
 use std::time::Instant;
 
 mod entities;
 mod expressions;
 mod model;
 mod transitions;
-#[cfg(not(target_arch = "wasm32"))]
 mod typescript;
 mod validation;
 
@@ -56,7 +55,6 @@ struct Artifact<'a> {
 
 /// Immutable, validated executable revision for the in-memory target.
 // The browser prepares the same validated contract but never mounts routes or stores seeds.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub struct Plan {
     pub(crate) revision: String,
     enums: Catalog,
@@ -69,6 +67,7 @@ pub struct Plan {
     pub(crate) state: Shape,
     pub(crate) command: Shape,
     domain: Option<entities::Prepared>,
+    #[cfg(feature = "host")]
     pub(crate) seeds: BTreeMap<(String, String), Row>,
     pub(crate) route: String,
     outputs: Option<Outputs>,
@@ -90,7 +89,7 @@ pub fn package(model: &str) -> String {
 impl Plan {
     /// Check integrity, schema, references and target support before admission.
     pub fn load(bytes: &[u8]) -> Check<Self> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(feature = "host")]
         let start = Instant::now();
         let artifact: Artifact =
             serde_json::from_slice(bytes).map_err(|e| format!("artifact: {e}"))?;
@@ -99,13 +98,13 @@ impl Plan {
             return Err("model SHA-256 mismatch".into());
         }
         let model: Model = serde_json::from_str(raw).map_err(|e| format!("model: {e}"))?;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(feature = "host")]
         let decoded = Instant::now();
         let source = model.source.clone();
         let plan = model
             .prepare(artifact.sha256)
             .map_err(|e| format!("{source}: {e}"))?;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(feature = "host")]
         eprintln!(
             "{} {} revision={} bytes={} decode_hash={:?} prepare={:?}",
             plan.source,
@@ -252,6 +251,7 @@ impl Model {
             state,
             domain,
             command: self.command,
+            #[cfg(feature = "host")]
             seeds,
             route: self.post,
             outputs: self.outputs,
@@ -263,23 +263,50 @@ impl Model {
     }
 }
 
+pub(super) const ID_CHARS: &str =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+
 pub(crate) fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    !id.is_empty() && id.bytes().all(|b| ID_CHARS.as_bytes().contains(&b))
 }
+/// Legacy commands have one diagnostic. Structured input issues remain available
+/// to both transports, independently of domain rejection and execution errors.
+pub(crate) enum Failure {
+    Input(validation::Issues),
+    Malformed(String),
+    Snapshot(String),
+    Execution(String),
+}
+
 impl Plan {
-    pub(crate) fn structured_errors(&self) -> bool {
-        self.validation.is_some()
+    /// Normalize before taking the row lock. Return the same guard to the caller
+    /// so the native adapter can commit the decision against its original snapshot.
+    pub(crate) fn execute<S: std::ops::Deref<Target = Row>>(
+        &self,
+        raw: serde_json::Value,
+        snapshot: impl FnOnce() -> Check<S>,
+    ) -> Result<(S, transitions::Decision<'_>), Failure> {
+        let cmd = self.command_row(raw).map_err(|issues| {
+            if self.validation.is_some() {
+                Failure::Input(issues)
+            } else {
+                Failure::Malformed(issues.first())
+            }
+        })?;
+        let before = snapshot().map_err(Failure::Snapshot)?;
+        if !self.safe(&before) {
+            return Err(Failure::Execution("snapshot violates invariant".into()));
+        }
+        let decision = self.decide(&before, &cmd).map_err(Failure::Execution)?;
+        Ok((before, decision))
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(test, not(feature = "host")))]
     pub(crate) fn snapshot(&self, obj: Object) -> Check<Row> {
         self.state.read(obj, &self.enums)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "host")]
     pub(crate) fn same_state(&self, other: &Self) -> bool {
         self.domain == other.domain
             && self.state == other.state
@@ -290,7 +317,7 @@ impl Plan {
             )
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "host")]
     fn same_kind(&self, k: &Kind, other: &Self) -> bool {
         match k {
             Kind::Enum(id) => self.enums[id] == other.enums[id],

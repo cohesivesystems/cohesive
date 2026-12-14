@@ -9,7 +9,7 @@ export PATH="$out/release:$PATH"
   cd lean
   for entry in Examples/*.lean; do
     name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
-    cohesive build "$entry" "$out/$name.cohesive"
+    cohesive build --browser "$entry" "$out/$name.cohesive"
   done
 )
 tar -czf "$out/cohesive-service.tar.gz" -C "$out" fleet.cohesive -C "$out/release" cohesive-runtime
