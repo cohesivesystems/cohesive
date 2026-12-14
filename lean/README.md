@@ -151,6 +151,47 @@ exit preserves a declared outcome and marks it as failed. An adapter fault
 stops execution independently of domain outcomes. Each command commits
 one row. Prior commits remain visible, including after a failed join.
 
+### Compose scheduled effects with Lean `do`
+
+The [shipping example](Examples/Shared/Shipping.lean) uses ordinary monadic
+sequencing inside `workflow`. Open `Cohesive.WorkflowSyntax` for the notation.
+
+```lean
+def ship := workflow "shipping/ship" 1 {
+  input (shape { order : text, dueAt : integer })
+  returns Result
+
+  do
+    let tracking ← request shipment else fail .refused
+    parallel all {
+      notify := emit started tracking,
+      confirm := await delivered until input.dueAt retainMs 86400000 else fail .expired
+    }
+    return .confirmed
+}
+```
+
+`shipment` declares the request contract, receipt schema, scope and two
+settlement cases. Acceptance binds a symbolic receipt in Lean. Refusal
+exits before either branch starts. The notification forwards the receipt.
+The other branch waits for delivery or the deadline in `input.dueAt`.
+`retainMs` specifies how long to retain delivery identities. The successful
+return follows the shared all-join.
+
+The [authoring monad](Cohesive/Portable/Script.lean) is
+`Workflow.Script input result α`. A helper can accept a
+`Workflow.Receipt shipment.receipt` and return a script. Each named
+branch returns `Unit` and can itself use `do`. The workflow returns a
+`Case` of the declared result enum. Lean checks the deadline path and
+result cases while elaborating the declaration. No external request runs
+during elaboration. Only the resulting graph crosses the runtime boundary.
+
+The builder derives continuation labels from control flow and named branch
+IDs. Renaming a Lean variable or reordering siblings preserves those labels.
+Changing the graph can change them. Source locations still contribute to
+the packaged revision. Use `effect` and explicit `resume` blocks when you
+need direct control of the graph. Supported execution profiles are unchanged.
+
 ### Inspect process capabilities
 
 Use `#eval store.checkLinks` for fast feedback without Z3. Use
@@ -167,13 +208,12 @@ Rebuild previously linked workflow artifacts to get the new process format.
 | Lean authoring and inspection | Receipt and result bindings, request outcomes and compensation scopes, events, signals, scheduled forks and joins, interaction waits, timers, replies and durable cuts |
 | Lean authoring and inspection | Child processes, partition work, cross-activation recurrence, recovery and cancellation finalizers |
 
-[Shipping](Examples/Shared/Shipping.lean) shows `effect` and `resume` with
-a request, concurrent notification and delivery wait, deadline, join and
-cleanup. After `lake build Examples.Proofs.Workflow`, import that module
+To inspect generated continuations, run `lake build Examples.Proofs.Workflow`,
+import that module
 and evaluate `Shipping.scheduled.processModels`. The
 [adapter instructions](Cohesive/Portable/Process.lean) carry explicit
-contract references and binding paths. The HTTP and JSON Lines host rejects an application that requires
-a scheduler.
+contract references and binding paths. The HTTP and JSON Lines host
+rejects an application that requires a scheduler.
 
 A separate [schedule compiler](Cohesive/Portable/Schedule.lean) admits
 one bounded profile. A request settles, then publication and a timed
