@@ -5,8 +5,8 @@ authoring path and Rust runtime. [Orders](Examples/Orders.lean) and
 [Stock](Examples/Stock.lean) are small independent examples. [Fulfillment](Examples/Fulfillment.lean) adds partitioned identity and typed
 references, a typed release command, a record event and a closed result.
 [Inventory](Examples/Inventory.lean) executes reserve and release on the same stock row.
-The integration target is the [Aspire-first fulfillment scenario](../eng/examples/aspire-first/FULFILLMENT.md).
-The existing C# implementation provides observable behaviors for comparisons.
+The [standalone fulfillment plan](#standalone-fulfillment) tracks reference
+application parity and benchmark participation.
 
 ## Where a feature goes
 
@@ -16,10 +16,10 @@ The existing C# implementation provides observable behaviors for comparisons.
 | Authoring | [Syntax](Cohesive/Syntax) resolves names and builds typed terms | The runtime consumes the derived artifact |
 | Entities | [Entity](Cohesive/Model/Entity.lean) defines typed identity and partition selectors and same-partition references | [Entity preparation](../rust/src/plan/entities.rs) resolves a root and its targets and projects typed keys |
 | Decisions | [Transitions](Cohesive/Transitions) defines guards, snapshot reads, writes, emissions and weakest preconditions | [Transitions](../rust/src/plan/transitions.rs) executes one operation with typed record emissions and closed outcomes or legacy text outputs |
-| Queries | [Relations](Cohesive/Relations) defines projections, joins, enrichments and Datalog | Lean reference execution only |
+| Queries | [Relations](Cohesive/Relations) defines projections, joins, enrichments and Datalog | Typed root point reads with field projection. General relational queries remain Lean-only |
 | Workflows | [Processes](Cohesive/Processes) interprets finite control flow over one entity and an immutable relation snapshot | Lean reference execution only |
 | Assurance | [Verification](Cohesive/Verification) contains solver translation and compatibility analysis | Rust checks the declared evidence marker, model digest, typed plan and runtime invariants. It trusts the build producer |
-| Transport and adapters | [Application](Cohesive/Portable/Application.lean) declares the operation, POST mapping and repository requirement | [Host](../rust/src/host) currently provides one route, one in-memory repository and atomic single-key updates |
+| Transport and adapters | [Application](Cohesive/Portable/Application.lean) declares the operation, HTTP bindings and repository requirement | [Host](../rust/src/host) currently provides a POST and optional fixed-scope GET, one in-memory repository and atomic single-key updates |
 
 Keep the Lean definition executable as a reference. Add syntax only after
 the semantic operation is clear. Extend [lowering](Cohesive/Portable/Lower.lean)
@@ -28,39 +28,73 @@ checks in [export](Cohesive/Portable/Export.lean). Resolve IDs and capabilities
 once during [plan preparation](../rust/src/plan/mod.rs). Model-specific Rust,
 TypeScript or HTTP handlers would create an additional source of behavior.
 
-## Next executable slices
+## Standalone fulfillment
 
-1. **Entity catalog** ([#711](https://github.com/cohesivesystems/cohesive/issues/711)).
-   The first slice binds one operation to Reservation and resolves Order
-   and InventoryItem as reference targets. Native and browser tests exercise
-   two partitions sharing a local ID. Further work will bind several operations
-   to the same catalog and execute reads across entities.
-2. **Typed operations and arithmetic** ([#712](https://github.com/cohesivesystems/cohesive/issues/712),
-   [#713](https://github.com/cohesivesystems/cohesive/issues/713)).
-   MarkReleased exercises schema-indexed commands, events and outcomes with
-   exhaustive HTTP mappings in native Rust and Wasm. Inventory checks signed
-   64-bit intermediates at export and execution. Its [Lean proofs](Examples/Proofs/Inventory.lean)
-   cover stock bounds and immediate compensation. The next step is to bind
-   the inventory operation to the fulfillment process and its reservation facts.
-3. **Relations and processes** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
-   Begin with a stock lookup, then project reservation availability.
-   Compare ordering, duplicates, missing rows and join multiplicity to
-   `Query.eval`. Extend the process model with typed entity references
-   before sequencing reserve, submit and reservation creation. A failed
-   submission must take the release edge. The guarded write checks current
-   stock even after a successful advisory lookup.
-4. **Persistence and recovery** ([#706](https://github.com/cohesivesystems/cohesive/issues/706),
-   [#715](https://github.com/cohesivesystems/cohesive/issues/715)).
-   Match repository capabilities to the required transaction boundary.
-   Require durable receipts where replay is promised. Restart after each
-   step, replay the same occurrence, and reject changed input under the
-   same occurrence ID. Compare the full trace with Aspire-first, including
-   the case where reserving two of five leaves three and creates one reservation.
-5. **Client and deployment projections** ([#714](https://github.com/cohesivesystems/cohesive/issues/714),
-   [#717](https://github.com/cohesivesystems/cohesive/issues/717)).
-   Carry exact revisions into API contracts, TypeScript, forms and browser
-   previews. Expose only operations the local target supports. Recheck
-   contextual validation, authorization and concurrency at the native commit.
+Build one Lean domain model and run its compiled artifact in a standalone Rust
+service with PostgreSQL. Use the [Aspire-first behavior](../eng/examples/aspire-first/FULFILLMENT.md)
+as the reference. Aspire, the .NET host and the Lean toolchain stay out of the
+deployed service. Local development should require only the SDK and a disposable
+database for durable scenarios. A fresh database per run makes setup repeatable.
+
+The [platform design](design/platform-review.md) records the architecture,
+including identity and authority, typed evidence, replay, performance and
+browser projections. [Inference](design/inference-review.md) is a future use
+of the same compiler and adapter principles. Its [batching proof](design/Inference.lean)
+stays outside the application build.
+
+### Two acceptance targets
+
+| Target | Required demonstration |
+| --- | --- |
+| [Reference application #715](https://github.com/cohesivesystems/cohesive/issues/715) | Create a draft, reserve two of five, submit and create exactly one reservation. Show three available through both views. Recover after a lost reply and restart without double effects. Exercise cancellation, rejection, compensation and replay. |
+| [Benchmark readiness #725](https://github.com/cohesivesystems/cohesive/issues/725) | Run the [G0 HTTP contract](https://github.com/cohesivesystems/cohesive-evals/blob/01505080a2682039895958aa35f03a92282dc43b/cross-layer/order-fulfillment/conditions/cohesive/CONTRACT.md) against a clean standalone service. Supply an isolated application that an agent can change using a frozen SDK. Preserve earlier behavior and data as tasks evolve. |
+
+Keep admission policy explicit. The reference application persists admission.
+G0 retains admissions and results for one host lifetime, with a single bounded
+worker and durable mutation receipts. Both must distinguish a rejected domain
+decision from a physical failure. A disconnected client cannot cancel accepted
+work. A process spans independent commits.
+
+### Delivery order
+
+1. **Link operations and reads** ([#714](https://github.com/cohesivesystems/cohesive/issues/714),
+   [#711](https://github.com/cohesivesystems/cohesive/issues/711)).
+   [Inventory](Examples/Inventory.lean) now combines a guarded stock adjustment
+   with a [typed point read](Cohesive/Portable/IR.lean). One declared root,
+   one POST and one optional GET share the current in-memory row. The example
+   pins the GET partition and uses restricted URL identifiers. It is a development
+   fixture, with a partition-selecting adjustment route that must stay off the
+   benchmark surface. Next, link multiple operations to one catalog. Separate
+   semantic fingerprints from route, source and artifact identities, generate
+   Rust codecs and check required capabilities before admission. Use order
+   create-if-absent, lookup and direct submit as the first multi-operation test.
+2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
+   Bind a trusted local scope. Resolve the order and existing reservation,
+   read stock, guard reserve against current availability, submit, then create
+   the reservation keyed by the order. Follow an explicit release edge on
+   submission rejection. Compare Lean and Rust traces including the ordering
+   of failures. Direct submit must bypass stock and reservation writes.
+3. **Serve the two views.** Derive order details and reservation availability
+   from the same live facts. Compare to `Query.eval` for missing rows, empty
+   arrays, joins and multiplicity. Check ordinal ordering and the exact count
+   and encoded byte limits independently per endpoint. Return no partial reads.
+4. **Qualify PostgreSQL and recovery.** Seed an empty database offline. Commit each
+   guarded mutation and its receipt together. Reconcile ambiguous commits before
+   retrying. Interrupt after each step, including release, then verify stock,
+   reservations, recorded results and any outbox effects. Reject reuse of an
+   occurrence with different input. Defer [Cosmos #706](https://github.com/cohesivesystems/cohesive/issues/706)
+   until the PostgreSQL path works.
+5. **Qualify the benchmark application.** Expose the exact public routes, DTOs,
+   input errors, admission conflicts, capacity limits and polling behavior.
+   Run the shared visible checks unchanged on a fresh database. Pin SDK,
+   application, toolchain, database and benchmark revisions. Publish the SDK
+   first, then register the condition in `cohesive-evals`. Keep evaluation
+   material and future tasks outside participant workspaces. Development runs
+   using a changing SDK cannot establish a benchmark score.
+6. **Keep client behavior aligned** ([#717](https://github.com/cohesivesystems/cohesive/issues/717)).
+   Generate TypeScript HTTP clients usable without Wasm. Test optional local
+   previews against the same Lean examples. Project only client-safe data for
+   deployment and revalidate authority and current stock at commit.
 
 For each slice, add an example under [Examples](Examples) and use Lean to
 generate expected results. Extend [native tests](Tests/Runtime.py) and
