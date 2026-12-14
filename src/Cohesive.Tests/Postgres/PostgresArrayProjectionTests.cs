@@ -47,6 +47,37 @@ public sealed class PostgresArrayProjectionTests
     }
 
     [Fact]
+    public void ArrayConstructionUsesOnlyAdmittedRowsAndReturnsOwnedValues()
+    {
+        var query = RelationQuery.Expression().Source<Counted>().BuildArrayQuery(new("rows"), new("Rows"));
+        var bindings = PostgresPersistenceBindings.Define(new("test"), b =>
+            b.ReadTable<Counted>("items", t => t.Identity(r => r.Id)));
+        var projection = Assert.IsType<PostgresArrayProjection<Counted[]>>(
+            PostgresArrayProjection<Counted[]>.Prepare(query, bindings.Prepare(query)));
+
+        Counted.Calls = 0;
+        Counted[] original;
+        using (var page = projection.Begin())
+        {
+            page.Add(["first"]);
+            page.Add(["second"]);
+            Assert.True(projection.TryProject(page, default, out original));
+            Assert.Equal(2, Counted.Calls);
+        }
+        using (var page = projection.Begin())
+        {
+            Assert.True(projection.TryProject(page, default, out var empty));
+            Assert.Empty(empty);
+            Assert.Equal(2, Counted.Calls);
+            page.Add(["replacement"]);
+            Assert.True(projection.TryProject(page, default, out var shorter));
+            Assert.Equal("replacement", Assert.Single(shorter).Id);
+            Assert.Equal(3, Counted.Calls);
+        }
+        Assert.Equal(["first", "second"], original.Select(item => item.Id));
+    }
+
+    [Fact]
     public void ScratchIsExclusiveClearedAndBoundedAndFallbackOwnsItsRows()
     {
         var query = RelationQuery.Expression().Source<Counted>().BuildArrayQuery(new("rows"), new("Rows"));
