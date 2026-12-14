@@ -119,7 +119,7 @@ abbrev Binding.Collection : (b : Binding s) → Option b.Get → Type
 The current exporter accepts a flat record event with an enum outcome, or text for both.
 A typed declaration can still use features outside the Rust subset. Run `cohesive verify`
 to check lowering, solver obligations and plan admission. -/
-structure Application (s c : Schema) (event outcome : Contract := text) where
+structure SingleOperation (s c : Schema) (event outcome : Contract := text) where
   /-- Select the root schema and how the host locates one mutable row. -/
   entity : Binding s
   /-- Logical name of the transition, independent of the POST route. -/
@@ -144,13 +144,13 @@ structure Application (s c : Schema) (event outcome : Contract := text) where
   collection : Option (entity.Collection get) := none
 
 /-- Both schema refinements and the application invariant must hold. -/
-def Application.safe (app : Application s c e o) (x : Record s.shape) : Bool :=
+def SingleOperation.safe (app : SingleOperation s c e o) (x : Record s.shape) : Bool :=
   app.invariant.eval x () && (({} : InputContract s).violations x).isEmpty
 
 /-- Search the finite tree of commands from a seed. Return the shortest prefix on
 the first failing path. Rejected commands leave the snapshot unchanged, so their
 suffixes are already covered by the remaining search at this node. -/
-def Application.counterexample (app : Application s c e o) (commands : List (Record c.shape)) :
+def SingleOperation.counterexample (app : SingleOperation s c e o) (commands : List (Record c.shape)) :
     Nat → Record s.shape → Option (List (Record c.shape))
   | 0, x => if app.safe x then none else some []
   | depth + 1, x =>
@@ -164,7 +164,7 @@ def Application.counterexample (app : Application s c e o) (commands : List (Rec
 /-- Produce a differential test case for a typed snapshot and normalized command.
 This runs the transition directly. The caller supplies valid inputs. Rejection retains
 the original row and produces no events. Reference keys describe the resulting row. -/
-def fixture (app : Application s c e o) (x : Record s.shape) (y : Record c.shape) : Json :=
+def fixture (app : SingleOperation s c e o) (x : Record s.shape) (y : Record c.shape) : Json :=
   let result := match app.action.decide x y with
     | .error r => (false, x, [], r)
     | .ok a => (true, a.after, a.emissions, a.outcome)
@@ -181,5 +181,115 @@ def fixture (app : Application s c e o) (x : Record s.shape) (y : Record c.shape
         ("entity", .str r.target.id), ("revision", toJson r.target.revision),
         ("partition", .str key.partition), ("id", .str key.id)])
     decision.setObjVal! "references" (Json.mkObj links)
+
+/-- A named transition with its own command, emissions and result. The root
+fixes the state layout. The operation can remain private to workflows. -/
+structure Operation (root : Entity s) where
+  /-- Unique application-wide symbol, independent of any route. -/
+  id : String
+  /-- Exact revision used by endpoint and workflow references. -/
+  revision : Nat
+  /-- Location of the authoring declaration for diagnostics. -/
+  source : String
+  /-- Input schema, including field refinements. -/
+  command : Schema
+  /-- Contract shared by every emission of this operation. -/
+  event : Contract := text
+  /-- Type of both guard failures and successful outcomes. -/
+  outcome : Contract := text
+  /-- Pure decision on one snapshot. -/
+  action : Transition s.shape command.shape event outcome
+  /-- Status policy for adapters that report numeric statuses. -/
+  responses : Responses outcome
+  /-- Defaults and predicates evaluated before the first guard. -/
+  input : InputContract command := {}
+
+/-- Package a root and its typed operations without erasing their relationship.
+All transitions see the same seeds, invariant and repository. -/
+structure EntityModule where
+  /-- Schema index of this module's root. -/
+  schema : Schema
+  /-- Entity owning the rows, partition and local ID selectors. -/
+  root : Entity schema
+  /-- Invariant checked for every seed and transition. -/
+  invariant : Expr schema.shape .nil flag
+  /-- Initial rows used only when opening a fresh repository. -/
+  seeds : List (Record schema.shape) := []
+  /-- Same-partition references used by decisions on this root. -/
+  references : List (Reference root) := []
+  /-- Independently addressable commands over the same rows. -/
+  transitions : List (Operation root)
+  /-- Named projections, including internal existence checks. -/
+  queries : List (IR.PointRead root) := []
+  /-- Optional server-generated identity initializers for this root. -/
+  creates : List (IR.Create root) := []
+
+/-- An exact symbolic reference. Linking rejects stale and ambiguous names. -/
+structure Target where
+  /-- Application-wide name of a command, query, initializer or workflow. -/
+  id : String
+  /-- Expected definition revision. -/
+  revision : Nat
+  deriving BEq, Repr, Lean.ToJson
+
+/-- Refer to the registered operation without copying its implementation. -/
+def Operation.target (op : Operation root) : Target := ⟨op.id, op.revision⟩
+
+/-- Pin a projection endpoint or existence check to a declared query. -/
+def IR.PointRead.target (q : IR.PointRead root) : Target := ⟨q.id, q.revision⟩
+
+/-- Pin a creation endpoint to its initializer. -/
+def IR.Create.target (c : IR.Create root) : Target := ⟨c.id, c.revision⟩
+
+/-- A finite workflow of single-key effects. Keys are named input slots.
+A step commits independently. Rejection or absence selects the second edge.
+An adapter fault stops execution and never takes a business rejection edge. -/
+inductive Workflow where
+  /-- Finish with the given public outcome. -/
+  | done (outcome : String)
+  /-- Test whether the query finds a row in the application scope. -/
+  | existsRow (query : Target) (key : String) (present absent : Workflow)
+  /-- Supply a typed constant command. Only its encoded fields and the exact
+  reference cross the wire. The catalog owns the implementation. -/
+  | call {s : Schema} {root : Entity s} (op : Operation root) (key : String)
+      (command : Record op.command.shape) (applied rejected : Workflow)
+
+/-- Interpret control flow with an explicit effect interpreter. Nothing in the
+workflow itself reads a repository. An error in the supplied monad stops the run. -/
+def Workflow.run [Monad m] (step : Target → String → Option Json → m Bool) :
+    Workflow → m String
+  | .done outcome => pure outcome
+  | .existsRow q k yes no => do
+    if ← step q k none then yes.run step else no.run step
+  | .call op k cmd yes no => do
+    if ← step op.target k (some (encode op.command.shape cmd)) then yes.run step else no.run step
+
+/-- A binding exposes an existing definition. HTTP derives the method from the
+target kind. JSON Lines dispatches one request per line by method name. -/
+inductive Endpoint where
+  /-- A named HTTP route. Commands and point reads take one local ID. -/
+  | http (name path : String) (target : Target)
+  /-- A method on the standard input/output adapter. -/
+  | jsonLines (method : String) (target : Target)
+
+/-- One revision of a linked application. Entity state is scoped to this
+application. Only explicitly bound operations are externally reachable. -/
+structure Application where
+  /-- Stable application identity, retained across compatible publication. -/
+  id : String
+  /-- Positive semantic revision, distinct from the digest of the artifact. -/
+  revision : Nat
+  /-- Trusted local partition shared by all endpoints and workflow steps. -/
+  partition : String
+  /-- Minimum guarantee required for each individual commit. -/
+  repository : Repository
+  /-- Each root is declared once. -/
+  entities : List EntityModule
+  /-- Named control-flow trees over the operation catalog. -/
+  workflows : List (Target × Workflow) := []
+  /-- Protocol projections. Several endpoints may bind the same target. -/
+  endpoints : List Endpoint
+  /-- Reject keys the local adapter cannot address. -/
+  partitionValid : Get.validPartition partition = true := by decide
 
 end Cohesive.Portable

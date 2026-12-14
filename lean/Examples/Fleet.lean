@@ -21,7 +21,7 @@ theorem safe_iff (active : Bool) (n : Int) (label : String) :
     safe.eval (active, n, label, ()) () = true ↔ (active = true → n = 0) := by
   cases active <;> simp [safe, Expr.eval, Path.read, Scalar.equal]
 
-def fleet : Application Driver ActivateDriver where
+def fleet : SingleOperation Driver ActivateDriver where
   entity := "Driver"
   operation := "ActivateDriver"
   source := location%

@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 #[cfg(feature = "host")]
 use std::time::Instant;
 
+#[cfg(feature = "host")]
+pub(crate) mod application;
 mod collection;
 mod entities;
 mod expressions;
@@ -46,7 +48,7 @@ struct Model {
     invariant: Expr<String>,
     guards: Vec<(Expr<String>, String)>,
     body: Body<String>,
-    post: String,
+    post: Option<String>,
     #[serde(rename = "pointRead")]
     read: Option<reads::Get>,
     collection: Option<collection::Spec>,
@@ -56,10 +58,10 @@ struct Model {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Artifact<'a> {
-    sha256: String,
+pub(crate) struct Artifact<'a> {
+    pub(crate) sha256: String,
     #[serde(borrow)]
-    model: &'a RawValue,
+    pub(crate) model: &'a RawValue,
 }
 
 /// An immutable application revision with checked expressions and resolved field slots.
@@ -121,16 +123,25 @@ impl Plan {
     pub fn load(bytes: &[u8]) -> Check<Self> {
         #[cfg(feature = "host")]
         let start = Instant::now();
-        let artifact: Artifact =
-            serde_json::from_slice(bytes).map_err(|e| format!("artifact: {e}"))?;
+        Self::from_artifact(
+            Artifact::decode(bytes)?,
+            #[cfg(feature = "host")]
+            (bytes.len(), start),
+        )
+    }
+
+    pub(crate) fn from_artifact(
+        artifact: Artifact<'_>,
+        #[cfg(feature = "host")] timing: (usize, Instant),
+    ) -> Check<Self> {
         let raw = artifact.model.get();
-        if fingerprint(raw) != artifact.sha256 {
-            return Err("model SHA-256 mismatch".into());
-        }
         let model: Model = serde_json::from_str(raw).map_err(|e| format!("model: {e}"))?;
         #[cfg(feature = "host")]
         let decoded = Instant::now();
         let source = model.source.clone();
+        if model.post.is_none() {
+            return Err(format!("{source}: missing POST route"));
+        }
         let plan = model
             .prepare(artifact.sha256)
             .map_err(|e| format!("{source}: {e}"))?;
@@ -140,11 +151,22 @@ impl Plan {
             plan.source,
             plan.operation,
             plan.revision,
-            bytes.len(),
-            decoded - start,
+            timing.0,
+            decoded - timing.1,
             decoded.elapsed()
         );
         Ok(plan)
+    }
+}
+
+impl<'a> Artifact<'a> {
+    pub(crate) fn decode(bytes: &'a [u8]) -> Check<Self> {
+        let artifact: Artifact =
+            serde_json::from_slice(bytes).map_err(|e| format!("artifact: {e}"))?;
+        if fingerprint(artifact.model.get()) != artifact.sha256 {
+            return Err("model SHA-256 mismatch".into());
+        }
+        Ok(artifact)
     }
 }
 
@@ -199,11 +221,9 @@ impl Model {
             .validation
             .map(|v| v.prepare(&self.command, &enums, &refinements))
             .transpose()?;
-        validate_path(
-            "POST",
-            &self.post,
-            domain.is_some() && self.collection.is_none(),
-        )?;
+        if let Some(path) = &self.post {
+            validate_path("POST", path, domain.is_some() && self.collection.is_none())?;
+        }
         let read = self
             .read
             .map(|g| g.prepare(&self.entity, domain.as_ref(), &state, &enums))
@@ -276,7 +296,7 @@ impl Model {
             command: self.command,
             #[cfg(feature = "host")]
             seeds,
-            route: self.post,
+            route: self.post.unwrap_or_default(),
             read,
             collection: None,
             outputs: self.outputs,
@@ -353,9 +373,6 @@ impl Plan {
             }
         })?;
         let before = snapshot().map_err(Failure::Snapshot)?;
-        if !self.safe(&before) {
-            return Err(Failure::Execution("snapshot violates invariant".into()));
-        }
         let decision = self.decide(&before, &cmd).map_err(Failure::Execution)?;
         Ok((before, decision))
     }

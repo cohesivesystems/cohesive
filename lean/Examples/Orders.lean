@@ -13,7 +13,7 @@ open scoped Cohesive.TransitionSyntax
 def Order := shape { status : enumeration OrderStatus }
 def Submit := shape { expected : enumeration OrderStatus }
 
-def submitOrder : Application Order Submit where
+def submitOrder : SingleOperation Order Submit where
   entity := "Order"
   operation := "Submit"
   source := location%

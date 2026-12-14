@@ -70,16 +70,31 @@ impl Spec {
         {
             return Err("projected commands require 2xx success and 4xx rejection".into());
         }
-        if self.initial.len() != plan.state.0.len() {
+        Prepared::initializer(plan, &get.partition, self.path, self.initial)
+    }
+}
+
+impl Prepared {
+    pub(super) fn initializer(
+        plan: &Plan,
+        partition: &str,
+        path: String,
+        initial: Object,
+    ) -> Check<Self> {
+        let domain = plan
+            .domain
+            .as_ref()
+            .ok_or("initializer requires declared entity")?;
+        if initial.len() != plan.state.0.len() {
             return Err("initializer must match the state shape".into());
         }
-        let initial = plan.state.read(self.initial, &plan.enums)?;
-        let _identity = domain.initializer_slot(&initial, &get.partition)?;
+        let initial = plan.state.read(initial, &plan.enums)?;
+        let _identity = domain.initializer_slot(&initial, partition)?;
         if !plan.safe_fields(&initial) {
             return Err("unsafe collection initializer".into());
         }
         Ok(Prepared {
-            path: self.path,
+            path,
             #[cfg(feature = "host")]
             initial,
             #[cfg(feature = "host")]

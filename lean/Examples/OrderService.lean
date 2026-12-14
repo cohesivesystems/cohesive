@@ -26,7 +26,7 @@ def Submission := enum "orders/submission" 1 {
 }
 
 /-- Direct submit touches only the order. Reserving stock is a separate workflow. -/
-def orderService : Application Order.schema Shape.nil
+def orderService : SingleOperation Order.schema Shape.nil
     (object (shape { id : text })) (enumeration Submission) where
   entity := .declared Order
   operation := "orders/submit"

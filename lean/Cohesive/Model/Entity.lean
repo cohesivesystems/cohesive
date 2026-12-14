@@ -22,7 +22,7 @@ structure Entity (s : Schema) where
   valid : id ≠ "" ∧ revision > 0 ∧ identity.directName.isSome ∧
     partition.directName.isSome ∧ identity.directName ≠ partition.directName := by decide
 
-/-- Recover the schema index for a declaration such as `Application InventoryItem.schema …`. -/
+/-- Recover the schema index for a declaration such as `SingleOperation InventoryItem.schema …`. -/
 abbrev Entity.schema {s : Schema} (_ : Entity s) := s
 
 /-- The type index prevents passing an order key where an inventory key is expected. -/

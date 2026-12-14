@@ -158,6 +158,9 @@ pub(crate) struct Decision<'a> {
 
 impl Plan {
     pub(crate) fn decide<'a>(&'a self, x: &Row, y: &Row) -> Check<Decision<'a>> {
+        if !self.safe(x) {
+            return Err("snapshot violates invariant".into());
+        }
         for (p, r) in &self.guards {
             if !p.test(x, y)? {
                 return Ok(Decision {
@@ -213,14 +216,14 @@ impl Plan {
     }
 }
 
-impl Decision<'_> {
+impl<'p> Decision<'p> {
     #[cfg(feature = "host")]
     pub(crate) fn status(&self) -> u16 {
         self.outcome.code
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn outcome(&self) -> &str {
+    pub(crate) fn outcome(&self) -> &'p str {
         &self.outcome.wire
     }
 

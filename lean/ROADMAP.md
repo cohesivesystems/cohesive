@@ -15,11 +15,11 @@ application parity and benchmark participation.
 | Contracts and values | [Model](Cohesive/Model) holds shapes, paths, expressions, enums, refinements and codecs | [Model](../rust/src/plan/model.rs) and [validation](../rust/src/plan/validation.rs) support flat state, scalar command fields and one level of command arrays |
 | Authoring | [Syntax](Cohesive/Syntax) resolves names and builds typed terms | The runtime consumes the derived artifact |
 | Entities | [Entity](Cohesive/Model/Entity.lean) defines typed identity and partition selectors and same-partition references | [Entity preparation](../rust/src/plan/entities.rs) resolves a root and its targets and projects typed keys |
-| Decisions | [Transitions](Cohesive/Transitions) defines guards, snapshot reads, writes, emissions and weakest preconditions | [Transitions](../rust/src/plan/transitions.rs) executes one operation with typed record emissions and closed outcomes or legacy text outputs |
+| Decisions | [Transitions](Cohesive/Transitions) defines guards, snapshot reads, writes, emissions and weakest preconditions | [Transitions](../rust/src/plan/transitions.rs) executes verified operations with typed record emissions and closed outcomes or legacy text outputs |
 | Queries | [Relations](Cohesive/Relations) defines projections, joins, enrichments and Datalog | Typed root point reads with field projection. General relational queries remain Lean-only |
-| Workflows | [Processes](Cohesive/Processes) interprets finite control flow over one entity and an immutable relation snapshot | Lean reference execution only |
+| Workflows | [Processes](Cohesive/Processes) interprets finite control flow over one entity and an immutable relation snapshot | Finite linked workflows can test a point query or invoke commands across roots. General process execution remains open |
 | Assurance | [Verification](Cohesive/Verification) contains solver translation and compatibility analysis | Rust checks the declared evidence marker, model digest, typed plan and runtime invariants. It trusts the build producer |
-| Transport and adapters | [Application](Cohesive/Portable/Application.lean) declares the operation, HTTP bindings and repository requirement | [Host](../rust/src/host) currently provides a command POST, optional fixed-scope GET and optional collection POST, one in-memory repository and atomic single-key updates |
+| Transport and adapters | [Application](Cohesive/Portable/Application.lean) links entities, operations, workflows and protocol bindings | [Host](../rust/src/host) dispatches HTTP and JSON Lines with in-memory atomic single-key updates |
 
 Keep the Lean definition executable as a reference. Add syntax only after
 the semantic operation is clear. Extend [lowering](Cohesive/Portable/Lower.lean)
@@ -66,12 +66,14 @@ work. A process spans independent commits.
    fixture, with a partition-selecting adjustment route that must stay off the
    benchmark surface. [OrderService](Examples/OrderService.lean) now links
    creation, lookup and direct submit to the same order declaration. This
-   profile supports one initializer and one bodyless transition. Next, link
-   independently declared operations across roots in one catalog. Separate
+   profile supports one initializer and one bodyless transition.
+   [Store](Examples/Store.lean) now links separate operations, projections
+   and workflows across two roots. Next, separate
    semantic fingerprints from route, source and artifact identities, generate
    Rust codecs and check required capabilities before admission.
 2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
-   Bind a trusted local scope. Resolve the order and existing reservation,
+   Store exercises a fixed two-unit command and explicit compensation.
+   Extend the workflow with dynamic typed inputs and reservation creation. Resolve the order and existing reservation,
    read stock, guard reserve against current availability, submit, then create
    the reservation keyed by the order. Follow an explicit release edge on
    submission rejection. Compare Lean and Rust traces including the ordering

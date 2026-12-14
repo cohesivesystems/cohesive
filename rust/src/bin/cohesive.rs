@@ -1,5 +1,5 @@
 //! Compiler driver only. The standalone host links no Lean tooling.
-use cohesive_host::{Host, Plan, package};
+use cohesive_host::{Runtime, package};
 use std::{
     env, fs,
     path::Path,
@@ -48,7 +48,7 @@ impl Compiler {
     }
     /// Keep the exact packaged bytes paired with the plan admitted from them.
     /// Callers can publish to disk or memory only after both compilation stages succeed.
-    fn compile(&self) -> Result<(String, Plan), String> {
+    fn compile(&self) -> Result<(String, Runtime), String> {
         let started = Instant::now();
         let output = run(Command::new("lean")
             .env("LEAN_PATH", &self.lean_path)
@@ -57,12 +57,13 @@ impl Compiler {
         let start = Instant::now();
         let artifact = package(output.trim());
         eprintln!("package={:?}", start.elapsed());
-        let plan = Plan::load(artifact.as_bytes()).map_err(|e| format!("{}: {e}", self.entry))?;
+        let plan =
+            Runtime::load(artifact.as_bytes()).map_err(|e| format!("{}: {e}", self.entry))?;
         Ok((artifact, plan))
     }
 }
 
-fn watch(compiler: Compiler, host: Host, mut previous: Vec<u8>) {
+fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>) {
     // Poll only the application entry. Compile off the request executor.
     std::thread::spawn(move || {
         loop {
@@ -114,7 +115,7 @@ async fn drive() -> Result<(), String> {
         && mode == "types"
     {
         let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        print!("{}", Plan::load(&bytes)?.typescript()?);
+        print!("{}", Runtime::load(&bytes)?.typescript()?);
         return Ok(());
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
@@ -152,7 +153,7 @@ async fn drive() -> Result<(), String> {
             println!("built {}", path.display())
         }
         _ => {
-            let host = Host::new(plan);
+            let host = plan;
             watch(compiler, host.clone(), initial);
             host.serve(started).await?
         }

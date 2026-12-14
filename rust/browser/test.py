@@ -52,12 +52,12 @@ class Handler(SimpleHTTPRequestHandler):
             conn.close()
 
 
-def check(folder, fleet, stock, fulfillment, inventory, orderservice):
+def check(folder, fleet, stock, fulfillment, inventory, orderservice, store):
     public = folder / "public"
     public.mkdir()
     subprocess.run(["tar", "xzf", TARGET / "cohesive-browser.tar.gz"], cwd=public, check=True)
     # Generate additional bindings against the same Wasm binary.
-    for name in ["orders", "stock", "fulfillment", "inventory", "orderservice"]:
+    for name in ["orders", "stock", "fulfillment", "inventory", "orderservice", "store"]:
         artifact = public / (name + ".cohesive")
         shutil.copy(TARGET / artifact.name, artifact)
         with artifact.with_suffix(".ts").open("w") as module:
@@ -82,7 +82,7 @@ def check(folder, fleet, stock, fulfillment, inventory, orderservice):
     (public / "test.html").write_text('<!doctype html><body><script type="module" src="test.mjs"></script>')
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(public))) as server:
         server.ports = {json.loads((public / (name + ".cohesive")).read_bytes())["sha256"]: port
-                        for name, port in [("application", fleet), ("stock", stock), ("fulfillment", fulfillment), ("inventory", inventory), ("orderservice", orderservice)]}
+                        for name, port in [("application", fleet), ("stock", stock), ("fulfillment", fulfillment), ("inventory", inventory), ("orderservice", orderservice), ("store", store)]}
         # Deliberate stale-client fixture. Every other unknown revision fails closed.
         server.ports["0" * 64] = fleet
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -116,5 +116,5 @@ def serve(name):
             host.wait(timeout=5)
 
 
-with tempfile.TemporaryDirectory() as tmp, serve("fleet") as fleet, serve("stock") as stock, serve("fulfillment") as fulfillment, serve("inventory") as inventory, serve("orderservice") as orderservice:
-    check(Path(tmp), fleet, stock, fulfillment, inventory, orderservice)
+with tempfile.TemporaryDirectory() as tmp, serve("fleet") as fleet, serve("stock") as stock, serve("fulfillment") as fulfillment, serve("inventory") as inventory, serve("orderservice") as orderservice, serve("store") as store:
+    check(Path(tmp), fleet, stock, fulfillment, inventory, orderservice, store)

@@ -24,23 +24,26 @@ impl Host {
     /// Returns a diagnostic if binding the listener or serving the application
     /// fails. Individual application errors are returned as HTTP responses.
     pub async fn serve(self, started: Instant) -> Result<(), String> {
-        let address =
-            std::env::var("COHESIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_owned());
-        let listener = tokio::net::TcpListener::bind(&address)
-            .await
-            .map_err(|e| e.to_string())?;
-        eprintln!(
-            "listening http://{} startup={:?}",
-            listener.local_addr().unwrap(),
-            started.elapsed()
-        );
-        axum::serve(listener, Router::new().fallback(request).with_state(self))
-            .await
-            .map_err(|e| e.to_string())
+        serve(Router::new().fallback(request).with_state(self), started).await
     }
 }
 
-fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> Response {
+pub(super) async fn serve(router: Router, started: Instant) -> Result<(), String> {
+    let address = std::env::var("COHESIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_owned());
+    let listener = tokio::net::TcpListener::bind(&address)
+        .await
+        .map_err(|e| e.to_string())?;
+    eprintln!(
+        "listening http://{} startup={:?}",
+        listener.local_addr().unwrap(),
+        started.elapsed()
+    );
+    axum::serve(listener, router)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> Response {
     (
         code,
         [
@@ -54,7 +57,7 @@ fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> Response {
 }
 
 // Match complete segments only. The planner checks placeholder order and uniqueness.
-fn key(route: &str, path: &str) -> Option<(String, String)> {
+pub(super) fn key(route: &str, path: &str) -> Option<(String, String)> {
     let mut parts = path.split('/');
     let (mut partition, mut id) = ("", "");
     for segment in route.split('/') {
@@ -110,7 +113,7 @@ async fn request(
         .and_then(|read| key(&read.path, path).map(|(_, id)| (read, id)));
     let create = plan.collection.as_ref().is_some_and(|c| c.path == path);
     let post = key(&plan.route, path);
-    let lookup = |key| match live.lookup(key) {
+    let lookup = |key| match live.index.lookup(key) {
         Ok(Some(row)) => Ok(row),
         Ok(None) => Err(error(StatusCode::NOT_FOUND, "unknown entity")),
         Err(e) => Err(error(StatusCode::SERVICE_UNAVAILABLE, e)),
@@ -151,7 +154,12 @@ async fn request(
         if let Err(response) = body() {
             return response;
         }
-        return match live.create() {
+        let create = plan.collection.as_ref().expect("admitted initializer");
+        let read = plan.read.as_ref().expect("admitted read");
+        return match live
+            .index
+            .create(&read.partition, |id| create.candidate(plan, id))
+        {
             Ok(id) => reply(StatusCode::CREATED, json!({"id":id}), &plan.revision),
             Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e),
         };

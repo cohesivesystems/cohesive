@@ -17,6 +17,52 @@ Azure or application-specific Rust code.
 | [TypeScript](src/plan/typescript.rs) and [Wasm](src/wasm.rs) | Generate bindings and run the shared interpreter locally |
 | [cohesive](src/bin/cohesive.rs) and [cohesive-runtime](src/bin/cohesive-runtime.rs) | Build and watch sources, or run an existing artifact |
 
+## Linked applications
+
+The [native runtime](src/host/runtime.rs) accepts the original standalone
+artifacts and the [linked catalog](../lean/Examples/Store.lean). A single
+outer digest pins the entire application. The [planner](src/plan/application.rs)
+resolves exact symbols to operation indices, verifies shared entity and enum
+definitions and normalizes workflow commands before any request. Each root
+uses one in-memory index shared by all its operations. The current compiler
+needs at least one transition per root. It prepares each transition with
+the existing interpreter and checks layout agreement with the first one.
+
+| Target | HTTP | JSON Lines request | Successful body |
+| --- | --- | --- | --- |
+| Initializer | POST literal path | method only | Generated `id` |
+| Point query | GET path with `{id}` | method and `id` | Declared projection |
+| Transition | POST path with `{id}`, JSON command | method, `id` and `body` | `applied` and `outcome` |
+| Workflow | POST literal path, JSON keys | method and `body` containing keys | Terminal `outcome` |
+
+HTTP callers may pin `x-cohesive-revision`. JSON Lines callers may pin
+`revision` and receive a `status`, `body` and `revision` per line. A stale
+pin returns 412 before execution. Requests use the application's fixed
+partition. A workflow validates keys for all branches before the first
+effect. Query steps test existence. Command steps use typed constants and
+commit one key at a time. There is no delivery adapter for emitted events,
+durable replay, arbitrary relational execution or ambient authentication.
+
+Both adapters use the same dispatch function. Run one per process. The
+HTTP development watcher holds one revision across an entire workflow.
+Compatible publication preserves all roots and counters. A changed root
+order, schema, seeds, scope or invalid retained row blocks the entire swap.
+
+From the checkout, run `bash rust/browser.sh rust/target/store.cohesive`
+after packaging. The linked archive includes generated TypeScript and ESM.
+Only the HTTP surface is projected. Local Wasm preview currently supports
+standalone operations. A linked workflow needs the host's stores.
+
+```ts
+import { app } from "./application.js"
+
+const { id } = await app.createOrder(origin)
+const result = await app.fulfill(origin, { order: id, sku: "sku1" })
+const current = await app.inventory(origin, "sku1")
+```
+
+See [both transports in use](../lean/Examples/README.md#run-one-catalog-through-two-protocols).
+
 ## Collection bindings
 
 [OrderService](../lean/Examples/OrderService.lean) starts with no rows. A

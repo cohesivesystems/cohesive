@@ -10,6 +10,7 @@ project directory, put the SDK binaries and Z3 on PATH, then run one example.
 | [OrderService](OrderService.lean) | `cohesive dev Examples/OrderService.lean` | Create a draft, read its public fields and submit it in one local scope |
 | [Fulfillment](Fulfillment.lean) | `cohesive dev Examples/Fulfillment.lean` | Typed release commands, events, outcomes and partitioned references |
 | [Inventory](Inventory.lean) | `cohesive dev Examples/Inventory.lean` | Projected reads, reserve, release, stock bounds and compensation on the same row |
+| [Store](Store.lean) | `cohesive dev Examples/Store.lean` | Two roots, multiple commands and queries, workflow compensation, HTTP and JSON Lines |
 | [Stock](Stock.lean) | `cohesive dev Examples/Stock.lean` | Named refinements, validation and invariant preservation |
 
 For a source checkout, first run `bash rust/package.sh` at the repository root,
@@ -45,6 +46,43 @@ partition, reservation ID, order ID, SKU, quantity and reason. A repeat returns 
 with `AlreadyMarked` and no events. The other valid reason is `ReservationExpired`.
 An absent or unknown reason returns HTTP 422 at `/reason`. The operation returns
 the order and inventory keys without modifying those entities.
+
+## Run one catalog through two protocols
+
+Compile once, then run the JSON Lines adapter from the SDK directory.
+
+```sh
+cohesive build --browser Examples/Store.lean store.cohesive
+cohesive-runtime stdio store.cohesive <<'EOF'
+{"method":"create"}
+{"method":"fulfill","body":{"order":"1","sku":"sku1"}}
+{"method":"fulfill","body":{"order":"1","sku":"sku1"}}
+{"method":"stock","id":"sku1"}
+EOF
+```
+
+This fresh adapter assigns ID `1`. Each output line contains `revision`,
+`status` and `body`. The first fulfillment submits the order and reduces
+stock from five to three. Repeating it reserves two more, encounters the
+already submitted order, then releases two. The final stock is three.
+This is compensation. No durable request receipt or deduplication is involved.
+
+Start a fresh HTTP instance with `cohesive-runtime run store.cohesive`.
+In another terminal try the same workflow and both point reads.
+
+```sh
+base=http://127.0.0.1:8787
+curl -i -X POST "$base/orders"
+curl -i -H 'Content-Type: application/json' -d '{"order":"1","sku":"sku1"}' "$base/fulfill"
+curl -i "$base/orders/1"
+curl -i "$base/inventory/sku1"
+```
+
+The protocols share definitions and the same Rust dispatcher. Each process
+has its own in-memory state. Use `cohesive dev Examples/Store.lean` to
+exercise HTTP reloads. Run `lake env lean --run Examples/Store.lean fixtures`
+to inspect the Lean decisions. This example intentionally exposes a stock
+adjustment for testing and does not implement the full benchmark API.
 
 ## Create and submit an order
 
@@ -88,7 +126,7 @@ Try reserving six in `west` or releasing one in `east`, which starts at
 capacity. Both requests return 409 without changing the row. See the
 [proofs](Proofs/Inventory.lean) and run
 `lake env lean --run Examples/Inventory.lean fixtures` for the full traces.
-The host runs one transition per artifact, so this example uses a typed
+This standalone operation uses a typed
 `change` field to select reserve or release. It does not check reservation
 ownership or prevent duplicate releases.
 

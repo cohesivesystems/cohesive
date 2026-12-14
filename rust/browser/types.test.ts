@@ -97,3 +97,17 @@ export async function submitDraft(origin: string) {
   await inventory.create(origin);
   return result.status;
 }
+
+import { app as store } from "./store.js";
+export async function checkout(origin: string) {
+  const { id } = await store.createOrder(origin);
+  const result = await store.fulfill(origin, { order: id, sku: "sku1" });
+  const status: "Submitted" | "Unavailable" | "UnknownOrder" | "Released" | "ReleaseFailed" = result.outcome;
+  // @ts-expect-error A workflow requires every key, including keys on failure branches.
+  await store.fulfill(origin, { order: id });
+  // @ts-expect-error Release is an internal transition.
+  await store.release(origin, "sku1", { quantity: 2 });
+  // @ts-expect-error The quantity contract is numeric.
+  await store.reserve(origin, "sku1", { quantity: "2" });
+  return status;
+}

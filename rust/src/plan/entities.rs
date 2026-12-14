@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Entity {
-    id: String,
+pub(super) struct Entity {
+    pub(super) id: String,
     revision: u64,
     fields: Shape,
     identity: String,
@@ -24,7 +24,7 @@ struct Reference {
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Domain {
-    entities: Vec<Entity>,
+    pub(super) entities: Vec<Entity>,
     references: Vec<Reference>,
 }
 

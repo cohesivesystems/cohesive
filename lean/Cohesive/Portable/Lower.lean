@@ -137,7 +137,7 @@ private def closedOutcome : Contract → Bool
   | .scalar (.enumeration _) => true
   | _ => false
 
-private def needsValidation (app : Application s c e o) : Bool :=
+private def needsValidation (app : SingleOperation s c e o) : Bool :=
   (Arithmetic.safety app.action).isSome || closedOutcome o || app.entity.partitioned || !s.fields.isEmpty || !c.fields.isEmpty || hasLists c.shape || !app.input.rules.isEmpty || !app.input.defaults.isEmpty
 
 private def lowerSpec (r : Refinement) : Json :=
@@ -222,18 +222,22 @@ private def columns : {t : Shape} → Projection (Path s) t → Lower (List (Str
   | .nil, .nil => pure []
   | .field name _ _, .cons p ps => do return (name, ← field p) :: (← columns ps)
 
+/-- Lower the query independently of transport. Rebind its paths only against this root revision. -/
+def IR.PointRead.lower {root : Entity s} (q : IR.PointRead root) : Except String Json := do
+  let (cols, _) ← (columns q.project).run {}
+  return Json.mkObj [("id", .str q.id), ("revision", toJson q.revision),
+    ("target", .str root.id), ("targetRevision", toJson root.revision),
+    ("columns", toJson cols)]
+
 private def addRead (model : Json) : (b : Binding s) → Option b.Get → Lower Json
   | _, none => pure model
   | .external _, some impossible => nomatch impossible
-  | .declared root _, some get => do
-    let q := get.query
-    let query := Json.mkObj [("id", .str q.id), ("revision", toJson q.revision),
-      ("target", .str root.id), ("targetRevision", toJson root.revision),
-      ("columns", toJson (← columns q.project))]
+  | .declared _ _, some get => do
+    let query ← liftM get.query.lower
     return model.setObjVal! "pointRead" (Json.mkObj [
       ("query", query), ("partition", .str get.partition), ("path", .str get.path)])
 
-private def addCollection (model : Json) (app : Application s c e o) : (b : Binding s) → (g : Option b.Get) →
+private def addCollection (model : Json) (app : SingleOperation s c e o) : (b : Binding s) → (g : Option b.Get) →
     Option (b.Collection g) → Lower Json
   | _, _, none => pure model
   | .external _, _, some impossible => nomatch impossible
@@ -253,7 +257,7 @@ private def addCollection (model : Json) (app : Application s c e o) : (b : Bind
       ("target", .str root.id), ("targetRevision", toJson root.revision),
       ("initial", encode s.shape op.initial)])
 
-private def application (app : Application s c e o) : Lower Json := do
+private def application (app : SingleOperation s c e o) : Lower Json := do
   if (Arithmetic.expression app.invariant).isSome then throw "invariant: arithmetic requires a transition"
   if app.entity.partitioned || !s.fields.isEmpty then checkWrites s c app.entity app.action.body
   let state ← match app.entity with
@@ -286,7 +290,7 @@ private def application (app : Application s c e o) : Lower Json := do
 /-- Derive a model for inspection before verification. Return a diagnostic for
 unsupported terms or conflicting definitions. The selected version describes the
 required transition encoding. Point reads and collection bindings add optional sections. -/
-def lower (app : Application s c e o) : Except String Json := do
+def lower (app : SingleOperation s c e o) : Except String Json := do
   let (model, catalog) ← (application app).run {}
   let version := if (Arithmetic.safety app.action).isSome then 7
     else if closedOutcome o then 6
