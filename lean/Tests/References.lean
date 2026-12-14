@@ -32,6 +32,45 @@ example : True := by
     let _ := query Order "bad" 0 { select { id := entity.id } }
   trivial
 
+open scoped Cohesive.TransitionSyntax
+
+-- The declaration captures the source automatically and the decision is a
+-- member of the same enum used by the endpoint, before any HTTP interpretation.
+#guard submit.source.startsWith "Store.lean:"
+example : (submit.action.decide draft.initial ()).toOption.map (·.outcome) =
+    some (SubmissionResult.member "submitted") := rfl
+
+private def notified := transition Order "orders/notify" 1 {
+  emits (shape { id : text })
+  returns SubmissionResult
+  require entity.status == .draft else .notDraft
+  emit { id := entity.id }
+  return .submitted
+}
+
+example : (notified.action.decide draft.initial ()).toOption.map (·.emissions) =
+    some [("", ())] := rfl
+
+example : True := by
+  fail_if_success
+    let _ := transition Order "bad" 1 { returns SubmissionResult return .unknown }
+  fail_if_success
+    let _ := transition Order "bad" 1 { returns SubmissionResult return "Submitted" }
+  fail_if_success
+    let _ := transition Order "bad" 1 {
+      returns SubmissionResult
+      require entity.status == .draft else .unknown
+      return .submitted
+    }
+  fail_if_success
+    let _ : Endpoint := .post "submit" "/orders/{id}/submit" submit
+  fail_if_success
+    let _ : Endpoint := .post "submit" "/orders/{id}/submit" submit (respond { submitted => 200 })
+  fail_if_success
+    let _ : Endpoint := .post "submit" "/orders/{id}/submit" submit
+      (respond { reserved => 200, insufficient => 409 })
+  trivial
+
 -- Reject invalid kinds, untyped targets, unrelated result enums and key paths
 -- at elaboration time, before the linker has a catalog to examine.
 example (_next : Workflow.Body FulfillmentRequest FulfillmentResult) : True := by
@@ -65,11 +104,16 @@ private def diagnostic (app : Application) : String :=
 #guard diagnostic { store with workflows := [check, fulfill, fulfill] } ==
   "duplicate operation 'store/fulfill'"
 
+#guard (diagnostic { store with endpoints := [
+    .post "submit" "/submit/{id}" submit (respond { submitted => 204, notDraft => 409 })]
+  }).contains "invalid HTTP status"
+
 -- A record update must not redirect the public binding or a private step.
 private def changed : Operation Order :=
-  { submit with responses := [("OrderNotDraft", 409), ("Submitted", 201)] }
+  { submit with action := transition { return .submitted } }
 
-#guard diagnostic { store with endpoints := [.post "submit" "/submit/{id}" changed] } ==
+#guard diagnostic { store with endpoints := [
+    .post "submit" "/submit/{id}" changed (respond { submitted => 200, notDraft => 409 })] } ==
   "conflicting definition for 'orders/submit@1'"
 #guard diagnostic { store with entities := [{ orders with transitions := [changed] }, stock] } ==
   "conflicting definition for 'orders/submit@1'"

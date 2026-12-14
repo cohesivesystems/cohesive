@@ -101,6 +101,10 @@ export async function submitDraft(origin: string) {
 import { app as store } from "./store.js";
 export async function checkout(origin: string) {
   const { id } = await store.createOrder(origin);
+  const decision = await store.submit(origin, id);
+  const token: "Submitted" | "OrderNotDraft" = decision.outcome;
+  // @ts-expect-error HTTP uses the enum's wire spellings, not its Lean case IDs.
+  const caseId: "submitted" | "notDraft" = decision.outcome;
   const result = await store.fulfill(origin, { order: id, sku: "sku1" });
   const status: "Submitted" | "Unavailable" | "UnknownOrder" | "Released" | "ReleaseFailed" = result.outcome;
   // @ts-expect-error A workflow requires every key, including keys on failure branches.

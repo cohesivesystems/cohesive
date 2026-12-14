@@ -36,7 +36,7 @@ struct Module {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Endpoint {
-    Http(String, String, Target),
+    Http(String, String, Target, Vec<(String, u16)>),
     JsonLines(String, Target),
 }
 
@@ -66,6 +66,7 @@ pub(crate) struct Route {
     pub(crate) path: String,
     pub(crate) operation: usize,
     pub(crate) get: bool,
+    pub(crate) statuses: Vec<u16>,
 }
 
 pub(crate) struct Application {
@@ -171,7 +172,7 @@ fn command(state: &Object, mut fields: Object, digest: &str) -> Check<(Target, P
     if state.len() != SHARED.len()
         || !SHARED.iter().all(|k| state.contains_key(*k))
         || state.keys().any(|k| fields.contains_key(k))
-        || ["post", "pointRead", "collection", "state"]
+        || ["post", "responses", "pointRead", "collection", "state"]
             .iter()
             .any(|k| fields.contains_key(*k))
     {
@@ -312,9 +313,17 @@ impl Application {
                         return Err(format!("invalid or duplicate JSON Lines method '{name}'"));
                     }
                 }
-                Endpoint::Http(name, path, target) => {
+                Endpoint::Http(name, path, target, responses) => {
                     let operation = linker.resolve(target)?;
                     let action = &linker.ops[operation].action;
+                    let statuses = match action {
+                        Action::Command(plan) => {
+                            super::transitions::statuses(&plan.outcomes, responses)
+                                .map_err(|e| format!("{name}: {e}"))?
+                        }
+                        _ if responses.is_empty() => Vec::new(),
+                        _ => return Err(format!("{name}: only commands accept a response table")),
+                    };
                     let get = matches!(action, Action::Query(_));
                     if get || matches!(action, Action::Command(_)) {
                         validate_path(if get { "GET" } else { "POST" }, &path, false)?;
@@ -338,6 +347,7 @@ impl Application {
                         path,
                         operation,
                         get,
+                        statuses,
                     });
                 }
             }

@@ -210,7 +210,8 @@ impl Live {
         let Some(&i) = self.app.lines.get(&msg.method) else {
             return error(Status::NOT_FOUND, "unknown method");
         };
-        self.dispatch(i, msg.id, msg.body).unwrap_or_else(|r| r)
+        self.dispatch(i, msg.id, msg.body, None)
+            .unwrap_or_else(|r| r)
     }
 
     fn lookup(&self, root: usize, id: &str) -> Result<Option<Arc<RwLock<Row>>>, Reply> {
@@ -219,7 +220,13 @@ impl Live {
             .map_err(unavailable)
     }
 
-    fn dispatch(&self, i: usize, id: Option<String>, body: Option<Json>) -> Result<Reply, Reply> {
+    fn dispatch(
+        &self,
+        i: usize,
+        id: Option<String>,
+        body: Option<Json>,
+        statuses: Option<&[u16]>,
+    ) -> Result<Reply, Reply> {
         let op = &self.app.ops[i];
         let keyed = matches!(op.action, Action::Command(_) | Action::Query(_));
         if keyed != id.is_some() || id.as_deref().is_some_and(|s| !valid_id(s)) {
@@ -252,9 +259,14 @@ impl Live {
                 let cmd = plan
                     .command_row(body.unwrap_or_else(|| json!({})))
                     .map_err(|issues| (Status::UNPROCESSABLE_ENTITY, json!(issues)))?;
-                let (applied, status, outcome) = self
+                let (applied, index, outcome) = self
                     .commit(i, &id, &cmd)?
                     .ok_or_else(|| error(Status::NOT_FOUND, "unknown entity"))?;
+                // JSON Lines reports a completed decision as 200 even when a guard
+                // rejected it. Only HTTP has a route-specific status table.
+                let status = statuses.map_or(Status::OK, |codes| {
+                    Status::from_u16(codes[index]).expect("admitted status")
+                });
                 Ok((status, json!({"applied":applied,"outcome":outcome})))
             }
             Action::Workflow(keys, flow) => {
@@ -296,7 +308,7 @@ impl Live {
 
     // None means the key was absent. A poisoned lock or execution error stops
     // the workflow, preserving any previous independent commits.
-    fn commit(&self, i: usize, id: &str, cmd: &Row) -> Result<Option<(bool, Status, &str)>, Reply> {
+    fn commit(&self, i: usize, id: &str, cmd: &Row) -> Result<Option<(bool, usize, &str)>, Reply> {
         let op = &self.app.ops[i];
         let Action::Command(plan) = &op.action else {
             unreachable!("linked command")
@@ -310,7 +322,7 @@ impl Live {
             .map_err(|e| error(Status::INTERNAL_SERVER_ERROR, &e))?;
         let result = (
             decision.applied,
-            Status::from_u16(decision.status()).unwrap(),
+            decision.outcome_index(),
             decision.outcome(),
         );
         if decision.applied {
@@ -368,8 +380,13 @@ async fn request(
             Err(e) => return reply(error(e.status(), &e.body_text())),
         };
         return reply(
-            live.dispatch(route.operation, (!id.is_empty()).then_some(id), body)
-                .unwrap_or_else(|r| r),
+            live.dispatch(
+                route.operation,
+                (!id.is_empty()).then_some(id),
+                body,
+                Some(&route.statuses),
+            )
+            .unwrap_or_else(|r| r),
         );
     }
     if !get && !post {

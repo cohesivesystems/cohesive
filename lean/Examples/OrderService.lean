@@ -18,16 +18,16 @@ def draftOrder : IR.Create Order where
   revision := 1
   initial := ("", orderRead.partition, OrderStatus.member "draft", ())
 
-def Submission := enum "orders/submission" 1 {
-  submitted => "Submitted",
-  notDraft => "OrderNotDraft"
+/-- The standalone service also emits the submitted order key. -/
+def OrderSubmitted := shape {
+  id : text
 }
 
 /-- Direct submit touches only the order. Reserving stock is a separate workflow.
 On success the collection returns the same projection as GET. A repeated submit
 reports the rejection case without changing the order. -/
 def orderService : SingleOperation Order.schema Shape.nil
-    (object (shape { id : text })) (enumeration Submission) where
+    (object OrderSubmitted) (enumeration SubmissionResult) where
   entity := .declared Order
   operation := "orders/submit"
   source := location%
@@ -52,8 +52,8 @@ theorem direct_submission (id : String) :
     let draft := Order.identity.write id draftOrder.initial
     let submitted : Record Order.schema.shape := (id, orderRead.partition, OrderStatus.member "submitted", ())
     orderService.action.decide draft () =
-      .ok ⟨submitted, [(id, ())], Submission.member "submitted"⟩ ∧
-    orderService.action.decide submitted () = .error (Submission.member "notDraft") :=
+      .ok ⟨submitted, [(id, ())], SubmissionResult.member "submitted"⟩ ∧
+    orderService.action.decide submitted () = .error (SubmissionResult.member "notDraft") :=
   ⟨rfl, rfl⟩
 
 /-- Produce the same two decisions for any ID supplied by a test adapter. -/

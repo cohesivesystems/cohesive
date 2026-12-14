@@ -38,8 +38,47 @@ open Cohesive.Examples
 the fixed partition, repository requirement, workflows and endpoint list.
 Each module owns one entity declaration, optional initializers, point reads,
 seeds, references and the invariant common to all its transitions. Each
-`Operation` chooses a command schema, action, input rules and outcome policy.
+`Operation` chooses a command schema, action, input rules and result enum.
 Only an explicit `Endpoint` makes a definition public.
+
+### Declare a transition
+
+With `open scoped Cohesive.TransitionSyntax`, declare a named transition
+against a root. The [shared order module](Examples/Shared/Order.lean)
+defines `SubmissionResult`, whose case IDs `submitted` and `notDraft`
+encode as `Submitted` and `OrderNotDraft`.
+
+```lean
+def submit := transition Order "orders/submit" 1 {
+  returns SubmissionResult
+
+  require entity.status == .draft else .notDraft
+  set status := .submitted
+  return .submitted
+}
+```
+
+Lean checks guards and returns against the same enum. The declaration
+captures its source location and defaults to an empty command and event
+shape. For a payload, write `command Adjust` before `returns`, as in
+[Store](Examples/Store.lean). Use `emits EventShape` after the command
+to type record emissions. The existing `transition { … }` body syntax
+remains available for standalone models.
+
+Register `submit` in the order module. Each HTTP command binding must
+supply one status per case in declaration order.
+
+```lean
+.post "submit" "/orders/{id}/submit" submit
+  (respond { submitted => 200, notDraft => 409 })
+```
+
+A second route can choose its own codes. Neither `.jsonLines "submit" submit`
+nor `.call submit (path% order) () …` needs a response table. The private
+`release` command has no public binding. Rebuild linked applications with
+the matching Rust host when moving from operation-level status tables.
+
+### Register workflows and endpoints
 
 Workflow declarations own their identity, request shape and result enum.
 For example, Store registers `workflows := [check, fulfill]` and binds

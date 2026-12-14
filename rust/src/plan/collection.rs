@@ -65,7 +65,7 @@ impl Spec {
         if !plan
             .guards
             .iter()
-            .all(|(_, id)| (400..500).contains(&plan.responses[id].code))
+            .all(|(_, id)| (400..500).contains(&plan.statuses[plan.outcomes[id].index]))
             || !success(&plan.body, plan)
         {
             return Err("projected commands require 2xx success and 4xx rejection".into());
@@ -105,7 +105,7 @@ impl Prepared {
 
 fn success(body: &Body<usize>, plan: &Plan) -> bool {
     match body {
-        Body::Ret(id) => (200..300).contains(&plan.responses[id].code),
+        Body::Ret(id) => (200..300).contains(&plan.statuses[plan.outcomes[id].index]),
         Body::Set(_, _, next) | Body::Emit(_, next) => success(next, plan),
         Body::Branch(_, a, b) => success(a, plan) && success(b, plan),
     }

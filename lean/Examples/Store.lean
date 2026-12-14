@@ -5,17 +5,13 @@ import Examples.Shared.InventoryItem
 open Cohesive Cohesive.Portable
 open scoped Cohesive.ExpressionSyntax Cohesive.TransitionSyntax
 
-def submit : Operation Order where
-  id := "orders/submit"
-  revision := 1
-  source := location%
-  command := Shape.nil
-  action := transition {
-    require entity.status == .draft else "OrderNotDraft";
-    set status := .submitted;
-    return "Submitted"
-  }
-  responses := [("OrderNotDraft", 409), ("Submitted", 200)]
+def submit := transition Order "orders/submit" 1 {
+  returns SubmissionResult
+
+  require entity.status == .draft else .notDraft
+  set status := .submitted
+  return .submitted
+}
 
 /-- The create operation supplies the initial status. The repository replaces
 the empty ID when it commits a new order in the local partition. -/
@@ -48,30 +44,30 @@ def Adjust := schema {
   quantity : Units
 }
 
--- Two distinct commands address the same row. Only the workflow may release.
-def reserve : Operation InventoryItem where
-  id := "inventory/reserve"
-  revision := 1
-  source := location%
-  command := Adjust
-  action := transition {
-    require cmd.quantity <= entity.available else "Insufficient";
-    set available := entity.available - cmd.quantity;
-    return "Reserved"
-  }
-  responses := [("Reserved", 200), ("Insufficient", 409)]
+def ReserveResult := enum "inventory/reservation" 1 {
+  reserved => "Reserved", insufficient => "Insufficient"
+}
 
-def release : Operation InventoryItem where
-  id := "inventory/release"
-  revision := 1
-  source := location%
-  command := Adjust
-  action := transition {
-    require entity.available <= expr(.lit maxUnits) - cmd.quantity else "Overflow";
-    set available := entity.available + cmd.quantity;
-    return "Released"
-  }
-  responses := [("Released", 200), ("Overflow", 409)]
+def ReleaseResult := enum "inventory/release-result" 1 {
+  released => "Released", overflow => "Overflow"
+}
+
+-- Two distinct commands address the same row. Only the workflow may release.
+def reserve := transition InventoryItem "inventory/reserve" 1 {
+  command Adjust
+  returns ReserveResult
+  require cmd.quantity <= entity.available else .insufficient
+  set available := entity.available - cmd.quantity
+  return .reserved
+}
+
+def release := transition InventoryItem "inventory/release" 1 {
+  command Adjust
+  returns ReleaseResult
+  require entity.available <= expr(.lit maxUnits) - cmd.quantity else .overflow
+  set available := entity.available + cmd.quantity
+  return .released
+}
 
 def stockSummary := query InventoryItem "inventory/summary" 1 {
   select {
@@ -130,9 +126,11 @@ def store : Application where
   endpoints := [
     .post "createOrder" "/orders" draft,
     .get "order" "/orders/{id}" orderSummary,
-    .post "submit" "/orders/{id}/submit" submit,
+    .post "submit" "/orders/{id}/submit" submit
+      (respond { submitted => 200, notDraft => 409 }),
     .get "inventory" "/inventory/{id}" stockSummary,
-    .post "reserve" "/inventory/{id}/reserve" reserve,
+    .post "reserve" "/inventory/{id}/reserve" reserve
+      (respond { reserved => 200, insufficient => 409 }),
     .post "check" "/check" check,
     .post "fulfill" "/fulfill" fulfill,
     .jsonLines "create" draft, .jsonLines "order" orderSummary,

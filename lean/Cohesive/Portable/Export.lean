@@ -17,8 +17,8 @@ outside those rules leaves verification pending.
 On success, return the model with its `z3-unsat` marker. Lowering
 failures, counterexamples and inconclusive checks raise an IO error. Rust trusts this
 producer assertion. It neither reruns Z3 nor checks a Lean proof certificate. -/
-def verifiedModel (app : SingleOperation s c e o) : IO Json := do
-  let model ← IO.ofExcept ((lower app).mapError fun e => s!"{app.source}: {e}")
+private def verify (app : TransitionModel s c e o) (encoded : Except String Json) : IO Json := do
+  let model ← IO.ofExcept (encoded.mapError fun e => s!"{app.source}: {e}")
   let inv : Expr s.shape c.shape flag := Expr.subst (c := .nil) .snapshot .left noCommand app.invariant
   let stateDomain : Expr s.shape c.shape flag :=
     Expr.subst (.lit ()) noCommand .left ({} : InputContract s).domain
@@ -41,8 +41,16 @@ def verifiedModel (app : SingleOperation s c e o) : IO Json := do
   | .counterexample x y _ =>
     unless (app.input.violations y).isEmpty do
       throw (IO.userError s!"{app.source}: verification pending (witness outside size constraints)")
-    throw (IO.userError s!"{app.source}: invariant counterexample {(fixture app x y).compress}")
+    throw (IO.userError s!"{app.source}: invariant counterexample {(app.fixture x y).compress}")
   | .unsat => return model.setObjVal! "verification" (.str "z3-unsat")
+
+/-- Verify a linked operation without supplying a route or response table. -/
+def TransitionModel.verifiedModel (app : TransitionModel s c e o) : IO Json :=
+  verify app app.lower
+
+/-- Verify the standalone HTTP profile, including its route and response table. -/
+def verifiedModel (app : SingleOperation s c e o) : IO Json :=
+  verify app.toTransitionModel (lower app)
 
 /-- Export a standalone operation for the original single-plan host. -/
 def exportVerified (app : SingleOperation s c e o) : IO Unit := do

@@ -11,57 +11,80 @@ pub(super) struct Outputs {
     pub(super) outcome: String,
 }
 
-pub(super) struct Response {
+// An ordinal belongs to this plan only. Endpoints bind status codes to it
+// once at admission. Workflows and JSON Lines use the domain decision directly.
+pub(super) struct Outcome {
     pub(super) wire: String,
-    pub(super) code: u16,
+    pub(super) index: usize,
 }
 
-// Check the full catalog, including cases unreachable in this revision of the body.
-pub(super) fn responses(
+pub(super) fn outcomes(
     outputs: Option<&Outputs>,
-    entries: Vec<(String, u16)>,
+    legacy: Option<&[(String, u16)]>,
     enums: &Catalog,
-) -> Check<BTreeMap<String, Response>> {
-    let schema = if let Some(spec) = outputs {
+) -> Check<BTreeMap<String, Outcome>> {
+    let mut result = BTreeMap::new();
+    if let Some(spec) = outputs {
         spec.event
             .validate(enums, false)
             .map_err(|e| format!("event: {e}"))?;
         let schema = enums
             .get(&spec.outcome)
             .ok_or_else(|| format!("unknown outcome enum '{}'", spec.outcome))?;
-        if schema.cases.len() != entries.len() {
-            return Err(format!(
-                "expected one HTTP response per '{}' case in declaration order",
-                schema.id
-            ));
+        for (index, (id, wire)) in schema.cases.iter().enumerate() {
+            result.insert(
+                id.clone(),
+                Outcome {
+                    wire: wire.clone(),
+                    index,
+                },
+            );
         }
-        Some(schema)
     } else {
-        None
-    };
-    let mut result = BTreeMap::new();
-    for (index, (id, code)) in entries.into_iter().enumerate() {
-        let wire = match schema {
-            Some(schema) => {
-                let (expected, wire) = &schema.cases[index];
-                if &id != expected {
-                    return Err(format!(
-                        "expected one HTTP response per '{}' case in declaration order, expected '{expected}' at {index}, got '{id}'",
-                        schema.id
-                    ));
-                }
-                wire.clone()
-            }
-            None => id.clone(),
-        };
-        if !(200..600).contains(&code)
-            || matches!(code, 204 | 205 | 304)
-            || result.insert(id.clone(), Response { wire, code }).is_some()
+        // Early standalone formats used the response keys as their text vocabulary.
+        for (index, (id, _)) in legacy
+            .ok_or("linked command requires typed outputs")?
+            .iter()
+            .enumerate()
         {
-            return Err(format!("invalid or duplicate response '{id}' ({code})"));
+            if result
+                .insert(
+                    id.clone(),
+                    Outcome {
+                        wire: id.clone(),
+                        index,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("invalid or duplicate response '{id}'"));
+            }
         }
     }
     Ok(result)
+}
+
+// Validate the entire contract, including cases unreachable in this revision.
+pub(super) fn statuses(
+    outcomes: &BTreeMap<String, Outcome>,
+    entries: Vec<(String, u16)>,
+) -> Check<Vec<u16>> {
+    if entries.len() != outcomes.len() {
+        return Err("expected one HTTP response per outcome case in declaration order".into());
+    }
+    let mut codes = Vec::with_capacity(entries.len());
+    for (index, (id, code)) in entries.into_iter().enumerate() {
+        if outcomes.get(&id).map(|o| o.index) != Some(index) {
+            return Err(format!(
+                "expected one HTTP response per outcome case in declaration order, got '{id}' at {index}"
+            ));
+        }
+        if !(200..600).contains(&code) || matches!(code, 204 | 205 | 304) {
+            return Err(format!("invalid or duplicate response '{id}' ({code})"));
+        }
+        codes.push(code);
+    }
+    Ok(codes)
 }
 
 #[derive(Deserialize)]
@@ -84,12 +107,12 @@ impl Bindings<'_> {
     pub(super) fn body(
         &self,
         b: Body<String>,
-        responses: &BTreeMap<String, Response>,
+        outcomes: &BTreeMap<String, Outcome>,
         domain: Option<&super::entities::Prepared>,
         outputs: Option<&Outputs>,
     ) -> Check<Body<usize>> {
         use Body::*;
-        let next = |rest: Box<_>| self.body(*rest, responses, domain, outputs).map(Box::new);
+        let next = |rest: Box<_>| self.body(*rest, outcomes, domain, outputs).map(Box::new);
         Ok(match b {
             Set(name, v, rest) => {
                 let (slot, k) = self.state.resolve(&name)?;
@@ -127,17 +150,17 @@ impl Bindings<'_> {
             }
             Branch(p, a, b) => Branch(self.checked(p, Kind::Flag)?, next(a)?, next(b)?),
             Ret(r) => {
-                check_outcome(&r, responses)?;
+                check_outcome(&r, outcomes)?;
                 Ret(r)
             }
         })
     }
 }
-pub(super) fn check_outcome(r: &str, status: &BTreeMap<String, Response>) -> Check<()> {
-    if status.contains_key(r) {
+pub(super) fn check_outcome(r: &str, outcomes: &BTreeMap<String, Outcome>) -> Check<()> {
+    if outcomes.contains_key(r) {
         Ok(())
     } else {
-        Err(format!("missing HTTP mapping for '{r}'"))
+        Err(format!("undeclared outcome '{r}'"))
     }
 }
 #[derive(Serialize)]
@@ -153,7 +176,7 @@ pub(crate) struct Decision<'a> {
     pub applied: bool,
     pub after: Row,
     emissions: Vec<Event<'a>>,
-    outcome: &'a Response,
+    outcome: &'a Outcome,
 }
 
 impl Plan {
@@ -167,7 +190,7 @@ impl Plan {
                     applied: false,
                     after: x.clone(),
                     emissions: vec![],
-                    outcome: &self.responses[r],
+                    outcome: &self.outcomes[r],
                 });
             }
         }
@@ -201,7 +224,7 @@ impl Plan {
                         b
                     }
                 }
-                Body::Ret(r) => break &self.responses[r],
+                Body::Ret(r) => break &self.outcomes[r],
             };
         };
         if !self.safe(&after) {
@@ -218,8 +241,8 @@ impl Plan {
 
 impl<'p> Decision<'p> {
     #[cfg(feature = "host")]
-    pub(crate) fn status(&self) -> u16 {
-        self.outcome.code
+    pub(crate) fn outcome_index(&self) -> usize {
+        self.outcome.index
     }
 
     #[cfg(feature = "host")]
