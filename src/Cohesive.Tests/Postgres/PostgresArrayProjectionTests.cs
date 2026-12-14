@@ -39,11 +39,44 @@ public sealed class PostgresArrayProjectionTests
         Counted.Calls = 0;
         var error = await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => strict.ReadAsync());
         Assert.Equal(PostgresProjectionRejection.InvalidRowField, error.Reason);
+        await Assert.ThrowsAsync<PostgresProjectionRejectedException>(async () =>
+            await strict.ReadOnceAsync(default));
         Assert.Equal(0, Counted.Calls);
         var result = await reader.ReadAsync();
         Assert.Equal(3, Counted.Calls);
         Assert.Equal(["x", "x", null], result.Select(r => r.Id));
         Assert.NotSame(result[0], result[1]);
+    }
+
+    [Fact]
+    public void ArrayConstructionUsesOnlyAdmittedRowsAndReturnsOwnedValues()
+    {
+        var query = RelationQuery.Expression().Source<Counted>().BuildArrayQuery(new("rows"), new("Rows"));
+        var bindings = PostgresPersistenceBindings.Define(new("test"), b =>
+            b.ReadTable<Counted>("items", t => t.Identity(r => r.Id)));
+        var projection = Assert.IsType<PostgresArrayProjection<Counted[]>>(
+            PostgresArrayProjection<Counted[]>.Prepare(query, bindings.Prepare(query)));
+
+        Counted.Calls = 0;
+        Counted[] original;
+        using (var page = projection.Begin())
+        {
+            page.Add(["first"]);
+            page.Add(["second"]);
+            Assert.True(projection.TryProject(page, default, out original));
+            Assert.Equal(2, Counted.Calls);
+        }
+        using (var page = projection.Begin())
+        {
+            Assert.True(projection.TryProject(page, default, out var empty));
+            Assert.Empty(empty);
+            Assert.Equal(2, Counted.Calls);
+            page.Add(["replacement"]);
+            Assert.True(projection.TryProject(page, default, out var shorter));
+            Assert.Equal("replacement", Assert.Single(shorter).Id);
+            Assert.Equal(3, Counted.Calls);
+        }
+        Assert.Equal(["first", "second"], original.Select(item => item.Id));
     }
 
     [Fact]
@@ -64,10 +97,13 @@ public sealed class PostgresArrayProjectionTests
         overlapping.Add(["independent"]);
         var snapshot = first.Snapshot();
         var scratch = first[0];
+        Array.Fill(first.Modes, PostgresArrayReadMode.Int32);
+        Assert.NotSame(first.Modes, overlapping.Modes);
         Array.Fill(first.ScalarBytes, (byte)42);
         Assert.NotSame(first.ScalarBytes, overlapping.ScalarBytes);
         first.Dispose();
         Assert.All(first.ScalarBytes, value => Assert.Equal(0, value));
+        Assert.All(first.Modes, mode => Assert.Equal(PostgresArrayReadMode.Unknown, mode));
         Assert.Null(scratch[0].Snapshot());
         using (var next = projection.Begin())
         {
@@ -184,6 +220,10 @@ public sealed class PostgresArrayProjectionTests
             var ordinary = reader.ReadAsync(0);
             var first = await ordinary;
             Assert.Equal(expected, first);
+            Assert.Equal(expected, await reader.ReadOnceAsync(0));
+            Assert.Same(first, await ordinary);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await reader.ReadOnceAsync(0, new(true)));
             var buffered = store.Query(query, 2, long.MaxValue).RequireCompiledProjection();
             Assert.Equal(expected, await buffered.ReadAsync(0));
             first[0] = first[1];
@@ -193,6 +233,38 @@ public sealed class PostgresArrayProjectionTests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.OpenReadSessionAsync(new(true)));
             using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
                 await Assert.ThrowsAsync<InvalidOperationException>(() => reader.OpenReadSessionAsync());
+
+            // Ordinary reads release the sole pool slot even after a failed decode.
+            var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!)
+            {
+                MaxPoolSize = 1, MaxAutoPrepare = 8, AutoPrepareMinUsages = 2, Timeout = 3
+            };
+            await using (var pool = NpgsqlDataSource.Create(options.ConnectionString))
+            {
+                var pooled = bindings.Bind(pool, "test").Query(query, 2, 20).RequireCompiledProjection();
+                Assert.Empty(await pooled.ReadAsync(3));
+                Assert.Equal(expected[0], Assert.Single(await pooled.ReadAsync(2)));
+                await using (var connection = await pool.OpenConnectionAsync())
+                {
+                    // Invalidate plans and queue multiple callers behind a different borrower.
+                    connection.UnprepareAll();
+                    var one = pooled.ReadAsync(2);
+                    var empty = pooled.ReadAsync(3);
+                    var single = pooled.ReadOnceAsync(2);
+                    Assert.False(single.IsCompleted);
+                    await connection.CloseAsync();
+                    Assert.Equal(expected[0], Assert.Single(await one));
+                    Assert.Empty(await empty);
+                    Assert.Equal(expected[0], Assert.Single(await single));
+                }
+                await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => pooled.ReadAsync(0));
+                Assert.Equal(expected[0], Assert.Single(await pooled.ReadAsync(2)));
+                await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+                    await pooled.ReadOnceAsync(0));
+                Assert.Equal(expected[0], Assert.Single(await pooled.ReadOnceAsync(2)));
+                pool.Clear();
+                Assert.Empty(await pooled.ReadAsync(3));
+            }
 
             var session = await reader.OpenReadSessionAsync();
             await using (session)
@@ -261,6 +333,18 @@ public sealed class PostgresArrayProjectionTests
             Assert.Equal("é", Assert.Single(await latinStore.Query(query, 2, 11).RequireCompiledProjection().ReadAsync(2)).Identifier);
             await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() =>
                 latinStore.Query(query, 2, 10).RequireCompiledProjection().ReadAsync(2));
+
+            // Force multiple receives in the first row. Later fields and the next row
+            // must still be decoded once and charged to the same page budget.
+            await using var expand = db.CreateCommand($"UPDATE {schema}.entries SET id=repeat('π', 65536) WHERE number=3");
+            await expand.ExecuteNonQueryAsync();
+            const int bytes = 2 * 65536 + 1 + 2 * (sizeof(int) + 5);
+            var wide = new Entry(3, "local", new string('π', 65536));
+            var exact = store.Query(query, 2, bytes).RequireCompiledProjection();
+            Assert.Equal(new[] { wide, expected[1] }, await exact.ReadAsync(0));
+            var shortPage = store.Query(query, 2, bytes - 1).RequireCompiledProjection();
+            await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => shortPage.ReadAsync(0));
+            Assert.Equal(wide, Assert.Single(await shortPage.ReadAsync(2)));
         }
         finally
         {

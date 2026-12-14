@@ -122,18 +122,29 @@ internal sealed class PostgresArrayProjection<TResult>
         }
 
         if (DtoConstructor.Bind(item, bindings) is not { } body) return null;
-        var factory = Expression.Lambda(typeof(Func<,>).MakeGenericType(typeof(PostgresArrayCell[]), item), body, row).Compile();
-        var rows = Expression.Parameter(typeof(Buffer));
-        var call = Expression.Call(typeof(PostgresArrayProjection<TResult>), nameof(CreateArray),
-            [item], rows, Expression.Constant(factory));
-        return new(checks, Expression.Lambda<Func<Buffer, TResult>>(call, rows).Compile());
+        return new(checks, CompileArray(item, row, body));
     }
 
-    static T[] CreateArray<T>(Buffer rows, Func<PostgresArrayCell[], T> create)
+    // Compile one loop per prepared shape. The constructor reads the current row
+    // directly, without a second compiled delegate call for each array element.
+    static Func<Buffer, TResult> CompileArray(Type item, ParameterExpression row, Expression construct)
     {
-        var result = new T[rows.Count];
-        for (var i = 0; i < rows.Count; i++) result[i] = create(rows[i]);
-        return result;
+        var rows = Expression.Parameter(typeof(Buffer), "rows");
+        var result = Expression.Variable(typeof(TResult), "result");
+        var index = Expression.Variable(typeof(int), "index");
+        var done = Expression.Label();
+        var loop = Expression.Loop(Expression.IfThenElse(
+            Expression.LessThan(index, Expression.ArrayLength(result)),
+            Expression.Block(
+                Expression.Assign(row, Expression.Property(rows, "Item", index)),
+                Expression.Assign(Expression.ArrayAccess(result, index), construct),
+                Expression.PostIncrementAssign(index)),
+            Expression.Break(done)), done);
+        var body = Expression.Block([result, index, row],
+            Expression.Assign(result, Expression.NewArrayBounds(item, Expression.Property(rows, nameof(Buffer.Count)))),
+            loop,
+            result);
+        return Expression.Lambda<Func<Buffer, TResult>>(body, rows).Compile();
     }
 
     // A prepared reader retains at most one small, cleared workspace. Overlapping
@@ -152,7 +163,15 @@ internal sealed class PostgresArrayProjection<TResult>
         // Shared by successive fields only while this workspace is exclusively leased.
         internal byte[] ScalarBytes { get; } = new byte[128];
 
-        internal Buffer(PostgresArrayProjection<TResult> owner) => this.owner = owner;
+        // The ordinal metadata is valid for one result only. Reset on release,
+        // including after a cancelled or partially consumed row.
+        internal PostgresArrayReadMode[] Modes { get; }
+
+        internal Buffer(PostgresArrayProjection<TResult> owner)
+        {
+            this.owner = owner;
+            Modes = new PostgresArrayReadMode[owner.checks.Length];
+        }
 
         internal int Count { get; private set; }
         internal PostgresArrayCell[] this[int index] => rows[index];
@@ -187,6 +206,7 @@ internal sealed class PostgresArrayProjection<TResult>
         public void Dispose()
         {
             Array.Clear(ScalarBytes);
+            Array.Clear(Modes);
             // Account for both the reference and the integer in each cell.
             if (2L * rows.Count * owner.checks.Length + rows.Capacity > MaximumRetainedSlots)
             {

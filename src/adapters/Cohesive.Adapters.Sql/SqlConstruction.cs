@@ -1362,8 +1362,9 @@ public sealed partial class SqlSelectQuery
     public SqlSelectQuery FoldResultProjections()
     {
         var result = this;
-        while (result.IsPlainSelect && result.joins.IsEmpty && result.predicates.IsEmpty
-            && result.from is SqlDerivedFromItem { Query: var input } source && input.IsPlainSelect)
+        while (result.joins.IsEmpty && result.predicates.IsEmpty
+            && result.from is SqlDerivedFromItem { Query: var input } source
+            && result.CanComposeWith(input))
         {
             // Never drop or duplicate computed expressions, including parameter slots and presence markers.
             var columns = new Dictionary<SqlIdentifier, SqlExpression>(input.selections.Length);
@@ -1371,6 +1372,20 @@ public sealed partial class SqlSelectQuery
             {
                 if (item.Expression is not SqlExpression.ColumnExpression { SourceAlias: not null }
                     || !columns.TryAdd(item.Alias, item.Expression))
+                    return result;
+            }
+
+            // A terminal projection may repeat the page's order using hidden
+            // aliases. Keep the original page boundary only if every term maps
+            // back to the same qualified key, direction and null placement.
+            if (result.orderings.Length != input.orderings.Length) return result;
+            for (var i = 0; i < result.orderings.Length; i++)
+            {
+                var outer = result.orderings[i];
+                var inner = input.orderings[i];
+                if (outer.Expression is not SqlExpression.ColumnExpression key || key.SourceAlias != source.Alias
+                    || !columns.TryGetValue(key.ColumnName, out var expression) || expression != inner.Expression
+                    || outer.Direction != inner.Direction || outer.NullPlacement != inner.NullPlacement)
                     return result;
             }
 
@@ -1385,13 +1400,25 @@ public sealed partial class SqlSelectQuery
             }
 
             result = new(input.from, projected.MoveToImmutable(), input.joins, input.predicates,
-                [], [], distinct: false, limit: null, offset: null, forUpdate: false);
+                [], input.orderings, distinct: false, result.limit ?? input.limit, result.offset ?? input.offset, forUpdate: false);
         }
         return result;
     }
 
     bool IsPlainSelect => !distinct && !forUpdate && limit is null && offset is null
         && groupings.IsEmpty && orderings.IsEmpty;
+
+    bool CanComposeWith(SqlSelectQuery input)
+    {
+        if (orderings.IsEmpty) return IsPlainSelect && input.IsPlainSelect;
+        if (distinct || forUpdate || !groupings.IsEmpty || input.distinct || input.forUpdate || !input.groupings.IsEmpty)
+            return false;
+        // Collapse a repeated order on either side of one page. A second
+        // limit or offset can change which rows are returned.
+        return limit is not null
+            ? input.limit is null && input.offset is null
+            : offset is null && input.limit is not null;
+    }
 
     internal void RequireScalarSubquery()
     {

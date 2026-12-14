@@ -33,6 +33,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     readonly int[][] presenceOrdinals;
     readonly PostgresNpgsqlCommandExecutor executeCommand;
     readonly bool nativeExecution;
+    NpgsqlCommand? idleArrayCommand;
     readonly PostgresRelationQueryScalarType[] contributorTypes;
     readonly int[] contributorPresence;
     readonly string[] occurrencePrefixes;
@@ -220,8 +221,8 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             artifact.ResultFields.Select(f => f.Field.Path.Segments[0].Segment!).ToArray(), presenceOrdinals, stream);
     }
 
-    // The session consumes each operation once. Ordinary readers convert it to
-    // a reusable Task at the public boundary. Only suspended state is pooled.
+    // Sessions and ReadOnceAsync consume each operation once. ReadAsync converts
+    // it to a reusable Task at the public boundary. Only suspended state is pooled.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<TResult> ReadTypedAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
         PostgresNestedProjection<TResult>? projection, TInput input, NpgsqlTransaction? transaction, CancellationToken token,
@@ -243,8 +244,29 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             using var page = array.Begin();
             if (nativeExecution || transaction is not null || session is not null)
             {
-                await PostgresNpgsqlExecution.ProjectArrayAsync<TResult>(runtime.DataSource, transaction, invocation,
-                    page, token, session, runtime.UsesUtf8 && transaction is null).ConfigureAwait(false);
+                // A data-source command opens on execution and closes with the reader.
+                // Overlapping calls never wait for the spare or share its mutable parameters.
+                var pooled = session is null && transaction is null
+                    ? Interlocked.Exchange(ref idleArrayCommand, null) ?? runtime.DataSource.CreateCommand(commandText)
+                    : null;
+                try
+                {
+                    await PostgresNpgsqlExecution.ProjectArrayAsync<TResult>(runtime.DataSource, transaction, invocation,
+                        page, token, session ?? pooled, runtime.UsesUtf8 && transaction is null).ConfigureAwait(false);
+                }
+                catch
+                {
+                    pooled?.Dispose();
+                    throw;
+                }
+                if (pooled is not null)
+                {
+                    PostgresNpgsqlExecution.ClearInputs(pooled);
+                    // Detach Npgsql's auto-preparation state from the previous connector.
+                    pooled.CommandText = commandText;
+                    if (Interlocked.CompareExchange(ref idleArrayCommand, pooled, null) is not null)
+                        pooled.Dispose();
+                }
             }
             else
             {
