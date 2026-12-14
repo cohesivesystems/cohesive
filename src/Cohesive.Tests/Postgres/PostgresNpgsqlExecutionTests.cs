@@ -91,6 +91,51 @@ public sealed class PostgresNpgsqlExecutionTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ArrayTextPreservesCancellationAndCumulativeLimitsAcrossInlineAndStreamedFields()
+    {
+        var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!)
+        {
+            ReadBufferSize = 4096,
+            MaxPoolSize = 1
+        };
+        await using var db = NpgsqlDataSource.Create(options.ConnectionString);
+        var large = new string('π', 16384) + "😀";
+        var exact = 4 + System.Text.Encoding.UTF8.GetByteCount(large) + 2;
+        await Check(exact);
+        foreach (var limit in new[] { 3, 128, exact - 1 })
+            await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => Check(limit));
+        await Check(exact);
+
+        async Task Check(int limit)
+        {
+            await using var cmd = db.CreateCommand("SELECT '😀'::text, $1::text, 'é'::text, ''::text");
+            cmd.Parameters.AddWithValue(large);
+            await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+            Assert.True(await reader.ReadAsync());
+            var budget = new PostgresNpgsqlResultBudget(limit);
+            var scratch = new byte[sizeof(int)];
+            string[] expected = ["😀", large, "é", ""];
+            for (var i = 0; i < expected.Length; i++)
+            {
+                Assert.False(await reader.IsDBNullAsync(i));
+                if (i == 0)
+                {
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                        await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, 0, Scalar.Text,
+                            budget, new(true), false, scratch));
+                    Assert.Equal(0, budget.ConsumedBytes);
+                }
+                var cell = PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i, Scalar.Text,
+                    budget, default, false, scratch);
+                if (i == 0 && limit >= 4) Assert.True(cell.IsCompletedSuccessfully);
+                Assert.Equal(expected[i], (await cell).Reference);
+            }
+            Assert.Equal(exact, budget.ConsumedBytes);
+            Assert.False(await reader.ReadAsync());
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task PreparedTextCompletesInlineAndReleasesItsReaderWhenTheBudgetRejectsIt()
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);

@@ -976,29 +976,47 @@ internal static class PostgresRelationQueryScalarCatalog
 
     // The ordinal is non-null and positioned. Do not let either integer
     // width cross an object-returning API before the compiled constructor.
-    internal static async ValueTask<PostgresArrayCell> ReadArrayCellAsync(NpgsqlDataReader reader, int ordinal,
+    internal static ValueTask<PostgresArrayCell> ReadArrayCellAsync(NpgsqlDataReader reader, int ordinal,
         PostgresRelationQueryScalarType type, PostgresNpgsqlResultBudget budget, CancellationToken token,
         bool buffered, byte[] integerBytes)
     {
         token.ThrowIfCancellationRequested();
-        switch (type)
+        if (type is PostgresRelationQueryScalarType.Int32 or PostgresRelationQueryScalarType.Int64)
+            return ReadArrayIntegerAsync(reader, ordinal, type, budget, token, buffered, integerBytes);
+
+        if (buffered)
+            return new(PostgresArrayCell.FromObject(ReadBuffered(reader, ordinal, type, budget)));
+
+        // A positioned short string is usually already decoded. Avoid a second
+        // async state machine per cell while keeping all byte admission in the
+        // positioned reader. A pending read must still be awaited exactly once.
+        var read = ReadPositionedAsync(reader, ordinal, type, budget, token);
+        return read.IsCompletedSuccessfully
+            ? new(PostgresArrayCell.FromObject(read.Result))
+            : FinishAsync(read);
+
+        static async ValueTask<PostgresArrayCell> FinishAsync(ValueTask<object> pending) =>
+            PostgresArrayCell.FromObject(await pending.ConfigureAwait(false));
+    }
+
+    static async ValueTask<PostgresArrayCell> ReadArrayIntegerAsync(NpgsqlDataReader reader, int ordinal,
+        PostgresRelationQueryScalarType type, PostgresNpgsqlResultBudget budget, CancellationToken token,
+        bool buffered, byte[] integerBytes)
+    {
+        if (type == PostgresRelationQueryScalarType.Int64)
         {
-            case PostgresRelationQueryScalarType.Int32:
-                budget.Consume(sizeof(int));
-                if (buffered) return PostgresArrayCell.FromInt32(reader.GetInt32(ordinal));
-                // Other physical representations require Npgsql conversion.
-                var number = AcceptsPostgresType(type, reader.GetDataTypeOID(ordinal)) && reader.GetFieldType(ordinal) == typeof(int)
-                    ? await ReadBinaryInt32Async(reader, ordinal, integerBytes, token).ConfigureAwait(false)
-                    : await reader.GetFieldValueAsync<int>(ordinal, token).ConfigureAwait(false);
-                return PostgresArrayCell.FromInt32(number);
-            case PostgresRelationQueryScalarType.Int64:
-                budget.Consume(sizeof(long));
-                return PostgresArrayCell.FromInt64(buffered ? reader.GetInt64(ordinal)
-                    : await reader.GetFieldValueAsync<long>(ordinal, token).ConfigureAwait(false));
-            default:
-                return PostgresArrayCell.FromObject(buffered ? ReadBuffered(reader, ordinal, type, budget)
-                    : await ReadPositionedAsync(reader, ordinal, type, budget, token).ConfigureAwait(false));
+            budget.Consume(sizeof(long));
+            return PostgresArrayCell.FromInt64(buffered ? reader.GetInt64(ordinal)
+                : await reader.GetFieldValueAsync<long>(ordinal, token).ConfigureAwait(false));
         }
+
+        budget.Consume(sizeof(int));
+        if (buffered) return PostgresArrayCell.FromInt32(reader.GetInt32(ordinal));
+        // Other physical representations require Npgsql conversion.
+        var number = AcceptsPostgresType(type, reader.GetDataTypeOID(ordinal)) && reader.GetFieldType(ordinal) == typeof(int)
+            ? await ReadBinaryInt32Async(reader, ordinal, integerBytes, token).ConfigureAwait(false)
+            : await reader.GetFieldValueAsync<int>(ordinal, token).ConfigureAwait(false);
+        return PostgresArrayCell.FromInt32(number);
     }
 
     // The caller must first await IsDBNullAsync on this ordinal. That advances

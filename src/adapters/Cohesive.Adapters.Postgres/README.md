@@ -202,6 +202,12 @@ slots for a reference and a signed number. Concurrent reads use independent
 storage. Larger pages still follow the declared query limits and discard
 their workspace after use.
 
+For direct arrays, a positioned scalar that completes inline (typically a
+short text field) goes straight into its cell. The same positioned reader
+checks the decoded UTF-8 size against the cumulative budget. Text spanning
+provider buffers still uses the bounded asynchronous reader. The optimization
+does not switch finite limits to whole-row buffering.
+
 The sequential decoder charges the budget before asynchronously reading a
 binary PostgreSQL `integer`. Other physical types keep Npgsql's conversion
 path. Direct arrays retain 32-bit and 64-bit integers in typed cells through
