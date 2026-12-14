@@ -307,6 +307,117 @@ def check_entities(directory):
     print("8 Lean release decisions, typed contracts, references and partition isolation passed")
 
 
+def check_application(directory):
+    entry = EXAMPLES / "Store.lean"
+    artifact = directory / "store.cohesive"
+    run(CLI, "build", "--browser", entry, artifact)
+    doc = json.loads(artifact.read_bytes())
+    model, revision = doc["model"], doc["sha256"]
+    run(CLI, "build", entry, artifact)
+    assert json.loads(artifact.read_bytes())["sha256"] == revision
+    fixtures = [json.loads(line) for line in run("lake", "env", "lean", "--run",
+                                                entry, "fixtures").stdout.splitlines()]
+    assert [f["outcome"] for f in fixtures] == ["Submitted", "Released"]
+    assert all(f["inventory"]["available"] == 3 for f in fixtures)
+
+    keys = {"order": "1", "sku": "sku1"}
+    lines = [{"method": "create", "revision": "stale"}, {"method": "create"},
+             {"method": "inventory/release", "id": "sku1"}, {"method": "order", "id": "1"}]
+    for _ in fixtures:
+        lines.extend([{"method": "fulfill", "body": keys}, {"method": "stock", "id": "sku1"}])
+    lines.append({"method": "create", "body": None})
+    requests = "bad json\n" + "".join(json.dumps(msg) + "\n" for msg in lines)
+    result = subprocess.run([RUNTIME, "stdio", artifact], input=requests, capture_output=True,
+                            text=True, timeout=10, check=True, env=dict(os.environ, PATH=""))
+    replies = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [r["status"] for r in replies] == [400, 412, 201, 404, 200, 200, 200, 200, 200, 400]
+    assert all(r["revision"] == revision for r in replies)
+    assert replies[2]["body"] == {"id": "1"} and replies[4]["body"]["status"] == "Draft"
+
+    def call(path, method="GET", body=None, pin=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, path, None if body is None else json.dumps(body),
+                         {"x-cohesive-revision": pin or revision})
+            r = conn.getresponse()
+            return r.status, json.loads(r.read()), r.getheader("x-cohesive-revision")
+        finally:
+            conn.close()
+
+    with serve(directory, RUNTIME, "run", artifact) as (_, _, port):
+        assert call("/orders", "POST") == (201, replies[2]["body"], revision)
+        assert call("/orders/1") == (200, replies[4]["body"], revision)
+        assert call("/orders/1", "POST")[0] == 405
+        assert call("/inventory/sku1/release", "POST")[0] == 404
+        assert call("/inventory/sku1/reserve", "POST", {"quantity": 0})[0] == 422
+        assert call("/check", "POST", {"sku": "sku1"})[1] == {"outcome": "Present"}
+        assert call("/check", "POST", {"sku": "missing"})[1] == {"outcome": "Unknown"}
+        assert call("/fulfill", "POST", keys, "stale")[0] == 412
+        for bad in [{"sku": "sku1"}, keys | {"order": ""}, keys | {"tenant": "other"}]:
+            assert call("/fulfill", "POST", bad)[0] == 400
+        assert call("/fulfill", "POST", keys | {"order": "missing"})[1]["outcome"] == "UnknownOrder"
+        assert call("/inventory/sku1")[1]["available"] == 5
+        for i, expected in enumerate(fixtures):
+            actual = call("/fulfill", "POST", keys)
+            assert actual == (200, replies[5 + i*2]["body"], revision)
+            assert actual[1]["outcome"] == expected["outcome"]
+            stock = call("/inventory/sku1")
+            assert stock == (200, replies[6 + i*2]["body"], revision)
+            assert stock[1] == expected["inventory"]
+        assert call("/orders/1/submit", "POST")[:2] == (409, {"applied": False, "outcome": "OrderNotDraft"})
+        assert call("/orders/1")[1]["status"] == "Submitted"
+        assert call("/inventory/sku1/reserve", "POST", {"quantity": 3})[0] == 200
+        assert call("/fulfill", "POST", keys)[1]["outcome"] == "Unavailable"
+        assert call("/inventory/sku1")[1]["available"] == 0
+
+    # Mutate only compiler fixtures, with a new digest to reach link checks.
+    invalid = directory / "invalid.cohesive"
+    endpoints, entities = model["endpoints"], model["entities"]
+    _, _, target = endpoints[2]["http"]
+    for edit, message in [
+        ({"entities": entities * 2}, "duplicate entity"),
+        ({"entities": entities[:1]}, "unresolved target"),
+        ({"endpoints": endpoints + [endpoints[-1]]}, "duplicate JSON Lines"),
+        ({"endpoints": endpoints + [{"http": ["other", "/orders/one/submit", model["workflows"][0][0]]}]},
+         "ambiguous route"),
+        ({"endpoints": [{"jsonLines": ["old", target | {"revision": 999}]}]}, "unresolved target"),
+        ({"workflows": [[{"id": "bad", "revision": 1}, {"exists": [target, "id", {"done":"a"}, {"done":"b"}]}]]},
+         "invalid existence step"),
+        ({"workflows": [[{"id": "bad", "revision": 1}, {"invoke": [endpoints[4]["http"][2], "id",
+                        {"quantity": 0}, {"done":"a"}, {"done":"b"}]}]]}, "inventory/reserve"),
+    ]:
+        write_model(invalid, model | edit)
+        run(RUNTIME, "run", invalid, error=message)
+
+    temp = directory / "Store.lean"
+    source = inline_shared(entry)
+    temp.write_text(source.replace('stockSummary.target', '⟨stockSummary.id, 9⟩'))
+    run(CLI, "verify", temp, error="stale target")
+    temp.write_text(source.replace('"/check"', '"/orders/one/submit"'))
+    run(CLI, "verify", temp, error="ambiguous route")
+    temp.write_text(source.replace('.call reserve "sku" (2, ())', '.call reserve "sku" (0, ())'))
+    run(CLI, "verify", temp, error="invalid workflow command")
+    temp.write_text(source)
+    with serve(directory, CLI, "dev", temp) as (proc, log, port):
+        revision = post(port, "", b"", "/orders")[2]
+        assert call("/fulfill", "POST", keys)[1]["outcome"] == "Submitted"
+        start = len(log.read_text())
+        temp.write_text(source.replace('"/inventory/{id}"', '"/stock/{id}"'))
+        wait_for(proc, log, "published", start)
+        status, _, current = call("/stock/sku1")
+        assert status == 412
+        revision = current
+        assert call("/stock/sku1")[1]["available"] == 3
+        assert call("/orders/1")[1]["status"] == "Submitted"
+        start = len(log.read_text())
+        temp.write_text(source.replace('invariant := .lit true',
+                        'invariant := transitionExpr% entity.status == .draft')
+                       .replace('set status := .submitted;', 'set status := .draft;'))
+        wait_for(proc, log, "retained entity", start)
+        assert call("/stock/sku1") == (200, {"sku":"sku1","available":3}, revision)
+    print("Lean workflow, HTTP, JSON Lines, cross-root compensation and publication passed")
+
+
 def check_order_service(directory):
     entry = EXAMPLES / "OrderService.lean"
     artifact = directory / "orderservice.cohesive"
@@ -751,5 +862,6 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
     check_entities(directory)
     check_inventory(directory)
     check_order_service(directory)
+    check_application(directory)
     check_live(directory, entry, artifact)
     print("portable application checks passed")

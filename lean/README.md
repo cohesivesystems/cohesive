@@ -31,6 +31,57 @@ open Cohesive.Examples
 #print axioms incompatible_winners
 ```
 
+## Compose an application
+
+[Store](Examples/Store.lean) declares a single `Application` over two
+[entity modules](Cohesive/Portable/Application.lean). The application owns
+the fixed partition, repository requirement, workflows and endpoint list.
+Each module owns one entity declaration, optional initializers, point reads,
+seeds, references and the invariant common to all its transitions. Each
+`Operation` chooses a command schema, action, input rules and outcome policy.
+Only an explicit `Endpoint` makes a definition public.
+
+For example, after `lake build Examples.Store`, try this alternate binding.
+It exposes just the summary through two adapters. The other definitions
+remain internal and still undergo verification.
+
+```lean
+import Examples.Store
+open Cohesive.Portable
+
+def reporting : Application := {
+  store with
+  id := "example/reporting"
+  endpoints := [
+    .http "summary" "/summary/{id}" orderSummary.target,
+    .jsonLines "lookup" orderSummary.target
+  ]
+}
+
+#eval (fulfillTwo.run (m := Id) fun _ _ _ => true)
+```
+
+The last line supplies a test interpreter that always takes the success
+edge. The full fixture runs the actual Lean decisions. `Workflow.call`
+accepts a typed constant command. Its key argument names a workflow input
+slot. `existsRow` tests a point query at the current step. A missing command
+target or failed guard takes the rejection edge. A physical failure stops
+the run. Previous commits remain visible, including to concurrent requests.
+
+The [linker](Cohesive/Portable/Link.lean) checks a single namespace of exact
+operation IDs and revisions across all modules. It checks both branches of
+each finite workflow, then calls the existing verification pipeline for
+each transition. The Rust loader checks references and projections again.
+These checks establish individual transition safety. Workflow liveness,
+compensation correctness and isolation across multiple commits require
+separate evidence.
+
+**Migration.** The previous `Application s c e o` is now
+`SingleOperation s c e o`. Its exporter and artifact format are unchanged.
+Use `app.exportVerified` for the new catalog. See the
+[protocol walkthrough](Examples/README.md#run-one-catalog-through-two-protocols)
+and [current limits](../rust/README.md#linked-applications).
+
 ## Entity schemas and references
 
 [Fulfillment](Examples/Fulfillment.lean) declares the three entities used
@@ -130,7 +181,7 @@ shape for ordered emissions and a closed result enum. Each occurrence of
 `ReleaseReason` enum types the input and the emitted reason.
 
 ```lean
-def markReleased : Application Reservation.schema MarkReleased
+def markReleased : SingleOperation Reservation.schema MarkReleased
     (object ReservationReleased) (enumeration ReleaseResult) where
   entity := .declared Reservation [reservationOrder, reservationItem]
   operation := "MarkReleased"
@@ -156,7 +207,7 @@ generator checks the range before exposing the integer as a JavaScript number.
 Write event fields and response cases in declaration order. Lean checks names,
 types and completeness, even for enum members the current body never returns.
 The portable target accepts flat scalar event fields and literal enum returns
-and rejections. The two-argument `Application` keeps legacy text outputs.
+and rejections. The two-argument `SingleOperation` keeps legacy text outputs.
 [HTTP and browser examples](../rust/README.md#partitioned-entities) show
 how the same decisions use enum wire tokens. Run
 `lake env lean --run Examples/Fulfillment.lean fixtures` to inspect them.
@@ -222,7 +273,7 @@ The exporter rejects conflicting definitions for an ID within one artifact.
 A `Schema` pairs an ordered shape with typed paths to its refinements.
 Use `Record SetLimits.shape` for a raw record. A raw record can represent
 an invalid input for diagnosis or testing. Pass the full schema to
-`Application` and `InputContract` to retain its rules. A plain `shape`
+`SingleOperation` and `InputContract` to retain its rules. A plain `shape`
 is accepted as a schema with no refinements. The current authoring surface
 supports named constraints on top-level scalar fields.
 

@@ -4,9 +4,9 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Query {
-    id: String,
-    revision: u64,
+pub(super) struct Query {
+    pub(super) id: String,
+    pub(super) revision: u64,
     target: String,
     target_revision: u64,
     columns: Vec<(String, String)>,
@@ -40,7 +40,26 @@ impl Get {
         state: &Shape,
         enums: &Catalog,
     ) -> Check<Prepared> {
-        let q = self.query;
+        if !valid_id(&self.partition) {
+            return Err(format!("{}: invalid GET partition", self.query.id));
+        }
+        validate_path("GET", &self.path, false)?;
+        self.query
+            .prepare(root, domain, state, enums, self.partition, self.path)
+    }
+}
+
+impl Query {
+    pub(super) fn prepare(
+        self,
+        root: &str,
+        domain: Option<&entities::Prepared>,
+        state: &Shape,
+        enums: &Catalog,
+        partition: String,
+        path: String,
+    ) -> Check<Prepared> {
+        let q = self;
         if q.id.is_empty() || !(1..=(1 << 53) - 1).contains(&q.revision) || q.columns.is_empty() {
             return Err("point read requires an identity, revision and columns".into());
         }
@@ -50,10 +69,6 @@ impl Get {
                 q.id, q.target, q.target_revision
             ));
         }
-        if !valid_id(&self.partition) {
-            return Err(format!("{}: invalid GET partition", q.id));
-        }
-        validate_path("GET", &self.path, false)?;
         let mut result = Shape(Vec::with_capacity(q.columns.len()));
         let mut slots = Vec::with_capacity(q.columns.len());
         for (name, source) in q.columns {
@@ -65,8 +80,8 @@ impl Get {
         }
         result.validate(enums, false)?;
         Ok(Prepared {
-            partition: self.partition,
-            path: self.path,
+            partition,
+            path,
             result,
             #[cfg(feature = "host")]
             slots,

@@ -28,7 +28,7 @@ def limits : InputContract SetLimits where
       .predicate (path% high) (transitionExpr% cmd.low <= cmd.high)⟩,
     ⟨"notify.count", "Supply 1 to 3 recipients.", .count (path% notify) 1 3⟩]
 
-def stock : Application Stock SetLimits where
+def stock : SingleOperation Stock SetLimits where
   entity := "Stock"
   operation := "SetLimits"
   source := location%

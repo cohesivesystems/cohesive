@@ -220,3 +220,27 @@ export function bind<State, Command, Outcome extends string,
   const actions = binding.createPath === undefined ? { invoke } : { create, invoke: submit };
   return Object.freeze({ ...base, ...actions as Actions });
 }
+
+/** Execute one generated HTTP projection. A workflow outcome or a rejected
+ * decision is data. Missing rows and transport failures throw. */
+export async function callEndpoint<Result>(
+  origin: string, revision: string, method: "GET" | "POST", route: string, chars: string,
+  id: string | undefined, input: unknown, signal?: AbortSignal,
+): Promise<Result> {
+  if (id !== undefined && !valid(id, chars)) throw new Error("Invalid entity ID");
+  const path = id === undefined ? route : route.replace("{id}", id);
+  const response = await fetch(new URL(origin).origin + path, {
+    method, signal, redirect: "error", cache: "no-store",
+    headers: {
+      "x-cohesive-revision": revision,
+      ...(input === undefined ? {} : { "content-type": "application/json" }),
+    },
+    body: JSON.stringify(input, exact),
+  });
+  const result = await pinned(response, revision);
+  if (!response.ok) {
+    if (result.errors) throw new ValidationError(result);
+    if (result.applied !== false) throw new Error(result.error ?? `HTTP ${response.status}`);
+  }
+  return result;
+}

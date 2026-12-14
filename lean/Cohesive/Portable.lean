@@ -1,17 +1,18 @@
 import Cohesive.Syntax.Entity
 import Cohesive.Syntax.Shape
 import Cohesive.Syntax.Transition
-import Cohesive.Portable.Export
+import Cohesive.Portable.Link
 
 /-!
 # Authoring an application for the portable runtime
 
 Import this module for entity schemas, transition syntax, HTTP bindings and verified export.
-Start with `Application`. Its state and command schemas determine which paths resolve in
+Use `Application` for a linked catalog or `SingleOperation` for one standalone transition.
+State and command schemas determine which paths resolve in
 guards, assignments and events. Evaluate the transition in Lean with `Transition.decide`,
 or call `fixture` to produce expected decisions for another interpreter.
 
-Use `exportVerified` as the final action of the entry point. The compiler driver expects
+Use `Application.exportVerified` or the standalone `exportVerified` as the final action of the entry point. The compiler driver expects
 one compact model on stdout. Keep traces and examples behind a separate entry mode.
 -/
 

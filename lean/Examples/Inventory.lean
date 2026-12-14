@@ -36,7 +36,7 @@ def inventoryRead : Get InventoryItem where
   partition := "west"
   path := "/inventory/{id}"
 
-def inventory : Application InventoryItem.schema AdjustStock
+def inventory : SingleOperation InventoryItem.schema AdjustStock
     (object StockChanged) (enumeration StockOutcome) where
   entity := .declared InventoryItem
   operation := "AdjustStock"

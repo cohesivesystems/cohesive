@@ -39,7 +39,7 @@ def ReleaseResult := enum "reservation/result" 1 {
 }
 
 -- This operation only records the release marker on one reservation.
-def markReleased : Application Reservation.schema MarkReleased
+def markReleased : SingleOperation Reservation.schema MarkReleased
     (object ReservationReleased) (enumeration ReleaseResult) where
   entity := .declared Reservation [reservationOrder, reservationItem]
   operation := "MarkReleased"

@@ -1,3 +1,4 @@
+import { app as store } from "./store.js";
 import { app as service } from "./orderservice.js";
 import { app as inventory } from "./inventory.js";
 import { app as reservations } from "./fulfillment.js";
@@ -81,6 +82,15 @@ async function run() {
   check(await inventory.read(location.origin, "unknown") === undefined, "missing read");
   await rejects(() => inventory.read(location.origin, "a/b"), /Invalid entity ID/);
   check(await service.invoke(location.origin, "missing") === undefined, "missing order");
+  const { id: orderId } = await store.createOrder(location.origin);
+  const args = {order: orderId, sku: "sku1"};
+  check((await store.order(location.origin, orderId)).status === "Draft", "linked read");
+  check((await store.fulfill(location.origin, args)).outcome === "Submitted", "workflow");
+  check((await store.fulfill(location.origin, args)).outcome === "Released", "compensation");
+  check((await store.inventory(location.origin, args.sku)).available === 3, "shared row");
+  check(!(await store.submit(location.origin, orderId)).applied, "linked rejection");
+  await rejects(() => store.reserve(location.origin, args.sku, {quantity:0}), /quantity/);
+  await rejects(() => store.order(location.origin, "../bad"), /Invalid entity ID/);
   const { id } = await service.create(location.origin);
   const orderRuntime = await service.load(wasm, await bytes("orderservice.cohesive"));
   const submissions = await (await fetch("orderservice.json")).json();

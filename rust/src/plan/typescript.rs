@@ -75,18 +75,7 @@ fn check_events(body: &Body<usize>) -> Check<()> {
 }
 
 impl Plan {
-    /// Generate an ES module in TypeScript for this exact revision.
-    ///
-    /// The module imports `./runtime.js` and exports the typed `app` binding.
-    /// HTTP calls need no Wasm instance. Local validation and preview use
-    /// `app.load` with the corresponding artifact and Wasm bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns a diagnostic when the projection cannot establish exact JavaScript
-    /// integers. This includes unbounded command fields and arithmetic event values
-    /// without range evidence. Native admission alone permits a wider domain.
-    pub fn typescript(&self) -> Check<String> {
+    fn browser_types(&self) -> Check<String> {
         // Emit number literals only if TypeScript tooling can read them exactly.
         let mut refined_values = String::new();
         for spec in &self.refinements.schemas {
@@ -123,50 +112,27 @@ impl Plan {
         )?;
         check_numbers(&self.command, &self.refinements.command, None, "command")?;
         check_events(&self.body)?;
+        Ok(refined_values)
+    }
+
+    /// Generate an ES module in TypeScript for this exact revision.
+    ///
+    /// The module imports `./runtime.js` and exports the typed `app` binding.
+    /// HTTP calls need no Wasm instance. Local validation and preview use
+    /// `app.load` with the corresponding artifact and Wasm bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic when the projection cannot establish exact JavaScript
+    /// integers. This includes unbounded command fields and arithmetic event values
+    /// without range evidence. Native admission alone permits a wider domain.
+    pub fn typescript(&self) -> Check<String> {
+        let refined_values = self.browser_types()?;
         let refinements = serde_json::to_string(&self.refinements).unwrap();
-        let quote = |s: &str| serde_json::to_string(s).unwrap();
-        fn shape(
-            s: &Shape,
-            input: Option<&validation::Prepared>,
-            refs: &[(String, String)],
-        ) -> String {
-            s.0.iter()
-                .enumerate()
-                .map(|(i, (name, k))| {
-                    let ty = if let Some((_, id)) = refs.iter().find(|(field, _)| field == name) {
-                        format!("RefinedValues[{}]", serde_json::to_string(id).unwrap())
-                    } else {
-                        match k {
-                            Kind::Flag => "boolean".to_owned(),
-                            Kind::Integer => "number".to_owned(),
-                            Kind::Text => "string".to_owned(),
-                            Kind::Enum(id) => {
-                                format!("EnumValues[{}]", serde_json::to_string(id).unwrap())
-                            }
-                            Kind::Collection(item) => {
-                                format!("ReadonlyArray<{{ {} }}>", shape(item, None, &[]))
-                            }
-                        }
-                    };
-                    let defaults = input.map(|v| &v.defaults[i]);
-                    let optional = if defaults.is_some_and(|d| d.missing.is_some()) {
-                        "?"
-                    } else {
-                        ""
-                    };
-                    let nullable = if defaults.is_some_and(|d| d.null.is_some()) {
-                        " | null"
-                    } else {
-                        ""
-                    };
-                    format!(
-                        "readonly {}{optional}: {ty}{nullable}",
-                        serde_json::to_string(name).unwrap()
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ")
-        }
+
+        let shape = |s: &Shape, input: Option<&validation::Prepared>, refs: &[(String, String)]| {
+            fields(s, input, refs, None)
+        };
         let enum_values = self
             .enums
             .values()
@@ -271,5 +237,139 @@ export type Outcome = {outcomes};
             quote(&self.route),
             quote(&self.revision)
         ))
+    }
+}
+
+fn quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap()
+}
+
+fn fields(
+    s: &Shape,
+    input: Option<&validation::Prepared>,
+    refs: &[(String, String)],
+    inline: Option<&super::Catalog>,
+) -> String {
+    s.0.iter()
+        .enumerate()
+        .map(|(i, (name, k))| {
+            let ty = if let Some((_, id)) = refs.iter().find(|(field, _)| field == name) {
+                format!("RefinedValues[{}]", serde_json::to_string(id).unwrap())
+            } else {
+                match k {
+                    Kind::Flag => "boolean".to_owned(),
+                    Kind::Integer => "number".to_owned(),
+                    Kind::Text => "string".to_owned(),
+                    Kind::Enum(id) if inline.is_some() => inline.unwrap()[id]
+                        .cases
+                        .iter()
+                        .map(|(_, wire)| quote(wire))
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                    Kind::Enum(id) => {
+                        format!("EnumValues[{}]", serde_json::to_string(id).unwrap())
+                    }
+                    Kind::Collection(item) => {
+                        format!("ReadonlyArray<{{ {} }}>", fields(item, None, &[], inline))
+                    }
+                }
+            };
+            let defaults = input.map(|v| &v.defaults[i]);
+            let optional = if defaults.is_some_and(|d| d.missing.is_some()) {
+                "?"
+            } else {
+                ""
+            };
+            let nullable = if defaults.is_some_and(|d| d.null.is_some()) {
+                " | null"
+            } else {
+                ""
+            };
+            format!(
+                "readonly {}{optional}: {ty}{nullable}",
+                serde_json::to_string(name).unwrap()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[cfg(feature = "host")]
+impl super::application::Application {
+    pub(crate) fn typescript(&self) -> Check<String> {
+        use super::application::{Action, Flow};
+        use std::collections::BTreeSet;
+        fn results(f: &Flow<usize, super::Row>, values: &mut BTreeSet<String>) {
+            match f {
+                Flow::Done(token) => {
+                    values.insert(quote(token));
+                }
+                Flow::Exists(_, _, yes, no) | Flow::Invoke(_, _, _, yes, no) => {
+                    results(yes, values);
+                    results(no, values);
+                }
+            }
+        }
+        if self.routes.is_empty() {
+            return Err("no HTTP endpoints".into());
+        }
+        let mut out = format!(
+            "// Generated HTTP bindings. This catalog runs on the host.\nimport {{ callEndpoint }} from \"./runtime.js\";\nexport const revision = {};\nconst idChars = {};\nexport const app = Object.freeze({{\n",
+            quote(&self.revision),
+            quote(super::ID_CHARS)
+        );
+        for route in &self.routes {
+            let op = &self.ops[route.operation];
+            let mut args = String::new();
+            let mut id = "undefined";
+            let mut body = "undefined";
+            let ty = match &op.action {
+                Action::Command(p) => {
+                    p.browser_types()?;
+                    id = "id";
+                    args.push_str(", id: string");
+                    if !p.command.0.is_empty() {
+                        args.push_str(&format!(
+                            ", input: {{ {} }}",
+                            fields(&p.command, p.validation.as_ref(), &[], Some(&p.enums))
+                        ));
+                        body = "input";
+                    }
+                    let tokens = p
+                        .responses
+                        .values()
+                        .map(|r| quote(&r.wire))
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    format!("{{ readonly applied: boolean; readonly outcome: {tokens} }}")
+                }
+                Action::Query(q) => {
+                    let p = self.root(op.root);
+                    p.browser_types()?;
+                    args.push_str(", id: string");
+                    id = "id";
+                    format!("{{ {} }}", fields(&q.result, None, &[], Some(&p.enums)))
+                }
+                Action::Create(_) => "{ readonly id: string }".into(),
+                Action::Workflow(keys, f) => {
+                    let params = keys
+                        .iter()
+                        .map(|k| format!("readonly {}: string", quote(k)))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    args.push_str(&format!(", input: {{ {params} }}"));
+                    body = "input";
+                    let mut tokens = BTreeSet::new();
+                    results(f, &mut tokens);
+                    format!(
+                        "{{ readonly outcome: {} }}",
+                        tokens.into_iter().collect::<Vec<_>>().join(" | ")
+                    )
+                }
+            };
+            out.push_str(&format!("  [{}]: (origin: string{args}, signal?: AbortSignal) => callEndpoint<{ty}>(origin, revision, {}, {}, idChars, {id}, {body}, signal),\n",
+                quote(&route.name),quote(if route.get {"GET"} else {"POST"}),quote(&route.path)));
+        }
+        Ok(out + "});\n")
     }
 }
