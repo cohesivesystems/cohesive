@@ -72,6 +72,34 @@ See the [partitioned HTTP example](../rust/README.md#partitioned-entities).
 Run `lake build Examples.Fulfillment` followed by
 `lake env lean Tests/Entities.lean` for the positive and negative type checks.
 
+## Read a projected row
+
+[Inventory](Examples/Inventory.lean) stores `sku`, `partition` and `available`.
+Its [point query](Cohesive/Portable/IR.lean) selects just `sku` and `available`.
+The result shape names the visible fields. Each source path must have the type
+of its corresponding result field. A projection can rename a field without
+changing the underlying entity.
+
+Run `lake build Examples.Inventory` from `lean/`, then try this in a Lean file.
+
+```lean
+import Examples.Inventory
+
+#eval inventoryRead.eval inventory.seeds "sku1"
+#eval inventoryRead.eval inventory.seeds "missing"
+```
+
+The first evaluation returns `some ("sku1", 5, ())` and the second returns
+`none`. Both use the `west` partition from the [GET binding](Cohesive/Portable/Application.lean).
+The east row has the same local ID. To change the read scope, edit the binding.
+To change what a caller can see, edit the query's result shape and projection together.
+
+The [Rust endpoint](../rust/README.md#checked-stock-adjustments) evaluates the
+projection on current state. A read of five units followed by a request for two
+can still fail if another caller reserves stock in between. Keep the stock check
+in the transition. The reference trace recomputes the projection after each
+decision, including rejected commands and changes to the other partition.
+
 ## Typed events and closed outcomes
 
 [Fulfillment](Examples/Fulfillment.lean) uses a command shape, one record
@@ -93,12 +121,15 @@ def markReleased : Application Reservation.schema MarkReleased
            reason := cmd.reason };
     return .marked
   }
-  invariant := transitionExpr% 1 <= entity.quantity
+  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= expr(.lit Int32.maxValue.toInt)
   post := ⟨"/partitions/{partition}/reservations/{id}/mark-released",
     respond { marked => 200, alreadyMarked => 409 }⟩
   repository := .atomicEntity
   seeds := [sample "west", sample "east"]
 ```
+
+The invariant bounds the quantity copied into the release event. The browser
+generator checks the range before exposing the integer as a JavaScript number.
 
 Write event fields and response cases in declaration order. Lean checks names,
 types and completeness, even for enum members the current body never returns.

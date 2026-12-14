@@ -90,6 +90,7 @@ impl Value {
 }
 
 pub(crate) type Object = serde_json::Map<String, serde_json::Value>;
+/// Positional values owned by one shape. Never carry slot numbers across revisions.
 pub(crate) type Row = Vec<Value>;
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -114,6 +115,8 @@ impl Shape {
         }
         Ok(())
     }
+    /// Resolve one direct name during plan preparation. Execution uses the
+    /// returned index only with rows decoded against this same shape.
     pub(super) fn resolve(&self, name: &str) -> Check<(usize, Kind)> {
         self.0
             .iter()

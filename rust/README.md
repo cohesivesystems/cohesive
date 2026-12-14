@@ -11,10 +11,34 @@ Azure or application-specific Rust code.
 | --- | --- |
 | [plan](src/plan/mod.rs) | Decode the envelope, check its digest and prepare one immutable revision |
 | [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
+| [entities](src/plan/entities.rs) and [reads](src/plan/reads.rs) | Resolve partitioned identities, link references and prepare the projected GET result |
 | [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
 | [host](src/host/mod.rs) and [HTTP](src/host/http.rs) | Publish revisions, own in-memory rows and commit under a per-key lock |
 | [TypeScript](src/plan/typescript.rs) and [Wasm](src/wasm.rs) | Generate bindings and run the shared interpreter locally |
 | [cohesive](src/bin/cohesive.rs) and [cohesive-runtime](src/bin/cohesive-runtime.rs) | Build and watch sources, or run an existing artifact |
+
+## Trace a stock adjustment
+
+Follow [Inventory.lean](../lean/Examples/Inventory.lean) from a command to
+its visible result. A request to reserve two units can fail at different stages.
+
+| Stage | Contract | Example |
+| --- | --- | --- |
+| [Lean export](../lean/Cohesive/Portable/Export.lean) | Check seeds, arithmetic and invariant preservation before emitting the model. | Removing the stock guard allows a negative balance and blocks export. |
+| [Plan admission](src/plan/mod.rs) | Verify the bytes and resolve the exact definitions before serving requests. | A query naming a different root revision fails to load. |
+| [Command validation](src/plan/validation.rs) | Apply defaults and refinements before acquiring a row lock. | A quantity of 2,147,483,648 is outside the command's signed 32-bit range. HTTP 422 carries field diagnostics. |
+| [Domain decision](src/plan/transitions.rs) | Evaluate ordered guards on one snapshot. | Zero is a valid integer but yields `InvalidQuantity`. HTTP 422 carries a decision with `applied: false`. |
+| [Commit](src/host/http.rs) | Only the native host replaces the row. | Reserving two of five leaves three. A Wasm preview computes the same candidate without changing storage. |
+| [Point read](src/plan/reads.rs) | Select the declared fields from the current row. | With no intervening writes, `GET /inventory/sku1` returns three available units in the fixed west partition. |
+
+In the generated client, catch `ValidationError` for field diagnostics and
+inspect `applied` and `outcome` for domain decisions. HTTP status alone
+cannot distinguish the two 422 responses. A transport failure can leave
+the commit outcome unknown.
+
+For API documentation, run `cargo doc --locked --no-deps --lib` from
+`rust/` and open `target/doc/cohesive_host/index.html`. Add
+`--document-private-items` to inspect the interpreter and adapter internals.
 
 ## Run the sample
 
@@ -159,6 +183,25 @@ Start `cohesive dev Examples/Inventory.lean` and send the
 [reserve and release requests](../lean/Examples/README.md#reserve-and-compensate).
 The inventory host exposes one POST at `/partitions/{partition}/inventory/{id}/adjust`.
 The `change` field selects the branch on a single locked row.
+
+`GET /inventory/sku1` reads the same row in the fixed `west` partition.
+Expect `{"sku":"sku1","available":5}` initially and three after reserving two.
+A missing valid ID returns 404. Query parameters cannot choose the partition.
+GET and POST may share a URL. The method selects the handler. Per-key
+reader-writer locks keep snapshots stable during serialization and allow
+concurrent readers. Writers wait for those readers. The read is advisory. The reserve guard always checks current stock again.
+This example exposes adjustment across partitions for testing. It has no IAM.
+
+[PointRead](../lean/Cohesive/Portable/IR.lean) associates a result shape with
+typed source paths. The optional `pointRead` section of an entity artifact
+binds that query to a GET path and partition. The [planner](src/plan/reads.rs)
+checks the exact root revision and resolves the selected columns to slots.
+Older strict decoders reject the extra section. Artifacts without a read keep
+their original encoding. The current codec is handwritten pending #714.
+
+For applications with a read, the generated TypeScript client exposes
+`app.read(origin, id, signal?)`. It returns the projected row or `undefined` for
+a missing entity. A stale revision throws. No Wasm initialization is required.
 
 | Condition | HTTP | Result |
 | --- | --- | --- |
@@ -308,7 +351,7 @@ const committed = await app.invoke(location.origin, "ready", command);
 ```
 
 The static preview only runs locally. To use `invoke` in a browser, route the
-declared POST path to the native host on the same origin and forward the
+declared POST and optional GET paths to the native host on the same origin and forward the
 `x-cohesive-revision` header both ways. The host checks a supplied revision
 under its publication lease before evaluation and returns 412 on mismatch.
 The revision identifies rules. Row versions are separate. The server always reads
@@ -353,7 +396,7 @@ the preview page and proxies real commands to the native host.
   and transition bodies. Only the entry's final compact JSON goes to stdout.
   A source location identifies the application declaration. Entity and operation
   names identify the contract. Ordered record schemas define field bindings.
-* v1 uses UTF-8 Lean `Json.compress` with sorted object keys, ordered arrays and
+* The artifact envelope across versions uses UTF-8 Lean `Json.compress` with sorted object keys, ordered arrays and
   no outer whitespace. SHA-256 covers the exact model bytes including the source
   location, seeds, HTTP policy, version and verification result. The CLI wraps
   those bytes as `{"sha256":"…","model":{…}}`. A change to any covered byte

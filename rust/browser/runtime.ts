@@ -73,6 +73,20 @@ function exact(_key: string, value: unknown): unknown {
   return value;
 }
 
+/** Read a current projection in the server-bound partition without loading Wasm. */
+function bindRead<Result>(revision: string, path: string, chars: string) {
+  return async (origin: string, id: string, signal?: AbortSignal): Promise<Result | undefined> => {
+    if (!valid(id, chars)) throw new Error("Invalid entity ID");
+    const response = await fetch(new URL(origin).origin + path.replace("{id}", id), {
+      signal, redirect: "error", cache: "no-store", headers: { "x-cohesive-revision": revision },
+    });
+    const result = await pinned(response, revision);
+    if (response.status === 404 && result.error === "unknown entity") return undefined;
+    if (!response.ok) throw new Error(result.error ?? "Point read failed");
+    return result;
+  };
+}
+
 function valid(s: string, chars: string) {
   return typeof s === "string" && s.length > 0 && [...s].every(c => chars.includes(c));
 }
@@ -94,7 +108,9 @@ async function pinned(response: Response, revision: string) {
 
 /** Bind generated application types to one exact model revision. */
 export function bind<State, Command, Outcome extends string,
-  Key extends string | PartitionKey = string, References = never, Event = string>(binding: Binding) {
+  Key extends string | PartitionKey = string, References = never, Event = string, ReadResult = never>(
+  binding: Binding & ([ReadResult] extends [never] ? { get?: never } : { get: string }),
+) {
   const { revision, post } = binding;
   type Result = Decision<State, Outcome, Event> &
     ([References] extends [never] ? unknown : { readonly references: References });
@@ -169,5 +185,8 @@ export function bind<State, Command, Outcome extends string,
     return result;
   }
 
-  return Object.freeze({ ...binding, load, invoke });
+  const access = binding.get === undefined ? {} : { read: bindRead<ReadResult>(revision, binding.get, binding.idChars) };
+  // The binding above requires a GET route exactly when a result type was supplied.
+  type Access = [ReadResult] extends [never] ? {} : { read: ReturnType<typeof bindRead<ReadResult>> };
+  return Object.freeze({ ...binding, load, invoke, ...access as Access });
 }

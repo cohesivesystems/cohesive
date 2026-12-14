@@ -20,6 +20,11 @@ reports = Queue()
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if "x-cohesive-revision" in self.headers:
+            return self.proxy(None)
+        super().do_GET()
+
     def do_POST(self):
         data = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == "/report":
@@ -27,6 +32,9 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             reports.put(data.decode())
             return
+        self.proxy(data)
+
+    def proxy(self, data):
         port = self.server.ports.get(self.headers["x-cohesive-revision"])
         if port is None:
             self.send_error(502, "unmapped test revision")
@@ -34,7 +42,7 @@ class Handler(SimpleHTTPRequestHandler):
         conn = HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             header = "x-cohesive-revision"
-            conn.request("POST", self.path, data, {header: self.headers[header]})
+            conn.request(self.command, self.path, data, {header: self.headers[header]})
             response = conn.getresponse()
             self.send_response(response.status)
             self.send_header(header, response.getheader(header))

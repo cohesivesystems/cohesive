@@ -2,6 +2,8 @@
 use super::{Catalog, Check, Kind, Shape, Value, expect};
 use serde::Deserialize;
 
+/// A field operand starts as a wire name and becomes a slot after type checking.
+/// The two bindings keep independent layouts, even when field names coincide.
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Expr<F> {
@@ -85,6 +87,8 @@ impl Expr<usize> {
         Ok(n)
     }
 
+    /// Mirror Lean's evaluation order. Only selected branches may overflow.
+    /// Check each intermediate even if a later operation would cancel it.
     pub(super) fn eval(&self, x: &[Value], y: &[Value]) -> Check<Value> {
         use Expr::*;
         Ok(match self {

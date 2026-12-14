@@ -263,6 +263,9 @@ fn scalar(raw: Json, k: &Kind, enums: &Catalog) -> Result<Value, (&'static str, 
 }
 
 impl Shape {
+    /// Normalize fields first, then run rules whose operands decoded successfully.
+    /// Temporary invalid slots let independent checks report useful diagnostics
+    /// in the same response. No partially decoded row reaches a decision.
     pub(super) fn decode(
         &self,
         obj: Object,
@@ -394,6 +397,8 @@ impl Rule<usize> {
 }
 
 impl Plan {
+    /// Shared command admission for HTTP, validation and preview. The resulting
+    /// slots include explicit defaults and exclude undeclared JSON properties.
     pub(crate) fn command_row(&self, raw: Json) -> Result<Row, Issues> {
         let Json::Object(obj) = raw else {
             let mut errors = Issues::default();
