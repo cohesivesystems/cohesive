@@ -510,6 +510,11 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var provider = tools.Learn("provider-requests");
         Assert.Contains("BindIdempotentJson<RenderError>", provider.Content);
         Assert.Contains(".Failure<RenderError>", provider.Content);
+        Assert.Contains("entity-delivery", provider.Content);
+        var delivery = tools.Learn("entity-delivery");
+        Assert.Contains("jobs.RequestEffect", delivery.Content);
+        Assert.Contains("storage.DeliverFrom", delivery.Content);
+        Assert.Contains("api.Publish.BindIdempotentJson", delivery.Content);
         Assert.Contains("provider-requests", Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("typo")).Message);
         var example = tools.Learn("external-postgres");
         Assert.Contains("db.ReadTable<Reading>", example.Content);

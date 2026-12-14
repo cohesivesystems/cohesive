@@ -164,6 +164,7 @@ jobs:
           grep -E 'Passed .*ReplacementReconcilesLostReplyAndUsesExactReceiptForNextRequest' "$RUNNER_TEMP/postgres-tests.log"
           grep -E 'Passed .*LostRefusalIsRecoveredByLookupAndRetainedAcrossRestart' "$RUNNER_TEMP/postgres-tests.log"
           if grep -E 'Skipped .*Postgres(EntityDelivery|Request)Tests' "$RUNNER_TEMP/postgres-tests.log"; then exit 1; fi
+          STUDIO_DB="$COHESIVE_POSTGRES_TEST_CONNECTION_STRING" dotnet run --project eng/examples/entity-delivery -c Release
         env:
           COHESIVE_POSTGRES_TEST_OWNER: 'true'
           COHESIVE_POSTGRES_TEST_CONNECTION_STRING: Host=127.0.0.1;Port=5432;Database=postgres;Username=postgres;Password=cohesive-test-only

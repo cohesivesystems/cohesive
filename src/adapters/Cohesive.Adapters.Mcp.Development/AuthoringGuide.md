@@ -4,7 +4,9 @@ Author typed source through the domain's authoring API. Lowering produces canoni
 these documents are derived artifacts and must not be edited. Inspect source references to locate the owner.
 
 For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
-bind keyed lookup and submit, and recover a typed business rejection. Check that Cohesive.Integrations is available.
+bind keyed lookup and submit, and recover a typed business rejection. For persistent work in a mapped PostgreSQL
+entity, `learn(topic: "entity-delivery")` shows how to bind receipt transitions and recover a lost reply.
+An `optional: true` lookup hit requires adding the indicated package at the listed version and restoring.
 
 Use `workspace` to discover exported scope and retain its snapshotId. Use `resolve` to find identities and
 `inspect` to retrieve document subtrees and sourceMappings with optional portable line locations. Missing
