@@ -25,12 +25,13 @@ public sealed class PostgresNpgsqlExecutionTests
             {
                 if (column == 4) Assert.True(await reader.IsDBNullAsync(3));
                 Assert.False(await reader.IsDBNullAsync(column));
-                var value = await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, column,
-                    Scalar.Int32, budget, default, bytes);
-                Assert.Equal(expected, Assert.IsType<int>(value));
+                var value = await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, column,
+                    Scalar.Int32, budget, default, false, bytes);
+                Assert.True(value.IsInt32);
+                Assert.Equal(expected, value.Int32);
             }
             Assert.False(await reader.IsDBNullAsync(6));
-            Assert.Equal("tail", await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, 6, Scalar.Text, budget, default, bytes));
+            Assert.Equal("tail", (await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, 6, Scalar.Text, budget, default, false, bytes)).Reference);
             Assert.Equal(20, budget.ConsumedBytes);
         }
         Assert.False(await reader.ReadAsync());
@@ -47,13 +48,13 @@ public sealed class PostgresNpgsqlExecutionTests
         var bytes = new byte[sizeof(int)];
         var budget = new PostgresNpgsqlResultBudget(4);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-            await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, 0, Scalar.Int32, budget, new(true), bytes));
+            await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, 0, Scalar.Int32, budget, new(true), false, bytes));
         Assert.Equal(0, budget.ConsumedBytes);
         var tooSmall = new PostgresNpgsqlResultBudget(3);
         await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
-            await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, 0, Scalar.Int32, tooSmall, default, bytes));
+            await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, 0, Scalar.Int32, tooSmall, default, false, bytes));
         Assert.Equal(0, tooSmall.ConsumedBytes);
-        Assert.Equal(16909060, await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, 0, Scalar.Int32, budget, default, bytes));
+        Assert.Equal(16909060, (await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, 0, Scalar.Int32, budget, default, false, bytes)).Int32);
         Assert.Equal(new byte[] { 1, 2, 3, 4 }, bytes);
         Assert.Equal(4, budget.ConsumedBytes);
     }

@@ -238,8 +238,8 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             using var page = array.Begin();
             if (nativeExecution || transaction is not null || session is not null)
             {
-                await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, transaction, command,
-                    page.Accept, token, session: session, integerBytes: page.IntegerBytes).ConfigureAwait(false);
+                await PostgresNpgsqlExecution.ProjectArrayAsync<TResult>(runtime.DataSource, transaction, command,
+                    page, token, session).ConfigureAwait(false);
             }
             else
             {

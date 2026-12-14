@@ -58,38 +58,91 @@ public sealed class PostgresArrayProjectionTests
         using var overlapping = projection.Begin();
         Assert.NotSame(first, overlapping);
         object?[] source = ["first"];
-        first.Accept(source);
+        first.Add(source);
         source[0] = "second";
-        first.Accept(source);
-        overlapping.Accept(["independent"]);
+        first.Add(source);
+        overlapping.Add(["independent"]);
         var snapshot = first.Snapshot();
         var scratch = first[0];
         first.IntegerBytes[0] = 42;
         Assert.NotSame(first.IntegerBytes, overlapping.IntegerBytes);
         first.Dispose();
         Assert.Equal(0, first.IntegerBytes[0]);
-        Assert.Null(scratch[0]);
+        Assert.Null(scratch[0].Snapshot());
         using (var next = projection.Begin())
         {
             Assert.Same(first, next);
             Assert.Equal(0, next.Count);
-            next.Accept(["replacement"]);
+            next.Add(["replacement"]);
             Assert.Same(scratch, next[0]);
             Assert.Throws<OperationCanceledException>(() => projection.TryProject(next, new(true), out _));
         }
-        Assert.Null(scratch[0]);
+        Assert.Null(scratch[0].Snapshot());
         Assert.Equal("first", snapshot.Rows[0][0]);
         Assert.Equal("second", snapshot.Rows[1][0]);
-        Assert.Equal("independent", overlapping[0][0]);
+        Assert.Equal("independent", overlapping[0][0].Reference);
 
         var large = projection.Begin();
-        for (var i = 0; i < 2048; i++) large.Accept(source);
+        for (var i = 0; i < 2048; i++) large.Add(source);
         Assert.True(projection.TryProject(large, default, out var values));
         large.Dispose();
         Assert.Equal(2048, values.Length);
         Assert.All(values, item => Assert.Equal("second", item.Id));
         using var small = projection.Begin();
         Assert.NotSame(large, small);
+    }
+
+    sealed record Numbers(int First, long Second, int Third);
+
+    [Fact]
+    public void TypedIntegersAllocateOnlyTheOwnedArrayAndDtosAndPreserveFallbackWidths()
+    {
+        var query = RelationQuery.Expression().Source<Numbers>().BuildArrayQuery(new("numbers"), new("Numbers"));
+        var bindings = PostgresPersistenceBindings.Define(new("test"), b =>
+            b.ReadTable<Numbers>("numbers", t => t.Identity(r => r.First)));
+        var artifact = bindings.Prepare(query);
+        var projection = Assert.IsType<PostgresArrayProjection<Numbers[]>>(
+            PostgresArrayProjection<Numbers[]>.Prepare(query, artifact));
+        var names = artifact.ResultFields.Select(f => f.Field.Path.Segments[0].Segment!).ToList();
+        var first = names.IndexOf(nameof(Numbers.First));
+        var second = names.IndexOf(nameof(Numbers.Second));
+        var third = names.IndexOf(nameof(Numbers.Third));
+        using var page = projection.Begin();
+        for (var i = 0; i < 16; i++)
+        {
+            var row = page.NextRow();
+            row[first] = PostgresArrayCell.FromInt32(int.MinValue);
+            row[second] = PostgresArrayCell.FromInt64(long.MaxValue);
+            row[third] = PostgresArrayCell.FromInt32(i);
+        }
+
+        Numbers[] Project() => projection.TryProject(page, default, out var result)
+            ? result : throw new InvalidOperationException();
+        static Numbers[] Direct()
+        {
+            var result = new Numbers[16];
+            for (var i = 0; i < result.Length; i++) result[i] = new(int.MinValue, long.MaxValue, i);
+            return result;
+        }
+        static long Allocated(Func<Numbers[]> build)
+        {
+            for (var i = 0; i < 32; i++) GC.KeepAlive(build());
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 64; i++) GC.KeepAlive(build());
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+
+        Assert.Equal(Direct(), Project());
+        Assert.Equal(Allocated(Direct), Allocated(Project));
+        page[15][first] = default;
+        Assert.False(projection.TryProject(page, default, out _));
+        var snapshot = page.Snapshot().Rows;
+        Assert.Null(snapshot[15][first]);
+        Assert.Equal(int.MinValue, Assert.IsType<int>(snapshot[0][first]));
+        Assert.Equal(long.MaxValue, Assert.IsType<long>(snapshot[0][second]));
+        Assert.Equal(0, Assert.IsType<int>(snapshot[0][third]));
+        page[15][first] = PostgresArrayCell.FromInt64(0);
+        Assert.False(projection.TryProject(page, default, out _));
     }
 
     [Fact]
@@ -131,6 +184,8 @@ public sealed class PostgresArrayProjectionTests
             var ordinary = reader.ReadAsync(0);
             var first = await ordinary;
             Assert.Equal(expected, first);
+            var buffered = store.Query(query, 2, long.MaxValue).RequireCompiledProjection();
+            Assert.Equal(expected, await buffered.ReadAsync(0));
             first[0] = first[1];
             Assert.Equal(expected, await reader.ReadAsync(0));
             Assert.Empty(await reader.ReadAsync(3));

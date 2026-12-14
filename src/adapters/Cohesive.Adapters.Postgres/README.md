@@ -189,14 +189,19 @@ var next = await session.ReadAsync(nextCursor, token);
 Each call rebinds the parameters, checks the original row and byte limits and
 uses the same projection policy. Internal operations can reuse suspended async
 state. Each public task remains safe to await again and each page owns its data.
-Compiled direct arrays retain at most one cleared workspace per projection, up
-to 1,024 reference slots including the row list. Concurrent reads use independent
-storage. For sequential binary PostgreSQL `integer` fields, the projection
-reads four bytes asynchronously into this workspace after charging the budget.
-Other physical types keep Npgsql's conversion path. All rows pass admission
-before DTO construction. Canonical fallback
-receives its own copy on rejection. Larger pages remain subject to the declared
-limits and their workspace is discarded after use.
+
+Compiled direct arrays retain at most one cleared workspace per projection.
+The cache holds up to 1,024 slots including list capacity. Each cell uses two
+slots for a reference and a signed number. Concurrent reads use independent
+storage. Larger pages still follow the declared query limits and discard
+their workspace after use.
+
+The sequential decoder charges the budget before asynchronously reading a
+binary PostgreSQL `integer`. Other physical types keep Npgsql's conversion
+path. Direct arrays retain 32-bit and 64-bit integers in typed cells through
+validation and DTO construction. All rows pass admission before the first
+constructor runs. On rejection, the reader boxes the integers at their
+original widths when copying the rows for canonical fallback.
 
 A later call can observe a concurrent commit.
 Use a transaction at the appropriate isolation level when a stable snapshot is
