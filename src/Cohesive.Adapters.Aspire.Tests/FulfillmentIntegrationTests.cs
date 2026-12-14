@@ -118,7 +118,9 @@ public sealed partial class OrderStorageIntegrationTests
                     : shape == Model.Domain.Reservations.Definition.StateShape.QualifiedId ? Model.Storage.Bindings.Mapping(Model.Domain.Reservations)
                     : Model.Storage.Bindings.Mapping(Model.Domain.Inventory);
             var values = new Dictionary<QueryParameterId, ObservationValue> { [Model.Queries.OrderDetails.Parameter] = ObservationValue.FromString(id) };
-            await Assert.ThrowsAsync<InvalidOperationException>(() => persistence.Query(Model.Queries.OrderDetails, maximumRows: 1, maximumBytes: 1_000_000).ReadAsync(id));
+            var overflow = await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() =>
+                persistence.Query(Model.Queries.OrderDetails, maximumRows: 1, maximumBytes: 1_000_000).ReadAsync(id));
+            Assert.Equal(1, overflow.MaximumRows);
             IRelationQueryRowsReader tiny = new PostgresQueryRowsReader(queryReader.Artifact, runtime, maximumRows: 10, maximumBytes: 1);
             await Assert.ThrowsAnyAsync<InvalidOperationException>(() => tiny.ReadAsync(values));
             Assert.Throws<ArgumentException>(() => new PostgresQueryRowsReader(queryReader.Artifact,

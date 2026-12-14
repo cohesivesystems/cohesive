@@ -14,13 +14,54 @@ public sealed class PostgresLocalTransactionTests
 
     sealed class QueriesForAccount : QueryModel
     {
-        public QueriesForAccount(DomainEntity<Account> account)
+        public QueriesForAccount(DomainEntity<Account> account, string parameter = "id")
         {
-            ById = Queries.WithInput<string>("id").Array("test/by-id", (q, id) =>
+            ById = Queries.WithInput<string>(parameter).Array("test/by-id", (q, id) =>
                 q.Source(account).Where(a => a.Id == id.Value && a.Tenant == "scope")
                     .Select(a => new Account(a.Id, a.Tenant, a.Units)));
         }
         public RelationQuery<string, Account[]> ById { get; }
+    }
+
+    [Fact]
+    public async Task Typed_binding_preserves_compiled_slots_and_validates_before_execution()
+    {
+        using var source = NpgsqlDataSource.Create("Host=localhost;Database=tests");
+        var account = new DomainModelBuilder().Entity<Account>("test/account");
+        var query = new QueriesForAccount(account).ById;
+        var mapping = PostgresEntityRepositoryMapping.For(account).Table("public", "accounts")
+            .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant").Column(x => x.Units, "units").Build();
+        var bindings = PostgresPersistenceBindings.Define(new("local"), b => b.Entity(account, mapping));
+        var artifact = bindings.Prepare(query.CompilationRequest);
+        var runtime = new PostgresNpgsqlRuntimeBinding(new("local"), source, "test");
+        var captured = new System.Collections.Concurrent.ConcurrentBag<PostgresNpgsqlCommand>();
+        var rows = new PostgresQueryRowsReader(artifact, runtime, 2, 4096, async (command, _) =>
+        {
+            await Task.Yield();
+            captured.Add(command);
+            return new([]);
+        });
+        var reader = new PostgresQueryReader<string, Account[]>(bindings.Bind(source, "test"), query, rows);
+        var ids = Enumerable.Range(0, 24).Select(i => $"π-'$1-{i}").ToArray();
+        await Task.WhenAll(ids.Select(id => reader.ReadAsync(id)));
+        var slot = Assert.Single(artifact.Parameters).Position - 1;
+        var commands = captured.ToDictionary(command => (string)command.Parameters[slot].Value);
+        foreach (var id in ids)
+        {
+            var expected = artifact.Bind(query.BindParameters(id));
+            var actual = commands[id];
+            Assert.DoesNotContain(id, actual.Text);
+            Assert.Equal(expected.Parameters.Select(p => p.Value ?? DBNull.Value), actual.Parameters.Select(p => p.Value));
+        }
+
+        await Assert.ThrowsAsync<ArgumentException>(() => reader.ReadAsync("bad\0key"));
+        await Assert.ThrowsAsync<ArgumentException>(() => reader.ReadAsync("\uD800"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync("cancelled", new(true)));
+        // An unrelated parameter with the same CLR type must still be rejected.
+        var other = new QueriesForAccount(account, "other").ById;
+        var mismatched = new PostgresQueryReader<string, Account[]>(bindings.Bind(source, "test"), other, rows);
+        await Assert.ThrowsAsync<ArgumentException>(() => mismatched.ReadAsync("wrong-key"));
+        Assert.Equal(ids.Length, captured.Count);
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
