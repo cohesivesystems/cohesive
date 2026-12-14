@@ -3,7 +3,7 @@ import Examples.Shared.Order
 import Examples.Shared.InventoryItem
 
 open Cohesive Cohesive.Portable
-open scoped Cohesive.ExpressionSyntax Cohesive.TransitionSyntax
+open scoped Cohesive.ExpressionSyntax Cohesive.TransitionSyntax Cohesive.WorkflowSyntax
 
 def submit := transition Order "orders/submit" 1 {
   returns SubmissionResult
@@ -87,12 +87,12 @@ def stock : EntityModule where
 def CheckRequest := shape { sku : text }
 def CheckResult := enum "store/check-result" 1 { present => "Present", unknown => "Unknown" }
 
-def check : Workflow CheckRequest CheckResult where
-  id := "store/check"
-  revision := 1
-  body := .existsRow stockSummary (path% sku)
-    (.done (CheckResult.member "present"))
-    (.done (CheckResult.member "unknown"))
+def check := workflow "store/check" 1 {
+  input CheckRequest
+  returns CheckResult
+  require exists stockSummary(input.sku) else .unknown
+  return .present
+}
 
 def FulfillmentRequest := shape { order : text, sku : text }
 def FulfillmentResult := enum "store/fulfillment-result" 1 {
@@ -104,17 +104,30 @@ def FulfillmentResult := enum "store/fulfillment-result" 1 {
 }
 
 /-- Independent commits. A failed submit requires an explicit release. -/
-def fulfill : Workflow FulfillmentRequest FulfillmentResult where
-  id := "store/fulfill"
-  revision := 1
-  body := .existsRow orderSummary (path% order)
-    (.call reserve (path% sku) (2, ())
-      (.call submit (path% order) () (.done (FulfillmentResult.member "submitted"))
-        (.call release (path% sku) (2, ())
-          (.done (FulfillmentResult.member "released"))
-          (.done (FulfillmentResult.member "releaseFailed"))))
-      (.done (FulfillmentResult.member "unavailable")))
-    (.done (FulfillmentResult.member "unknownOrder"))
+def fulfill := workflow "store/fulfill" 1 {
+  input FulfillmentRequest
+  returns FulfillmentResult
+
+  require exists orderSummary(input.order) else .unknownOrder
+  call reserve(input.sku) { quantity := 2 } else return .unavailable
+  call submit(input.order) {} else {
+    call release(input.sku) { quantity := 2 } else return .releaseFailed
+    return .released
+  }
+  return .submitted
+}
+
+/-- Independent observations. This check neither reserves stock nor provides a
+transactional snapshot across roots. The subsequent commands still check guards. -/
+def ready := workflow "store/ready" 1 {
+  input FulfillmentRequest
+  returns CheckResult
+  parallel all limit 2 {
+    order := { exists orderSummary(input.order) }
+    stock := { exists stockSummary(input.sku) }
+  } else return .unknown
+  return .present
+}
 
 def store : Application where
   id := "example/store"
@@ -122,7 +135,7 @@ def store : Application where
   partition := "local"
   repository := .atomicEntity
   entities := [orders, stock]
-  workflows := [check, fulfill]
+  workflows := [check, fulfill, ready]
   endpoints := [
     .post "createOrder" "/orders" draft,
     .get "order" "/orders/{id}" orderSummary,
@@ -134,13 +147,14 @@ def store : Application where
     .post "check" "/check" check,
     .post "fulfill" "/fulfill" fulfill,
     .jsonLines "create" draft, .jsonLines "order" orderSummary,
-    .jsonLines "stock" stockSummary, .jsonLines "fulfill" fulfill ]
+    .jsonLines "stock" stockSummary, .jsonLines "fulfill" fulfill,
+    .post "ready" "/ready" ready, .jsonLines "ready" ready ]
 
 -- A finite test adapter with one row per entity. Only storage erases the
 -- schema. Both key lookup and the actual decision use the supplied definition.
 private abbrev Rows := Std.TreeMap String Lean.Json
 
-private def effect : Workflow.Step → StateT Rows (Except String) Bool
+private def interpretStep : Workflow.Step → StateT Rows (Except String) Bool
   | .existsRow (root := root) q key => do
     let some raw := (← get)[root.id]? | return false
     let row ← ofExcept (decode root.schema.shape raw)
@@ -163,9 +177,9 @@ def main (args : List String) : IO Unit := do
     (Order.id, encode Order.schema.shape order),
     (InventoryItem.id, encode InventoryItem.schema.shape item)]
   for _ in [:2] do
-    let (result, after) ← IO.ofExcept ((fulfill.run store.partition ("1", "sku1", ()) effect).run rows)
+    let (result, after) ← IO.ofExcept ((fulfill.run store.partition ("1", "sku1", ()) interpretStep).run rows)
     rows := after
     let current ← IO.ofExcept (decode InventoryItem.schema.shape rows[InventoryItem.id]!)
     let read := stockSummary.eval [current] (InventoryItem.key current)
-    IO.println (Lean.Json.mkObj [("outcome", .str result.wire),
+    IO.println (Lean.Json.mkObj [("outcome", .str result.outcome.wire),
       ("inventory", Lean.toJson (read.map (encode stockSummary.result)))]).compress

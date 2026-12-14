@@ -327,12 +327,14 @@ def check_application(directory):
              {"method": "inventory/release", "id": "sku1"}, {"method": "order", "id": "1"}]
     for _ in fixtures:
         lines.extend([{"method": "fulfill", "body": keys}, {"method": "stock", "id": "sku1"}])
+    lines.append({"method": "ready", "body": keys})
     lines.append({"method": "create", "body": None})
     requests = "bad json\n" + "".join(json.dumps(msg) + "\n" for msg in lines)
     result = subprocess.run([RUNTIME, "stdio", artifact], input=requests, capture_output=True,
                             text=True, timeout=10, check=True, env=dict(os.environ, PATH=""))
     replies = [json.loads(line) for line in result.stdout.splitlines()]
-    assert [r["status"] for r in replies] == [400, 412, 201, 404, 200, 200, 200, 200, 200, 400]
+    assert [r["status"] for r in replies] == [400, 412, 201, 404, 200, 200, 200, 200, 200, 200, 400]
+    assert replies[-2]["body"] == {"outcome": "Present"}
     assert all(r["revision"] == revision for r in replies)
     assert replies[2]["body"] == {"id": "1"} and replies[4]["body"]["status"] == "Draft"
 
@@ -354,6 +356,9 @@ def check_application(directory):
         assert call("/inventory/sku1/reserve", "POST", {"quantity": 0})[0] == 422
         assert call("/check", "POST", {"sku": "sku1"})[1] == {"outcome": "Present"}
         assert call("/check", "POST", {"sku": "missing"})[1] == {"outcome": "Unknown"}
+        assert call("/ready", "POST", keys) == (200, replies[-2]["body"], revision)
+        assert call("/ready", "POST", keys | {"sku": "missing"})[1] == {"outcome": "Unknown"}
+        assert call("/ready", "POST", {"order": "1"})[0] == 400
         assert call("/fulfill", "POST", keys, "stale")[0] == 412
         for bad in [{"sku": "sku1"}, keys | {"order": ""}, keys | {"tenant": "other"}]:
             assert call("/fulfill", "POST", bad)[0] == 400
@@ -391,6 +396,27 @@ def check_application(directory):
     ]:
         write_model(invalid, model | {"endpoints": [{"http": [name, path, target, table]}]})
         run(RUNTIME, "run", invalid, error=message)
+    def broken_step(step):
+        symbol, process = model["workflows"][0]
+        node = {"perform": [step, {"return": "Present"}, {"return": "Unknown"}]}
+        return {"workflows": [[symbol, process | {"entry": node}]]}
+
+    symbol, process = model["workflows"][2]
+    fork = process["entry"]["fork"]
+    join = fork["join"]
+    for edit, message in [
+        ({"entry": {"request": {}}}, "unsupported or invalid process node"),
+        ({"recovery": "continueAttempt"}, "requires a scheduler"),
+        ({"finalizer": {}}, "requires a scheduler"),
+        ({"entry": {"fork": fork | {"branches": fork["branches"][:1] * 2}}}, "distinct ordered"),
+        ({"entry": {"fork": fork | {"limits": fork["limits"] | {"maximumParallelism": 0}}}}, "fork limits"),
+        *[({"entry": {"fork": fork | {"join": join | {"policy": join["policy"] | delta}}}}, error)
+          for delta, error in [({"mode": {"requiredCount": {"count": 3}}}, "threshold"),
+                               ({"cancellation": "cancelRemaining"}, "scheduling adapter")]],
+    ]:
+        write_model(invalid, model | {"workflows": [[symbol, process | edit]]})
+        run(RUNTIME, "run", invalid, error=message)
+
     for edit, message in [
         ({"entities": [entities[0] | {"transitions": [submit | {"responses": statuses}]}, entities[1]]},
          "operation override"),
@@ -402,10 +428,9 @@ def check_application(directory):
         ({"endpoints": endpoints + [{"http": ["other", "/orders/one/submit", model["workflows"][0][0], []]}]},
          "ambiguous route"),
         ({"endpoints": [{"jsonLines": ["old", target | {"revision": 999}]}]}, "unresolved target"),
-        ({"workflows": [[{"id": "bad", "revision": 1}, {"exists": [target, "id", {"done":"a"}, {"done":"b"}]}]]},
-         "invalid existence step"),
-        ({"workflows": [[{"id": "bad", "revision": 1}, {"invoke": [endpoints[4]["http"][2], "id",
-                        {"quantity": 0}, {"done":"a"}, {"done":"b"}]}]]}, "inventory/reserve"),
+        (broken_step({"evaluateRelation": [target, "sku", None]}), "invalid existence step"),
+        (broken_step({"invokeTransition": [endpoints[4]["http"][2], "sku", {"quantity": {"lit": 0}}]}),
+         "inventory/reserve"),
     ]:
         write_model(invalid, model | edit)
         run(RUNTIME, "run", invalid, error=message)
@@ -436,10 +461,46 @@ def check_application(directory):
     assert [r["status"] for r in direct] == [201, 200, 200]
     assert [r["body"] for r in direct[1:]] == [applied, rejected]
 
+    # A real scheduled process links in Lean. The local runtime refuses to
+    # publish it even if no endpoint currently exposes that workflow.
+    temp.write_text(source.replace("def store : Application", """
+def pending := workflow "store/pending" 1 {
+  input CheckRequest returns CheckResult
+  effect (.durableCut { target := "lookup" })
+  resume lookup { require exists stockSummary(input.sku) else .unknown return .present }
+}
+def store : Application""").replace("[check, fulfill, ready]", "[check, fulfill, ready, pending]"))
+    run(CLI, "build", temp, alternate, error="requires a scheduler")
+
+    # Compile the very same declarations as Lean's reference interpreter.
+    probes = Path("Tests/References.lean").read_text().split("-- Begin shared runtime probes")[1]
+    extra = probes.split("-- End shared runtime probes")[0]
+    temp.write_text(source.replace("def store : Application", extra + "def store : Application")
+                    .replace("workflows := [check, fulfill, ready]", "workflows := [check, fulfill, ready, batch, eitherRow]")
+                    .replace("endpoints := [", '''endpoints := [
+    .post "batch" "/batch" batch, .post "either" "/either" eitherRow,''')
+                    .replace('("sku1", "local", 5, ())', '("sku1", "local", 5, ()), ("sku2", "local", 5, ())'))
+    run(CLI, "build", "--browser", temp, alternate, error="workflow.units: unbounded integer")
+    run(CLI, "build", temp, alternate)
+    revision = json.loads(alternate.read_bytes())["sha256"]
+    with serve(directory, RUNTIME, "run", alternate) as (_, _, port):
+        args = {"first": "sku1", "second": "sku2", "units": 2}
+        assert call("/either", "POST", keys)[1] == {"outcome": "Present"}
+        assert call("/ready", "POST", keys)[1] == {"outcome": "Unknown"}
+        for bad in [{"second": "sku1"}, {"units": 0}, {"units": "2"}, {"first": "bad/key"}]:
+            assert call("/batch", "POST", args | bad)[0] == 400
+        assert call("/batch", "POST", args | {"units": 5, "second": "skip"})[1] == {"outcome": "Present"}
+        assert call("/batch", "POST", args | {"units": 5})[1] == {"outcome": "Unknown"}
+        assert [call("/inventory/" + sku)[1]["available"] for sku in ["sku1", "sku2"]] == [5, 5]
+        assert call("/batch", "POST", args)[1] == {"outcome": "Present"}
+        assert [call("/inventory/" + sku)[1]["available"] for sku in ["sku1", "sku2"]] == [3, 4]
+        # The failed branch leaves the independent successful commit visible.
+        assert call("/batch", "POST", args | {"second": "missing"})[1] == {"failed": True, "outcome": "Unknown"}
+        assert call("/inventory/sku1")[1]["available"] == 1
+
     # Change each definition once. Every use must be pinned by lowering,
     # including nested steps and both protocol projections.
-    updated = source.replace('id := "store/fulfill"\n  revision := 1',
-                             'id := "store/fulfill"\n  revision := 9')
+    updated = source.replace('workflow "store/fulfill" 1', 'workflow "store/fulfill" 9')
     updated = updated.replace('transition InventoryItem "inventory/reserve" 1',
                               'transition InventoryItem "inventory/reserve" 9')
     updated = updated.replace('query Order "orders/summary" 1', 'query Order "orders/summary" 9')
@@ -447,8 +508,9 @@ def check_application(directory):
     run(CLI, "build", temp, artifact)
     linked = json.loads(artifact.read_bytes())["model"]
     workflow, body = linked["workflows"][1]
-    query, _, present, _ = body["exists"]
-    command = present["invoke"][0]
+    read, present, _ = body["entry"]["perform"]
+    query = read["evaluateRelation"][0]
+    command = present["perform"][0]["invokeTransition"][0]
     assert workflow == {"id": "store/fulfill", "revision": 9}
     assert query == {"id": "orders/summary", "revision": 9}
     assert command == {"id": "inventory/reserve", "revision": 9}
@@ -462,7 +524,7 @@ def check_application(directory):
     run(CLI, "verify", temp, error="stale target")
     temp.write_text(source.replace('"/check"', '"/orders/one/submit"'))
     run(CLI, "verify", temp, error="ambiguous route")
-    temp.write_text(source.replace('.call reserve (path% sku) (2, ())', '.call reserve (path% sku) (0, ())'))
+    temp.write_text(source.replace('call reserve(input.sku) { quantity := 2 }', 'call reserve(input.sku) { quantity := 0 }'))
     run(CLI, "verify", temp, error="invalid workflow command")
     temp.write_text(source)
     with serve(directory, CLI, "dev", temp) as (proc, log, port):

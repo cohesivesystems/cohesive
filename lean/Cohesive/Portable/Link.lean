@@ -10,11 +10,8 @@ once per root and keep protocol paths out of the transition definitions.
 namespace Cohesive.Portable
 open Lean (Json toJson)
 
--- Versioned pairs belong to the wire format. Only lowering constructs them.
-private structure Target where
-  id : String
-  revision : Nat
-  deriving Lean.ToJson
+-- Derive a versioned dependency from each linked definition.
+private abbrev Target := IR.Process.Ref
 
 -- A record update can change a definition while keeping its ID and revision.
 -- Compare portable semantics before erasing the typed reference to a Target.
@@ -72,41 +69,150 @@ private def createTarget (c : IR.Create root) : Target := ⟨c.id, c.revision⟩
 private def createSymbol {root : Entity s} (c : IR.Create root) : Except String Symbol := do
   return ⟨createTarget c, .create (← lowerEntityContract root) (encode s.shape c.initial)⟩
 
--- Rust and the generated client infer the request and result from the tree.
--- Collect both during lowering so unused declarations cannot silently disappear.
+-- Turn the structured body into an inspectable process. Branch order is
+-- canonical. Scope and endpoint names never enter the task definitions.
 private structure ContractUse where
   keys : List String := []
   outcomes : List String := []
+  targets : List String := []
+  forks : List (String × List String × IR.Process.WorkLimits) := []
+  joins : Nat := 0
 
 private abbrev FlowM := StateT ContractUse (Except String)
 
-private def keyField (path : Path input text) : FlowM Json := do
-  let some key := path.directName | throw "workflow keys must be direct text fields"
-  unless Get.validPartition key do throw s!"invalid workflow key '{key}'"
+private def inputField (path : Path input k) : FlowM Json := do
+  let some key := path.directName | throw "workflow operands must be direct input fields"
+  unless Get.validPartition key do throw s!"invalid workflow field '{key}'"
   modify fun use => { use with keys := key :: use.keys }
   return .str key
+
+-- Only literals and direct input paths are admitted as payload fields. This
+-- permits every command, including compensation, to be validated before writes.
+private def arguments : {s : Shape} → Expr input .nil (object s) → FlowM (List (String × Json))
+  | .nil, .lit _ => pure []
+  | .field name k _, .cons v tail => do
+    let arg ← match v with
+      | .left p => do pure (Json.mkObj [("input", ← inputField p)])
+      | .lit x => pure (Json.mkObj [("lit", encodeValue k x)])
+      | _ => throw s!"{name}: expected literal or input field"
+    return (name, arg) :: (← arguments tail)
+  | _, _ => throw "expected named workflow arguments"
+
+private def task (symbols : Symbols) : Workflow.Task input → FlowM Json
+  | .read q key policy => do
+    let target ← ofExcept (querySymbol q >>= resolve symbols)
+    if let some p := policy then ofExcept p.check
+    return Json.mkObj [("evaluateRelation", .arr #[toJson target, ← inputField key, toJson policy])]
+  | .invoke op key cmd => do
+    let target ← ofExcept (commandSymbol op >>= resolve symbols)
+    let args ← arguments cmd
+    if args.all (fun (_, v) => (v.getObjVal? "lit").isOk) then
+      let obj := Json.mkObj (args.map fun (k, v) => (k, v.getObjValD "lit"))
+      let row ← ofExcept (decode op.command.shape obj)
+      unless (op.input.violations row).isEmpty do throw s!"{op.id}: invalid workflow command"
+    return Json.mkObj [("invokeTransition", .arr #[toJson target, ← inputField key, Json.mkObj args])]
+
+private def predicateFields : Expr input .nil k → List String
+  | .left p => p.directName.toList
+  | .eq a b | .le a b | .both a b => predicateFields a ++ predicateFields b
+  | .choose p a b => predicateFields p ++ predicateFields a ++ predicateFields b
+  | _ => []
 
 private def flow (symbols : Symbols) : Workflow.Body input result → FlowM Json
   | .done outcome => do
     modify fun use => { use with outcomes := outcome.wire :: use.outcomes }
-    return Json.mkObj [("done", .str outcome.wire)]
-  | .existsRow q key yes no => do
-    let target ← ofExcept (querySymbol q >>= resolve symbols)
-    return Json.mkObj [("exists", Json.arr #[toJson target, ← keyField key, ← flow symbols yes, ← flow symbols no])]
-  | .call op key cmd yes no => do
-    let target ← ofExcept (commandSymbol op >>= resolve symbols)
-    unless (op.input.violations cmd).isEmpty do throw s!"{op.id}: invalid workflow command"
-    return Json.mkObj [("invoke", Json.arr #[toJson target, ← keyField key, encode op.command.shape cmd,
-      ← flow symbols yes, ← flow symbols no])]
+    return Json.mkObj [("return", .str outcome.wire)]
+  | .fail outcome => do
+    modify fun use => { use with outcomes := outcome.wire :: use.outcomes }
+    return Json.mkObj [("fail", .str outcome.wire)]
+  | .perform action yes no => do
+    return Json.mkObj [("perform", .arr #[← task symbols action, ← flow symbols yes, ← flow symbols no])]
+  | .choice test yes no => do
+    let predicate ← ofExcept (lowerWorkflowPredicate test)
+    modify fun s => {s with keys := predicateFields test ++ s.keys}
+    return Json.mkObj [("choice", .arr #[predicate, ← flow symbols yes, ← flow symbols no])]
+  | .matchText key pattern yes no => do
+    return Json.mkObj [("match", .arr #[← inputField key, .str pattern, ← flow symbols yes, ← flow symbols no])]
+  | .parallel branches limits policy yes no => do
+    ofExcept (policy.check (branches.map (·.id)) limits)
+    if let some edge := policy.onCancellation then
+      modify fun s => {s with targets := edge.target :: s.targets}
+    let mut tasks := #[]
+    for branch in branches.mergeSort (fun a b => a.id ≤ b.id) do
+      if !Get.validPartition branch.id || branch.tasks.isEmpty ||
+          branch.capacity.any (fun c => !(limits.capacityDomains.map Prod.fst).contains c) then
+        throw s!"invalid fork branch '{branch.id}'"
+      tasks := tasks.push (Json.mkObj [("id", .str branch.id), ("capacity", toJson branch.capacity),
+        ("tasks", toJson (← branch.tasks.mapM (task symbols)))])
+    let join := Json.mkObj [("policy", toJson policy), ("yes", ← flow symbols yes), ("no", ← flow symbols no)]
+    return Json.mkObj [("fork", Json.mkObj [("branches", .arr tasks), ("limits", toJson limits), ("join", join)])]
+  | .effect spec => do
+    let edges ← ofExcept spec.edges
+    for path in spec.inputs do
+      if path.binding.trimAscii.isEmpty || path.fields.any (·.trimAscii.isEmpty) then
+        throw "invalid process value path"
+      if path.binding == "input" then
+        match path.fields with
+        | [] => modify fun s => {s with keys := input.names ++ s.keys}
+        | [field] => modify fun s => {s with keys := field :: s.keys}
+        | _ => throw "nested process input is unsupported"
+    modify fun s => {s with targets := edges.map (·.target) ++ s.targets}
+    match spec with
+    | .fork branches limits label =>
+      modify fun s => {s with forks := (label, branches.map (·.id), limits) :: s.forks}
+    | .join .. => modify fun s => {s with joins := s.joins + 1}
+    | _ => pure ()
+    return toJson spec.canonical
 
 private def workflowSymbol (symbols : Symbols) : Workflow.Packed → Except String (Symbol × Json)
   | .pack (input := input) (result := result) w => do
-    let (body, use) ← (flow symbols w.body).run {}
-    unless input.names.mergeSort == use.keys.eraseDups.mergeSort do
-      throw s!"{w.id}: workflow inputs must be distinct text keys used by the body"
+    let labels := w.continuations.map Prod.fst
+    unless labels.all Get.validPartition && labels.eraseDups.length == labels.length do
+      throw s!"{w.id}: invalid or duplicate continuation"
+    let (entry, initial) ← (flow symbols w.body).run {}
+    let mut use := initial
+    let mut graph : Std.TreeMap String (List String) := {}
+    let mut joins : Std.TreeMap String IR.Process.JoinPolicy := {}
+    let mut blocks := #[]
+    for (label, b) in w.continuations.mergeSort (fun a b => a.1 ≤ b.1) do
+      let (block, state) ← (flow symbols b).run {use with targets := []}
+      graph := graph.insert label state.targets
+      if let .effect (.join policy _) := b then joins := joins.insert label policy
+      use := {state with targets := state.targets ++ use.targets}
+      blocks := blocks.push (toJson (label, block))
+    for label in use.targets do
+      unless labels.contains label do throw s!"{w.id}: unknown continuation '{label}'"
+    -- Walk from the entry. An isolated cycle cannot justify its own declarations.
+    let mut pending := initial.targets
+    let mut reached : Std.TreeSet String := {}
+    for _ in [:labels.length] do
+      if pending.isEmpty then break
+      let mut next := []
+      for label in pending do
+        unless reached.contains label do
+          reached := reached.insert label
+          next := graph.getD label [] ++ next
+      pending := next
+    for label in labels do
+      unless reached.contains label do throw s!"{w.id}: unreachable continuation '{label}'"
+    -- A scheduled join has a single owner and a distinct resumption label.
+    if use.joins != joins.size then throw s!"{w.id}: join requires its own continuation"
+    for (label, ids, limits) in use.forks do
+      let some p := joins[label]? | throw s!"{w.id}: missing or shared join '{label}'"
+      p.check ids limits
+      joins := joins.erase label
+    unless joins.isEmpty do throw s!"{w.id}: join without fork"
+    if let some f := w.finalizer then
+      let _ ← (IR.Process.Effect.cancellationFinalizer f).edges
+    unless input.names.eraseDups == input.names && input.names.all Get.validPartition &&
+        (input.names.mergeSort == use.keys.eraseDups.mergeSort) do
+      throw s!"{w.id}: invalid workflow inputs"
     unless (result.cases.map Prod.snd).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"
-    return (⟨⟨w.id, w.revision⟩, .workflow input.names result body⟩, body)
+    let body := Json.mkObj [("source", .str w.source), ("input", ← lowerWorkflowInput input),
+      ("outcomes", toJson (result.cases.map Prod.snd)), ("entry", entry), ("continuations", .arr blocks),
+      ("recovery", toJson w.recovery), ("finalizer", toJson (w.finalizer.map IR.Process.Effect.cancellationFinalizer))]
+    return (⟨⟨w.id, w.revision⟩, .workflow input.names result (body.setObjVal! "source" .null)⟩, body)
 
 private def handlerTarget (table : Symbols) (handler : Handler) : Except String Target := do
   let sym ← match handler with
@@ -210,6 +316,12 @@ and checks initializers. The host still admits the resulting artifact. -/
 def Application.checkLinks (app : Application) : Except String Unit := do
   let _ ← link app
   return ()
+
+/-- Inspect derived process bodies, including scheduler-only instructions.
+This checks local symbols and control transfers without invoking a solver or host.
+External contracts and the availability of recorded bindings require a scheduler. -/
+def Application.processModels (app : Application) : Except String Json := do
+  return .arr (← link app).1
 
 /-- Verify every transition, including private workflow steps, then emit one
 compact application artifact. Linking and solver failures emit no partial model.

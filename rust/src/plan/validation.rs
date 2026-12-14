@@ -397,6 +397,23 @@ impl Rule<usize> {
 }
 
 impl Plan {
+    /// A workflow supplies a complete typed row, so defaults and JSON decoding
+    /// have already been resolved. Apply the same rules as a direct invocation.
+    #[cfg(feature = "host")]
+    pub(super) fn check_workflow_command(&self, row: &Row) -> Check<()> {
+        if let Some(rule) = self
+            .validation
+            .as_ref()
+            .and_then(|v| v.rules.iter().find(|r| r.failed(row, false)))
+        {
+            return Err(format!(
+                "{}: invalid workflow command ({})",
+                self.operation, rule.code
+            ));
+        }
+        Ok(())
+    }
+
     /// Shared command admission for HTTP, validation and preview. The resulting
     /// slots include explicit defaults and exclude undeclared JSON properties.
     pub(crate) fn command_row(&self, raw: Json) -> Result<Row, Issues> {

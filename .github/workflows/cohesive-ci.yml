@@ -43,7 +43,7 @@ jobs:
         run: |
           export LEAN_PATH="$(lake env printenv LEAN_PATH)"
           for module in Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
-            Cohesive/Transitions/Transition.lean Cohesive/Syntax/{Entity,Query,Shape,Transition,Expression}.lean; do
+            Cohesive/Transitions/Transition.lean Cohesive/Syntax/{Entity,Query,Shape,Transition,Workflow,Expression}.lean; do
             lean -Dlinter.missingDocs=true -DwarningAsError=true "$module"
           done
           RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --manifest-path ../rust/Cargo.toml --locked --lib --no-deps

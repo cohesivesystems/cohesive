@@ -84,6 +84,8 @@ async function run() {
   check(await service.invoke(location.origin, "missing") === undefined, "missing order");
   const { id: orderId } = await store.createOrder(location.origin);
   const args = {order: orderId, sku: "sku1"};
+  check((await store.ready(location.origin, args)).outcome === "Present", "parallel reads");
+  check((await store.ready(location.origin, {...args, sku:"missing"})).outcome === "Unknown", "failed join");
   check((await store.order(location.origin, orderId)).status === "Draft", "linked read");
   check((await store.fulfill(location.origin, args)).outcome === "Submitted", "workflow");
   check((await store.fulfill(location.origin, args)).outcome === "Released", "compensation");

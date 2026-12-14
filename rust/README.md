@@ -23,7 +23,7 @@ The [native runtime](src/host/runtime.rs) accepts the original standalone
 artifacts and the [linked catalog](../lean/Examples/Store.lean). A single
 outer digest pins the entire application. The [planner](src/plan/application.rs)
 resolves exact symbols to operation indices, verifies shared entity and enum
-definitions and normalizes workflow commands before any request. Each root
+definitions and prepares workflow command templates. Each root
 uses one in-memory index shared by all its operations. The current compiler
 needs at least one transition per root. It prepares each transition with
 the existing interpreter and checks layout agreement with the first one.
@@ -33,7 +33,7 @@ the existing interpreter and checks layout agreement with the first one.
 | Initializer | POST literal path | method only | Generated `id` |
 | Point query | GET path with `{id}` | method and `id` | Declared projection |
 | Transition | POST path with `{id}`, JSON command | method, `id` and `body` | `applied` and `outcome` |
-| Workflow | POST literal path, JSON keys | method and `body` containing keys | Terminal `outcome` |
+| Workflow | POST literal path, JSON input | method and `body` containing input | `outcome` and `failed: true` for an authored failure |
 
 Linked transitions declare their outcome enum independently of HTTP.
 During plan admission the interpreter resolves each case ID to a wire
@@ -54,10 +54,33 @@ Standalone artifacts retain their existing route and table encoding.
 HTTP callers may pin `x-cohesive-revision`. JSON Lines callers may pin
 `revision` and receive a `status`, `body` and `revision` per line. A stale
 pin returns 412 before execution. Requests use the application's fixed
-partition. A workflow validates keys for all branches before the first
-effect. Query steps test existence. Command steps use typed constants and
-commit one key at a time. There is no delivery adapter for emitted events,
-durable replay, arbitrary relational execution or ambient authentication.
+partition. Rebuild old linked workflow artifacts with the current SDK.
+
+### Local workflow execution
+
+The [process planner](src/plan/application/process.rs) resolves the request
+layout, command arguments, predicates, branch IDs and join thresholds once.
+A request supplies text, flag or signed 64-bit integer fields. Browser
+generation rejects unbounded integers. Before any read or write the host
+checks all possible keys and command payloads, including compensation.
+Conflicting accesses across branches reject the request with 400 if either
+one writes the same root and key. Read-only sharing is allowed.
+
+A branch stops at its first absent row or rejected command. All branches
+finish before the host compares the successful count with the `all`, `any`
+or `required N` threshold. Branch order is stable by ID. Within each batch
+the caller runs one branch and can use scoped threads up to the declared
+limit. At most eight extra workers across the process can run at once.
+When permits run out, work runs inline. These bounds allow serial execution.
+A storage fault drains the current batch, reports the first fault in ID
+order and prevents new batches. Authored rejection edges handle only domain
+decisions. A workflow cannot atomically roll back multiple commits.
+
+The local profile rejects scheduled continuations, requested recovery,
+cancellation policies beyond waiting for completion, winner projections,
+retry policies and external effects at load time. See the
+[Lean capability summary](../lean/README.md#inspect-process-capabilities).
+There is no durable replay, event delivery or implicit authentication.
 
 Both adapters use the same dispatch function. Run one per process. The
 HTTP development watcher holds one revision across an entire workflow.

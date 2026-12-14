@@ -81,7 +81,7 @@ the matching Rust host when moving from operation-level status tables.
 ### Register workflows and endpoints
 
 Workflow declarations own their identity, request shape and result enum.
-For example, Store registers `workflows := [check, fulfill]` and binds
+For example, Store registers `workflows := [check, fulfill, ready]` and binds
 `.post "fulfill" "/fulfill" fulfill` and `.jsonLines "fulfill" fulfill`.
 The first string in each HTTP binding names the generated client method.
 Use `.get` for point queries and `.post` for creates, commands and workflows.
@@ -106,30 +106,81 @@ def reporting : Application := {
 }
 
 #eval reporting.checkLinks
-#eval (fulfill.run (m := Id) reporting.partition ("1", "sku1", ()) fun _ => true).wire
+#eval (fulfill.run (m := Except String) reporting.partition ("1", "sku1", ())
+  fun _ => pure true).map (·.outcome.wire)
 ```
 
 The last line supplies a test interpreter that always takes the success
-edge. The full fixture runs the actual Lean decisions. A workflow selects
-direct text keys from its request with `path%`. Each `.existsRow` requires a
-point query, each `.call` accepts a command matching its operation, and
-each `.done` returns a member of the result enum. The interpreter receives
-a `Workflow.Step` with a scoped entity key and, for commands, the typed
-payload. A missing row or failed guard takes the negative branch. A
-physical failure stops the run. Previous commits remain visible.
+edge. The [Store fixture](Examples/Store.lean) executes the actual Lean
+decisions, including release after a rejected submit. The query and command
+declarations supply their own keys, argument types and revisions.
 
-Use `checkLinks` for quick feedback without Z3. The
-[linker](Cohesive/Portable/Link.lean) checks both branches of each workflow,
-including private steps. Each reference must match the registered definition,
-even if a record update retains the same ID and revision. Only the derived
-ID and revision cross the wire at a use site. The current format carries
-constant step commands and infers the workflow contract from the tree, so
-every request field and result case must appear in the body. Export also
-runs the existing verification pipeline for each transition. The Rust loader
-checks references and projections again.
-These checks establish individual transition safety. Workflow liveness,
-compensation correctness and isolation across multiple commits require
-separate evidence.
+### Author a workflow
+
+Open `Cohesive.WorkflowSyntax` alongside `Cohesive.ExpressionSyntax`. The
+[syntax](Cohesive/Syntax/Workflow.lean) constructs a typed
+[`Workflow`](Cohesive/Portable/Application.lean). Here is Store's readiness
+check. It observes two rows without reserving either one.
+
+```lean
+def ready := workflow "store/ready" 1 {
+  input FulfillmentRequest
+  returns CheckResult
+  parallel all limit 2 {
+    order := { exists orderSummary(input.order) }
+    stock := { exists stockSummary(input.sku) }
+  } else return .unknown
+  return .present
+}
+```
+
+Each branch runs its tasks in order until a missing row or a rejected
+command. `all`, `any` and `required N` count successful branches. Even
+`any` waits for the remaining work. `limit` bounds concurrency, so a
+single worker is also a valid schedule. Lean evaluates in branch ID order.
+The native host can overlap independent branches. A read shared by two
+branches is legal. A write to the same root and key as another branch's
+read or write rejects the request before any effect.
+
+Use `call reserve(input.sku) { quantity := input.units } else return .unavailable`
+for a command, or put a recovery sequence inside `else { ... }`.
+The command fields are direct request fields or literals in schema order.
+`if` selects on a typed predicate and `match` compares a text field with
+a literal. See the [executable probes](Tests/References.lean). A `fail`
+exit preserves a declared outcome and marks it as failed. An adapter fault
+stops execution independently of domain outcomes. Each command commits
+one row. Prior commits remain visible, including after a failed join.
+
+### Inspect process capabilities
+
+Use `#eval store.checkLinks` for fast feedback without Z3. Use
+`#eval store.processModels` to inspect the derived process graph. The
+[linker](Cohesive/Portable/Link.lean) checks every local symbol, including
+private steps, against the registered definition. It checks input usage,
+terminal cases, continuation reachability, join ownership, thresholds and
+work limits. Branches and labeled blocks lower in stable identity order.
+Rebuild previously linked workflow artifacts to get the new process format.
+
+| Scope | Available behavior |
+| --- | --- |
+| Lean reference and native host | Point existence, applied/rejected commands, choices, text matches, bounded fork/join, return and fail |
+| Lean authoring and inspection | Receipt and result bindings, request outcomes and compensation scopes, events, signals, scheduled forks and joins, interaction waits, timers, replies and durable cuts |
+| Lean authoring and inspection | Child processes, partition work, cross-activation recurrence, recovery and cancellation finalizers |
+
+[Shipping](Examples/Proofs/Workflow.lean) shows `effect` and `resume` with
+a request, concurrent notification and delivery wait, deadline, join and
+cleanup. After `lake build Examples.Proofs.Workflow`, import that module
+and evaluate `Shipping.scheduled.processModels`. The
+[adapter instructions](Cohesive/Portable/Process.lean) carry explicit
+contract references and binding paths. A scheduler still has to resolve
+external contracts, check binding availability on each path and implement
+durability. The local host rejects the entire application if a workflow
+requires those capabilities. The format covers the node families in
+`Cohesive.Processes` with a narrower expression language and a separate
+JSON encoding.
+
+Export verifies each transition. Workflow liveness, compensation correctness
+and isolation across commits require separate evidence.
 
 **Migration.** The previous `Application s c e o` is now
 `SingleOperation s c e o`. Its exporter and artifact format are unchanged.

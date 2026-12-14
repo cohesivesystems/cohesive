@@ -2,6 +2,7 @@ import Cohesive.Syntax.Entity
 import Cohesive.Syntax.Shape
 import Cohesive.Syntax.Query
 import Cohesive.Syntax.Transition
+import Cohesive.Syntax.Workflow
 import Cohesive.Portable.Link
 
 /-!
@@ -26,13 +27,6 @@ macro_rules
   | `(respond { $[$names:ident => $codes:num],* }) => do
     let keys := names.map fun name => quote name.getId.toString
     `(ClosedResponses.mk [$[(EnumSchema.member _ $keys, $codes)],*] (by decide))
-
-open Lean in
-/-- Capture the source filename, line and column without embedding the checkout root. -/
-elab "location%" : term => do
-  let pos := (← getFileMap).toPosition (← getRef).getPos?.get!
-  let file := System.FilePath.mk (← getFileName)
-  return mkStrLit s!"{file.fileName.get!}:{pos.line}:{pos.column + 1}"
 
 end Cohesive.Portable
 
