@@ -25,16 +25,19 @@ dotnet add package Cohesive.Transitions
 
 ## Start with an immutable record
 
-Transition expressions can use ordinary POCO properties without inheriting from `Entity<T>`:
+In a .NET 10 console project with `Cohesive.Transitions` installed, replace `Program.cs` with
+the following code and run `dotnet run`. It prints `True` for a valid definition. This
+step checks authoring without executing a command or connecting to a database.
+The transition reads ordinary record properties without requiring an `Entity<T>` base class.
 
 ```csharp
-public sealed record RunControl(bool Eligible, string Status);
-public sealed record ApproveRun(bool Approved);
-```
+using System;
+using Cohesive.Execution;
+using Cohesive.Model;
+using Cohesive.Model.Serialization;
+using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.IR;
 
-At application startup, resolve the entity shape and author the transition:
-
-```csharp
 var entity = ObjectEntityDefinition.For<RunControl>(new("run-control"));
 var metadata = new TransitionAuthoringMetadata(
     new("run-control/approve"), new("revision/1"), new("body"),
@@ -49,6 +52,10 @@ var approve = TransitionAuthoring.Create<RunControl, ApproveRun, string>(
             (state, input) => "rejected")
         .Set(new("approve"), state => state.Status, "approved")
         .Return(new("result"), TransitionOutcomeDisposition.Applied, "approved"));
+Console.WriteLine(approve.IsValid);
+
+public sealed record RunControl(bool Eligible, string Status);
+public sealed record ApproveRun(bool Approved);
 ```
 
 The shape and the restricted expressions produce the same canonical Transition IR as explicit entities and direct IR

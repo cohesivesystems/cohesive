@@ -191,6 +191,9 @@ jobs:
       - name: Pack NuGet packages
         run: bash ./eng/pack-local.sh 0.1.0-ci.${{ github.run_number }}
 
+      - name: Verify SDK guides and run package-only examples
+        run: python3 eng/test-package-guides.py "../.feeds/nuget/cohesive-local" "0.1.0-ci.${{ github.run_number }}"
+
       - name: Test Azure observation package consumer
         run: >-
           dotnet test eng/package-smoke/Cohesive.Adapters.Azure.Infra.Consumer/Cohesive.Adapters.Azure.Infra.Consumer.csproj

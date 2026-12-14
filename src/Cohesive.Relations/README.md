@@ -8,6 +8,13 @@
 
 Start with [the Load Search binding](../../eng/examples/load-search/LoadSearch.cs) for paginated backfill and incremental changes across stores. Declare a `RootedRelation<T>`, bind batched readers with `RootedPageSources`, and use the PostgreSQL adapter's `PostgresRootedView<TRoot, TDocument>`. Call `InitializeAsync` and `BackfillAsync` before `GetAsync` or `ApplyAsync(before, after)`. The [example and recovery guide](../../eng/examples/load-search/README.md) covers page limits, safe reader concurrency, recovery and plan changes.
 
+## Try a projection locally
+
+In a .NET 10 console project with `Cohesive.Relations` installed, replace `Program.cs` with
+the first [DTO projection](docs/GETTING_STARTED.md#common-local-dto-projection) and run
+`dotnet run`. The guide ships in the package. It maps one load without a database
+and prints the summary for `load-42`.
+
 ## Instance composition
 
 `QueryModel` optionally groups instance-owned typed queries. Its `Queries` property exposes the same
