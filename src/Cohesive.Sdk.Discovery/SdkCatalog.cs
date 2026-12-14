@@ -1,0 +1,133 @@
+using System.Reflection;
+
+namespace Cohesive.Sdk.Discovery;
+
+// Each entry points to a package and a decision an author needs to make.
+// Examples are embedded from their tested sources, never read from user paths.
+internal sealed record Capability(string Topic, string Package, string Summary, string Terms,
+    string Details, string? Source = null, string? Setup = null)
+{
+    internal string Card => $"{Topic} ({Package}) — {Summary}";
+
+    internal string Guide()
+    {
+        var text = Card + "\n\n" + Details;
+        if (Setup is not null) text += "\n\n```sql\n" + SdkCatalog.Read(Setup) + "\n```";
+        if (Source is not null) text += "\n\n```csharp\n" + SdkCatalog.Read(Source) + "\n```";
+        return text;
+    }
+}
+
+internal static class SdkCatalog
+{
+    internal const string ExternalPostgres = "external-postgres";
+    internal const string ProviderRequests = "provider-requests";
+    internal const string RootedView = "rooted-view";
+    internal const string DurableExecution = "durable-execution";
+    internal const string TransitionAdmission = "transition-admission";
+    internal const string Delivery = "entity-delivery";
+
+    internal static readonly string Version = typeof(SdkCatalog).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
+
+    internal static readonly IReadOnlyList<Capability> Topics = Array.AsReadOnly<Capability>(
+    [
+        new(Delivery, "Cohesive.Adapters.Postgres.Integrations",
+            "Deliver durable HTTP requests from persisted entity state with RequestEffect and DeliverFrom.",
+            "recover recovery lost replies reply retry retries worker external provider idempotent background scheduling",
+            "Keep each returned RequestEffect handle. Its receipt guards determine eligibility. Bind each handle to a transport inside DeliverFrom and register the returned worker with services.AddHostedService. Calling RequestEffect alone schedules nothing. " +
+            "The host admits immutable input and stable keys. The provider must deduplicate requests and retain results. For a separate immutable intent use PersistInPostgres.\n\n" +
+            "Use a .NET 10 console project with a Microsoft.AspNetCore.App framework reference and the listed package. Set STUDIO_DB to a disposable PostgreSQL database. This studio demo drives the worker manually and simulates a lost reply before a dependent request.",
+            "EntityDelivery.cs"),
+        new(ProviderRequests, "Cohesive.Integrations",
+            "Call an external HTTP provider with typed rejection and keyed recovery using BindIdempotentJson.",
+            "API JSON command requests idempotent client duplicate retries",
+            "Check the original key before submitting. Declare Failure<T> for terminal rejection on both lookup and submit. Reuse the key and payload after transport errors or unreadable replies. For durable scheduling see entity-delivery.\n\n" +
+            "Run in a .NET 10 console app with the listed package. It prints Unsupported format twice with one POST.",
+            "ProviderRequests.cs"),
+        new(ExternalPostgres, "Cohesive.Adapters.Postgres",
+            "Query external PostgreSQL tables with ReadTable, composite keys, LeftJoin, GroupBy, Sum and All.",
+            "aggregation SQL filter missing rows LINQ relation sort joins grouping",
+            "The writer owns the schema. ReadTable binds existing rows without migrating tables. Set bounds for the workload. " +
+            "Run the SQL on disposable PostgreSQL. Use the C# in a .NET 10 console app referencing the listed package. Set METER_DATABASE to its connection string and run dotnet run -- 7. Expect [{\"MeterId\":1}].",
+            "ExternalPostgres.cs", "writer.sql"),
+        new(RootedView, "Cohesive.Adapters.Postgres",
+            "Maintain a nested document index with PostgresRootedView and order children by sequence.",
+            "collection OrderBy child move parent roots backfill", Read("rooted-view.md")),
+        new(TransitionAdmission, "Cohesive.Transitions",
+            "Reject a command without changing state using Requires for transition admission.",
+            "precondition guard rejected business rule", Read("transition-admission.md")),
+        new("caller-authorization", "Cohesive.Adapters.AspNet",
+            "Authorize a caller at the HTTP boundary and enforce service grants.",
+            "permission actor scope policy ASP.NET forbidden", Read("caller-authorization.md")),
+        new("postgres-transactions", "Cohesive.Adapters.Postgres",
+            "Apply transitions atomically with InTransactionAsync and PrepareTransition.",
+            "database PostgreSQL transaction rollback commit multiple rows locks", Read("postgres-transactions.md")),
+        new("machine-replay", "Cohesive.Transitions",
+            "Handle repeated actions in a state machine using NoChange.",
+            "status lifecycle retry duplicate edge transition", Read("machine-replay.md")),
+        new("query-export", "Cohesive.Relations",
+            "Export registered relations with QueryModel.Definition.",
+            "catalog query metadata inspection", Read("query-export.md")),
+        new("assurance", "Cohesive.Transitions.Assurance",
+            "Test transitions offline and generate cases with TransitionAssurance.",
+            "testing tests verification invariants property boundaries machine sequences",
+            "Prepare the transition once with TransitionAssurance.Prepare. Use Execute with an explicit starting state and activation identity. Check independent expectations on the decision, new state and outcome. Call EnsureGenerationSupported before GenerateCases. For command sequences see ForSequences and SelectSequences."),
+        new(DurableExecution, "Cohesive.Adapters.DurableTask",
+            "Resume a workflow after a crash with durable execution on Azure Durable Task.",
+            "restart recovery replay scheduler process checkpoint orchestration", Read("durable-execution.md")),
+        new("processes", "Cohesive.Processes",
+            "Compensate a failed payment or cancel a shipment with confirmed receipts using process.Scope.",
+            "saga effects compensation failure cancellation reverse unwind", Read("processes.md")),
+        new("validation", "Cohesive",
+            "Validate typed inputs with InputValidator.",
+            "request body DTO constraints attributes required length validation",
+            "Use InputValidator.Create() for reusable type-level constraints before invoking domain behavior. Keep business rejection on transitions. Use a prepared validator for repeated calls and check validation diagnostics."),
+        new("http-api", "Cohesive.Adapters.AspNet",
+            "Bind an HTTP endpoint to an entity transition with FromBody.",
+            "API route JSON DTO validation rejection ASP.NET",
+            "Use FromBody() when the DTO already matches the transition input. Use FromBody<TBody>((ctx, body) => input) when the route supplies additional data. Classify invalid input separately from a domain conflict."),
+        new("materialization", "Cohesive.Adapters.Postgres",
+            "Maintain a persisted view asynchronously with MaterializeAsyncRows.",
+            "materialized projection async incremental worker checkpoint backfill PostgreSQL",
+            "Define the typed relation and its output key first. Bind its source tables and partition, then select PostgreSQL maintenance. Verify the initial publication and updates to affected keys, including deletes.")
+    ]);
+
+    internal static string Read(string name)
+    {
+        using var reader = new StreamReader(typeof(SdkCatalog).Assembly.GetManifestResourceStream(name)
+            ?? throw new InvalidOperationException($"Missing SDK guide resource '{name}'."));
+        return reader.ReadToEnd().TrimEnd();
+    }
+
+    internal static Capability Get(string topic) => Topics.SingleOrDefault(entry => entry.Topic == topic)
+        ?? throw new ArgumentException($"Unknown topic '{topic}'. Available: capabilities, {string.Join(", ", Topics.Select(t => t.Topic))}.");
+
+    internal static string Learn(string topic, string? query = null)
+    {
+        if (topic == "capabilities") return Index(query);
+        if (query is not null) throw new ArgumentException("A search query requires topic=capabilities.");
+        return Get(topic).Guide();
+    }
+
+    internal static string Index(string? query = null, bool examples = false)
+    {
+        var entries = Topics.Where(t => !examples || t.Source is not null);
+        if (query is not null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(query);
+            if (query.Length > 180) throw new ArgumentException("Search with at most 180 characters.");
+            var terms = Words(query);
+            entries = entries.Select(entry => (entry, score: Words(entry.Card + " " + entry.Terms).Count(terms.Contains)))
+                .Where(hit => hit.score > 0).OrderByDescending(hit => hit.score)
+                .ThenBy(hit => hit.entry.Topic, StringComparer.Ordinal).Take(5).Select(hit => hit.entry);
+        }
+        var cards = string.Join("\n", entries.Select(entry => entry.Card));
+        return cards.Length == 0 ? "No topic matched. List capabilities to see all topics." : cards;
+    }
+
+    static HashSet<string> Words(string text) => text.ToLowerInvariant().Split([' ', '.', ',', '-', '/', '(', ')', '?', ':'],
+        StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Where(word => word.Length > 1 && word is not ("and" or "the" or "to" or "with" or "for" or "an" or "in"))
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+}

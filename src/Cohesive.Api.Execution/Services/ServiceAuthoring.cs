@@ -25,7 +25,10 @@ public static class Service
     /// <returns>The prepared finite binding phase.</returns>
     /// <exception cref="ServiceBindingValidationException">Repository authorities are missing or ambiguous, or service binding fails.</exception>
     public static ServiceProcessHostBuilder<TInput, TResult> Bind<TInput, TResult>(ExecutionDefinitionDocument declaration,
-        Process<TInput, TResult> process, ServiceDependencies dependencies, params IEntityRepository[] repositories)
+        Process<TInput, TResult> process, ServiceDependencies dependencies, params IEntityRepository[] repositories) =>
+        Bind(declaration, process, dependencies, ResolveRepositories(repositories));
+
+    internal static Func<ValueContract, IEntityRepository> ResolveRepositories(IEntityRepository[] repositories)
     {
         ArgumentNullException.ThrowIfNull(repositories);
         var selected = new Dictionary<ValueContract, IEntityRepository>();
@@ -35,8 +38,8 @@ public static class Service
             if (!selected.TryAdd(ValueContract.FromShape(repository.EntityDefinition.Shape), repository))
                 throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.RepositoryAmbiguous, "Multiple repositories claim the same entity observation.", "/bindings/repositories");
         }
-        return Bind(declaration, process, dependencies, observation => selected.TryGetValue(observation, out var repository)
-            ? repository : throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.RepositoryMissing, "No repository supplies the required entity observation.", "/bindings/repositories"));
+        return observation => selected.TryGetValue(observation, out var repository)
+            ? repository : throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.RepositoryMissing, "No repository supplies the required entity observation.", "/bindings/repositories");
     }
 
     /// <summary>Binds a separately declared service through the same exact dependency resolver as inline authoring.</summary>
@@ -134,6 +137,12 @@ public sealed class ServiceBuilder
         return Service.Bind(Build(), process, Dependencies, persistence.Repository, contracts, persistence);
     }
 
+    /// <summary>Prepares a declared process with the same exact repository matching as ephemeral binding.</summary>
+    /// <exception cref="ServiceBindingValidationException">A required authority is missing or ambiguous.</exception>
+    public PreparedServiceProcess PrepareProcess<TInput, TResult>(Process<TInput, TResult> process,
+        params IEntityRepository[] repositories) =>
+        PrepareProcess(process, Service.ResolveRepositories(repositories));
+
     /// <summary>Prepares one declared process and its generated dependencies without selecting an execution provider.</summary>
     /// <typeparam name="TInput">Process input.</typeparam><typeparam name="TResult">Process result.</typeparam>
     /// <param name="process">Exact declared process.</param><param name="repositories">Native observation-contract resolver.</param>
@@ -163,6 +172,9 @@ public sealed class ServiceBuilder
 
     /// <summary>Begins one operation; backing behavior and execution policy must be selected before building.</summary>
     public ServiceOperationBuilder Operation(string operationId) => new(this, operationId, null, requirements);
+
+    internal ServiceBuilder ReadSubject(string name, ExecutionDefinitionReference read, ApiAuthorizationRequirement grant) =>
+        Add(new ServiceEntityReadOperation(name, read, requirements.Contains(grant) ? requirements : requirements.Add(grant)));
 
     internal ServiceBuilder Add(ServiceOperation operation) =>
         new(id, revision, provenance, requirements, operations.Add(operation), Dependencies);
@@ -280,6 +292,15 @@ public sealed class ServiceOperationBuilder
     {
         if (process is not null)
             throw new InvalidOperationException("This operation already selects Process execution; complete its execution policy first.");
+    }
+
+    /// <summary>Declare a single finite operation and retain its typed model for HTTP projection.</summary>
+    /// <remarks>The model supplies the exact Process and generated attachments. No host is built here.</remarks>
+    public ServiceProcessEndpointBuilder<TInput, TResult> RunEphemerally<TInput, TResult>(
+        ProcessModel<TInput, TResult> model, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        return new(null, Run(model.Definition).ExecuteEphemerally(timeout), id, model);
     }
 
     /// <summary>References typed canonical behavior; no compilation or infrastructure resolution occurs here.</summary>

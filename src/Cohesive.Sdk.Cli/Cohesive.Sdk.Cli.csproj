@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <OutputType>Exe</OutputType>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>cohesive</ToolCommandName>
+    <Description>Discover Cohesive SDK capabilities, examples and verified package signatures offline.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Cohesive.Cli/Cohesive.Cli.csproj" />
+    <ProjectReference Include="../Cohesive.Sdk.Discovery/Cohesive.Sdk.Discovery.csproj" />
+    <InternalsVisibleTo Include="Cohesive.Semantics.Tests" />
+  </ItemGroup>
+</Project>

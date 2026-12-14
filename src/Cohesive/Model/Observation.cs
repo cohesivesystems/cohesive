@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Immutable;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Serialization;
@@ -156,6 +157,8 @@ public sealed class Observation : IEquatable<Observation>, IObservationFieldRead
     // Bind the complete root layout once and retain the exact graph snapshot for diagnostics.
     internal sealed class CompleteProjectionAdmission
     {
+        readonly Func<ObservationValue[], bool>? scalarGuard;
+
         internal CompleteProjectionAdmission(ObservationLayout layout)
         {
             var fields = layout.Graph.GetShape(layout.ShapeId).Fields;
@@ -171,13 +174,15 @@ public sealed class Observation : IEquatable<Observation>, IObservationFieldRead
             }
 
             Layout = layout;
+            scalarGuard = ObservationValidator.CompileCompleteProjectionGuard(layout);
         }
 
         internal ObservationLayout Layout { get; }
 
         internal Observation Admit(ImmutableArray<ObservationValue> values)
         {
-            Validate(values.AsSpan());
+            if (scalarGuard is null || ImmutableCollectionsMarshal.AsArray(values) is not { } slots || !scalarGuard(slots))
+                Validate(values.AsSpan());
             return new(Layout.ShapeId, ObservationValue.FromOrdinalFields(new(Layout, values, values.Length)));
         }
 

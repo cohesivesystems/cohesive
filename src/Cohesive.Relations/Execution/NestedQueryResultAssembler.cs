@@ -21,6 +21,12 @@ public static class NestedQueryResultAssembler
         definition.Validate();
         cancellationToken.ThrowIfCancellationRequested();
         if (rows.IsDefaultOrEmpty) return ObservationValue.Null;
+        return AssembleValidated(definition, rows, cancellationToken);
+    }
+
+    static ObservationValue AssembleValidated(NestedQueryResultAssembly definition,
+        ImmutableArray<ObservationValue> rows, CancellationToken cancellationToken)
+    {
         var parentId = Key(rows[0], definition.Identity, required: true)!;
         var parent = Project(rows[0], definition.Fields);
         var children = definition.Collections.Select(_ => new SortedDictionary<string, ObservationValue>(StringComparer.Ordinal)).ToArray();
@@ -41,7 +47,15 @@ public static class NestedQueryResultAssembler
             }
         }
         for (var index = 0; index < definition.Collections.Length; index++)
-            parent = parent.WithField(definition.Collections[index].Target, ObservationValue.FromArray([.. children[index].Values]));
+        {
+            var collection = definition.Collections[index];
+            IEnumerable<ObservationValue> items = children[index].Values;
+            // The identity map has already deduplicated and ordered children. Stable sorting
+            // keeps ordinal ties even when the projection omits the identity property.
+            if (collection.OrderBy is { } order && children[index].Count > 1)
+                items = items.OrderBy(item => item.GetProperty(order.Segments[0].Segment!).GetInt64());
+            parent = parent.WithField(collection.Target, ObservationValue.FromArray([.. items]));
+        }
         return parent;
     }
 
@@ -72,7 +86,7 @@ public static class NestedQueryResultAssembler
             var first = group.First();
             if (Key(first.Value, definition.Identity, required: true) != group.Key.ObservationIdentity)
                 throw new InvalidOperationException("Nested relation identity must match its root observation identity.");
-            var value = Assemble(definition, [.. group.Select(row => row.Value)], cancellationToken);
+            var value = AssembleValidated(definition, [.. group.Select(row => row.Value)], cancellationToken);
             var occurrences = group.SelectMany(row => row.InputOccurrences).ToImmutableArray();
             result.Add(new(definition.Shape, value, ObservationValue.FromString(group.Key.ObservationIdentity!),
                 first.Root, occurrences, []));

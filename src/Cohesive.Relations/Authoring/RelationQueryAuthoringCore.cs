@@ -966,6 +966,8 @@ public sealed partial class RelationQueryAuthoringCore
         }
     }
 
+    internal bool HasAggregateAncestry(QueryNodeId id) => RelationQueryDefinitionValidator.HasAggregateAncestry(nodesById, id);
+
     internal bool IsBindingVisible<TNode>(
         RelationQueryNodeHandle<TNode> node,
         RelationQueryBindingHandle binding)

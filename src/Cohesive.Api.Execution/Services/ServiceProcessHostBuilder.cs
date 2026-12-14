@@ -197,6 +197,13 @@ public sealed class HostedServiceProcess<TInput, TResult> : HostedServiceProcess
     public string OperationId { get; }
     /// <summary>Exact process used to compile the runtime.</summary>
     public Process<TInput, TResult> Process { get; }
+
+    /// <summary>Executes the bound operation with caller-supplied instance and attempt identities.</summary>
+    /// <remarks>Authorization, validation, cancellation and receipt semantics are those of the service runtime.</remarks>
+    public async ValueTask<HostedProcessExecution<TResult>> ExecuteAsync(OperationContext context,
+        ProcessContinuationIdentity invocationIdentity, TInput input) =>
+        new(await Runtime.ExecuteProcessAsync(context, OperationId, invocationIdentity,
+            ObservationValue.FromObject(input)).ConfigureAwait(false));
 }
 
 /// <summary>Prepared exact process dependencies for attachment to an execution provider.</summary>

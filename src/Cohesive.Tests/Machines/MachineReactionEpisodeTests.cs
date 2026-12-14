@@ -1,3 +1,4 @@
+using Fixture = Cohesive.Examples.TenderAcceptance.TenderEpisodeRuntime;
 using Cohesive.Execution;
 using Cohesive.Adapters.Postgres;
 using Npgsql;
@@ -32,7 +33,7 @@ public sealed class MachineReactionEpisodeTests
         Assert.Empty(stillWaiting.Attempts);
 
         f.Restart();
-        await f.Execute(f.Loads, f.Model.Load, "load-1", f.Model.ReviseLoad, new EpisodeCommand(2));
+        await f.Execute(f.LoadTransitions, "load-1", f.Model.ReviseLoad, new EpisodeCommand(2));
         var secondAcceptance = Assert.Single(await f.Acceptance().AdmitAsync(f.Context, receipts.Acceptance2));
         Assert.Equal(stillWaiting.Prerequisite, secondAcceptance);
         Assert.NotEqual(firstAcceptance, secondAcceptance);
@@ -125,7 +126,7 @@ public sealed class MachineReactionEpisodeTests
         var id = Assert.Single(await f.Acceptance().AdmitAsync(f.Context, receipts.Acceptance1));
         var alternate = await Fixture.Create();
         alternate.OperationPrefix = "different-source-operation";
-        var different = await alternate.Execute(alternate.Tenders, alternate.Model.Tender, "tender-1", alternate.Model.Accept, new EpisodeCommand(1));
+        var different = await alternate.Execute(alternate.TenderTransitions, "tender-1", alternate.Model.Accept, new EpisodeCommand(1));
         await Assert.ThrowsAsync<InvalidOperationException>(() => f.Acceptance().AdmitAsync(f.Context, different));
         var start = (await f.Store.LoadAsync(f.Context, id))!.Checkpoint.Start.Request;
         var changed = new ProcessStartRequest(start.SchemaVersion, start.Definition, start.Context, start.InitialContinuation,
@@ -140,8 +141,8 @@ public sealed class MachineReactionEpisodeTests
     {
         var first = await Fixture.Create();
         var other = await Fixture.Create(authority: new("tests", "another-tenant"));
-        var firstReceipt = await first.Execute(first.Tenders, first.Model.Tender, "tender-1", first.Model.Accept, new EpisodeCommand(1));
-        var otherReceipt = await other.Execute(other.Tenders, other.Model.Tender, "tender-1", other.Model.Accept, new EpisodeCommand(1));
+        var firstReceipt = await first.Execute(first.TenderTransitions, "tender-1", first.Model.Accept, new EpisodeCommand(1));
+        var otherReceipt = await other.Execute(other.TenderTransitions, "tender-1", other.Model.Accept, new EpisodeCommand(1));
         Assert.NotEqual(Assert.Single(await first.Acceptance().AdmitAsync(first.Context, firstReceipt)),
             Assert.Single(await other.Acceptance().AdmitAsync(other.Context, otherReceipt)));
         Assert.Empty(await first.Acceptance().AdmitAsync(first.Context, otherReceipt));
@@ -184,7 +185,7 @@ public sealed class MachineReactionEpisodeTests
         var identity = second.Value + "/prerequisite";
         var signal = new SignalEnvelope(InteractionEnvelope.CurrentSchemaVersion,
             new(new(identity), new ProcessInteractionOrigin(f.Model.Acceptance.Payload.Process.Reference,
-                operation.Node, operation.Continuation, operation.Activation, operation.Token),
+                operation.Node!.Value, operation.Continuation!, operation.Activation, operation.Token!.Value),
                 new(identity), null, f.Authority, new(identity), null,
                 new(InteractionDurabilityDemand.Durable, InteractionVisibilityDemand.AfterOriginCommit), f.Model.Confirmation.Document.Metadata.Provenance),
             new SignalContractReference(f.Model.Confirmation.PrerequisiteSignal!.Reference),
@@ -214,7 +215,7 @@ public sealed class MachineReactionEpisodeTests
         var waiting = (await f.Confirmation().RecoverAsync(f.Context, next))!;
         Assert.Equal(MachineReactionStatus.Pending, waiting.Status);
         Assert.NotEqual(first, waiting.Prerequisite);
-        await f.Execute(f.Loads, f.Model.Load, "load-1", f.Model.ReviseLoad, new EpisodeCommand(2));
+        await f.Execute(f.LoadTransitions, "load-1", f.Model.ReviseLoad, new EpisodeCommand(2));
         var second = Assert.Single(await f.Acceptance().AdmitAsync(f.Context, receipts.Acceptance2));
         Assert.Equal(waiting.Prerequisite, second);
         await f.Acceptance().RecoverAsync(f.Context, second);
@@ -241,75 +242,6 @@ public sealed class MachineReactionEpisodeTests
             .Request(new TenderEpisodeModel().MarkPending, state => state.LoadId, _ => new EpisodeCommand(1));
     }
 
-    internal sealed class Fixture
-    {
-        internal TenderEpisodeModel Model { get; } = new();
-        internal OperationContext Context { get; init; } = OperationContext.Create();
-        internal InteractionAuthorityScope Authority { get; init; } = new("tests", "test");
-        internal IProcessDurableStore Store = new InMemoryProcessDurableStore();
-        internal InMemoryEntityOutboxRepository Tenders = null!;
-        internal InMemoryEntityOutboxRepository Loads = null!;
-        internal MachineReactionTarget AcceptTarget = null!;
-        internal MachineReactionTarget ConfirmTarget = null!;
-        int operation;
-        internal string OperationPrefix = "source";
-
-        internal static async Task<Fixture> Create(int loadEpisode = 1, InteractionAuthorityScope? authority = null, TimeProvider? timeProvider = null)
-        {
-            var f = new Fixture { Authority = authority ?? new("tests", "test"), Context = OperationContext.Create(timeProvider: timeProvider) };
-            f.Tenders = new(f.Model.Tender, EntityPartitionKeyPolicy.Fixed("test"));
-            f.Loads = new(f.Model.Load, EntityPartitionKeyPolicy.Fixed("test"));
-            await f.Tenders.Upsert(f.Context, new(f.Model.Tender.CreateState("tender-1",
-                ObservationValue.FromObject(new EpisodeTender(EpisodeTenderStatus.Offered, "load-1", 1)).Fields!).Snapshot));
-            await f.Loads.Upsert(f.Context, new(f.Model.Load.CreateState("load-1",
-                ObservationValue.FromObject(new EpisodeLoad(EpisodeLoadStatus.Ready, loadEpisode)).Fields!).Snapshot));
-            Assert.True(InteractionContractCatalog.TryCreate([], out var contracts).IsValid);
-            f.AcceptTarget = MachineReactionTarget.Local(new(f.Model.MarkPending.Compile().Plan!, f.Loads, contracts!), f.Authority,
-                (_, _) => ValueTask.FromResult(true));
-            f.ConfirmTarget = MachineReactionTarget.Local(new(f.Model.ConfirmLoad.Compile().Plan!, f.Loads, contracts!), f.Authority,
-                (_, _) => ValueTask.FromResult(true));
-            return f;
-        }
-
-        internal MachineReactionHost Acceptance() => Host(Model.Acceptance, AcceptTarget);
-        internal MachineReactionHost Confirmation(MachineReactionTarget? target = null) => Host(Model.Confirmation, target ?? ConfirmTarget, Acceptance());
-        MachineReactionHost Host(MachineReaction policy, MachineReactionTarget target, MachineReactionHost? prerequisite = null) => new(
-            policy, Store, target, (_, _) => ValueTask.FromResult<ProcessControlAuthorizationContext?>(new("worker", Authority, "test")),
-            new("worker", TimeSpan.FromMinutes(5)), new((_, _) => ValueTask.FromResult(true), retryDelay: TimeSpan.Zero), prerequisite);
-
-        internal void Restart() => Store = new InMemoryProcessDurableStore(ProcessDurableStoreJsonSerializer.Deserialize(
-            ProcessDurableStoreJsonSerializer.Serialize(((InMemoryProcessDurableStore)Store).CaptureDocument())));
-
-        internal async Task<(EntityTransitionOperationReceipt Acceptance1, EntityTransitionOperationReceipt Confirmation1,
-            EntityTransitionOperationReceipt Acceptance2, EntityTransitionOperationReceipt Confirmation2)> TwoCycles()
-        {
-            var a1 = await Execute(Tenders, Model.Tender, "tender-1", Model.Accept, new EpisodeCommand(1));
-            var c1 = await Execute(Tenders, Model.Tender, "tender-1", Model.ConfirmReceipt, new EpisodeCommand(1));
-            await Execute(Tenders, Model.Tender, "tender-1", Model.Resubmit, new EpisodeCommand(2));
-            var a2 = await Execute(Tenders, Model.Tender, "tender-1", Model.Accept, new EpisodeCommand(2));
-            var c2 = await Execute(Tenders, Model.Tender, "tender-1", Model.ConfirmReceipt, new EpisodeCommand(2));
-            return (a1, c1, a2, c2);
-        }
-
-        internal async Task<EntityTransitionOperationReceipt> Execute<TState>(InMemoryEntityOutboxRepository repository,
-            EntityDefinition entity, string id, Transition<TState, EpisodeCommand, string> transition, EpisodeCommand command) where TState : notnull
-        {
-            var before = (await repository.TryGet(Context, id, EntityReadOptions.Full.WithPartitionKey("test")))!;
-            var plan = transition.Compile().Plan!;
-            var occurrence = new ProcessOperationOccurrence(new(new(OperationPrefix + "/" + ++operation), new("attempt")),
-                new("activation"), new("token"), new("invoke"), occurrence: 0);
-            var input = PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(command));
-            var decision = TransitionReferenceInterpreter.DecideFullState(plan, occurrence.Activation, input,
-                PortableValue.Concrete(plan.Definition.Observation, ObservationValue.FromObject(before.Entity.Observation.Fields)));
-            Assert.Equal(TransitionDecisionKind.Applied, decision.Kind);
-            var request = new EntityTransitionOperationRequest(occurrence, Authority, decision.Evidence.Definition,
-                new(new(repository.EntityType), before.Entity.EntityId), input);
-            var candidate = TransitionStateProjector.ApplyToEntity(entity, id, decision, before.Entity);
-            var commit = new EntityTransitionOperationCommit(request, new(candidate.Snapshot, before.ConcurrencyToken),
-                decision.Kind, ProcessOperationResult.Completed(decision.Outcome!), decision.GuaranteeDemands, decision.Evidence);
-            return (await repository.CommitTransitionOperation(Context, commit)).Receipt!;
-        }
-    }
 
     sealed class LostAcknowledgement(MachineReactionTarget inner) : MachineReactionTarget(inner.Transition, inner.Authority)
     {

@@ -47,5 +47,32 @@ public static class TraceEvaluationCodes
     /// <summary>Observation identities, order, mapping or completeness are contradictory or malformed.</summary>
     public const string InvalidObservation = "assurance.observation.invalid";
 
+    /// <summary>The incremental reference profile requires one completely enumerated mapping.</summary>
+    public const string MonitorProfile = "assurance.monitor.profile";
+
+    /// <summary>A newly delivered occurrence contradicts an earlier completeness certificate.</summary>
+    public const string MonitorLateObservation = "assurance.monitor.lateObservation";
+
+    /// <summary>An update regresses completeness or changes a previously closed boundary.</summary>
+    public const string MonitorFrontierRegression = "assurance.monitor.frontierRegression";
+
+    /// <summary>A retained monitor checkpoint is malformed, incompatible or fails independent verification.</summary>
+    public const string MonitorCheckpoint = "assurance.monitor.checkpoint";
+
+    /// <summary>A retained correction lacks its required lineage or mapping evidence.</summary>
+    public const string MonitorCorrection = "assurance.monitor.correction";
+
+    /// <summary>Transport envelope is malformed, unsupported or carries prohibited completeness assertions.</summary>
+    public const string TelemetryEnvelope = "assurance.telemetry.envelope";
+
+    /// <summary>Activity source is not the explicitly registered semantic observation source.</summary>
+    public const string TelemetrySource = "assurance.telemetry.source";
+
+    /// <summary>Contract, target, epoch or mapping evidence differs from the pinned binding.</summary>
+    public const string TelemetryBinding = "assurance.telemetry.binding";
+
+    /// <summary>Transport payload exceeds its configured per-event or aggregate activity bound.</summary>
+    public const string TelemetryPayloadLimit = "assurance.telemetry.payloadLimit";
+
     internal static string Expression(PortableExpressionEvaluationError error) => "assurance.expression." + error;
 }

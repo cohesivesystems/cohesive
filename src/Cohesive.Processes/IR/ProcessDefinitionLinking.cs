@@ -407,10 +407,12 @@ public sealed class ProcessDefinitionValidationContext
     /// <paramref name="definitions"/> contains a <see langword="null"/> entry, repeats an exact reference, or supplies
     /// different fingerprints for the same definition identity and semantic revision.
     /// </exception>
+    /// <param name="nonEmittingOperations">Exact linked operations proven by the target to produce no interactions.</param>
     public ProcessDefinitionValidationContext(
         IEnumerable<ProcessDefinitionLink>? definitions = null,
         InteractionContractCatalog? interactionContracts = null,
-        ShapeGraph? shapeGraph = null)
+        ShapeGraph? shapeGraph = null,
+        IEnumerable<ExecutionDefinitionReference>? nonEmittingOperations = null)
     {
         var candidates = definitions is null ? [] : definitions.ToImmutableArray();
         if (candidates.Any(static candidate => candidate is null))
@@ -445,9 +447,16 @@ public sealed class ProcessDefinitionValidationContext
 
         this.definitions = ordered.ToImmutableDictionary(static candidate => candidate.Definition);
         DefinitionLinks = ordered;
+        NonEmittingOperations = nonEmittingOperations?.ToImmutableHashSet() ?? [];
+        if (NonEmittingOperations.Any(reference => !this.definitions.TryGetValue(reference, out var link)
+            || link.Kind is not (ProcessDefinitionLinkKind.Transition or ProcessDefinitionLinkKind.RelationQuery)))
+            throw new ArgumentException("Non-emission evidence requires an exact linked data operation.", nameof(nonEmittingOperations));
         InteractionContracts = interactionContracts;
         ShapeGraph = shapeGraph ?? interactionContracts?.ShapeGraph;
     }
+
+    /// <summary>Target evidence for exact data operations. Unattested operations may emit.</summary>
+    public ImmutableHashSet<ExecutionDefinitionReference> NonEmittingOperations { get; }
 
     /// <summary>Exact definition links in deterministic canonical-reference order.</summary>
     public ImmutableArray<ProcessDefinitionLink> DefinitionLinks { get; }
