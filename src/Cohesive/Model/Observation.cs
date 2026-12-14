@@ -190,12 +190,10 @@ public sealed class Observation : IEquatable<Observation>, IObservationFieldRead
         }
 
         // Only this complete row is initialized. Neighboring ranges belong to other rows.
-        internal ObservationValue AdmitRow(ObservationValue[] slots, int offset)
+        internal void ValidateRow(ObservationValue[] slots, int offset)
         {
             if (scalarGuard is null || !scalarGuard(slots, offset))
                 Validate(slots.AsSpan(offset, Layout.Count));
-            return ObservationValue.FromOrdinalFields(new(Layout,
-                ImmutableCollectionsMarshal.AsImmutableArray(slots), Layout.Count, offset));
         }
 
         internal void Validate(ReadOnlySpan<ObservationValue> values)

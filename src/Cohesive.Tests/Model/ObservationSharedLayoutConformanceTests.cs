@@ -195,8 +195,17 @@ public sealed class ObservationSharedLayoutConformanceTests
 
         ObservationValue[] batch = [.. slots, .. slots];
         batch[5] = ObservationValue.FromString("b");
-        var first = admission.AdmitRow(batch, 0);
-        var second = admission.AdmitRow(batch, 3);
+        var page = new ObservationValue.OrdinalPage(admission, batch);
+        var first = page.Admit(0);
+        var second = page.Admit(3);
+        Assert.Null(first.CompositeStorage);
+        Assert.Null(second.CompositeStorage);
+        Assert.NotEqual(first, second);
+        Assert.False(second.TryGetProperty("missing", out _));
+        Assert.Equal("b", second.Fields!["id"].String);
+        Assert.Equal("a", first.GetProperty("id").String);
+        Assert.Equal(second, ObservationValue.FromObject(second.Fields));
+        Assert.Equal(CanonicalRow().Value.GetHashCode(), first.GetHashCode());
         Assert.Equal(CanonicalRow().Value, first);
         Assert.Equal("b", second.GetProperty("id").String);
         Assert.Equal(3, first.Fields!.Count);
@@ -204,11 +213,12 @@ public sealed class ObservationSharedLayoutConformanceTests
         ObservationValue[] invalid = [.. slots, .. slots, .. slots];
         invalid[5] = ObservationValue.Null;
         Assert.False(guard(invalid, 3));
-        Assert.Throws<ArgumentException>(() => admission.AdmitRow(invalid, 3));
+        Assert.Throws<ArgumentException>(() => new ObservationValue.OrdinalPage(admission, invalid).Admit(3));
 
         var before = GC.GetAllocatedBytesForCurrentThread();
         for (var i = 0; i < 256; i++)
-            if (!guard(slots, 0)) throw new InvalidOperationException();
+            if (!guard(slots, 0) || page.Admit(3).GetProperty("id").String != "b")
+                throw new InvalidOperationException();
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
 
         slots[1] = ObservationValue.FromString("42");

@@ -9,27 +9,40 @@ static class RootedInputAdmission<T> where T : notnull
     sealed record Reader(Observation.CompleteProjectionAdmission Admission, ObservationValue.ScalarProjection Project);
     static readonly WeakPreparationCache<ObservationLayout, Reader?> readers = new();
 
-    internal static Func<T, Observation> Prepare(GraphShapeId shape) =>
-        Prepare(shape, static row => row, static (admission, slots, _) => admission.Admit(ImmutableCollectionsMarshal.AsImmutableArray(slots)), 1);
+    static Reader? GetReader(GraphShapeId shape) =>
+        readers.Get(ObservationLayout.Create(shape), static layout =>
+            ObservationValue.CompileCompleteScalarProjection(typeof(T), layout) is { } project
+                ? new(new(layout), project) : null);
 
-    internal static Func<T, ObservationValue> PrepareValue(GraphShapeId shape, int count = 1) =>
-        Prepare(shape, static row => row.Value, static (admission, slots, offset) => admission.AdmitRow(slots, offset), count);
-
-    static Func<T, TResult> Prepare<TResult>(GraphShapeId shape, Func<Observation, TResult> fallback,
-        Func<Observation.CompleteProjectionAdmission, ObservationValue[], int, TResult> admit, int count)
+    internal static Func<T, Observation> Prepare(GraphShapeId shape)
     {
-        var layout = ObservationLayout.Create(shape);
-        var reader = readers.Get(layout, static l => ObservationValue.CompileCompleteScalarProjection(typeof(T), l)
-            is { } project ? new(new(l), project) : null);
-        var rows = new PageFieldRows<ObservationValue>(layout.Count, count);
+        var reader = GetReader(shape);
         return value =>
         {
             ArgumentNullException.ThrowIfNull(value);
             if (reader is null || value.GetType() != typeof(T))
-                return fallback(Observation.Create(shape, ObservationValue.FromObject(value)));
+                return Observation.Create(shape, ObservationValue.FromObject(value));
+            var slots = new ObservationValue[reader.Admission.Layout.Count];
+            reader.Project(value, slots, 0);
+            return reader.Admission.Admit(ImmutableCollectionsMarshal.AsImmutableArray(slots));
+        };
+    }
+
+    internal static Func<T, ObservationValue> PrepareValue(GraphShapeId shape, int count = 1)
+    {
+        var reader = GetReader(shape);
+        var width = reader?.Admission.Layout.Count ?? 0;
+        var rows = new PageFieldRows<ObservationValue>(width, count);
+        ObservationValue.OrdinalPage? page = null;
+        return value =>
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            if (reader is null || value.GetType() != typeof(T))
+                return Observation.Create(shape, ObservationValue.FromObject(value)).Value;
             var (slots, offset) = rows.Take();
             reader.Project(value, slots, offset);
-            return admit(reader.Admission, slots, offset);
+            if (offset == 0) page = new(reader.Admission, slots);
+            return page!.Admit(offset);
         };
     }
 }

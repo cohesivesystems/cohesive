@@ -23,6 +23,23 @@ public sealed class LoadSearchPageTests
         string? Preferences, string? Profile, IReadOnlyList<Item> Stops, IReadOnlyList<Item> Shipments,
         IReadOnlyList<Item> Events, IReadOnlyList<Item> Notes);
 
+    [Fact]
+    public void AdmittedRowsStayIndependentAcrossChunksAndCountUnderestimates()
+    {
+        var shape = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
+            .AddShape<Customer>().BuildResult().GetShape<Customer>();
+        var admit = RootedInputAdmission<Customer>.PrepareValue(shape, 1100);
+        var rows = Enumerable.Range(0, 1102).Select(i => new Customer($"c{i}", $"name{i}")).ToArray();
+        var snapshot = rows.Select(admit).ToArray();
+        for (var i = 0; i < rows.Length; i++)
+        {
+            var expected = Observation.Create(shape, ObservationValue.FromObject(rows[i])).Value;
+            Assert.Equal(expected, snapshot[i]);
+            foreach (var (name, value) in expected.Fields!)
+                Assert.Equal(value, snapshot[i].GetProperty(name));
+        }
+    }
+
     static RootedRelation<Document> Search()
     {
         var a = RelationQuery.Expression();
