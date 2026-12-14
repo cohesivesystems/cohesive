@@ -218,6 +218,40 @@ public sealed class FixedRequestIdentityTests
         await app.Build()(http);
     }
 
+    [Fact]
+    public async Task Custom_operation_scope_is_used_and_disposed_on_failure()
+    {
+        var services = new ServiceCollection().AddLogging().AddRequestOperationContext(registerHttpContextAccessor: false);
+        var custom = new CustomScope();
+        services.AddSingleton<IOperationContextScopeFactory>(custom);
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var app = new ApplicationBuilder(provider);
+        app.UseRequestOperationContext();
+        app.Run(async http =>
+        {
+            await Task.Yield();
+            Assert.Same(http.RequestServices.GetRequiredService<OperationContext>(), custom.Current);
+            throw new InvalidDataException();
+        });
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            app.Build()(new DefaultHttpContext { RequestServices = scope.ServiceProvider }));
+        Assert.Null(custom.Current);
+    }
+
+    sealed class CustomScope : IOperationContextScopeFactory, IDisposable
+    {
+        internal OperationContext? Current { get; private set; }
+
+        public IDisposable Push(OperationContext context)
+        {
+            Current = context;
+            return this;
+        }
+
+        public void Dispose() => Current = null;
+    }
+
     sealed class RequestTag : IHttpOperationContextEnricher
     {
         public ValueTask<OperationContext> EnrichAsync(HttpContext http, OperationContext context)

@@ -199,7 +199,9 @@ public static class OperationContextApplicationBuilderExtensions
                 ?? await CreateOperationContextAsync(httpContext.RequestServices, httpContext).ConfigureAwait(false);
             httpContext.RequestServices.GetService<RequestBinding>()?.Bind(operationContext);
             httpContext.Items[RequestOperationContextKey] = operationContext;
-            using var scope = scopeFactory.Push(operationContext);
+            var ambient = scopeFactory as AmbientOperationContextAccessor;
+            using var scope = ambient is null ? default : ambient.Enter(operationContext);
+            using var customScope = ambient is null ? scopeFactory.Push(operationContext) : null;
             await next(httpContext).ConfigureAwait(false);
         }
     }

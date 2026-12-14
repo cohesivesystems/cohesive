@@ -15,6 +15,23 @@ public sealed class OperationContextTests
     }
 
     [Fact]
+    public async Task Disposing_an_old_scope_twice_does_not_reset_a_later_operation()
+    {
+        using var services = new ServiceCollection().AddCohesiveOperationContext().BuildServiceProvider();
+        var accessor = services.GetRequiredService<AmbientOperationContextAccessor>();
+        var old = accessor.Push(accessor.Create());
+        old.Dispose();
+        var next = accessor.Create();
+        using (accessor.Enter(next))
+        {
+            await Task.Yield();
+            old.Dispose();
+            Assert.Same(next, accessor.Current);
+        }
+        Assert.Null(accessor.Current);
+    }
+
+    [Fact]
     public void AmbientAccessor_Push_RestoresPriorContext()
     {
         using var services = new ServiceCollection()
