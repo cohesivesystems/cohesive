@@ -40,6 +40,63 @@ open scoped Cohesive.TransitionSyntax
 example : (submit.action.decide draft.initial ()).toOption.map (·.outcome) =
     some (SubmissionResult.member "submitted") := rfl
 
+-- Both spellings elaborate to the same decision, including the refinement
+-- on quantity. A plain integer row with the same layout is a different command.
+private def inlineReserve := transition InventoryItem "inventory/reserve" 1 {
+  command Adjust
+  returns ReserveResult
+  require cmd.quantity <= entity.available else .insufficient
+  set available := entity.available - cmd.quantity
+  return .reserved
+}
+
+example : { inlineReserve with source := reserve.source } = reserve := rfl
+#guard !(reserve.input.violations (0, ())).isEmpty
+#guard (reserve.input.violations (1, ())).isEmpty
+
+-- The event observes the old row after the candidate write. The command and
+-- entity intentionally have a field with the same name and scalar contract.
+private def Counts := shape { available : integer }
+private def observedReserve : Transition InventoryItem Counts ReserveResult Counts :=
+  transition "inventory/observed" 1 fun before requested => do
+    require requested.available <= before.available else .insufficient
+    set available := before.available - requested.available
+    if requested.available == 1 then {
+      emit { available := before.available }
+      return .reserved
+    } else { return .reserved }
+
+example : observedReserve.action.decide ("sku1", "local", 5, ()) (1, ()) =
+    .ok ⟨("sku1", "local", 4, ()), [(5, ())], ReserveResult.member "reserved"⟩ := rfl
+example : observedReserve.action.decide ("sku1", "local", 5, ()) (6, ()) =
+    .error (ReserveResult.member "insufficient") := rfl
+
+example : True := by
+  fail_if_success
+    let _ : Transition InventoryItem (shape { quantity : integer }) ReserveResult := reserve
+  fail_if_success
+    let _ : Transition Order Adjust ReserveResult := reserve
+  fail_if_success
+    let _ : Transition InventoryItem Adjust ReserveResult :=
+      transition "bad" 1 fun item amount => do
+        require cmd.quantity <= item.available else .insufficient
+        return .reserved
+  fail_if_success
+    let _ : Transition InventoryItem Adjust ReserveResult :=
+      transition "bad" 1 fun item amount => do
+        set available := amount.available
+        return .reserved
+  fail_if_success
+    let _ : Transition InventoryItem Adjust ReserveResult :=
+      transition "bad" 1 fun _ _ => do
+        emit { available := 1 }
+        return .reserved
+  fail_if_success
+    let _ : Transition InventoryItem Adjust ReserveResult :=
+      transition "bad" 1 fun _ _ => do
+        return .released
+  trivial
+
 private def notified := transition Order "orders/notify" 1 {
   emits (shape { id : text })
   returns SubmissionResult
@@ -109,13 +166,13 @@ private def diagnostic (app : Application) : String :=
   }).contains "invalid HTTP status"
 
 -- A record update must not redirect the public binding or a private step.
-private def changed : Operation Order :=
+private def changed : Transition Order Shape.nil SubmissionResult :=
   { submit with action := transition { return .submitted } }
 
 #guard diagnostic { store with endpoints := [
     .post "submit" "/submit/{id}" changed (respond { submitted => 200, notDraft => 409 })] } ==
   "conflicting definition for 'orders/submit@1'"
-#guard diagnostic { store with entities := [{ orders with transitions := [changed] }, stock] } ==
+#guard diagnostic { store with entities := [{ orders with transitions := [.pack changed] }, stock] } ==
   "conflicting definition for 'orders/submit@1'"
 
 -- Different projections, initializers and even kinds can reuse a name in
@@ -129,7 +186,7 @@ private def partialOrder : IR.PointRead Order where
 private def submitted : IR.Create Order :=
   { draft with initial := ("", "local", OrderStatus.member "submitted", ()) }
 
-private def impostor : Operation Order :=
+private def impostor : Transition Order Shape.nil SubmissionResult :=
   { submit with id := orderSummary.id }
 
 #guard diagnostic { store with endpoints := [.get "order" "/orders/{id}" partialOrder] } ==

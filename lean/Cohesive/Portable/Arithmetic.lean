@@ -47,7 +47,7 @@ private def body : Body s c e o → Check s c
   | .ret v => expression v
 
 /-- Guards stop at the first rejection. All evaluated expressions read the same snapshot. -/
-def safety (t : Transition s c e o) : Option (Expr s c flag) :=
+def safety (t : Cohesive.Transition s c e o) : Option (Expr s c flag) :=
   t.guards.foldr (fun (p, r) rest => all (expression p) (selected p rest (expression r)))
     (body t.body)
 
