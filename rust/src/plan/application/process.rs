@@ -351,7 +351,7 @@ impl Permit {
     fn acquire() -> Option<Self> {
         use std::sync::atomic::Ordering::Relaxed;
         WORKERS
-            .fetch_update(Relaxed, Relaxed, |n| (n < EXTRA_WORKERS).then_some(n + 1))
+            .try_update(Relaxed, Relaxed, |n| (n < EXTRA_WORKERS).then_some(n + 1))
             .ok()
             .map(|_| Self)
     }
