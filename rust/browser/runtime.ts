@@ -44,7 +44,7 @@ export type ReferenceKeys<Links extends readonly {
   };
 };
 
-interface Binding {
+export interface Binding {
   readonly entity: string;
   readonly operation: string;
   readonly revision: string;
@@ -81,7 +81,7 @@ async function pinned(response: Response, revision: string) {
 }
 
 /** Read a current projection in the server-bound partition without loading Wasm. */
-export function bindRead<Result>(revision: string, path: string) {
+function bindRead<Result>(revision: string, path: string) {
   return async (origin: string, id: string, signal?: AbortSignal): Promise<Result | undefined> => {
     if (!valid(id)) throw new Error("Invalid entity ID");
     const response = await fetch(new URL(origin).origin + path.replace("{id}", id), {
@@ -96,7 +96,9 @@ export function bindRead<Result>(revision: string, path: string) {
 
 /** Bind generated application types to one exact model revision. */
 export function bind<State, Command, Outcome extends string,
-  Key extends string | PartitionKey = string, References = never, Event = string>(binding: Binding) {
+  Key extends string | PartitionKey = string, References = never, Event = string, ReadResult = never>(
+  binding: Binding & ([ReadResult] extends [never] ? { get?: never } : { get: string }),
+) {
   const { revision, post } = binding;
   type Result = Decision<State, Outcome, Event> &
     ([References] extends [never] ? unknown : { readonly references: References });
@@ -158,5 +160,8 @@ export function bind<State, Command, Outcome extends string,
     return result;
   }
 
-  return Object.freeze({ ...binding, load, invoke });
+  const access = binding.get === undefined ? {} : { read: bindRead<ReadResult>(revision, binding.get) };
+  // The binding above requires a GET route exactly when a result type was supplied.
+  type Access = [ReadResult] extends [never] ? {} : { read: ReturnType<typeof bindRead<ReadResult>> };
+  return Object.freeze({ ...binding, load, invoke, ...access as Access });
 }

@@ -163,7 +163,9 @@ The `change` field selects the branch on a single locked row.
 `GET /inventory/sku1` reads the same row in the fixed `west` partition.
 Expect `{"sku":"sku1","available":5}` initially and three after reserving two.
 A missing valid ID returns 404. Query parameters cannot choose the partition.
-The read is advisory. The reserve guard always checks current stock again.
+GET and POST may share a URL. The method selects the handler. Per-key
+reader-writer locks keep snapshots stable during serialization and allow
+concurrent readers. Writers wait for those readers. The read is advisory. The reserve guard always checks current stock again.
 This example exposes adjustment across partitions for testing. It has no IAM.
 
 [PointRead](../lean/Cohesive/Portable/IR.lean) associates a result shape with
@@ -173,8 +175,8 @@ checks the exact root revision and resolves the selected columns to slots.
 Older strict decoders reject the extra section. Artifacts without a read keep
 their original encoding. The current codec is handwritten pending #714.
 
-For applications with a read, the generated TypeScript module exports
-`read(origin, id, signal?)`. It returns the projected row or `undefined` for
+For applications with a read, the generated TypeScript client exposes
+`app.read(origin, id, signal?)`. It returns the projected row or `undefined` for
 a missing entity. A stale revision throws. No Wasm initialization is required.
 
 | Condition | HTTP | Result |

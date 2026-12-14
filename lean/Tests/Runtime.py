@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 CLI = shutil.which("cohesive")
@@ -328,23 +329,40 @@ def check_inventory(directory):
         assert get("/inventory/east/sku1")[0] == 404
         assert get(expected="stale")[0] == 412
         assert post(port, "sku1", {}, "/inventory/{id}")[0] == 405
-        west = present
         for qty in [2**31, -2**31 - 1, 2**63]:
             code, result, _ = adjust("west", {"change": "Release", "quantity": qty})
             assert code == 422 and result["errors"][0]["path"] == "/quantity"
         for case in cases:
+            projection = case.pop("read")
             before, cmd = case.pop("before"), case.pop("command")
             code, actual, _ = adjust(before["partition"], cmd)
             assert code == status[case["outcome"]] and actual == case, (case, actual)
-            if before["partition"] == "west":
-                west = {k: case["after"][k] for k in present}
-            assert get() == (200, west)
+            assert get() == (200, projection)
             assert 0 <= actual["after"]["available"] < 2**31
             if not actual["applied"]:
                 assert actual["after"] == before and not actual["emissions"]
         # The west partition finishes at five. Only two concurrent reservations of two can succeed.
-        with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            results = list(pool.map(lambda _: adjust("west", {"change": "Reserve", "quantity": 2}), range(8)))
+        start = threading.Barrier(10, timeout=10)
+
+        def reserve(_):
+            start.wait()
+            return adjust("west", {"change": "Reserve", "quantity": 2})
+
+        def observe():
+            start.wait()
+            values = []
+            for _ in range(8):
+                code, row = get()
+                assert code == 200 and row == {"sku": "sku1", "available": row["available"]}
+                values.append(row["available"])
+            # Each reader issues sequential requests. A completed reserve cannot disappear.
+            assert set(values) <= {5, 3, 1} and values == sorted(values, reverse=True), values
+
+        with concurrent.futures.ThreadPoolExecutor(10) as pool:
+            readers = [pool.submit(observe) for _ in range(2)]
+            results = list(pool.map(reserve, range(8)))
+            for reader in readers:
+                reader.result()
         assert sorted(r[1]["after"]["available"] for r in results if r[0] == 200) == [1, 3]
         assert sum(r[0] == 409 for r in results) == 6
         assert get() == (200, {"sku": "sku1", "available": 1})
@@ -354,6 +372,9 @@ def check_inventory(directory):
     bad = directory / "read.cohesive"
     for patch, error in [
         ({"partition": ""}, "invalid GET partition"),
+        ({"path": "/stock"}, "GET requires /{id}"),
+        ({"query": query | {"id": ""}}, "requires an identity"),
+        ({"query": query | {"revision": 0}}, "requires an identity"),
         ({"path": "/{partition}/{id}"}, "unsupported GET path"),
         ({"path": "/a/../{id}"}, "unsupported GET path"),
         ({"query": query | {"targetRevision": 99}}, "unresolved root"),
@@ -368,14 +389,26 @@ def check_inventory(directory):
     # Rebind the same root, rename a projected field and change the route in Lean only.
     source = entry.read_text()
     alternate = directory / "East.lean"
-    alternate.write_text(source.replace('"west", "/inventory/{id}"', '"east", "/count/{id}"')
+    alternate.write_text(source.replace('partition := "west"', 'partition := "east"')
+                         .replace('"/inventory/{id}"', '"/count/{id}"')
                          .replace("shape { sku : text, available : integer }",
                                   "shape { sku : text, units : integer }"))
     run(CLI, "build", alternate, bad)
     with serve(directory, RUNTIME, "run", bad) as (_, _, port):
         revision = json.loads(bad.read_bytes())["sha256"]
         assert get()[0] == 404
-        assert get("/count/sku1") == (200, {"sku": "sku1", "units": 2**31 - 1})
+        east = json.loads(run("lake", "env", "lean", "--run", alternate, "reads").stdout.splitlines()[0])
+        assert east == {"sku": "sku1", "units": 2**31 - 1}
+        assert get("/count/sku1") == (200, east)
+
+    # Both templates match this URL. GET uses the fixed partition and POST uses its key.
+    shared = "/partitions/west/inventory/{id}/adjust"
+    write_model(bad, model | {"pointRead": read | {"path": shared}})
+    with serve(directory, RUNTIME, "run", bad) as (_, _, port):
+        revision = json.loads(bad.read_bytes())["sha256"]
+        assert get(shared.format(id="sku1")) == (200, present)
+        assert adjust("west", {"change": "Reserve", "quantity": 2})[0] == 200
+        assert get(shared.format(id="sku1")) == (200, {"sku": "sku1", "available": 3})
 
     # An unsafe edit produces a replayed witness and cannot replace the deployed artifact.
     temp = directory / "UnsafeInventory.lean"

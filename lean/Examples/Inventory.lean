@@ -31,6 +31,11 @@ def availableStock : IR.PointRead InventoryItem where
   result := shape { sku : text, available : integer }
   project := .cons (path% sku) (.cons (path% available) .nil)
 
+def inventoryRead : Get InventoryItem where
+  query := availableStock
+  partition := "west"
+  path := "/inventory/{id}"
+
 def inventory : Application InventoryItem.schema AdjustStock
     (object StockChanged) (enumeration StockOutcome) where
   entity := .declared InventoryItem
@@ -53,20 +58,23 @@ def inventory : Application InventoryItem.schema AdjustStock
   post := ⟨"/partitions/{partition}/inventory/{id}/adjust",
     respond { reserved => 200, released => 200, invalidQuantity => 422,
               insufficientStock => 409, capacityExceeded => 409 }⟩
-  get := some ⟨availableStock, "west", "/inventory/{id}"⟩
+  get := some inventoryRead
   repository := .atomicEntity
   seeds := [("sku1", "west", 5, ()), ("sku1", "east", maxStock, ())]
 
 def reserve := StockChange.member "reserve"
 def release := StockChange.member "release"
 
+private def observed (rows : List (Record InventoryItem.schema.shape)) (id : String) : Lean.Json :=
+  Lean.toJson ((inventoryRead.eval rows id).map (encode inventoryRead.query.result))
+
 /-- Replay an ordered command trace, retaining the previous snapshot on rejection. -/
 def main (args : List String) : IO Unit := do
   if args == ["reads"] then
     for id in ["sku1", "missing"] do
-      let result := availableStock.eval inventory.seeds ⟨"west", id⟩
-      IO.println (Lean.toJson (result.map (encode availableStock.result))).compress
+      IO.println (observed inventory.seeds id).compress
   else if args == ["fixtures"] then
+    let mut rows := inventory.seeds
     for seed in inventory.seeds do
       let mut row := seed
       for (change, qty) in [(reserve, 2), (release, 2), (reserve, 6), (reserve, 0),
@@ -74,7 +82,10 @@ def main (args : List String) : IO Unit := do
           (reserve, maxStock), (reserve, 5), (reserve, 1), (release, maxStock),
           (release, 1), (reserve, maxStock), (release, 5)] do
         let cmd : Record AdjustStock.shape := (change, qty, ())
-        IO.println (fixture inventory row cmd).compress
-        if let .ok result := inventory.action.decide row cmd then row := result.after
+        let decision := fixture inventory row cmd
+        if let .ok result := inventory.action.decide row cmd then
+          rows := rows.map fun r => if InventoryItem.key r == InventoryItem.key row then result.after else r
+          row := result.after
+        IO.println (decision.setObjVal! "read" (observed rows (InventoryItem.key row).id)).compress
   else
     exportVerified inventory

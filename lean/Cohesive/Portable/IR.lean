@@ -10,8 +10,11 @@ structure PointRead (root : Entity s) where
   revision : Nat
   result : Shape
   project : Projection (Path s.shape) result
+  validIdentity : id ≠ "" ∧ 0 < revision ∧ revision < 2^53 := by decide
+  validColumns : result.names ≠ [] ∧ "" ∉ result.names ∧ result.names.Nodup := by decide
 
-/-- Reference semantics over a snapshot with unique entity keys. -/
+/-- Evaluate the already resolved query over unique entity keys. Query ID and revision
+identify the definition during linking, independently of row identity. -/
 def PointRead.eval {root : Entity s} (q : PointRead root) (rows : List (Record s.shape))
     (key : EntityKey root) : Option (Record q.result) :=
   (rows.find? fun row => root.key row == key).map fun row =>

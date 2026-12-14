@@ -85,28 +85,38 @@ async fn request(
             "application revision changed",
         );
     }
-    if let Some(read) = &plan.read
-        && let Some((_, id)) = key(&read.path, uri.path())
-    {
-        if method == Method::GET {
+    // Route identity includes the method. A GET and POST may match the same URL.
+    let path = uri.path();
+    let get = plan
+        .read
+        .as_ref()
+        .and_then(|read| key(&read.path, path).map(|(_, id)| (read, id)));
+    let id = match (method, get, key(&plan.route, path)) {
+        (Method::GET, Some((read, id)), _) => {
             let Some(entry) = live.rows.get(&(read.partition.clone(), id)) else {
                 return error(StatusCode::NOT_FOUND, "unknown entity");
             };
-            let Ok(row) = entry.lock() else {
+            // Borrow one committed snapshot through serialization. Readers can share it.
+            let Ok(row) = entry.read() else {
                 return error(StatusCode::SERVICE_UNAVAILABLE, "repository unavailable");
             };
             return reply(StatusCode::OK, read.project(&row), &plan.revision);
         }
-        if key(&plan.route, uri.path()).is_none() {
-            return error(StatusCode::METHOD_NOT_ALLOWED, "expected GET");
+        (Method::POST, _, Some(id)) => id,
+        (_, None, None) => return error(StatusCode::NOT_FOUND, "unknown route"),
+        (_, get, post) => {
+            let allow = match (get.is_some(), post.is_some()) {
+                (true, true) => "GET, POST",
+                (true, false) => "GET",
+                _ => "POST",
+            };
+            let mut response = error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            response
+                .headers_mut()
+                .insert("allow", allow.parse().unwrap());
+            return response;
         }
-    }
-    let Some(id) = key(&plan.route, uri.path()) else {
-        return error(StatusCode::NOT_FOUND, "unknown route");
     };
-    if method != Method::POST {
-        return error(StatusCode::METHOD_NOT_ALLOWED, "expected POST");
-    }
     let Some(entry) = live.rows.get(&id) else {
         return error(StatusCode::NOT_FOUND, "unknown entity");
     };
@@ -121,7 +131,7 @@ async fn request(
         }
         Err(issues) => return error(StatusCode::BAD_REQUEST, &issues.first()),
     };
-    let Ok(mut row) = entry.lock() else {
+    let Ok(mut row) = entry.write() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "repository unavailable");
     };
     let decision = match plan.decide(&row, &cmd) {

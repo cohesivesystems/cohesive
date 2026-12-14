@@ -47,11 +47,32 @@ def Binding.seed : (b : Binding s) → b.Seed → String × Record s.shape
   | .external _, pair => pair
   | .declared e _, row => ((e.key row).id, row)
 
+private def keyChar (c : Char) : Bool :=
+  c.isAlphanum || c == '_' || c == '-'
+
+/-- A fixed local scope must be addressable by the portable entity adapter. -/
+def Get.validPartition (partition : String) : Bool :=
+  !partition.isEmpty && partition.toList.all keyChar
+
+/-- Match the native route grammar. Exactly one complete segment supplies the ID. -/
+def Get.validPath (path : String) : Bool :=
+  let parts := path.toList.splitOnP (· == '/')
+  path.toList.head? == some '/' && parts.count "{id}".toList == 1 && parts.all fun part =>
+    part == "{id}".toList || (part != ['.'] && part != ['.', '.'] &&
+      part.all fun c => keyChar c || c == '.')
+
 /-- A local HTTP binding supplies the partition. Only the ID comes from the URL. -/
 structure Get (root : Entity s) where
   query : IR.PointRead root
   partition : String
   path : String
+  partitionValid : Get.validPartition partition = true := by decide
+  pathValid : Get.validPath path = true := by decide
+
+/-- Resolve the trusted partition from the binding and accept only a local ID. -/
+def Get.eval {root : Entity s} (binding : Get root) (rows : List (Record s.shape))
+    (id : String) : Option (Record binding.query.result) :=
+  binding.query.eval rows ⟨binding.partition, id⟩
 
 abbrev Binding.Get : Binding s → Type
   | .external _ => Empty

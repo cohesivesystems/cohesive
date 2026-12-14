@@ -262,7 +262,7 @@ fn validate_path(method: &str, path: &str, partitioned: bool) -> Check<()> {
     let (prefix, middle) = if partitioned {
         prefix
             .split_once("/{partition}")
-            .ok_or("partitioned POST requires /{partition} before /{id}")?
+            .ok_or_else(|| format!("partitioned {method} requires /{{partition}} before /{{id}}"))?
     } else {
         (prefix, "")
     };

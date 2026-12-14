@@ -1,4 +1,4 @@
-import { app as inventory, read } from "./inventory.js";
+import { app as inventory } from "./inventory.js";
 import { app as reservations } from "./fulfillment.js";
 import { app } from "./application.js";
 import { app as orders } from "./orders.js";
@@ -61,22 +61,19 @@ async function run() {
   await rejects(() => reservations.invoke(location.origin, "r1", {}), /partition/);
   await rejects(() => reservations.invoke(location.origin, {id:"r1", partition:"a/b"}, {}), /partition/);
   await rejects(() => reservation.preview({...rows[0].before, partition:""}, rows[0].command), /invariant/);
-  check((await read(location.origin, "sku1")).available === 5, "initial read");
-  check(await read(location.origin, "unknown") === undefined, "missing read");
-  await rejects(() => read(location.origin, "a/b"), /Invalid entity ID/);
+  check((await inventory.read(location.origin, "sku1")).available === 5, "initial read");
+  check(await inventory.read(location.origin, "unknown") === undefined, "missing read");
+  await rejects(() => inventory.read(location.origin, "a/b"), /Invalid entity ID/);
   const stockRuntime = await inventory.load(wasm, await bytes("inventory.cohesive"));
   const trace = await (await fetch("inventory.json")).json();
   check(trace.length === 28, "inventory fixtures");
-  for (const {before, command, ...expected} of trace) {
+  for (const {before, command, read, ...expected} of trace) {
     const preview = stockRuntime.preview(before, command);
     const key = {partition: before.partition, id: before.sku};
     const committed = await inventory.invoke(location.origin, key, command);
     check(canonical(preview) === canonical(expected), "inventory preview " + canonical(preview));
     check(canonical(committed) === canonical(expected), "inventory HTTP " + canonical(committed));
-    if (before.partition === "west") {
-      const {sku, available} = expected.after;
-      check(canonical(await read(location.origin, sku)) === canonical({sku, available}), "stock read");
-    }
+    check(canonical(await inventory.read(location.origin, before.sku)) === canonical(read), "stock read");
   }
   for (const quantity of [2 ** 31, -(2 ** 31) - 1]) {
     const invalid = stockRuntime.validate({change: "Reserve", quantity});

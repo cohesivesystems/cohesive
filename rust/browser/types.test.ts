@@ -8,6 +8,8 @@ export async function check(wasm: ArrayBuffer, artifact: ArrayBuffer): Promise<O
   const local = await app.load(wasm, artifact);
   const candidate = local.preview(state, command);
   const outcome: Outcome = candidate.outcome;
+  // @ts-expect-error Fleet declares no read.
+  await app.read("http://localhost", "ready");
   // @ts-expect-error Shape checking must reject incomplete commands.
   local.preview(state, {});
   // @ts-expect-error A flag is not an integer.
@@ -62,12 +64,12 @@ export async function addresses(key: ReservationKey) {
   return {order, item, outcome, reason, quantity};
 }
 
-import { app as inventory, read, type Command as AdjustStock } from "./inventory.js";
+import { app as inventory, type Command as AdjustStock } from "./inventory.js";
 export async function reserveTwo() {
   const command: AdjustStock = {change: "Reserve", quantity: 2};
   // @ts-expect-error A result token cannot specify an operation.
   const wrong: AdjustStock = {change: "Reserved", quantity: 2};
-  const item = await read("http://localhost", "sku1");
+  const item = await inventory.read("http://localhost", "sku1");
   if (item) {
     const count: number = item.available;
     // @ts-expect-error the projection omits the partition

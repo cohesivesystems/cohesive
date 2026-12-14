@@ -2,14 +2,14 @@
 use crate::{Plan, plan::Row};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, RwLock},
 };
 
 mod http;
 
 struct Live {
     plan: Plan,
-    rows: BTreeMap<(String, String), Mutex<Row>>,
+    rows: BTreeMap<(String, String), RwLock<Row>>,
 }
 
 /// One in-memory service and its replaceable application revision.
@@ -22,7 +22,7 @@ impl Host {
         let rows = plan
             .seeds
             .iter()
-            .map(|(id, row)| (id.clone(), Mutex::new(row.clone())))
+            .map(|(id, row)| (id.clone(), RwLock::new(row.clone())))
             .collect();
         Self(Arc::new(RwLock::new(Live { plan, rows })))
     }

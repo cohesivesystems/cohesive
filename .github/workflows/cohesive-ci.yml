@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - 'codex/lean-*'
   push:
     branches:
       - main
@@ -36,6 +37,7 @@ jobs:
       - name: Check Lean proofs and SMT replay
         run: |
           lake build
+          lake env lean design/Inference.lean
           lake env lean --run Tests/SMT.lean
       - name: Check portable applications against the Rust HTTP runtime
         run: |
@@ -62,6 +64,7 @@ jobs:
           bash Tests/Bridge.sh
 
   build-test-pack:
+    if: ${{ github.event_name != 'pull_request' || github.base_ref == 'main' }}
     runs-on: ubuntu-latest
     services:
       fulfillment-scheduler:
@@ -195,7 +198,7 @@ jobs:
           COHESIVE_ORDER_EXAMPLE_TEST_CONNECTION_STRING: Host=127.0.0.1;Port=5432;Database=postgres;Username=postgres;Password=cohesive-test-only
 
   notify-slack:
-    if: ${{ always() && github.event_name == 'pull_request' }}
+    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'main' }}
     needs: build-test-pack
     runs-on: ubuntu-latest
 

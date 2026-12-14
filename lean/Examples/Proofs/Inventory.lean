@@ -55,3 +55,26 @@ theorem compensate (sku part : String) (n q : Int) (capacity : n ≤ maxStock)
   rw [reserve_exact sku part n q pos enough]
   simp only [bind, Except.bind, release_exact sku part (n - q) q pos (by omega), Int.sub_add_cancel]
   rfl
+
+open Cohesive.Portable
+
+-- Static failures belong at the declaration, before export or Rust admission.
+example : True := by
+  let _ : Get InventoryItem := { query := availableStock, partition := "a-1", path := "/stock/{id}" }
+  fail_if_success
+    let _ : Get InventoryItem := { query := availableStock, partition := "", path := "/stock/{id}" }
+  fail_if_success
+    let _ : Get InventoryItem := { query := availableStock, partition := "a/b", path := "/stock/{id}" }
+  fail_if_success
+    let _ : Get InventoryItem := { query := availableStock, partition := "a", path := "/stock" }
+  fail_if_success
+    let _ : Get InventoryItem := { query := availableStock, partition := "a", path := "/../{id}" }
+  fail_if_success
+    let _ : Get InventoryItem := { query := availableStock, partition := "a", path := "/{id}/{id}" }
+  fail_if_success
+    let _ : Get InventoryItem := { query := availableStock, partition := "a", path := "/{partition}/{id}" }
+  fail_if_success
+    let _ : IR.PointRead InventoryItem := { availableStock with id := "" }
+  fail_if_success
+    let _ : IR.PointRead InventoryItem := { availableStock with revision := 0 }
+  trivial
