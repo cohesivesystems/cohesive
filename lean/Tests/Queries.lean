@@ -39,12 +39,67 @@ private def reservationIds := relation sources fun p : (shape { id : text }) => 
   select { reservationId := r.id }
 }
 
+-- Retain the SKU partition even though it isn't an output column.
+private def counts := relation sources fun p : DemandFilter => {
+  from r in Reservation where r.orderId == p.orderId
+  groupBy { sku := r.sku } into g
+  aggregate { n := count(), released := any(r.released) }
+}
+
+-- An empty mean must report its own label, even without a preceding minimum.
+private def averageOnly := relation sources fun p : DemandFilter => {
+  from r in Reservation where r.orderId == p.orderId
+  aggregate { mean := avgFloor(r.quantity) where r.released == false }
+}
+
+private def unindexed := relation sources fun _p : DemandFilter => {
+  from r in Reservation where r.released == false
+  aggregate { n := count() }
+}
+
+private def filtered := relation sources fun p : DemandFilter => {
+  from r in Reservation where r.orderId == p.orderId
+  groupBy { sku := r.sku } into g
+  aggregate {
+    sku := g.sku, units := sum(r.quantity),
+    low := min(r.quantity) where r.released == false,
+    mean := avgFloor(r.quantity) where r.released == false
+  }
+}
+
+-- B comes first. Filtering on the final total must never conceal an error.
+private def unorderedRows : sources.Snapshot :=
+  ⟨([("r", "west", "A", "B", 1, false, ()),
+     ("s", "west", "A", "A", 4, false, ()),
+     ("t", "west", "A", "B", 5, true, ()),
+     ("u", "west", "A", "b", 0, false, ())], [], [], ())⟩
+
+private def competingFailures : sources.Snapshot :=
+  ⟨([("r", "west", "A", "Z", 1, true, ()),
+     ("s", "west", "A", "A", Int64.maxValue.toInt, false, ()),
+     ("t", "west", "A", "A", 1, false, ())], [], [], ())⟩
+
 def main : IO Unit := do
   let edge : List (String × sources.Snapshot × Record DemandFilter) :=
     [[Int64.maxValue.toInt, 1, -1], [Int64.maxValue.toInt, 1],
      [Int64.minValue.toInt, -1], [-2, 1], [], [3, 3, 3]].map fun ns =>
        ("west", quantities ns, "A", 0, ())
-  suite "active" activeDemand (matrix ++ edge)
+  let boundary : List (String × sources.Snapshot × Record DemandFilter) :=
+    let lo := Int64.minValue.toInt
+    let hi := Int64.maxValue.toInt
+    let b : Int := 4294967296
+    [[lo, lo], [hi, hi], [lo, hi], [hi, lo, lo], [lo, -1, 1], [hi, 1, -1],
+     [lo, -1], [lo, b-1, -b], [hi, 1-b, b], [hi, hi-1], [hi, lo, -1],
+     [-b, -b+1, b-1], [b-1, b+1, -1], [-1, -2], [0]].map fun ns =>
+       ("west", quantities ns, "A", lo, ())
+  let special : List (String × sources.Snapshot × Record DemandFilter) :=
+    [("west", unorderedRows, "A", (0 : Int), ()), ("west", competingFailures, "A", (3 : Int), ())]
+  let cases := matrix ++ edge ++ boundary ++ special
+  suite "active" activeDemand cases
+  suite "counts" counts cases
+  suite "filtered" filtered cases
+  suite "mean" averageOnly cases
+  suite "unindexed" unindexed [("west", fixture, "A", 0, ())]
   suite "correlated" correlatedDemand (matrix ++ edge)
   suite "fulfillment/order-coverage" orderCoverage matrix
   suite "joined" demandWithStock matrix
@@ -53,8 +108,8 @@ def main : IO Unit := do
     ["A", "B", "C"].map fun id => (part, withItems, id, ())
   suite "historical" availability.plan byOrder
   suite "reservationIds" reservationIds byOrder
-  suite "stats" stats (matrix ++ edge)
-  suite "spread" spread edge
+  suite "stats" stats cases
+  suite "spread" spread cases
   suite "exists" hasDemand matrix
   suite "scalar" singleSku matrix
   suite "joinSingle" joinSingle matrix

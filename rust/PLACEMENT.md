@@ -33,7 +33,8 @@ The CLI does not open provider connections.
 
 The [C# reconciliation](RELATIONS-PARITY.md) maps each supported behavior
 to a reference implementation and tracks provider-specific gaps. Placement
-v2 changes the deployment and explanation formats. Replace the original
+v3 adds [scoped aggregation](AGGREGATES.md) and changes physical fingerprints.
+For deployments predating v2, replace the original
 top-level profile string on each binding with the versioned `adapter`
 object shown in the examples and approve a fresh physical fingerprint.
 The Lean artifact and its logical identity are unchanged.
@@ -109,8 +110,9 @@ row limit plus one. A consumer must reject an overflow probe row.
 A point reader that discards duplicates cannot satisfy this contract.
 The split requires a different domain and explicit `transfer` grants for
 every intermediate field, including outbound join keys. The authorized
-partition is implicit in both requests. Grouping, computed projections,
-derived joins and correlation remain memory-only in this release.
+partition is implicit in both requests. [Aggregate pushdown](AGGREGATES.md)
+uses one statement over an indexed source. Computed projections, groups
+over joins and correlation remain memory-only in this release.
 
 ## Exercise the split
 
@@ -148,4 +150,5 @@ module. With the repository's `postgres:16-alpine` Docker image already
 present, add `--postgres` to execute the generated statements in a disposable,
 network-isolated database. Both database tests compare the full ordered
 join and an ID-only projection with Lean, and the mixed driver with its
-scoped input fixture.
+scoped input fixture. They also check ordered groups, exact integer
+arithmetic, named errors and input probes against the aggregate contract.

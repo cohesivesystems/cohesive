@@ -25,13 +25,20 @@ simulated mixed join. The two engines run actual generated statements.
 The split tests check the database driver separately from the simulated
 transport. They do not establish live cross-provider guarantees.
 
+## Native aggregation
+
+The [PostgreSQL compiler](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.cs)
+accumulates integer sums in numeric and checks narrowing at group boundaries.
+The Rust [aggregate renderer](src/plan/query/sql/aggregate.rs) follows that
+rule and retains unprojected keys and empty global groups. Lean specifies
+a floor average, distinct from the C# decimal average. The
+[SQLite dialect](../src/adapters/Cohesive.Adapters.SQLite/SqliteSqlDialect.cs)
+provides aggregate grammar. SQLite needs separate evidence for integer
+accumulation across cancellation. See [arithmetic and limits](AGGREGATES.md)
+and the [cross-engine comparisons](../lean/Tests/Aggregates.py).
+
 ## Remaining differences
 
-- **Native aggregation.** The [PostgreSQL compiler](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.cs)
-  accumulates integer sums in numeric and narrows at each group boundary.
-  Before adding pushdown, test cancellation, overflow in groups later
-  filtered out, empty global aggregates, negative floor averages and first-key
-  order. SQLite and document stores need separate arithmetic evidence.
 - **Composition.** The C# adapter finds a unique maximal closed projection
   and rejects incomparable candidates. The current Rust subset has one
   possible cut. Derived inputs, remote correlation and arbitrary residual

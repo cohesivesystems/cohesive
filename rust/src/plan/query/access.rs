@@ -59,7 +59,45 @@ pub(super) struct Lookup<'a> {
     right_slots: BTreeSet<usize>,
 }
 
-fn equality(p: &Expr<Path>, node: &'static str) -> Admission<(usize, usize)> {
+impl<'a> Input<'a> {
+    pub(super) fn resolve(
+        q: &'a QueryPlan,
+        bindings: &BTreeMap<&str, &'a Binding>,
+        n: &Prepared,
+        key: usize,
+        node: &'static str,
+    ) -> Admission<Self> {
+        let Node::Scan(index) = n else {
+            return Err(reject(
+                "derivedInput",
+                node,
+                "no remote lowering for this derived input",
+            ));
+        };
+        let source = &q.sources[*index];
+        let id = &source.entity.id;
+        let binding = *bindings
+            .get(id.as_str())
+            .ok_or_else(|| reject("unboundSource", node, format!("unbound source '{id}'")))?;
+        if source.entity.fields.0[key].1 != Kind::Text {
+            return Err(reject(
+                "keyType",
+                node,
+                "indexed lookup requires a text key",
+            ));
+        }
+        Ok(Input {
+            index: *index,
+            binding,
+            shape: &source.entity.fields,
+            partition: source.partition,
+            key,
+            node,
+        })
+    }
+}
+
+pub(super) fn equality(p: &Expr<Path>, node: &'static str) -> Admission<(usize, usize)> {
     if let Expr::Eq(a, b) = p
         && let (Expr::Entity(a), Expr::Command(b)) | (Expr::Command(b), Expr::Entity(a)) =
             (&**a, &**b)
@@ -77,35 +115,7 @@ fn equality(p: &Expr<Path>, node: &'static str) -> Admission<(usize, usize)> {
 impl<'a> Lookup<'a> {
     pub fn resolve(q: &'a QueryPlan, bindings: &BTreeMap<&str, &'a Binding>) -> Admission<Self> {
         use Node::*;
-        let input = |n: &Prepared, key: usize, node: &'static str| {
-            let Scan(index) = n else {
-                return Err(reject(
-                    "derivedInput",
-                    node,
-                    "no remote lowering for this derived input",
-                ));
-            };
-            let source = &q.sources[*index];
-            let id = &source.entity.id;
-            let binding = *bindings
-                .get(id.as_str())
-                .ok_or_else(|| reject("unboundSource", node, format!("unbound source '{id}'")))?;
-            if source.entity.fields.0[key].1 != Kind::Text {
-                return Err(reject(
-                    "keyType",
-                    node,
-                    "indexed lookup requires a text key",
-                ));
-            }
-            Ok(Input {
-                index: *index,
-                binding,
-                shape: &source.entity.fields,
-                partition: source.partition,
-                key,
-                node,
-            })
-        };
+        let input = |n: &Prepared, key, node| Input::resolve(q, bindings, n, key, node);
         let unsupported = |n: &Prepared, path| match n {
             Bind(..) => reject(
                 "correlation",

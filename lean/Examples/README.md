@@ -12,6 +12,7 @@ a projected order and reservation availability on the same snapshot.
 groups to inventory and preserves missing items.
 Follow the [worked example](../README.md#group-rows-and-correlate-subqueries)
 or build its checks with `lake build Examples.Proofs.Demand`.
+[ActiveDemand](ActiveDemand.lean) exports the grouped query for [PostgreSQL and SQLite](../../rust/AGGREGATES.md).
 [ReservationAvailability](ReservationAvailability.lean) demonstrates [SQL and mixed placement](../../rust/PLACEMENT.md).
 [Queries](Queries.lean) exports order coverage for the [Rust query runner](../../rust/README.md#run-a-catalog-query).
 

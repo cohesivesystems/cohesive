@@ -899,6 +899,10 @@ cardinality failures and missing join partners.
 
 ### Inspect physical placement
 
+[ActiveDemand](Examples/ActiveDemand.lean) exports the grouped example above.
+Compare [PostgreSQL and SQLite plans](../rust/AGGREGATES.md) for the same
+artifact, including how each engine preserves exact sums and floor averages.
+
 [ReservationAvailability](Examples/ReservationAvailability.lean) exports
 the existing reference-based join. Run `cohesive-runtime explain` with the
 [same artifact and different deployments](../rust/PLACEMENT.md) to see

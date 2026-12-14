@@ -216,14 +216,15 @@ def check_sqlite(statement, driver, ids, cases):
     print("SQLite ordered join and projected driver matched.")
 
 
+def literal(value):
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    return json.dumps(value)
+
+
 def check_postgres(statement, driver, ids, cases):
     """Run both generated statements in a disposable PostgreSQL 16 instance.
     Only synthetic fixture values are used for the test SQL literals."""
-    def literal(value):
-        if isinstance(value, str):
-            return "'" + value.replace("'", "''") + "'"
-        return json.dumps(value)
-
     sql = ['''
         CREATE TABLE reservations (id text, partition text, "orderId" text, sku text,
           quantity bigint, released boolean, __ordinal bigint NOT NULL);
@@ -254,6 +255,13 @@ def check_postgres(statement, driver, ids, cases):
                         if r["partition"] == part and r["orderId"] == req["args"]["id"])
         sql.append("SELECT 'end';")
         expected.append("end")
+    actual = [json.loads(line) if line.startswith("{") else line for line in run_postgres(sql)]
+    assert actual == expected, (actual, expected)
+    print("PostgreSQL 16 ordered join and projected driver matched.")
+
+
+def run_postgres(sql):
+    """Execute fixture SQL against the same disposable, network-isolated instance profile."""
     command = """set -eu
         initdb -D /tmp/data -A trust >/dev/null
         pg_ctl -D /tmp/data -o "-k /tmp -c listen_addresses=''" -w start >/dev/null
@@ -263,6 +271,4 @@ def check_postgres(statement, driver, ids, cases):
                         "--user=postgres", "--entrypoint=sh", "postgres:16-alpine", "-c", command],
                        input="\n".join(sql), text=True, capture_output=True, timeout=60)
     assert p.returncode == 0, p.stderr
-    actual = [json.loads(line) if line.startswith("{") else line for line in p.stdout.splitlines()]
-    assert actual == expected, (actual, expected)
-    print("PostgreSQL 16 ordered join and projected driver matched.")
+    return p.stdout.splitlines()

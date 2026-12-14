@@ -61,7 +61,7 @@ impl Adapter {
 
     pub(super) fn methods(&self) -> &'static [&'static str] {
         if self.native().is_some() {
-            &["scopedLookup", "orderedLeftJoin"]
+            &["scopedLookup", "orderedLeftJoin", "scopedAggregate"]
         } else {
             &["partitionBatch"]
         }
@@ -78,6 +78,17 @@ impl Adapter {
     /// Only instances of the same versioned compiler can share one statement.
     pub(super) fn can_join(&self, other: &Self) -> bool {
         self.native().is_some() && std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
+    pub(super) fn aggregate(&self, group: &aggregate::Group<'_>) -> Admission<Stage> {
+        let (dialect, table) = self.native().ok_or_else(|| {
+            reject(
+                "aggregateUnavailable",
+                group.input.node,
+                "a key reader cannot aggregate a complete scoped input",
+            )
+        })?;
+        dialect.aggregate(table, group)
     }
 
     pub(super) fn compile(
@@ -97,6 +108,13 @@ impl Adapter {
 }
 
 impl Input<'_> {
+    pub(super) fn indexed(&self) -> bool {
+        self.binding.indexes.iter().any(|cols| {
+            matches!(cols.as_slice(),[scope,key,..]
+            if scope==self.name(self.partition) && key==self.name(self.key))
+        })
+    }
+
     /// Validate source affinity, the ordered lookup prefix and only guarantees
     /// needed by the demanded slots. SQL-specific evidence lives in the dialect.
     pub(super) fn validate(&self, q: &QueryPlan, slots: &BTreeSet<usize>) -> Admission<()> {
@@ -112,14 +130,14 @@ impl Input<'_> {
                 "missing execution domain or relation".into(),
             ));
         }
-        let required = [
-            self.name(self.partition).to_owned(),
-            self.name(self.key).to_owned(),
-        ];
-        if !b.indexes.iter().any(|cols| cols.starts_with(&required)) {
+        if !self.indexed() {
             return Err(fail(
                 "scopedIndex",
-                format!("missing scoped index {required:?}"),
+                format!(
+                    "missing scoped index ({}, {})",
+                    self.name(self.partition),
+                    self.name(self.key)
+                ),
             ));
         }
         let numeric = slots

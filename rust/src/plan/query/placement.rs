@@ -83,6 +83,16 @@ pub(super) enum Parameter {
     Argument(String),
 }
 
+/// A pushed group returns one complete JSON result or one failure.
+/// The input probe protects both work and exact accumulator bounds.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AggregateContract {
+    pub max_input_rows: usize,
+    pub accumulator: &'static str,
+    pub result: &'static str,
+}
+
 /// Stage roots identify the logical subtree they cover. Auxiliary transfer
 /// steps have no independent logical operator.
 #[derive(Serialize)]
@@ -106,6 +116,8 @@ pub(super) enum Action {
     Statement {
         statement: String,
         parameters: Vec<Parameter>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aggregate: Option<AggregateContract>,
     },
     Transfer {
         fields: Vec<String>,
@@ -216,6 +228,10 @@ impl QueryPlan {
                 ));
                 return Ok(Strategy::Memory);
             }
+            if let Some(group) = aggregate::Group::resolve(self, &bindings)? {
+                stages.push(group.input.binding.adapter.aggregate(&group)?);
+                return Ok(Strategy::Statement);
+            }
             let access = Lookup::resolve(self, &bindings)?;
             match access.statement() {
                 Ok(stage) => {
@@ -283,7 +299,7 @@ impl QueryPlan {
             }
         }
         let mut report = json!({
-            "planner":"catalog-placement-v2","query":self.target,"source":self.source,
+            "planner":"catalog-placement-v3","query":self.target,"source":self.source,
             "logical":self.revision,"policy":deployment.policy,"consistency":deployment.consistency,
             "methods":methods,"bindings":bindings,"requirements":requirements,"location":location,
             "decision":decision,"stages":stages,"rejected":rejected

@@ -1,7 +1,7 @@
-//! Shared SQL construction for the closed lookup recipe. Bind logical fields
+//! Shared SQL construction for scoped lookups and groups. Bind logical fields
 //! to validated physical identifiers. Dialects own encodings and grammar.
 //! Only generated grammar, checked integer limits and escaped metadata become
-//! syntax. The two runtime inputs are allocated once in first-use order.
+//! syntax. Runtime parameters are allocated once in first-use order.
 use super::{
     access::{Input, Lookup},
     placement::{Action, Admission, Parameter, Stage, reject},
@@ -9,6 +9,7 @@ use super::{
     *,
 };
 use serde::Serialize;
+mod aggregate;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Dialect {
@@ -51,6 +52,12 @@ pub(super) struct Table {
     #[serde(deserialize_with = "canonical_columns")]
     columns: Vec<Column>,
     ordinal: Ordinal,
+    #[serde(
+        default,
+        rename = "maxAggregateRows",
+        skip_serializing_if = "Option::is_none"
+    )]
+    max_aggregate_rows: Option<usize>,
 }
 
 // Physical columns are keyed by logical field. Input order must not affect
@@ -149,12 +156,24 @@ impl Dialect {
         Ok(())
     }
 
-    fn equality(self, lhs: String, rhs: String) -> String {
+    fn binary(self, lhs: String) -> String {
         let collation = match self {
             Self::Postgres => "\"C\"",
             Self::Sqlite => "BINARY",
         };
-        format!("{lhs} COLLATE {collation} = {rhs}")
+        format!("{lhs} COLLATE {collation}")
+    }
+
+    fn equality(self, lhs: String, rhs: String) -> String {
+        format!("{} = {rhs}", self.binary(lhs))
+    }
+
+    fn json_value(self, value: String, kind: &Kind) -> String {
+        if self == Self::Sqlite && *kind == Kind::Flag {
+            format!("json(CASE WHEN {value} THEN 'true' ELSE 'false' END)")
+        } else {
+            value
+        }
     }
 
     fn object(self, fields: Vec<String>) -> Admission<String> {
@@ -238,10 +257,8 @@ impl Dialect {
                             Expr::Command(p) => (right.expect("matched projection"), p[0]),
                             _ => unreachable!("direct projections only"),
                         };
-                        let mut value = source.column(slot);
-                        if self == Self::Sqlite && source.source.shape.0[slot].1 == Kind::Flag {
-                            value = format!("json(CASE WHEN {value} THEN 'true' ELSE 'false' END)");
-                        }
+                        let value =
+                            self.json_value(source.column(slot), &source.source.shape.0[slot].1);
                         Ok(format!("{}, {value}", self.label(name)?))
                     })
                     .collect()
@@ -284,6 +301,7 @@ impl Dialect {
             action: Action::Statement {
                 statement,
                 parameters: slots.0,
+                aggregate: None,
             },
         })
     }

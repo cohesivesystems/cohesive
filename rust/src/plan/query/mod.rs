@@ -2,6 +2,7 @@
 //! the artifact envelope, source selectors, enum catalog and expression engine.
 mod access;
 mod adapter;
+mod aggregate;
 mod batch;
 mod eval;
 mod placement;

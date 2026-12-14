@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
+import Aggregates
 import Placement
 
 RUNTIME = shutil.which("cohesive-runtime")
@@ -123,6 +124,7 @@ def main():
             suites[name] = suite
             compare(path, suite)
         rejected(path, suites)
+        Aggregates.check(RUNTIME, path, suites, package, options.postgres)
         Placement.check(RUNTIME, path, suites, package, options.postgres)
     print(f"{sum(len(s['cases']) for s in suites.values())} Lean decisions matched "
           f"{len(suites)} Rust query plans. Admission and input checks passed.")
