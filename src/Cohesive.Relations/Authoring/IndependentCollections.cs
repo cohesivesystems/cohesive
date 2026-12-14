@@ -133,15 +133,22 @@ public sealed partial class RootedRelation<TResult>
                 bound[branch.Start] = source.Value;
                 foreach (var edge in branch.Lookups)
                 {
-                    var key = Reference(bound[edge.From], edge);
-                    if (key is null || !targets[edge.Result].TryGetValue(key, out var target)) return false;
-                    bound[edge.Result] = target.Value;
+                    // Compilation admits only optional left edges. Overwrite every binding,
+                    // including missing intermediates, so a prior sibling cannot supply a value.
+                    var from = bound[edge.From];
+                    var key = from.Kind == ObservationValueKind.Null ? null : Reference(from, edge);
+                    bound[edge.Result] = key is not null && targets[edge.Result].TryGetValue(key, out var target)
+                        ? target.Value
+                        : ObservationValue.Null;
                 }
                 var values = new Dictionary<string, ObservationValue>(branch.Slots.Count, StringComparer.Ordinal);
                 foreach (var slot in branch.Slots)
                 {
-                    if (!bound[slot.Binding].TryGetField(slot.Path, out var value)
-                        || !slot.Contract.IsSatisfiedByConstant(value)) return false;
+                    var input = bound[slot.Binding];
+                    var value = ObservationValue.Null;
+                    if (input.Kind != ObservationValueKind.Null && !input.TryGetField(slot.Path, out value))
+                        return false;
+                    if (!slot.Contract.IsSatisfiedByConstant(value)) return false;
                     values.Add(slot.Name, value);
                 }
                 row = ObservationValue.FromOwnedObject(values);
