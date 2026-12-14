@@ -12,6 +12,19 @@ and binding paths reach the linker, reference interpreter and schedulers.
 namespace Cohesive.Portable.Workflow
 open IR.Process
 
+/-- Symbolic access to the one immutable workflow input. Helpers can pass
+this handle around without observing a runtime row during elaboration. -/
+structure Input (i : Shape) where
+  private mk ::
+
+/-- Resolve a selector against the shape of its lexical receiver. Only
+the checked path survives in the workflow body. -/
+def Input.field (_ : Input i) (path : Path i k) : Path i k := path
+
+/-- Supply the symbolic input once when materializing either workflow syntax.
+The expected workflow type determines both schemas. -/
+def bindInput (build : Input i → Workflow i r) : Workflow i r := build ⟨⟩
+
 /-- A scoped two-outcome request for the whole workflow input. The receipt
 schema identifies the value available on the accepted edge. -/
 structure Request where
@@ -61,11 +74,13 @@ private def edge (block : Block i r) (label : String) :
 private def rejected (outcome : Case r) : Block i r :=
   fun label => pure (label, .fail outcome)
 
+private def finish (value : Case r) : Block i r :=
+  fun label => pure (label, .done value)
+
 /-- Materialize a complete program. Its final value is the successful result.
 The entry body stays inline, as in a handwritten workflow. -/
 def workflowOf (id : String) (revision : Nat) (source : String) (program : Script i r (Case r)) :
     Workflow i r :=
-  let finish := fun value label => pure (label, Body.done (input := i) value)
   let ((_, body), blocks) := (program.lower finish "entry").run {}
   {id, revision, source, body, continuations := blocks.toList}
 
@@ -80,12 +95,17 @@ def issue (spec : Request) (refusal : Case r) : Script i r (Receipt spec.receipt
         {caseId := spec.accepted, next := yes},
         {caseId := spec.refused, next := no}]))⟩
 
-/-- Run a point read or a command. Absence or guard rejection returns the
-given outcome. A successful step continues inline in the existing body IR. -/
-def requireTask (task : Task i) (otherwise : Case r) : Script i r Unit :=
+/-- A missing row or rejected command runs a separate terminal program.
+Only success continues with the next statement of the enclosing script. -/
+def requireOr (task : Task i) (fallback : Script i r (Case r)) : Script i r Unit :=
   ⟨fun k label => do
     let (_, next) ← k () (label ++ "_next")
-    return (label, .perform task next (.done otherwise))⟩
+    let (_, recovery) ← fallback.lower finish (label ++ "_rejected")
+    return (label, .perform task next recovery)⟩
+
+/-- End with the given outcome on absence or rejection. -/
+def requireTask (task : Task i) (otherwise : Case r) : Script i r Unit :=
+  requireOr task (pure otherwise)
 
 private def step (instruction : Continuation → IR.Process.Effect) : Script i r Unit :=
   ⟨fun k label => do
@@ -96,7 +116,7 @@ private def step (instruction : Continuation → IR.Process.Effect) : Script i r
 def checkpoint : Script i r Unit := step .durableCut
 
 /-- Suspend until an absolute deadline supplied in the workflow input. -/
-def sleepUntil (due : Path i integer) (direct : due.directName.isSome := by decide) :
+def sleepUntil (due : Path i integer) (direct : due.directName.isSome := by rfl) :
     Script i r Unit :=
   step (.timer {fields := [due.directName.get direct]})
 
@@ -107,7 +127,7 @@ def publish (event : Ref) (value : Receipt schema) : Script i r Unit :=
 /-- Select a notice or an absolute deadline. Notice wins an equal-time tie.
 The retention period is in milliseconds. Time comes from the adapter. -/
 def waitFor (signal : Ref) (due : Path i integer) (retentionMs : Nat) (timeout : Case r)
-    (direct : due.directName.isSome := by decide) : Script i r Unit :=
+    (direct : due.directName.isSome := by rfl) : Script i r Unit :=
   ⟨fun k label => do
     let yes ← edge (k ()) (label ++ "_received")
     let no ← edge (rejected timeout) (label ++ "_expired")

@@ -540,13 +540,11 @@ def check_application(directory):
     # A real scheduled process links in Lean. The local runtime refuses to
     # publish it even if no endpoint currently exposes that workflow.
     temp.write_text(source.replace("def store : Application", """
-def pending := workflow "store/pending" 1 {
-  input CheckRequest returns CheckResult
-  do
+def pending : Workflow CheckRequest CheckResult :=
+  workflow "store/pending" 1 fun item => do
     Workflow.Script.checkpoint
-    require exists stockSummary(input.sku) else .unknown
+    require exists stockSummary(item.sku) else .unknown
     return .present
-}
 def store : Application""").replace("[check, fulfill, ready]", "[check, fulfill, ready, pending]"))
     run(CLI, "build", temp, alternate, error="requires a scheduler")
 
@@ -602,7 +600,7 @@ def store : Application""").replace("[check, fulfill, ready]", "[check, fulfill,
     run(CLI, "verify", temp, error="stale target")
     temp.write_text(source.replace('"/check"', '"/orders/one/submit"'))
     run(CLI, "verify", temp, error="ambiguous route")
-    temp.write_text(source.replace('call reserve(input.sku) { quantity := 2 }', 'call reserve(input.sku) { quantity := 0 }'))
+    temp.write_text(source.replace('call reserve(request.sku) { quantity := 2 }', 'call reserve(request.sku) { quantity := 0 }'))
     run(CLI, "verify", temp, error="invalid workflow command")
     temp.write_text(source)
     with serve(directory, CLI, "dev", temp) as (proc, log, port):

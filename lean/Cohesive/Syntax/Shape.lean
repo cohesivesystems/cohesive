@@ -4,11 +4,15 @@ import Cohesive.Model.Validation
 namespace Cohesive
 open Lean
 
+/-- A portable label keeps the author's spelling, independent of the macro
+that supplied it. Variable references retain their scopes separately. -/
+def Schema.label (id : Ident) : String := id.getId.eraseMacroScopes.toString
+
 /-- Report duplicate labels at the second declaration in a schema, shape or selection. -/
 def Schema.checkFieldNames (names : Array (TSyntax `ident)) : MacroM Unit := do
   let mut seen : List String := []
   for name in names do
-    let key := name.getId.toString
+    let key := Schema.label name
     if seen.contains key then Macro.throwErrorAt name s!"duplicate field '{key}'"
     seen := key :: seen
 
@@ -20,7 +24,7 @@ macro_rules
     Schema.checkFieldNames names
     let mut result ← `(Schema.mk Shape.nil [])
     for (name, ty) in (names.zip types).reverse do
-      result ← `(Schema.cons $(quote name.getId.toString) $ty $result)
+      result ← `(Schema.cons $(quote (Schema.label name)) $ty $result)
     return result
 
 end Schema
@@ -32,7 +36,7 @@ macro_rules
     let mut result ← `(Shape.nil)
     Schema.checkFieldNames names
     for (name, ty) in (names.zip types).reverse do
-      result ← `(Shape.field $(quote name.getId.toString) $ty $result)
+      result ← `(Shape.field $(quote (Schema.label name)) $ty $result)
     return result
 
 /-- Declare enum case IDs and optional stable JSON spellings. -/
@@ -45,7 +49,7 @@ macro_rules
     let mut tokens := #[]
     let mut cases := #[]
     for key in keys, wire in wires do
-      let k := key.getId.toString
+      let k := Schema.label key
       let token := (wire.map (·.getString)).getD k
       if seen.contains k then Macro.throwErrorAt key s!"duplicate enum case '{k}'"
       if token.isEmpty then Macro.throwErrorAt key "empty enum wire value"
