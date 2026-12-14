@@ -1,4 +1,3 @@
-using System.Linq.Expressions;
 using System.Text.Json;
 using Cohesive.Adapters.Sql;
 using Cohesive.Integrations.Authoring;
@@ -93,51 +92,40 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
     internal DeliveryRoute[] Build() => routes.Count > 0
         ? [.. routes] : throw new InvalidOperationException("Declare at least one delivery request.");
 
-    /// <summary>Deliver while the receipt field is empty. Optional enabled and prerequisite fields must be true
-    /// and nonempty respectively. A committed transition must retain the provider's exact reference.</summary>
-    /// <remarks>Selectors address direct mapped fields. Input and reference projections are pure host bindings.
-    /// The provider key and the input it names must stay immutable across attempts and deployments.</remarks>
-    public void Request<TInput, TReceipt, TOutcome>(IdempotentJsonRequest<TInput,TReceipt> request,
-        Expression<Func<TEntity,string>> key, Func<TEntity,TInput> input,
-        Transition<TEntity,TReceipt,TOutcome> record, Expression<Func<TEntity,string>> receipt,
-        Func<TReceipt,string> reference, Expression<Func<TEntity,bool>>? enabled = null,
-        Expression<Func<TEntity,string>>? prerequisite = null)
+    /// <summary>Bind an entity request to an exact keyed provider contract.</summary>
+    /// <param name="effect">Portable request and completion declaration.</param>
+    /// <param name="request">Deployment binding for that protocol and revision.</param>
+    /// <exception cref="ArgumentException">The entity, protocol or physical mapping is incompatible, or a receipt repeats.</exception>
+    public void Bind<TInput,TReceipt,TOutcome>(EntityRequestEffect<TEntity,TInput,TReceipt,TOutcome> effect,
+        IdempotentJsonRequest<TInput,TReceipt> request)
     {
+        ArgumentNullException.ThrowIfNull(effect);
         ArgumentNullException.ThrowIfNull(request);
-        ArgumentNullException.ThrowIfNull(input);
-        ArgumentNullException.ThrowIfNull(reference);
-        var target = Column(receipt);
-        if (Column(key) == target)
-            throw new ArgumentException("Provider key and receipt require distinct fields.", nameof(key));
-        var predicate = $"e.{target} = ''";
-        if (enabled != null) predicate += $" AND e.{Column(enabled)}";
-        if (prerequisite != null)
-        {
-            var required = Column(prerequisite);
-            if (required == target)
-                throw new ArgumentException("A receipt cannot require itself.", nameof(prerequisite));
-            predicate += $" AND e.{required} <> ''";
-        }
-        var transition = storage.PrepareTransition(entity, record);
-        var getKey = key.Compile();
-        var getReceipt = receipt.Compile();
+        var plan = effect.Definition;
+        if (entity != effect.Entity || plan.Request != request.Definition)
+            throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(request));
+        var target = Column(plan.Receipt, PostgresRelationQueryScalarType.Text);
+        Column(plan.Key, PostgresRelationQueryScalarType.Text);
+        foreach (var field in plan.Input)
+            if (!field.Source.TryGetDirectFieldName(out var name) || !mapping.FieldByName.ContainsKey(name))
+                throw new ArgumentException($"Unmapped provider input '{field.Source}'.", nameof(effect));
+        var predicate = string.Join(" AND ", plan.Conditions.Select(Predicate));
+        var transition = storage.PrepareTransition(entity, effect.Record);
         if (!receipts.Add(target))
-            throw new ArgumentException($"Duplicate delivery receipt {target}.", nameof(receipt));
+            throw new ArgumentException($"Duplicate delivery receipt {target}.", nameof(effect));
         routes.Add(new(predicate, Deliver));
 
         async Task Deliver(EntitySnapshot claim, CancellationToken ct)
         {
-            var row = claim.Entity.Observation.Value.Deserialize<TEntity>()!;
-            var providerKey = getKey(row);
-            var payload = input(row);
+            var (providerKey, payload) = effect.Prepare(claim.Entity.Observation.Value);
             TReceipt result;
-            string expected;
+            string? expected;
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(requestTimeout);
                 result = await request.ExecuteAsync(providerKey, payload, timeout.Token).ConfigureAwait(false);
-                expected = reference(result);
+                expected = effect.Reference(result);
                 if (string.IsNullOrWhiteSpace(expected))
                     throw new JsonException("Missing provider receipt reference.");
             }
@@ -154,22 +142,27 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
                 var applied = await transition.ApplyIfCurrentAsync(tx, context(ct), claim.PartitionKey,
                     claim.Entity.EntityId.Value, result, new(providerKey), claim.ConcurrencyToken).ConfigureAwait(false);
                 if (applied == null) return false;
-                if (getReceipt(applied.State) != expected || getKey(applied.State) != providerKey)
+                if (!effect.Retains(applied.State, providerKey, expected))
                     throw new InvalidOperationException($"Transition did not retain the exact receipt and key for {target}.");
                 return true;
             }, ct).ConfigureAwait(false);
         }
     }
 
-    string Column<T>(Expression<Func<TEntity,T>> selector)
+    string Predicate(EffectCondition condition) => condition.Test switch
     {
-        ArgumentNullException.ThrowIfNull(selector);
-        var path = FieldPath.Capture(Expression.Lambda<Func<TEntity, object?>>(
-            Expression.Convert(selector.Body, typeof(object)), selector.Parameters));
-        if (!path.TryGetDirectFieldName(out var name) ||
-            !mapping.FieldByName.TryGetValue(name, out var field) ||
-            field.ScalarType != (typeof(T) == typeof(bool) ? PostgresRelationQueryScalarType.Boolean : PostgresRelationQueryScalarType.Text))
-            throw new ArgumentException("Delivery requires a direct mapped text or Boolean field.", nameof(selector));
+        EffectFieldTest.True => $"e.{Column(condition.Field, PostgresRelationQueryScalarType.Boolean)}",
+        EffectFieldTest.False => $"NOT e.{Column(condition.Field, PostgresRelationQueryScalarType.Boolean)}",
+        EffectFieldTest.Empty => $"e.{Column(condition.Field, PostgresRelationQueryScalarType.Text)} = ''",
+        EffectFieldTest.Nonempty => $"e.{Column(condition.Field, PostgresRelationQueryScalarType.Text)} <> ''",
+        _ => throw new NotSupportedException($"Unsupported eligibility condition at '{condition.Node}'.")
+    };
+
+    string Column(FieldPath path, PostgresRelationQueryScalarType type)
+    {
+        if (!path.TryGetDirectFieldName(out var name) || !mapping.FieldByName.TryGetValue(name, out var field)
+            || field.ScalarType != type)
+            throw new ArgumentException($"Expected a directly mapped {type} field at '{path}'.", nameof(path));
         return field.Column.ToSql(PostgresSqlDialect.Instance);
     }
 }

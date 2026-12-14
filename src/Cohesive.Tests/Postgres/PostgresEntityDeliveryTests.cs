@@ -1,10 +1,13 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Postgres.Integrations;
 using Cohesive.Integrations.Authoring;
 using Cohesive.Model;
 using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.Execution;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 
@@ -14,7 +17,7 @@ public sealed class PostgresEntityDeliveryTests
 {
     public sealed record Job(string Id, string Tenant, string RenderKey, string PublishKey,
         bool Publish, string Rendered, string Published);
-    public sealed record Input(string Source);
+    public sealed record Input([property: JsonPropertyName("render_source")] string Source);
     public sealed record Receipt(string Reference);
 
     sealed class Exports : IntegrationModel<Input>
@@ -67,8 +70,10 @@ public sealed class PostgresEntityDeliveryTests
                 .Column(j => j.Publish, "publish").Column(j => j.Rendered, "artifact").Column(j => j.Published, "url").Build();
             storage = PostgresPersistenceBindings.Define(new("exports"), p => p.Entity(jobs, mapping)).Bind(db, authority: "studio");
             render = jobs.Transition<Receipt, bool>(new("studio/render"), new("1"), t => t
+                .Requires((j, receipt) => j.Rendered == "" && receipt.Reference != null && receipt.Reference != "", (_, _) => false)
                 .Set(new("store-render"), j => j.Rendered, (_, r) => r.Reference).Return(true));
             publish = jobs.Transition<Receipt, bool>(new("studio/publish"), new("1"), t => t
+                .Requires((j, _) => j.Publish && j.Rendered != "" && j.Published == "", (_, _) => false)
                 .Set(new("store-url"), j => j.Published, (_, r) => r.Reference).Return(true));
         }
 
@@ -107,17 +112,22 @@ public sealed class PostgresEntityDeliveryTests
             return (string)(await read.ExecuteScalarAsync())!;
         }
 
+        internal EntityRequestEffect<Job,Input,Receipt,bool> Publish() =>
+            jobs.RequestEffect(model.Publish, key: j => j.PublishKey, input: j => new(j.Rendered),
+                record: publish, receipt: j => j.Published, reference: r => r.Reference, outstanding: j => j.Publish);
+
         internal PostgresDeliveryWorker Worker(HttpClient client, PostgresDeliveryOptions? options = null,
-            bool wrongTransition = false, bool selfDependency = false) =>
+            bool wrongTransition = false, bool wrongContract = false) =>
             storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
             {
-                routes.Request(model.Render.BindIdempotentJson(client, "render", "renders"),
-                    key: j => j.RenderKey, input: j => new(j.Id), record: wrongTransition ? publish : render,
-                    receipt: j => j.Rendered, reference: r => r.Reference);
-                routes.Request(model.Publish.BindIdempotentJson(client, "publish", "publications"),
-                    key: j => j.PublishKey, input: j => new(j.Rendered), record: publish,
-                    receipt: j => j.Published, reference: r => r.Reference,
-                    enabled: j => j.Publish, prerequisite: selfDependency ? j => j.Published : j => j.Rendered);
+                var rendering = jobs.RequestEffect(model.Render,
+                    key: j => j.RenderKey, input: j => new(j.Id), record: wrongTransition
+                        ? jobs.Transition<Receipt, bool>(new("studio/wrong"), new("1"), t => t
+                            .Set(new("wrong-field"), j => j.Published, (_, r) => r.Reference).Return(true))
+                        : render, receipt: j => j.Rendered, reference: r => r.Reference);
+                routes.Bind(rendering, model.Render.BindIdempotentJson(client, "render", "renders"));
+                routes.Bind(Publish(), (wrongContract ? model.Render : model.Publish)
+                    .BindIdempotentJson(client, "publish", "publications"));
             }, options ?? new() { RetryAfter = TimeSpan.FromMinutes(1), RequestTimeout = TimeSpan.FromSeconds(10) });
 
         public async ValueTask DisposeAsync()
@@ -139,7 +149,7 @@ public sealed class PostgresEntityDeliveryTests
         Assert.Throws<ArgumentException>(() => fixture.Worker(client, new() { DueColumn = "observation_version" }));
         Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, new() { Parallelism = 0 }));
         Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, new() { RetryAfter = TimeSpan.Zero }));
-        Assert.Throws<ArgumentException>(() => fixture.Worker(client, selfDependency: true));
+        Assert.Throws<ArgumentException>(() => fixture.Worker(client, wrongContract: true));
         using var worker = fixture.Worker(client);
         using var tx = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
         await Assert.ThrowsAsync<InvalidOperationException>(() => worker.RunOnceAsync());
@@ -294,5 +304,116 @@ public sealed class PostgresEntityDeliveryTests
         await fixture.Due();
         Assert.Equal(1, await replacement.RunOnceAsync());
         Assert.Equal("recovered//8,//8", await fixture.Status());
+    }
+
+    [Fact]
+    public async Task PortableRequestAndOfflineCompletionAgreeForEveryFlagAndReceiptCombination()
+    {
+        await using var fixture = new Fixture(live: false);
+        var effect = fixture.Publish();
+        var json = JsonSerializer.Serialize(effect.Definition);
+        var plan = JsonSerializer.Deserialize<EntityRequestDefinition>(json)!;
+        Assert.Equal(json, JsonSerializer.Serialize(plan));
+        Assert.Equal(effect.Definition.Request, plan.Request);
+        Assert.Equal(3, plan.Conditions.Length);
+        Assert.All(plan.Conditions, c => Assert.NotNull(c.Node));
+        Assert.Equal(effect.Record.Reference, plan.Completion);
+        var probe = OfflineTransition.Prepare(effect.Record);
+        foreach (var requested in new[] { false, true })
+        foreach (var artifact in new[] { "", "rendered" })
+        foreach (var url in new[] { "", "previous" })
+        {
+            var job = new Job("a", "one", "k1", "k2", requested, artifact, url);
+            var row = ObservationValue.FromObject(job);
+            var expected = url.Length > 0 ? EntityRequestStatus.Recorded
+                : !requested ? EntityRequestStatus.NotRequested
+                : artifact.Length == 0 ? EntityRequestStatus.Waiting : EntityRequestStatus.Ready;
+            Assert.Equal(expected, plan.Inspect(row));
+            var result = probe.Execute(job, new("receipt"), new("attempt"));
+            Assert.Equal(expected == EntityRequestStatus.Ready, result.Outcome);
+            if (expected == EntityRequestStatus.Ready)
+            {
+                Assert.Equal(("k2", new Input("rendered")), effect.Prepare(row));
+                Assert.True(effect.Retains(result.State, "k2", "receipt"));
+                Assert.False(effect.Retains(result.State, "k1", "receipt"));
+            }
+            else
+                Assert.Throws<InvalidOperationException>(() => effect.Prepare(row));
+        }
+    }
+
+    [Fact]
+    public void MixedAndSplitsButMixedOrAndUnsupportedStateTermsFailClosed()
+    {
+        var jobs = new DomainModelBuilder().Entity<Job>("studio/guards");
+        var api = new Exports();
+        var mixed = jobs.Transition<Receipt,bool>(new("mixed"), new("1"), t => t
+            .Requires((j, r) => j.Publish && r.Reference != "", (_, _) => false).Return(true));
+        var either = jobs.Transition<Receipt,bool>(new("either"), new("1"), t => t
+            .Requires((j, r) => j.Publish || r.Reference != "", (_, _) => false).Return(true));
+        var unsupported = jobs.Transition<Receipt,bool>(new("unsupported"), new("1"), t => t
+            .Requires((j, _) => j.Tenant == "one", (_, _) => false).Return(true));
+        var conflict = jobs.Transition<Receipt,bool>(new("conflict"), new("1"), t => t
+            .Requires((j, _) => j.Published != "", (_, _) => false).Return(true));
+        EntityRequestEffect<Job,Input,Receipt,bool> Declare(Transition<Job,Receipt,bool> record) =>
+            jobs.RequestEffect(api.Publish, key: j => j.PublishKey, input: j => new(j.Rendered),
+                record: record, receipt: j => j.Published, reference: r => r.Reference);
+        var mixedEffect = Declare(mixed);
+        var plan = mixedEffect.Definition;
+        var job = new Job("a", "one", "r", "p", true, "artifact", "");
+        Assert.Equal(EntityRequestStatus.Ready, plan.Inspect(ObservationValue.FromObject(job)));
+        var probe = OfflineTransition.Prepare(mixedEffect.Record);
+        Assert.False(probe.Execute(job, new(""), new("empty-response")).Outcome);
+        Assert.True(probe.Execute(job, new("accepted"), new("receipt")).Outcome);
+        Assert.Equal(2, plan.Conditions.Length);
+        Assert.Contains(plan.Conditions, test => test.Test == EffectFieldTest.True && test.Node != null);
+        Assert.Contains("combines state and input", Assert.Throws<NotSupportedException>(() => Declare(either)).Message);
+        Assert.Throws<NotSupportedException>(() => Declare(unsupported));
+        Assert.Throws<ArgumentException>(() => Declare(conflict));
+        Assert.Throws<ArgumentException>(() => jobs.RequestEffect(api.Publish,
+            key: j => j.Published, input: j => new(j.Rendered), record: mixed,
+            receipt: j => j.Published, reference: r => r.Reference));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task OnlyEligibleJobsReachTheProviderAcrossMixedStates()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        await fixture.Sql("""
+            UPDATE #table SET artifact='ready', url='done';
+            INSERT INTO #table VALUES ('b','one','rb','pb',false,'ready','',1),
+                                      ('c','one','rc','pc',true,'ready','',1),
+                                      ('d','one','rd','pd',true,'','',1);
+            """);
+        var paths = new System.Collections.Concurrent.ConcurrentBag<string>();
+        using var client = Client((request, _) =>
+        {
+            paths.Add(request.RequestUri!.AbsolutePath);
+            return Task.FromResult(Accepted("ref"));
+        });
+        using var worker = fixture.Worker(client);
+        Assert.Equal(2, await worker.RunOnceAsync());
+        Assert.Equal(["/publications/pc", "/renders/rd"], paths.Order(StringComparer.Ordinal));
+        await fixture.Due();
+        Assert.Equal(1, await worker.RunOnceAsync());
+        Assert.Contains("/publications/pd", paths);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LookupOfPriorAttemptNeverAuthorizesANewSubmission(bool committed)
+    {
+        using var client = Client((request, _) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("/publications/pk", request.RequestUri!.AbsolutePath);
+            return Task.FromResult(committed ? Accepted("stored") : new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+        var provider = new Exports().Publish.BindIdempotentJson(client, "publish", "publications");
+        var (found, result) = await provider.LookupAsync("pk");
+        Assert.Equal(committed, found);
+        Assert.Equal(committed ? "stored" : null, result?.Reference);
     }
 }

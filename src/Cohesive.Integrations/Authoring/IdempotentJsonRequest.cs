@@ -38,23 +38,42 @@ public sealed class IdempotentJsonRequest<TInput,TResult>
         this.readFailure = readFailure;
     }
 
+    /// <summary>Reconcile a prior attempt by key without authorizing a submission, even on a lookup miss.</summary>
+    /// <param name="key">Original provider identity.</param>
+    /// <param name="cancellationToken">Cancels the lookup.</param>
+    /// <returns>Whether the provider retained a terminal result, and that result when found.</returns>
+    /// <exception cref="NotSupportedException">The binding only supports repeated submission.</exception>
+    /// <exception cref="HttpRequestException">The lookup did not return a recognized disposition.</exception>
+    public async Task<(bool Found, TResult? Result)> LookupAsync(string key, CancellationToken cancellationToken = default)
+    {
+        if (lookupPrefix is null) throw new NotSupportedException("This provider has no lookup route.");
+        ValidateKey(key);
+        using var lookup = await client.GetAsync(lookupPrefix + Uri.EscapeDataString(key), cancellationToken);
+        if (lookup.StatusCode == HttpStatusCode.OK)
+            return (true, await readSuccess(lookup, cancellationToken));
+        if (lookup.StatusCode == terminalStatus && readFailure is not null)
+            return (true, await readFailure(lookup, cancellationToken));
+        if (lookup.StatusCode == HttpStatusCode.NotFound) return (false, default);
+        throw Unexpected("lookup", lookup.StatusCode);
+    }
+
+    static void ValidateKey(string key)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        if (key is "." or ".." || key.Any(char.IsControl))
+            throw new ArgumentException("The key must be a usable HTTP header value and lookup path segment.",nameof(key));
+    }
+
     /// <summary>Read an existing receipt or submit exactly one request with the supplied durable identity.</summary>
     /// <remarks>The provider must answer lookup with 200 or 404 and submission with 200 or 201. A 404 must
     /// mean this provider can safely accept the original key. Missing, null or malformed receipts cannot advance the caller.</remarks>
     public async Task<TResult> ExecuteAsync(string key, TInput input, CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(key);
-        if (key is "." or ".." || key.Any(char.IsControl))
-            throw new ArgumentException("The key must be a usable HTTP header value and lookup path segment.",nameof(key));
-        if (lookupPrefix is not null)
+        if (lookupPrefix is null) ValidateKey(key);
+        else
         {
-            using var lookup = await client.GetAsync(lookupPrefix + Uri.EscapeDataString(key), cancellationToken);
-            if (lookup.StatusCode == HttpStatusCode.OK)
-                return await readSuccess(lookup,cancellationToken);
-            if (lookup.StatusCode == terminalStatus && readFailure is not null)
-                return await readFailure(lookup,cancellationToken);
-            if (lookup.StatusCode != HttpStatusCode.NotFound)
-                throw Unexpected("lookup",lookup.StatusCode);
+            var (found, result) = await LookupAsync(key, cancellationToken);
+            if (found) return result!;
         }
         using var send = new HttpRequestMessage(HttpMethod.Post,submissionPath) {Content=JsonContent.Create(input,options:json)};
         send.Headers.Add("Idempotency-Key",key);
