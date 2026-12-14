@@ -195,30 +195,58 @@ example : True := by
     let _ := workflow "bad" 1 { input CheckRequest returns CheckResult fail .missing }
   trivial
 
--- Begin shared runtime probes
-private def batch := workflow "store/batch" 1 {
-  input (shape { first : text, second : text, units : integer })
-  returns CheckResult
-  if input.units <= 4 then {
-    parallel required 2 limit 2 {
-      a := { call reserve(input.first) { quantity := input.units } }
-      b := { exists stockSummary(input.second)
-             call reserve(input.second) { quantity := 1 } }
-    } else { fail .unknown }
-    return .present
-  } else {
-    match input.second with "skip" => { return .present } else { return .unknown }
-  }
-}
+-- Receivers are lexical Lean values. A stale name or a shadowing local
+-- must not silently select fields of the original workflow request.
+example : True := by
+  fail_if_success
+    let _ : Workflow CheckRequest CheckResult := workflow "bad" 1 fun item => do
+      require exists stockSummary(input.sku) else .unknown
+      return .present
+  fail_if_success
+    let _ : Workflow CheckRequest CheckResult := workflow "bad" 1 fun item => do
+      let item := "sku1"
+      require exists stockSummary(item.sku) else .unknown
+      return .present
+  fail_if_success
+    let _ : Workflow CheckRequest CheckResult := workflow "bad" 1 fun item => do
+      require exists stockSummary(item.order) else .unknown
+      return .present
+  fail_if_success
+    let _ : Workflow CheckRequest CheckResult := workflow "bad" 1 fun item => do
+      require call reserve(item.sku) { quantity := item.sku } else .unknown
+      return .present
+  fail_if_success
+    let _ : Workflow CheckRequest CheckResult := workflow "bad" 1 fun item => do
+      require exists stockSummary(item.sku) else do
+        return .released
+      return .present
+  trivial
 
-private def eitherRow := workflow "store/either" 1 {
-  input FulfillmentRequest returns CheckResult
-  parallel any limit 1 {
-    stock := { exists stockSummary(input.sku) }
-    order := { exists orderSummary(input.order) }
-  } else return .unknown
-  return .present
-}
+-- Begin shared runtime probes
+private def BatchRequest := shape { first : text, second : text, units : integer }
+
+private def batch : Workflow BatchRequest CheckResult :=
+  workflow "store/batch" 1 fun request => {
+    if request.units <= 4 then {
+      parallel required 2 limit 2 {
+        a := { call reserve(request.first) { quantity := request.units } }
+        b := { exists stockSummary(request.second)
+               call reserve(request.second) { quantity := 1 } }
+      } else { fail .unknown }
+      return .present
+    } else {
+      match request.second with "skip" => { return .present } else { return .unknown }
+    }
+  }
+
+private def eitherRow : Workflow FulfillmentRequest CheckResult :=
+  workflow "store/either" 1 fun keys => {
+    parallel any limit 1 {
+      stock := { exists stockSummary(keys.sku) }
+      order := { exists orderSummary(keys.order) }
+    } else return .unknown
+    return .present
+  }
 
 -- End shared runtime probes
 #guard (batch.preflight ("sku1", "sku1", 1, ())).isOk == false
@@ -235,24 +263,50 @@ private def observed (w : Workflow FulfillmentRequest CheckResult) : Option Stri
 #guard observed ready == some "Unknown"
 #guard observed eitherRow == some "Present"
 
--- Pure task sequencing lowers to the same body as the structured workflow.
-private def monadicCheck := workflow "store/check" 1 {
-  input CheckRequest returns CheckResult
-  do
-    require exists stockSummary(input.sku) else .unknown
-    return .present
-}
-example : monadicCheck.body = check.body := rfl
-example : monadicCheck.continuations = [] := rfl
+-- Aliasing the input and passing it through a Lean helper leaves no trace.
+private def requireStock (keys : Workflow.Input CheckRequest) :
+    Workflow.Script CheckRequest CheckResult Unit := do
+  require exists stockSummary(keys.sku) else .unknown
 
-private def delayed := workflow "store/delayed" 1 {
-  input (shape { sku : text, dueAt : integer })
-  returns CheckResult
-  do
-    sleepUntil input.dueAt
-    require exists stockSummary(input.sku) else .unknown
+private def withHelper : Workflow CheckRequest CheckResult :=
+  workflow "store/check" 1 fun request => do
+    let alias := request
+    requireStock alias
     return .present
+
+example : withHelper.body = check.body := rfl
+example : withHelper.continuations = [] := rfl
+
+-- An outer macro adds hygiene scopes to both the variable and the selector.
+-- Only the variable should keep them. No generated names may reach the IR.
+local macro "stockCheck" : term => `(workflow "store/check" 1 fun item => do
+  require exists stockSummary(item.sku) else .unknown
+  return .present)
+
+example : (stockCheck : Workflow CheckRequest CheckResult).body = check.body := rfl
+
+-- The terminal compensation never falls through into the success path.
+-- Compare the complete body with the previous explicit rejection edges.
+private def explicitFulfill := workflow "store/fulfill" 1 {
+  input FulfillmentRequest returns FulfillmentResult
+  require exists orderSummary(input.order) else .unknownOrder
+  call reserve(input.sku) { quantity := 2 } else return .unavailable
+  call submit(input.order) {} else {
+    call release(input.sku) { quantity := 2 } else return .releaseFailed
+    return .released
+  }
+  return .submitted
 }
+
+example : explicitFulfill.body = fulfill.body := rfl
+example : explicitFulfill.continuations = fulfill.continuations := rfl
+
+private def delayed : Workflow (shape { sku : text, dueAt : integer }) CheckResult :=
+  workflow "store/delayed" 1 fun request => do
+    let item := request
+    sleepUntil item.dueAt
+    require exists stockSummary(item.sku) else .unknown
+    return .present
 
 #guard ({ store with workflows := [check, fulfill, ready, delayed] } : Application).processModels.isOk
 #guard !(delayed.preflight ("sku1", 1, ())).isOk

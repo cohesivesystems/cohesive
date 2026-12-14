@@ -49,7 +49,9 @@ the order and inventory keys without modifying those entities.
 
 ## Run one catalog through two protocols
 
-Compile once, then run the JSON Lines adapter from the SDK directory.
+[Store](Store.lean) declares `fulfill : Workflow FulfillmentRequest FulfillmentResult`.
+Its `else do` block releases stock when submission is rejected. Compile
+once, then run the JSON Lines adapter from the SDK directory.
 
 ```sh
 cohesive build --browser Examples/Store.lean store.cohesive
@@ -90,7 +92,8 @@ adjustment for testing and does not implement the full benchmark API.
 
 ## Resume a shipment across restarts
 
-The [shipping workflow](Shared/Shipping.lean) requests a shipment, then
+The [shipping workflow](Shared/Shipping.lean) declares
+`ship : Workflow ShippingRequest Result`. It requests a shipment, then
 publishes a receipt and waits for a delivery notice in parallel. Its
 [Lean `do` block](../README.md#compose-scheduled-effects-with-lean-do) binds
 the receipt and lets the compiler derive the continuation graph. The

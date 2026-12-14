@@ -49,21 +49,24 @@ scoped syntax "parallel" ident (num)? "limit" num "{" (ident ":=" "{" workflowTa
 /-- A typed scheduler instruction, referencing labeled continuations. -/
 scoped syntax "effect" term:max : workflowBody
 
-private def key (id : Ident) : MacroM Term := do
-  let [`input, field] := id.getId.components
-    | Macro.throwErrorAt id "expected input.field"
-  let p := mkIdentFrom id field
-  `(path% $p)
+-- Lean resolves the receiver, including aliases and helper parameters.
+-- The existing path elaborator checks each field against that input shape.
+private def key (id : Ident) : MacroM Term := withRef id do
+  let (receiver, p) ← ExpressionSyntax.splitField id "expected a workflow input field"
+  `(Workflow.Input.field $receiver (path% $p))
+
+private def expression (e : TSyntax `cohesiveExpr) : MacroM Term :=
+  ExpressionSyntax.lowerWith (fun id => do `(Expr.left $(← key id))) e
 
 private def terminal (id : Ident) : MacroM Term :=
-  `(EnumSchema.member _ $(quote id.getId.toString))
+  `(EnumSchema.member _ $(quote (Schema.label id)))
 
 private def task (t : TSyntax `workflowTask) : MacroM Term := withRef t do
   match t with
   | `(workflowTask| exists $q:ident ($k:ident)) =>
     `(Workflow.Task.read $q $(← key k) none)
   | `(workflowTask| call $op:ident ($k:ident) $args:projectionFields) =>
-    let arg ← ExpressionSyntax.lower "input" none (← `(cohesiveExpr| $args:projectionFields))
+    let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
     `(Workflow.Task.invoke $op $(← key k) $arg)
   | _ => Macro.throwUnsupported
 
@@ -83,7 +86,7 @@ mutual
     | `(workflowBody| $t:workflowTask else $no:workflowElse $yes:workflowBody) =>
       `(Workflow.Body.perform $(← task t) $(← body yes) $(← fallback no))
     | `(workflowBody| if $p:cohesiveExpr then { $yes:workflowBody } else { $no:workflowBody }) =>
-      `(Workflow.Body.choice $(← ExpressionSyntax.lower "input" none p) $(← body yes) $(← body no))
+      `(Workflow.Body.choice $(← expression p) $(← body yes) $(← body no))
     | `(workflowBody| match $k:ident with $v:str => { $yes:workflowBody } else { $no:workflowBody }) =>
       `(Workflow.Body.matchText $(← key k) $v $(← body yes) $(← body no))
     | `(workflowBody| parallel $mode:ident $[$n:num]? limit $width:num {
@@ -92,7 +95,7 @@ mutual
       let count := ids.size
       unless count >= 2 do Macro.throwErrorAt mode "parallel requires at least two named branches"
       if width.getNat == 0 then Macro.throwErrorAt width "expected positive parallelism"
-      let join ← match mode.getId.toString, n with
+      let join ← match Schema.label mode, n with
         | "all", none => `(IR.Process.JoinMode.all)
         | "any", none => `(IR.Process.JoinMode.any)
         | "required", some v =>
@@ -102,33 +105,50 @@ mutual
       let mut branches := #[]
       for id in ids, ts in steps do
         let actions ← ts.mapM task
-        branches := branches.push (← `(Workflow.Branch.mk $(quote id.getId.toString) [$actions,*] none))
+        branches := branches.push (← `(Workflow.Branch.mk $(quote (Schema.label id)) [$actions,*] none))
       `(Workflow.Body.parallel [$branches,*] ⟨$(quote count), $(quote count), $width, 1, []⟩
         { mode := $join } $(← body yes) $(← fallback no))
     | `(workflowBody| effect $spec:term) => `(Workflow.Body.effect $spec)
     | _ => Macro.throwUnsupported
 end
 
-/-- Define a workflow using the same operation and query references as endpoints.
-The request and result contracts check every branch during elaboration. -/
-scoped syntax "workflow" str num "{" &"input" term:max &"returns" term:max workflowBody
+open Lean.Parser.Term
+
+/-- A typed workflow with explicit control flow and optional resumption labels. -/
+scoped syntax "workflow" str num "fun" funBinder "=>" "{" workflowBody
   ("resume" ident "{" workflowBody "}")* "}" : term
 macro_rules
-  | `(workflow $id:str $revision:num { input $request:term returns $result:term $entry:workflowBody
+  | `(workflow $id:str $revision:num fun $arg:funBinder => { $entry:workflowBody
       $[resume $names:ident { $blocks:workflowBody }]* }) => do
     Schema.checkFieldNames names
-    let labels := names.map fun n => quote n.getId.toString
+    let labels := names.map fun n => quote (Schema.label n)
     let handlers ← blocks.mapM body
-    `(({ id := $id, revision := $revision, source := location%, body := $(← body entry),
-         continuations := [$[($labels, $handlers)],*] } : Workflow $request $result))
+    `(Workflow.bindInput fun $arg:funBinder =>
+      { id := $id, revision := $revision, source := location%, body := $(← body entry),
+        continuations := [$[($labels, $handlers)],*] })
 
-open Lean.Parser.Term
+-- Expand only the script's enum shorthand. Leave ordinary Lean statements
+-- and the scope of their bindings to the native do elaborator.
+private def script (seq : TSyntax ``doSeq) : MacroM Term := do
+  let mut items := #[]
+  for elem in Parser.Term.getDoElems seq do
+    let item ← match elem with
+      | `(doElem| return .$name:ident) => `(doElem| return $(← terminal name))
+      | _ => pure elem
+    items := items.push (← `(doSeqItem| $item:doElem))
+  `(do $items:doSeqItem*)
+
 /-- Suspend until a direct integer field in the workflow input. -/
 scoped syntax:lead "sleepUntil" ident : term
 /-- A local task may follow a scheduled continuation. -/
 scoped syntax:lead "require" workflowTask "else" "." ident : term
-/-- Bind the receipt in the surrounding Lean `do` block. -/
-scoped syntax:lead "request" term:max "else" "fail" "." ident : term
+/-- A rejection can run a terminal recovery script, including compensation. -/
+scoped syntax:lead "require" workflowTask "else" "do" doSeq : term
+-- A leading contextual keyword must also be indexed as an identifier.
+-- This permits both `fun request =>` and `request shipment else fail ...`.
+private def requestKeyword := Parser.nonReservedSymbol "request" (includeIdent := true)
+/-- Issue a request and bind its receipt on acceptance. -/
+scoped syntax:lead atomic(requestKeyword term:max "else" "fail") "." ident : term
 /-- Forward an in-scope receipt to an event contract. -/
 scoped syntax:lead "emit" term:max term:max : term
 /-- Wait for a typed signal or fail at a deadline read from the request. -/
@@ -140,6 +160,8 @@ macro_rules
     `(Workflow.Script.sleepUntil $(← key due))
   | `(require $action:workflowTask else .$outcome:ident) => do
     `(Workflow.Script.requireTask $(← task action) $(← terminal outcome))
+  | `(require $action:workflowTask else do $seq:doSeq) => do
+    `(Workflow.Script.requireOr $(← task action) $(← script seq))
   | `(request $spec:term else fail .$outcome:ident) => do
     `(Workflow.Script.issue $spec $(← terminal outcome))
   | `(emit $event:term $receipt:term) =>
@@ -150,21 +172,30 @@ macro_rules
   | `(parallel all { $[$names:ident := $actions:term],* }) => do
     Schema.checkFieldNames names
     if names.size < 2 then Macro.throwError "parallel requires at least two named branches"
-    let ids := names.map fun name => quote name.getId.toString
+    let ids := names.map fun name => quote (Schema.label name)
     `(Workflow.Script.parallelAll [$[($ids, $actions)],*])
 
-/-- Use Lean's monadic elaborator for scheduled workflows. Expand only the
-workflow's final enum shorthand, leaving nested Lean terms alone. -/
-scoped syntax "workflow" str num "{" &"input" term:max &"returns" term:max "do" doSeq "}" : term
+/-- The surrounding `Workflow` type supplies both schemas. The binder names
+a symbolic input in an ordinary Lean script returning a declared case. -/
+scoped syntax "workflow" str num "fun" funBinder "=>" "do" doSeq : term
 macro_rules
-  | `(workflow $id:str $revision:num { input $req:term returns $result:term do $seq:doSeq }) => do
-    let mut items := #[]
-    for elem in Parser.Term.getDoElems seq do
-      let item ← match elem with
-        | `(doElem| return .$name:ident) => `(doElem| return $(← terminal name))
-        | _ => pure elem
-      items := items.push (← `(doSeqItem| $item:doElem))
-    `((Workflow.Script.workflowOf $id $revision location% (do $items:doSeqItem*) :
-      Workflow $req $result))
+  | `(workflow $id:str $revision:num fun $arg:funBinder => do $seq:doSeq) => do
+    `(Workflow.bindInput fun $arg:funBinder =>
+      Workflow.Script.workflowOf $id $revision location% $(← script seq))
+
+/-- Inline contracts abbreviate the same typed declaration with binder `input`. -/
+scoped syntax "workflow" str num "{" &"input" term:max &"returns" term:max "do" doSeq "}" : term
+/-- Inline contracts for the explicit graph form. -/
+scoped syntax "workflow" str num "{" &"input" term:max &"returns" term:max workflowBody
+  ("resume" ident "{" workflowBody "}")* "}" : term
+macro_rules
+  | `(workflow $id:str $rev:num { input $req:term returns $result:term do $seq:doSeq }) => do
+    let arg := mkIdentFrom req `input
+    `((workflow $id $rev fun $arg => do $seq:doSeq : Workflow $req $result))
+  | `(workflow $id:str $rev:num { input $req:term returns $result:term $entry:workflowBody
+      $[resume $names:ident { $blocks:workflowBody }]* }) => do
+    let arg := mkIdentFrom req `input
+    `((workflow $id $rev fun $arg => { $entry:workflowBody
+        $[resume $names { $blocks:workflowBody }]* } : Workflow $req $result))
 
 end Cohesive.WorkflowSyntax

@@ -85,36 +85,27 @@ syntax:50 cohesiveExpr:51 " <= " cohesiveExpr:51 : cohesiveExpr
 /-- Short-circuit AND evaluates the second operand only if the first is true. -/
 syntax:35 cohesiveExpr:36 " && " cohesiveExpr:35 : cohesiveExpr
 
-/-- Lower the same expression grammar with the bindings available at this use site. -/
-partial def lower (left : String) (right : Option String) (e : TSyntax `cohesiveExpr) :
+/-- Lower an expression using the enclosing DSL's field resolution rule. -/
+partial def lowerWith (resolve : Ident → MacroM Term) (e : TSyntax `cohesiveExpr) :
     MacroM Term := withRef e do
-  let go := lower left right
+  let go := lowerWith resolve
   match e with
   | `(cohesiveExpr| { $[$names:ident := $values:cohesiveExpr],* }) => do
     let mut result ← `(Expr.lit (k := object .nil) ())
     for (name, value) in (names.zip values).reverse do
-      result ← `(Expr.cons (name := $(quote name.getId.toString)) $(← go value) $result)
+      result ← `(Expr.cons (name := $(quote name.getId.eraseMacroScopes.toString)) $(← go value) $result)
     return result
   | `(cohesiveExpr| .$id:ident) =>
-    `(Expr.lit (k := enumeration _) (EnumSchema.member _ $(quote id.getId.toString)))
+    `(Expr.lit (k := enumeration _) (EnumSchema.member _ $(quote id.getId.eraseMacroScopes.toString)))
   | `(cohesiveExpr| true) => `(Expr.lit (k := flag) true)
   | `(cohesiveExpr| false) => `(Expr.lit (k := flag) false)
   | `(cohesiveExpr| $v:str) => `(Expr.lit (k := text) $v)
   | `(cohesiveExpr| - $v:num) => `(Expr.lit (k := integer) (-$v))
   | `(cohesiveExpr| $v:num) => `(Expr.lit (k := integer) $v)
   | `(cohesiveExpr| $fn:ident($v:term)) =>
-    if fn.getId == `expr then pure v else Macro.throwErrorAt fn "expected expr(...)"
+    if fn.getId.eraseMacroScopes == `expr then pure v else Macro.throwErrorAt fn "expected expr(...)"
   | `(cohesiveExpr| ($v:cohesiveExpr)) => go v
-  | `(cohesiveExpr| $id:ident) =>
-    let expected := match right with
-      | some r => s!"expected {left}.field or {r}.field"
-      | none => s!"expected {left}.field"
-    let root :: fields@(_ :: _) := id.getId.components
-      | Macro.throwErrorAt id expected
-    let p := mkIdentFrom id (fields.foldl Name.append .anonymous)
-    if root.toString == left then `(Expr.left (path% $p))
-    else if some root.toString == right then `(Expr.right (path% $p))
-    else Macro.throwErrorAt id expected
+  | `(cohesiveExpr| $id:ident) => resolve id
   | `(cohesiveExpr| $a:cohesiveExpr + $b:cohesiveExpr) => `(Expr.add $(← go a) $(← go b))
   | `(cohesiveExpr| $a:cohesiveExpr - $b:cohesiveExpr) => `(Expr.sub $(← go a) $(← go b))
   | `(cohesiveExpr| $a:cohesiveExpr || $b:cohesiveExpr) => `(Expr.choose $(← go a) (.lit true) $(← go b))
@@ -122,5 +113,27 @@ partial def lower (left : String) (right : Option String) (e : TSyntax `cohesive
   | `(cohesiveExpr| $a:cohesiveExpr <= $b:cohesiveExpr) => `(Expr.le $(← go a) $(← go b))
   | `(cohesiveExpr| $a:cohesiveExpr && $b:cohesiveExpr) => `(Expr.both $(← go a) $(← go b))
   | _ => Macro.throwUnsupported
+
+/-- Separate a lexical receiver from its portable path. Scope marks belong
+to the variable even when an enclosing macro generated the whole access. -/
+def splitField (id : Ident) (expected : String) : MacroM (Ident × Ident) := do
+  let scopes := extractMacroScopes id.getId
+  let root :: fields@(_ :: _) := scopes.name.components
+    | Macro.throwErrorAt id expected
+  return (mkIdentFrom id { scopes with name := root }.review,
+          mkIdentFrom id (fields.foldl Name.append .anonymous))
+
+/-- Resolve the fixed left and optional right roots of a two-input expression. -/
+def lower (left : String) (right : Option String) (e : TSyntax `cohesiveExpr) :
+    MacroM Term :=
+  lowerWith (fun id => withRef id do
+    let expected := match right with
+      | some r => s!"expected {left}.field or {r}.field"
+      | none => s!"expected {left}.field"
+    let (receiver, p) ← splitField id expected
+    let root := receiver.getId.eraseMacroScopes.toString
+    if root == left then `(Expr.left (path% $p))
+    else if some root == right then `(Expr.right (path% $p))
+    else Macro.throwErrorAt id expected) e
 
 end Cohesive.ExpressionSyntax

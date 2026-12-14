@@ -118,20 +118,46 @@ declarations supply their own keys, argument types and revisions.
 ### Author a workflow
 
 Open `Cohesive.WorkflowSyntax` alongside `Cohesive.ExpressionSyntax`. The
-[syntax](Cohesive/Syntax/Workflow.lean) constructs a typed
-[`Workflow`](Cohesive/Portable/Application.lean). Here is Store's readiness
-check. It observes two rows without reserving either one.
+[syntax](Cohesive/Syntax/Workflow.lean) uses the Lean type
+[`Workflow input result`](Cohesive/Portable/Application.lean) to check
+the input shape and terminal enum. Declare them once on the definition.
+Here is [Store's fulfillment workflow](Examples/Store.lean).
 
 ```lean
-def ready := workflow "store/ready" 1 {
-  input FulfillmentRequest
-  returns CheckResult
-  parallel all limit 2 {
-    order := { exists orderSummary(input.order) }
-    stock := { exists stockSummary(input.sku) }
-  } else return .unknown
-  return .present
-}
+def fulfill : Workflow FulfillmentRequest FulfillmentResult :=
+  workflow "store/fulfill" 1 fun request => do
+    require exists orderSummary(request.order) else .unknownOrder
+    require call reserve(request.sku) { quantity := 2 } else .unavailable
+    require call submit(request.order) {} else do
+      require call release(request.sku) { quantity := 2 } else .releaseFailed
+      return .released
+    return .submitted
+```
+
+`request` is a symbolic handle of type `Workflow.Input FulfillmentRequest`.
+Lean resolves it lexically. You can rename it, alias it with `let`, or
+pass it to a [script helper](Tests/References.lean). In workflow operands,
+`request.sku` selects a typed path. The runtime supplies the actual field
+value. A stale name, wrong field type or undeclared result fails in Lean.
+
+A successful `require` continues with the next statement. On a missing
+row or rejected command, `else .case` returns immediately and `else do`
+runs a separate block whose result ends the workflow. When submission
+is rejected, release can return `released` or `releaseFailed`. Neither
+path reaches `submitted`. Each command commits independently.
+
+The same signature works with the explicit graph syntax. Store's readiness
+check observes two rows without reserving either one.
+
+```lean
+def ready : Workflow FulfillmentRequest CheckResult :=
+  workflow "store/ready" 1 fun keys => {
+    parallel all limit 2 {
+      order := { exists orderSummary(keys.order) }
+      stock := { exists stockSummary(keys.sku) }
+    } else return .unknown
+    return .present
+  }
 ```
 
 Each branch runs its tasks in order until a missing row or a rejected
@@ -142,7 +168,8 @@ The native host can overlap independent branches. A read shared by two
 branches is legal. A write to the same root and key as another branch's
 read or write rejects the request before any effect.
 
-Use `call reserve(input.sku) { quantity := input.units } else return .unavailable`
+In a graph with binder `item`, use
+`call reserve(item.sku) { quantity := item.units } else return .unavailable`
 for a command, or put a recovery sequence inside `else { ... }`.
 The command fields are direct request fields or literals in schema order.
 `if` selects on a typed predicate and `match` compares a text field with
@@ -157,24 +184,22 @@ The [shipping example](Examples/Shared/Shipping.lean) uses ordinary monadic
 sequencing inside `workflow`. Open `Cohesive.WorkflowSyntax` for the notation.
 
 ```lean
-def ship := workflow "shipping/ship" 1 {
-  input (shape { order : text, dueAt : integer })
-  returns Result
+def ShippingRequest := shape { order : text, dueAt : integer }
 
-  do
+def ship : Workflow ShippingRequest Result :=
+  workflow "shipping/ship" 1 fun request => do
     let tracking ← request shipment else fail .refused
     parallel all {
       notify := emit started tracking,
-      confirm := await delivered until input.dueAt retainMs 86400000 else fail .expired
+      confirm := await delivered until request.dueAt retainMs 86400000 else fail .expired
     }
     return .confirmed
-}
 ```
 
 `shipment` declares the request contract, receipt schema, scope and two
 settlement cases. Acceptance binds a symbolic receipt in Lean. Refusal
 exits before either branch starts. The notification forwards the receipt.
-The other branch waits for delivery or the deadline in `input.dueAt`.
+The other branch waits for delivery or the deadline in `request.dueAt`.
 `retainMs` specifies how long to retain delivery identities. The successful
 return follows the shared all-join.
 
@@ -190,7 +215,9 @@ The builder derives continuation labels from control flow and named branch
 IDs. Renaming a Lean variable or reordering siblings preserves those labels.
 Changing the graph can change them. Source locations still contribute to
 the packaged revision. Use `effect` and explicit `resume` blocks when you
-need direct control of the graph. Supported execution profiles are unchanged.
+need direct control of the graph. The earlier `{ input ShapeName returns
+ResultName ... }` form still expands to a typed workflow with the binder
+`input`. Both forms produce the same portable control flow.
 
 ### Inspect process capabilities
 

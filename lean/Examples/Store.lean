@@ -87,12 +87,10 @@ def stock : EntityModule where
 def CheckRequest := shape { sku : text }
 def CheckResult := enum "store/check-result" 1 { present => "Present", unknown => "Unknown" }
 
-def check := workflow "store/check" 1 {
-  input CheckRequest
-  returns CheckResult
-  require exists stockSummary(input.sku) else .unknown
-  return .present
-}
+def check : Workflow CheckRequest CheckResult :=
+  workflow "store/check" 1 fun item => do
+    require exists stockSummary(item.sku) else .unknown
+    return .present
 
 def FulfillmentRequest := shape { order : text, sku : text }
 def FulfillmentResult := enum "store/fulfillment-result" 1 {
@@ -104,30 +102,25 @@ def FulfillmentResult := enum "store/fulfillment-result" 1 {
 }
 
 /-- Independent commits. A failed submit requires an explicit release. -/
-def fulfill := workflow "store/fulfill" 1 {
-  input FulfillmentRequest
-  returns FulfillmentResult
-
-  require exists orderSummary(input.order) else .unknownOrder
-  call reserve(input.sku) { quantity := 2 } else return .unavailable
-  call submit(input.order) {} else {
-    call release(input.sku) { quantity := 2 } else return .releaseFailed
-    return .released
-  }
-  return .submitted
-}
+def fulfill : Workflow FulfillmentRequest FulfillmentResult :=
+  workflow "store/fulfill" 1 fun request => do
+    require exists orderSummary(request.order) else .unknownOrder
+    require call reserve(request.sku) { quantity := 2 } else .unavailable
+    require call submit(request.order) {} else do
+      require call release(request.sku) { quantity := 2 } else .releaseFailed
+      return .released
+    return .submitted
 
 /-- Independent observations. This check neither reserves stock nor provides a
 transactional snapshot across roots. The subsequent commands still check guards. -/
-def ready := workflow "store/ready" 1 {
-  input FulfillmentRequest
-  returns CheckResult
-  parallel all limit 2 {
-    order := { exists orderSummary(input.order) }
-    stock := { exists stockSummary(input.sku) }
-  } else return .unknown
-  return .present
-}
+def ready : Workflow FulfillmentRequest CheckResult :=
+  workflow "store/ready" 1 fun keys => {
+    parallel all limit 2 {
+      order := { exists orderSummary(keys.order) }
+      stock := { exists stockSummary(keys.sku) }
+    } else return .unknown
+    return .present
+  }
 
 def store : Application where
   id := "example/store"

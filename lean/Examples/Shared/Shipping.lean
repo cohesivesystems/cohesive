@@ -23,19 +23,18 @@ def started : IR.Process.Ref := ⟨"shipping/started", 1⟩
 /-- A delivery notice correlated with this shipment. -/
 def delivered : IR.Process.Ref := ⟨"shipping/delivered", 1⟩
 
-/-- Confirm once the notification is published and delivery arrives by the deadline. -/
-def ship := workflow "shipping/ship" 1 {
-  input (shape { order : text, dueAt : integer })
-  returns Result
+/-- Order identity and the absolute delivery deadline in milliseconds. -/
+def ShippingRequest := shape { order : text, dueAt : integer }
 
-  do
+/-- Confirm once the notification is published and delivery arrives by the deadline. -/
+def ship : Workflow ShippingRequest Result :=
+  workflow "shipping/ship" 1 fun request => do
     let tracking ← request shipment else fail .refused
     parallel all {
       notify := emit started tracking,
-      confirm := await delivered until input.dueAt retainMs 86400000 else fail .expired
+      confirm := await delivered until request.dueAt retainMs 86400000 else fail .expired
     }
     return .confirmed
-}
 
 /-- Child responsible for resolving a cancelled shipment. -/
 def cleanup : IR.Process.Child where

@@ -27,8 +27,8 @@ def scheduled : Application :=
 #guard !(ship.preflight ("1", 100, ())).isOk
 
 
--- The receipt is a symbolic Lean value. Passing it through a helper and
--- changing the order of sibling branches must preserve the canonical graph.
+-- Compare the previous inline declaration with the typed signature. Renaming
+-- the input and receipt, using a helper and reordering siblings preserve the graph.
 private def notifyShipment (value : Workflow.Receipt shipment.receipt) :
     Workflow.Script i r Unit := do
   emit started value
@@ -58,19 +58,16 @@ private def equivalent : Bool :=
 
 -- Several statements in a branch produce one chain ending at the shared
 -- join. This larger graph is inspectable even outside the executable profile.
-private def extended := workflow "shipping/extended" 1 {
-  input (shape { order : text, dueAt : integer })
-  returns Result
-  do
+private def extended : Workflow ShippingRequest Result :=
+  workflow "shipping/extended" 1 fun parcel => do
     let token ← request shipment else fail .refused
     parallel all {
       notify := do
         Workflow.Script.checkpoint
         emit started token,
-      confirm := await delivered until input.dueAt retainMs 1000 else fail .expired
+      confirm := await delivered until parcel.dueAt retainMs 1000 else fail .expired
     }
     return .confirmed
-}
 
 #guard extended.checkStandalone.isOk
 #guard !(Schedule.compile {durable with
@@ -121,12 +118,12 @@ private def isolated := workflow "shipping/isolated" 1 {
   resume loop { effect (.durableCut { target := "loop" }) }
 }
 
-private def noOwner := workflow "shipping/orphan" 1 {
-  input CheckRequest returns CheckResult
-  effect (.durableCut { target := "orphan" })
-  resume orphan { effect (.join {} { target := "done" }) }
-  resume done { return .present }
-}
+private def noOwner : Workflow CheckRequest CheckResult :=
+  workflow "shipping/orphan" 1 fun _ => {
+    effect (.durableCut { target := "orphan" })
+    resume orphan { effect (.join {} { target := "done" }) }
+    resume done { return .present }
+  }
 
 private def rejectedByLinker (w : Workflow.Packed) (reason : String) : Bool :=
   match ({ scheduled with workflows := [w] } : Application).processModels with
