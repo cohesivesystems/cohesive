@@ -223,8 +223,12 @@ public sealed class RelationQueryInMemorySources
         var children = ownerScoped && prepareScalarReaders
             ? new OwnerScopedChildIndex(rows.TryGetNonEnumeratedCount(out var size) ? Math.Min(size, maximumRows) : 0)
             : null;
-        var snapshot = children is null ? ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>() : null;
-        var keys = children is null ? new HashSet<string>(StringComparer.Ordinal) : null;
+        // Page providers return arrays or lists. Size the owned snapshot once without
+        // probing arbitrary enumerables or trusting a count beyond the execution limit.
+        var count = rows switch { T[] array => array.Length, List<T> list => list.Count, _ => 0 };
+        var capacity = count <= maximumRows ? count : 0;
+        var snapshot = children is null ? ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>(capacity) : null;
+        var keys = children is null ? new HashSet<string>(capacity, StringComparer.Ordinal) : null;
         foreach (var row in rows)
         {
             if ((children?.Count ?? snapshot!.Count) == maximumRows)
@@ -268,7 +272,7 @@ public sealed class RelationQueryInMemorySources
             ConfigurePlacement(shape is null ? placement.Place(set, source) : placement.Place(set, source, shape), field);
         else
             ConfigurePlacement(shape is null ? placement.Place(input.Traversal!, source) : placement.Place(input.Traversal!, source, shape), field);
-        sources.Add(input.Id, new(snapshot?.ToImmutable() ?? [], children));
+        sources.Add(input.Id, new(snapshot?.DrainToImmutable() ?? [], children));
         return this;
     }
 
