@@ -717,6 +717,99 @@ The second result contains `some (0, ())`. Replace the inventory list with
 also exercise releases, repeated keys and partition isolation. This nested-loop
 join runs in Lean only. Portable export, Rust execution and placement are pending.
 
+## Group rows and correlate subqueries
+
+The [demand example](Examples/Demand.lean) excludes released reservations
+before grouping by order and SKU. Its `activeLines` query takes a
+`DemandFilter` with two fields, `orderId : text` and `minimum : integer`.
+Run `lake build Examples.Demand` and try this in a fresh Lean file.
+
+```lean
+import Examples.Demand
+open Cohesive Fulfillment
+open scoped Cohesive.RelationSyntax
+
+def demand := relation sources fun p : DemandFilter => {
+  from r of activeLines
+  groupBy { orderId := r.orderId, sku := r.sku } into g
+  aggregate {
+    orderId := g.orderId, sku := g.sku,
+    units := sum(r.quantity), reservations := count()
+  }
+  having d => p.minimum <= d.units
+}
+
+def rows : sources.Snapshot := ⟨([
+  ("r1", "west", "A", "X", 2, false, ()),
+  ("r2", "west", "A", "X", 3, false, ()),
+  ("r3", "west", "A", "X", 7, true, ())], [], [], ())⟩
+
+#eval runQuery demand rows "west" { minimum := 5, orderId := "A" }
+#eval runQuery correlatedDemand rows "west" { orderId := "A", minimum := 5 }
+```
+
+Both return five units across two reservations. A minimum of six removes
+the group. The [logical plan](Cohesive/Relations/Plan.lean) has type
+`Catalog.Plan sources DemandFilter result`, with the result shape inferred
+from the projection. Use `from r in Reservation` for an exact catalog source
+and `from r of activeLines` for a derived table with the same parameters.
+Every scan inherits the invocation partition. A request field cannot override it.
+
+### Correlation and cardinality
+
+The correlated formulation uses one outer row per active key. It passes that
+row's fields to a reusable global aggregate. In the same file, try the following.
+
+```lean
+def totalsForKeys := relation sources fun p : DemandFilter => {
+  from k of demandKeys
+  with totals := scalar skuTotals { sku := k.sku, orderId := k.orderId }
+  select { orderId := k.orderId, sku := k.sku, units := k.totals.units }
+}
+
+#eval runQuery totalsForKeys rows "west" { orderId := "A", minimum := 0 }
+```
+
+Both `runQuery` and `with` resolve arguments by name and type. Lean normalizes
+them into the parameter shape's order. Missing, extra or duplicate names fail
+during elaboration. The child receives only those arguments and the same
+snapshot and partition. A child whose arguments use only parameters or
+literals is uncorrelated. Each `with` adds a fresh field to the outer row.
+
+| Binding | Observation |
+| --- | --- |
+| `scalar` | One record. Zero or multiple rows fail with the binding name and actual count. |
+| `collect` | An ordered collection including duplicates. An empty collection keeps its parent. |
+| `exists` | A Boolean indicating whether the child returned at least one row. |
+
+See `orderDemand` for an order with nested groups. The reference evaluator
+runs the child for each outer row and propagates child errors even for
+`exists`. A future rewrite must preserve those errors.
+
+### Aggregate semantics
+
+The reference evaluator preserves duplicates and emits groups in first-key
+order. Keys use scalar equality. A grouped empty input yields no rows. Omit
+`groupBy` for one global group even on empty input. Only keys and measures
+are visible in `aggregate`. A measure-local filter such as
+`sum(r.quantity) where r.released == false` keeps the other measures intact.
+
+| Measure | Empty input |
+| --- | --- |
+| `count()`, `countDistinct(r.sku)`, `sum(r.quantity)` | Zero |
+| `any(r.released)`, `all(r.released)` | False and true respectively |
+| `min(r.quantity)`, `max(r.quantity)`, `avgFloor(r.quantity)` | An error naming the field |
+
+Integer measures use exact intermediate arithmetic. `avgFloor` divides the
+exact sum by the count and rounds toward negative infinity. Results are
+checked against signed 64-bit bounds before `having`, including for groups
+that would be discarded. Any failure rejects the entire result.
+
+These are Lean reference semantics. The evaluator materializes rows and can
+take quadratic time for grouping and distinct counts. Rust execution, database
+placement and HTTP bindings for these plans remain open. Run
+`lake build Examples.Proofs.Demand` for the [conformance cases](Examples/Proofs/Demand.lean).
+
 ## DTO mappings and enrichments
 
 A [mapping](Cohesive/Relations/Mapping.lean) is a typed projection with only a source

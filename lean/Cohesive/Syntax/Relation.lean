@@ -1,6 +1,6 @@
 import Cohesive.Syntax.Expression
 import Cohesive.Syntax.Shape
-import Cohesive.Relations.Catalog
+import Cohesive.Relations.Plan
 import Cohesive.Relations.Datalog
 import Cohesive.Relations.MultiEnrichment
 
@@ -137,14 +137,17 @@ scoped macro "catalog" "[" roots:term,* "]" : term =>
 
 -- Resolve only the aliases in scope at this projection. A right-hand field
 -- cannot occur in the required half, even if both rows share the same shape.
-private def joinFields (left : Ident) (right : Option Ident)
-    (fs : TSyntax `projectionFields) : MacroM Term :=
+private def boundExpr (left : Ident) (right : Option Ident) :=
   let resolve := fun (id : Ident) => withRef id do
     let (receiver, p) ← ExpressionSyntax.splitField id "expected alias.field"
     if receiver.getId == left.getId then `(Expr.left (path% $p))
     else if some receiver.getId == right.map (·.getId) then `(Expr.right (path% $p))
     else Macro.throwErrorAt id s!"row '{Schema.label receiver}' is not in scope"
-  buildFields fs fun _ => projectWith (ExpressionSyntax.lowerWith resolve)
+  ExpressionSyntax.lowerWith resolve
+
+private def joinFields (left : Ident) (right : Option Ident)
+    (fs : TSyntax `projectionFields) : MacroM Term :=
+  buildFields fs fun _ => projectWith (boundExpr left right)
 
 /-- Both references belong to the driving entity. The first fixes the input
 key type and the second fixes the joined source, including its partition. -/
@@ -157,6 +160,152 @@ scoped macro "relation" db:term:max "{"
   let b ← joinFields l (some r) matched
   `(({ restrictBy := $byKey, link := $link, required := _, matched := _,
        project := $a, projectMatch := $b } : Catalog.LeftJoin $db $root))
+
+/- Parameterized catalog queries. A source plan receives the same parameters.
+   A nested plan receives only the named argument projection at its binding. -/
+declare_syntax_cat catalogInput
+scoped syntax "in" term:max : catalogInput
+scoped syntax "of" term:max : catalogInput
+declare_syntax_cat catalogObservation
+scoped syntax "scalar" : catalogObservation
+scoped syntax "collect" : catalogObservation
+scoped syntax "exists" : catalogObservation
+declare_syntax_cat catalogMeasure
+scoped syntax ident : catalogMeasure
+scoped syntax ident "(" (cohesiveExpr)? ")" ("where" cohesiveExpr)? : catalogMeasure
+declare_syntax_cat catalogOutput
+scoped syntax "select" projectionFields : catalogOutput
+scoped syntax ("groupBy" projectionFields &"into" ident)?
+  "aggregate" "{" (ident ":=" catalogMeasure),+ "}"
+  (&"having" ident "=>" cohesiveExpr)? : catalogOutput
+
+private def reduction (row param : Ident) (key : Option Ident)
+    (measure : TSyntax `catalogMeasure) : MacroM Term := withRef measure do
+  let lower := boundExpr row (some param)
+  match measure with
+  | `(catalogMeasure| $id:ident) =>
+    let (receiver, path) ← ExpressionSyntax.splitField id "expected a group key or aggregate"
+    unless some receiver.getId == key.map (·.getId) do
+      Macro.throwErrorAt id "select a group key or reduce the row with an aggregate"
+    `(Catalog.Measure.keyField (path% $path))
+  | `(catalogMeasure| $op:ident($[$value:cohesiveExpr]?) $[where $cond:cohesiveExpr]?) =>
+    let m ← match Schema.label op, value with
+      | "count", none => `(Catalog.Measure.count)
+      | "countDistinct", some v => `(Catalog.Measure.countDistinct $(← lower v))
+      | "sum", some v => `(Catalog.Measure.sum $(← lower v))
+      | "min", some v => `(Catalog.Measure.min $(← lower v))
+      | "max", some v => `(Catalog.Measure.max $(← lower v))
+      | "avgFloor", some v => `(Catalog.Measure.avgFloor $(← lower v))
+      | "any", some v => `(Catalog.Measure.any $(← lower v))
+      | "all", some v => `(Catalog.Measure.all $(← lower v))
+      | _, _ => Macro.throwErrorAt op "unknown aggregate or wrong number of arguments"
+    match cond with
+    | some pred => `(Catalog.Measure.filter $(← lower pred) $m)
+    | none => return m
+  | _ => Macro.throwUnsupported
+
+-- Reorder only the invocation projection. Output order is part of the result
+-- contract, whereas arguments bind by name at both top-level and child calls.
+declare_syntax_cat namedArguments
+scoped syntax "{" (ident ":=" term),* "}" : namedArguments
+scoped elab "queryArgs%" fs:namedArguments : term <= expected => do
+  let `(namedArguments| { $[$names:ident := $values:term],* }) := fs | throwUnsupportedSyntax
+  let ty ← whnf (← instantiateMVars expected)
+  unless ty.isAppOfArity ``Projection 2 do throwError "expected query arguments"
+  let mut cursor := ty.appArg!
+  let mut remaining := names.zip values
+  let mut ordered := #[]
+  while true do
+    let node ← whnf cursor
+    if node.isAppOf ``Shape.nil then break
+    unless node.isAppOfArity ``Shape.field 3 do throwError "expected a concrete parameter shape"
+    let #[label, _, tail] := node.getAppArgs | unreachable!
+    let .lit (.strVal key) ← whnf label | throwError "expected a named parameter"
+    let some i := remaining.findIdx? (fun (n, _) => Schema.label n == key)
+      | throwError "missing query argument '{key}'"
+    ordered := ordered.push remaining[i]!
+    remaining := remaining.eraseIdxIfInBounds i
+    cursor := tail
+  if let some (n, _) := remaining[0]? then
+    throwErrorAt n "unexpected query argument '{Schema.label n}'"
+  let mut result ← `(Projection.nil)
+  for (name, value) in ordered.reverse do
+    result ← `(Projection.cons (name := $(quote (Schema.label name))) $value $result)
+  elabTermEnsuringType result expected
+
+private def argumentsFor (lower : TSyntax `cohesiveExpr → MacroM Term)
+    (fs : TSyntax `projectionFields) : MacroM Term := withRef fs do
+  let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := fs
+    | Macro.throwUnsupported
+  Schema.checkFieldNames names "query argument"
+  let exprs ← values.mapM fun v => projectWith lower ⟨v⟩
+  `(queryArgs% { $[$names:ident := $exprs],* })
+
+private def distinctBinder (name : Ident) (others : List Ident) : MacroM Unit := do
+  if others.any (fun id => id.getId == name.getId) then
+    Macro.throwErrorAt name "duplicate query binding"
+
+/-- Grouped queries and derived tables. In a binding such as
+`with totals := scalar demand { sku := r.sku }`, later fields use `r.totals`. -/
+scoped syntax "relation" term:max "fun" ident ":" term:max "=>" "{"
+  "from" ident catalogInput ("where" cohesiveExpr)?
+  ("with" ident ":=" catalogObservation term:max projectionFields)* catalogOutput "}" : term
+
+macro_rules
+  | `(relation $db:term fun $param:ident : $params:term => {
+        from $row:ident $src:catalogInput $[where $pred:cohesiveExpr]?
+        $[with $names:ident := $modes:catalogObservation $children:term $args:projectionFields]*
+        $output:catalogOutput }) => do
+    distinctBinder row [param]
+    let fields := joinFields row (some param)
+    let lower := boundExpr row (some param)
+    let base ← match src with
+      | `(catalogInput| in $entity:term) => `(Catalog.Plan.scan $entity)
+      | `(catalogInput| of $plan:term) => pure plan
+      | _ => Macro.throwUnsupported
+    let mut input ← `(($base : Catalog.Plan $db $params _))
+    if let some condition := pred then
+      input ← `(Catalog.Plan.filter $input $(← lower condition))
+    for name in names, mode in modes, child in children, arguments in args do
+      let observation ← match mode with
+        | `(catalogObservation| scalar) => `(Catalog.Observe.scalar)
+        | `(catalogObservation| collect) => `(Catalog.Observe.collect)
+        | `(catalogObservation| exists) => `(Catalog.Observe.existsRow)
+        | _ => Macro.throwErrorAt mode "expected scalar, collect or exists"
+      input ← `(Catalog.Plan.bind $(quote (Schema.label name)) $input $child
+        $(← argumentsFor lower arguments) $observation)
+    match output with
+    | `(catalogOutput| select $fs:projectionFields) =>
+      `(Catalog.Plan.project $input $(← fields fs))
+    | `(catalogOutput| $[groupBy $keys:projectionFields into $key:ident]?
+          aggregate { $[$labels:ident := $measures:catalogMeasure],* }
+          $[having $result:ident => $condition:cohesiveExpr]?) =>
+      let mut byFields ← `(Projection.nil)
+      if let some fs := keys then
+        let some alias := key | Macro.throwUnsupported
+        distinctBinder alias [row, param]
+        if let `(projectionFields| {}) := fs then
+          Macro.throwErrorAt fs "omit groupBy for a global aggregate"
+        byFields ← buildFields fs fun _ v => do `(Catalog.KeyField.scalar $(← lower v))
+      Schema.checkFieldNames labels "projection"
+      let mut summary ← `(Projection.nil)
+      for (label, m) in (labels.zip measures).reverse do
+        let v ← reduction row param key ⟨m⟩
+        summary ← `(projectField% $(⟨label⟩) ($v) ($summary))
+      let grouped ← `(Catalog.Plan.group $input $byFields $summary)
+      if let some test := condition then
+        let some alias := result | Macro.throwUnsupported
+        distinctBinder alias [param]
+        return ← `(Catalog.Plan.filter $grouped $(← boundExpr alias (some param) test))
+      return grouped
+    | _ => Macro.throwUnsupported
+
+/-- Evaluate with named inputs checked against the declared parameter shape. -/
+scoped macro "runQuery" plan:term:max snapshot:term:max partition:term:max
+    args:projectionFields : term => do
+  let values ← argumentsFor
+    (ExpressionSyntax.lowerWith fun id => Macro.throwErrorAt id "expected a closed argument") args
+  `(Catalog.Plan.run $plan $snapshot $partition $values)
 
 declare_syntax_cat relationBody
 scoped syntax "scan" : relationBody

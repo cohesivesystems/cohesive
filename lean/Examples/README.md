@@ -7,6 +7,9 @@ For a Lean-only query over the fulfillment entities, build
 [Availability](Availability.lean) with `lake build Examples.Proofs.Availability`.
 Try the [catalog example](../README.md#query-a-typed-entity-catalog) to inspect
 a projected order and reservation availability on the same snapshot.
+[Demand](Demand.lean) adds named parameters, grouping and correlated queries.
+Follow the [worked example](../README.md#group-rows-and-correlate-subqueries)
+or build its checks with `lake build Examples.Proofs.Demand`.
 
 | Example | Run | What to inspect |
 | --- | --- | --- |
