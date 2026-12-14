@@ -33,8 +33,7 @@ private partial def body (resolve : TSyntax `cohesiveExpr → MacroM Term)
   let go := body resolve
   match b with
   | `(transitionBody| set $p:ident := $v:cohesiveExpr $[;]? $rest:transitionBody) =>
-    let path := mkIdentFrom p p.getId.eraseMacroScopes
-    `(Body.set (path% $path) $(← resolve v) $(← go rest))
+    `(Body.set (path% $p) $(← resolve v) $(← go rest))
   | `(transitionBody| emit $v:cohesiveExpr $[;]? $rest:transitionBody) =>
     `(Body.emit $(← resolve v) $(← go rest))
   | `(transitionBody| return $v:cohesiveExpr) => `(Body.ret $(← resolve v))

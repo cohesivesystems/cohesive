@@ -52,17 +52,19 @@ macro_rules
 
 /-- Inline contracts abbreviate the same signature with `entity` and `cmd`
 as selectors. Omitted command and event shapes are empty. -/
-scoped syntax "transition" term:max str num "{"
+scoped syntax "transition" term:max str num "{" hygieneInfo
   (&"command" term:max)? (&"emits" term:max)? &"returns" term:max
   transitionProgram "}" : term
 macro_rules
-  | `(transition $root:term $id:str $rev:num {
+  | `(transition $root:term $id:str $rev:num { $h:hygieneInfo
         $[command $cmd:term]? $[emits $event:term]? returns $result:term
         $program:transitionProgram }) => do
     let command := cmd.getD (← `(Shape.nil))
     let event := event.getD (← `(Shape.nil))
-    let row := mkIdentFrom root `entity
-    let payload := mkIdentFrom root `cmd
+    -- Implicit binders belong to the declaration's scope, even when a
+    -- generating macro supplies the entity or schema by antiquotation.
+    let row := HygieneInfo.mkIdent h `entity
+    let payload := HygieneInfo.mkIdent h `cmd
     `((transition $id $rev fun $row $payload => do
          $program:transitionProgram :
        Cohesive.Portable.Transition $root $command $result $event))

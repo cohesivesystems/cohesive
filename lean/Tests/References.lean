@@ -3,6 +3,27 @@ import Examples.Store
 open Cohesive Cohesive.Portable
 open scoped Cohesive.ExpressionSyntax
 
+-- Generate the entity and its projection independently. Lean adds distinct
+-- scopes to these identifiers, but the portable keys and labels must agree.
+section
+open scoped Cohesive.Entity
+
+local macro "sampleInventory" : term => `(entitySchema "test/stock" 1 {
+  sku : text, partition : text, available : integer
+} identifiedBy sku partitionedBy partition)
+
+private def sample := sampleInventory
+
+local macro "sampleSummary" root:term:max : term => `(query $root "test/read" 1 {
+  select { key := entity.sku, count := entity.available }
+})
+
+private def summary := sampleSummary sample
+example : summary.result = shape { key : text, count : integer } := rfl
+example : summary.eval [("one", "scope", 4, ())] ⟨"scope", "one"⟩ = some ("one", 4, ()) := rfl
+
+end
+
 -- The macro resolves to exactly the original IR, including the enum schema.
 example : orderSummary = ({
     id := "orders/summary"
@@ -42,14 +63,15 @@ example : (submit.action.decide draft.initial ()).toOption.map (·.outcome) =
 
 -- Both spellings elaborate to the same decision, including the refinement
 -- on quantity. A plain integer row with the same layout is a different command.
-private def inlineReserve := transition InventoryItem "inventory/reserve" 1 {
+local macro "inlineReservation" root:term:max : term => `(transition $root "inventory/reserve" 1 {
   command Adjust
   returns ReserveResult
   require cmd.quantity <= entity.available else .insufficient
   set available := entity.available - cmd.quantity
   return .reserved
-}
+})
 
+private def inlineReserve := inlineReservation InventoryItem
 example : { inlineReserve with source := reserve.source } = reserve := rfl
 #guard !(reserve.input.violations (0, ())).isEmpty
 #guard (reserve.input.violations (1, ())).isEmpty
@@ -341,6 +363,24 @@ local macro "stockCheck" : term => `(workflow "store/check" 1 fun item => do
   return .present)
 
 example : (stockCheck : Workflow CheckRequest CheckResult).body = check.body := rfl
+
+-- The inline spelling supplies an implicit binder in the surrounding macro's
+-- scope, independently of the caller supplying the input shape.
+local macro "inlineCheck" req:term:max : term => `(workflow "store/check" 1 {
+  input $req returns CheckResult
+  do
+    require exists stockSummary(input.sku) else .unknown
+    return .present
+})
+
+local macro "inlineGraph" req:term:max : term => `(workflow "store/check" 1 {
+  input $req returns CheckResult
+  require exists stockSummary(input.sku) else .unknown
+  return .present
+})
+
+example : (inlineCheck CheckRequest).body = check.body := rfl
+example : (inlineGraph CheckRequest).body = check.body := rfl
 
 -- The terminal compensation never falls through into the success path.
 -- Compare the complete body with the previous explicit rejection edges.

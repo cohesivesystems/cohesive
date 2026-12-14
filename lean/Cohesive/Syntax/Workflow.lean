@@ -184,17 +184,17 @@ macro_rules
       Workflow.Script.workflowOf $id $revision location% $(← script seq))
 
 /-- Inline contracts abbreviate the same typed declaration with binder `input`. -/
-scoped syntax "workflow" str num "{" &"input" term:max &"returns" term:max "do" doSeq "}" : term
+scoped syntax "workflow" str num "{" hygieneInfo &"input" term:max &"returns" term:max "do" doSeq "}" : term
 /-- Inline contracts for the explicit graph form. -/
-scoped syntax "workflow" str num "{" &"input" term:max &"returns" term:max workflowBody
+scoped syntax "workflow" str num "{" hygieneInfo &"input" term:max &"returns" term:max workflowBody
   ("resume" ident "{" workflowBody "}")* "}" : term
 macro_rules
-  | `(workflow $id:str $rev:num { input $req:term returns $result:term do $seq:doSeq }) => do
-    let arg := mkIdentFrom req `input
+  | `(workflow $id:str $rev:num { $h:hygieneInfo input $req:term returns $result:term do $seq:doSeq }) => do
+    let arg := HygieneInfo.mkIdent h `input
     `((workflow $id $rev fun $arg => do $seq:doSeq : Workflow $req $result))
-  | `(workflow $id:str $rev:num { input $req:term returns $result:term $entry:workflowBody
+  | `(workflow $id:str $rev:num { $h:hygieneInfo input $req:term returns $result:term $entry:workflowBody
       $[resume $names:ident { $blocks:workflowBody }]* }) => do
-    let arg := mkIdentFrom req `input
+    let arg := HygieneInfo.mkIdent h `input
     `((workflow $id $rev fun $arg => { $entry:workflowBody
         $[resume $names { $blocks:workflowBody }]* } : Workflow $req $result))
 
