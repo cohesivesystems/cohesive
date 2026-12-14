@@ -338,7 +338,14 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     {
         try
         {
-            await using var analyze = Command($"analyze (skip_locked) {store}.cohesive_root_dependencies");
+            // An immediate SKIP_LOCKED can miss the new scope during autovacuum.
+            // Bound the wait on this dedicated operator session, preserving a
+            // stricter existing timeout. PostgreSQL reports lock_timeout in ms.
+            await using var analyze = Command($"""
+                select set_config('lock_timeout', least(nullif(setting::int, 0), 2000)::text, false)
+                from pg_settings where name='lock_timeout';
+                analyze {store}.cohesive_root_dependencies
+                """);
             await analyze.ExecuteNonQueryAsync(ct);
         }
         catch (Exception error) when (error is NpgsqlException or OperationCanceledException or InvalidOperationException)
