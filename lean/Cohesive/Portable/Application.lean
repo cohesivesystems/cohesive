@@ -189,25 +189,43 @@ def TransitionModel.fixture (app : TransitionModel s c e o) (x : Record s.shape)
 /-- Produce the standalone fixture using the underlying transition and state. -/
 def fixture (app : SingleOperation s c e o) := app.toTransitionModel.fixture
 
-/-- A named transition with its own command, emissions and result. The root
-fixes the state layout. The operation can remain private to workflows. -/
-structure Operation (root : Entity s) where
+/-- A named decision on one entity. The type fixes the full command schema
+(including refinements), result vocabulary and optional emitted record shape.
+The action is the same pure transition used by proofs and verification. -/
+structure Transition (root : Entity s) (command : Schema) (outcome : EnumSchema)
+    (event : Shape := .nil) where
   /-- Unique application-wide symbol, independent of any route. -/
   id : String
   /-- Exact revision used by endpoint and workflow references. -/
   revision : Nat
   /-- Location of the authoring declaration for diagnostics. -/
   source : String
-  /-- Input schema, empty for a command that takes only an entity key. -/
-  command : Schema := Shape.nil
-  /-- Record shape shared by all emissions. Empty by default. -/
-  event : Shape := .nil
-  /-- Closed domain vocabulary shared by guard failures and successful returns. -/
-  outcome : EnumSchema
-  /-- Pure decision on one snapshot. Neither guards nor results depend on HTTP. -/
-  action : Transition s.shape command.shape (object event) (enumeration outcome)
+  /-- Guards and writes observe the original row and normalized command. -/
+  action : Cohesive.Transition s.shape command.shape (object event) (enumeration outcome)
   /-- Defaults and predicates evaluated before the first guard. -/
   input : InputContract command := {}
+
+/-- A selector for one symbolic row in a two-input expression. The source
+shape determines the available paths, even if the two rows share labels. -/
+abbrev Transition.Binding (row state payload : Shape) :=
+  ⦃k : Contract⦄ → Path row k → Expr state payload k
+
+/-- Supply lexical selectors for the snapshot and command at elaboration.
+Only the materialized decision survives in the portable definition. -/
+def Transition.define {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+    (id : String) (revision : Nat) (source : String)
+    (build : Binding s.shape s.shape cmd.shape → Binding cmd.shape s.shape cmd.shape →
+      Cohesive.Transition s.shape cmd.shape (object event) (enumeration result)) :
+    Transition root cmd result event :=
+  { id, revision, source, action := build (fun ⦃_⦄ p => .left p) (fun ⦃_⦄ p => .right p) }
+
+/-- Keep each command's indices when collecting transitions on a single root. -/
+inductive Transition.Packed (root : Entity s) where
+  /-- Store the original declaration with its exact input, result and event types. -/
+  | pack {cmd : Schema} {result : EnumSchema} {event : Shape}
+      (definition : Transition root cmd result event)
+
+instance : CoeOut (Transition root cmd result event) (Transition.Packed root) := ⟨.pack⟩
 
 /-- Package a root and its typed operations without erasing their relationship.
 All transitions see the same seeds, invariant and repository. -/
@@ -223,7 +241,7 @@ structure EntityModule where
   /-- Same-partition references used by decisions on this root. -/
   references : List (Reference root) := []
   /-- Independently addressable commands over the same rows. -/
-  transitions : List (Operation root)
+  transitions : List (Transition.Packed root)
   /-- Named projections, including internal existence checks. -/
   queries : List (IR.PointRead root) := []
   /-- Optional server-generated identity initializers for this root. -/
@@ -236,8 +254,9 @@ inductive Workflow.Task (input : Shape) where
   | read {s : Schema} {root : Entity s} (query : IR.PointRead root)
       (key : Path input text) (policy : Option IR.Process.ReadPolicy := none)
   /-- Apply one transition with a named argument expression. -/
-  | invoke {s : Schema} {root : Entity s} (op : Operation root) (key : Path input text)
-      (command : Expr input .nil (object op.command.shape))
+  | invoke {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+      (op : Transition root cmd result event) (key : Path input text)
+      (command : Expr input .nil (object cmd.shape))
 
 /-- A stable branch with sequential work. A missing row or rejected command
 stops only this branch. Independent commits are never implicitly rolled back. -/
@@ -291,8 +310,9 @@ inductive Workflow.Step where
   /-- Test for a row in the supplied scope. -/
   | existsRow {s : Schema} {root : Entity s} (query : IR.PointRead root) (key : EntityKey root)
   /-- Evaluate and commit one typed command. -/
-  | call {s : Schema} {root : Entity s} (op : Operation root) (key : EntityKey root)
-      (command : Record op.command.shape)
+  | call {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+      (op : Transition root cmd result event) (key : EntityKey root)
+      (command : Record cmd.shape)
 
 /-- The outcome retains the distinction between return and authored failure. -/
 structure Workflow.Terminal (result : EnumSchema) where
@@ -398,12 +418,13 @@ inductive Mutation where
   /-- Initialize a fresh identity under the application scope. -/
   | create {s : Schema} {root : Entity s} (definition : IR.Create root)
   /-- Invoke a single transition on the selected root. -/
-  | command {s : Schema} {root : Entity s} (definition : Operation root)
+  | command {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+      (definition : Transition root cmd result event)
   /-- Execute an entire finite workflow. -/
   | workflow (definition : Workflow.Packed)
 
 instance : CoeOut (IR.Create root) Mutation := ⟨.create⟩
-instance : CoeOut (Operation root) Mutation := ⟨.command⟩
+instance : CoeOut (Transition root cmd result event) Mutation := ⟨.command⟩
 instance : CoeOut (Workflow input result) Mutation := ⟨fun w => .workflow (.pack w)⟩
 
 /-- A protocol binding stores a definition, never a caller-supplied ID pair. -/
@@ -419,7 +440,7 @@ instance : Coe Mutation Handler := ⟨.mutation⟩
 /-- Only HTTP command routes map cases. Queries, creates and workflows use
 the adapter's fixed response conventions. -/
 abbrev Handler.Responses : Handler → Type
-  | .mutation (.command op) => ClosedResponses op.outcome
+  | .mutation (.command (result := result) _) => ClosedResponses result
   | _ => Unit
 
 /-- Explicitly expose a typed definition through one protocol. -/

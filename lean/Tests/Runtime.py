@@ -430,6 +430,9 @@ def check_application(directory):
         assert call("/orders/1", "POST")[0] == 405
         assert call("/inventory/sku1/release", "POST")[0] == 404
         assert call("/inventory/sku1/reserve", "POST", {"quantity": 0})[0] == 422
+        assert call("/inventory/sku1/reserve", "POST", {"quantity": 6})[:2] == (
+            409, {"applied": False, "outcome": "Insufficient"})
+        assert call("/inventory/sku1")[1]["available"] == 5
         assert call("/check", "POST", {"sku": "sku1"})[1] == {"outcome": "Present"}
         assert call("/check", "POST", {"sku": "missing"})[1] == {"outcome": "Unknown"}
         assert call("/ready", "POST", keys) == (200, replies[-2]["body"], revision)
@@ -577,8 +580,8 @@ def store : Application""").replace("[check, fulfill, ready]", "[check, fulfill,
     # Change each definition once. Every use must be pinned by lowering,
     # including nested steps and both protocol projections.
     updated = source.replace('workflow "store/fulfill" 1', 'workflow "store/fulfill" 9')
-    updated = updated.replace('transition InventoryItem "inventory/reserve" 1',
-                              'transition InventoryItem "inventory/reserve" 9')
+    updated = updated.replace('transition "inventory/reserve" 1',
+                              'transition "inventory/reserve" 9')
     updated = updated.replace('query Order "orders/summary" 1', 'query Order "orders/summary" 9')
     temp.write_text(updated)
     run(CLI, "build", temp, artifact)
@@ -596,7 +599,7 @@ def store : Application""").replace("[check, fulfill, ready]", "[check, fulfill,
     assert http_targets["order"] == stdio["order"] == query
     assert http_targets["reserve"] == command
 
-    temp.write_text(source.replace('transitions := [submit]', 'transitions := [{ submit with revision := 9 }]'))
+    temp.write_text(source.replace('transitions := [submit]', 'transitions := [.pack { submit with revision := 9 }]'))
     run(CLI, "verify", temp, error="stale target")
     temp.write_text(source.replace('"/check"', '"/orders/one/submit"'))
     run(CLI, "verify", temp, error="ambiguous route")

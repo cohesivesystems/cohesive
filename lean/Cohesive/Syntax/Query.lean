@@ -16,10 +16,10 @@ macro_rules
     -- from that path, so the complete projection determines the result shape.
     let mut project ← `(Projection.nil)
     for (name, path) in (names.zip paths).reverse do
-      let [`entity, field] := path.getId.components
+      let [`entity, field] := path.getId.eraseMacroScopes.components
         | Macro.throwErrorAt path "expected a direct entity.field selection"
       let p := mkIdentFrom path field
-      project ← `(Projection.cons (name := $(quote name.getId.toString)) (path% $p) $project)
+      project ← `(Projection.cons (name := $(quote (Schema.label name))) (path% $p) $project)
     `(IR.PointRead.mk (root := $root) $id $rev _ $project (by decide) (by decide))
 
 end Cohesive.Portable

@@ -43,9 +43,10 @@ private def resolve (symbols : Symbols) (sym : Symbol) : Except String Target :=
     throw s!"conflicting definition for '{ref.id}@{ref.revision}'"
   return declared.target
 
-private def transitionModel {root : Entity s} (op : Operation root) (refs : List (Reference root))
+private def transitionModel {root : Entity s} {cmd : Schema} {event : Shape} {result : EnumSchema}
+    (op : Transition root cmd result event) (refs : List (Reference root))
     (inv : Expr s.shape .nil flag) (seeds : List (Record s.shape)) (repo : Repository) :
-    TransitionModel s op.command (object op.event) (enumeration op.outcome) where
+    TransitionModel s cmd (object event) (enumeration result) where
   entity := .declared root refs
   operation := op.id
   source := op.source
@@ -55,7 +56,7 @@ private def transitionModel {root : Entity s} (op : Operation root) (refs : List
   seeds := seeds
   repository := repo
 
-private def commandSymbol (op : Operation root) : Except String Symbol := do
+private def commandSymbol (op : Transition root cmd result event) : Except String Symbol := do
   -- Compare only the operation. Its module supplies invariant, seeds and
   -- repository once, and verification runs once per registered transition.
   let model ← (transitionModel op [] (.lit true) [] .atomicEntity).lower
@@ -103,12 +104,12 @@ private def task (symbols : Symbols) : Workflow.Task input → FlowM Json
     let target ← ofExcept (querySymbol q >>= resolve symbols)
     if let some p := policy then ofExcept p.check
     return Json.mkObj [("evaluateRelation", .arr #[toJson target, ← inputField key, toJson policy])]
-  | .invoke op key cmd => do
+  | .invoke (cmd := schema) op key cmd => do
     let target ← ofExcept (commandSymbol op >>= resolve symbols)
     let args ← arguments cmd
     if args.all (fun (_, v) => (v.getObjVal? "lit").isOk) then
       let obj := Json.mkObj (args.map fun (k, v) => (k, v.getObjValD "lit"))
-      let row ← ofExcept (decode op.command.shape obj)
+      let row ← ofExcept (decode schema.shape obj)
       unless (op.input.violations row).isEmpty do throw s!"{op.id}: invalid workflow command"
     return Json.mkObj [("invokeTransition", .arr #[toJson target, ← inputField key, Json.mkObj args])]
 
@@ -281,7 +282,7 @@ private def symbols (app : Application) : Except String (Symbols × Array Json) 
   for group in app.entities do
     if roots.contains group.root.id then throw s!"duplicate entity '{group.root.id}'"
     roots := group.root.id :: roots
-    for op in group.transitions do result ← register result (← commandSymbol op)
+    for .pack op in group.transitions do result ← register result (← commandSymbol op)
     for q in group.queries do result ← register result (← querySymbol q)
     for c in group.creates do result ← register result (← createSymbol c)
   let mut workflows := #[]
@@ -294,7 +295,7 @@ private def symbols (app : Application) : Except String (Symbols × Array Json) 
 private def moduleJson (app : Application) (group : EntityModule) : IO Json := do
   let mut transitions := #[]
   let mut state := Json.null
-  for op in group.transitions do
+  for .pack op in group.transitions do
     -- Verify every command, including those with no public binding.
     let model ← (transitionModel op group.references group.invariant group.seeds app.repository).verifiedModel
     let shared := ["entity", "domain", "seeds", "invariant", "repository"]

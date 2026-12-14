@@ -38,32 +38,51 @@ open Cohesive.Examples
 the fixed partition, repository requirement, workflows and endpoint list.
 Each module owns one entity declaration, optional initializers, point reads,
 seeds, references and the invariant common to all its transitions. Each
-`Operation` chooses a command schema, action, input rules and result enum.
+`Transition` ties a root to its command schema, input rules, action and result enum.
 Only an explicit `Endpoint` makes a definition public.
 
 ### Declare a transition
 
-With `open scoped Cohesive.TransitionSyntax`, declare a named transition
-against a root. The [shared order module](Examples/Shared/Order.lean)
-defines `SubmissionResult`, whose case IDs `submitted` and `notDraft`
-encode as `Submitted` and `OrderNotDraft`.
+Put the entity, command schema and outcome enum on the definition. These
+are the [Store](Examples/Store.lean) declarations with the relevant scopes.
 
 ```lean
-def submit := transition Order "orders/submit" 1 {
-  returns SubmissionResult
+open Cohesive Cohesive.Portable
+open scoped Cohesive.TransitionSyntax
 
-  require entity.status == .draft else .notDraft
-  set status := .submitted
-  return .submitted
-}
+def reserve : Transition InventoryItem Adjust ReserveResult :=
+  transition "inventory/reserve" 1 fun entity cmd => do
+    require cmd.quantity <= entity.available else .insufficient
+    set available := entity.available - cmd.quantity
+    return .reserved
+
+def submit : Transition Order Shape.nil SubmissionResult :=
+  transition "orders/submit" 1 fun order _ => do
+    require order.status == .draft else .notDraft
+    set status := .submitted
+    return .submitted
 ```
 
-Lean checks guards and returns against the same enum. The declaration
-captures its source location and defaults to an empty command and event
-shape. For a payload, write `command Adjust` before `returns`, as in
-[Store](Examples/Store.lean). Use `emits EventShape` after the command
-to type record emissions. The existing `transition { … }` body syntax
-remains available for standalone models.
+The first binder selects the original entity and the second selects the
+normalized command. Rename them freely. `Shape.nil` gives `submit` an empty
+command, so it uses `_` for the unused binder. The order ID comes from the
+caller's key. To emit records, add the event shape as the fourth argument,
+as in the [typed emission test](Tests/References.lean).
+
+A transition's `do` block uses a restricted grammar. Guards precede writes
+and emissions. Every branch ends in a return. A write updates the candidate,
+while expressions continue to read the original row. Lean checks both
+rejections and returns against the declared enum. For example, the input
+refinement rejects zero units before the guard runs. A positive quantity
+above the stock on hand reaches the guard and returns `insufficient`.
+
+`Cohesive.Portable.Transition` replaces the old `Operation root` record.
+The inline `transition Root "id" 1 { command … returns … }` spelling still
+works. The catalog packs declarations automatically in `transitions := [reserve,
+release]`. Workflows and endpoints reference the typed declarations directly.
+For proofs, `reserve.action` is the underlying `Cohesive.Transition` used by
+the [standalone syntax](#author-a-transition-in-lean). Its `decide` function
+assumes a validated command.
 
 Register `submit` in the order module. Each HTTP command binding must
 supply one status per case in declaration order.

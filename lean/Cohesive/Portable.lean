@@ -11,7 +11,7 @@ import Cohesive.Portable.Link
 Import this module for entity schemas, transition syntax, HTTP bindings and verified export.
 Use `Application` for a linked catalog or `SingleOperation` for one standalone transition.
 State and command schemas determine which paths resolve in
-guards, assignments and events. Evaluate the transition in Lean with `Transition.decide`,
+guards, assignments and events. Evaluate the transition in Lean with `Cohesive.Transition.decide`,
 or call `fixture` to produce expected decisions for another interpreter.
 
 Use `Application.exportVerified` or the standalone `exportVerified` as the final action of the entry point. The compiler driver expects
@@ -25,29 +25,48 @@ syntax "respond" "{" (ident "=>" num),+ "}" : term
 open Lean in
 macro_rules
   | `(respond { $[$names:ident => $codes:num],* }) => do
-    let keys := names.map fun name => quote name.getId.toString
+    let keys := names.map fun name => quote (Schema.label name)
     `(ClosedResponses.mk [$[(EnumSchema.member _ $keys, $codes)],*] (by decide))
 
 end Cohesive.Portable
 
 namespace Cohesive.TransitionSyntax
-open Lean Cohesive.Portable
+open Lean Lean.Parser.Term
 open scoped Cohesive.ExpressionSyntax
 
-/-- Declare an operation with a closed result, optional command schema and
-optional event shape. The declaration supplies the diagnostic location.
-Guard and body syntax share the ordinary transition elaborator. -/
-scoped syntax "transition" term:max str num "{"
-  (&"command" term:max)? (&"emits" term:max)? &"returns" term:max
-  ("require" cohesiveExpr "else" cohesiveExpr ";"?)* transitionBody "}" : term
+private def expression (e : TSyntax `cohesiveExpr) : MacroM Term :=
+  ExpressionSyntax.lowerWith (fun id => withRef id do
+    let (receiver, path) ← ExpressionSyntax.splitField id "expected an entity or command field"
+    `($receiver (path% $path))) e
+
+/-- Give the entity, command, result and optional event on the definition.
+The two binders select the original snapshot and the normalized command.
+The restricted `do` grammar keeps guards before writes and all exits total. -/
+scoped syntax "transition" str num "fun" funBinder funBinder "=>" "do"
+  transitionProgram : term
 macro_rules
-  | `(transition $root:term $id:str $rev:num {
+  | `(transition $id:str $rev:num fun $row:funBinder $cmd:funBinder => do
+        $program:transitionProgram) => do
+    `(Cohesive.Portable.Transition.define $id $rev location% fun $row:funBinder $cmd:funBinder =>
+      $(← lower expression program))
+
+/-- Inline contracts abbreviate the same signature with `entity` and `cmd`
+as selectors. Omitted command and event shapes are empty. -/
+scoped syntax "transition" term:max str num "{" hygieneInfo
+  (&"command" term:max)? (&"emits" term:max)? &"returns" term:max
+  transitionProgram "}" : term
+macro_rules
+  | `(transition $root:term $id:str $rev:num { $h:hygieneInfo
         $[command $cmd:term]? $[emits $event:term]? returns $result:term
-        $[require $ps:cohesiveExpr else $rs:cohesiveExpr $[;]?]* $body:transitionBody }) => do
+        $program:transitionProgram }) => do
     let command := cmd.getD (← `(Shape.nil))
     let event := event.getD (← `(Shape.nil))
-    `(({ id := $id, revision := $rev, source := location%,
-         command := $command, event := $event, outcome := $result,
-         action := transition { $[require $ps else $rs;]* $body } } : Operation $root))
+    -- Implicit binders belong to the declaration's scope, even when a
+    -- generating macro supplies the entity or schema by antiquotation.
+    let row := HygieneInfo.mkIdent h `entity
+    let payload := HygieneInfo.mkIdent h `cmd
+    `((transition $id $rev fun $row $payload => do
+         $program:transitionProgram :
+       Cohesive.Portable.Transition $root $command $result $event))
 
 end Cohesive.TransitionSyntax

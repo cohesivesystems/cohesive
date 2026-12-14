@@ -5,13 +5,12 @@ import Examples.Shared.InventoryItem
 open Cohesive Cohesive.Portable
 open scoped Cohesive.ExpressionSyntax Cohesive.TransitionSyntax Cohesive.WorkflowSyntax
 
-def submit := transition Order "orders/submit" 1 {
-  returns SubmissionResult
-
-  require entity.status == .draft else .notDraft
-  set status := .submitted
-  return .submitted
-}
+/-- Submit a draft order. The entity key is sufficient to address the order. -/
+def submit : Transition Order Shape.nil SubmissionResult :=
+  transition "orders/submit" 1 fun order _ => do
+    require order.status == .draft else .notDraft
+    set status := .submitted
+    return .submitted
 
 /-- The create operation supplies the initial status. The repository replaces
 the empty ID when it commits a new order in the local partition. -/
@@ -52,22 +51,19 @@ def ReleaseResult := enum "inventory/release-result" 1 {
   released => "Released", overflow => "Overflow"
 }
 
--- Two distinct commands address the same row. Only the workflow may release.
-def reserve := transition InventoryItem "inventory/reserve" 1 {
-  command Adjust
-  returns ReserveResult
-  require cmd.quantity <= entity.available else .insufficient
-  set available := entity.available - cmd.quantity
-  return .reserved
-}
+/-- Reserve validated units from the original inventory snapshot. -/
+def reserve : Transition InventoryItem Adjust ReserveResult :=
+  transition "inventory/reserve" 1 fun entity cmd => do
+    require cmd.quantity <= entity.available else .insufficient
+    set available := entity.available - cmd.quantity
+    return .reserved
 
-def release := transition InventoryItem "inventory/release" 1 {
-  command Adjust
-  returns ReleaseResult
-  require entity.available <= expr(.lit maxUnits) - cmd.quantity else .overflow
-  set available := entity.available + cmd.quantity
-  return .released
-}
+/-- Compensate a reservation within capacity. Only the workflow exposes this action. -/
+def release : Transition InventoryItem Adjust ReleaseResult :=
+  transition "inventory/release" 1 fun item adjustment => do
+    require item.available <= expr(.lit maxUnits) - adjustment.quantity else .overflow
+    set available := item.available + adjustment.quantity
+    return .released
 
 def stockSummary := query InventoryItem "inventory/summary" 1 {
   select {

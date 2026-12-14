@@ -31,7 +31,9 @@ private def findField (s : Lean.Expr) (field : String) : TermElabM (Term × Lean
 scoped elab "path% " id:ident : term <= expected => withRef id do
   let ty ← instantiateMVars expected
   unless ty.isAppOfArity ``Path 2 do throwError "expected a typed Cohesive path"
-  let first :: rest := id.getId.components | unreachable!
+  -- A path denotes portable field labels. Its lexical receiver, if any,
+  -- has already been separated by splitField and retains its scopes.
+  let first :: rest := id.getId.eraseMacroScopes.components | unreachable!
   let (p, k) ← findField ty.getAppArgs[0]! first.toString
   let mut result := p
   let mut contract := k
