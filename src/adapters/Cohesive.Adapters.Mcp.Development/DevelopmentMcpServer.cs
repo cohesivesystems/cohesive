@@ -22,34 +22,10 @@ public sealed record DevelopmentGuide(string Version, string Content);
 public static class DevelopmentMcpServer
 {
     static readonly string Version = typeof(DevelopmentMcpServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
-    internal const string ExternalPostgresTopic = "external-postgres";
-    internal const string ProviderTopic = "provider-requests";
-    internal const string DeliveryTopic = "entity-delivery";
-    internal static readonly DevelopmentGuide DeliveryGuide = new(Version,
-        "Use Cohesive.Adapters.Postgres.Integrations for PostgreSQL-backed requests. " +
-        "Reference the package at your SDK version and restore before use. The host admits immutable input and stable keys. " +
-        "RequestEffect derives eligibility from receipt transition guards. DeliverFrom claims due rows, recovers by key and records receipts. " +
-        "Register the worker once with services.AddHostedService(_ => worker) in production. The provider must deduplicate and retain replies. " +
-        "This .NET 10 console example uses a Microsoft.AspNetCore.App framework reference, a disposable PostgreSQL database (STUDIO_DB) and a simulated provider. " +
-        "It drives the same worker manually to demonstrate recovery and dependent requests.\n\n```csharp\n" +
-        ReadResource("EntityDelivery.cs") + "```");
-    internal static readonly DevelopmentGuide ProviderGuide = new(Version,
-        "Use Cohesive.Integrations for external keyed JSON commands. BindIdempotentJson checks the original key " +
-        "before submitting. Declare Failure<T> for a terminal business rejection on both submit and lookup. " +
-        "Transport errors, unmapped statuses and unreadable replies propagate. Keep the same key and payload " +
-        "for recovery. For durable scheduling, reference Cohesive.Adapters.Postgres.Integrations. " +
-        "If a mapped entity already stores the obligation, use RequestEffect and DeliverFrom (learn topic=entity-delivery). " +
-        "Use PersistInPostgres for a standalone immutable intent. This transport example leaves persistence to the host.\n\n" +
-        "Run this .NET 10 console program with Cohesive.Integrations installed. It prints Unsupported format twice " +
-        "with one POST. The second call recovers the rejection by key.\n```csharp\n" + ReadResource("ProviderRequests.cs") + "```");
     static readonly DevelopmentGuide DefaultGuide = new(Version, ReadResource("AuthoringGuide.md"));
-    internal static readonly DevelopmentGuide ExternalPostgresGuide = new(Version,
-        "Typed relation over externally owned PostgreSQL tables. The writer owns the DDL. " +
-        "ReadTable binds existing rows without creating or migrating tables. Set bounds for your actual workload.\n\n" +
-        "On a disposable PostgreSQL database, have its owner run:\n```sql\n" + ReadResource("writer.sql") + "```\n" +
-        "In a .NET 10 console project referencing Cohesive.Adapters.Postgres, use this Program.cs. " +
-        "Set METER_DATABASE to its Npgsql connection string and run dotnet run -- 7. " +
-        "Expected: [{\"MeterId\":1}].\n```csharp\n" + ReadResource("ExternalPostgres.cs") + "```");
+
+    internal static DevelopmentGuide Learn(string topic, string? query) =>
+        new(Version, Sdk.Discovery.SdkCatalog.Learn(topic, query));
 
     /// <summary>Creates the standalone server's conventional validator configuration.</summary>
     /// <param name="root">Repository root.</param>

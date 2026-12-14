@@ -91,9 +91,13 @@ public sealed partial class PostgresRepositoryConformanceTests
                 """);
             var plan = ParentPlan();
             var ordered = ParentPlan(ordered: true);
-            PostgresRootedView<ParentRow, ParentDto> Bind(RootedRelation<ParentDto> relation, int limit) =>
+            PostgresRootedView<ParentRow, ParentDto> Bind(RootedRelation<ParentDto> relation, int limit, string name = "parents") =>
                 PostgresRootedView.For<ParentRow>(sql, "parents", p => p.Id, new(1, limit, 10), schema)
-                    .Table<ChildRow>("children", c => c.ParentId).Open("parents", relation, d => d.Id);
+                    .Table<ChildRow>("children", c => c.ParentId).Open(name, relation, d => d.Id);
+            var byId = Bind(plan, 3, "identity_order");
+            await byId.InitializeAsync();
+            await byId.BackfillAsync();
+            Assert.Equal(["a", "x", "z"], (await byId.GetAsync("a"))!.Children.Select(c => c.Id));
             var tooSmall = Bind(ordered, 2);
             await tooSmall.InitializeAsync();
             var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => tooSmall.BackfillAsync());
@@ -108,6 +112,10 @@ public sealed partial class PostgresRepositoryConformanceTests
             await Execute($"update {schema}.children set rank=-2 where id='a'");
             await view.ApplyAsync(new ChildRow("a", "a", 9), new ChildRow("a", "a", -2));
             Assert.Equal(["a", "x", "z"], (await view.GetAsync("a"))!.Children.Select(c => c.Id));
+            await Execute($"update {schema}.children set parent_id='b' where id='x'");
+            await view.ApplyAsync(new ChildRow("x", "a", -1), new ChildRow("x", "b", -1));
+            Assert.Equal(["a", "z"], (await view.GetAsync("a"))!.Children.Select(c => c.Id));
+            Assert.Equal(["x"], (await view.GetAsync("b"))!.Children.Select(c => c.Id));
         }
         finally
         {

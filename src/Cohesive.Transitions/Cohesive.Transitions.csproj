@@ -11,4 +11,9 @@
     <ProjectReference Include="..\Cohesive.Relations\Cohesive.Relations.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="machine-replay.md" Pack="true" PackagePath="/" />
+    <None Update="transition-admission.md" Pack="true" PackagePath="/" />
+    <None Update="caller-authorization.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
 </Project>

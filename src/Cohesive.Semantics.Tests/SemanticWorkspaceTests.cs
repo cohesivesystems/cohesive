@@ -417,6 +417,12 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Equal("b", Assert.Single(calls));
         Assert.Equal(2, page.Total);
         calls.Clear();
+        var exact = workspace.Check(snapshot, id: "b").Result;
+        Assert.Equal(1, exact.Total);
+        Assert.Equal("b", Assert.Single(calls));
+        calls.Clear();
+        Assert.Empty(workspace.Check(snapshot, id: "b", offset: 1).Result.Items);
+        Assert.Throws<KeyNotFoundException>(() => workspace.Check(snapshot, id: "B"));
         Assert.Throws<ArgumentOutOfRangeException>(() => workspace.Check(snapshot, diagnosticOffset: -1));
         Assert.Empty(calls);
     }
@@ -507,6 +513,8 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var tools = new DevelopmentTools(workspace, guide);
         // No export exists yet; the static guide is still available.
         Assert.Same(guide, tools.Learn());
+        Assert.NotEqual(guide.Version, tools.Learn("machine-replay").Version);
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("../AuthoringGuide.md"));
         var provider = tools.Learn("provider-requests");
         Assert.Contains("BindIdempotentJson<RenderError>", provider.Content);
         Assert.Contains(".Failure<RenderError>", provider.Content);
@@ -546,6 +554,9 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Equal(2, first.Result.Total);
         Assert.Equal(1, first.Result.NextOffset);
         var index = first.Result.AuthoringCapabilities;
+        Assert.Contains("rooted-view", index.Single(c => c.Kind == "relation-query").Guidance);
+        Assert.Equal("transition-admission", index.Single(c => c.Kind == transition.Kind.Value).LearnTopic);
+        Assert.Equal("durable-execution", index.Single(c => c.Kind == Cohesive.Processes.IR.ProcessDefinitionDocuments.Kind.Value).LearnTopic);
         Assert.Equal(1, index.Single(c => c.Kind == transition.Kind.Value).ExportedCount);
         Assert.Equal(0, index.Single(c => c.Kind == "relation-query").ExportedCount);
         Assert.Equal(index.ToArray(), tools.Workspace(1, 1).Result.AuthoringCapabilities.ToArray());
@@ -600,6 +611,30 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Contains("GroupBy", relation.GetProperty("guidance").GetString());
         Assert.Equal(1, index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "transition")
             .GetProperty("exportedCount").GetInt32());
+        foreach (var (guideTopic, fragment) in new[]
+        {
+            ("postgres-transactions", "TransitionDecisionKind.Applied"),
+            ("machine-replay", "TransitionOutcomeDisposition.NoChange"),
+            ("query-export", "queries.Definition")
+        })
+        {
+            var lesson = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = guideTopic },
+                cancellationToken: timeout.Token);
+            Assert.False(lesson.IsError ?? false);
+            var text = lesson.StructuredContent!.Value.GetProperty("content").GetString()!;
+            Assert.Contains(fragment, text);
+            Assert.InRange(text.Length, 1, 2400);
+        }
+        var search = await client.CallToolAsync("learn", new Dictionary<string, object?>
+            { ["query"] = "durable external HTTP requests" }, cancellationToken: timeout.Token);
+        Assert.False(search.IsError ?? false);
+        Assert.StartsWith("entity-delivery ", search.StructuredContent!.Value.GetProperty("content").GetString());
+        var targeted = await client.CallToolAsync("check", new Dictionary<string, object?>
+            { ["expectedSnapshot"] = snapshot, ["id"] = "orders/cancel" }, cancellationToken: timeout.Token);
+        Assert.False(targeted.IsError ?? false);
+        var resultPage = targeted.StructuredContent!.Value.GetProperty("result");
+        Assert.Equal(1, resultPage.GetProperty("total").GetInt32());
+        Assert.Equal("orders/cancel", resultPage.GetProperty("items")[0].GetProperty("id").GetString());
         foreach (var tool in new[] { "resolve", "inspect", "check", "learn", "compare", "references", "impact" })
         {
             var arguments = new Dictionary<string, object?>();
@@ -689,6 +724,9 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var workspace = DevelopmentMcpServer.CreateDefaultWorkspace(root, Bundle);
         var snapshot = workspace.Describe();
         Assert.Equal(2, snapshot.Result.Total);
+        var candidate = Assert.Single(workspace.Resolve("query", snapshot.SnapshotId).Result.Items, x => x.Id == "query");
+        var selected = Assert.Single(workspace.Check(snapshot.SnapshotId, id: candidate.Id).Result.Items);
+        Assert.True(selected.IsValid && selected.DomainValidationAvailable);
         var edge = Assert.Single(workspace.References("query", snapshot.SnapshotId).Result.References.Items);
         Assert.True(edge.IsContentMatch);
         Assert.False(edge.IsExactMatch);

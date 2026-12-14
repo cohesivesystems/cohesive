@@ -43,3 +43,5 @@ callers cannot recover and mutate the backing array or write through `IList`. Th
 authoritative, and the existing `IReadOnlyList` signatures, order, values and metadata are unchanged.
 This protects consumers that prepare deterministic interpretations of constant code-set metadata.
 The guarantee applies to collection storage; it does not make an arbitrary reference-valued code immutable.
+
+[COHINT001](docs/COHINT001.md) warns when a call to `RequestEffect` discards its return value.
