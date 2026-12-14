@@ -8,6 +8,8 @@ using Cohesive.Integrations.Authoring;
 using Cohesive.Model;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Transitions.Execution;
+using Cohesive.Transitions.Compilation;
+using Cohesive.Transitions.IR;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 
@@ -94,14 +96,27 @@ public sealed class PostgresEntityDeliveryTests
         }
 
         internal Task Seed() => Sql("""
-            CREATE TABLE #table(job_id text, tenant text, source_key text, output_key text, publish bool,
-                artifact text, url text, observation_version bigint, next_attempt timestamptz NOT NULL DEFAULT now(),
+            CREATE TABLE #table(job_id text, tenant text, source_key text NOT NULL, output_key text NOT NULL, publish bool NOT NULL,
+                artifact text NOT NULL, url text NOT NULL, observation_version bigint NOT NULL,
+                next_attempt timestamptz NOT NULL DEFAULT now(), delivery_key text, delivery_attempts integer NOT NULL DEFAULT 0,
                 PRIMARY KEY(tenant,job_id));
             INSERT INTO #table VALUES ('a','one','existing-render','existing-publish',true,'','',7),
                                       ('a','two','other-render','other-publish',true,'','',8);
             """);
 
         internal Task Due() => Sql("UPDATE #table SET next_attempt=now() WHERE tenant='one'");
+
+        internal async Task<(string Key, int Count, bool Parked, bool BackedOff)> Claim()
+        {
+            await using var read = db.CreateCommand($"""
+                SELECT COALESCE(delivery_key, ''), delivery_attempts, next_attempt = 'infinity',
+                    next_attempt > clock_timestamp() + interval '90 seconds'
+                FROM {table} WHERE tenant='one' AND job_id='a'
+                """);
+            await using var reader = await read.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            return (reader.GetString(0), reader.GetInt32(1), reader.GetBoolean(2), reader.GetBoolean(3));
+        }
 
         internal async Task<string> Status()
         {
@@ -149,6 +164,8 @@ public sealed class PostgresEntityDeliveryTests
         Assert.Throws<ArgumentException>(() => fixture.Worker(client, new() { DueColumn = "observation_version" }));
         Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, new() { Parallelism = 0 }));
         Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, new() { RetryAfter = TimeSpan.Zero }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, new() { RetryAfter = TimeSpan.FromSeconds(1.2) }));
+        Assert.Throws<ArgumentException>(() => fixture.Worker(client, new() { DueColumn = "delivery_key" }));
         Assert.Throws<ArgumentException>(() => fixture.Worker(client, wrongContract: true));
         using var worker = fixture.Worker(client);
         using var tx = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
@@ -191,7 +208,8 @@ public sealed class PostgresEntityDeliveryTests
         using var replacement = fixture.Worker(client);
         Assert.Equal(1, await replacement.RunOnceAsync());
         Assert.Equal("rendered//8,//8", await fixture.Status());
-        await fixture.Due();
+        Assert.Equal(("", 0, false, false), await fixture.Claim());
+        // No forced lease expiry between a confirmed render and dependent publication.
         Assert.Equal(1, await replacement.RunOnceAsync());
         await fixture.Due();
         Assert.Equal(0, await replacement.RunOnceAsync());
@@ -216,7 +234,7 @@ public sealed class PostgresEntityDeliveryTests
         using var fast = Client((_, _) => Task.FromResult(Accepted("winner")));
         using var first = fixture.Worker(slow);
         using var next = fixture.Worker(fast);
-        var inflight = first.RunOnceAsync();
+        var inflight = first.RunBatchAsync();
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -225,8 +243,27 @@ public sealed class PostgresEntityDeliveryTests
             Assert.Equal(1, await next.RunOnceAsync());
         }
         finally { released.TrySetResult(); }
-        await inflight;
+        Assert.Equal(new DeliveryBatch(0, 0, 0, 1), await inflight);
         Assert.Equal("winner//8,//8", await fixture.Status());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task LateInvalidAttemptCannotParkTheReplacement()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        using var good = Client((_, _) => Task.FromResult(Accepted("winner")));
+        using var replacement = fixture.Worker(good);
+        using var bad = Client(async (_, _) =>
+        {
+            await fixture.Due();
+            Assert.Equal(1, await replacement.RunOnceAsync());
+            throw new InvalidOperationException("Stale projection");
+        });
+        using var first = fixture.Worker(bad);
+        Assert.Equal(new DeliveryBatch(0, 0, 0, 1), await first.RunBatchAsync());
+        Assert.Equal(("", 0, false, false), await fixture.Claim());
+        Assert.Equal(1, await replacement.RunOnceAsync());
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
@@ -236,7 +273,8 @@ public sealed class PostgresEntityDeliveryTests
         await fixture.Seed();
         using var client = Client((_, _) => Task.FromResult(Accepted("rendered")));
         using var worker = fixture.Worker(client, wrongTransition: true);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => worker.RunOnceAsync());
+        Assert.Equal(new DeliveryBatch(0, 0, 1, 0), await worker.RunBatchAsync());
+        Assert.True((await fixture.Claim()).Parked);
         Assert.Equal("//7,//8", await fixture.Status());
         await fixture.Sql("UPDATE #table SET publish=false, artifact='known', next_attempt=now() WHERE tenant='one'");
         Assert.Equal(0, await worker.RunOnceAsync());
@@ -415,5 +453,92 @@ public sealed class PostgresEntityDeliveryTests
         var (found, result) = await provider.LookupAsync("pk");
         Assert.Equal(committed, found);
         Assert.Equal(committed ? "stored" : null, result?.Reference);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task StartupRejectsSchemaDriftBeforeSending()
+    {
+        await using var fixture = new Fixture();
+        using var client = Client((_, _) => throw new Xunit.Sdk.XunitException("Unexpected HTTP"));
+        using var worker = fixture.Worker(client, new());
+        await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => worker.StartAsync(default));
+        await fixture.Seed();
+        foreach (var ddl in new[] {
+            "ALTER TABLE #table DROP COLUMN next_attempt",
+            "ALTER TABLE #table ADD next_attempt timestamp NOT NULL DEFAULT now()",
+            "ALTER TABLE #table ALTER next_attempt TYPE timestamptz, DROP CONSTRAINT #table_pkey" })
+        {
+            await fixture.Sql(ddl);
+            await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => worker.StartAsync(default));
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task MalformedKeysAndConstraintFailuresDoNotInterruptHealthyPeers()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        await fixture.Sql("""
+            UPDATE #table SET source_key=' ' WHERE tenant='one';
+            INSERT INTO #table VALUES ('b','one','..','b',false,'','',1),
+                                      ('c','one','reject','c',false,'','',1),
+                                      ('d','one','good','d',false,'','',1);
+            ALTER TABLE #table ADD CHECK (job_id <> 'c' OR artifact = '');
+            """);
+        var paths = new System.Collections.Concurrent.ConcurrentBag<string>();
+        using var client = Client((request, _) =>
+        {
+            paths.Add(request.RequestUri!.AbsolutePath);
+            return Task.FromResult(Accepted("rendered"));
+        });
+        using var worker = fixture.Worker(client, new());
+        Assert.Equal(new DeliveryBatch(1, 0, 3, 0), await worker.RunBatchAsync());
+        Assert.Equal(["/renders/good", "/renders/reject"], paths.Order(StringComparer.Ordinal));
+        Assert.Equal(0, await worker.RunOnceAsync());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ChangedOutstandingKeyParksBeforeLookupAndBackoffSurvivesRestart()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        var calls = 0;
+        using var client = Client((_, _) =>
+        {
+            calls++;
+            throw new HttpRequestException("Unavailable");
+        });
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            using var worker = fixture.Worker(client);
+            Assert.Equal(new DeliveryBatch(0, 1, 0, 0), await worker.RunBatchAsync());
+            Assert.Equal(("existing-render", attempt, false, attempt == 3), await fixture.Claim());
+            await fixture.Due();
+        }
+        await fixture.Sql("UPDATE #table SET source_key='rotated' WHERE tenant='one'");
+        using var next = fixture.Worker(client);
+        Assert.Equal(new DeliveryBatch(0, 0, 1, 0), await next.RunBatchAsync());
+        Assert.Equal(("existing-render", 4, true, true), await fixture.Claim());
+        Assert.Equal(3, calls);
+        await fixture.Sql("UPDATE #table SET source_key=delivery_key, next_attempt=now() WHERE tenant='one'");
+        using var good = Client((_, _) => Task.FromResult(Accepted("retained")));
+        using var repaired = fixture.Worker(good);
+        Assert.Equal(new DeliveryBatch(1, 0, 0, 0), await repaired.RunBatchAsync());
+    }
+
+    [Fact]
+    public void OnlyObservationFieldsCanUseTheImplicitRoot()
+    {
+        var jobs = new DomainModelBuilder().Entity<Job>("studio/roots");
+        var definition = jobs.Transition<Job,bool>(new("roots"), new("1"), t => t
+            .Requires((job, input) => job.Publish && input.Publish, (_, _) => false).Return(true)).Definition;
+        var rule = Assert.Single(definition.Preconditions);
+        var field = new FieldExpr(FieldPath.FromField("Publish"));
+        TransitionDefinition With(FieldExpr expression) => new(definition.Input, definition.Observation, definition.Outcome,
+            [new(rule.Id, expression, rule.Rejection)], definition.Body);
+        Assert.Single(With(field).StateConditions());
+        Assert.Single(With(field with { Binding = TransitionBindingIds.Observation }).StateConditions());
+        Assert.Empty(With(field with { Binding = TransitionBindingIds.Input }).StateConditions());
+        Assert.Throws<NotSupportedException>(() => With(field with { Binding = new("other") }).StateConditions());
     }
 }

@@ -171,8 +171,10 @@ public sealed class PostgresRequest<TInput,TResult> : BackgroundService where TI
     static T Decode<T>(byte[] bytes) where T : class =>
         JsonSerializer.Deserialize<T>(bytes) ?? throw new JsonException("Unexpected null stored value.");
 
-    /// <summary>Attempt one due intent. Return false if none is due. Errors propagate and the lease expires.</summary>
-    public async Task<bool> RunOnceAsync(CancellationToken ct = default)
+    /// <summary>Attempt one due intent. Return false if none is due. Errors propagate. Permanent row failures are parked.</summary>
+    public Task<bool> RunOnceAsync(CancellationToken ct = default) => DispatchAsync(ct, manual: true);
+
+    async Task<bool> DispatchAsync(CancellationToken ct, bool manual)
     {
         await EnsureScopeAsync(ct);
         await using var claim = database.CreateCommand("""
@@ -199,15 +201,32 @@ public sealed class PostgresRequest<TInput,TResult> : BackgroundService where TI
         }
 
         // Network I/O holds no row locks or connection. A newer owner fences out a late reply.
-        var result = await execute(key.ToString("D"), Decode<TInput>(payload), ct);
-        await using var complete = database.CreateCommand("""
-            UPDATE public.cohesive_request_intents SET result=$3, claim=NULL
-            WHERE provider_key=$1 AND claim=$2 AND result IS NULL
-            """);
-        complete.Parameters.AddWithValue(key);
-        complete.Parameters.AddWithValue(owner);
-        complete.Parameters.AddWithValue(JsonSerializer.SerializeToUtf8Bytes(result));
-        await complete.ExecuteNonQueryAsync(ct);
+        try
+        {
+            var result = await execute(key.ToString("D"), Decode<TInput>(payload), ct);
+            await using var complete = database.CreateCommand("""
+                UPDATE public.cohesive_request_intents SET result=$3, claim=NULL
+                WHERE provider_key=$1 AND claim=$2 AND result IS NULL
+                """);
+            complete.Parameters.AddWithValue(key);
+            complete.Parameters.AddWithValue(owner);
+            complete.Parameters.AddWithValue(JsonSerializer.SerializeToUtf8Bytes(result));
+            await complete.ExecuteNonQueryAsync(ct);
+        }
+        catch (Exception error) when (!ct.IsCancellationRequested && !DeliveryLoop.Retryable(error)
+            && DeliveryLoop.RowFailure(error))
+        {
+            await using var park = database.CreateCommand("""
+                UPDATE public.cohesive_request_intents SET due='infinity'
+                WHERE provider_key=$1 AND claim=$2 AND result IS NULL
+                """);
+            park.Parameters.AddWithValue(key);
+            park.Parameters.AddWithValue(owner);
+            var parked = await park.ExecuteNonQueryAsync(ct);
+            logger.LogError("Intent delivery in {Scope} failed with {Failure}. Parked {Count} rows.",
+                scope, error.GetType().Name, parked);
+            if (manual) throw;
+        }
         return true;
     }
 
@@ -219,21 +238,6 @@ public sealed class PostgresRequest<TInput,TResult> : BackgroundService where TI
     }
 
     /// <inheritdoc/>
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            try
-            {
-                if (await RunOnceAsync(stoppingToken))
-                    continue;
-            }
-            catch (Exception error) when (!stoppingToken.IsCancellationRequested &&
-                error is HttpRequestException or OperationCanceledException or JsonException or NpgsqlException { IsTransient: true })
-            {
-                logger.LogWarning(error, "Request delivery in {Scope} failed. Pending intents remain eligible for retry.", scope);
-            }
-            await Task.Delay(idleDelay, stoppingToken);
-        }
-    }
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        DeliveryLoop.RunAsync(ct => DispatchAsync(ct, manual: false), idleDelay, logger, scope, stoppingToken);
 }

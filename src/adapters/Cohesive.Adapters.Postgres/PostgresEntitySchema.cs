@@ -132,6 +132,15 @@ public sealed class PostgresEntitySchema
     readonly ImmutableArray<Check> checks;
     readonly ImmutableArray<Table> tables;
     readonly ImmutableArray<Reference> references;
+    internal static PostgresCatalogSchema.Column MappedColumn(EntityDefinition entity,
+        PostgresEntityRepositoryMapping mapping, string name)
+    {
+        var field = mapping.FieldByName[name];
+        var semantic = entity.Fields.Single(x => x.Name.Value == name);
+        return new(field.Column.Value, PostgresRelationQueryScalarCatalog.SchemaTypeName(field.ScalarType),
+            semantic.Nullability == FieldNullability.NonNullable);
+    }
+
     internal PostgresEntitySchema(Dictionary<QualifiedShapeId, (EntityDefinition Entity, PostgresEntityRepositoryMapping Mapping)> mappings,
         Action<PostgresEntitySchemaBuilder>? configure)
     {
@@ -147,14 +156,14 @@ public sealed class PostgresEntitySchema
             var columns = ImmutableArray.CreateBuilder<Column>();
             foreach (var field in mapping.Fields.OrderBy(x => x.Column.Value, StringComparer.Ordinal))
             {
-                var semantic = entity.Fields.Single(x => x.Name.Value == field.FieldName);
+                var mapped = MappedColumn(entity, mapping, field.FieldName);
                 builder.Collations.TryGetValue((shape, field.FieldName), out var collation);
                 if (collation is not null && field.ScalarType != PostgresRelationQueryScalarType.Text)
                     throw new ArgumentException($"Collation requires a text field: {field.FieldName}.");
                 int? defaultValue = builder.Defaults.TryGetValue((shape, field.FieldName), out var value) ? value : null;
                 if (defaultValue.HasValue && field.ScalarType != PostgresRelationQueryScalarType.Int32)
                     throw new ArgumentException($"Integer default requires an Int32 field: {field.FieldName}.");
-                columns.Add(new(field.Column.Value, PostgresRelationQueryScalarCatalog.SchemaTypeName(field.ScalarType), semantic.Nullability == FieldNullability.NonNullable, collation, defaultValue));
+                columns.Add(new(mapped.Name, mapped.Type, mapped.Required, collation, defaultValue));
             }
             columns.Add(new(mapping.VersionColumn.Value, "bigint", true, null));
             if (mapping.PartitionField == mapping.IdentityField)

@@ -5,6 +5,7 @@ using Cohesive.Model;
 using Cohesive.Storage;
 using Cohesive.Transitions.Authoring;
 using Microsoft.Extensions.Logging;
+using Npgsql;
 
 namespace Cohesive.Adapters.Postgres.Integrations;
 
@@ -16,7 +17,7 @@ public sealed record PostgresDeliveryOptions
     /// <summary>Maximum rows claimed and delivered concurrently in one pass.</summary>
     public int Parallelism { get; init; } = 32;
     /// <summary>Time from claim until the same row can be claimed again.</summary>
-    public TimeSpan RetryAfter { get; init; } = TimeSpan.FromSeconds(1);
+    public TimeSpan RetryAfter { get; init; } = TimeSpan.FromSeconds(2);
     /// <summary>Combined timeout for provider lookup and submission.</summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(1);
     /// <summary>Time between scans when idle or recovering from a transient database error.</summary>
@@ -30,7 +31,13 @@ public sealed record PostgresDeliveryOptions
             (nameof(RequestTimeout), RequestTimeout), (nameof(IdleDelay), IdleDelay) })
             if (duration.TotalMilliseconds is < 1 or > int.MaxValue)
                 throw new ArgumentOutOfRangeException(name, "Use a positive duration in milliseconds within Int32 range.");
+        if (RetryAfter - RequestTimeout < TimeSpan.FromMilliseconds(250))
+            throw new ArgumentOutOfRangeException(nameof(RetryAfter), "Allow at least 250 ms beyond RequestTimeout for recording.");
         var due = PostgresSqlDialect.Identifier(DueColumn);
+        if (due.Value is "delivery_key" or "delivery_attempts" ||
+            mapping.VersionColumn.Value is "delivery_key" or "delivery_attempts" ||
+            mapping.Fields.Any(f => f.Column.Value is "delivery_key" or "delivery_attempts"))
+            throw new ArgumentException("Reserve delivery_key and delivery_attempts for delivery metadata.", nameof(mapping));
         if (mapping.VersionColumn.Value == due.Value || mapping.Fields.Any(f => f.Column.Value == due.Value))
             throw new ArgumentException("Delivery scheduling must not overwrite entity data or its version.", nameof(DueColumn));
     }
@@ -55,15 +62,18 @@ public static class PostgresEntityDelivery
         var mapping = storage.Bindings.Mapping(entity);
         options ??= new();
         options.Validate(mapping);
-        var routes = new PostgresDeliveryRoutes<TEntity>(storage, entity, mapping, logger, options.RequestTimeout,
+        var routes = new PostgresDeliveryRoutes<TEntity>(storage, entity, mapping, options,
             context ?? (ct => OperationContext.Create(cancellationToken: ct)));
         configure(routes);
-        return new(storage.Runtime.DataSource, new(entity.Definition, storage.Runtime, mapping), mapping,
+        return new(storage.Runtime.DataSource, new(entity.Definition, storage.Runtime, mapping), mapping, entity.Definition,
             partition, logger, options, routes.Build());
     }
 }
 
-internal sealed record DeliveryRoute(string Predicate, Func<EntitySnapshot, CancellationToken, Task> Deliver);
+internal sealed class OutstandingKeyChangedException() : InvalidOperationException(
+    "Outstanding provider key changed. Reconcile before resuming delivery.");
+
+internal sealed record DeliveryRoute(string Predicate, string Key, Func<EntitySnapshot, string, CancellationToken, Task<bool>> Deliver);
 
 /// <summary>Physical bindings between declared keyed requests and existing receipt transitions.</summary>
 public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
@@ -73,19 +83,26 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
     readonly PostgresPersistenceRegistration storage;
     readonly DomainEntity<TEntity> entity;
     readonly PostgresEntityRepositoryMapping mapping;
-    readonly ILogger logger;
+    readonly string release;
     readonly TimeSpan requestTimeout;
     readonly Func<CancellationToken, OperationContext> context;
 
     internal PostgresDeliveryRoutes(PostgresPersistenceRegistration storage, DomainEntity<TEntity> entity,
-        PostgresEntityRepositoryMapping mapping, ILogger logger, TimeSpan requestTimeout,
+        PostgresEntityRepositoryMapping mapping, PostgresDeliveryOptions options,
         Func<CancellationToken, OperationContext> context)
     {
         this.storage = storage;
         this.entity = entity;
         this.mapping = mapping;
-        this.logger = logger;
-        this.requestTimeout = requestTimeout;
+        requestTimeout = options.RequestTimeout;
+        var dialect = PostgresSqlDialect.Instance;
+        var due = PostgresSqlDialect.Identifier(options.DueColumn).ToSql(dialect);
+        release = $"""
+            UPDATE {mapping.Table.ToSql(dialect)}
+            SET delivery_key = NULL, delivery_attempts = 0, {due} = statement_timestamp()
+            WHERE {mapping.FieldByName[mapping.PartitionField].Column.ToSql(dialect)} = $1
+              AND {mapping.FieldByName[mapping.IdentityField].Column.ToSql(dialect)} = $2
+            """;
         this.context = context;
     }
 
@@ -105,7 +122,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         if (entity != effect.Entity || plan.Request != request.Definition)
             throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(request));
         var target = Column(plan.Receipt, PostgresRelationQueryScalarType.Text);
-        Column(plan.Key, PostgresRelationQueryScalarType.Text);
+        var key = Column(plan.Key, PostgresRelationQueryScalarType.Text);
         foreach (var field in plan.Input)
             if (!field.Source.TryGetDirectFieldName(out var name) || !mapping.FieldByName.ContainsKey(name))
                 throw new ArgumentException($"Unmapped provider input '{field.Source}'.", nameof(effect));
@@ -113,37 +130,34 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         var transition = storage.PrepareTransition(entity, effect.Record);
         if (!receipts.Add(target))
             throw new ArgumentException($"Duplicate delivery receipt {target}.", nameof(effect));
-        routes.Add(new(predicate, Deliver));
+        routes.Add(new(predicate, key, Deliver));
 
-        async Task Deliver(EntitySnapshot claim, CancellationToken ct)
+        async Task<bool> Deliver(EntitySnapshot claim, string pinnedKey, CancellationToken ct)
         {
             var (providerKey, payload) = effect.Prepare(claim.Entity.Observation.Value);
-            TReceipt result;
-            string? expected;
-            try
-            {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeout.CancelAfter(requestTimeout);
-                result = await request.ExecuteAsync(providerKey, payload, timeout.Token).ConfigureAwait(false);
-                expected = effect.Reference(result);
-                if (string.IsNullOrWhiteSpace(expected))
-                    throw new JsonException("Missing provider receipt reference.");
-            }
-            catch (Exception error) when (!ct.IsCancellationRequested &&
-                error is HttpRequestException or IOException or JsonException or OperationCanceledException)
-            {
-                logger.LogWarning(error, "Unresolved entity delivery for {Request}. Retrying with the existing key.",
-                    request.Definition.Definition.DefinitionId.Value);
-                return;
-            }
+            if (!string.Equals(providerKey, pinnedKey, StringComparison.Ordinal))
+                throw new OutstandingKeyChangedException();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(requestTimeout);
+            var result = await request.ExecuteAsync(providerKey, payload, timeout.Token).ConfigureAwait(false);
+            var expected = effect.Reference(result);
+            if (string.IsNullOrWhiteSpace(expected))
+                throw new JsonException("Missing provider receipt reference.");
 
-            await storage.InTransactionAsync(async tx =>
+            return await storage.InTransactionAsync(async tx =>
             {
                 var applied = await transition.ApplyIfCurrentAsync(tx, context(ct), claim.PartitionKey,
                     claim.Entity.EntityId.Value, result, new(providerKey), claim.ConcurrencyToken).ConfigureAwait(false);
                 if (applied == null) return false;
                 if (!effect.Retains(applied.State, providerKey, expected))
                     throw new InvalidOperationException($"Transition did not retain the exact receipt and key for {target}.");
+                // We still hold the row lock. Make a dependent effect immediately eligible on commit.
+                var transaction = tx.Borrow(storage);
+                await using var clear = new NpgsqlCommand(release, transaction.Connection, transaction);
+                clear.Parameters.AddWithValue(claim.PartitionKey);
+                clear.Parameters.AddWithValue(claim.Entity.EntityId.Value);
+                if (await clear.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+                    throw new InvalidOperationException("Lost the entity row while releasing the delivery claim.");
                 return true;
             }, ct).ConfigureAwait(false);
         }

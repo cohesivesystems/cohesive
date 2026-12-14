@@ -1,5 +1,6 @@
 using Cohesive.Adapters.Sql;
 using Cohesive.Storage;
+using Cohesive.Transitions.Model;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Npgsql;
@@ -17,9 +18,15 @@ public sealed class PostgresDeliveryWorker : BackgroundService
     readonly DeliveryRoute[] routes;
     readonly string claim;
     readonly int routeIndex;
+    readonly PostgresCatalogSchema schema;
+    readonly string park;
+    volatile bool validated;
+
+    sealed record Attempt(string Id, uint Version, int Count, DeliveryRoute Route, string Key,
+        EntitySnapshot? Snapshot, Exception? Invalid);
 
     internal PostgresDeliveryWorker(NpgsqlDataSource database, PostgresEntityRepository repository,
-        PostgresEntityRepositoryMapping mapping, string partition, ILogger logger, PostgresDeliveryOptions options,
+        PostgresEntityRepositoryMapping mapping, EntityDefinition entity, string partition, ILogger logger, PostgresDeliveryOptions options,
         DeliveryRoute[] routes)
     {
         this.database = database;
@@ -33,8 +40,18 @@ public sealed class PostgresDeliveryWorker : BackgroundService
         var due = PostgresSqlDialect.Identifier(options.DueColumn).ToSql(dialect);
         var id = mapping.FieldByName[mapping.IdentityField].Column.ToSql(dialect);
         var scope = mapping.FieldByName[mapping.PartitionField].Column.ToSql(dialect);
+        schema = new([new(table, [
+            .. mapping.Fields.Select(f => PostgresEntitySchema.MappedColumn(entity, mapping, f.FieldName)),
+            new(mapping.VersionColumn.Value, "bigint", true),
+            new(options.DueColumn, "timestamp with time zone", true),
+            new("delivery_key", "text", false),
+            new("delivery_attempts", "integer", true, DefaultValue: 0)
+        ], [new([mapping.FieldByName[mapping.PartitionField].Column.Value,
+            mapping.FieldByName[mapping.IdentityField].Column.Value])])]);
+        park = $"UPDATE {table} SET {due} = 'infinity' WHERE {scope} = $1 AND {id} = $2 AND xmin = $3";
         var pending = string.Join(" OR ", routes.Select(r => $"({r.Predicate})"));
         var choose = string.Join(" ", routes.Select((r, i) => $"WHEN {r.Predicate} THEN {i}"));
+        var keys = string.Join(" ", routes.Select((r, i) => $"WHEN {i} THEN e.{r.Key}"));
         // Preserve the repository's read layout, including the post-claim concurrency token.
         var columns = string.Join(", ", mapping.Fields.Select(f => $"e.{f.Column.ToSql(dialect)}"));
         routeIndex = mapping.Fields.Length + 2;
@@ -45,18 +62,46 @@ public sealed class PostgresDeliveryWorker : BackgroundService
                 WHERE e.{scope} = $1 AND e.{due} <= statement_timestamp() AND ({pending})
                 ORDER BY e.{due}, e.{id} LIMIT $2 FOR UPDATE SKIP LOCKED
             )
-            UPDATE {table} e SET {due} = clock_timestamp() + $3
+            UPDATE {table} e SET
+                delivery_key = COALESCE(e.delivery_key, CASE due.route {keys} END),
+                delivery_attempts = e.delivery_attempts + 1,
+                {due} = clock_timestamp() + $3::interval * (1 << LEAST(5, GREATEST(0, e.delivery_attempts - 1)))
             FROM due WHERE e.{scope} = $1 AND e.{id} = due.subject
-            RETURNING {columns}, e.{mapping.VersionColumn.ToSql(dialect)}, e.xmin, due.route
+            RETURNING {columns}, e.{mapping.VersionColumn.ToSql(dialect)}, e.xmin, due.route, e.{id}, e.delivery_key, e.delivery_attempts
             """;
     }
 
-    /// <summary>Attempt a bounded batch and return the number claimed, including deferred or superseded replies.</summary>
-    public async Task<int> RunOnceAsync(CancellationToken cancellationToken = default)
+    async Task EnsureSchemaAsync(CancellationToken ct)
+    {
+        if (validated) return;
+        await using var connection = await database.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var tx = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await schema.ValidateProjectionAsync(tx, ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        validated = true;
+    }
+
+    /// <inheritdoc/>
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await EnsureSchemaAsync(cancellationToken).ConfigureAwait(false);
+        await base.StartAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Attempt one bounded batch. The count includes deferred, parked and superseded claims.</summary>
+    public async Task<int> RunOnceAsync(CancellationToken cancellationToken = default) =>
+        (await RunBatchAsync(cancellationToken).ConfigureAwait(false)).Claimed;
+
+    /// <summary>Claim eligible entities and report each outcome separately.</summary>
+    /// <param name="cancellationToken">Host shutdown leaves outstanding claims recoverable.</param>
+    /// <returns>Counts of committed receipts, deferred attempts, parked rows and lost claims.</returns>
+    /// <exception cref="PostgresSchemaValidationException">The mapped table or scheduling columns do not match.</exception>
+    public async Task<DeliveryBatch> RunBatchAsync(CancellationToken cancellationToken = default)
     {
         if (System.Transactions.Transaction.Current != null)
             throw new InvalidOperationException("Entity delivery requires independent commits.");
-        var batch = new List<(DeliveryRoute Route, EntitySnapshot Snapshot)>();
+        await EnsureSchemaAsync(cancellationToken).ConfigureAwait(false);
+        var batch = new List<Attempt>();
         await using (var command = database.CreateCommand(claim))
         {
             command.Parameters.AddWithValue(partition);
@@ -64,30 +109,72 @@ public sealed class PostgresDeliveryWorker : BackgroundService
             command.Parameters.AddWithValue(options.RetryAfter);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                batch.Add((routes[reader.GetInt32(routeIndex)], repository.ReadSnapshot(reader, null)));
+            {
+                EntitySnapshot? snapshot = null;
+                Exception? invalid = null;
+                try { snapshot = repository.ReadSnapshot(reader, null); }
+                catch (Exception error) when (DeliveryLoop.RowFailure(error) && error is not NpgsqlException)
+                {
+                    invalid = error;
+                }
+                batch.Add(new(reader.GetString(routeIndex + 1), reader.GetFieldValue<uint>(routeIndex - 1),
+                    reader.GetInt32(routeIndex + 3), routes[reader.GetInt32(routeIndex)],
+                    reader.IsDBNull(routeIndex + 2) ? "" : reader.GetString(routeIndex + 2), snapshot, invalid));
+            }
         }
 
-        await Parallel.ForEachAsync(batch, new ParallelOptions
+        // The SQL limit bounds fan-out. A fault in one task cannot cancel its peers.
+        var results = await Task.WhenAll(batch.Select(item => DeliverAsync(item, cancellationToken))).ConfigureAwait(false);
+        return new(results.Count(r => r == Outcome.Recorded), results.Count(r => r == Outcome.Deferred),
+            results.Count(r => r == Outcome.Parked), results.Count(r => r == Outcome.Superseded));
+    }
+
+    enum Outcome { Recorded, Deferred, Parked, Superseded }
+
+    async Task<Outcome> DeliverAsync(Attempt item, CancellationToken ct)
+    {
+        try
         {
-            CancellationToken = cancellationToken, MaxDegreeOfParallelism = options.Parallelism
-        }, (item, ct) => new ValueTask(item.Route.Deliver(item.Snapshot, ct))).ConfigureAwait(false);
-        return batch.Count;
+            ct.ThrowIfCancellationRequested();
+            if (item.Invalid != null) throw new InvalidOperationException("Invalid entity snapshot.", item.Invalid);
+            if (await item.Route.Deliver(item.Snapshot!, item.Key, ct).ConfigureAwait(false)) return Outcome.Recorded;
+        }
+        catch (Exception error) when (!ct.IsCancellationRequested && DeliveryLoop.Retryable(error))
+        {
+            logger.LogWarning("Deferred delivery {Partition}/{Entity} attempt {Attempt} after {Failure}.",
+                partition, item.Id, item.Count, error.GetType().Name);
+            return Outcome.Deferred;
+        }
+        catch (Exception error) when (!ct.IsCancellationRequested && DeliveryLoop.RowFailure(error))
+        {
+            await using var command = database.CreateCommand(park);
+            command.Parameters.AddWithValue(partition);
+            command.Parameters.AddWithValue(item.Id);
+            command.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.Xid, item.Version);
+            if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1)
+            {
+                logger.LogError("Parked delivery {Partition}/{Entity} attempt {Attempt} after {Failure}. Reconcile before retry.",
+                    partition, item.Id, item.Count, error is PostgresException pg ? pg.SqlState : error.GetType().Name);
+                return Outcome.Parked;
+            }
+        }
+        logger.LogInformation("Superseded delivery {Partition}/{Entity} attempt {Attempt}.", partition, item.Id, item.Count);
+        return Outcome.Superseded;
     }
 
     /// <inheritdoc/>
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            try
-            {
-                if (await RunOnceAsync(stoppingToken).ConfigureAwait(false) > 0) continue;
-            }
-            catch (NpgsqlException error) when (error.IsTransient)
-            {
-                logger.LogWarning(error, "Entity delivery database unavailable in {Partition}.", partition);
-            }
-            await Task.Delay(options.IdleDelay, stoppingToken).ConfigureAwait(false);
-        }
-    }
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        DeliveryLoop.RunAsync(async ct => await RunOnceAsync(ct).ConfigureAwait(false) > 0,
+            options.IdleDelay, logger, partition, stoppingToken);
+}
+
+/// <summary>Disposition counts for one bounded delivery pass.</summary>
+/// <param name="Recorded">Receipts committed.</param>
+/// <param name="Deferred">Retryable failures.</param>
+/// <param name="Parked">Invalid work requiring operator intervention.</param>
+/// <param name="Superseded">Claims lost before recording or parking.</param>
+public sealed record DeliveryBatch(int Recorded, int Deferred, int Parked, int Superseded)
+{
+    /// <summary>Total attempts, including those without a new receipt.</summary>
+    public int Claimed => Recorded + Deferred + Parked + Superseded;
 }

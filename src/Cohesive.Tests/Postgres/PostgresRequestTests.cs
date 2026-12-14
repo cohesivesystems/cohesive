@@ -88,6 +88,24 @@ public sealed class PostgresRequestTests
     }
 
     [NativeFact]
+    public async Task PermanentIntentFailureParksOnlyItsClaimAndSurfacesToManualCallers()
+    {
+        await using var db = NpgsqlDataSource.Create(Connection!);
+        await PostgresRequest.MigrateAsync(db);
+        var scope = Guid.NewGuid().ToString();
+        using var client = Client(_ => throw new InvalidOperationException("Invalid input"));
+        using var worker = Worker(client, db, scope);
+        await worker.AdmitAsync("bad", new("bad"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => worker.RunOnceAsync());
+        await using var read = db.CreateCommand("""
+            SELECT due = 'infinity' FROM public.cohesive_request_intents WHERE scope=$1
+            """);
+        read.Parameters.AddWithValue(scope);
+        Assert.True((bool) (await read.ExecuteScalarAsync())!);
+        Assert.False(await worker.RunOnceAsync());
+    }
+
+    [NativeFact]
     public async Task ConcurrentAdmissionsAndRestartsRespectIdentityAndScope()
     {
         await using var db = NpgsqlDataSource.Create(Connection!);

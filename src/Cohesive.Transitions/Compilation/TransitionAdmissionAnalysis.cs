@@ -47,6 +47,8 @@ public static class TransitionAdmissionAnalysis
     {
         LiteralExpr or ConstantExpr => Reads.None,
         ParameterExpr => Reads.Input,
+        // TransitionBindingIds.Observation is the implicit field root. Inputs require an
+        // explicit input binding or ParameterExpr, including when both shapes share a name.
         FieldExpr field when field.Binding is null || field.Binding == TransitionBindingIds.Observation => Reads.State,
         FieldExpr field when field.Binding == TransitionBindingIds.Input => Reads.Input,
         BindingExpr root when root.Binding == TransitionBindingIds.Input => Reads.Input,
