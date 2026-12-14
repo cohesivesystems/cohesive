@@ -1,0 +1,108 @@
+using System.Text.Json.Serialization;
+using Cohesive.Adapters.Postgres;
+using Cohesive.Relations.Authoring;
+using Npgsql;
+
+namespace Cohesive.Tests.Postgres;
+
+public sealed class PostgresArrayProjectionTests
+{
+    sealed record Entry(int Number, string Tenant, [property: JsonPropertyName("id")] string Identifier);
+    sealed record Ticket(int Number, Guid Code);
+
+    sealed class Counted
+    {
+        public static int Calls;
+        public string Id { get; init; }
+        public Counted(string id)
+        {
+            Calls++;
+            Id = id;
+        }
+    }
+
+    [Fact]
+    public async Task RejectionPreservesTheWholeBufferAndNeverInvokesAConstructorTwice()
+    {
+        var query = RelationQuery.Expression().Source<Counted>().BuildArrayQuery(new("rows"), new("Rows"));
+        var bindings = PostgresPersistenceBindings.Define(new("test"), b =>
+            b.ReadTable<Counted>("items", t => t.Identity(r => r.Id)));
+        using var db = NpgsqlDataSource.Create("Host=localhost;Database=unused;Username=test");
+        var artifact = bindings.Prepare(query);
+        var runtime = new PostgresNpgsqlRuntimeBinding(artifact.StorageBinding.Database, db, "test");
+        var rows = new PostgresQueryRowsReader(artifact, runtime, 3, 1024, (_, _) =>
+            ValueTask.FromResult(new PostgresNpgsqlCommandResult([["x"], ["x"], [null]])));
+        var reader = new PostgresQueryReader<Unit, Counted[]>(bindings.Bind(runtime), query, rows);
+        var strict = reader.RequireCompiledProjection();
+        Assert.False(strict.UsesStreamingProjection);
+        Assert.Throws<NotSupportedException>(() => strict.PrepareWebJson());
+        Counted.Calls = 0;
+        var error = await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => strict.ReadAsync());
+        Assert.Equal(PostgresProjectionRejection.InvalidRowField, error.Reason);
+        Assert.Equal(0, Counted.Calls);
+        var result = await reader.ReadAsync();
+        Assert.Equal(3, Counted.Calls);
+        Assert.Equal(["x", "x", null], result.Select(r => r.Id));
+        Assert.NotSame(result[0], result[1]);
+    }
+
+    [Fact]
+    public void UnsupportedScalarsKeepCanonicalAssembly()
+    {
+        var query = RelationQuery.Expression().Source<Ticket>().BuildArrayQuery(new("tickets"), new("Tickets"));
+        var bindings = PostgresPersistenceBindings.Define(new("test"), b =>
+            b.ReadTable<Ticket>("tickets", t => t.Identity(r => r.Number)));
+        using var db = NpgsqlDataSource.Create("Host=localhost;Database=unused;Username=test");
+        var reader = bindings.Bind(db, "test").Query(query, 8, 1024);
+        Assert.False(reader.HasCompiledProjection);
+        Assert.Throws<NotSupportedException>(() => reader.RequireCompiledProjection());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task CompiledPagesRespectNamesOrderOwnershipTransactionsAndBudgets()
+    {
+        var schema = "arrays_" + Guid.NewGuid().ToString("N");
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var setup = db.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.entries (number integer PRIMARY KEY, tenant text NOT NULL, id text NOT NULL);
+            INSERT INTO {schema}.entries VALUES (2,'local','b'),(3,'local','π'),(1,'local','a');
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var q = RelationQuery.Expression();
+            var after = q.Parameter<int>("after");
+            var query = q.Source<Entry>().Where(r => r.Number > after.Value)
+                .OrderByDescending(r => r.Number).Take(2).BuildArrayQuery(new("entries"), new("Entries"), after);
+            var bindings = PostgresPersistenceBindings.Define(new("test"), b =>
+                b.ReadTable<Entry>("entries", t => t.Identity(r => r.Number,
+                    new(ordering: PostgresRelationQueryOrderingCapability.Exact |
+                        PostgresRelationQueryOrderingCapability.StableUnique)), schema));
+            var store = bindings.Bind(db, "test");
+            var reader = store.Query(query, 2, 21).RequireCompiledProjection();
+            Entry[] expected = [new(3, "local", "π"), new(2, "local", "b")];
+            var first = await reader.ReadAsync(0);
+            Assert.Equal(expected, first);
+            first[0] = first[1];
+            Assert.Equal(expected, await reader.ReadAsync(0));
+            Assert.Empty(await reader.ReadAsync(3));
+            Assert.Equal(expected[0], Assert.Single(await reader.ReadAsync(2)));
+            await store.InTransactionAsync(System.Data.IsolationLevel.RepeatableRead, async tx =>
+            {
+                Assert.Equal(expected, await reader.ReadAsync(tx, 0));
+                return true;
+            });
+            await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() =>
+                store.Query(query, 1, 21).RequireCompiledProjection().ReadAsync(0));
+            await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() =>
+                store.Query(query, 2, 20).RequireCompiledProjection().ReadAsync(0));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(0, new(true)));
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+}

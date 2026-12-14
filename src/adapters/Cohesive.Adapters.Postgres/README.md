@@ -156,6 +156,14 @@ projection. Its `Artifact` remains inspectable. The builder is registration-loca
 retain immutable prepared artifacts and require concurrency-safe projection callbacks. Native data-source
 ownership remains with the caller. PostgreSQL configuration stays outside the semantic query declaration.
 
+For a direct `BuildArrayQuery` returning simple DTOs, the prepared reader can bind
+columns by their serialized field names and construct the result array directly from
+the checked provider buffer. This includes ordered pages. The factory supports ordinary
+string, Int32, Int64 and Boolean fields. It preserves row order and duplicates and
+validates the entire result before invoking any constructors. Custom result callbacks,
+outer-join presence flags, custom JSON policies and unsupported types retain canonical
+assembly. The byte and row limits apply to both paths, including transaction reads.
+
 For a canonical single-parent query with one or more sibling collections, registration can bind the
 projected column ordinals and outer-join presence flags directly to CLR constructors.
 `HasCompiledProjection` reports whether the reader prepared this factory. It supports
@@ -221,7 +229,7 @@ also avoids a second sort and DTO copy.
 ### Require compiled assembly
 
 Call `var strict = reader.RequireCompiledProjection();` to exclude canonical assembly.
-This fails immediately with `NotSupportedException` if no compiled nested projection exists.
+This fails immediately with `NotSupportedException` if no compiled direct-array or nested projection exists.
 If a later row cannot be admitted, the read throws `PostgresProjectionRejectedException`
 before calling the canonical assembler. This also applies to transaction reads and Web JSON
 delegates prepared from `strict`. The original reader keeps its fallback behavior. This

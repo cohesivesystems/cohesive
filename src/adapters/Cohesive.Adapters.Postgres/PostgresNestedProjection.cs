@@ -132,19 +132,11 @@ internal sealed partial class PostgresNestedProjection<TResult>
                     return null;
                 var semantic = child is null ? shape.GetField(name).Type : child.GetField(name).Type;
                 var raw = Expression.Property(row, "Item", Expression.Constant(slot.Index));
-                if (semantic is ScalarTypeRef { Format: PrimitiveFormat.None } scalar
-                    && DefaultClrTypeRefMapper.TryMapScalarTypeKind(target, out var kind) && kind == scalar.Kind
-                    && (target == typeof(string) || target == typeof(int) || target == typeof(long) || target == typeof(bool)))
+                var nullability = child is null ? shape.GetField(name).Nullability : child.GetField(name).Nullability;
+                if (PostgresDtoScalar.Bind(semantic, target, nullability) is { } accept)
                 {
                     if (!parent) members.Add(property);
-                    if (target == typeof(string))
-                    {
-                        var nullability = child is null ? shape.GetField(name).Nullability : child.GetField(name).Nullability;
-                        checks.Add(new(slot, nullability == FieldNullability.Nullable
-                            ? static v => v is null || ValidText(v)
-                            : ValidText));
-                    }
-                    else checks.Add(new(slot, target.IsInstanceOfType));
+                    checks.Add(new(slot, accept));
                     bindings.Add(property, Expression.Convert(raw, target));
                 }
                 else if (EnumValues(semantic, graph, target) is { } values)
@@ -158,8 +150,6 @@ internal sealed partial class PostgresNestedProjection<TResult>
             return remaining.Count == 0 ? DtoConstructor.Bind(type, bindings) : null;
         }
     }
-
-    static bool ValidText(object? value) => value is string text && DtoConstructor.IsJsonSafeString(text);
 
     static string Name(FieldPath path) => path.Segments[0].Segment!;
 

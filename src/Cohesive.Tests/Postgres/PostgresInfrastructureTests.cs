@@ -157,6 +157,7 @@ public sealed class PostgresInfrastructureTests
             items => items.Select(item => new Row(item.Id.ToUpperInvariant())).ToArray());
         using var db = NpgsqlDataSource.Create("Host=invalid.invalid;Database=unused;Username=test");
         var runtime = Bindings().Bind(db, authority: "tests");
+        Assert.Throws<NotSupportedException>(() => runtime.Query(mapped, 10, 1000).RequireCompiledProjection());
         Assert.Throws<NotSupportedException>(() => runtime.MaterializeRows(mapped, "local", "projected_items"));
     }
 
@@ -186,7 +187,7 @@ public sealed class PostgresInfrastructureTests
         var runtime = bindings.Bind(new(new("orders"), data, "test"));
         var reader = runtime.Query(query, 10, 1000);
         Assert.Equal(offline.Fingerprint, reader.Artifact.Fingerprint);
-        Assert.Throws<NotSupportedException>(() => reader.RequireCompiledProjection());
+        Assert.True(reader.RequireCompiledProjection().HasCompiledProjection);
         Assert.Equal(Entity.Definition, runtime.Repository(Entity).EntityDefinition);
     }
 

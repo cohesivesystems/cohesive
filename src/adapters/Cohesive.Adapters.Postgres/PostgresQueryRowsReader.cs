@@ -229,6 +229,11 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         var execute = transaction is null ? executeCommand : PostgresNpgsqlExecution.CreateTransactionExecutor(
             transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active."), transaction);
         var raw = await ReadRawAsync(command, execute, token).ConfigureAwait(false);
+        if (reader.ArrayProjection is { } array)
+        {
+            if (array.TryProject(raw.Rows, token, out var values)) return values;
+            return reader.AssembleFallback(raw, PostgresProjectionRejection.InvalidRowField);
+        }
         var reason = PostgresProjectionRejection.Unavailable;
         if (projection is not null && projection.TryProject(raw.Rows, token, out var result, out reason)) return result;
         return reader.AssembleFallback(raw, reason);

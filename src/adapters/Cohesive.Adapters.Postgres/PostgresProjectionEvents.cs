@@ -18,7 +18,9 @@ public enum PostgresProjectionRejection
     /// <summary>A child field failed compiled scalar or JSON admission.</summary>
     InvalidChildField,
     /// <summary>The same child identity carries conflicting values.</summary>
-    ConflictingChild
+    ConflictingChild,
+    /// <summary>A direct array field failed compiled scalar or JSON admission.</summary>
+    InvalidRowField
 }
 
 // Emit decisions only. SQL, parameters and row values must never reach diagnostics.

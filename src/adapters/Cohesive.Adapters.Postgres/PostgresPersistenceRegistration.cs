@@ -142,15 +142,18 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// <inheritdoc />
     public RelationQueryConsistency Consistency => RelationQueryConsistency.SingleSnapshot;
     sealed record Prepared(PostgresPersistenceRegistration Registration, RelationQuery<TInput, TResult> Definition,
-        PostgresQueryRowsReader Rows, PostgresNestedProjection<TResult>? Projection);
+        PostgresQueryRowsReader Rows, PostgresNestedProjection<TResult>? Projection,
+        PostgresArrayProjection<TResult>? ArrayProjection);
 
     readonly Prepared prepared;
     readonly bool requireCompiled;
     PostgresQueryRowsReader rows => prepared.Rows;
     PostgresNestedProjection<TResult>? projection => prepared.Projection;
 
-    /// <summary>Whether preparation bound a nested DTO factory. Unsupported rows retain canonical assembly.</summary>
-    public bool HasCompiledProjection => projection is not null;
+    internal PostgresArrayProjection<TResult>? ArrayProjection => prepared.ArrayProjection;
+
+    /// <summary>Whether preparation bound a nested or direct-array DTO factory. Unsupported rows retain canonical assembly.</summary>
+    public bool HasCompiledProjection => projection is not null || ArrayProjection is not null;
 
     /// <summary>True when admitted children can be constructed directly into the final list.</summary>
     public bool UsesStreamingProjection => projection?.CanStream == true;
@@ -164,10 +167,11 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// <param name="stream">Permit early value-preserving child construction.</param>
     internal PostgresQueryReader(PostgresPersistenceRegistration registration, RelationQuery<TInput, TResult> query,
         PostgresQueryRowsReader rows, bool stream = false)
-        : this(new Prepared(registration, query, rows, rows.PrepareProjection(query, stream)), false)
+        : this(new Prepared(registration, query, rows, rows.PrepareProjection(query, stream),
+            PostgresArrayProjection<TResult>.Prepare(query, rows.Artifact)), false)
     {
-        if (projection is null) PostgresProjectionEvents.Log.Declined("CompiledProjectionUnavailable");
-        else if (stream && !projection.CanStream) PostgresProjectionEvents.Log.Declined("StreamingUnavailable");
+        if (!HasCompiledProjection) PostgresProjectionEvents.Log.Declined("CompiledProjectionUnavailable");
+        else if (stream && !UsesStreamingProjection) PostgresProjectionEvents.Log.Declined("StreamingUnavailable");
     }
 
     PostgresQueryReader(Prepared prepared, bool requireCompiled)
@@ -181,18 +185,18 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// to ordinary reads, transactions and JSON delegates prepared from the returned reader.
     /// It does not require a particular SQL or decoding optimization.</remarks>
     /// <returns>A reader sharing this reader's prepared plan and result budgets.</returns>
-    /// <exception cref="NotSupportedException">No compiled nested projection was prepared.</exception>
+    /// <exception cref="NotSupportedException">No compiled projection was prepared.</exception>
     /// <exception cref="PostgresProjectionRejectedException">A subsequent read requires canonical assembly.</exception>
     public PostgresQueryReader<TInput, TResult> RequireCompiledProjection()
     {
-        if (projection is null) throw new NotSupportedException("This query has no compiled nested projection.");
+        if (!HasCompiledProjection) throw new NotSupportedException("This query has no compiled projection.");
         return requireCompiled ? this : new(prepared, requireCompiled: true);
     }
 
     // All DTO and Web JSON paths share the same policy at the sole canonical handoff.
     internal TResult AssembleFallback(PostgresNpgsqlCommandResult raw, PostgresProjectionRejection reason)
     {
-        if (projection is not null) PostgresProjectionEvents.Log.Rejected(reason);
+        if (HasCompiledProjection) PostgresProjectionEvents.Log.Rejected(reason);
         if (requireCompiled) throw new PostgresProjectionRejectedException(reason);
         return Definition.AssembleResult(rows.Observe(raw));
     }
