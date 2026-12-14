@@ -1,0 +1,274 @@
+"""Conformance tests for the planner and its bounded fixture transport."""
+import copy
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+
+EXAMPLES = Path("Examples/Placement")
+
+
+def check(runtime, path, suites, package, postgres=False):
+    database = json.loads((EXAMPLES / "postgres.json").read_text())
+    split = json.loads((EXAMPLES / "split.json").read_text())
+    config = path.with_suffix(".json")
+
+    def explain(binding=None, reason=None):
+        cmd = [runtime, "explain", path]
+        if binding is not None:
+            config.write_text(json.dumps(binding))
+            cmd.append(config)
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=15)
+        assert (p.returncode != 0) == bool(reason), (p, reason)
+        report = json.loads(p.stdout)
+        assert report["source"] and report["physical"] != report["logical"]
+        if reason:
+            assert all(r["node"].startswith("root") and r["code"] for r in report["rejected"])
+            assert report["location"] == "unavailable" and not report["stages"]
+            assert any(reason in r["reason"] for r in report["rejected"]), (report, reason)
+        return report
+
+    # The complete fulfillment query is one database stage across all parents.
+    package(path, suites["fulfillment/order-coverage"]["model"])
+    demands = explain()["requirements"]
+    assert any("exactSumI64" in n.get("requires", []) for n in demands)
+    assert any(n["op"] == "collect" for n in demands)
+    coverage = explain(database)
+    assert coverage["location"] == "database" and len(coverage["stages"]) == 1
+
+    subprocess.run(["cohesive", "query", "Examples/ReservationAvailability.lean", path],
+                   check=True, capture_output=True, timeout=120)
+    cases = suites["historical"]["cases"]
+    memory, sql, mixed = explain(), explain(database), explain(split)
+    assert [x["location"] for x in [memory, sql, mixed]] == ["memory", "database", "mixed"]
+    assert len({x["physical"] for x in [memory, sql, mixed]}) == 3
+    assert memory["logical"] == sql["logical"] == mixed["logical"] == json.loads(path.read_text())["sha256"]
+    assert [n["stage"] for n in mixed["requirements"]] == [0, 0, 3, 4]
+    assert all(n["decision"] == "constrained" for n in sql["requirements"])
+    assert mixed["methods"]["example/inventory"] == ["partitionBatch"]
+    assert sql == explain(database | {"bindings": database["bindings"][::-1]})
+    permuted = copy.deepcopy(database)
+    permuted["bindings"][0]["adapter"]["columns"].reverse()
+    assert sql == explain(permuted)
+    assert mixed["stages"][1]["fields"] == ["id", "sku", "quantity", "released"]
+    assert mixed["stages"][3]["fields"] == ["sku", "available"]
+    assert "execution domain" in mixed["rejected"][0]["reason"]
+    assert sql["stages"][0]["parameters"] == ["partition", {"argument": "id"}]
+    assert "west" not in json.dumps(mixed)
+    assert explain(database | {"policy": split["policy"]})["location"] == "database"
+    explain(split | {"policy": "databaseOnly"}, "databaseOnly")
+    explain(split | {"consistency": "singleSnapshot"}, "single snapshot")
+    explain(database | {"bindings": database["bindings"][:1]}, "unbound source")
+    for original, index, patch, reason in [
+        (split, 1, {"domain": "orders"}, "independent execution domains"),
+        (database, 1, {"domain": "another"}, "execution domain"),
+        (database, 0, {"schema": "changed"}, "stale source schema"),
+        (database, 1, {"relation": "é" * 32}, "identifier"),
+        (split, 0, {"transfer": ["id", "sku"]}, "transfer denied"),
+        (split, 1, {"transfer": ["available"]}, "transfer denied"),
+        (split, 0, {"indexes": [["orderId", "partition"]]}, "scoped index"),
+    ]:
+        changed = copy.deepcopy(original)
+        changed["bindings"][index].update(patch)
+        explain(changed, reason)
+    for g in database["bindings"][0]["guarantees"]:
+        changed = copy.deepcopy(database)
+        changed["bindings"][0]["guarantees"].remove(g)
+        explain(changed, g)
+
+    # Exact failures remain attached to the logical occurrence, including
+    # fields used only in the predicate, and the presence/ordering witness.
+    for edit, code, reason in [
+        (lambda a: a["ordinal"].update(nullable=True), "orderEvidence", "non-null"),
+        (lambda a: a["ordinal"].update(uniqueWithinPartition=False), "orderEvidence", "unique"),
+        (lambda a: a["columns"].pop(2), "missingColumn", "orderId"),
+        (lambda a: a["columns"][3].update(nullable=True), "columnContract", "sku"),
+        (lambda a: a["columns"][4].update(encoding="text"), "columnContract", "quantity"),
+        (lambda a: a["columns"][5].update(encoding="zeroOne"), "columnContract", "released"),
+        (lambda a: a["columns"][0].update(column="__ordinal"), "columnCollision", "ambiguous"),
+        (lambda a: a["columns"].append(a["columns"][1]), "columnCollision", "ambiguous"),
+    ]:
+        changed = copy.deepcopy(database)
+        edit(changed["bindings"][0]["adapter"])
+        rejection = explain(changed, reason)["rejected"][0]
+        assert (rejection["code"], rejection["node"]) == (code, "root.left.input"), rejection
+    exact = copy.deepcopy(database)
+    exact["bindings"][0]["relation"] = "é" * 31 + "x"
+    assert explain(exact)["location"] == "database"
+
+    def simulate(binding, case, error=None, pin=None):
+        plan = explain(binding)
+        p = subprocess.run([runtime, "simulate", path, config, pin or plan["physical"], case["partition"]],
+                           text=True, input=json.dumps(case["request"]) + "\n",
+                           timeout=15, capture_output=True)
+        if error:
+            assert p.returncode and error in p.stderr and not p.stdout, p
+            return
+        assert p.returncode == 0, p.stderr
+        result = json.loads(p.stdout)
+        assert result["physical"] == plan["physical"]
+        assert json.dumps(result["result"], sort_keys=True) == json.dumps(case["expected"], sort_keys=True)
+        return result["fixture"]
+
+    observations = [simulate(split, case) for case in cases]
+    # X repeats in the driver and twice on the right. Y is absent in west.
+    first = observations[0]
+    assert (first["distinctKeys"], first["rows"], first["roundTrips"],
+            first["fanOut"], first["outputRows"]) == (2, 6, 2, 2, 7), first
+    for seen, case in zip(observations, cases):
+        if not case["expected"]["rows"]:
+            assert seen["distinctKeys"] == 0 and seen["roundTrips"] == 1
+
+    def limited(**limits):
+        return split | {"policy": {"boundedMixed": split["policy"]["boundedMixed"] | limits}}
+
+    assert simulate(limited(batchSize=1), cases[0])["roundTrips"] == 3
+    assert simulate(limited(bytes=first["bytes"]), cases[0]) == first
+    for cap, reason in [({"rows": 5}, "row limit"), ({"bytes": first["bytes"] - 1}, "byte limit"),
+                        ({"batchSize": 1, "roundTrips": 2}, "round trip limit"),
+                        ({"fanOut": 1}, "fan out limit"), ({"outputRows": 6}, "output row limit")]:
+        simulate(limited(**cap), cases[0], reason)
+    explain(limited(batchSize=0), "positive limits")
+    simulate(limited(rows=10), cases[0] | {"request": None}, "stale physical", mixed["physical"])
+    explain(limited(batchSize=101), "reader capacity")
+    assert mixed["stages"][0]["statement"].endswith(" LIMIT 1001")
+    large = copy.deepcopy(cases[0])
+    large["request"]["rows"]["example/reservation"][0]["sku"] = "界" * 86
+    simulate(split, large, "key byte limit")
+    changed = copy.deepcopy(split)
+    changed["bindings"][1]["adapter"]["maxKeyBytes"] = 255
+    simulate(changed, cases[0], "stale physical", mixed["physical"])
+
+    # The same plan and policy can select a different SQL implementation.
+    sqlite = copy.deepcopy(database)
+    for b in sqlite["bindings"]:
+        b["adapter"].update(profile="sqliteOrderedV1", namespace="main")
+    sqlite["bindings"][0]["adapter"]["columns"][-1]["encoding"] = "zeroOne"
+    sqlite["bindings"][0]["adapter"]["columns"][2]["column"] = 'order "key"'
+    sqlite["bindings"][1]["adapter"]["ordinal"]["column"] = "seq"
+    other = explain(sqlite)
+    assert other["logical"] == sql["logical"] and other["physical"] != sql["physical"]
+    assert other["stages"][0]["parameters"] == sql["stages"][0]["parameters"]
+    crossed = copy.deepcopy(database)
+    crossed["bindings"][1] = sqlite["bindings"][1]
+    explain(crossed, "execution domain")
+    collision = copy.deepcopy(sqlite)
+    collision["bindings"][0]["adapter"]["columns"][0]["column"] = "SKU"
+    explain(collision, "ambiguous mapping")
+    sqlite_split = copy.deepcopy(split)
+    sqlite_split["bindings"][0]["adapter"] = sqlite["bindings"][0]["adapter"]
+    driver = explain(sqlite_split)
+    assert simulate(sqlite_split, cases[0]) == first
+    # Demand-scoped evidence. The ID query must need neither inventory
+    # nor a proof for an integer or Boolean column it never observes.
+    def narrow(binding):
+        driver = copy.deepcopy(binding["bindings"][0])
+        driver["adapter"]["columns"] = driver["adapter"]["columns"][:3]
+        driver["guarantees"].remove("exactI64")
+        return binding | {"bindings": [driver]}
+
+    renamed = copy.deepcopy(database)
+    renamed["bindings"][1]["adapter"]["columns"][-1]["column"] = 'qty."left"'
+    renamed["bindings"][1]["adapter"]["ordinal"]["column"] = "seq"
+    pg_join = explain(renamed)["stages"][0]["statement"]
+    package(path, suites["reservationIds"]["model"])
+    ids_cases = suites["reservationIds"]["cases"]
+    assert len(cases) == len(ids_cases)
+    for case, ids in zip(cases, ids_cases):
+        assert all(case[k] == ids[k] for k in ("partition", "request"))
+        case["ids"] = ids["expected"]["rows"]
+    check_sqlite(other["stages"][0]["statement"], driver["stages"][0]["statement"],
+                 explain(narrow(sqlite))["stages"][0]["statement"], cases)
+    if postgres:
+        check_postgres(pg_join, mixed["stages"][0]["statement"],
+                       explain(narrow(database))["stages"][0]["statement"], cases)
+    print("Placement, transfer, pinning and mixed Lean comparisons passed.")
+
+
+def check_sqlite(statement, driver, ids, cases):
+    """Exercise the shared renderer with SQLite's own Boolean and text domains."""
+    db = sqlite3.connect(":memory:")
+    db.executescript('''
+        CREATE TABLE reservations (id TEXT, partition TEXT, "order ""key""" TEXT, sku TEXT,
+          quantity INTEGER, released INTEGER CHECK(released IN (0,1)), __ordinal INTEGER NOT NULL);
+        CREATE TABLE inventory (sku TEXT, partition TEXT, available INTEGER, seq INTEGER NOT NULL);
+        CREATE INDEX by_order ON reservations (partition, "order ""key""");
+        CREATE INDEX by_sku ON inventory (partition, sku);
+    ''')
+    for case in cases:
+        req, part = case["request"], case["partition"]
+        db.executescript("DELETE FROM reservations; DELETE FROM inventory;")
+        rows = req["rows"]["example/reservation"]
+        db.executemany("INSERT INTO reservations VALUES (?,?,?,?,?,?,?)", [
+            (r["id"], r["partition"], r["orderId"], r["sku"], r["quantity"], r["released"], i)
+            for i, r in enumerate(rows)])
+        db.executemany("INSERT INTO inventory VALUES (?,?,?,?)", [
+            (r["sku"], r["partition"], r["available"], i)
+            for i, r in enumerate(req["rows"]["example/inventory"])])
+        params = (part, req["args"]["id"])
+        actual = [json.loads(line) for line, in db.execute(statement, params)]
+        assert json.dumps(actual, sort_keys=True) == json.dumps(case["expected"]["rows"], sort_keys=True)
+        assert [json.loads(line) for line, in db.execute(ids, params)] == case["ids"]
+        assert list(db.execute(driver, params)) == [
+            (r["id"], r["sku"], r["quantity"], int(r["released"]))
+            for r in rows if r["partition"] == part and r["orderId"] == params[1]]
+    db.close()
+    print("SQLite ordered join and projected driver matched.")
+
+
+def literal(value):
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    return json.dumps(value)
+
+
+def check_postgres(statement, driver, ids, cases):
+    """Run both generated statements in a disposable PostgreSQL 16 instance.
+    Only synthetic fixture values are used for the test SQL literals."""
+    sql = ['''
+        CREATE TABLE reservations (id text, partition text, "orderId" text, sku text,
+          quantity bigint, released boolean, __ordinal bigint NOT NULL);
+        CREATE TABLE inventory (sku text, partition text, "qty.""left""" bigint, seq bigint NOT NULL);
+        CREATE INDEX ON reservations (partition COLLATE "C", "orderId" COLLATE "C");
+        CREATE INDEX ON inventory (partition COLLATE "C", sku COLLATE "C");
+    ''', f"PREPARE whole(text,text) AS {statement};", f"PREPARE driver(text,text) AS {driver};",
+        f"PREPARE ids(text,text) AS {ids};"]
+    expected = []
+    for case in cases:
+        req, part = case["request"], case["partition"]
+        sql.append("TRUNCATE reservations, inventory;")
+        for table, entity, fields in [
+            ("reservations", "reservation", ["id", "partition", "orderId", "sku", "quantity", "released"]),
+            ("inventory", "inventory", ["sku", "partition", "available"]),
+        ]:
+            for i, row in enumerate(req["rows"]["example/" + entity]):
+                values = ",".join(literal(row[k]) for k in fields)
+                sql.append(f"INSERT INTO {table} VALUES ({values},{i});")
+        args = f"({literal(part)}, {literal(req['args']['id'])})"
+        sql.append(f"EXECUTE whole{args};")
+        expected.extend(case["expected"]["rows"])
+        sql.append(f"EXECUTE ids{args};")
+        expected.extend(case["ids"])
+        sql.append(f"EXECUTE driver{args};")
+        expected.extend("|".join([r["id"], r["sku"], str(r["quantity"]), "t" if r["released"] else "f"])
+                        for r in req["rows"]["example/reservation"]
+                        if r["partition"] == part and r["orderId"] == req["args"]["id"])
+        sql.append("SELECT 'end';")
+        expected.append("end")
+    actual = [json.loads(line) if line.startswith("{") else line for line in run_postgres(sql)]
+    assert actual == expected, (actual, expected)
+    print("PostgreSQL 16 ordered join and projected driver matched.")
+
+
+def run_postgres(sql):
+    """Execute fixture SQL against the same disposable, network-isolated instance profile."""
+    command = """set -eu
+        initdb -D /tmp/data -A trust >/dev/null
+        pg_ctl -D /tmp/data -o "-k /tmp -c listen_addresses=''" -w start >/dev/null
+        psql -h /tmp -XAtq -v ON_ERROR_STOP=1 postgres
+    """
+    p = subprocess.run(["docker", "run", "-i", "--rm", "--pull=never", "--network=none",
+                        "--user=postgres", "--entrypoint=sh", "postgres:16-alpine", "-c", command],
+                       input="\n".join(sql), text=True, capture_output=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    return p.stdout.splitlines()

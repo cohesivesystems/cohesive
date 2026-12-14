@@ -471,6 +471,45 @@ def Effect.edges (instruction : Effect) : Except String (List Continuation) := d
     if let some b := edge.output then b.check
   return edges
 
+/-- One observation offered to a registered child wait. Times are absolute
+milliseconds supplied by the adapter. No observation names a continuation. -/
+inductive WaitObservation where
+  /-- A new activation after a committed cut. -/
+  | activate
+  /-- The adapter observed time advancing. -/
+  | clock (atMs : Int)
+  /-- A payload-free signal arrived under an exact contract. -/
+  | delivered (contract : Ref) (atMs : Int)
+
+/-- Reference decision for an admitted cut, timer or signal/deadline pair.
+The adapter checks registration and deduplicates deliveries before calling.
+An ineligible observation leaves the wait active. The first accepted delivery
+wins, including a signal delivered exactly at its higher-priority boundary. -/
+def Effect.resumeWait (effect : Effect) (deadline : ValuePath → Except String Int)
+    (previous : Option Int) (observation : WaitObservation) : Except String (Option Continuation) := do
+  let time := match observation with
+    | .activate => none
+    | .clock t | .delivered _ t => some t
+  if previous.any (fun prior => time.any (· < prior)) then return none
+  match effect with
+  | .durableCut next =>
+    if let .activate := observation then return some next
+  | .timer path next =>
+    if let .clock t := observation then
+      if t ≥ (← deadline path) then return some next
+  | .awaitMatch [notice, timeout] _ =>
+    let .interaction contract _ none none := notice.source | throw "expected an unguarded signal"
+    let .timer path := timeout.source | throw "expected a deadline"
+    let due ← deadline path
+    match observation with
+    | .clock t => if t ≥ due then return some timeout.next
+    | .delivered actual t =>
+      if actual == contract && (t < due || (t == due && notice.priority < timeout.priority)) then
+        return some notice.next
+    | .activate => pure ()
+  | _ => throw "unsupported child wait"
+  return none
+
 /-- Explicit value dependencies for checking the workflow input and inspecting
 adapter data flow. Availability of adapter outputs is scheduler-specific. -/
 def Effect.inputs : Effect → List ValuePath

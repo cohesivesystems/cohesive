@@ -16,8 +16,8 @@ application parity and benchmark participation.
 | Authoring | [Syntax](Cohesive/Syntax) resolves names and builds typed terms | The runtime consumes the derived artifact |
 | Entities | [Entity](Cohesive/Model/Entity.lean) defines typed identity and partition selectors and same-partition references | [Entity preparation](../rust/src/plan/entities.rs) resolves a root and its targets and projects typed keys |
 | Decisions | [Transitions](Cohesive/Transitions) defines guards, snapshot reads, writes, emissions and weakest preconditions | [Transitions](../rust/src/plan/transitions.rs) executes verified operations with typed record emissions and closed outcomes or legacy text outputs |
-| Queries | [Relations](Cohesive/Relations) defines projections, joins, enrichments and Datalog | Typed root point reads with field projection. General relational queries remain Lean-only |
-| Workflows | [Processes](Cohesive/Processes) interprets finite control flow over one entity and an immutable relation snapshot | Finite linked workflows can test a point query or invoke commands across roots. General process execution remains open |
+| Queries | [Relations](Cohesive/Relations) defines projections, joins, enrichments and Datalog | Typed root point reads and [standalone catalog queries](../rust/README.md#run-a-catalog-query) over supplied in-memory snapshots. [Physical planning](../rust/PLACEMENT.md) covers scoped PostgreSQL and SQLite lookups, [joined and correlated aggregate pushdown](../rust/AGGREGATES.md) and bounded mixed joins. [Native SQLx drivers](../rust/DATABASES.md) execute single-statement reads. Live mixed joins and Datalog execution remain open |
+| Workflows | [Workflow.run](Cohesive/Portable/Application.lean) interprets finite linked workflows. [Effect.resumeWait](Cohesive/Portable/Process.lean) selects an edge for an explicit observation | Hosts can [bind and traverse catalog results](../rust/DATABASES.md#use-query-rows-in-a-workflow) and invoke commands across roots. The [Unix journal](../rust/DURABLE.md) resumes keyed batches and acyclic child workflows |
 | Assurance | [Verification](Cohesive/Verification) contains solver translation and compatibility analysis | Rust checks the declared evidence marker, model digest, typed plan and runtime invariants. It trusts the build producer |
 | Transport and adapters | [Application](Cohesive/Portable/Application.lean) links entities, operations, workflows and protocol bindings | [Host](../rust/src/host) dispatches HTTP and JSON Lines with in-memory atomic single-key updates |
 
@@ -107,6 +107,27 @@ generate expected results. Extend [native tests](Tests/Runtime.py) and
 [browser tests](../rust/browser/test.mjs) where supported. Include invalid
 artifacts and unsupported capabilities. Demonstrate deterministic regeneration
 and explain any deliberate change to the wire version or fingerprint.
+
+## What the packing example establishes
+
+[OrderQueries](Examples/OrderQueries.lean) serves pinned reads and uses typed
+results in volatile workflows. [DurablePacking](Examples/DurablePacking.lean)
+captures the ordered reservation rows once. The parent admits one occurrence
+per SKU in each bounded batch. A child can commit a slot update, suspend at a
+checkpoint, wait for a timer and accept a scan by a deadline. The
+[restart tests](Tests/DurablePacking.py) compare both database providers
+with Lean and interrupt publication before and after suspension.
+
+The query database is read-only. Local entity writes, pending waits and
+replies share a private Unix journal. A trusted caller supplies observations.
+An expired scan retains the slot update and a waiting child retains its
+admission. Full replay and file replacement limit this adapter to small runs.
+
+For standalone fulfillment, the next recovery milestone is a database
+transaction covering the guarded write and a durable receipt. Test ambiguous
+commits, retries and explicit release before claiming benchmark parity.
+Independent workers, cancellation, a persistent inbox and live mixed-provider
+execution each need their own conformance tests.
 
 ## Separate C# bridge pilot
 

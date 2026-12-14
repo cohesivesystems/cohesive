@@ -17,6 +17,116 @@ Azure or application-specific Rust code.
 | [TypeScript](src/plan/typescript.rs) and [Wasm](src/wasm.rs) | Generate bindings and run the shared interpreter locally |
 | [cohesive](src/bin/cohesive.rs) and [cohesive-runtime](src/bin/cohesive-runtime.rs) | Build and watch sources, or run an existing artifact |
 
+## Run a catalog query
+
+[Order coverage](../lean/Examples/Queries.lean) exports a single read-only
+query. It groups unreleased reservations by SKU, applies a minimum demand,
+joins stock and collects the results under each matching order. From an
+unpacked SDK with `bin` on PATH, or from `lean/` with the built binaries on PATH,
+compile once and send one compact JSON request per line.
+
+```sh
+cohesive query Examples/Queries.lean coverage.cohesive
+cohesive-runtime query coverage.cohesive west <<'JSON'
+{"args":{"orderId":"A","minimum":1},"rows":{"example/order":[{"id":"A","partition":"west","status":"Draft"}],"example/reservation":[{"id":"r1","partition":"west","orderId":"A","sku":"X","quantity":2,"released":false}],"example/inventory":[]}}
+JSON
+```
+
+The absent inventory item keeps the demand line.
+
+```json
+{"rows":[{"id":"A","lines":[{"orderId":"A","sku":"X","units":2,"reservations":1,"stock":null}]}]}
+```
+
+The Rust API is `QueryPlan::load(&bytes)` followed by
+`plan.execute(partition, request_bytes)`. The caller supplies an authorized
+partition separately. The CLI accepts it as an argument for local testing.
+Supply exactly the named query arguments and one array per catalog entity,
+including empty arrays. Snapshot records use the existing scalar decoder,
+including exact enum wire tokens. Only declared row fields are read.
+The snapshot is caller-owned. There is no connection to a live application
+store or database and no check that these rows were committed together.
+
+### Query artifact and execution contract
+
+The [Lean exporter](../lean/Cohesive/Portable/Query.lean) uses the existing
+SHA-256 envelope. The query profile requires `catalog-query`, `ordered-bags`
+and `checked-i64` in that order. Trust the artifact producer. The hash
+detects changes and supplies `plan.revision()`, without authenticating the
+producer. Source locations refer to the export declaration.
+
+- The [loader](src/plan/query/mod.rs) accepts flat scalar source and argument
+  shapes. Source refinements and constructed object expressions are unsupported.
+  Output rows can contain required, optional and collection-valued records.
+- [Admission](src/plan/query/wire.rs) checks source IDs and revisions, column
+  types, both join inputs, aggregate selectors, subquery argument shapes and
+  the inferred result. Shared expression tags `entity` and `command` denote
+  the first and second bindings. Query operands use arrays of field names,
+  resolved to slot paths once. Ordinary expressions see row and arguments.
+  A join predicate and match projection see the left and right rows.
+- [Execution](src/plan/query/eval.rs) preserves scan order and duplicate
+  occurrences. Hash grouping emits groups in first-key order. Left joins
+  visit candidate pairs in input order. A correlated child runs per parent.
+  A missing optional record encodes as JSON null.
+- Inputs, literals and scalar arithmetic intermediates must fit signed 64-bit
+  integers. Out-of-range scalar operations fail. Lean uses unbounded integers,
+  so only compare expressions within this target domain. Sums and floor averages
+  accumulate signed 64-bit selectors in 128 bits and check the final result
+  before any group filter. An empty global count or sum is zero.
+- A semantic error replaces the entire result for that line, for example
+  `{"error":{"overflow":"units"}}`, `{"error":{"empty":"low"}}` or
+  `{"error":{"cardinality":["line",2]}}`. The process can read the next line.
+  Invalid artifacts, malformed requests, target range failures and work-limit
+  exhaustion return a diagnostic and stop the CLI.
+- One request permits a combined million scoped scan rows, join candidate
+  pairs and parent rows entering child bindings. This guards repeated work.
+  Input decoding and intermediate rows still materialize in memory. Use
+  bounded local fixtures. The memory runner provides no byte limit, HTTP
+  route or browser query binding.
+
+See [Inspect query placement](PLACEMENT.md) to compare the same artifact
+under memory, PostgreSQL and bounded mixed policies before reading any rows.
+[Aggregate pushdown](AGGREGATES.md) walks through fulfillment on PostgreSQL and
+SQLite, including grouped joins, correlated children and failure ordering.
+
+### Native execution boundary
+
+The packaged SDK can [run order coverage against SQLite or PostgreSQL](DATABASES.md)
+using `cohesive-runtime live`. Build with `--features databases` to enable
+`SqlxDriver` in a custom host. Both drivers use the planner's statement,
+typed parameters and result layout.
+
+A native host can supply a [`QueryDriver`](src/plan/query/live/mod.rs) for
+one database domain. Bind the admitted physical plan to the approved pin
+once and reuse the reader across invocations. For example, given a
+host-owned driver, trusted partition and the two deployment artifacts,
+
+```rust
+use cohesive_host::{QueryDriver, QueryLimits, QueryPlan};
+
+async fn coverage(driver: &impl QueryDriver, artifact: &[u8], deployment: &[u8],
+                  pin: &str, partition: &str) -> Result<serde_json::Value, String> {
+    let query = QueryPlan::load(artifact)?;
+    let plan = query.place(Some(deployment))?;
+    let reader = plan.live(pin, driver, QueryLimits::default())?;
+    reader.execute(partition, br#"{"args":{"orderId":"A","minimum":0}}"#).await
+}
+```
+
+Use this API on Tokio. The caller supplies only named arguments and an
+authorized partition. The driver receives the generated SQL and positional
+values after input validation. It owns connection acquisition, execution,
+native cancellation and cleanup. Only complete database placements qualify.
+The [C# comparison](RELATIONS-PARITY.md) records the ownership decisions.
+
+Default limits are 10,000 top-level and collected rows combined, 8 MiB of
+provider JSON and a 10-second timeout for the driver future. A timeout drops
+the future. Provider work can outlive that deadline. A single JSON cell can
+already be buffered by the engine or driver before its size is checked.
+The byte budget covers returned cell contents, excluding protocol overhead.
+Successful statements return the same rows or named failures as the local
+runner. An aggregate input probe can also return a `workLimit` error.
+
 ## Linked applications
 
 The [native runtime](src/host/runtime.rs) accepts the original standalone
@@ -62,10 +172,40 @@ The [process planner](src/plan/application/process.rs) resolves the request
 layout, command arguments, predicates, branch IDs and join thresholds once.
 A request supplies text, flag or signed 64-bit integer fields. Browser
 generation rejects unbounded integers. Before any read or write the host
-checks all possible keys and command payloads, including compensation.
+checks keys and command payloads derived from the initial request, including
+compensation. For a row scope, it checks all derived operands on entry,
+before executing any commands from that pass.
 Conflicting accesses across branches reject the request with 400 if either
 one writes the same root and key. Read-only sharing is allowed.
 
+**Bounded row iteration** uses the same access conflict rule as named
+branches. Check every potential access before dispatch, including
+rejection paths and later batches. Owners may share reads. A write to an
+entity accessed by a different owner returns 422 before the pass starts.
+
+The result position identifies an occurrence within this invocation.
+By default each position owns its accesses and batches are consecutive.
+With [keyed iteration](DATABASES.md#pack-repeated-skus-in-order), equal
+keys share ownership and run in result order. Each batch admits the
+earliest pending occurrence of each distinct key up to the declared limit.
+The scheduler stores positions and a next-batch index per key.
+It never changes storage scope or coordinates separate requests.
+
+Each iteration is sequential. Nested parallel work is rejected.
+The local host shares eight
+extra worker permits with named branches. It processes an admitted batch
+in chunks of at most nine rows, so a large limit cannot allocate an
+unbounded number of futures or threads. Local operations can run on
+scoped threads. Bodies containing catalog observations use asynchronous
+polling and the existing database pool.
+
+Finish all admitted rows. Return the first fault by input position,
+otherwise the first domain exit by position. In either case skip later
+batches. The limit therefore affects which writes may commit on rejection
+and is part of the model fingerprint. Provider limits apply per read.
+Cancellation of the host invocation has no durable recovery guarantee.
+
+**Named branches** follow their declared join policy.
 A branch stops at its first absent row or rejected command. All branches
 finish before the host compares the successful count with the `all`, `any`
 or `required N` threshold. Branch order is stable by ID. Within each batch
@@ -76,11 +216,25 @@ A storage fault drains the current batch, reports the first fault in ID
 order and prevents new batches. Authored rejection edges handle only domain
 decisions. A workflow cannot atomically roll back multiple commits.
 
-The local profile rejects scheduled continuations, requested recovery,
+The in-memory profile rejects scheduled continuations, requested recovery,
 cancellation policies beyond waiting for completion, winner projections,
 retry policies and external effects at load time. See the
 [Lean capability summary](../lean/README.md#inspect-process-capabilities).
-There is no durable replay, event delivery or implicit authentication.
+This profile provides no durable replay, event delivery or implicit authentication.
+
+### Durable keyed iteration
+
+[Resume a packing order](DURABLE.md) on Unix with
+`cohesive-runtime resume FILE DIR INSTANCE DEPLOYMENT PINS`.
+This target requires `continueAttempt`, `durableAtomicEntity` and a
+single keyed loop over a captured scalar query. An activation can commit an inline
+batch, persist child requests, start children or resume a registered wait.
+A [suspended child](DURABLE.md#suspend-a-child-until-a-scan) retains its slot
+until the caller supplies the required activation, clock reading or signal.
+See [durable children](DURABLE.md#execute-a-child-per-reservation) for
+the delivery protocol. All instances in the directory share a local entity repository.
+Use a dedicated directory for each application revision. The host rejects
+HTTP and volatile JSON Lines serving for this profile.
 
 ### Scheduled process journal
 
@@ -135,11 +289,36 @@ adapter. It has no background dispatcher, automatic clock, distributed lease,
 retention collector or general child-process executor. The HTTP service
 continues to reject scheduled effects.
 
+### Database-backed application queries
+
+The [linked query walkthrough](DATABASES.md#serve-a-linked-application)
+uses the same catalog plan for POST, JSON Lines, workflow guards and
+[typed row actions](DATABASES.md#use-query-rows-in-a-workflow).
+The [workflow planner](src/plan/application/process.rs) resolves each use
+to a preceding fetch and prepares scalar slots for the row and request.
+The interpreter retains the bounded observation across passes. A second
+fetch observes a new statement snapshot.
+
+The linked workflow encoding separates `nonempty`, `one` and `forEach`.
+Only a loop body can `advance`. A singleton continuation must produce a
+workflow outcome. The `forEach` operands are the captured binding, the
+iteration policy, the row body and the continuation. The policy is
+`"sequential"`, `{"parallel":{"limit":4}}` or
+`{"partitioned":{"key":"sku","limit":2}}`. A limit must fit a positive
+unsigned 32-bit integer. The linker resolves the direct text column once.
+Rebuild earlier `visit` and three-operand `forEach` artifacts
+with the matching [Lean SDK](../lean/README.md#group-rows-and-correlate-subqueries).
+Bind approved physical pins with `Runtime::with_queries` before serving.
+The [C# comparison](RELATIONS-PARITY.md#services-and-processes)
+describes scope, consistency and recovery differences.
+
 ### Linked application publication
 
 Both adapters use the same dispatch function. Run one per process. The
 HTTP development watcher holds one revision across an entire workflow.
-Compatible publication preserves all roots and counters. A changed root
+The host holds an async read lease while awaiting a database query, with
+no entity row lock across the await. `Runtime::publish` and
+`Runtime::stdio` are now async. Compatible publication preserves all roots and counters. A changed root
 order, schema, seeds, scope or invalid retained row blocks the entire swap.
 
 From the checkout, run `bash rust/browser.sh rust/target/store.cohesive`
@@ -590,7 +769,9 @@ the preview page and proxies real commands to the native host.
   lock. Full decision responses include emissions. No delivery, durable receipt or
   retry guarantee is implied. A durable requirement fails preparation.
 * [The CLI](src/bin/cohesive.rs) builds the SDK modules once, polls the entry file every
-  75 ms and launches Lean with the cached module path for each edit. Restart
+  75 ms and checks changed bytes again after 25 ms before launching Lean.
+  An edit during compilation discards both stale plans and stale diagnostics.
+  Save by atomic replacement to avoid exposing a partial file. Restart
   after changing SDK or shared example modules. Loading and verification run off the request
   executor. Requests pin the revision after buffering the body and before
   routing. Publication waits for admitted requests, requires identical entity,

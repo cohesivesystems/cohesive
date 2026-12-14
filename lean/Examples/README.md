@@ -1,7 +1,37 @@
 # Lean examples
 
-Each top-level Lean file here is an independent application. From the Lean
-project directory, put the SDK binaries and Z3 on PATH, then run one example.
+For the standalone applications below, put the SDK binaries and Z3 on PATH
+and run one example from the Lean project directory.
+
+For a typed query over the fulfillment entities, build
+[Availability](Availability.lean) with `lake build Examples.Proofs.Availability`.
+Try the [catalog example](../README.md#query-a-typed-entity-catalog) to inspect
+a projected order and reservation availability on the same snapshot.
+[Demand](Demand.lean) adds named parameters, grouping and correlated queries.
+[Stock coverage](../README.md#join-grouped-demand-to-stock) then joins those
+groups to inventory and preserves missing items.
+Follow the [worked example](../README.md#group-rows-and-correlate-subqueries)
+or build its checks with `lake build Examples.Proofs.Demand`.
+[ActiveDemand](ActiveDemand.lean) exports the grouped query for [PostgreSQL and SQLite](../../rust/AGGREGATES.md).
+[ReservationAvailability](ReservationAvailability.lean) demonstrates [SQL and mixed placement](../../rust/PLACEMENT.md).
+[Queries](Queries.lean) exports order coverage for the [Rust query runner](../../rust/README.md#run-a-catalog-query).
+
+[OrderQueries](OrderQueries.lean) serves order coverage and active demand
+on HTTP and calls the same queries from sequential and parallel workflow
+guards. `review` handles empty, single and multiple groups. `planPicks`
+reuses one read for a capacity check and [slot assignments](Shared/Picking.lean).
+`packOrder` processes individual reservations with
+[`partition by line.sku`](../../rust/DATABASES.md#pack-repeated-skus-in-order)
+so repeated SKUs update their slots in order.
+[DurablePacking](DurablePacking.lean) uses that same
+[workflow](Shared/Packing.lean) with a [restartable journal](../../rust/DURABLE.md).
+Compare `packOrder` (one commit per batch) with
+[`packByChild`](../../rust/DURABLE.md#execute-a-child-per-reservation)
+(one typed child per reservation). Each delivery can run in a fresh Rust process.
+[`confirmPacking`](../../rust/DURABLE.md#suspend-a-child-until-a-scan)
+adds a checkpoint, a timer and a scan deadline to each child.
+Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
+for a runnable example.
 
 | Example | Run | What to inspect |
 | --- | --- | --- |

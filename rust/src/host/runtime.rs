@@ -1,6 +1,6 @@
 //! One publication lease covers the entire request. Each step drops its row
 //! guard before the next step, so another request can observe prior commits.
-use super::{Host, Repository, http};
+use super::{Host, Repository, http, queries::Queries};
 use crate::{
     Plan,
     plan::{
@@ -23,16 +23,21 @@ use std::{
     sync::{Arc, RwLock},
     time::Instant,
 };
+use tokio::sync::RwLock as Lease;
+
+#[cfg(unix)]
+mod durable;
 
 struct Live {
     app: Application,
     stores: Vec<Repository>,
+    queries: Queries,
 }
 
 #[derive(Clone)]
 enum Mode {
     Single(Host),
-    Linked(Arc<RwLock<Live>>),
+    Linked(Arc<Lease<Live>>),
 }
 
 /// Native entry point for standalone operations and linked applications.
@@ -65,19 +70,61 @@ impl Runtime {
         let stores = (0..app.roots.len())
             .map(|i| Repository::new(app.root(i)))
             .collect();
-        Ok(Self(Mode::Linked(Arc::new(RwLock::new(Live {
+        Ok(Self(Mode::Linked(Arc::new(Lease::new(Live {
+            queries: Queries::default(),
             app,
             stores,
         })))))
     }
 
+    /// Explain every embedded query against one deployment without opening a pool.
+    /// The returned object maps stable operation IDs to full placement reports.
+    /// Rejects standalone artifacts and invalid deployments.
+    pub fn explain_queries(&self, deployment: &[u8]) -> Result<Json, String> {
+        let Mode::Linked(live) = &self.0 else {
+            return Err("expected linked application".into());
+        };
+        let live = live.try_read().map_err(|_| UNAVAILABLE)?;
+        let mut reports = serde_json::Map::new();
+        for (_, q) in live.app.queries() {
+            reports.insert(
+                q.id().to_owned(),
+                q.place(Some(deployment))?.explain().clone(),
+            );
+        }
+        if reports.is_empty() {
+            return Err("application has no catalog queries".into());
+        }
+        Ok(Json::Object(reports))
+    }
+
+    /// Bind every catalog operation before serving or sharing this runtime.
+    /// The host owns the trusted deployment, approved pins, driver and limits.
+    /// Rejects missing, extra or stale pins and incompatible placements atomically.
+    pub fn with_queries<D: crate::QueryDriver + Send + 'static>(
+        mut self,
+        deployment: &[u8],
+        pins: std::collections::BTreeMap<String, String>,
+        driver: D,
+        limits: crate::QueryLimits,
+    ) -> Result<Self, String> {
+        let Mode::Linked(live) = &mut self.0 else {
+            return Err("expected linked application".into());
+        };
+        let live = Arc::get_mut(live)
+            .ok_or("cannot bind a shared runtime")?
+            .get_mut();
+        live.queries = Queries::bind(&live.app, deployment, pins, driver, limits)?;
+        Ok(self)
+    }
+
     /// Generate the revision-pinned HTTP client for the current plan.
     /// # Errors
-    /// Returns a diagnostic for unsafe browser integers or a poisoned publication lock.
+    /// Returns a diagnostic for unsafe browser integers or a busy or poisoned publication lock.
     pub fn typescript(&self) -> Result<String, String> {
         match &self.0 {
             Mode::Single(host) => host.0.read().map_err(|_| UNAVAILABLE)?.plan.typescript(),
-            Mode::Linked(live) => live.read().map_err(|_| UNAVAILABLE)?.app.typescript(),
+            Mode::Linked(live) => live.try_read().map_err(|_| UNAVAILABLE)?.app.typescript(),
         }
     }
 
@@ -85,7 +132,7 @@ impl Runtime {
     /// # Errors
     /// Rejects a shared replacement, a change of profile, identity, scope, root order
     /// or stored contracts, or any invariant violation. No partial swap is visible.
-    pub fn publish(&self, replacement: Self) -> Result<(), String> {
+    pub async fn publish(&self, replacement: Self) -> Result<(), String> {
         match (&self.0, replacement.0) {
             (Mode::Single(host), Mode::Single(next)) => host.publish(
                 Arc::try_unwrap(next.0)
@@ -97,10 +144,14 @@ impl Runtime {
             (Mode::Linked(live), Mode::Linked(next)) => {
                 let next = Arc::try_unwrap(next)
                     .map_err(|_| "shared replacement")?
-                    .into_inner()
-                    .map_err(|_| UNAVAILABLE)?
-                    .app;
-                let mut live = live.write().map_err(|_| UNAVAILABLE)?;
+                    .into_inner();
+                next.queries.ready(&next.app)?;
+                let queries = next.queries;
+                let next = next.app;
+                let mut live = live.write().await;
+                if live.app.durable {
+                    return Err("journal applications require a pinned revision".into());
+                }
                 if live.app.id != next.id
                     || live.app.partition != next.partition
                     || live.stores.len() != next.roots.len()
@@ -110,6 +161,7 @@ impl Runtime {
                 for (i, store) in live.stores.iter().enumerate() {
                     store.validate(live.app.root(i), next.root(i))?;
                 }
+                live.queries = queries;
                 live.app = next;
                 Ok(())
             }
@@ -119,13 +171,17 @@ impl Runtime {
 
     /// Serve HTTP at COHESIVE_ADDR. Startup timings are relative to `started`.
     /// # Errors
-    /// Fails for a missing HTTP binding, poisoned lock or listener failure.
+    /// Fails for a missing HTTP endpoints, unbound catalog queries or listener failure.
     pub async fn serve(self, started: Instant) -> Result<(), String> {
         match self.0 {
             Mode::Single(host) => host.serve(started).await,
             Mode::Linked(live) => {
-                if live.read().map_err(|_| UNAVAILABLE)?.app.routes.is_empty() {
-                    return Err("no HTTP endpoints".into());
+                {
+                    let current = live.read().await;
+                    current.queries.ready(&current.app)?;
+                    if current.app.routes.is_empty() {
+                        return Err("no HTTP endpoints".into());
+                    }
                 }
                 http::serve(Router::new().fallback(request).with_state(live), started).await
             }
@@ -134,14 +190,18 @@ impl Runtime {
 
     /// Process JSON Lines serially until EOF, flushing a response after each line.
     /// # Errors
-    /// Fails for missing bindings, I/O failure, poison or a line larger than 2 MiB.
+    /// Fails for missing bindings, I/O failure or a line larger than 2 MiB.
     /// Malformed requests receive an error response and do not terminate the stream.
-    pub fn stdio(&self) -> Result<(), String> {
+    pub async fn stdio(&self) -> Result<(), String> {
         let Mode::Linked(live) = &self.0 else {
             return Err("no JSON Lines endpoints".into());
         };
-        if live.read().map_err(|_| UNAVAILABLE)?.app.lines.is_empty() {
-            return Err("no JSON Lines endpoints".into());
+        {
+            let current = live.read().await;
+            current.queries.ready(&current.app)?;
+            if current.app.lines.is_empty() {
+                return Err("no JSON Lines endpoints".into());
+            }
         }
         let mut input = std::io::stdin().lock();
         let mut output = std::io::stdout().lock();
@@ -161,8 +221,8 @@ impl Runtime {
                 return Err("oversize JSON Lines request".into());
             }
             let response = {
-                let live = live.read().map_err(|_| UNAVAILABLE)?;
-                let (status, body) = live.line(&line);
+                let live = live.read().await;
+                let (status, body) = live.line(&line).await;
                 json!({"status":status.as_u16(),"body":body,"revision":live.app.revision})
             };
             writeln!(output, "{response}")
@@ -199,7 +259,7 @@ fn present<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<Json>,
 }
 
 impl Live {
-    fn line(&self, line: &[u8]) -> Reply {
+    async fn line(&self, line: &[u8]) -> Reply {
         let msg: Message = match serde_json::from_slice(line) {
             Ok(v) => v,
             Err(e) => return bad(&e.to_string()),
@@ -211,6 +271,7 @@ impl Live {
             return error(Status::NOT_FOUND, "unknown method");
         };
         self.dispatch(i, msg.id, msg.body, None)
+            .await
             .unwrap_or_else(|r| r)
     }
 
@@ -220,7 +281,7 @@ impl Live {
             .map_err(unavailable)
     }
 
-    fn dispatch(
+    async fn dispatch(
         &self,
         i: usize,
         id: Option<String>,
@@ -244,6 +305,15 @@ impl Live {
                     })
                     .map_err(unavailable)?;
                 Ok((Status::CREATED, json!({"id":id})))
+            }
+            Action::Catalog(q) => {
+                let Some(Json::Object(fields)) = body else {
+                    return Err(bad("expected named query arguments"));
+                };
+                let args = q
+                    .arguments(&self.app.partition, fields)
+                    .map_err(|e| error(Status::UNPROCESSABLE_ENTITY, &e))?;
+                Ok((Status::OK, self.read_query(i, &args).await?))
             }
             Action::Query(q) => {
                 if body.is_some() {
@@ -274,16 +344,47 @@ impl Live {
                     return Err(bad("expected workflow input"));
                 };
                 let request = program.bind(&self.app, args).map_err(|e| bad(&e))?;
-                let (outcome, failed) = request.run(|op, key, command| match command {
-                    None => Ok(self.lookup(self.app.ops[op].root, key)?.is_some()),
-                    Some(cmd) => Ok(self.commit(op, key, cmd)?.is_some_and(|r| r.0)),
-                })?;
+                let (outcome, failed) = request
+                    .run(
+                        &self.app,
+                        |op, key, command| self.apply(op, key, command),
+                        |op, args| async move {
+                            let mut result = self.read_query(op, &args).await?;
+                            let Json::Array(rows) = result["rows"].take() else {
+                                unreachable!("validated rows")
+                            };
+                            Ok(rows)
+                        },
+                        |message| error(Status::UNPROCESSABLE_ENTITY, &message),
+                    )
+                    .await?;
                 let mut body = json!({"outcome":outcome});
                 if failed {
                     body["failed"] = Json::Bool(true);
                 }
                 Ok((Status::OK, body))
             }
+        }
+    }
+
+    // A named query failure is an observation, never an empty bag. Do not
+    // expose adapter diagnostics (which can contain credentials) over HTTP.
+    async fn read_query(&self, i: usize, args: &Row) -> Result<Json, Reply> {
+        let body = self
+            .queries
+            .execute(i, &self.app.partition, args)
+            .await
+            .map_err(|_| unavailable("database query unavailable"))?;
+        if body.get("error").is_some() {
+            return Err((Status::UNPROCESSABLE_ENTITY, body));
+        }
+        Ok(body)
+    }
+
+    fn apply(&self, op: usize, key: &str, command: Option<&Row>) -> Result<bool, Reply> {
+        match command {
+            None => Ok(self.lookup(self.app.ops[op].root, key)?.is_some()),
+            Some(cmd) => Ok(self.commit(op, key, cmd)?.is_some_and(|r| r.0)),
         }
     }
 
@@ -314,22 +415,13 @@ impl Live {
 }
 
 async fn request(
-    State(live): State<Arc<RwLock<Live>>>,
+    State(live): State<Arc<Lease<Live>>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     bytes: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
-    let live = match live.read() {
-        Ok(live) => live,
-        Err(p) => {
-            return http::reply(
-                Status::SERVICE_UNAVAILABLE,
-                json!({"error":UNAVAILABLE}),
-                &p.get_ref().app.revision,
-            );
-        }
-    };
+    let live = live.read().await;
     let rev = &live.app.revision;
     let reply = |(status, body)| http::reply(status, body, rev);
     if headers
@@ -367,6 +459,7 @@ async fn request(
                 body,
                 Some(&route.statuses),
             )
+            .await
             .unwrap_or_else(|r| r),
         );
     }

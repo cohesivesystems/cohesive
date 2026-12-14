@@ -21,6 +21,8 @@ open scoped Cohesive.ExpressionSyntax
 declare_syntax_cat workflowTask
 /-- A direct point observation. -/
 scoped syntax "exists" ident "(" ident ")" : workflowTask
+/-- A parameterized observation succeeds for a nonempty top-level result. -/
+scoped syntax "exists" ident projectionFields : workflowTask
 /-- The declared command shape checks the name, order and type of each argument. -/
 scoped syntax "call" ident "(" ident ")" projectionFields : workflowTask
 /-- A complete block ending in a terminal or adapter instruction. -/
@@ -53,7 +55,7 @@ scoped syntax "effect" term:max : workflowBody
 -- The existing path elaborator checks each field against that input shape.
 private def key (id : Ident) : MacroM Term := withRef id do
   let (receiver, p) ← ExpressionSyntax.splitField id "expected a workflow input field"
-  `(Workflow.Input.field $receiver (path% $p))
+  `(($receiver).field (path% $p))
 
 private def expression (e : TSyntax `cohesiveExpr) : MacroM Term :=
   ExpressionSyntax.lowerWith (fun id => do `(Expr.left $(← key id))) e
@@ -65,6 +67,9 @@ private def task (t : TSyntax `workflowTask) : MacroM Term := withRef t do
   match t with
   | `(workflowTask| exists $q:ident ($k:ident)) =>
     `(Workflow.Task.read $q $(← key k) none)
+  | `(workflowTask| exists $q:ident $args:projectionFields) =>
+    let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
+    `(Workflow.Task.someRows $q $arg)
   | `(workflowTask| call $op:ident ($k:ident) $args:projectionFields) =>
     let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
     `(Workflow.Task.invoke $op $(← key k) $arg)
@@ -127,19 +132,20 @@ macro_rules
       { id := $id, revision := $revision, source := location%, body := $(← body entry),
         continuations := [$[($labels, $handlers)],*] })
 
--- Expand only the script's enum shorthand. Leave ordinary Lean statements
--- and the scope of their bindings to the native do elaborator.
-private def script (seq : TSyntax ``doSeq) : MacroM Term := do
-  let mut items := #[]
-  for elem in Parser.Term.getDoElems seq do
-    let item ← match elem with
-      | `(doElem| return .$name:ident) => `(doElem| return $(← terminal name))
-      | _ => pure elem
-    items := items.push (← `(doSeqItem| $item:doElem))
-  `(do $items:doSeqItem*)
-
 /-- Suspend until a direct integer field in the workflow input. -/
 scoped syntax:lead "sleepUntil" ident : term
+/-- End this activation and persist the next statement. -/
+scoped syntax:lead "checkpoint" : term
+/-- Capture a complete query result in a lexical workflow binding. -/
+scoped syntax:lead "fetch" ident projectionFields : term
+/-- Explicit guard on an already fetched result. -/
+scoped syntax:lead "require" &"nonempty" ident "else" "." ident : term
+/-- Bind the only row for the remainder of the workflow block. -/
+scoped syntax:lead "require" &"one" ident &"empty" "." ident &"many" "." ident : term
+/-- Test a predicate over the input and the current row. -/
+scoped syntax:lead "require" cohesiveExpr "else" "." ident : term
+/-- Start one typed process per keyed row and require its named return case. -/
+scoped syntax:lead "require" &"child" ident projectionFields &"returns" "." ident "else" "." ident : term
 /-- A local task may follow a scheduled continuation. -/
 scoped syntax:lead "require" workflowTask "else" "." ident : term
 /-- A rejection can run a terminal recovery script, including compensation. -/
@@ -153,11 +159,57 @@ scoped syntax:lead atomic(requestKeyword term:max "else" "fail") "." ident : ter
 scoped syntax:lead "emit" term:max term:max : term
 /-- Wait for a typed signal or fail at a deadline read from the request. -/
 scoped syntax:lead "await" term:max &"until" ident &"retainMs" num "else" "fail" "." ident : term
+/-- Admit bounded batches of independent rows. An optional direct text field
+serializes equal keys in result order. Each body runs sequentially. -/
+scoped syntax:lead "parallel" "for" ident "in" ident
+  (&"partition" "by" ident)? &"limit" num "do" doSeq : term
 /-- Named scheduled branches, each an ordinary Lean program returning Unit. -/
 scoped syntax:lead "parallel" &"all" "{" (ident ":=" term),+ "}" : term
+
+-- Extend Lean's loop only for fetched workflow rows. Ordinary collections
+-- still use Lean's ForIn, even inside the same authoring script.
+@[scoped doElem_elab Lean.Parser.Term.doFor]
+private def elabRowsFor : Lean.Elab.Do.DoElab := fun stx cont => do
+  let `(doElem| for $x:ident in $rows:ident do $body:doSeq) := stx | Elab.throwUnsupportedSyntax
+  let some decl := (← getLCtx).findFromUserName? rows.getId | Elab.throwUnsupportedSyntax
+  unless (← Meta.whnf decl.type).isAppOf ``Workflow.Rows do Elab.throwUnsupportedSyntax
+  let action ← `(doElem| Workflow.Rows.iterate $rows .sequential fun $x => do $body:doSeq)
+  Lean.Elab.Do.elabDoElem action cont
+
+-- A singleton adds a typed field to the symbolic input. Wrap the remaining
+-- statements in the matching row scope, preserving their lexical binders.
+private def script (seq : TSyntax ``doSeq) : MacroM Term := do
+  let mut items : List (TSyntax ``doSeqItem) := []
+  for elem in (Parser.Term.getDoElems seq).reverse do
+    let item ← match elem with
+      | `(doElem| return .$name:ident) => `(doElem| return $(← terminal name))
+      | `(doElem| let $x:ident ← require one $rows:ident empty .$zero:ident many .$many:ident) =>
+        if items.isEmpty then Macro.throwErrorAt elem "expected a continuation after require one"
+        let rest := items.toArray
+        items := []
+        withRef elem `(doElem| Workflow.Rows.requireOne $rows $(← terminal zero) $(← terminal many)
+          fun $x => do $rest:doSeqItem*)
+      | _ => pure elem
+    items := (← `(doSeqItem| $item:doElem)) :: items
+  let body := items.toArray
+  `(do $body:doSeqItem*)
+
 macro_rules
+  | `(fetch $q:ident $args:projectionFields) => do
+    let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
+    `(Workflow.Script.fetch $q $arg)
+  | `(require one $_:ident empty .$_:ident many .$_:ident) =>
+    Macro.throwError "use 'let row ← require one rows empty .absent many .multiple' in a workflow"
+  | `(require nonempty $rows:ident else .$empty:ident) => do
+    `(Workflow.Rows.requireNonempty $rows $(← terminal empty))
+  | `(require $test:cohesiveExpr else .$outcome:ident) => do
+    `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
+  | `(checkpoint) => `(Workflow.Script.checkpoint)
   | `(sleepUntil $due:ident) => do
     `(Workflow.Script.sleepUntil $(← key due))
+  | `(require child $child:ident $args:projectionFields returns .$accepted:ident else .$no:ident) => do
+    let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
+    `(Workflow.Script.requireChild $child $arg $(← terminal accepted) $(← terminal no))
   | `(require $action:workflowTask else .$outcome:ident) => do
     `(Workflow.Script.requireTask $(← task action) $(← terminal outcome))
   | `(require $action:workflowTask else do $seq:doSeq) => do
@@ -169,6 +221,17 @@ macro_rules
   | `(await $signal:term until $due:ident retainMs $ms:num else fail .$outcome:ident) => do
     if ms.getNat == 0 then Macro.throwErrorAt ms "expected positive retention in milliseconds"
     `(Workflow.Script.waitFor $signal $(← key due) $ms $(← terminal outcome))
+  | `(parallel for $x:ident in $rows:ident $[partition by $field:ident]? limit $n:num do $body:doSeq) => do
+    if let .error message := Workflow.Iteration.checkLimit n.getNat then
+      Macro.throwErrorAt n message
+    let policy ← match field with
+      | none => `(Workflow.Iteration.parallel $n)
+      | some id => do
+        let (receiver, column) ← ExpressionSyntax.splitField id "expected a partition column on the loop row"
+        unless receiver.getId == x.getId do
+          Macro.throwErrorAt id s!"partition by must select a field of '{x.getId}'"
+        withRef id `(Workflow.Iteration.partitioned $n (path% $column))
+    `(Workflow.Rows.iterate $rows $policy fun $x => do $body:doSeq)
   | `(parallel all { $[$names:ident := $actions:term],* }) => do
     Schema.checkFieldNames names
     if names.size < 2 then Macro.throwError "parallel requires at least two named branches"

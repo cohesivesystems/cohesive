@@ -243,7 +243,11 @@ impl Issues {
 }
 
 // One decoder for defaults, snapshots, command fields and collection members.
-fn scalar(raw: Json, k: &Kind, enums: &Catalog) -> Result<Value, (&'static str, String)> {
+pub(super) fn scalar(
+    raw: Json,
+    k: &Kind,
+    enums: &Catalog,
+) -> Result<Value, (&'static str, String)> {
     if raw.is_null() {
         return Err(("null", "Null is not allowed.".into()));
     }
@@ -427,15 +431,18 @@ impl Plan {
     }
 }
 
-#[cfg(any(test, not(feature = "host")))]
 impl Shape {
-    /// Materialize JSON only when a caller requests the normalized command.
+    /// Materialize commands or inferred nested query rows at the JSON boundary.
     pub(crate) fn normalized(&self, row: Row) -> Object {
         self.0
             .iter()
             .zip(row)
             .map(|((name, k), value)| {
                 let json = match (k, value) {
+                    (Kind::Object(item) | Kind::Optional(item), Value::Object(fields)) => {
+                        Json::Object(item.normalized(fields))
+                    }
+                    (Kind::Optional(_), Value::Absent) => Json::Null,
                     (Kind::Collection(item), Value::Records(rows)) => Json::Array(
                         rows.into_iter()
                             .map(|r| Json::Object(item.normalized(r)))

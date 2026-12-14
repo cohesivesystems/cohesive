@@ -180,10 +180,15 @@ def ready : Workflow FulfillmentRequest CheckResult :=
   }
 ```
 
+Here `parallel all` means both the order and stock checks must succeed
+before the workflow returns `.present`. Either missing row selects
+`.unknown`. The checks do not share a transaction or a snapshot.
+
 Each branch runs its tasks in order until a missing row or a rejected
 command. `all`, `any` and `required N` count successful branches. Even
-`any` waits for the remaining work. `limit` bounds concurrency, so a
-single worker is also a valid schedule. Lean evaluates in branch ID order.
+`any` waits for the remaining work. `limit 2` permits up to two branches
+to run concurrently. A single worker is also a valid schedule.
+Lean evaluates in branch ID order.
 The native host can overlap independent branches. A read shared by two
 branches is legal. A write to the same root and key as another branch's
 read or write rejects the request before any effect.
@@ -220,8 +225,11 @@ def ship : Workflow ShippingRequest Result :=
 settlement cases. Acceptance binds a symbolic receipt in Lean. Refusal
 exits before either branch starts. The notification forwards the receipt.
 The other branch waits for delivery or the deadline in `request.dueAt`.
-`retainMs` specifies how long to retain delivery identities. The successful
-return follows the shared all-join.
+`retainMs` specifies how long to retain delivery identities. The workflow
+returns `.confirmed` once both publication and delivery succeed, in either
+order. If the deadline wins, the [shipping scheduler](Cohesive/Portable/Schedule.lean)
+waits for any outstanding publication acknowledgement before reporting
+`.expired`. It does not retract a notification.
 
 The [authoring monad](Cohesive/Portable/Script.lean) is
 `Workflow.Script input result α`. A helper can accept a
@@ -251,9 +259,10 @@ Rebuild previously linked workflow artifacts to get the new process format.
 
 | Scope | Available behavior |
 | --- | --- |
-| Lean reference and native host | Point existence, applied/rejected commands, choices, text matches, bounded fork/join, return and fail |
+| Lean reference and native host | Point existence, typed catalog results, applied/rejected commands, choices, text matches, bounded fork/join, return and fail |
 | Lean authoring and inspection | Receipt and result bindings, request outcomes and compensation scopes, events, signals, scheduled forks and joins, interaction waits, timers, replies and durable cuts |
-| Lean authoring and inspection | Child processes, partition work, cross-activation recurrence, recovery and cancellation finalizers |
+| Unix journal for partitioned loops | Local child workflows, durable cuts, timers, payload-free signals with deadlines and exact registration retries |
+| Lean authoring and inspection | General child processes, partition work, cross-activation recurrence, recovery and cancellation finalizers |
 
 To inspect generated continuations, run `lake build Examples.Proofs.Workflow`,
 import that module
@@ -659,6 +668,364 @@ the original command. Success passes the updated entity to the next step and
 retains emissions. Rejection takes the else branch with the prior entity.
 Every path must return. These macros cover the existing finite `Process` and
 positive `Query` constructors, with no change to their execution semantics.
+
+## Query a typed entity catalog
+
+[Availability](Examples/Availability.lean) uses two references already declared on
+[Reservation](Examples/Fulfillment.lean). The catalog supplies the exact entity
+definitions. Lean resolves their positions at elaboration time and rejects
+a missing definition, a stale revision or two entries with the same entity ID.
+
+```lean
+import Examples.Fulfillment
+import Cohesive.Syntax.Relation
+open Cohesive
+open scoped Cohesive.RelationSyntax
+
+def sources := catalog [Reservation, InventoryItem, Order]
+
+def availability := relation sources {
+  from r in Reservation whereKey reservationOrder
+  leftJoin item via reservationItem
+  select { reservationId := r.id, sku := r.sku, quantity := r.quantity, released := r.released }
+  optional stock { available := item.available }
+}
+```
+
+`whereKey` takes the target of `reservationOrder` as the parameter type, so
+the caller must supply an `EntityKey Order`. Both comparisons include the
+partition. The filter reads the reference on each reservation. It makes no
+existence check against the order collection. This example covers the inventory
+join within fulfillment. The full service view also needs the initial order
+lookup and traversal for orders with no reservations.
+
+The shorthand lowers to scans, a filter and `Catalog.Plan.leftJoin`. Access
+the [logical plan](Cohesive/Relations/Plan.lean) as `availability.plan` for
+composition. `select` sees only the reservation. `optional stock` can use both
+aliases and names the optional record in each result. Omitting the name
+defaults to `matched`. The name must be distinct from all required fields.
+This operation stays outside the monotone algebra for Datalog because a new
+match can replace an absent result.
+
+**Migration from the standalone join.** `availability.eval snapshot key`
+now returns `Except Catalog.QueryError (List ...)`. Match `.ok rows` for
+success. Each row starts with the optional record followed by the required
+fields in selection order. Previously the evaluator returned a bare list
+of pairs with the optional value last.
+
+Run this separate snippet after `lake build Examples.Availability`. Each collection
+in the snapshot follows catalog order. The point read uses the same `orderSummary`
+as the service.
+
+```lean
+import Examples.Availability
+open Cohesive Fulfillment
+
+def snapshot : sources.Snapshot :=
+  ⟨([sample "west"], [("sku1", "west", 0, ())],
+    [("o1", "west", OrderStatus.member "draft", ())], ())⟩
+
+def key : EntityKey Order := ⟨"west", "o1"⟩
+#eval sources.read orderSummary snapshot key
+#eval availability.eval snapshot key
+```
+
+The second result contains `some (0, ())`. Replace the inventory list with
+`[]` to see `none` while keeping the reservation. The [checks](Examples/Proofs/Availability.lean)
+also exercise releases, repeated keys and partition isolation.
+Export `availability.plan` to run this nested-loop join on a supplied Rust snapshot.
+
+## Group rows and correlate subqueries
+
+The [demand example](Examples/Demand.lean) excludes released reservations
+before grouping by order and SKU. Its `activeLines` query takes a
+`DemandFilter` with two fields, `orderId : text` and `minimum : integer`.
+Run `lake build Examples.Demand` and try this in a fresh Lean file.
+
+```lean
+import Examples.Demand
+open Cohesive Fulfillment
+open scoped Cohesive.RelationSyntax
+
+def demand := relation sources fun p : DemandFilter => {
+  from r of activeLines
+  groupBy { orderId := r.orderId, sku := r.sku } into g
+  aggregate {
+    orderId := g.orderId, sku := g.sku,
+    units := sum(r.quantity), reservations := count()
+  }
+  having d => p.minimum <= d.units
+}
+
+def rows : sources.Snapshot := ⟨([
+  ("r1", "west", "A", "X", 2, false, ()),
+  ("r2", "west", "A", "X", 3, false, ()),
+  ("r3", "west", "A", "X", 7, true, ())], [], [], ())⟩
+
+#eval runQuery demand rows "west" { minimum := 5, orderId := "A" }
+#eval runQuery correlatedDemand rows "west" { orderId := "A", minimum := 5 }
+```
+
+Both return five units across two reservations. A minimum of six removes
+the group. The [logical plan](Cohesive/Relations/Plan.lean) has type
+`Catalog.Plan sources DemandFilter result`, with the result shape inferred
+from the projection. Use `from r in Reservation` for an exact catalog source
+and `from r of activeLines` for a derived table with the same parameters.
+Every scan inherits the invocation partition. A request field cannot override it.
+
+### Correlation and cardinality
+
+The correlated formulation uses one outer row per active key. It passes that
+row's fields to a reusable global aggregate. In the same file, try the following.
+
+```lean
+def totalsForKeys := relation sources fun p : DemandFilter => {
+  from k of demandKeys
+  with totals := scalar skuTotals { sku := k.sku, orderId := k.orderId }
+  select { orderId := k.orderId, sku := k.sku, units := k.totals.units }
+}
+
+#eval runQuery totalsForKeys rows "west" { orderId := "A", minimum := 0 }
+```
+
+Both `runQuery` and `with` resolve arguments by name and type. Lean normalizes
+them into the parameter shape's order. Missing, extra or duplicate names fail
+during elaboration. The child receives only those arguments and the same
+snapshot and partition. A child whose arguments use only parameters or
+literals is uncorrelated. Each `with` adds a fresh field to the outer row.
+
+| Binding | Observation |
+| --- | --- |
+| `scalar` | One record. Zero or multiple rows fail with the binding name and actual count. |
+| `collect` | An ordered collection including duplicates. An empty collection keeps its parent. |
+| `exists` | A Boolean indicating whether the child returned at least one row. |
+
+See `orderDemand` for an order with nested groups. The reference evaluator
+runs the child for each outer row and propagates child errors even for
+`exists`. A future rewrite must preserve those errors.
+
+### Join grouped demand to stock
+
+The [fulfillment queries](Examples/Demand.lean) use the same left join for a
+derived input. Grouping first keeps a SKU's demand independent of the number
+of matching inventory rows. Run this example after `lake build Examples.Demand`.
+
+```lean
+import Examples.Demand
+open Cohesive Fulfillment
+open scoped Cohesive.RelationSyntax
+
+def coverage := relation sources fun p : DemandFilter => {
+  from d of activeDemand
+  leftJoin i in InventoryItem on d.sku == i.sku
+  select { sku := d.sku, units := d.units }
+  optional stock { available := i.available, covered := d.units <= i.available }
+}
+
+def sampleRows : sources.Snapshot := ⟨([
+  ("r1", "west", "A", "X", 2, false, ()),
+  ("r2", "west", "A", "X", 3, false, ()),
+  ("r3", "west", "A", "Y", 1, false, ())],
+  [("X", "west", 0, ()), ("Y", "east", 12, ())], [], ())⟩
+
+#eval (runQuery coverage sampleRows "west" { orderId := "A", minimum := 0 }).map
+  (fun lines => lines.map fun line => (encode coverage.resultShape line).compress)
+```
+
+X has five units of demand and a present stock record with zero available.
+Y has one unit of demand and `"stock": null` because its inventory is in
+another partition. The field name is required in JSON even when the value is
+absent. A later projection can carry `line.stock` as a whole. Compute fields
+such as `covered` inside the optional projection, where both rows exist.
+Lean rejects an unconditional read of `line.stock.available`.
+
+Both sides accept an entity with `in` or a plan with `of`. They share the
+catalog, snapshot, parameter shape and partition. Use `where` or an input
+plan for parameter-dependent filters. The `on` predicate sees both row
+aliases. The evaluator runs the left input once, then the right once, even
+when the left returns no rows. An error from either input fails the query.
+The nested loop visits left rows in order and emits one result per matching
+right occurrence, or one result with `none` if there are no matches.
+
+`orderCoverage` collects the joined rows for each order. The
+[tests](Examples/Proofs/Demand.lean) also consume a joined plan in another
+group, distinguish empty orders from missing orders and verify JSON round trips.
+The portable query interpreter preserves the optional projection. Transition
+and workflow input schemas still exclude optional records.
+
+### Aggregate semantics
+
+The reference evaluator preserves duplicates and emits groups in first-key
+order. Keys use scalar equality. A grouped empty input yields no rows. Omit
+`groupBy` for one global group even on empty input. Only keys and measures
+are visible in `aggregate`. A measure-local filter such as
+`sum(r.quantity) where r.released == false` keeps the other measures intact.
+
+| Measure | Empty input |
+| --- | --- |
+| `count()`, `countDistinct(r.sku)`, `sum(r.quantity)` | Zero |
+| `any(r.released)`, `all(r.released)` | False and true respectively |
+| `min(r.quantity)`, `max(r.quantity)`, `avgFloor(r.quantity)` | An error naming the field |
+
+Integer measures use exact intermediate arithmetic. `avgFloor` divides the
+exact sum by the count and rounds toward negative infinity. Results are
+checked against signed 64-bit bounds before `having`, including for groups
+that would be discarded. Any failure rejects the entire result.
+
+The Lean reference evaluator materializes rows and can take quadratic time
+for grouping and distinct counts. Run `lake build Examples.Proofs.Demand`
+for the [conformance cases](Examples/Proofs/Demand.lean).
+
+### Export a catalog query
+
+[Queries](Examples/Queries.lean) is a standalone entry point. It imports the
+same plan used by the Lean tests. Export the logical definition once and
+provide arguments, partition and rows separately when executing it.
+
+```lean
+import Cohesive.Portable.Query
+import Cohesive.Syntax.Workflow
+import Examples.Demand
+
+def main : IO Unit :=
+  Fulfillment.orderCoverage.exportQuery "fulfillment/order-coverage" 1 location%
+```
+
+[Query lowering](Cohesive/Portable/Query.lean) derives entity selectors,
+enum definitions, input and result shapes and the plan tree. The supplied
+ID and positive revision identify the query. The compiler driver hashes
+the exact compact model and checks it with the Rust loader before publishing.
+See [run a catalog query](../rust/README.md#run-a-catalog-query) for the
+complete request, response and supported numeric limits.
+
+Run `python3 Tests/Queries.py` from this directory with both binaries on
+PATH. The [Lean oracle](Tests/Queries.lean) evaluates each typed plan over
+its fixtures and emits the artifact model separately from requests and
+expected observations. The [comparison](Tests/Queries.py) feeds only
+requests to the standalone Rust binary with an empty PATH. It compares
+ordered JSON results and structured errors, including cancellation of a
+temporary out-of-range sum, negative floor division, filtered measures,
+cardinality failures and missing join partners.
+
+### Inspect physical placement
+
+[ActiveDemand](Examples/ActiveDemand.lean) exports the grouped example above.
+Compare [PostgreSQL and SQLite plans](../rust/AGGREGATES.md) for the same
+artifact, including how each engine preserves exact sums and floor averages.
+[Queries](Examples/Queries.lean) exports the complete order coverage query.
+Both SQL profiles can group demand, join inventory and collect each order’s
+lines in one statement. The [live query walkthrough](../rust/DATABASES.md)
+runs that artifact from the SDK against a temporary SQLite file and
+describes how to bind the PostgreSQL deployment.
+[OrderQueries](Examples/OrderQueries.lean) registers two of these plans on
+an application. Use `.query` to expose a read-only HTTP POST and
+`require exists demand { orderId := request.orderId, minimum := request.minimum }`
+to test the same query in a workflow. To use its fields, bind the result
+with `fetch`. Lean infers the row shape from the declaration.
+
+```lean
+def review : Workflow DemandFilter Review :=
+  workflow "fulfillment/review" 1 fun request => do
+    let lines ← fetch demand { orderId := request.orderId, minimum := request.minimum }
+    let line ← require one lines
+      empty .absent
+      many .multiple
+    require line.units <= 4 else .bulk
+    return .standard
+```
+
+Choose the construct that expresses the business rule. These forms use the
+already fetched result without issuing another read.
+
+| Workflow statement | Effect |
+| --- | --- |
+| `require nonempty lines else .empty` | Return `.empty` for zero rows. Continue for any positive count. |
+| `for line in lines do` | Run the body sequentially in result order, including duplicates. Skip it for zero rows. |
+| `parallel for line in lines limit 4 do` | Admit up to four independent rows together. Continue after all batches succeed. |
+| `parallel for line in lines partition by line.sku limit 4 do` | Run up to four distinct SKUs together. Process every occurrence of each SKU in result order. |
+| `let line ← require one lines empty .absent many .multiple` | Bind exactly one row for the rest of the block. Otherwise return the corresponding outcome. |
+| `require line.units <= request.capacity else .oversized` | Return `.oversized` from the workflow if the predicate is false, even inside a loop. |
+
+The [picking walkthrough](../rust/DATABASES.md#use-query-rows-in-a-workflow)
+checks nonemptiness once and traverses the same result twice. The first
+pass checks capacity for all groups. The second assigns independent SKUs.
+
+```lean
+parallel for line in lines limit 4 do
+  require call assign(line.sku) {
+    orderId := request.orderId, units := line.units
+  } else .unavailable
+```
+
+`parallel all` joins named branches. `parallel for` takes its work from a
+fetched result. The positive literal after `limit` bounds the number of
+iterations admitted together. The query budget bounds the total result.
+Both loops skip empty results. Use `require nonempty` to reject them.
+
+Use [keyed iteration](../rust/DATABASES.md#pack-repeated-skus-in-order)
+when repeated rows need to update the same entity. The selector must
+be a direct text field on the loop row. With keys X, X, Y and limit two,
+the first X runs alongside Y. The second X waits for the next batch.
+Keys compare exactly, including case. Empty and ASCII-whitespace-only
+keys fail before dispatch. A key applies only within this pass and leaves
+the application's storage partition unchanged.
+
+- Before starting the pass, check all potential keys and command payloads.
+  Unkeyed parallel rows must be independent across positions. Keyed rows
+  must be independent across distinct keys. Shared reads are allowed.
+  A write that violates independence rejects the whole pass before its
+  first command, even at limit one.
+- Each row runs its statements in order. Unkeyed batches use consecutive
+  positions. Keyed batches scan pending rows in order, skipping keys
+  already admitted to that batch. After any rejection, finish the batch
+  and skip all later batches. Successful writes stay committed.
+- Within the batch, adapter faults take precedence over business outcomes.
+  The earliest position wins within each category. Lean runs each batch in
+  position order. Rust can overlap independent rows.
+
+To recover the pass after a restart, the
+[durable packing example](Examples/DurablePacking.lean) reuses the same
+workflow body with `recovery := .continueAttempt` and declares
+`repository := .durableAtomicEntity` on the application. The
+[local journal](../rust/DURABLE.md) freezes the ordered bag once and
+supports inline batches or one child workflow per row. For a child, use
+`require child packReservation { ... } returns .packed else .unavailable`
+as the sole statement of a partitioned loop. Register both workflows with
+`.continueAttempt`. Lean checks the input projection, return case and exact
+registered child definition. The [child walkthrough](../rust/DURABLE.md#execute-a-child-per-reservation)
+shows how a sibling can finish and survive a restart before the batch joins.
+
+Inside the child, use `checkpoint` to commit an activation, `sleepUntil`
+with an integer input field, or `await scanned until item.dueAt retainMs
+86400000 else fail .expired`. The script derives the continuation labels.
+See [confirmReservation](Examples/DurablePacking.lean) and the
+[restart driver](../rust/DURABLE.md#suspend-a-child-until-a-scan).
+`IR.Process.Effect.resumeWait` selects a continuation from an explicit
+observation in Lean. The native journal owns persistence and retries.
+
+`Workflow.run` remains a finite
+reference interpreter. Its optional `onKeyedBatch` callback reports each
+drained batch's binding and original positions for differential testing.
+
+Each iteration has its own typed row. Use its direct scalar fields
+alongside the original request for predicates, keys and arguments.
+A loop variable is scoped to its body. A singleton variable is scoped
+to the rest of the workflow block. Neither scope supports another
+`fetch`, nested traversal or suspension. Lean still handles loops over
+ordinary authoring-time collections.
+
+For reference execution, supply `Workflow.run` with a `Workflow.Reader`
+after the point-read and transition callback. Both `require exists` and
+`fetch` use this reader. It receives the typed query, trusted partition
+and parameters and returns a list of typed records. Omitting it raises an
+error on a catalog read. See the [in-memory oracle](Tests/OrderQueries.lean).
+
+[ReservationAvailability](Examples/ReservationAvailability.lean) exports
+the existing reference-based join. Run `cohesive-runtime explain` with the
+[same artifact and different deployments](../rust/PLACEMENT.md) to see
+which operations run in the database, where rows move, and which guarantees
+rule out a split. The [placement tests](Tests/Placement.py) check policy,
+scope, budgets and the full ordered result against Lean.
 
 ## DTO mappings and enrichments
 

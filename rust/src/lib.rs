@@ -26,12 +26,21 @@
 //! A local preview also requires the Wasm binary and the entire artifact,
 //! including seeds and rules. Only send artifacts safe for client inspection.
 mod plan;
-pub use plan::{Plan, package};
+pub use plan::{
+    Plan, package,
+    query::{PhysicalPlan, QueryPlan},
+};
 
 #[cfg(feature = "host")]
 mod host;
 #[cfg(feature = "host")]
 pub use host::{Host, Runtime};
+#[cfg(feature = "databases")]
+pub use plan::query::live::SqlxDriver;
+#[cfg(feature = "host")]
+pub use plan::query::live::{
+    LiveQuery, QueryCommand, QueryDialect, QueryDriver, QueryLimits, QueryParameter,
+};
 #[cfg(feature = "host")]
 pub use plan::schedule::Schedule;
 

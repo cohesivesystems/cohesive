@@ -1,0 +1,427 @@
+"""One OS process per delivery, with no worker or database session surviving restart."""
+import fcntl
+import json
+import resource
+import subprocess
+
+from Aggregates import tables
+from Runtime import CLI, RUNTIME, run, write_model
+
+
+def build(directory):
+    app = directory / "packing.cohesive"
+    run(CLI, "build", "Examples/DurablePacking.lean", app)
+    run(RUNTIME, "stdio", app, error="requires journal resume")
+    run(RUNTIME, "run", app, error="requires journal resume")
+
+    def reject(edit, message, index=0):
+        model = json.loads(app.read_bytes())["model"]
+        edit(model["workflows"][index][1])
+        bad = directory / "bad-packing.cohesive"
+        write_model(bad, model)
+        run(RUNTIME, "stdio", bad, error=message)
+
+    def loop(workflow):
+        return workflow["entry"]["fetch"][3]["nonempty"][2]["forEach"]
+
+    reject(lambda w: w.update(recovery="ephemeral"), "expected continueAttempt")
+    reject(lambda w: loop(w).__setitem__(1, {"parallel": {"limit": 2}}), "partitioned parallel for")
+    reject(lambda w: loop(w)[2]["perform"].__setitem__(0, {"someRows": [
+        w["entry"]["fetch"][1], w["entry"]["fetch"][2]]}), "without additional database calls")
+
+    def child(w):
+        return loop(w)[2]["invokeProcess"]
+
+    reject(lambda w: child(w)[0].update(revision=2), "unresolved target", 1)
+    reject(lambda w: child(w).__setitem__(2, "Unknown"), "declared return case", 1)
+    reject(lambda w: child(w)[1].update(units={"input": "$row.sku"}), "expected Integer", 1)
+    reject(lambda w: loop(w).__setitem__(1, {"parallel": {"limit": 2}}), "durable partitioned row", 1)
+    def timer(w):
+        return next(b["timer"] for _, b in w["continuations"] if "timer" in b)
+
+    def signal(w):
+        return next(b["awaitMatch"] for _, b in w["continuations"] if "awaitMatch" in b)
+
+    reject(lambda w: timer(w)["next"].update(target="unknown"), "missing child continuation", 4)
+    reject(lambda w: timer(w)["next"].update(target=w["continuations"][0][0]),
+           "cyclic child continuation", 4)
+    reject(lambda w: w["continuations"].append(["extra", {"return": "Confirmed"}]),
+           "unreachable child continuation", 4)
+    reject(lambda w: w["continuations"].append(w["continuations"][0]),
+           "duplicate child continuation", 4)
+    reject(lambda w: timer(w)["dueAt"].update(fields=["sku"]), "expected Integer", 4)
+    reject(lambda w: signal(w)["policy"].update(late="accept"), "wait policy", 4)
+    reject(lambda w: signal(w)["clauses"][0]["source"]["interaction"]["contract"].update(revision=2),
+           "signal binding", 4)
+    model = json.loads(app.read_bytes())["model"]
+    child(model["workflows"][1][1])[1]["sku"] = {"lit": "X"}
+    write_model(directory / "child-conflict.cohesive", model)
+    model = json.loads(app.read_bytes())["model"]
+    model["workflows"][2][1]["entry"]["perform"][1] = {"fail": "Packed"}
+    write_model(directory / "child-failure.cohesive", model)
+    # Compiler fixture with a write on the resumed branch. The normal
+    # example intentionally commits before the first wait.
+    model = json.loads(app.read_bytes())["model"]
+    workflow = model["workflows"][4][1]
+    task, workflow["entry"], declined = workflow["entry"]["perform"]
+    success = next(block for block in workflow["continuations"] if "return" in block[1])
+    success[1] = {"perform": [task, success[1], declined]}
+    write_model(directory / "after-scan.cohesive", model)
+    run("lake", "build", "Examples.DurablePacking")
+    oracle = run("lake", "env", "lean", "-DwarningAsError=true", "Tests/ChildWait.lean")
+    observations = [json.loads(line) for line in oracle.stdout.splitlines()]
+    assert len(observations) == 10
+    return app, observations
+
+
+def check(bundle, deployment, env, suites, seed, cases):
+    app, observations = bundle
+    root = app.parent / ("durable-" + deployment.stem)
+    root.mkdir()
+    plans = json.loads(run(RUNTIME, "explain-queries", app, deployment).stdout)
+    pins = root / "pins.json"
+    pins.write_text(json.dumps({k: p["physical"] for k, p in plans.items()}))
+
+    def send(message=None, *, instance="packing", folder=root, artifact=app, error=None, **settings):
+        folder.mkdir(exist_ok=True)
+        p = subprocess.run([RUNTIME, "resume", artifact, folder, instance, deployment, pins],
+                           input=json.dumps(message), env=env | settings, text=True,
+                           capture_output=True, timeout=15)
+        if error:
+            assert p.returncode and not p.stdout and error in p.stderr, (error, p.stderr)
+            return
+        assert not p.returncode, p.stderr
+        return json.loads(p.stdout)
+
+    def start(capacity=5, order="A"):
+        return {"start": {"method": "packOrder", "body": {"orderId": order, "capacity": capacity}}}
+
+    def slot(key, **options):
+        return send({"read": {"method": "pick", "id": key}}, **options)["read"]
+
+    fixture = tables(next(c for c in suites["fulfillment/order-coverage"]["cases"]
+                          if c["partition"] == "west"))
+    seed(fixture)
+    # Compare persisted outcomes and both projections to Lean. Separate
+    # repositories preserve the same seed state as each reference run.
+    def compare(method, i, expected):
+        folder = root / f"{method}-{i}"
+        status = send({"start": {"method": method, "body": expected["args"]}}, folder=folder)
+        for batch in expected["batches"]:
+            assert status["positions"] == batch["positions"]
+            prior = status
+            status = send(prior["next"], folder=folder)
+            if method == "packByChild":
+                assert [c["request"]["position"] for c in status["children"]] == batch["positions"]
+                assert status["completed"] == prior["completed"]
+                status = send(status["next"], folder=folder)
+                assert all("result" in c for c in status["children"])
+            assert status["completed"] == prior["completed"] + 1
+            assert [slot(k, folder=folder) for k in ("X", "Y")] == batch["slots"]
+        assert status["outcome"] == expected["outcome"] and "next" not in status
+        if not expected["batches"]:
+            assert [slot(k, folder=folder) for k in ("X", "Y")] == expected["slots"]
+
+    for i, case in enumerate(cases):
+        for method in ("packOrder", "packByChild"):
+            compare(method, i, case["packing"])
+
+    journal = root / "application.journal"
+    seed(fixture | {"reservations": [
+        ("r1", "west", "A", "X", 2, False, 0),
+        ("r2", "west", "A", "X", 3, False, 1),
+        ("r3", "west", "A", "Y", 1, False, 2)]})
+    send(error="unknown instance")
+    send(start(), error="database query unavailable", COHESIVE_QUERY_MAX_ROWS="1")
+    assert not journal.exists()
+
+    first = send(start())
+    assert first["positions"] == [0, 2] and first["completed"] == 0
+    assert slot("X")["units"] == 0
+    original = journal.read_bytes()
+    with (root / "application.lock").open("r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        send(first["next"], error="instance lock")
+    send({"advance": first["next"]["advance"] | {"batch": 1}}, error="invalid batch ticket")
+    send(start(6), error="conflicting instance request")
+    assert journal.read_bytes() == original
+
+    # Limit only this process's file writes. A partial temporary file
+    # must never be mistaken for a published delivery on restart.
+    def interrupt(message, folder, artifact=app):
+        def interrupt_write():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1, 1))
+
+        p = subprocess.run([RUNTIME, "resume", artifact, folder, "packing", deployment, pins],
+                           input=json.dumps(message), text=True, env=env,
+                           capture_output=True, timeout=15, preexec_fn=interrupt_write)
+        assert p.returncode and not p.stdout
+        assert any(p.stat().st_size == 1 for p in folder.glob(".application.*.tmp"))
+
+    interrupt(first["next"], root)
+    assert journal.read_bytes() == original and send() == first
+    assert slot("X")["units"] == 0
+
+    # Register only the current bounded batch. Complete Y before X in
+    # separate processes, then retry each delivery around the join.
+    folder = root / "children"
+
+    def deliver(msg=None, **options):
+        return send(msg, folder=folder, **options)
+
+    def child_start(capacity):
+        return {"start": start(capacity)["start"] | {"method": "packByChild"}}
+
+    # Different partition keys cannot alias the same slot via child inputs.
+    send(child_start(5), folder=root / "alias", artifact=app.parent / "child-conflict.cohesive",
+         error="positions 0 and 2")
+    assert not (root / "alias" / "application.journal").exists()
+
+    # An authored failure with the accepted wire value is still a failure.
+    def failing(message):
+        return send(message, folder=root / "failure", artifact=app.parent / "child-failure.cohesive")
+
+    registered = failing(child_start(5))
+    dispatched = failing(registered["next"])
+    failed = failing(dispatched["next"])
+    assert failed["outcome"] == "Unavailable"
+    assert all(c["result"] == {"outcome": "Packed", "failed": True} for c in failed["children"])
+
+    parent = deliver(child_start(5))
+    ticket = parent["next"]["advance"]
+    deliver({"drain": ticket}, error="not been dispatched")
+    active = deliver(parent["next"])
+    assert deliver(parent["next"]) == active
+    x, y = active["children"]
+    assert x["request"] == {"position": 0,
+                            "target": {"id": "fulfillment/pack-reservation", "revision": 1},
+                            "input": {"orderId": "A", "sku": "X", "units": 2, "capacity": 5}}
+    assert y["request"]["position"] == 2 and slot("X", folder=folder)["units"] == 0
+    deliver({"execute": {"ticket": ticket, "position": 1}}, error="invalid child ticket")
+    deliver({"execute": {"ticket": ticket, "position": 0, "outcome": "Packed"}}, error="unknown field")
+    deliver({"drain": first["next"]["advance"]}, error="invalid child ticket")
+    log = folder / "application.journal"
+    partial = deliver(y["next"])
+    assert partial["completed"] == 0 and partial["children"][0] == x
+    assert partial["children"][1]["result"] == {"outcome": "Packed", "failed": False}
+    saved = log.read_bytes()
+    assert deliver(y["next"]) == deliver(child_start(5)) == partial and log.read_bytes() == saved
+    assert [slot(k, folder=folder)["units"] for k in ("X", "Y")] == [0, 1]
+    # A failed reply publication leaves only the first child's commit.
+    interrupt(x["next"], folder)
+    assert log.read_bytes() == saved and deliver() == partial
+    joined = deliver(partial["next"])
+    assert joined["positions"] == [1] and joined["completed"] == 1
+    assert deliver(x["next"]) == deliver(active["next"]) == joined
+    later = deliver(joined["next"])
+    assert len(later["children"]) == 1 and later["children"][0]["request"]["position"] == 1
+    assert deliver(x["next"]) == later
+    closed = deliver(later["children"][0]["next"])
+    assert closed["outcome"] == "Packed" and closed["completed"] == 2
+    assert [slot(k, folder=folder)["units"] for k in ("X", "Y")] == [5, 1]
+
+    good_children = log.read_bytes()
+    for change, message in [
+            (lambda events: events[1]["dispatched"]["requests"][0]["target"].update(revision=2),
+             "inconsistent journal batch"),
+            (lambda events: events[1]["dispatched"]["requests"][1]["input"].update(sku="X"),
+             "inconsistent journal batch"),
+            (lambda events: events[2]["resolved"]["replies"][0].__setitem__(1, "Declined"),
+             "inconsistent child reply"),
+            (lambda events: events.insert(3, events[2]), "inconsistent child reply"),
+            (lambda events: events.pop(2), "inconsistent child reply")]:
+        history = json.loads(good_children)["model"]
+        change(history["events"])
+        write_model(log, history)
+        deliver(error=message)
+    log.write_bytes(good_children)
+    assert deliver() == closed
+
+    # A declined child stops later admission only after its sibling drains.
+    folder = root / "declined"
+    active = deliver(deliver(child_start(1))["next"])
+    refused = deliver(active["children"][0]["next"])
+    assert refused["children"][0]["result"]["outcome"] == "Declined"
+    assert "outcome" not in refused
+    assert deliver(refused["next"])["outcome"] == "Unavailable"
+    assert [slot(k, folder=folder)["units"] for k in ("X", "Y")] == [0, 1]
+
+    # Two parents with identical inputs share the repository. Y commits for
+    # the first, X for the second. Pending work sees both committed writes.
+    folder = root / "interleaved"
+    a = deliver(child_start(2))
+    b = deliver(child_start(2), instance="other")
+    a = deliver(a["next"])
+    b = deliver(b["next"], instance="other")
+    deliver(b["children"][0]["next"], error="invalid child ticket")
+    a = deliver(a["children"][1]["next"])
+    b = deliver(b["children"][0]["next"], instance="other")
+    assert deliver(a["next"])["outcome"] == "Unavailable"
+    assert deliver(b["next"], instance="other")["positions"] == [1]
+    assert [slot(k, folder=folder)["units"] for k in ("X", "Y")] == [2, 2]
+
+    check_waits(root, send, slot, observations, interrupt)
+
+    # A new instance observes changed source data. The first still has
+    # its original bag, even with a driver budget too small to fetch it.
+    seed(fixture | {"reservations": [("r4", "west", "B", "X", 1, False, 0)]})
+    assert send(start(), COHESIVE_QUERY_MAX_ROWS="1") == first
+    other = send(start(order="B"), instance="other")
+    send(other["next"], error="invalid batch ticket")
+    second = send(first["next"])
+    assert second["completed"] == 1 and second["positions"] == [1]
+    assert [slot(k)["units"] for k in ("X", "Y")] == [2, 1]
+    assert send(other["next"], instance="other")["outcome"] == "Unavailable"
+    prior = journal.read_bytes()
+    assert send(first["next"]) == send() == second
+    assert journal.read_bytes() == prior
+
+    final = send(second["next"])
+    assert final["outcome"] == "Packed" and final["completed"] == 2 and "next" not in final
+    assert send(second["next"]) == send(start()) == final
+    assert slot("X") == {"orderId": "A", "units": 5}
+    assert send(instance="other")["outcome"] == "Unavailable"
+
+    # Reseal malformed histories to test semantic restore beyond SHA-256.
+    good = journal.read_bytes()
+    journal.write_bytes(good.replace(b"packing", b"broken", 1))
+    send(error="SHA-256 mismatch")
+    for change, message in [
+            (lambda h: h.update(format="future"), "unsupported journal format"),
+            (lambda h: h.update(projection="stale"), "entity projection mismatch"),
+            (lambda h: h.update(revision="stale"), "revision or physical pins"),
+            (lambda h: h.update(pins={}), "revision or physical pins"),
+            (lambda h: h["events"][0]["registered"]["rows"][0].update(sku="Y"), "invalid journal registration"),
+            (lambda h: h["events"][2]["committed"].update(positions=[0, 1]), "inconsistent journal batch"),
+            (lambda h: h["events"][-1]["committed"].update(result=None), "inconsistent journal batch"),
+            (lambda h: h["events"].append(h["events"][-1]), "already terminal")]:
+        history = json.loads(good)["model"]
+        change(history)
+        write_model(journal, history)
+        send(error=message)
+    journal.write_bytes(good)
+    assert send() == final
+    print(f"{deployment.stem} matched {len(observations)} Lean wait decisions and child restart checks.")
+    print(f"{deployment.stem} inline and child packing each matched {len(cases)} Lean runs. "
+          "Restart, retries, interleaving, locks and corrupt history passed.")
+
+
+def check_waits(root, send, slot, observations, interrupt):
+    """Each call runs in a fresh host. Only a registered observation can advance a child."""
+    start = {"start": {"method": "confirmPacking", "body": {
+        "orderId": "A", "capacity": 5, "opensAt": 10, "dueAt": 20}}}
+
+    def resume(child, observation):
+        return {"resume": child["resume"] | {"observation": observation}}
+
+    def scan(child, at=20, revision=1):
+        return resume(child, {"delivered": {
+            "contract": {"id": "fulfillment/scanned", "revision": revision}, "at": at}})
+
+    for expire in (False, True):
+        folder = root / ("expired" if expire else "confirmed")
+        journal = folder / "application.journal"
+
+        def deliver(message=None, **options):
+            return send(message, folder=folder, **options)
+
+        first = deliver(start)
+        active = deliver(first["next"])
+        interrupt(active["next"], folder)
+        assert deliver() == active and slot("X", folder=folder)["units"] == 0
+        cuts = deliver(active["next"])
+        x, y = cuts["children"]
+        assert cuts["completed"] == 0 and "checkpoint" in x["wait"]
+        assert deliver(active["next"]) == deliver(active["children"][0]["next"]) == cuts
+        assert [slot(k, folder=folder)["units"] for k in ("X", "Y")] == [2, 1]
+        deliver({"resume": x["next"]["resume"] | {"position": 2}}, error="invalid child registration")
+
+        # Advance Y across a timer and scan while X remains at its original cut.
+        timed = deliver(y["next"])
+        assert deliver(y["next"]) == timed
+        timer = timed["children"][1]
+        assert timer["wait"]["timer"]["dueAt"] == 10
+        deliver(resume(timer, {"clock": 9}), error="does not match")
+        deliver(scan(timer), error="does not match")
+        observed = deliver(resume(timer, {"clock": 10}))
+        signal = observed["children"][1]
+        assert signal["wait"]["signal"]["dueAt"] == 20
+        assert signal["wait"]["signal"]["retentionMs"] == 86400000
+        saved = journal.read_bytes()
+        deliver(resume(timer, {"clock": 11}), error="conflicting child observation")
+        if not expire:
+            # Fork one identical suspended history for each Lean decision.
+            probe = root / "probe"
+            probe.mkdir()
+            for case in observations:
+                (probe / "application.journal").write_bytes(saved)
+                at = case["at"]
+                msg = scan(signal, at) if case["kind"] == "scan" else resume(signal, {"clock": at})
+                if case["result"] is None:
+                    send(msg, folder=probe, error="child observation" if at < 10 and case["kind"] == "scan"
+                         else "does not match")
+                    assert (probe / "application.journal").read_bytes() == saved
+                else:
+                    actual = send(msg, folder=probe)
+                    assert actual["children"][1]["result"] == case["result"]
+        deliver(scan(signal, revision=2), error="does not match")
+        deliver({"resume": scan(signal)["resume"] | {"target": "injected"}}, error="unknown field")
+        assert journal.read_bytes() == saved
+        decision = resume(signal, {"clock": 20}) if expire else scan(signal)
+        partial = deliver(decision)
+        assert partial["children"][0] == x and partial["completed"] == 0
+        assert partial["children"][1]["result"] == {
+            "outcome": "Expired" if expire else "Confirmed", "failed": expire}
+        assert deliver(decision) == deliver(start) == partial
+        deliver(scan(signal, at=19), error="conflicting child observation")
+
+        blocked = deliver(partial["next"])
+        assert blocked["waiting"] and "next" not in blocked and "outcome" not in blocked
+        assert deliver(active["next"]) == blocked
+        ready = deliver(resume(blocked["children"][0], {"clock": 11}))
+        assert ready["waiting"]
+        joined = deliver(scan(ready["children"][0], at=12))
+        assert joined["completed"] == 1 and deliver(decision) == joined
+        if expire:
+            assert joined["outcome"] == "Unavailable" and slot("X", folder=folder)["units"] == 2
+            continue
+
+        assert joined["positions"] == [1]
+        second = deliver(joined["next"])
+        cut = deliver(second["next"])
+        again = deliver(cut["next"])
+        final = deliver(resume(again["children"][0], {"clock": 10}))
+        closed = deliver(scan(final["children"][0]))
+        assert closed["outcome"] == "Packed" and deliver(y["next"]) == closed
+        assert [slot(k, folder=folder)["units"] for k in ("X", "Y")] == [5, 1]
+
+        # Recompute the outer digest so semantic replay must detect the edit.
+        good = journal.read_bytes()
+        for change, error in [
+            (lambda events: events[3]["resolved"]["waits"][0][1]["timer"].update(dueAt=11),
+             "inconsistent child reply"),
+            (lambda events: events[4]["resolved"]["resume"][1].update(clock=9), "does not match"),
+            (lambda events: events.insert(5, events[4]), "inconsistent child reply"),
+            (lambda events: events.pop(3), "invalid child registration"),
+        ]:
+            history = json.loads(good)["model"]
+            change(history["events"])
+            write_model(journal, history)
+            deliver(error=error)
+        journal.write_bytes(good)
+        assert deliver() == closed
+
+    # Interrupt publication after a scan has selected its continuation.
+    # The original registration and its unmodified slot must survive together.
+    path = root.parent / "after-scan.cohesive"
+    options = {"artifact": path, "folder": root / "after-scan"}
+    state = send(start, **options)
+    while "next" in state:
+        state = send(state["next"], **options)
+    ready = send(resume(state["children"][0], {"clock": 10}), **options)
+    decision = scan(ready["children"][0])
+    interrupt(decision, options["folder"], path)
+    assert send(**options) == ready and slot("X", **options)["units"] == 0
+    partial = send(decision, **options)
+    assert partial["children"][0]["result"]["outcome"] == "Confirmed"
+    assert send(decision, **options) == partial and slot("X", **options)["units"] == 2

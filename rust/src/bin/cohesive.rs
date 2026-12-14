@@ -1,4 +1,6 @@
 //! Compiler driver only. The standalone host links no Lean tooling.
+#[path = "shared/database.rs"]
+mod database;
 use cohesive_host::{Runtime, package};
 use std::{
     env, fs,
@@ -65,26 +67,46 @@ impl Compiler {
     }
 }
 
-fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>) {
+// An editor can truncate and rewrite the entry in place. Require two equal
+// samples before invoking Lean. Recheck after both success and failure so an
+// obsolete diagnostic cannot be mistaken for the result of the latest save.
+fn compile_edit<T>(
+    previous: &mut Vec<u8>,
+    mut read: impl FnMut() -> Option<Vec<u8>>,
+    compile: impl FnOnce() -> T,
+) -> Option<T> {
+    let candidate = read()?;
+    if candidate == *previous {
+        return None;
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    if read()? != candidate {
+        return None;
+    }
+    let result = compile();
+    if read()? != candidate {
+        return None;
+    }
+    *previous = candidate;
+    Some(result)
+}
+
+fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>, files: Vec<String>) {
     // Poll only the application entry. Compile off the request executor.
+    let executor = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(75));
-            let Ok(current) = fs::read(&compiler.entry) else {
+            let started = Instant::now();
+            let Some(compiled) = compile_edit(
+                &mut previous,
+                || fs::read(&compiler.entry).ok(),
+                || compiler.compile(),
+            ) else {
                 continue;
             };
-            if previous == current {
-                continue;
-            }
-            previous = current;
-            let started = Instant::now();
-            // An edit during verification supersedes the result. Leave the old
-            // revision live and let the next poll compile the newest source.
-            let result = compiler.compile().and_then(|(_, plan)| {
-                if fs::read(&compiler.entry).as_ref().ok() != Some(&previous) {
-                    return Err("source changed during compilation".into());
-                }
-                host.publish(plan)
+            let result = compiled.and_then(|(_, plan)| {
+                executor.block_on(async { host.publish(database::bind(plan, &files)?).await })
             });
             match result {
                 Ok(()) => eprintln!("published reload={:?}", started.elapsed()),
@@ -116,31 +138,36 @@ async fn drive() -> Result<(), String> {
     if let [mode, path] = args.as_slice()
         && mode == "types"
     {
-        let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let bytes = database::read_file(path)?;
         print!("{}", Runtime::load(&bytes)?.typescript()?);
         return Ok(());
     }
     if let [mode, entry, path] = args.as_slice()
-        && mode == "schedule"
+        && matches!(mode.as_str(), "schedule" | "query")
     {
         let artifact = Compiler::new(entry.clone())?.artifact()?;
-        cohesive_host::Schedule::load(artifact.as_bytes())?;
+        if mode == "query" {
+            cohesive_host::QueryPlan::load(artifact.as_bytes())?;
+        } else {
+            cohesive_host::Schedule::load(artifact.as_bytes())?;
+        }
         return publish(Path::new(path), &artifact);
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive types FILE or cohesive schedule ENTRY FILE"
+        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types FILE or cohesive schedule|query ENTRY FILE"
     );
     let Some(mode) = args.first() else {
         return Err(usage);
     };
     if !matches!(mode.as_str(), "dev" | "verify" | "build")
-        || args.len() > if mode == "build" { 3 } else { 2 }
+        || (args.len() > 2
+            && !(mode == "build" && args.len() == 3 || mode == "dev" && args.len() == 4))
     {
         return Err(usage);
     }
     let entry = args.get(1).cloned().unwrap_or_else(|| DEFAULT_ENTRY.into());
-    let initial = fs::read(&entry).map_err(|e| format!("{entry}: {e}"))?;
+    let initial = database::read_file(&entry)?;
     run(Command::new("z3").arg("-version"))
         .map_err(|e| format!("Z3 required on PATH for verification: {e}"))?;
     let compiler = Compiler::new(entry)?;
@@ -157,8 +184,9 @@ async fn drive() -> Result<(), String> {
             publish(path, &artifact)?;
         }
         _ => {
-            let host = plan;
-            watch(compiler, host.clone(), initial);
+            let files = args.into_iter().skip(2).collect::<Vec<_>>();
+            let host = database::bind(plan, &files)?;
+            watch(compiler, host.clone(), initial, files);
             host.serve(started).await?
         }
     }
@@ -175,4 +203,38 @@ fn publish(path: &Path, artifact: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     println!("built {}", path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compile_edit;
+
+    #[test]
+    fn partial_save_never_reaches_lean() {
+        let mut previous = b"old".to_vec();
+        let mut reads = [vec![], b"complete".to_vec()].into_iter();
+        assert_eq!(
+            compile_edit(&mut previous, || reads.next(), || panic!("partial edit")),
+            None::<()>
+        );
+        assert_eq!(previous, b"old");
+    }
+
+    #[test]
+    fn superseded_results_do_not_consume_the_next_edit() {
+        for result in [Ok("plan"), Err("unknown declaration 'main'")] {
+            let mut previous = b"old".to_vec();
+            let mut reads = [vec![], vec![], b"new".to_vec()].into_iter();
+            assert_eq!(
+                compile_edit(&mut previous, || reads.next(), || result),
+                None
+            );
+            assert_eq!(previous, b"old");
+            assert_eq!(
+                compile_edit(&mut previous, || Some(b"new".to_vec()), || result),
+                Some(result)
+            );
+            assert_eq!(previous, b"new");
+        }
+    }
 }

@@ -8,12 +8,13 @@ open Lean
 that supplied it. Variable references retain their scopes separately. -/
 def Schema.label (id : Ident) : String := id.getId.eraseMacroScopes.toString
 
-/-- Report duplicate labels at the second declaration in a schema, shape or selection. -/
-def Schema.checkFieldNames (names : Array (TSyntax `ident)) : MacroM Unit := do
+/-- Report duplicate labels at the second declaration in a schema, shape or selection.
+The declaration supplies the noun used in diagnostics. -/
+def Schema.checkFieldNames (names : Array (TSyntax `ident)) (kind := "field") : MacroM Unit := do
   let mut seen : List String := []
   for name in names do
     let key := Schema.label name
-    if seen.contains key then Macro.throwErrorAt name s!"duplicate field '{key}'"
+    if seen.contains key then Macro.throwErrorAt name s!"duplicate {kind} '{key}'"
     seen := key :: seen
 
 namespace Schema
