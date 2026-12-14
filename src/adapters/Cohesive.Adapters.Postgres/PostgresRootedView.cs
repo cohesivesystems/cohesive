@@ -72,6 +72,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     readonly string store;
     readonly string table;
     readonly string key;
+    readonly string keyColumn;
     readonly int pageSize;
     readonly int maxReplayRounds;
     readonly RootedPageLimits limits;
@@ -103,6 +104,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         store = Quote(storageSchema ?? schema);
         table = Quote(schema) + "." + Quote(rootTable);
         key = Quote(rootKey);
+        keyColumn = rootKey;
         routes = CompileRoutes(relation.Plan.InputContract.Traversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
             limits, schema, storageSchema, maxReplayRounds);
@@ -264,7 +266,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     async Task<long> Build(CancellationToken ct)
     {
         var (generation, cursor) = await BeginBuild(ct);
-        var count = await Refresh(generation, cursor, null, [], WriteMode.Scan, ct);
+        var count = await Scan(generation, cursor, WriteMode.Scan, ct);
         for (var round = 0; round < maxReplayRounds; round++)
         {
             await ReplayRound(generation, WriteMode.Replay, ct);
@@ -448,7 +450,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             count = keys.Length;
         }
         else
-            count = await Refresh(generation, "", edge.Input.Id.Value, keys, WriteMode.Atomic, ct);
+            count = await Refresh(generation, edge.Input.Id.Value, keys, WriteMode.Atomic, ct);
         return count;
     }
 
@@ -469,7 +471,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         {
             if (mode == WriteMode.Atomic)
                 throw new RootedViewLegacyWriterException(view, generation);
-            await Refresh(generation, "", null, [], WriteMode.Replay, ct);
+            await Scan(generation, "", WriteMode.Replay, ct);
             await using var clear = Command($"delete {unmatched}", generation, through, known);
             await clear.ExecuteNonQueryAsync(ct);
         }
@@ -498,7 +500,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         else
         {
             var edge = routes[route];
-            await Refresh(generation, "", edge.Input.Id.Value, [lookup], mode, ct);
+            await Refresh(generation, edge.Input.Id.Value, [lookup], mode, ct);
         }
         // A concurrent update to the same key gets a fresh receipt. Leave it for another pass.
         await using var ack = Command($"delete from {store}.cohesive_root_pending where scope=$1 and receipt=$2", generation, receipt);
@@ -523,12 +525,54 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         };
     }
 
-    async Task<long> Refresh(Guid generation, string cursor, string? input, string[] keys, WriteMode mode, CancellationToken ct)
+    async Task<long> Scan(Guid generation, string cursor, WriteMode mode, CancellationToken ct)
     {
         long count = 0;
         while (true)
         {
-            var ids = await Next(generation, input, keys, cursor, ct);
+            // Read the cursor and root from the same row. Preserve the original column
+            // order for callers mapping by ordinal and close the reader before lookups.
+            List<string> ids = [];
+            List<TRoot> roots = [];
+            await using (var page = Command($"""
+                select * from {table} where {key} collate "C" > $1 order by {key} collate "C" limit $2
+                """, cursor, pageSize))
+            await using (var reader = await page.ExecuteReaderAsync(ct))
+            {
+                var ordinal = reader.GetOrdinal(keyColumn);
+                while (await reader.ReadAsync(ct))
+                {
+                    ids.Add(reader.GetString(ordinal));
+                    roots.Add(read(reader));
+                }
+            }
+            if (ids.Count == 0)
+                return count;
+            await ReplacePage(generation, ids, roots, mode, ct);
+            cursor = ids[^1];
+            count += ids.Count;
+        }
+    }
+
+    async Task<long> Refresh(Guid generation, string input, string[] keys, WriteMode mode, CancellationToken ct)
+    {
+        long count = 0;
+        var cursor = "";
+        while (true)
+        {
+            List<string> ids = [];
+            await using (var page = Command($"""
+                select distinct d.root from unnest($4::text[]) k(lookup)
+                cross join lateral (
+                    select root from {store}.cohesive_root_dependencies
+                    where scope=$1 and input_id=$5 and lookup=k.lookup and root > $2 order by root limit $3
+                ) d order by d.root limit $3
+                """, generation, cursor, pageSize, keys, input))
+            await using (var reader = await page.ExecuteReaderAsync(ct))
+            {
+                while (await reader.ReadAsync(ct))
+                    ids.Add(reader.GetString(0));
+            }
             if (ids.Count == 0)
                 return count;
             await Replace(generation, ids, mode, ct);
@@ -537,39 +581,23 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         }
     }
 
-    async Task<List<string>> Next(Guid generation, string? input, string[] keys, string cursor, CancellationToken ct)
-    {
-        await using var page = input is null
-            ? Command($"""
-                select {key} collate "C" from {table} where {key} collate "C" > $1 order by 1 limit $2
-                """, cursor, pageSize)
-            : Command($"""
-                select distinct d.root from unnest($4::text[]) k(lookup)
-                cross join lateral (
-                    select root from {store}.cohesive_root_dependencies
-                    where scope=$1 and input_id=$5 and lookup=k.lookup and root > $2 order by root limit $3
-                ) d order by d.root limit $3
-                """, generation, cursor, pageSize, keys, input);
-        List<string> result = [];
-        await using var reader = await page.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-            result.Add(reader.GetString(0));
-        return result;
-    }
-
     async Task Replace(Guid generation, List<string> ids, WriteMode mode, CancellationToken ct)
     {
         var roots = new List<TRoot>();
-        var requested = ids.ToHashSet(StringComparer.Ordinal);
         await using (var query = Command($"select * from {table} where {key} = any($1) limit $2", ids.ToArray(), (long)ids.Count + 1))
         await using (var reader = await query.ExecuteReaderAsync(ct))
         {
             while (await reader.ReadAsync(ct))
                 roots.Add(read(reader));
         }
+        await ReplacePage(generation, ids, roots, mode, ct);
+    }
+
+    async Task ReplacePage(Guid generation, List<string> ids, List<TRoot> roots, WriteMode mode, CancellationToken ct)
+    {
         var page = await relation.ReadPageAsync(roots, sources, limits, ct);
         var present = page.RootIds.ToHashSet(StringComparer.Ordinal);
-        if (!present.IsSubsetOf(requested))
+        if (!present.IsSubsetOf(ids.ToHashSet(StringComparer.Ordinal)))
             throw new InvalidOperationException("Root reader returned unrelated identities.");
         var bodies = page.Rows.ToDictionary(documentId);
         if (bodies.Keys.Any(id => !present.Contains(id)))

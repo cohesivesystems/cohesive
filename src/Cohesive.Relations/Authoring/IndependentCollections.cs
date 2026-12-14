@@ -109,7 +109,7 @@ public sealed partial class RootedRelation<TResult>
             {
                 if (!Project(parent, root, out var row) || !row.TryGetField(assembly.Identity, out var id)
                     || id.String != root.Id) return null;
-                var fields = NestedQueryResultAssembler.Project(row, assembly.Fields);
+                var fields = NestedQueryResultAssembler.Project(row, assembly.Fields, assembly.Collections.Length);
                 var items = new SortedDictionary<string, ObservationValue>[children.Length];
                 for (var i = 0; i < children.Length; i++)
                 {
@@ -144,7 +144,7 @@ public sealed partial class RootedRelation<TResult>
                         || !slot.Contract.IsSatisfiedByConstant(value)) return false;
                     values.Add(slot.Name, value);
                 }
-                row = ObservationValue.FromObject(values);
+                row = ObservationValue.FromOwnedObject(values);
                 return true;
             }
         }

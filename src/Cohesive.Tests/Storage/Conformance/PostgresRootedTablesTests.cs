@@ -131,9 +131,16 @@ public sealed partial class PostgresRepositoryConformanceTests
             Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData
         };
         ActivitySource.AddActivityListener(listener);
+        List<string> rootReads = [];
         var batchedReads = false;
         var builder = new NpgsqlDataSourceBuilder(Environment.GetEnvironmentVariable(ConnectionVariable));
-        builder.ConfigureTracing(t => t.ConfigureBatchEnrichmentCallback((_, batch) =>
+        builder.ConnectionStringBuilder.Pooling = false;
+        builder.ConnectionStringBuilder.Enlist = false;
+        builder.ConfigureTracing(t => t.ConfigureCommandEnrichmentCallback((_, command) =>
+        {
+            if (command.CommandText.Contains($"from \"{schema}\".\"pairs\"", StringComparison.Ordinal))
+                rootReads.Add(command.CommandText);
+        }).ConfigureBatchEnrichmentCallback((_, batch) =>
         {
             if (batch.BatchCommands.Cast<NpgsqlBatchCommand>().Count(c => c.CommandText.StartsWith("select ", StringComparison.Ordinal)) > 1)
                 batchedReads = true;
@@ -155,18 +162,18 @@ public sealed partial class PostgresRepositoryConformanceTests
             .Table<LeftRow>("lefts", r => r.Id)
             .Table<RightRow>("rights", r => r.Id)
             .Table<ChildRow>("children", r => r.ParentId)
-            .Open("pairs", plan, d => d.Id);
+            .Open("pairs", plan, d => d.Id, data);
         await Execute($"create schema {schema}");
         try
         {
             // No left keys on page one. Page two has a missing right row before the
             // overflowing final result. Neither case may shift later result sets.
             await Execute($"""
-                create table {schema}.pairs(id text collate "C" primary key, left_id text, right_id text);
+                create table {schema}.pairs(left_id text, id text collate "C" primary key, right_id text);
                 create table {schema}.lefts(id text primary key, name text);
                 create table {schema}.rights(id text primary key, name text);
                 create table {schema}.children(id text primary key, parent_id text, rank int);
-                insert into {schema}.pairs values ('a',null,'x'),('b','x','missing');
+                insert into {schema}.pairs(id,left_id,right_id) values ('a',null,'x'),('b','x','missing');
                 insert into {schema}.lefts values ('x','Left');
                 insert into {schema}.rights values ('x','Right');
                 insert into {schema}.children values ('1','b',1),('2','b',2);
@@ -176,6 +183,11 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.Contains("source row limit", overflow.Message);
             await Execute($"delete from {schema}.children where id='2'");
             Assert.Equal(1, await view.BackfillAsync());
+            // The cursor comes from the second physical column. Scans must not
+            // reread their own page by key, including after a failed page.
+            Assert.NotEmpty(rootReads);
+            Assert.All(rootReads, query => Assert.Contains("order by", query));
+            rootReads.Clear();
             var a = await view.GetAsync("a");
             Assert.Null(a!.LeftName);
             Assert.Equal("Right", a.RightName);
@@ -197,6 +209,7 @@ public sealed partial class PostgresRepositoryConformanceTests
                 """);
             Assert.Equal(1, await view.ApplyAsync(new LeftRow("x", "Left"), new LeftRow("x", "New")));
             Assert.True(batchedReads);
+            Assert.Contains(rootReads, query => query.Contains("any($1)", StringComparison.Ordinal));
             Assert.Equal("New", (await view.GetAsync("b"))!.LeftName);
             Assert.Equal(0L, await new NpgsqlCommand($"select count(*) from {schema}.changes", sql).ExecuteScalarAsync());
 
