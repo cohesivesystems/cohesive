@@ -1,25 +1,234 @@
-# Cohesive semantics in Lean
+# Cohesive Lean SDK
 
-Run `lake build` here with Lean 4.36.0. The default target checks all proofs and
-examples using only the bundled standard library. Open `Cohesive/Examples.lean`
-for an end-to-end example. To inspect the result interactively, try
+Start with the [runnable examples](Examples/README.md) and the
+[implementation roadmap](ROADMAP.md).
+
+From this directory with Lean 4.36.0, use `lake build Cohesive` for the SDK,
+`lake build Examples` for the examples and proofs, or `lake build` for both
+and the C# bridge executable. The SDK uses the bundled standard library.
+Export and solver tests also need Z3 on PATH.
+
+| Import | What it includes |
+| --- | --- |
+| `Cohesive` | Complete reusable Lean library, including relations and processes |
+| `Cohesive.Portable` | Smaller authoring surface for applications supported by Rust |
+| `Examples` | Worked proofs and fixtures for interactive exploration |
+| `Cohesive.Bridge.Import` | Separate importer for the C# activation pilot |
+
+The SDK does not import examples or the bridge. Direct imports now follow
+the source folders, for example `Cohesive.Model.Core` and
+`Cohesive.Transitions.Transition`. Existing declaration namespaces are unchanged.
+
+Try the [dispatch proofs](Examples/Proofs/Dispatch.lean) interactively.
 
 ```lean
 import Cohesive
+import Examples
 open Cohesive.Examples
 #eval (launch.run (0, ()) snapshot (scheduled 0)).emissions
 #check Cohesive.Query.compatible
 #print axioms incompatible_winners
 ```
 
-See the [architecture and roadmap](ROADMAP.md) for the integration strategy.
-The C# authoring pipeline and derived canonical IR remain authoritative. Most
-examples are manually transcribed compiler tests. The Driver bridge below
-imports a real, restricted canonical payload.
+## Entity schemas and references
+
+[Fulfillment](Examples/Fulfillment.lean) declares the three entities used
+by the [Aspire-first model](../eng/examples/aspire-first/Orders.Model/FulfillmentDomain.cs).
+Each declaration has a stable ID, an exact revision and two typed selectors.
+
+```lean
+import Cohesive.Portable
+open Cohesive Cohesive.Portable
+open scoped Cohesive.Entity Cohesive.ExpressionSyntax
+
+def InventoryItem := entitySchema "example/inventory" 4 {
+  sku : text, partition : text, available : integer
+} identifiedBy sku partitionedBy partition
+
+def Reservation := entitySchema "example/reservation" 4 {
+  id : text, partition : text, orderId : text, sku : text, quantity : integer, released : flag
+} identifiedBy id partitionedBy partition
+
+def reservationItem := Reservation.references (path% sku) InventoryItem
+
+def inventoryKey (row : Record Reservation.schema.shape) : EntityKey InventoryItem :=
+  reservationItem.key row
+```
+
+The [syntax](Cohesive/Syntax/Entity.lean) uses the existing schema and path
+elaborators. [Entity](Cohesive/Model/Entity.lean) requires distinct, direct
+text fields. The target declaration supplies the identity selector. The
+source row supplies the partition. `Reference.same_partition` proves that a
+matching target has that partition. A reference denotes a typed key and
+makes no claim about whether the row exists.
+
+Bind an operation using `entity := .declared Reservation [reservationOrder, reservationItem]`.
+Its seeds are rows. The exporter derives each ID and collects the root and
+its direct targets in canonical ID order. Both export and runtime admission
+reject key writes, including writes in branches. The portable target currently
+supports one root per artifact and no refinements on reference targets.
+Run `lake build Examples.Fulfillment` followed by
+`lake env lean Tests/Entities.lean` for the positive and negative type checks.
+
+## Typed events and closed outcomes
+
+[Fulfillment](Examples/Fulfillment.lean) uses a command shape, one record
+shape for ordered emissions and a closed result enum. Each occurrence of
+`.marked` or `.alreadyMarked` resolves against the declared result. The same
+`ReleaseReason` enum types the input and the emitted reason.
+
+```lean
+def markReleased : Application Reservation.schema MarkReleased
+    (object ReservationReleased) (enumeration ReleaseResult) where
+  entity := .declared Reservation [reservationOrder, reservationItem]
+  operation := "MarkReleased"
+  source := location%
+  action := transition {
+    require entity.released == false else .alreadyMarked;
+    set released := true;
+    emit { partition := entity.partition, reservationId := entity.id,
+           orderId := entity.orderId, sku := entity.sku, quantity := entity.quantity,
+           reason := cmd.reason };
+    return .marked
+  }
+  invariant := transitionExpr% 1 <= entity.quantity
+  post := ⟨"/partitions/{partition}/reservations/{id}/mark-released",
+    respond { marked => 200, alreadyMarked => 409 }⟩
+  repository := .atomicEntity
+  seeds := [sample "west", sample "east"]
+```
+
+Write event fields and response cases in declaration order. Lean checks names,
+types and completeness, even for enum members the current body never returns.
+The portable target accepts flat scalar event fields and literal enum returns
+and rejections. The two-argument `Application` keeps legacy text outputs.
+JSON decisions use enum wire tokens. Run
+`lake env lean --run Examples/Fulfillment.lean fixtures` to inspect them.
+
+## Checked inventory arithmetic
+
+[Inventory](Examples/Inventory.lean) and Fulfillment share the
+[InventoryItem declaration](Examples/Shared/InventoryItem.lean). Quantities
+use the Aspire-first signed 32-bit input domain. The invariant bounds stock
+between zero and `Int32.maxValue`. Nonpositive quantities take the first
+rejection. A reserve needs enough stock, and a release needs enough remaining
+capacity. Both commands use the same snapshot and emit one change on success.
+
+Run `lake build Examples.Proofs.Inventory` to check the
+[proofs](Examples/Proofs/Inventory.lean). They establish the exact successful
+decisions and preservation of both bounds. Compensation restores the entire
+original row when one valid reserve is immediately followed by a single
+release of the same quantity on the same row. This theorem makes no claim
+about delivery, retries or intervening operations.
+
+Lean and Z3 evaluate expressions over mathematical integers. For portable
+transitions the [arithmetic checks](Cohesive/Portable/Arithmetic.lean) constrain
+the input variables to signed 64-bit values and require each evaluated sum
+and difference to fit. Guards, Boolean short-circuiting and branch selection
+determine which computations run. Even an overwritten write or an emission
+must fit. Export requires both arithmetic safety and preservation of the
+declared invariant. Arithmetic in input predicates and state invariants is
+currently unsupported by the portable target.
+
+To see a failure, remove the guard ending in `.insufficientStock;` in a copy
+of the example after building its imports. Run `lake env lean --run Copy.lean` on the copy. A request to reserve one from zero produces a negative candidate.
+The exporter replays the solver assignment through Lean and refuses to publish.
+
+## Named schemas and command validation
+
+[Stock.lean](Examples/Stock.lean) declares a quantity once, then uses it on entity
+and command fields. The numeric wire representation remains unchanged.
+
+```lean
+import Cohesive.Portable
+open Cohesive Cohesive.Portable
+open scoped Cohesive.Schema
+
+abbrev Quantity : Refinement where
+  id := "stock/quantity"
+  revision := 1
+  code := "quantity.range"
+  message := "Use a quantity from 1 to 10000."
+  bounds := .range 1 10000
+
+def Stock := schema { low : Quantity, high : Quantity, locked : flag }
+def SetLimits := schema { low : Quantity, high : Quantity }
+```
+
+Use `abbrev` so Lean can resolve the underlying scalar type for literals.
+Use `.length lo hi` for text. Both intervals include their endpoints.
+The revision is a positive integer. Change it when changing a definition.
+The exporter rejects conflicting definitions for an ID within one artifact.
+
+A `Schema` pairs an ordered shape with typed paths to its refinements.
+Use `Record SetLimits.shape` for a raw record. A raw record can represent
+an invalid input for diagnosis or testing. Pass the full schema to
+`Application` and `InputContract` to retain its rules. A plain `shape`
+is accepted as a schema with no refinements. The current authoring surface
+supports named constraints on top-level scalar fields.
+
+`InputContract.effectiveRules` combines the schema checks with explicit
+rules such as the ordering predicate in the sample. Entity bounds also
+apply to seeds, bounded exploration and candidate states. Integer ranges
+enter the SMT invariant. For text, export checks each assignment separately.
+A literal must fit and a copied field must have a declared length interval
+contained in the destination interval. A write without that evidence blocks
+publication, even when an application-specific guard could justify it.
+
+A predicate has type `Expr .nil c flag`. Its diagnostic target is a path
+in the command. It can compare several inputs and cannot read stored state.
+Use transition guards for state-dependent decisions. `decodeCommand` applies
+explicit scalar defaults to wire input. `InputContract.validate` checks a
+typed record and returns either failed rules or a value carrying a proof of
+validity. The sample theorem `admitted_limits` uses this contract.
+
+[Validation.lean](Cohesive/Model/Validation.lean) proves that the predicate domain
+used for invariant checking includes every valid command. Ranges lower to
+ordinary comparisons. Export rejects unsatisfiable predicates. Bounds on
+UTF-16 length and collection count run in Lean and are omitted
+from the SMT query. Consequently the solver can consider more commands
+than the runtime accepts. A counterexample outside the bounds blocks
+export as unresolved. Predicate satisfiability alone cannot establish that
+the full contract has an inhabitant.
+
+Run `lake build Cohesive.Portable` and `lake env lean --run Examples/Stock.lean fixtures`
+for the 60 reference cases.
+
+## Closed enums
+
+[Orders.lean](Examples/Orders.lean) uses a versioned schema value in both state and
+command fields. The identifier on the left is the stable case ID, also used
+in Lean expressions. The string on the right is its exact JSON code. Omitting
+the string defaults it to the ID. Changing a case ID changes the model.
+
+```lean
+def OrderStatus := enum "orders/status" 1 {
+  draft => "Draft", submitted => "Submitted",
+  cancelling => "Cancelling", cancelled => "Cancelled"
+}
+
+def Order := shape { status : enumeration OrderStatus }
+def draft : Case OrderStatus := OrderStatus.member "draft"
+```
+
+Within an expression, `entity.status == .draft` uses the field's contract to
+resolve the literal. The elaborator rejects an unknown member or a comparison
+with another enum even when their JSON spellings coincide. Identity, positive
+revision, nonempty cases, unique IDs and unique codes are checked at declaration.
+The [schema](Cohesive/Model/Enum.lean) carries the corresponding proofs.
+
+`EnumSchema.member_id` and `EnumSchema.decode_wire` recover the original case
+through either name. The generic `decode_encode` proof includes enum fields
+inside nested objects and collections. Only Lean and SMT use a bounded position.
+Z3 gets one constraint per enum variable. The checker decodes a satisfying
+assignment back to typed cases and replays the decision. Run
+`lake build Cohesive.Portable` then `lake env lean --run Tests/Enums.lean`
+with Z3 on PATH to exercise bounded search, invalid declarations and replay.
+The order example also proves the complete submission decision by case analysis.
 
 ## Author a transition in Lean
 
-[Transition syntax](Cohesive/TransitionSyntax.lean) uses the expected
+[Transition syntax](Cohesive/Syntax/Transition.lean) uses the expected
 `Transition entityShape commandShape eventContract resultContract` type to
 resolve field names. The syntax is scoped so importing Cohesive leaves ordinary
 Lean identifiers available.
@@ -54,25 +263,26 @@ with semicolons. Reads always use the original bindings, even after a write.
 Write paths are relative to the entity, as in
 `set address.city := cmd.destination.city;`.
 
-Expressions support Booleans, integers, strings, parentheses, `+`, `==`,
-`<=` and `&&`. Use `expr(predicate)` to splice an existing typed `Expr`.
+Expressions support Booleans, integers, strings, parentheses, `+`, `-`, `==`,
+`<=`, `&&` and `||`. Use `expr(predicate)` to splice an existing typed `Expr`.
 Named paths require concrete shapes with unambiguous field names at elaboration
 time. For abstract shapes, pass typed paths to the constructors directly.
 
 The macro builds ordinary `Transition`, `Body`, `Expr` and `Path` terms.
-[StartRun](Cohesive/Examples.lean) and [moveCity](Cohesive/NestedExamples.lean)
+[StartRun](Examples/Proofs/Dispatch.lean) and [moveCity](Examples/Proofs/Nested.lean)
 exercise the same interpreter and proofs as the constructor form.
-[TestSMT](TestSMT.lean) checks symbolic execution of a branching example.
+[TestSMT](Tests/SMT.lean) checks symbolic execution of a branching example.
 
 ## Author relations and processes
 
-The [relation](Cohesive/RelationSyntax.lean) and [process](Cohesive/ProcessSyntax.lean)
-macros share the [expression grammar](Cohesive/ExpressionSyntax.lean) with
+The [relation](Cohesive/Syntax/Relation.lean) and [process](Cohesive/Syntax/Process.lean)
+macros share the [expression grammar](Cohesive/Syntax/Expression.lean) with
 transitions. This example uses the existing Run and Start shapes and joins
 two queries over the same immutable snapshot.
 
 ```lean
 import Cohesive
+import Examples
 open Cohesive
 open Cohesive.Examples (Run Start startRun scheduled running)
 open scoped Cohesive.RelationSyntax Cohesive.ProcessSyntax
@@ -123,8 +333,8 @@ positive `Query` constructors, with no change to their execution semantics.
 
 ## DTO mappings and enrichments
 
-A [mapping](Cohesive/Mapping.lean) is a typed projection with only a source
-binding. An [enrichment](Cohesive/Enrichment.lean) adds a second typed snapshot
+A [mapping](Cohesive/Relations/Mapping.lean) is a typed projection with only a source
+binding. An [enrichment](Cohesive/Relations/Enrichment.lean) adds a second typed snapshot
 and checks how many rows match each source occurrence. This example looks up
 a carrier, constructs a nested DTO, then flattens it into a label.
 
@@ -190,7 +400,7 @@ These guarantees concern lists. Distinct inputs may produce equal DTOs.
 Datalog deduplication can therefore reduce set cardinality. Enrichment stays
 outside positive recursive queries because adding a lookup row can replace
 a fallback or make an existing match ambiguous.
-See [examples and negative tests](Cohesive/MappingExamples.lean).
+See [examples and negative tests](Examples/Proofs/Mapping.lean).
 
 ## Collection-valued enrichments
 
@@ -224,7 +434,7 @@ example : schedules.applyAll runs [(7, ()), (9, ())] =
   [(7, [("Z", ()), ("A", ()), ("Z", ())], ()), (9, [], ())] := rfl
 ```
 
-The single-relation [enrichment IR](Cohesive/Enrichment.lean) requires a proof that the
+The single-relation [enrichment IR](Cohesive/Relations/Enrichment.lean) requires a proof that the
 destination field exposes the projected list unchanged. The macro supplies
 that proof for one top-level `collect` field per enrichment. Other output
 fields can include nested objects and existing collections.
@@ -246,7 +456,7 @@ during replay. The activation/v1 importer remains limited to flat scalars.
 
 ## Mixed lookups from multiple relations
 
-A [MultiEnrichment](Cohesive/MultiEnrichment.lean) binds a source row and a
+A [MultiEnrichment](Cohesive/Relations/MultiEnrichment.lean) binds a source row and a
 catalog of ordered snapshots. Each top-level lookup names one relation.
 This example requires a company, supplies a fallback zone for a missing
 permit, and collects every matching trip.
@@ -317,7 +527,7 @@ No partial batch is returned. Single-relation APIs are unchanged.
   `batch_independent` compare the actual fields of two successful results,
   including nested paths.
 
-The [fleet examples](Cohesive/MappingExamples.lean) include a proof of totality
+The [fleet examples](Examples/Proofs/Mapping.lean) include a proof of totality
 for collection-only profiles, negative binding tests and failure precedence.
 The reference interpreter scans each lookup snapshot per source. Snapshot acquisition, ordering
 and cross-relation consistency remain the caller's responsibility.
@@ -325,11 +535,12 @@ and cross-relation consistency remain the caller's responsibility.
 ## Indexed and batched enrichment execution
 
 Prepare a plan once per immutable snapshot and reuse it for individual rows
-or multiple batches. The [fleet example](Cohesive/MappingExamples.lean) has
+or multiple batches. The [fleet example](Examples/Proofs/Mapping.lean) has
 a required carrier, an optional permit and a collection of trips.
 
 ```lean
 import Cohesive
+import Examples
 open Cohesive Cohesive.Examples.Fleet
 
 def catalog : Record Directory :=
@@ -350,7 +561,7 @@ counts from the start of the whole input. A failure discards partial output.
 Use `runBatched` for checked single and multi-relation enrichments and
 `mapBatched` for total collection enrichments. A batch size must be positive.
 
-[Preparation](Cohesive/Indexed.lean) recognizes equality between a source
+[Preparation](Cohesive/Relations/Indexed.lean) recognizes equality between a source
 path and a lookup path in either order, including nested paths. Each eligible
 lookup builds a hash index over Boolean, integer or text keys. Buckets retain
 all occurrences in snapshot order. The executor projects each match against
@@ -358,7 +569,7 @@ the current source even when several sources share a key. Other predicates
 use the reference scan. The `access` list reports these choices in lookup
 declaration order, omitting source-only fields.
 
-[Batch execution](Cohesive/Batched.lean) splits the source into consecutive
+[Batch execution](Cohesive/Relations/Batched.lean) splits the source into consecutive
 chunks. It keeps the indexes and accumulated output in memory. The batch size
 bounds the number of source rows processed together.
 Each indexed lookup owns its buckets, including when two fields use the same
@@ -394,7 +605,7 @@ Lean's task scheduler chooses the physical threads. Use ordinary `prepare`
 for batch parallelism alone, or `runBatched` on a parallel plan for field
 parallelism alone. For total collection plans use `mapParallel`.
 
-[Parallel execution](Cohesive/Parallel.lean) joins by input position.
+[Parallel execution](Cohesive/Relations/Parallel.lean) joins by input position.
 Success keeps every source and nested match in order, including duplicates.
 Failure returns only the earliest zero-based row, then the first failing
 field in declaration order and its reason. Later branches may finish
@@ -409,7 +620,7 @@ snapshot and make no guarantees about scheduling, runtime faults or external I/O
 
 ## Recursive Datalog
 
-A [Datalog program](Cohesive/Datalog.lean) derives one typed relation from an
+A [Datalog program](Cohesive/Relations/Datalog.lean) derives one typed relation from an
 immutable snapshot. A seed contributes a closed query. Each rule uses the
 same projection and join syntax as a relation. In a rule, `.scan` reads input
 rows and `.facts` reads the previous round's derived rows. This program
@@ -462,11 +673,14 @@ excludes mutual recursion across distinct predicates and relational negation.
 | `Datalog.terminates` | A finite model containing all rule consequences guarantees a sufficient round budget exists. |
 | `Datalog.monotone`, `Datalog.compatible` | Input extensions preserve derived membership and give compatible set observations. |
 
-[Reachability proofs and tests](Cohesive/DatalogExamples.lean) establish
+[Reachability proofs and tests](Examples/Proofs/Datalog.lean) establish
 equivalence with graph walks and termination for arbitrary finite edge lists.
 They also exercise recursive self-joins, cycles, duplicates and budget exhaustion.
 
 ## Run the C# → Lean → C# pilot
+
+This separate pilot starts with C# builders and their derived canonical IR.
+It does not participate in the Lean-to-Rust application build.
 
 From this directory with .NET 10 and the pinned Lean toolchain, run
 
@@ -483,7 +697,7 @@ states to the local Lean executable through standard input. The response echoes
 the reference and policy for correlation. Lean trusts the host for their affinity
 and does not recompute the fingerprint or validate an untrusted wire envelope.
 
-[Import.lean](Cohesive/Import.lean) resolves the type table into a shape and
+[Import.lean](Cohesive/Bridge/Import.lean) resolves the type table into a shape and
 typed direct paths. The activation/v1 profile accepts required single Bool and
 Int32 fields, an unused Boolean command, Boolean results, ordered guards on a
 flag or integer equality with zero, constant Boolean rejections, and one Boolean
@@ -492,8 +706,8 @@ nested paths, arithmetic, command reads and other effects are outside this
 profile. The host supplies typed samples. Lean interprets Int32 as Int for
 equality with zero only. No bounded arithmetic is performed.
 
-[Wp.lean](Cohesive/Wp.lean) proves an exact predicate transformer for all
-current Body constructors. The narrower activation policy requires the count
+[Wp.lean](Cohesive/Transitions/Wp.lean) proves an exact predicate transformer for all
+current Body constructors. The [activation policy](Cohesive/Bridge/Activation.lean) requires the count
 to be zero whenever the designated flag is true after execution. Setting the
 flag to true derives `countEqualsZero`. Clearing it derives `true`.
 `Imported.applied_iff` proves necessity and sufficiency on admitted states
@@ -515,7 +729,7 @@ the C# interpreter correct nor establishes what a storage provider committed.
 
 ## Symbolic weakest preconditions and SMT
 
-[Symbolic.lean](Cohesive/Symbolic.lean) generates an ordinary typed expression
+[Symbolic.lean](Cohesive/Transitions/Symbolic.lean) generates an ordinary typed expression
 for any Lean transition body and Boolean postcondition over entity and command.
 Ordered writes build a candidate record. Branches and assignment expressions
 read the original bindings. Only the postcondition reads the final candidate.
@@ -532,8 +746,8 @@ unreachable from a particular initial state.
 With an optional `z3` executable on PATH (tested with 4.13.4), run
 
 ```sh
-lake env lean --run TestSMT.lean
-bash TestBridge.sh
+lake env lean --run Tests/SMT.lean
+bash Tests/Bridge.sh
 dotnet Bridge/bin/Debug/net10.0/Bridge.dll --smt
 ```
 
@@ -541,6 +755,7 @@ For example, increasing a nonpositive attempt can cross a chosen cap.
 
 ```lean
 import Cohesive
+import Examples
 open Cohesive Cohesive.Examples
 
 def capped : Expr Run Start flag := .le (.left attempt) (.lit (-1))
@@ -553,7 +768,7 @@ def capped : Expr Run Start flag := .le (.left attempt) (.lit (-1))
   | .unknown => IO.println "inconclusive"
 ```
 
-[SMT.lean](Cohesive/SMT.lean) flattens nested records into positional
+[SMT.lean](Cohesive/Verification/SMT.lean) flattens nested records into positional
 variables and emits quantifier-free linear integer arithmetic and Booleans.
 Integers are mathematical. Text has equality only, so distinct literals get
 distinct integer IDs and other model IDs decode to fresh strings. Each solver
@@ -572,15 +787,15 @@ Importing such bodies would require explicit overflow semantics.
 The C# offline runner projects the full candidate for sample comparisons and
 witness replay. The unused command is fixed to true. The build copies the Lean
 executable beside the bridge, so rebuild the bridge after changing Lean.
-`TestBridge.sh` checks both modes outside the repository, solver launch counts,
+`Tests/Bridge.sh` checks both modes outside the repository, solver launch counts,
 missing or failed Z3, malformed replies and inconclusive results.
 `Imported.specialization` proves the compact host condition agrees with the
 general symbolic WP. The activation/v1 import restrictions still apply.
 
 ## Hierarchical records
 
-[Shape syntax](Cohesive/ShapeSyntax.lean) expands to ordinary schema values.
-[The nested examples](Cohesive/NestedExamples.lean) exercise path composition,
+[Shape syntax](Cohesive/Syntax/Shape.lean) expands to ordinary schema values.
+[The nested examples](Examples/Proofs/Nested.lean) exercise path composition,
 relation projection, nested command reads, leaf writes and object emissions.
 
 ```lean
@@ -598,7 +813,7 @@ def person : Record Person := (7, ("Seattle", "98101", ()), ())
 #check decode_encode
 ```
 
-[JSON codecs](Cohesive/Json.lean) encode and decode records given a schema.
+[JSON codecs](Cohesive/Model/Json.lean) encode and decode records given a schema.
 All fields are required. Unknown properties are ignored, and a missing field,
 wrong scalar type or non-object at an object boundary returns an error.
 Errors include the nested field names. The macro checks local duplicates.
@@ -615,35 +830,36 @@ Text round trips are exercised by executable examples.
 
 ## Reading the model
 
-* [Core](Cohesive/Core.lean) represents a row by a nested product. A field
+* [Core](Cohesive/Model/Core.lean) represents a row by a nested product. A field
   is a positional path into one exact schema. Contract and membership errors
   are type errors. A future importer must resolve unique names and revisions
-  before constructing paths. Arithmetic uses mathematical integers. Relating
-  this to Int64 requires range checks or an explicit overflow semantics.
-* [Transition](Cohesive/Transition.lean) evaluates ordered guards, returning
+  before constructing paths. Arithmetic uses mathematical integers. The
+  [portable checks](Cohesive/Portable/Arithmetic.lean) establish the required
+  range for signed 64-bit transition execution.
+* [Transition](Cohesive/Transitions/Transition.lean) evaluates ordered guards, returning
   the first rejection. The admission theorem characterizes success. Each
   branch contains a complete body, so finite evaluation always produces a
   return. Set writes update a candidate while expressions read the original
   snapshot. Emit accumulates ordered payloads for one event contract.
   A successful decision describes candidate state and intents, without I/O.
-* [Relation](Cohesive/Relation.lean) evaluates scan, filter/project and inner
+* [Relation](Cohesive/Relations/Relation.lean) evaluates scan, filter/project and inner
   join over a single table, including self-joins. Execution retains duplicates
   and traversal order. The monotonicity theorem observes only membership under
   insertions. It does not cover replacement, anti-join or exact counts.
-* [Process](Cohesive/Process.lean) interprets a finite tree of existence tests,
+* [Process](Cohesive/Processes/Process.lean) interprets a finite tree of existence tests,
   transition invocations and returns. A nested invocation passes the process
   input through, dispatches on success or rejection, and carries state and
   ordered emissions forward. The result payload of the nested invocation is
   discarded. The model excludes suspension, parallel branches, recovery,
   external effects and storage failures.
-* [Projection](Cohesive/Projection.lean) gives an input-enabled automaton
+* [Projection](Cohesive/Processes/Projection.lean) gives an input-enabled automaton
   and a service interpretation. It buffers arrivals, chooses any occurrence
   and executes one whole process per reply. The immutable relation snapshot
   and initial entity are fixed for the service. Only correlated outcomes are
   observable. Operation IDs label occurrences and do not implement retry
   deduplication. This particular scheduling and serialization policy is an
   assumption of the example.
-* [Analysis](Cohesive/Analysis.lean) separates pairwise compatibility of
+* [Analysis](Cohesive/Verification/Analysis.lean) separates pairwise compatibility of
   observed rows from confluence of finite families of concrete endpoints.
   See [Complete CALM §6.5](https://arxiv.org/pdf/2602.09435v6).
   The model proves the ordered prefix criterion and that confluence implies

@@ -36,11 +36,16 @@ jobs:
       - name: Check Lean proofs and SMT replay
         run: |
           lake build
-          lake env lean --run TestSMT.lean
+          lake env lean --run Tests/SMT.lean
+          lake env lean --run Tests/Enums.lean
+          lake env lean Tests/Entities.lean
+          for entry in Examples/*.lean; do
+            lake env lean --run "$entry" > /dev/null
+          done
       - name: Verify C# bridge and solver protocol
         run: |
           dotnet build Bridge -m:1
-          bash TestBridge.sh
+          bash Tests/Bridge.sh
 
   build-test-pack:
     runs-on: ubuntu-latest

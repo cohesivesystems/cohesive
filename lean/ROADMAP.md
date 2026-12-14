@@ -1,11 +1,33 @@
-# Cohesive formal compiler roadmap
+# Cohesive implementation roadmap
 
-The typed authoring builders own source intent. Their versioned canonical IR is the
-semantic authority for a definition. Lean gives supported fragments an executable
-meaning. Keep proofs about that meaning distinct from claims about the importer,
-generated code, provider guarantees and live execution.
+[Issue #700](https://github.com/cohesivesystems/cohesive/issues/700) tracks the Lean
+authoring path and Rust runtime. [Orders](Examples/Orders.lean) and
+[Stock](Examples/Stock.lean) are small independent examples. [Fulfillment](Examples/Fulfillment.lean) adds partitioned identity and typed
+references, a typed release command, a record event and a closed result.
+[Inventory](Examples/Inventory.lean) executes reserve and release on the same stock row.
+The integration target is the [Aspire-first fulfillment scenario](../eng/examples/aspire-first/FULFILLMENT.md).
+The existing C# implementation provides observable behaviors for comparisons.
 
-## First vertical slice
+## Portable application boundary
+
+[Model](Cohesive/Model) defines contracts, paths, refinements and codecs.
+[Syntax](Cohesive/Syntax) resolves names into typed expressions.
+[Transitions](Cohesive/Transitions) interprets decisions and computes weakest
+preconditions. [Lowering](Cohesive/Portable/Lower.lean) selects a versioned
+wire representation and [export](Cohesive/Portable/Export.lean) checks
+the verification obligations.
+
+The next interpreter will prepare those artifacts in Rust, run an HTTP host
+and project the same decisions into browser clients. Compare each target
+against the deterministic fixtures in [Examples](Examples). Keep
+[relations](Cohesive/Relations) and [processes](Cohesive/Processes) in the
+Lean reference interpreter until their portable contracts are qualified.
+
+## Separate C# bridge pilot
+
+The [activation pilot](Cohesive/Bridge/Import.lean) starts from C# builder
+source and interprets its derived canonical IR in Lean. Its direction and
+verification scope are independent of the Rust export path.
 
 1. Compile Driver reactivation with the C# builder. Supply the validated definition
    payload, exact definition reference and a named policy to the Lean tool.
@@ -19,12 +41,12 @@ generated code, provider guarantees and live execution.
    the reference interpreter. This is a conformance check, not a production
    commit receipt or a proof that the wire decoder preserves all C# semantics.
 
-## Dependency order and exit criteria
+## Longer-term verification and compiler work
 
 | Stage | Work | Evidence required to advance |
 | --- | --- | --- |
 | Contracts | Exact shape graph references, optionality, collections, numeric ranges, binding scopes, source maps | Round trips, typed resolution and negative tests for unsupported documents |
-| Transition assurance | Extend symbolic state predicates to arithmetic failures, emission and outcome predicates, machine movement and broader C# imports | Extend the existing WP equivalence proof and C# witness replay. Validate SMT lowering and check unsat certificates |
+| Transition assurance | Extend checked arithmetic to input and state predicates, emission and outcome predicates, machine movement and broader C# imports | Extend the existing WP equivalence proof and C# witness replay. Validate SMT lowering and check unsat certificates |
 | Relations and logic | Catalog-indexed queries, bag and ordered observations, mutually recursive predicates, stratified negation | Prove query rewrites under declared multiplicity. Extend the positive least-model proof to predicate catalogs. Require completeness for negation |
 | Process execution | Tokens, scoped effects, waits, fork/join, cancellation and durable operations | Compare logical and crash/recovery traces under explicit atomicity, fencing and reconciliation assumptions. Prove progress separately |
 | Coordination | Compose automata, hide internal actions, choose declared information orders | Establish projection and confluence results for the supported processes. Retain counterexample histories and hidden commitments |
@@ -33,7 +55,6 @@ generated code, provider guarantees and live execution.
 | Evolution | Schema and continuation migration, compatibility, rollback and replanning | Check commuting diagrams or declared refinements. Compare migration, overlap and recovery costs against staying put |
 | Numerical workloads | Typed tensor graphs, inference, training and checkpoint policies | Verify dimensions, resource bounds and numerical assumptions. Separate formal error bounds from empirical quality |
 
-Use one application across stages. Extend the Driver example toward fleet dispatch
-with concurrent starts, qualification queries, durable requests and changing
-schemas. Add a solver or runtime dependency only when a concrete obligation
-needs it. Prefer an independently checked witness to expanding the trusted base.
+Keep the Driver example as a small regression for the bridge and live reload.
+Use fulfillment to test the interactions between the planned language areas.
+Prefer independently checked evidence when expanding the trusted base.
