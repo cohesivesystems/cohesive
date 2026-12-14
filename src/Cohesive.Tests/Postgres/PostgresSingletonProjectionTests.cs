@@ -72,6 +72,35 @@ public sealed class PostgresSingletonProjectionTests
         await Assert.ThrowsAsync<ObjectDisposedException>(() => session.ReadAsync("closed"));
     }
 
+    [Fact]
+    public async Task Queued_reads_bound_admission_and_recover_after_cancellation_and_failure()
+    {
+        var release = new TaskCompletionSource<PostgresWebJson?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new List<string>();
+        var session = new PostgresWebJsonSession<string>(new([new NpgsqlConnection()]), (_, input, _) =>
+        {
+            entered.Add(input);
+            return input == "first" ? release.Task : Task.FromResult<PostgresWebJson?>(null);
+        }, maxQueuedReads: 1);
+        var first = session.ReadAsync("first");
+        using var stop = new CancellationTokenSource();
+        var waiting = session.ReadAsync("cancelled", stop.Token);
+        Assert.False(waiting.IsCompleted);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.ReadAsync("excess"));
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        var successor = session.ReadAsync("next");
+        Assert.False(successor.IsCompleted);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.DisposeAsync().AsTask());
+        release.SetException(new InvalidDataException());
+        await Assert.ThrowsAsync<InvalidDataException>(() => first);
+        Assert.Null(await successor.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(["first", "next"], entered);
+        await session.DisposeAsync();
+        await session.DisposeAsync();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.ReadAsync("closed"));
+    }
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task Suspended_projection_reads_isolate_callers_after_failure_and_cancellation()
     {
@@ -186,6 +215,14 @@ public sealed class PostgresSingletonProjectionTests
                 Assert.Contains("\"quantity\":7", System.Text.Encoding.UTF8.GetString(pair[1]!.Value.Bytes.Span));
                 await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => parallel.ReadAsync("blank"));
                 Assert.NotNull(await parallel.ReadAsync("ok"));
+            }
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => isolated.OpenQueuedKeyedWebJsonSessionAsync(1, -1));
+            await using (var queued = await isolated.OpenQueuedKeyedWebJsonSessionAsync(1, 31, false, true, timeout.Token))
+            {
+                var reads = Enumerable.Range(0, 32).Select(i => queued.ReadAsync(i % 2 == 0 ? "ok" : "missing", timeout.Token));
+                var values = await Task.WhenAll(reads);
+                for (var i = 0; i < values.Length; i++)
+                    Assert.Equal(i % 2 == 0, values[i].HasValue);
             }
             var expected = new Detail("nullable", null, [new Line("valid", 5)]);
             foreach (var reader in new[] { ordinary, buffered, strict })

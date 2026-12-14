@@ -284,9 +284,27 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// acquisitions on a small pool. Acquisition can time out if other operations hold connections.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Invalid concurrency or larger than the pool.</exception>
     /// <exception cref="InvalidOperationException">An ambient transaction is present.</exception>
-    public async Task<PostgresWebJsonSession<TInput>> OpenParallelKeyedWebJsonSessionAsync(
-        int concurrency, bool omitRepeatedFields = true, bool inferPresence = false, CancellationToken cancellationToken = default)
+    public Task<PostgresWebJsonSession<TInput>> OpenParallelKeyedWebJsonSessionAsync(
+        int concurrency, bool omitRepeatedFields = true, bool inferPresence = false, CancellationToken cancellationToken = default) =>
+        OpenQueuedKeyedWebJsonSessionAsync(concurrency, 0, omitRepeatedFields, inferPresence, cancellationToken);
+
+    /// <summary>Limit concurrent database reads and let a bounded number of callers wait for a slot.</summary>
+    /// <param name="concurrency">Positive number of connections held until session disposal.</param>
+    /// <param name="maxQueuedReads">Maximum extra calls admitted. Zero retains immediate rejection.</param>
+    /// <param name="omitRepeatedFields">Send parent fields only on the first row.</param>
+    /// <param name="inferPresence">Allow inferred presence on an enforced schema.</param>
+    /// <param name="cancellationToken">Cancels connection acquisition, returning any partial lease.</param>
+    /// <returns>A session with independent statement snapshots taken after admission to a slot.</returns>
+    /// <remarks>Use within a single trust boundary. Session state persists until disposal. Waiting adds
+    /// latency and can reduce throughput. Pass each caller's deadline to ReadAsync to bound the wait.
+    /// A call above the combined limit fails immediately. Finish all calls before disposing.</remarks>
+    /// <exception cref="ArgumentOutOfRangeException">Invalid concurrency or negative queue bound.</exception>
+    /// <exception cref="InvalidOperationException">An ambient transaction is present.</exception>
+    public async Task<PostgresWebJsonSession<TInput>> OpenQueuedKeyedWebJsonSessionAsync(
+        int concurrency, int maxQueuedReads, bool omitRepeatedFields = true, bool inferPresence = false,
+        CancellationToken cancellationToken = default)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxQueuedReads);
         rows.ValidateReadConcurrency(concurrency);
         var (writer, singleton) = PrepareKeyed(omitRepeatedFields, inferPresence, InlineByDefault(omitRepeatedFields, inferPresence));
         var connections = new Stack<NpgsqlConnection>();
@@ -298,7 +316,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
                 connections.Push(connection);
             }
             return new(connections, (connection, input, token) =>
-                rows.ReadJsonAsync(this, writer, input, token, null, singleton, connection));
+                rows.ReadJsonAsync(this, writer, input, token, null, singleton, connection), maxQueuedReads);
         }
         catch
         {
