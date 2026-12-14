@@ -1,6 +1,7 @@
 using System.Globalization;
 using Cohesive.Adapters.Sql;
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using System.Transactions;
 using Cohesive.Model;
 using Cohesive.Relations.IR;
@@ -214,7 +215,10 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             artifact.ResultFields.Select(f => f.Field.Path.Segments[0].Segment!).ToArray(), presenceOrdinals, stream);
     }
 
-    internal async Task<TResult> ReadTypedAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
+    // The session consumes each operation once. Ordinary readers convert it to
+    // a reusable Task at the public boundary. Only suspended state is pooled.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<TResult> ReadTypedAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
         PostgresNestedProjection<TResult>? projection, TInput input, NpgsqlTransaction? transaction, CancellationToken token,
         NpgsqlCommand? session = null)
     {
@@ -287,7 +291,8 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             throw new InvalidOperationException("Use ReadRowsAsync to retain contributor-bearing query results.");
     }
 
-    async Task<PostgresNpgsqlCommandResult> ReadRawAsync(PostgresNpgsqlCommand command,
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    async ValueTask<PostgresNpgsqlCommandResult> ReadRawAsync(PostgresNpgsqlCommand command,
         PostgresNpgsqlCommandExecutor execute, CancellationToken cancellationToken, NpgsqlCommand? session = null)
     {
         if (session is not null && session.CommandText != command.Text)

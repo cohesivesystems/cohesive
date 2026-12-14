@@ -82,7 +82,8 @@ public sealed class PostgresArrayProjectionTests
             var store = bindings.Bind(db, "test");
             var reader = store.Query(query, 2, 21).RequireCompiledProjection();
             Entry[] expected = [new(3, "local", "π"), new(2, "local", "b")];
-            var first = await reader.ReadAsync(0);
+            var ordinary = reader.ReadAsync(0);
+            var first = await ordinary;
             Assert.Equal(expected, first);
             first[0] = first[1];
             Assert.Equal(expected, await reader.ReadAsync(0));
@@ -95,12 +96,18 @@ public sealed class PostgresArrayProjectionTests
             var session = await reader.OpenReadSessionAsync();
             await using (session)
             {
-                Assert.Equal(expected, await session.ReadAsync(0));
+                var retained = session.ReadAsync(0);
+                var page = await retained;
+                Assert.Equal(expected, page);
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.ReadAsync(2, new(true)));
                 using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
                     await Assert.ThrowsAsync<InvalidOperationException>(() => session.ReadAsync(2));
                 Assert.Empty(await session.ReadAsync(3));
                 Assert.Equal(expected[0], Assert.Single(await session.ReadAsync(2)));
+                // Reusing internal async state must not invalidate an earlier public task or page.
+                Assert.Same(first, await ordinary);
+                Assert.Same(page, await retained);
+                Assert.Equal(expected, page);
                 // Independent statements see a commit made outside the lease.
                 await using var change = db.CreateCommand($"UPDATE {schema}.entries SET id='x' WHERE number=3");
                 await change.ExecuteNonQueryAsync();

@@ -14,11 +14,11 @@ public sealed class PostgresQuerySession<TInput, TResult> : IAsyncDisposable
     readonly long admissionLimit;
     readonly SemaphoreSlim? slots;
     long admitted;
-    readonly Func<NpgsqlCommand, TInput, CancellationToken, Task<TResult>> read;
+    readonly Func<NpgsqlCommand, TInput, CancellationToken, ValueTask<TResult>> read;
     Task? disposal;
 
     internal PostgresQuerySession(Stack<NpgsqlCommand> commands,
-        Func<NpgsqlCommand, TInput, CancellationToken, Task<TResult>> read, int maxQueuedReads = 0)
+        Func<NpgsqlCommand, TInput, CancellationToken, ValueTask<TResult>> read, int maxQueuedReads = 0)
     {
         available = commands;
         admissionLimit = (long)commands.Count + maxQueuedReads;

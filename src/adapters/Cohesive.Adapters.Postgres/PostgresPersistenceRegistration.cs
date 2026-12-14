@@ -376,7 +376,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// <returns>The query's typed result, including its declared empty-result policy.</returns>
     /// <remarks>No compilation or retry occurs here. Provider, validation and result-projection failures propagate.</remarks>
     public Task<TResult> ReadAsync(TInput input, CancellationToken cancellationToken = default) =>
-        rows.ReadTypedAsync(this, projection, input, null, cancellationToken);
+        rows.ReadTypedAsync(this, projection, input, null, cancellationToken).AsTask();
 }
 
 /// <summary>A strict reader could not admit a complete result through its compiled projection.</summary>

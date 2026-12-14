@@ -15,7 +15,7 @@ public sealed class PostgresWebJsonSession<TInput> : IAsyncDisposable
 
     internal PostgresWebJsonSession(Stack<NpgsqlCommand> commands,
         Func<NpgsqlCommand, TInput, CancellationToken, Task<PostgresWebJson?>> read, int maxQueuedReads = 0) =>
-        session = new(commands, read, maxQueuedReads);
+        session = new(commands, (command, input, token) => new(read(command, input, token)), maxQueuedReads);
 
     /// <summary>Execute one bounded read. Failures and cancellation propagate without retries.</summary>
     /// <param name="input">Input for this invocation.</param>

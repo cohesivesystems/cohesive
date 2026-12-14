@@ -187,7 +187,9 @@ var next = await session.ReadAsync(nextCursor, token);
 ```
 
 Each call rebinds the parameters, checks the original row and byte limits and
-uses the same projection policy. A later call can observe a concurrent commit.
+uses the same projection policy. Internal operations can reuse suspended async
+state. Each public task remains safe to await again and each page owns its data.
+A later call can observe a concurrent commit.
 Use a transaction at the appropriate isolation level when a stable snapshot is
 required. Ambient transactions are rejected. Finish the active read before
 another call or disposal. Do not share a lease across users, since server

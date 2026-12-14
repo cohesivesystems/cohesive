@@ -80,6 +80,7 @@ internal static class PostgresNpgsqlExecution
         return await ExecuteCommandRowsAsync(command, sourceCommand, decode, cancellationToken).ConfigureAwait(false);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<PostgresNpgsqlCommandResult> ExecuteCommandAsync(NpgsqlCommand command,
         PostgresNpgsqlCommand sourceCommand, CancellationToken cancellationToken)
     {
@@ -134,6 +135,7 @@ internal static class PostgresNpgsqlExecution
                 destination[i].Value = parameters[i].Value;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     static async ValueTask<ImmutableArray<T>> ExecuteCommandRowsAsync<T>(
         NpgsqlCommand command, PostgresNpgsqlCommand sourceCommand,
         Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, CancellationToken, ValueTask<T>> decode,
