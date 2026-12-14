@@ -121,15 +121,19 @@ async fn drive() -> Result<(), String> {
         return Ok(());
     }
     if let [mode, entry, path] = args.as_slice()
-        && mode == "schedule"
+        && matches!(mode.as_str(), "schedule" | "query")
     {
         let artifact = Compiler::new(entry.clone())?.artifact()?;
-        cohesive_host::Schedule::load(artifact.as_bytes())?;
+        if mode == "query" {
+            cohesive_host::QueryPlan::load(artifact.as_bytes())?;
+        } else {
+            cohesive_host::Schedule::load(artifact.as_bytes())?;
+        }
         return publish(Path::new(path), &artifact);
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive types FILE or cohesive schedule ENTRY FILE"
+        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive types FILE or cohesive schedule|query ENTRY FILE"
     );
     let Some(mode) = args.first() else {
         return Err(usage);

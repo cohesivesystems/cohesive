@@ -56,7 +56,9 @@ jobs:
           sdk=$(mktemp -d)
           tar -xzf ../rust/target/cohesive-sdk.tar.gz -C "$sdk"
           cd "$sdk"
-          PATH="$sdk/bin:$PATH" python3 Tests/Runtime.py
+          export PATH="$sdk/bin:$PATH"
+          python3 Tests/Queries.py
+          python3 Tests/Runtime.py
       - uses: actions/setup-node@v4
         with:
           node-version: 24

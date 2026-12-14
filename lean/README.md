@@ -722,8 +722,8 @@ def key : EntityKey Order := ⟨"west", "o1"⟩
 
 The second result contains `some (0, ())`. Replace the inventory list with
 `[]` to see `none` while keeping the reservation. The [checks](Examples/Proofs/Availability.lean)
-also exercise releases, repeated keys and partition isolation. This nested-loop
-join runs in Lean only. Portable export, Rust execution and placement are pending.
+also exercise releases, repeated keys and partition isolation.
+Export `availability.plan` to run this nested-loop join on a supplied Rust snapshot.
 
 ## Group rows and correlate subqueries
 
@@ -840,8 +840,8 @@ right occurrence, or one result with `none` if there are no matches.
 `orderCoverage` collects the joined rows for each order. The
 [tests](Examples/Proofs/Demand.lean) also consume a joined plan in another
 group, distinguish empty orders from missing orders and verify JSON round trips.
-This is a Lean reference implementation. Portable lowering rejects optional
-records until the runtime can interpret them.
+The portable query interpreter preserves the optional projection. Transition
+and workflow input schemas still exclude optional records.
 
 ### Aggregate semantics
 
@@ -862,10 +862,40 @@ exact sum by the count and rounds toward negative infinity. Results are
 checked against signed 64-bit bounds before `having`, including for groups
 that would be discarded. Any failure rejects the entire result.
 
-These are Lean reference semantics. The evaluator materializes rows and can
-take quadratic time for grouping and distinct counts. Rust execution, database
-placement and HTTP bindings for these plans remain open. Run
-`lake build Examples.Proofs.Demand` for the [conformance cases](Examples/Proofs/Demand.lean).
+The Lean reference evaluator materializes rows and can take quadratic time
+for grouping and distinct counts. Run `lake build Examples.Proofs.Demand`
+for the [conformance cases](Examples/Proofs/Demand.lean).
+
+### Export a catalog query
+
+[Queries](Examples/Queries.lean) is a standalone entry point. It imports the
+same plan used by the Lean tests. Export the logical definition once and
+provide arguments, partition and rows separately when executing it.
+
+```lean
+import Cohesive.Portable.Query
+import Cohesive.Syntax.Workflow
+import Examples.Demand
+
+def main : IO Unit :=
+  Fulfillment.orderCoverage.exportQuery "fulfillment/order-coverage" 1 location%
+```
+
+[Query lowering](Cohesive/Portable/Query.lean) derives entity selectors,
+enum definitions, input and result shapes and the plan tree. The supplied
+ID and positive revision identify the query. The compiler driver hashes
+the exact compact model and checks it with the Rust loader before publishing.
+See [run a catalog query](../rust/README.md#run-a-catalog-query) for the
+complete request, response and supported numeric limits.
+
+Run `python3 Tests/Queries.py` from this directory with both binaries on
+PATH. The [Lean oracle](Tests/Queries.lean) evaluates each typed plan over
+its fixtures and emits the artifact model separately from requests and
+expected observations. The [comparison](Tests/Queries.py) feeds only
+requests to the standalone Rust binary with an empty PATH. It compares
+ordered JSON results and structured errors, including cancellation of a
+temporary out-of-range sum, negative floor division, filtered measures,
+cardinality failures and missing join partners.
 
 ## DTO mappings and enrichments
 

@@ -16,6 +16,7 @@ mod collection;
 mod entities;
 mod expressions;
 mod model;
+pub(crate) mod query;
 mod reads;
 #[cfg(feature = "host")]
 pub(crate) mod schedule;

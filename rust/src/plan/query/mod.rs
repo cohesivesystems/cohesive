@@ -1,0 +1,165 @@
+//! Read-only execution of catalog queries. Application and query loaders share
+//! the artifact envelope, source selectors, enum catalog and expression engine.
+mod eval;
+mod wire;
+
+use super::{
+    Artifact, Bindings, Catalog, Check, EnumSchema, Expr, Kind, Object, Row, Shape, Value,
+    entities::Entity,
+    model::{Target, check_target, enum_catalog},
+};
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+use std::collections::{BTreeMap, BTreeSet};
+use wire::{Node, Prepared};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spec {
+    query: Target,
+    source: String,
+    requires: Vec<String>,
+    enums: Vec<EnumSchema>,
+    entities: Vec<Entity>,
+    params: Shape,
+    result: Json,
+    plan: Node<Vec<String>, Target>,
+}
+
+struct Source {
+    entity: Entity,
+    partition: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    args: Object,
+    rows: BTreeMap<String, Vec<Object>>,
+}
+
+/// Immutable, revision-pinned query over caller-owned snapshots. No storage
+/// access, transition execution or remote reads occur during evaluation.
+pub struct QueryPlan {
+    revision: String,
+    source: String,
+    enums: Catalog,
+    sources: Vec<Source>,
+    params: Shape,
+    result: Shape,
+    plan: Prepared,
+}
+
+impl QueryPlan {
+    /// Maximum combined scan rows, join candidates and outer bindings per invocation.
+    /// This limits repeated work, independently of input decoding or memory usage.
+    pub const WORK_LIMIT: usize = 1_000_000;
+
+    /// Verify the package digest, capability profile, exact source references,
+    /// both sides of every join and the inferred result schema before reading rows.
+    pub fn load(bytes: &[u8]) -> Check<Self> {
+        let artifact = Artifact::decode(bytes)?;
+        let spec: Spec = serde_json::from_str(artifact.model.get())
+            .map_err(|e| format!("query artifact: {e}"))?;
+        let source = format!("{}: {}@{}", spec.source, spec.query.id, spec.query.revision);
+        Self::prepare(spec, artifact.sha256).map_err(|e| format!("{source}: {e}"))
+    }
+
+    fn prepare(spec: Spec, revision: String) -> Check<Self> {
+        check_target(&spec.query)?;
+        if spec.source.is_empty()
+            || spec.requires != ["catalog-query", "ordered-bags", "checked-i64"]
+        {
+            return Err("missing query source or unsupported capability profile".into());
+        }
+        let enums = enum_catalog(spec.enums)?;
+        spec.params.validate(&enums, false)?;
+        let mut sources = Vec::new();
+        let mut seen = BTreeSet::new();
+        for entity in spec.entities {
+            if entity.id.is_empty()
+                || !(1..(1 << 53)).contains(&entity.revision)
+                || !seen.insert(entity.id.clone())
+            {
+                return Err(format!("invalid or duplicate source '{}'", entity.id));
+            }
+            let (_, partition) = entity.selectors(&enums)?;
+            sources.push(Source { entity, partition });
+        }
+        let (plan, result) = spec.plan.prepare(&sources, &enums, &spec.params)?;
+        if serde_json::to_value(&result).map_err(|e| e.to_string())? != spec.result {
+            return Err("declared query result differs from inferred shape".into());
+        }
+        Ok(Self {
+            revision,
+            source: spec.source,
+            enums,
+            sources,
+            params: spec.params,
+            result,
+            plan,
+        })
+    }
+
+    /// SHA-256 of the exact Lean model, independent of invocation data.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// Run one JSON request containing named `args` and an entity-ID to rows
+    /// map. The embedding host supplies the trusted partition separately.
+    /// A complete result has `rows`. A semantic failure has `error` instead.
+    /// Malformed snapshots and unsupported runtime ranges return a diagnostic.
+    pub fn execute(&self, partition: &str, request: &[u8]) -> Check<Json> {
+        self.evaluate(partition, request)
+            .map_err(|e| format!("{}: {e}", self.source))
+    }
+
+    fn evaluate(&self, partition: &str, request: &[u8]) -> Check<Json> {
+        if partition.is_empty() {
+            return Err("empty query partition".into());
+        }
+        let mut input: Input =
+            serde_json::from_slice(request).map_err(|e| format!("query input: {e}"))?;
+        if input.args.len() != self.params.0.len() {
+            return Err("query argument count mismatch".into());
+        }
+        let args = self.params.read(input.args, &self.enums)?;
+        let mut tables = Vec::with_capacity(self.sources.len());
+        for source in &self.sources {
+            let entity = &source.entity;
+            let rows = input
+                .rows
+                .remove(&entity.id)
+                .ok_or_else(|| format!("missing source '{}'", entity.id))?;
+            let mut table = Vec::new();
+            for (i, raw) in rows.into_iter().enumerate() {
+                let row = entity
+                    .fields
+                    .read(raw, &self.enums)
+                    .map_err(|e| format!("{}[{i}]: {e}", entity.id))?;
+                if matches!(&row[source.partition], Value::Text(scope) if scope == partition) {
+                    table.push(row);
+                }
+            }
+            tables.push(table);
+        }
+        if let Some(id) = input.rows.keys().next() {
+            return Err(format!("unknown source '{id}'"));
+        }
+        match self.plan.run(&tables, &args) {
+            Ok(rows) => {
+                let output = rows
+                    .into_iter()
+                    .map(|row| Json::Object(self.result.normalized(row)))
+                    .collect();
+                Ok(Json::Object(Object::from_iter([(
+                    "rows".into(),
+                    Json::Array(output),
+                )])))
+            }
+            Err(eval::Failure::Runtime(e)) => Err(e),
+            Err(e) => Ok(json!({"error": e})),
+        }
+    }
+}

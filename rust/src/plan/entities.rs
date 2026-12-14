@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(deny_unknown_fields)]
 pub(super) struct Entity {
     pub(super) id: String,
-    revision: u64,
-    fields: Shape,
+    pub(super) revision: u64,
+    pub(super) fields: Shape,
     identity: String,
     partition: String,
 }
@@ -52,6 +52,19 @@ fn selector(shape: &Shape, field: &str) -> Check<usize> {
     Ok(index)
 }
 
+impl Entity {
+    pub(super) fn selectors(&self, enums: &Catalog) -> Check<(usize, usize)> {
+        self.fields.validate(enums, false)?;
+        let identity = selector(&self.fields, &self.identity)?;
+        let partition = selector(&self.fields, &self.partition)?;
+        if identity == partition {
+            return Err(format!("{}: identity and partition must differ", self.id));
+        }
+
+        Ok((identity, partition))
+    }
+}
+
 impl Domain {
     /// Include referenced shapes when checking whether retained rows are compatible.
     #[cfg(feature = "host")]
@@ -83,12 +96,7 @@ impl Domain {
                 ));
             }
             previous = &entity.id;
-            entity.fields.validate(enums, false)?;
-            let identity = selector(&entity.fields, &entity.identity)?;
-            let partition = selector(&entity.fields, &entity.partition)?;
-            if identity == partition {
-                return Err(format!("{}: identity and partition must differ", entity.id));
-            }
+            let (identity, partition) = entity.selectors(enums)?;
             catalog.insert(entity.id.as_str(), (entity, identity, partition));
         }
         let &(entity, identity, partition) = catalog

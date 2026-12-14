@@ -17,6 +17,73 @@ Azure or application-specific Rust code.
 | [TypeScript](src/plan/typescript.rs) and [Wasm](src/wasm.rs) | Generate bindings and run the shared interpreter locally |
 | [cohesive](src/bin/cohesive.rs) and [cohesive-runtime](src/bin/cohesive-runtime.rs) | Build and watch sources, or run an existing artifact |
 
+## Run a catalog query
+
+[Order coverage](../lean/Examples/Queries.lean) exports a single read-only
+query. It groups unreleased reservations by SKU, applies a minimum demand,
+joins stock and collects the results under each matching order. From an
+unpacked SDK with `bin` on PATH, or from `lean/` with the built binaries on PATH,
+compile once and send one compact JSON request per line.
+
+```sh
+cohesive query Examples/Queries.lean coverage.cohesive
+cohesive-runtime query coverage.cohesive west <<'JSON'
+{"args":{"orderId":"A","minimum":1},"rows":{"example/order":[{"id":"A","partition":"west","status":"Draft"}],"example/reservation":[{"id":"r1","partition":"west","orderId":"A","sku":"X","quantity":2,"released":false}],"example/inventory":[]}}
+JSON
+```
+
+The absent inventory item keeps the demand line.
+
+```json
+{"rows":[{"id":"A","lines":[{"orderId":"A","sku":"X","units":2,"reservations":1,"stock":null}]}]}
+```
+
+The Rust API is `QueryPlan::load(&bytes)` followed by
+`plan.execute(partition, request_bytes)`. The caller supplies an authorized
+partition separately. The CLI accepts it as an argument for local testing.
+Supply exactly the named query arguments and one array per catalog entity,
+including empty arrays. Snapshot records use the existing scalar decoder,
+including exact enum wire tokens. Only declared row fields are read.
+The snapshot is caller-owned. There is no connection to a live application
+store or database and no check that these rows were committed together.
+
+### Query artifact and execution contract
+
+The [Lean exporter](../lean/Cohesive/Portable/Query.lean) uses the existing
+SHA-256 envelope. The query profile requires `catalog-query`, `ordered-bags`
+and `checked-i64` in that order. Trust the artifact producer. The hash
+detects changes and supplies `plan.revision()`, without authenticating the
+producer. Source locations refer to the export declaration.
+
+- The [loader](src/plan/query/mod.rs) accepts flat scalar source and argument
+  shapes. Source refinements and constructed object expressions are unsupported.
+  Output rows can contain required, optional and collection-valued records.
+- [Admission](src/plan/query/wire.rs) checks source IDs and revisions, column
+  types, both join inputs, aggregate selectors, subquery argument shapes and
+  the inferred result. Shared expression tags `entity` and `command` denote
+  the first and second bindings. Query operands use arrays of field names,
+  resolved to slot paths once. Ordinary expressions see row and arguments.
+  A join predicate and match projection see the left and right rows.
+- [Execution](src/plan/query/eval.rs) preserves scan order and duplicate
+  occurrences. Hash grouping emits groups in first-key order. Left joins
+  visit candidate pairs in input order. A correlated child runs per parent.
+  A missing optional record encodes as JSON null.
+- Inputs, literals and scalar arithmetic intermediates must fit signed 64-bit
+  integers. Out-of-range scalar operations fail. Lean uses unbounded integers,
+  so only compare expressions within this target domain. Sums and floor averages
+  accumulate signed 64-bit selectors in 128 bits and check the final result
+  before any group filter. An empty global count or sum is zero.
+- A semantic error replaces the entire result for that line, for example
+  `{"error":{"overflow":"units"}}`, `{"error":{"empty":"low"}}` or
+  `{"error":{"cardinality":["line",2]}}`. The process can read the next line.
+  Invalid artifacts, malformed requests, target range failures and work-limit
+  exhaustion return a diagnostic and stop the CLI.
+- One request permits a combined million scoped scan rows, join candidate
+  pairs and parent rows entering child bindings. This guards repeated work.
+  Input decoding and intermediate rows still materialize in memory. Use
+  bounded local fixtures. The runner provides no byte limit, database
+  placement, HTTP route or browser query binding.
+
 ## Linked applications
 
 The [native runtime](src/host/runtime.rs) accepts the original standalone

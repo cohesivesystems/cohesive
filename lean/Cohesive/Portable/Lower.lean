@@ -13,7 +13,9 @@ namespace Cohesive.Portable
 open Lean (Json toJson)
 
 private abbrev Catalog := Std.TreeMap String EnumSchema
-private abbrev Lower := StateT Catalog (Except String)
+/-- Shared lowering state. Enum references in every part of a model use one catalog. -/
+abbrev Wire.Lower := StateT Catalog (Except String)
+open Wire
 
 /-- Each artifact binds a schema ID to one exact revision and definition. -/
 private def register (e : EnumSchema) : Lower String := do
@@ -24,15 +26,18 @@ private def register (e : EnumSchema) : Lower String := do
   return e.id
 private def node (tag : String) (arg : Json) := Json.mkObj [(tag, arg)]
 
-private def fields (allowLists : Bool) : Shape → Lower (List (String × Json))
+/-- Encode a scalar contract, registering its exact enum when needed. -/
+def Wire.scalarKind : Scalar → Lower Json
+  | .flag => pure (Json.str "flag")
+  | .integer => pure (Json.str "integer")
+  | .text => pure (Json.str "text")
+  | .enumeration e => do pure (node "enum" (.str (← register e)))
+
+/-- Ordered field layout for entity, argument and command boundaries. -/
+def Wire.fields (allowLists : Bool) : Shape → Lower (List (String × Json))
   | .nil => pure []
   | .field name (.scalar k) rest => do
-    let kind ← match k with
-      | .flag => pure (Json.str "flag")
-      | .integer => pure (Json.str "integer")
-      | .text => pure (Json.str "text")
-      | .enumeration e => do pure (node "enum" (.str (← register e)))
-    return (name, kind) :: (← fields allowLists rest)
+    return (name, ← scalarKind k) :: (← fields allowLists rest)
   | .field name (.collection item) rest => do
     unless allowLists do throw s!"{name}: collections supported only on root command fields"
     let kind := node "collection" (toJson (← fields false item))
@@ -54,17 +59,22 @@ private def literal : (k : Contract) → Value k → Lower Json
   | .scalar (.enumeration e), v => do return node "case" (.arr #[.str (← register e), .str v.id])
   | _, _ => throw "v1 requires scalar literals"
 
-private def lowerExpr : Expr s c k → Lower Json
+/-- Share expression tags and literal validation across interpreters. The caller
+chooses direct field names or full path segments to match its target. -/
+def Wire.expression (path : ∀ {s k}, Path s k → Lower Json) : Expr s c k → Lower Json
   | .lit v => literal _ v
-  | .left p => do return node "entity" (.str (← field p))
-  | .right p => do return node "command" (.str (← field p))
-  | .eq a b => do return node "eq" (.arr #[← lowerExpr a, ← lowerExpr b])
-  | .le a b => do return node "le" (.arr #[← lowerExpr a, ← lowerExpr b])
-  | .both a b => do return node "both" (.arr #[← lowerExpr a, ← lowerExpr b])
-  | .choose p a b => do return node "choose" (.arr #[← lowerExpr p, ← lowerExpr a, ← lowerExpr b])
-  | .add a b => do return node "add" (.arr #[← lowerExpr a, ← lowerExpr b])
-  | .sub a b => do return node "sub" (.arr #[← lowerExpr a, ← lowerExpr b])
-  | .cons .. | .snapshot | .get .. | .put .. => throw "v1 excludes object expressions"
+  | .left p => do return node "entity" (← path p)
+  | .right p => do return node "command" (← path p)
+  | .eq a b => do return node "eq" (.arr #[← expression path a, ← expression path b])
+  | .le a b => do return node "le" (.arr #[← expression path a, ← expression path b])
+  | .both a b => do return node "both" (.arr #[← expression path a, ← expression path b])
+  | .choose p a b => do return node "choose" (.arr #[← expression path p, ← expression path a, ← expression path b])
+  | .add a b => do return node "add" (.arr #[← expression path a, ← expression path b])
+  | .sub a b => do return node "sub" (.arr #[← expression path a, ← expression path b])
+  | .cons .. | .snapshot | .get .. | .put .. => throw "unsupported object expression"
+
+private def lowerExpr (e : Expr s c k) : Lower Json :=
+  expression (fun p => Json.str <$> field p) e
 
 /-- Typed request fields admitted by the local process interpreter. -/
 def lowerWorkflowInput (input : Shape) : Except String Json := do
@@ -217,7 +227,8 @@ private def checkWrites (s c : Schema) (binding : Binding s) : Body s.shape c.sh
   | .branch _ a b => checkWrites s c binding a *> checkWrites s c binding b
   | .ret _ => pure ()
 
-private def entitySpec (e : Entity s) : Lower Json := do
+/-- Exact entity identity, key selectors and scalar row layout. -/
+def Wire.entitySpec (e : Entity s) : Lower Json := do
   return Json.mkObj [("id", .str e.id), ("revision", toJson e.revision),
     ("identity", .str (← field e.identity)), ("partition", .str (← field e.partition)),
     ("fields", toJson (← fields false s.shape))]
@@ -310,7 +321,8 @@ private def application (app : TransitionModel s c e o) : Lower Json := do
   if s.fields.isEmpty && c.fields.isEmpty then return model
   return model.setObjVal! "refinements" (← lowerRefinements s c)
 
-private def enumCatalog (catalog : Catalog) : Json :=
+/-- Emit registered enums in stable ID order. -/
+def Wire.enumCatalog (catalog : Catalog) : Json :=
   toJson (catalog.toList.map fun (_, e) =>
     Json.mkObj [("id", .str e.id), ("revision", toJson e.revision), ("cases", toJson e.cases)])
 

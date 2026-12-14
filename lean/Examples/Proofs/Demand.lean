@@ -1,3 +1,4 @@
+import Cohesive.Portable.Query
 import Examples.Demand
 
 open Cohesive
@@ -5,7 +6,7 @@ open scoped Cohesive.RelationSyntax
 
 namespace Fulfillment
 
-private def fixture : sources.Snapshot := ⟨([
+def fixture : sources.Snapshot := ⟨([
   ("r1", "west", "A", "X", 2, false, ()),
   ("r2", "west", "B", "X", 4, false, ()),
   ("r1", "east", "A", "X", 9, false, ()),
@@ -49,7 +50,7 @@ example : (runQuery skuTotals fixture "west" { orderId := "C", sku := "X" }) =
 
 -- X has two matches in this synthetic bag. The east Y is not a west match.
 -- Group before the join, so duplicates repeat the total without inflating it.
-private def withItems : sources.Snapshot :=
+def withItems : sources.Snapshot :=
   ⟨(fixture.rows.1, [("X", "west", 0, ()), ("Y", "east", 8, ()), ("X", "west", 5, ())],
     fixture.rows.2.2)⟩
 
@@ -61,7 +62,7 @@ example : orderCoverage.eval withItems "west" ("C", 0, ()) = .ok [("C", [], ())]
 example : orderCoverage.eval withItems "west" ("D", 0, ()) = .ok [] := rfl
 
 -- An optional record travels intact through another projection.
-private def report := relation sources fun p : DemandFilter => {
+def report := relation sources fun p : DemandFilter => {
   from d of demandWithStock where d.sku == "Y"
   select { sku := d.sku, stock := d.stock }
 }
@@ -78,13 +79,13 @@ example (row : Record report.resultShape) :
 #guard (Portable.lowerWorkflowInput report.resultShape).isOk == false
 
 -- A downstream group sees both matching occurrences and the unmatched row.
-private def lineCount := relation sources fun p : DemandFilter => {
+def lineCount := relation sources fun p : DemandFilter => {
   from line of demandWithStock aggregate { n := count() }
 }
 example : lineCount.eval withItems "west" ("A", 0, ()) = .ok [(3, ())] := rfl
 
 -- Correlate across several parents and compare to an uncorrelated invocation.
-private def hasDemand := relation sources fun p : DemandFilter => {
+def hasDemand := relation sources fun p : DemandFilter => {
   from o in Order
   with own := exists activeDemand { minimum := p.minimum, orderId := o.id }
   with fixed := exists activeDemand { orderId := p.orderId, minimum := p.minimum }
@@ -94,7 +95,7 @@ private def hasDemand := relation sources fun p : DemandFilter => {
 example : (runQuery hasDemand fixture "west" { orderId := "A", minimum := 5 }) =
     .ok [("A", true, true, ()), ("B", false, true, ()), ("C", false, true, ())] := rfl
 
-private def singleSku := relation sources fun p : DemandFilter => {
+def singleSku := relation sources fun p : DemandFilter => {
   from o in Order where o.id == p.orderId
   with line := scalar activeDemand { orderId := o.id, minimum := p.minimum }
   select { sku := o.line.sku }
@@ -106,7 +107,7 @@ example : singleSku.eval fixture "west" ("B", 0, ()) = .ok [("X", ())] := rfl
 
 -- The right side may itself be a plan. Failure is observable even when the
 -- left side is empty, because both sides run once before pairing begins.
-private def joinSingle := relation sources fun p : DemandFilter => {
+def joinSingle := relation sources fun p : DemandFilter => {
   from r of activeLines
   leftJoin d of singleSku on r.sku == d.sku
   select { sku := r.sku }
@@ -116,7 +117,7 @@ example : joinSingle.eval fixture "west" ("A", 0, ()) = .error (.cardinality "li
 example : joinSingle.eval fixture "west" ("C", 0, ()) = .error (.cardinality "line" 0) := rfl
 example : joinSingle.eval fixture "west" ("B", 0, ()) = .ok [(some ("X", ()), "X", ())] := rfl
 
-private def stats := relation sources fun p : DemandFilter => {
+def stats := relation sources fun p : DemandFilter => {
   from r in Reservation where r.orderId == p.orderId
   aggregate {
     skus := countDistinct(r.sku), active := count() where r.released == false,
@@ -128,7 +129,7 @@ private def stats := relation sources fun p : DemandFilter => {
 example : stats.eval fixture "west" ("A", 1, ()) = .ok [(2, 3, 6, true, true, ())] := rfl
 example : stats.eval fixture "west" ("C", 1, ()) = .ok [(0, 0, 0, false, true, ())] := rfl
 
-private def spread := relation sources fun p : DemandFilter => {
+def spread := relation sources fun p : DemandFilter => {
   from r of activeLines
   aggregate { low := min(r.quantity), high := max(r.quantity), mean := avgFloor(r.quantity) }
 }
@@ -137,7 +138,7 @@ example : spread.eval fixture "west" ("C", 0, ()) = .error (.empty "low") := rfl
 
 -- Synthetic signed integers exercise the aggregate contract independently
 -- of reservation validation. The intermediate prefix is allowed to overflow.
-private def quantities (xs : List Int) : sources.Snapshot :=
+def quantities (xs : List Int) : sources.Snapshot :=
   ⟨(xs.map (fun n => ("r", "west", "A", "X", n, false, ())), [], [], ())⟩
 
 example : spread.eval (quantities [-2, 1]) "west" ("A", 0, ()) =

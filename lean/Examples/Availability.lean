@@ -1,4 +1,4 @@
-import Examples.Fulfillment
+import Examples.Shared.Reservation
 import Cohesive.Syntax.Relation
 
 open Cohesive

@@ -11,6 +11,11 @@ pub(super) enum Kind {
     Text,
     Enum(String),
     Collection(Box<Shape>),
+    // Inferred query outputs only. Never admit these in transition shapes.
+    #[serde(skip_deserializing)]
+    Object(Box<Shape>),
+    #[serde(skip_deserializing)]
+    Optional(Box<Shape>),
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -45,6 +50,10 @@ pub(super) fn catalog(version: u32, schemas: Vec<EnumSchema>) -> Check<Catalog> 
         }
         _ => return Err(format!("unsupported IR version {version}")),
     }
+    enum_catalog(schemas)
+}
+
+pub(super) fn enum_catalog(schemas: Vec<EnumSchema>) -> Check<Catalog> {
     let mut enums = Catalog::new();
     for schema in schemas {
         let id = &schema.id;
@@ -67,7 +76,7 @@ pub(super) fn catalog(version: u32, schemas: Vec<EnumSchema>) -> Check<Catalog> 
     Ok(enums)
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(untagged)]
 pub(crate) enum Value {
     Flag(bool),
@@ -75,6 +84,10 @@ pub(crate) enum Value {
     Text(String),
     #[serde(skip)]
     Records(Vec<Row>),
+    #[serde(skip)]
+    Object(Row),
+    #[serde(skip)]
+    Absent,
     #[serde(skip)]
     Invalid, // Only used during structural validation, never in an admitted row.
 }
@@ -142,5 +155,33 @@ pub(super) fn expect(actual: Kind, expected: Kind) -> Check<()> {
         Ok(())
     } else {
         Err(format!("expected {expected:?}, got {actual:?}"))
+    }
+}
+
+#[derive(Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Target {
+    pub(super) id: String,
+    pub(super) revision: u64,
+}
+
+pub(super) fn check_target(target: &Target) -> Check<()> {
+    if target.id.is_empty() || !(1..(1 << 53)).contains(&target.revision) {
+        return Err(format!(
+            "invalid identity '{}@{}'",
+            target.id, target.revision
+        ));
+    }
+    Ok(())
+}
+
+impl Kind {
+    pub(super) fn scalar(&self) -> Check<()> {
+        match self {
+            Self::Object(_) | Self::Optional(_) | Self::Collection(_) => {
+                Err("expected scalar".into())
+            }
+            _ => Ok(()),
+        }
     }
 }

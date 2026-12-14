@@ -16,6 +16,9 @@ private def fields : List (Σ s : Schema, Entity s) → Shape
   | [] => .nil
   | ⟨s, root⟩ :: rest => .field root.id (.collection s.shape) (fields rest)
 
+/-- The ordered record layout used at the query snapshot boundary. -/
+abbrev snapshotShape (db : Catalog) := fields db.entries
+
 /-- Pin the snapshot to its catalog even when a different entity revision
 would reduce to the same Lean tuple type. -/
 structure Snapshot (db : Catalog) where

@@ -269,6 +269,7 @@ fn fields(
                     Kind::Enum(id) => {
                         format!("EnumValues[{}]", serde_json::to_string(id).unwrap())
                     }
+                    Kind::Object(_) | Kind::Optional(_) => unreachable!("query-only output"),
                     Kind::Collection(item) => {
                         format!("ReadonlyArray<{{ {} }}>", fields(item, None, &[], inline))
                     }

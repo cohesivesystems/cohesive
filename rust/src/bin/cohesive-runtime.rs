@@ -1,13 +1,24 @@
 //! Standalone host and one-activation journal driver.
 //! Admit the packaged artifact before opening the listener. A fresh process
 //! starts from the artifact's seeds or replays a revision-pinned local journal.
-use cohesive_host::Runtime;
+use cohesive_host::{QueryPlan, Runtime};
+use std::io::BufRead;
 use std::{env, fs, time::Instant};
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let start = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [cmd, path, partition] = args.as_slice()
+        && cmd == "query"
+    {
+        let plan = QueryPlan::load(&fs::read(path).map_err(|e| e.to_string())?)?;
+        for line in std::io::stdin().lock().lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            println!("{}", plan.execute(partition, line.as_bytes())?);
+        }
+        return Ok(());
+    }
     #[cfg(unix)]
     if let [cmd, path, dir, instance] = args.as_slice()
         && cmd == "resume"
@@ -21,7 +32,7 @@ async fn main() -> Result<(), String> {
         return Ok(());
     }
     let [command, path] = args.as_slice() else {
-        return Err("usage: cohesive-runtime run|stdio FILE or resume FILE DIR INSTANCE".into());
+        return Err("usage: cohesive-runtime run|stdio FILE, query FILE PARTITION or resume FILE DIR INSTANCE".into());
     };
     if command != "run" && command != "stdio" {
         return Err(format!("unknown command '{command}'"));

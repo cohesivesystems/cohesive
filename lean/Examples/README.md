@@ -3,7 +3,7 @@
 For the standalone applications below, put the SDK binaries and Z3 on PATH
 and run one example from the Lean project directory.
 
-For a Lean-only query over the fulfillment entities, build
+For a typed query over the fulfillment entities, build
 [Availability](Availability.lean) with `lake build Examples.Proofs.Availability`.
 Try the [catalog example](../README.md#query-a-typed-entity-catalog) to inspect
 a projected order and reservation availability on the same snapshot.
@@ -12,6 +12,7 @@ a projected order and reservation availability on the same snapshot.
 groups to inventory and preserves missing items.
 Follow the [worked example](../README.md#group-rows-and-correlate-subqueries)
 or build its checks with `lake build Examples.Proofs.Demand`.
+[Queries](Queries.lean) exports order coverage for the [Rust query runner](../../rust/README.md#run-a-catalog-query).
 
 | Example | Run | What to inspect |
 | --- | --- | --- |
