@@ -6,7 +6,7 @@ use super::{
     validate_path,
 };
 #[cfg(unix)]
-pub(crate) use process::{Request, Work};
+pub(crate) use process::{ChildRequest, Request, Work};
 use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -228,7 +228,13 @@ impl Application {
             let query = super::query::QueryPlan::embedded(model.get())?;
             linker.add(query.target.clone(), 0, Action::Catalog(Arc::new(query)))?;
         }
-        for (target, body) in spec.workflows {
+        // Link finite children before coordinators, independent of the
+        // author's declaration order. Children cannot invoke other children.
+        let mut workflows = spec.workflows;
+        if durable {
+            workflows.sort_by_key(|(_, body)| body.coordinator());
+        }
+        for (target, body) in workflows {
             let prepared = body
                 .prepare(&linker, durable)
                 .map_err(|e| format!("{}: {e}", target.id))?;
@@ -334,8 +340,10 @@ impl Application {
                 || !lines
                     .values()
                     .any(|&i| matches!(linker.ops[i].action, Action::Workflow(_)))
-                || lines.values().any(|&i| {
-                    !matches!(linker.ops[i].action, Action::Workflow(_) | Action::Query(_))
+                || lines.values().any(|&i| match &linker.ops[i].action {
+                    Action::Query(_) => false,
+                    Action::Workflow(w) => w.partition().is_err(),
+                    _ => true,
                 }))
         {
             return Err("journal requires workflow and optional point-read methods only".into());

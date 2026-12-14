@@ -142,6 +142,8 @@ scoped syntax:lead "require" &"nonempty" ident "else" "." ident : term
 scoped syntax:lead "require" &"one" ident &"empty" "." ident &"many" "." ident : term
 /-- Test a predicate over the input and the current row. -/
 scoped syntax:lead "require" cohesiveExpr "else" "." ident : term
+/-- Start one typed process per keyed row and require its named return case. -/
+scoped syntax:lead "require" &"child" ident projectionFields &"returns" "." ident "else" "." ident : term
 /-- A local task may follow a scheduled continuation. -/
 scoped syntax:lead "require" workflowTask "else" "." ident : term
 /-- A rejection can run a terminal recovery script, including compensation. -/
@@ -202,6 +204,9 @@ macro_rules
     `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
   | `(sleepUntil $due:ident) => do
     `(Workflow.Script.sleepUntil $(← key due))
+  | `(require child $child:ident $args:projectionFields returns .$accepted:ident else .$no:ident) => do
+    let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
+    `(Workflow.Script.requireChild $child $arg $(← terminal accepted) $(← terminal no))
   | `(require $action:workflowTask else .$outcome:ident) => do
     `(Workflow.Script.requireTask $(← task action) $(← terminal outcome))
   | `(require $action:workflowTask else do $seq:doSeq) => do

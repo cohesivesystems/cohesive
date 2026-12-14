@@ -79,6 +79,7 @@ private def createSymbol {root : Entity s} (c : IR.Create root) : Except String 
 -- Turn the structured body into an inspectable process. Branch order is
 -- canonical. Scope and endpoint names never enter the task definitions.
 private structure ContractUse where
+  children : List Symbol := []
   keys : List String := []
   outcomes : List String := []
   targets : List String := []
@@ -131,7 +132,7 @@ private def predicateFields : Expr input .nil k → List String
 
 -- Each child receives only the definitions that dominate that edge.
 private inductive Context where
-  | request | iteration | parallelRow | singleton
+  | request | iteration | parallelRow | singleton | partitionChild
   deriving BEq
 
 private structure Scope where
@@ -143,6 +144,13 @@ private def checkResult (symbols : Symbols) (scope : Scope) (name : String)
   let target ← ofExcept (catalogSymbol q >>= resolve symbols)
   unless scope.context == .request && scope.bags.lookup name == some target do
     throw s!"unbound or incompatible query result '{name}'"
+
+private def workflowJson (input : Shape) (result : EnumSchema) (entry : Json)
+    (source : Json) (blocks : Array Json) (recovery : IR.Process.Recovery)
+    (finalizer : Option IR.Process.Child) : Except String Json := do
+  return Json.mkObj [("source", source), ("input", ← lowerWorkflowInput input),
+    ("outcomes", toJson (result.cases.map Prod.snd)), ("entry", entry), ("continuations", .arr blocks),
+    ("recovery", toJson recovery), ("finalizer", toJson (finalizer.map IR.Process.Effect.cancellationFinalizer))]
 
 private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input result → FlowM Json
   | .fetch name q args next => do
@@ -164,9 +172,24 @@ private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input resul
   | .forEach name q policy action next => do
     checkResult symbols scope name q
     let policy ← ofExcept policy.lower
-    let context := match policy with | .sequential => Context.iteration | _ => .parallelRow
+    let context := match policy, action with
+      | .partitioned .., .invokeProcess .. => Context.partitionChild
+      | .sequential, _ => .iteration
+      | _, _ => .parallelRow
     let body ← flow symbols {context} action
     return Json.mkObj [("forEach", .arr #[.str name, toJson policy, body, ← flow symbols scope next])]
+  | .invokeProcess (params := params) (out := out) ref entry args accepted rejected next => do
+    unless scope.context == .partitionChild && (next matches .advance) do
+      throw "require child must be the only statement in a partitioned parallel for"
+    -- Compare the full referenced definition after all workflow declarations
+    -- have been collected. Its private fields never enter the parent's scope.
+    let (child, uses) ← ofExcept ((flow symbols {} entry).run {})
+    unless uses.children.isEmpty do throw "nested child workflows are unsupported"
+    let model ← ofExcept (workflowJson params out child .null #[] .continueAttempt none)
+    let expected : Symbol := ⟨ref, .workflow params.names out model⟩
+    modify fun s => {s with children := expected :: s.children, outcomes := rejected.wire :: s.outcomes}
+    return Json.mkObj [("invokeProcess", .arr #[toJson ref, Json.mkObj (← arguments args),
+      .str accepted.wire, .str rejected.wire])]
   | .advance => do
     unless scope.context == .iteration || scope.context == .parallelRow do throw "advance outside iteration"
     return .str "advance"
@@ -217,7 +240,7 @@ private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input resul
     | _ => pure ()
     return toJson spec.canonical
 
-private def workflowSymbol (symbols : Symbols) : Workflow.Packed → Except String (Symbol × Json)
+private def workflowSymbol (symbols : Symbols) : Workflow.Packed → Except String (Symbol × Json × List Symbol)
   | .pack (input := input) (result := result) w => do
     let labels := w.continuations.map Prod.fst
     unless labels.all Get.validPartition && labels.eraseDups.length == labels.length do
@@ -262,15 +285,18 @@ private def workflowSymbol (symbols : Symbols) : Workflow.Packed → Except Stri
       throw s!"{w.id}: invalid workflow inputs"
     unless (result.cases.map Prod.snd).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"
-    let body := Json.mkObj [("source", .str w.source), ("input", ← lowerWorkflowInput input),
-      ("outcomes", toJson (result.cases.map Prod.snd)), ("entry", entry), ("continuations", .arr blocks),
-      ("recovery", toJson w.recovery), ("finalizer", toJson (w.finalizer.map IR.Process.Effect.cancellationFinalizer))]
-    return (⟨⟨w.id, w.revision⟩, .workflow input.names result (body.setObjVal! "source" .null)⟩, body)
+    let body ← workflowJson input result entry (.str w.source) blocks w.recovery w.finalizer
+    return (⟨⟨w.id, w.revision⟩, .workflow input.names result (body.setObjVal! "source" .null)⟩, body, use.children)
+
+/-- Verify an exact typed dependency independently of declaration order. -/
+private def checkChildren (symbols : Symbols) (children : List Symbol) : Except String Unit := do
+  for child in children do discard (resolve symbols child)
 
 /-- Check a standalone process against an empty entity catalog. Scheduler
 targets use this to reject local entity calls before deriving a plan. -/
 def Workflow.checkStandalone (w : Workflow input result) : Except String Unit := do
-  let (sym, _) ← workflowSymbol {} (.pack w)
+  let (sym, _, children) ← workflowSymbol {} (.pack w)
+  checkChildren {} children
   let _ ← register {} sym
 
 private def handlerTarget (table : Symbols) (handler : Handler) : Except String Target := do
@@ -279,7 +305,10 @@ private def handlerTarget (table : Symbols) (handler : Handler) : Except String 
     | .query q => querySymbol q
     | .mutation (.command op) => commandSymbol op
     | .mutation (.create c) => createSymbol c
-    | .mutation (.workflow w) => Prod.fst <$> workflowSymbol table w
+    | .mutation (.workflow w) => do
+      let (sym, _, children) ← workflowSymbol table w
+      checkChildren table children
+      pure sym
   resolve table sym
 
 -- Reject ambiguous bindings before paying for solver calls. An ID segment
@@ -340,10 +369,13 @@ private def symbols (app : Application) : Except String (Symbols × Array Json) 
     for c in group.creates do result ← register result (← createSymbol c)
   for .pack q in app.queries do result ← register result (← catalogSymbol q)
   let mut workflows := #[]
+  let mut dependencies := []
   for w in app.workflows do
-    let (sym, body) ← workflowSymbol result w
+    let (sym, body, children) ← workflowSymbol result w
+    dependencies := children ++ dependencies
     result ← register result sym
     workflows := workflows.push (toJson (sym.target, body))
+  checkChildren result dependencies
   return (result, workflows)
 
 private def moduleJson (app : Application) (group : EntityModule) : IO Json := do

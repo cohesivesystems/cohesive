@@ -137,7 +137,7 @@ uses this same rule within a batch, using captured position for progress.
 | Capacity | `partition by` selects one direct text column. Each observed key gets one slot per batch within this pass. No static domain list, cross-request lock or tenant routing is implied. |
 | Preflight | Check all derived keys and payloads before the pass. Unkeyed positions or distinct scheduling keys may share reads. Conflicting writes fail before dispatch, even across batches. |
 | Failure | C# supports cancelling sibling work or continuing admission after failure. The local loop drains its admitted batch and stops further admission. Faults precede domain exits, then the lowest position wins. |
-| Recovery | Volatile workflows commit each transition independently. The [local journal](DURABLE.md) commits one drained batch and its progress together. Lean's scheduled `forEachPartition` effect remains separate. |
+| Recovery | Volatile workflows commit each transition independently. The [local journal](DURABLE.md) atomically records an inline batch or child delivery with its progress. Lean's scheduled `forEachPartition` effect remains separate. |
 
 ### Recovering a captured pass
 
@@ -147,14 +147,28 @@ individual replies before starting the next child. Related tests reject
 substituted pending identities and terminal children missing their accepted
 operation or deterministic reply.
 
-The linked Rust profile admits only local decisions inside the loop. A
-crash can discard an entire unpublished batch because these decisions
-have no externally visible effects. One capture fingerprint and an original
-position identify each occurrence. A committed event records the exact
-batch and its exit. Restore recomputes both, validates the resulting
-entity projection, then accepts another delivery. New external effects
-would require durable request and reply tracking. This profile rejects
-them, along with suspension and cancellation finalizers.
+The C# [child adapter](../src/Cohesive.Storage/Processes/ProcessChildDurableOperationAdapter.cs)
+initializes an exact child definition, resumes partially completed work
+and reconciles terminal evidence against the parent's pending operation.
+Its [retry tests](../src/Cohesive.Tests/ExecutionKernel/ProcessChildDurableOperationAdapterTests.cs)
+check that retries reuse the terminal child and reconciliation does not
+redispatch a worker request.
+
+The Rust [local child profile](DURABLE.md#execute-a-child-per-reservation)
+uses one journal for the parent, child and entity projection. The capture
+fingerprint, batch and original position identify an occurrence. Each
+dispatch records the exact versioned target and projected payload before
+any child executes. A child terminates within one local delivery. The
+same commit records its writes, outcome, failure flag and any parent
+exit. Retrying a completed position returns current status. Restore
+recomputes local decisions over private state and verifies requests,
+replies and the resulting projection before accepting more work.
+
+This boundary permits atomic publication without a separate worker
+receipt store. It excludes suspension within a child, external effects,
+nested dispatch, cancellation and independent worker recovery. Supporting
+those requires a durable operation protocol with reply origin checks
+and reconciliation across stores.
 
 ## Remaining differences
 

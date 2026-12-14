@@ -227,8 +227,10 @@ This profile provides no durable replay, event delivery or implicit authenticati
 [Resume a packing order](DURABLE.md) on Unix with
 `cohesive-runtime resume FILE DIR INSTANCE DEPLOYMENT PINS`.
 This target requires `continueAttempt`, `durableAtomicEntity` and a
-single keyed loop over a captured scalar query. It records one batch per
-activation. All instances in the directory share a local entity repository.
+single keyed loop over a captured scalar query. An activation can commit an inline
+batch, persist child requests, run one child or drain pending siblings.
+See [durable children](DURABLE.md#execute-a-child-per-reservation) for
+the delivery protocol. All instances in the directory share a local entity repository.
 Use a dedicated directory for each application revision. The host rejects
 HTTP and volatile JSON Lines serving for this profile.
 

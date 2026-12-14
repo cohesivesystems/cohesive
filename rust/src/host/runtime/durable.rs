@@ -1,13 +1,13 @@
 //! Event-sourced local repository for finite, keyed passes. A registration
-//! freezes the only external observation. Each accepted batch is one event
-//! in application order, even across instances. The entity projection is
+//! freezes the only external observation. Dispatch and resolution are
+//! separate events in application order, even across instances. The entity projection is
 //! private and disposable until the journal has been atomically replaced.
 use super::*;
 use crate::{
     host::journal::Storage,
     plan::{
         Object,
-        application::{Request as Bound, Work},
+        application::{ChildRequest, Request as Bound, Work},
         fingerprint,
     },
 };
@@ -25,7 +25,7 @@ struct Start {
 
 // Include observation identity as well as position so a ticket cannot
 // advance a different instance or a different capture of the same request.
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 struct Ticket {
     capture: String,
@@ -37,6 +37,8 @@ struct Ticket {
 enum Delivery {
     Start(Start),
     Advance(Ticket),
+    Execute { ticket: Ticket, position: usize },
+    Drain(Ticket),
     Read { method: String, id: String },
 }
 
@@ -48,6 +50,19 @@ enum Event {
         request: Start,
         rows: Vec<Json>,
         capture: String,
+    },
+    Dispatched {
+        instance: String,
+        ticket: Ticket,
+        requests: Vec<ChildRequest>,
+    },
+    Resolved {
+        instance: String,
+        ticket: Ticket,
+        // None selects all remaining children of this exact dispatch.
+        position: Option<usize>,
+        replies: Vec<(usize, String, bool)>,
+        result: Option<(String, bool)>,
     },
     Committed {
         instance: String,
@@ -71,9 +86,24 @@ struct Instance<'a> {
     request: Start,
     capture: String,
     work: Work<'a>,
+    // Keep only the current (or most recently joined) batch for inspection.
+    // Earlier exact requests and replies remain in the ordered journal.
+    batch: Option<Children>,
+}
+
+struct Children {
+    ticket: Ticket,
+    requests: Vec<ChildRequest>,
+    results: Vec<Option<(String, bool)>>,
 }
 
 impl Instance<'_> {
+    fn active(&self) -> bool {
+        self.batch
+            .as_ref()
+            .is_some_and(|b| b.ticket.batch == self.work.completed)
+    }
+
     fn ticket(&self) -> Ticket {
         Ticket {
             capture: self.capture.clone(),
@@ -90,14 +120,107 @@ impl Instance<'_> {
                 reply["failed"] = json!(true);
             }
         } else {
-            reply["next"] = json!({"advance":self.ticket()});
+            reply["next"] = if self.active() {
+                json!({"drain":self.ticket()})
+            } else {
+                json!({"advance":self.ticket()})
+            };
             reply["positions"] = json!(self.work.next());
+        }
+        if let Some(batch) = &self.batch {
+            let mut children = Vec::with_capacity(batch.requests.len());
+            for (request, result) in batch.requests.iter().zip(&batch.results) {
+                let mut child = json!({"request": request, "ticket": batch.ticket});
+                if let Some((outcome, failed)) = result {
+                    child["result"] = json!({"outcome": outcome, "failed": failed});
+                } else {
+                    child["next"] = json!({"execute": {
+                        "ticket": batch.ticket, "position": request.position
+                    }});
+                }
+                children.push(child);
+            }
+            reply["children"] = Json::Array(children);
         }
         reply
     }
 
+    // Recompute the exact eligible set on replay. A caller can select a
+    // position or drain the batch, never provide an outcome or redirect work.
+    fn resolve(
+        &mut self,
+        live: &Live,
+        instance: &str,
+        ticket: &Ticket,
+        position: Option<usize>,
+    ) -> Result<Option<Event>, String> {
+        let members = self
+            .work
+            .child_batch(ticket.batch)
+            .ok_or("unknown child batch")?;
+        if ticket.capture != self.capture
+            || ticket.batch > self.work.completed
+            || position.is_some_and(|i| members.binary_search(&i).is_err())
+        {
+            return Err("invalid child ticket".into());
+        }
+        if ticket.batch < self.work.completed {
+            return Ok(None);
+        }
+        if !self.active() {
+            return Err("children have not been dispatched".into());
+        }
+        let batch = self.batch.as_mut().expect("active dispatch");
+        let mut selected = Vec::new();
+        for (&i, result) in members.iter().zip(&batch.results) {
+            if result.is_none() && position.is_none_or(|p| p == i) {
+                selected.push(i);
+            }
+        }
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        let decisions = self
+            .work
+            .execute_children(&live.app, &selected, |op, key, cmd| {
+                live.apply(op, key, cmd)
+                    .map_err(|(_, message)| message.to_string())
+            })?;
+        let mut replies = Vec::with_capacity(selected.len());
+        for (i, (outcome, failed)) in selected.into_iter().zip(decisions) {
+            let slot = members.binary_search(&i).expect("selected position");
+            batch.results[slot] = Some((outcome.clone(), failed));
+            replies.push((i, outcome, failed));
+        }
+        if batch.results.iter().all(Option::is_some) {
+            self.work.join_children(&batch.results)?;
+        }
+        Ok(Some(Event::Resolved {
+            instance: instance.into(),
+            ticket: ticket.clone(),
+            position,
+            replies,
+            result: self.work.terminal.map(|(s, f)| (s.to_owned(), f)),
+        }))
+    }
+
     async fn commit(&mut self, live: &Live, instance: &str) -> Result<Event, String> {
+        if self.active() {
+            return Err("duplicate dispatch".into());
+        }
         let ticket = self.ticket();
+        if let Some(requests) = self.work.dispatch()? {
+            self.batch = Some(Children {
+                ticket: self.ticket(),
+                results: vec![None; requests.len()],
+                requests: requests.clone(),
+            });
+            return Ok(Event::Dispatched {
+                instance: instance.into(),
+                ticket,
+                requests,
+            });
+        }
         let positions = self
             .work
             .next()
@@ -173,6 +296,7 @@ impl Live {
         let work = bound.register(&self.app, rows)?;
         Ok(Instance {
             request: request.clone(),
+            batch: None,
             capture,
             work,
         })
@@ -201,7 +325,20 @@ impl Live {
                         return Err("invalid journal registration".into());
                     }
                 }
-                Event::Committed { instance, .. } => {
+                Event::Resolved {
+                    instance,
+                    ticket,
+                    position,
+                    ..
+                } => {
+                    let state = states
+                        .get_mut(instance)
+                        .ok_or("unregistered journal instance")?;
+                    if state.resolve(self, instance, ticket, *position)?.as_ref() != Some(event) {
+                        return Err("inconsistent child reply".into());
+                    }
+                }
+                Event::Dispatched { instance, .. } | Event::Committed { instance, .. } => {
                     let state = states
                         .get_mut(instance)
                         .ok_or("unregistered journal instance")?;
@@ -223,8 +360,8 @@ impl Live {
 impl Runtime {
     /// Accept one durable workflow delivery on a private Unix filesystem.
     /// Use a fresh, query-bound runtime per call. Pass JSON null for status,
-    /// a start envelope to capture work, a returned next ticket to advance
-    /// one batch, or a point read to inspect the shared entity projection.
+    /// a start envelope to capture work, a returned ticket to advance a batch,
+    /// execute one child or drain pending siblings, or a point read to inspect the shared entity projection.
     /// Exact retries return current status. All instances in a directory
     /// share one revision, repository, lock and commit order.
     ///
@@ -293,8 +430,19 @@ impl Runtime {
                 if ticket.capture != state.capture || ticket.batch > state.work.completed {
                     return Err("invalid batch ticket".into());
                 }
-                if ticket.batch == state.work.completed {
+                if ticket.batch == state.work.completed && !state.active() {
                     history.events.push(state.commit(&live, instance).await?);
+                }
+            }
+            Some(action @ (Delivery::Execute { .. } | Delivery::Drain(_))) => {
+                let (ticket, position) = match action {
+                    Delivery::Execute { ticket, position } => (ticket, Some(position)),
+                    Delivery::Drain(ticket) => (ticket, None),
+                    _ => unreachable!(),
+                };
+                let state = states.get_mut(instance).ok_or("unknown instance")?;
+                if let Some(event) = state.resolve(&live, instance, &ticket, position)? {
+                    history.events.push(event);
                 }
             }
             Some(Delivery::Read { method, id }) => {

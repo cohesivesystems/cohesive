@@ -25,7 +25,9 @@ reuses one read for a capacity check and [slot assignments](Shared/Picking.lean)
 so repeated SKUs update their slots in order.
 [DurablePacking](DurablePacking.lean) uses that same
 [workflow](Shared/Packing.lean) with a [restartable journal](../../rust/DURABLE.md).
-Each delivery can run in a fresh Rust process.
+Compare `packOrder` (one commit per batch) with
+[`packByChild`](../../rust/DURABLE.md#execute-a-child-per-reservation)
+(one typed child per reservation). Each delivery can run in a fresh Rust process.
 Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
 for a runnable example.
 

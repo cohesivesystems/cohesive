@@ -96,6 +96,7 @@ enum Flow {
     Nonempty(String, String, Box<Self>),
     One(String, String, String, Box<Self>),
     ForEach(String, Iteration<String>, Box<Self>, Box<Self>),
+    InvokeProcess(Target, BTreeMap<String, Arg>, String, String),
     Advance,
     Return(String),
     Fail(String),
@@ -161,6 +162,14 @@ enum Test {
 }
 
 enum Node {
+    // Sole action of a keyed row. The step carries the compiled input
+    // projection, while the journal controls dispatch and joining.
+    Child {
+        target: Target,
+        step: usize,
+        accepted: String,
+        rejected: String,
+    },
     // A producer's step index is its lexical storage slot. There is no
     // mutable name lookup and no query execution at a later use site.
     Fetch(usize, Box<Self>),
@@ -196,6 +205,8 @@ pub(crate) struct Prepared {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
     Request,
+    Coordinator,
+    ChildRow,
     Iteration,
     ParallelRow,
     Singleton,
@@ -405,7 +416,7 @@ impl<'a> Compiler<'a> {
                 return Ok(Node::Advance);
             }
             Flow::Fetch(name, target, args, next) => {
-                if self.scope != Scope::Request
+                if !matches!(self.scope, Scope::Request | Scope::Coordinator)
                     || !valid_id(&name)
                     || self.bindings.contains_key(&name)
                 {
@@ -438,6 +449,12 @@ impl<'a> Compiler<'a> {
                 let slot = self.binding(&name)?;
                 let scope = match policy {
                     Iteration::Sequential => Scope::Iteration,
+                    Iteration::Partitioned { .. }
+                        if self.scope == Scope::Coordinator
+                            && matches!(*body, Flow::InvokeProcess(..)) =>
+                    {
+                        Scope::ChildRow
+                    }
                     _ => Scope::ParallelRow,
                 };
                 let action = self.row_program(slot, scope, *body)?;
@@ -460,6 +477,35 @@ impl<'a> Compiler<'a> {
                     policy,
                     action,
                     next: Box::new(self.flow(*next)?),
+                });
+            }
+            Flow::InvokeProcess(target, args, accepted, rejected) => {
+                if self.scope != Scope::ChildRow {
+                    return Err("invokeProcess requires a durable partitioned row".into());
+                }
+                let operation = self.linker.resolve(target.clone())?;
+                let Action::Workflow(child) = &self.linker.ops[operation].action else {
+                    return Err("expected a child workflow".into());
+                };
+                if !child.finite_child() || !child.outcomes.contains(&accepted) {
+                    return Err("expected a finite child and declared return case".into());
+                }
+                let mut copies = Vec::new();
+                let payload =
+                    self.payload(&target.id, &child.input, &Catalog::new(), args, &mut copies)?;
+                let step = self.steps.len();
+                self.steps.push(Step {
+                    operation,
+                    key: None,
+                    payload: Some(payload),
+                    copies,
+                });
+                self.outcomes.insert(rejected.clone());
+                return Ok(Node::Child {
+                    target,
+                    step,
+                    accepted,
+                    rejected,
                 });
             }
             Flow::Return(outcome) | Flow::Fail(outcome) => {
@@ -510,6 +556,10 @@ impl<'a> Compiler<'a> {
 }
 
 impl Process {
+    pub(super) fn coordinator(&self) -> bool {
+        self.entry.get("fetch").is_some()
+    }
+
     pub(super) fn prepare(self, linker: &Linker, durable: bool) -> Check<Prepared> {
         let expected = if durable {
             "continueAttempt"
@@ -526,9 +576,18 @@ impl Process {
         if self.input.0.iter().any(|(name, _)| !valid_id(name)) {
             return Err("invalid workflow field".into());
         }
+        let coordinator = durable && self.coordinator();
         let flow = serde_json::from_value(self.entry)
             .map_err(|e| format!("{}: unsupported or invalid process node: {e}", self.source))?;
-        let mut compiler = Compiler::new(linker, &self.input, Scope::Request);
+        let mut compiler = Compiler::new(
+            linker,
+            &self.input,
+            if coordinator {
+                Scope::Coordinator
+            } else {
+                Scope::Request
+            },
+        );
         let entry = compiler.flow(flow)?;
         if self.outcomes.len() != compiler.outcomes.len()
             || self
@@ -548,7 +607,10 @@ impl Process {
             steps,
             entry,
         };
-        if durable {
+        if durable && !coordinator && !program.finite_child() {
+            return Err("expected a finite local child workflow".into());
+        }
+        if coordinator {
             let partition = program.partition()?;
             let Action::Catalog(query) =
                 &linker.ops[program.steps[partition.fetch].operation].action
@@ -852,7 +914,9 @@ impl<'a> Request<'a> {
             Node::Fetch(_, next) | Node::ForEach { next, .. } => {
                 return self.check_groups(app, next);
             }
-            Node::One { .. } | Node::Advance | Node::Exit { .. } => return Ok(()),
+            Node::One { .. } | Node::Advance | Node::Exit { .. } | Node::Child { .. } => {
+                return Ok(());
+            }
         };
         if let Test::Fork { branches, .. } = test {
             let mut seen = Owners::default();
@@ -954,6 +1018,9 @@ impl<'a> Request<'a> {
             match node {
                 Node::Exit { outcome, failed } => return Ok(Some((outcome, *failed))),
                 Node::Advance => return Ok(None),
+                Node::Child { .. } => {
+                    return Err(invalid("child requires journal dispatch".into()));
+                }
                 Node::Fetch(slot, next) => {
                     let Action::Catalog(q) = &app.ops[self.program.steps[*slot].operation].action
                     else {
@@ -1088,7 +1155,7 @@ impl<'a> Request<'a> {
 // The journal can reconstruct local decisions from a single recorded
 // observation. Reject any graph that would require another external input
 // during replay. The ordinary compiler still owns typing and row scope.
-struct Partition<'a> {
+pub(super) struct Partition<'a> {
     fetch: usize,
     empty: Option<(&'a str, bool)>,
     policy: &'a Iteration<usize>,
@@ -1097,7 +1164,22 @@ struct Partition<'a> {
 }
 
 impl Prepared {
-    fn partition(&self) -> Check<Partition<'_>> {
+    // Every path terminates locally. No new reads from external adapters,
+    // nested dispatch or suspension can occur during replay.
+    fn finite_child(&self) -> bool {
+        fn local(node: &Node) -> bool {
+            match node {
+                Node::Exit { .. } => true,
+                Node::Decide(Test::Task(_) | Test::Predicate(_), yes, no) => {
+                    local(yes) && local(no)
+                }
+                _ => false,
+            }
+        }
+        self.steps.iter().all(|s| s.key.is_some()) && local(&self.entry)
+    }
+
+    pub(super) fn partition(&self) -> Check<Partition<'_>> {
         let shape =
             "journal requires fetch, optional nonempty, partitioned parallel for and terminal exit";
         fn exit(node: &Node) -> Check<(&str, bool)> {
@@ -1124,7 +1206,10 @@ impl Prepared {
         else {
             return Err(shape.into());
         };
-        if slot != fetch || action.steps.iter().any(|s| s.key.is_none()) {
+        if slot != fetch
+            || (!matches!(action.entry, Node::Child { .. })
+                && action.steps.iter().any(|s| s.key.is_none()))
+        {
             return Err(
                 "journal requires local row actions without additional database calls".into(),
             );
@@ -1139,12 +1224,24 @@ impl Prepared {
     }
 }
 
+// The operation, position, and typed payload are re-derived on restore.
+// A worker can select a registered request but cannot supply its inputs.
+#[cfg(unix)]
+#[derive(serde::Serialize, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChildRequest {
+    pub(crate) position: usize,
+    target: Target,
+    input: Json,
+}
+
 /// Replay cursor over one immutable result. Only row positions and terminal
 /// decisions are exposed to the journal. Schedules are always re-derived.
 #[cfg(unix)]
 pub(crate) struct Work<'a> {
     request: Request<'a>,
     pass: Partition<'a>,
+    children: Vec<Request<'a>>,
     rows: Vec<Row>,
     batches: Vec<Vec<usize>>,
     pub(crate) completed: usize,
@@ -1161,18 +1258,48 @@ impl<'a> Request<'a> {
         ))
     }
 
-    pub(crate) fn register(self, app: &Application, observation: &[Json]) -> Check<Work<'a>> {
+    pub(crate) fn register(self, app: &'a Application, observation: &[Json]) -> Check<Work<'a>> {
         let pass = self.program.partition()?;
         let Action::Catalog(query) = &app.ops[self.program.steps[pass.fetch].operation].action
         else {
             unreachable!("linked fetch")
         };
         let rows = capture(query, observation.to_vec())?;
-        self.preflight_rows(app, pass.action, &rows, pass.policy)?;
+        let mut children = Vec::new();
+        if let Node::Child { step, .. } = pass.action.entry {
+            let Action::Workflow(child) = &app.ops[pass.action.steps[step].operation].action else {
+                unreachable!("linked child")
+            };
+            // Bind and check every child, including later batches. Ownership
+            // follows the child's actual entity keys, never just the selector.
+            children.reserve(rows.len());
+            for row in &rows {
+                let mut input = self.input.clone();
+                input.extend_from_slice(row);
+                let bound = pass.action.bind_row(app, input)?;
+                children
+                    .push(child.bind_row(app, bound.payload(step).expect("child input").clone())?);
+            }
+            let Iteration::Partitioned { key, .. } = pass.policy else {
+                unreachable!()
+            };
+            let mut owners = Owners::default();
+            for (i, bound) in children.iter().enumerate() {
+                for task in &child.steps {
+                    let slot = task.key.expect("local child");
+                    owners.claim(app, i, task, &bound.input[slot], |j| {
+                        rows[i][*key] == rows[j][*key]
+                    })?;
+                }
+            }
+        } else {
+            self.preflight_rows(app, pass.action, &rows, pass.policy)?;
+        }
         let batches = pass.policy.batches(&rows)?;
         let terminal = rows.is_empty().then_some(pass.empty.unwrap_or(pass.done));
         Ok(Work {
             request: self,
+            children,
             pass,
             rows,
             batches,
@@ -1189,6 +1316,89 @@ impl<'a> Work<'a> {
             return None;
         }
         self.batches.get(self.completed).map(Vec::as_slice)
+    }
+
+    pub(crate) fn child_batch(&self, batch: usize) -> Option<&[usize]> {
+        if self.children.is_empty() {
+            return None;
+        }
+        self.batches.get(batch).map(Vec::as_slice)
+    }
+
+    pub(crate) fn dispatch(&self) -> Check<Option<Vec<ChildRequest>>> {
+        let Node::Child { target, .. } = &self.pass.action.entry else {
+            return Ok(None);
+        };
+        let batch = self.next().ok_or("instance already terminal")?;
+        batch
+            .iter()
+            .map(|&position| {
+                let bound = &self.children[position];
+                let input = serde_json::to_value(bound.program.input.object(&bound.input))
+                    .map_err(|e| e.to_string())?;
+                Ok(ChildRequest {
+                    position,
+                    target: target.clone(),
+                    input,
+                })
+            })
+            .collect::<Check<_>>()
+            .map(Some)
+    }
+
+    // The caller selects only unresolved positions from the active batch.
+    // Reuse local worker permits and run the linked workflow interpreter.
+    pub(crate) fn execute_children(
+        &self,
+        app: &Application,
+        positions: &[usize],
+        apply: impl Fn(usize, &str, Option<&Row>) -> Check<bool> + Sync,
+    ) -> Check<Vec<(String, bool)>> {
+        let run = |&i: &usize| {
+            let (outcome, failed) = self.children[i]
+                .run(
+                    app,
+                    &apply,
+                    |_, _| std::future::ready(Err("unexpected child read".to_owned())),
+                    std::convert::identity,
+                )
+                .now_or_never()
+                .expect("finite local child")?;
+            Ok::<_, String>((outcome.to_owned(), failed))
+        };
+        let mut results = Vec::with_capacity(positions.len());
+        for chunk in positions.chunks(EXTRA_WORKERS + 1) {
+            for result in scoped_batch(chunk, run) {
+                results.push(result?);
+            }
+        }
+        Ok(results)
+    }
+
+    pub(crate) fn join_children(&mut self, results: &[Option<(String, bool)>]) -> Check<()> {
+        let Node::Child {
+            accepted, rejected, ..
+        } = &self.pass.action.entry
+        else {
+            return Err("expected child loop".into());
+        };
+        if results.len() != self.next().ok_or("terminal parent")?.len()
+            || results.iter().any(Option::is_none)
+        {
+            return Err("incomplete child batch".into());
+        }
+        let refused = results
+            .iter()
+            .flatten()
+            .any(|(outcome, failed)| *failed || outcome != accepted);
+        self.finish_batch(refused.then_some((rejected, false)));
+        Ok(())
+    }
+
+    fn finish_batch(&mut self, exit: Option<(&'a str, bool)>) {
+        self.completed += 1;
+        self.terminal =
+            exit.or_else(|| (self.completed == self.batches.len()).then_some(self.pass.done));
     }
 
     // Each batch uses the same worker budget, rejection priority and
@@ -1218,9 +1428,7 @@ impl<'a> Work<'a> {
             }
         };
         let exit = parallel_rows([batch], run, true).await?;
-        self.completed += 1;
-        self.terminal =
-            exit.or_else(|| (self.completed == self.batches.len()).then_some(self.pass.done));
+        self.finish_batch(exit);
         Ok(())
     }
 }

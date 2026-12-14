@@ -28,6 +28,28 @@ open scoped Cohesive.WorkflowSyntax
 #guard (workflowField (i := Workflow.Focus .nil (.field "lines" (.collection .nil) .nil))
   (k := .collection .nil) (.down .here .here)).isNone
 
+-- The child input and accepted case belong to the child declaration.
+example : True := by
+  fail_if_success
+    let _ : Workflow PickingRequest PackingResult :=
+      workflow "bad" 1 fun req => do
+        let rows ← fetch reservations { orderId := req.orderId, minimum := 0 }
+        parallel for x in rows partition by x.sku limit 2 do
+          require child packReservation {
+            sku := x.sku, orderId := req.orderId, units := x.sku, capacity := req.capacity
+          } returns .packed else .unavailable
+        return .packed
+  fail_if_success
+    let _ : Workflow PickingRequest PackingResult :=
+      workflow "bad" 1 fun req => do
+        let rows ← fetch reservations { orderId := req.orderId, minimum := 0 }
+        parallel for x in rows partition by x.sku limit 2 do
+          require child packReservation {
+            sku := x.sku, orderId := req.orderId, units := x.quantity, capacity := req.capacity
+          } returns .unavailable else .unavailable
+        return .packed
+  trivial
+
 -- Unknown columns, incompatible scalar types and escaped row handles must
 -- all fail at elaboration, independently of database admission.
 example : True := by
@@ -254,8 +276,14 @@ private def tracePacking (id : String) (capacity : Int) : IO Lean.Json := do
     let slots ← ofExcept (slotValues (← get).slots)
     let batch := Lean.Json.mkObj [("positions", Lean.toJson positions), ("slots", slots)]
     modify fun t => { t with batches := t.batches.push batch }
-  let (result, trace) ← IO.ofExcept ((packOrder.run reads.partition args packStep reader audit).run
-    { slots := initial })
+  -- The inline and child versions must agree on every admission boundary,
+  -- including the successful siblings of a rejected child.
+  let execute := fun (program : Workflow PickingRequest PackingResult) =>
+    IO.ofExcept ((program.run reads.partition args packStep reader audit).run { slots := initial })
+  let (result, trace) ← execute packOrder
+  let (joined, children) ← execute packByChild
+  unless result.outcome.wire == joined.outcome.wire && result.failed == joined.failed &&
+      trace.batches == children.batches do throw (IO.userError "child execution differs from inline packing")
   return Lean.Json.mkObj [("args", encode PickingRequest args), ("outcome", .str result.outcome.wire),
     ("batches", Lean.toJson trace.batches), ("slots", ← IO.ofExcept (slotValues trace.slots))]
 

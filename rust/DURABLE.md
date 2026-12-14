@@ -77,14 +77,61 @@ The duplicate delivery still reports one completed batch and position
 and X holds five. Try a fresh directory with capacity four to see
 `Unavailable` and two units of X retained.
 
+## Execute a child per reservation
+
+Use `require child` when each reservation needs its own durable request and
+terminal reply. The [parent](../lean/Examples/Shared/Packing.lean) passes
+only the fields in the child's input schema.
+
+```lean
+parallel for line in lines partition by line.sku limit 2 do
+  require child packReservation {
+    sku := line.sku, orderId := request.orderId,
+    units := line.quantity, capacity := request.capacity
+  } returns .packed else .unavailable
+```
+
+Continue in the same shell with a fresh repository. Dispatch X and Y, then
+execute Y twice to simulate a lost reply. The second delivery reports the
+same result. The parent still has zero completed batches because X is pending.
+
+```sh
+mkdir "$work/children"
+resume_children() {
+  cohesive-runtime resume "$app" "$work/children" pack-B "$binding" "$pins"
+}
+echo '{"start":{"method":"packByChild","body":{"orderId":"A","capacity":5}}}' | resume_children > "$work/parent"
+next_delivery "$work/parent" | resume_children > "$work/dispatched"
+python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["children"][1]["next"]))' < "$work/dispatched" > "$work/y"
+resume_children < "$work/y" > "$work/partial"
+resume_children < "$work/y"
+next_delivery "$work/partial" | resume_children > "$work/joined"
+next_delivery "$work/joined" | resume_children > "$work/later"
+next_delivery "$work/later" | resume_children
+echo '{"read":{"method":"pick","id":"X"}}' | resume_children
+```
+
+Draining the first batch commits X at position 0. Only then can the parent
+dispatch the second X at position 1. The final drain returns `Packed`, and
+the read shows five units. To automate the whole pass, follow the parent's
+`next` until it disappears. Use each child's `next` for finer control.
+
 ## Delivery and recovery contract
 
 | Input | Durable effect |
 | --- | --- |
 | `start` | Bind the instance to a method and typed body. Capture one complete result under the approved physical plan. An empty bag takes the authored empty or success exit. |
-| Returned `next` | Commit exactly the indicated batch. A domain rejection retains successful sibling writes and stops later batches. An execution fault publishes no part of this batch. |
+| `advance` | Commit an inline batch or persist every child request in the next batch before executing any of them. |
+| `execute` | Run one pending child identified by the batch ticket and original row position. Commit its local decisions and terminal reply together. |
+| `drain` | Run all outstanding siblings within the local worker budget. Publish their decisions and replies together. |
 | `null` | Inspect current progress. A terminal reply has an outcome and no next delivery. |
 | `read` | Execute an admitted point projection against the current shared repository. |
+
+The last reply joins the batch in the same commit. Only a successful return
+of the declared case satisfies `returns`. A different case or authored
+failure takes the parent's `else` exit after all siblings finish. Earlier
+writes remain visible and later batches never start. An execution fault
+publishes none of that delivery's decisions. Retry the same ticket.
 
 Reuse the instance ID after a lost reply. An identical start or a previously
 accepted ticket returns current status. A different body, wrong capture
@@ -96,11 +143,16 @@ query. Each invocation still validates the deployment and approved pins.
 The [Rust interpreter](src/plan/application/process.rs) accepts one fetch
 of scalar rows, an optional nonempty guard, one partitioned parallel loop
 and a terminal exit. The row body may use predicates, local point reads
-and local transitions. The [journal](src/host/runtime/durable.rs) replays
+and local transitions. Alternatively, its sole statement can invoke one
+finite child with exactly those local capabilities. Register the child
+in `workflows` with `.continueAttempt` and no endpoint. The host checks
+all projected inputs and actual child entity keys before admitting work.
+The [journal](src/host/runtime/durable.rs) replays
 these pure decisions over private state from the exact application seeds.
 The application digest pins the workflow, entities and partition. Capture
 identity also covers the physical pins, instance, method, arguments and
-ordered rows. Restore rechecks the schedule, exits and final entity digest.
+ordered rows. Restore rechecks the schedule, projected child
+requests, exact replies, exits and final entity digest.
 The durable state is the ordered event history. There is no separate entity
 write that can get ahead of the cursor.
 
@@ -110,11 +162,12 @@ plaintext requests and query results. Checksums detect corruption. They
 provide no authentication or protection against replacing a file with an
 older valid history. Cooperating writers share one application lock.
 Concurrent attempts can fail with a lock error. Retry the same delivery.
-Instances share state and can interleave at batch boundaries. The query
+Instances share state and can interleave between deliveries, including
+between two child commits. The query
 database is read-only and does not hold the workflow's entity state.
 
 This target is for small local runs. Replay and file replacement cost
 grow with the complete history. There is no compaction, background
 dispatcher, cross-host fencing, automatic migration, cancellation or
-external child execution. See the [C# comparison](RELATIONS-PARITY.md#recovering-a-captured-pass)
+remote child execution. See the [C# comparison](RELATIONS-PARITY.md#recovering-a-captured-pass)
 and [restart tests](../lean/Tests/DurablePacking.py).

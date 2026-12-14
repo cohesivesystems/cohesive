@@ -986,7 +986,14 @@ To recover the pass after a restart, the
 workflow body with `recovery := .continueAttempt` and declares
 `repository := .durableAtomicEntity` on the application. The
 [local journal](../rust/DURABLE.md) freezes the ordered bag once and
-records one batch per activation. `Workflow.run` remains a finite
+supports inline batches or one child workflow per row. For a child, use
+`require child packReservation { ... } returns .packed else .unavailable`
+as the sole statement of a partitioned loop. Register both workflows with
+`.continueAttempt`. Lean checks the input projection, return case and exact
+registered child definition. The [child walkthrough](../rust/DURABLE.md#execute-a-child-per-reservation)
+shows how a sibling can finish and survive a restart before the batch joins.
+
+`Workflow.run` remains a finite
 reference interpreter. Its optional `onKeyedBatch` callback reports each
 drained batch's binding and original positions for differential testing.
 

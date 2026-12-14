@@ -337,6 +337,12 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
   | forEach {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
       (policy : Workflow.Iteration (Path row text)) (action : Body (Workflow.Focus input row) result)
       (next : Body input result) : Body input result
+  /-- Invoke one exact finite child per keyed occurrence. Keep its body
+  for reference execution and link-time equivalence, then emit only the
+  target, input projection and typed terminal mapping. -/
+  | invokeProcess {params : Shape} {out : EnumSchema} (target : IR.Process.Ref)
+      (entry : Body params out) (args : Expr input .nil (object params))
+      (accepted : Case out) (rejected : Case result) (next : Body input result) : Body input result
   /-- Complete one iteration. Legal only in a row action. -/
   | advance : Body input result
   /-- Successful terminal outcome. -/
@@ -447,13 +453,16 @@ private def Workflow.checkAccess {i : Shape} (request : Record i) (task : Workfl
   return some access
 
 -- Row-derived keys and payloads become available only after a complete read.
-private def Workflow.checkBody {i : Shape} (request : Record i) (inParallelRow : Bool) :
+private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Record i) (inParallelRow : Bool) :
     Workflow.Body i result → Except String (List Access)
   | .done _ | .fail _ | .advance => pure []
   | .fetch _ _ _ next | .nonempty _ _ _ next => checkBody request inParallelRow next
   | .forEach _ _ policy _ next => do
     discard policy.lower
     checkBody request inParallelRow next
+  | .invokeProcess _ entry args _ _ next => do
+    unless inParallelRow && (next matches .advance) do throw "expected a single partition child"
+    checkBody (args.eval request ()) true entry
   | .one .. => pure [] -- The continuation is checked once its singleton is known.
   | .effect _ => throw "workflow requires a process adapter"
   | .perform task yes no => do
@@ -531,7 +540,7 @@ where
   observation (bags : Std.TreeMap String (List Json)) (name : String) : m (List Json) := do
     let some data := bags[name]? | throwThe String s!"unbound query result '{name}'"
     return data
-  go {i : Shape} (x : Record i) (bags : Std.TreeMap String (List Json)) :
+  go {i : Shape} {result : EnumSchema} (x : Record i) (bags : Std.TreeMap String (List Json)) :
       Body i result → m (Option (Terminal result))
     | .advance => pure none
     | .done value => pure (some ⟨value, false⟩)
@@ -598,6 +607,10 @@ where
             if let some exit ← runBatch batch then return some exit
             batch := #[]
         if let some exit ← runBatch batch then return some exit
+      go x bags next
+    | .invokeProcess _ entry args accepted rejected next => do
+      let some child ← go (args.eval x ()) {} entry | throwThe String "child did not terminate"
+      if child.failed || child.outcome.wire != accepted.wire then return some ⟨rejected, false⟩
       go x bags next
     | .perform task yes no => do if ← perform x task then go x bags yes else go x bags no
     | .choice test yes no => if test.eval x () then go x bags yes else go x bags no
