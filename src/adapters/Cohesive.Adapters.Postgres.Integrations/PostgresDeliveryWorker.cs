@@ -20,6 +20,7 @@ public sealed class PostgresDeliveryWorker : BackgroundService
     readonly int routeIndex;
     readonly PostgresCatalogSchema schema;
     readonly string park;
+    readonly string inspect;
     volatile bool validated;
 
     sealed record Attempt(string Id, uint Version, int Count, DeliveryRoute Route, string Key,
@@ -51,13 +52,25 @@ public sealed class PostgresDeliveryWorker : BackgroundService
         park = $"UPDATE {table} SET {due} = 'infinity' WHERE {scope} = $1 AND {id} = $2 AND xmin = $3";
         var pending = string.Join(" OR ", routes.Select(r => $"({r.Predicate})"));
         var choose = string.Join(" ", routes.Select((r, i) => $"WHEN {r.Predicate} THEN {i}"));
+        // Use one ordered choice for eligibility, the claim, the historical migration and inspection.
+        var route = $"CASE {choose} END";
         var keys = string.Join(" ", routes.Select((r, i) => $"WHEN {i} THEN e.{r.Key}"));
+        var selectedKey = $"CASE ({route}) {keys} END";
+        KeyBackfillSql = $"""
+            UPDATE {table} AS e SET delivery_key = {selectedKey}
+            WHERE e.{scope} = $1 AND e.delivery_key IS NULL AND ({pending})
+            """;
+        inspect = $"""
+            SELECT e.delivery_attempts, e.{due} = 'infinity'::timestamptz, e.delivery_key,
+                {route}, {selectedKey}
+            FROM {table} AS e WHERE e.{scope} = $1 AND e.{id} = $2
+            """;
         // Preserve the repository's read layout, including the post-claim concurrency token.
         var columns = string.Join(", ", mapping.Fields.Select(f => $"e.{f.Column.ToSql(dialect)}"));
         routeIndex = mapping.Fields.Length + 2;
         claim = $"""
             WITH due AS (
-                SELECT e.{id} AS subject, CASE {choose} END AS route
+                SELECT e.{id} AS subject, {route} AS route
                 FROM {table} e
                 WHERE e.{scope} = $1 AND e.{due} <= statement_timestamp() AND ({pending})
                 ORDER BY e.{due}, e.{id} LIMIT $2 FOR UPDATE SKIP LOCKED
@@ -69,6 +82,37 @@ public sealed class PostgresDeliveryWorker : BackgroundService
             FROM due WHERE e.{scope} = $1 AND e.{id} = due.subject
             RETURNING {columns}, e.{mapping.VersionColumn.ToSql(dialect)}, e.xmin, due.route, e.{id}, e.delivery_key, e.delivery_attempts
             """;
+    }
+
+    /// <summary>Parameterized PostgreSQL UPDATE to pin eligible rows with no outstanding key.</summary>
+    /// <remarks>Export from the original reviewed routes before changing selectors or route order.
+    /// Preserve the SQL with the migration. Bind the authorized partition as text parameter $1 after
+    /// draining workers and adding the delivery columns. Includes leased rows. Leaves pins, attempt
+    /// counts and due times intact. No input, provider key or partition value is embedded.</remarks>
+    public string KeyBackfillSql { get; }
+
+    /// <summary>Read delivery metadata for one entity without claiming work or contacting a provider.</summary>
+    /// <param name="entityId">Entity identity in this worker's authorized partition.</param>
+    /// <param name="cancellationToken">Cancellation for the database read.</param>
+    /// <returns>A point-in-time view under the current routes, or null for a missing entity.</returns>
+    /// <exception cref="ArgumentException">The identity is blank.</exception>
+    /// <exception cref="PostgresSchemaValidationException">The delivery schema is incompatible.</exception>
+    public async Task<PostgresDeliveryState?> InspectAsync(string entityId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(entityId);
+        await EnsureSchemaAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = database.CreateCommand(inspect);
+        command.Parameters.AddWithValue(partition);
+        command.Parameters.AddWithValue(entityId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+        var pinned = !reader.IsDBNull(2);
+        var eligible = !reader.IsDBNull(3);
+        // Match the dispatcher's ordinal semantics even with a case-insensitive database collation.
+        bool? matches = pinned && eligible
+            ? !reader.IsDBNull(4) && string.Equals(reader.GetString(2), reader.GetString(4), StringComparison.Ordinal)
+            : null;
+        return new(reader.GetInt32(0), reader.GetBoolean(1), eligible, pinned, matches);
     }
 
     async Task EnsureSchemaAsync(CancellationToken ct)
@@ -178,3 +222,11 @@ public sealed record DeliveryBatch(int Recorded, int Deferred, int Parked, int S
     /// <summary>Total attempts, including those without a new receipt.</summary>
     public int Claimed => Recorded + Deferred + Parked + Superseded;
 }
+
+/// <summary>Operator view of a single row. Key values and provider inputs stay private.</summary>
+/// <param name="Attempts">Claims made since the last receipt.</param>
+/// <param name="Parked">Automatic retries are suspended until an operator intervenes.</param>
+/// <param name="Eligible">A route matches the current entity, independently of scheduling.</param>
+/// <param name="HasPinnedKey">An outstanding provider key is retained.</param>
+/// <param name="KeyMatches">Ordinal agreement with the selected key, or null without a pin or eligible route.</param>
+public sealed record PostgresDeliveryState(int Attempts, bool Parked, bool Eligible, bool HasPinnedKey, bool? KeyMatches);

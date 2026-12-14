@@ -65,4 +65,18 @@ delivery_attempts integer NOT NULL DEFAULT 0
 
 For an upgrade, drain previous workers, retain the existing due column and add the two delivery columns. In that migration, backfill `delivery_key` for unresolved work using the **original** provider key and route. Reconcile ambiguous rows first. A new worker cannot reconstruct an absent pin from an earlier binary.
 
+Export `worker.KeyBackfillSql` **from the original declarations**, before changing any route. Keep the generated SQL as a reviewed migration artifact. It selects the first eligible route even for leased rows, preserves existing pins and leaves scheduling metadata unchanged. Apply it after adding the columns and before starting the new worker.
+
+```csharp
+await using var backfill = database.CreateCommand(await File.ReadAllTextAsync("pin-original-keys.sql"));
+backfill.Parameters.AddWithValue(partition);
+await backfill.ExecuteNonQueryAsync(ct);
+```
+
+Never regenerate that migration from a replacement with changed selectors. The original declarations must describe all outstanding work. If the historical selectors or inputs are unknown, reconcile with the provider before enabling delivery.
+
+### Inspecting a row
+
+`await worker.InspectAsync(id, ct)` reads one row in the bound partition without claiming work or making a provider call. It returns null for a missing row. `Eligible` describes the current guards, independent of the lease. `Parked` means retries are suspended. `KeyMatches` compares the current selector against the outstanding pin and is null without both. A mismatch describes the current data. Consult the worker log for the original parking reason. Keys and payloads stay private.
+
 Index the partition, due time and entity id in that order. For mostly completed workloads consider a partial index restricted to outstanding work. Check the plan against representative data and ensure the predicate covers every bound route.

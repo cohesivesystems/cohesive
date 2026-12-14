@@ -85,6 +85,13 @@ public sealed class PostgresEntityDeliveryTests
             await command.ExecuteNonQueryAsync();
         }
 
+        internal async Task<int> Backfill(string sql, string partition = "one")
+        {
+            await using var command = db.CreateCommand(sql);
+            command.Parameters.AddWithValue(partition);
+            return await command.ExecuteNonQueryAsync();
+        }
+
         internal async Task WithFirstJobLocked(Func<Task> run)
         {
             await using var connection = await db.OpenConnectionAsync();
@@ -132,11 +139,11 @@ public sealed class PostgresEntityDeliveryTests
                 record: publish, receipt: j => j.Published, reference: r => r.Reference, outstanding: j => j.Publish);
 
         internal PostgresDeliveryWorker Worker(HttpClient client, PostgresDeliveryOptions? options = null,
-            bool wrongTransition = false, bool wrongContract = false) =>
+            bool wrongTransition = false, bool wrongContract = false, bool changedKey = false) =>
             storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
             {
                 var rendering = jobs.RequestEffect(model.Render,
-                    key: j => j.RenderKey, input: j => new(j.Id), record: wrongTransition
+                    key: changedKey ? j => j.PublishKey : j => j.RenderKey, input: j => new(j.Id), record: wrongTransition
                         ? jobs.Transition<Receipt, bool>(new("studio/wrong"), new("1"), t => t
                             .Set(new("wrong-field"), j => j.Published, (_, r) => r.Reference).Return(true))
                         : render, receipt: j => j.Rendered, reference: r => r.Reference);
@@ -524,6 +531,55 @@ public sealed class PostgresEntityDeliveryTests
         using var good = Client((_, _) => Task.FromResult(Accepted("retained")));
         using var repaired = fixture.Worker(good);
         Assert.Equal(new DeliveryBatch(1, 0, 0, 0), await repaired.RunBatchAsync());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task BackfillPinsOnlyEligibleUnpinnedRowsIncludingLeasesAndRespectsPartition()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        await fixture.Sql("""
+            UPDATE #table SET next_attempt=now()+interval '1 hour' WHERE tenant='one';
+            INSERT INTO #table VALUES ('b','one','rb','pb',true,'ready','',1),
+                                      ('c','one','rc','pc',false,'ready','',1),
+                                      ('d','one','rd','pd',true,'ready','done',1);
+            INSERT INTO #table VALUES ('e','one','re','pe',true,'','',1,'infinity','earlier',7);
+            """);
+        using var client = Client((_, _) => throw new Xunit.Sdk.XunitException("No provider calls expected"));
+        using var worker = fixture.Worker(client);
+        Assert.Null(await worker.InspectAsync("missing"));
+        Assert.Equal(new PostgresDeliveryState(0, false, true, false, null), await worker.InspectAsync("a"));
+        Assert.Equal(2, await fixture.Backfill(worker.KeyBackfillSql));
+        Assert.Equal(0, await fixture.Backfill(worker.KeyBackfillSql));
+        Assert.Equal(new PostgresDeliveryState(0, false, true, true, true), await worker.InspectAsync("a"));
+        Assert.Equal(new PostgresDeliveryState(0, false, true, true, true), await worker.InspectAsync("b"));
+        Assert.Equal(new PostgresDeliveryState(0, false, false, false, null), await worker.InspectAsync("c"));
+        Assert.Equal(new PostgresDeliveryState(0, false, false, false, null), await worker.InspectAsync("d"));
+        Assert.Equal(new PostgresDeliveryState(7, true, true, true, false), await worker.InspectAsync("e"));
+        Assert.Equal(("existing-render", 0, false, true), await fixture.Claim());
+        Assert.Equal(1, await fixture.Backfill(worker.KeyBackfillSql, "two"));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task HistoricalBackfillDetectsChangedSelectorAndInspectionSurvivesRestart()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        using var client = Client((_, _) => throw new Xunit.Sdk.XunitException("No provider calls expected"));
+        using var original = fixture.Worker(client);
+        using var changed = fixture.Worker(client, changedKey: true);
+        Assert.NotEqual(original.KeyBackfillSql, changed.KeyBackfillSql);
+        Assert.Equal(1, await fixture.Backfill(original.KeyBackfillSql));
+        Assert.Equal(0, await fixture.Backfill(changed.KeyBackfillSql));
+        Assert.Equal(new PostgresDeliveryState(0, false, true, true, false), await changed.InspectAsync("a"));
+        Assert.Equal(new DeliveryBatch(0, 0, 1, 0), await changed.RunBatchAsync());
+        using var restart = fixture.Worker(client, changedKey: true);
+        var parked = await restart.InspectAsync("a");
+        Assert.Equal(new PostgresDeliveryState(1, true, true, true, false), parked);
+        Assert.DoesNotContain("existing-", JsonSerializer.Serialize(parked));
+        Assert.Equal(new PostgresDeliveryState(1, true, true, true, true), await original.InspectAsync("a"));
+        Assert.Equal(("existing-render", 1, true, true), await fixture.Claim());
+        Assert.Equal("//7,//8", await fixture.Status());
     }
 
     [Fact]
