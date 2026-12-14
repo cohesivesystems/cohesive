@@ -37,11 +37,14 @@ jobs:
         run: |
           lake build
           lake env lean --run Tests/SMT.lean
-          lake env lean --run Tests/Enums.lean
-          lake env lean Tests/Entities.lean
-          for entry in Examples/*.lean; do
-            lake env lean --run "$entry" > /dev/null
-          done
+      - name: Check portable applications against the Rust HTTP runtime
+        run: |
+          cargo fmt --check --manifest-path ../rust/Cargo.toml
+          bash ../rust/package.sh
+          sdk=$(mktemp -d)
+          tar -xzf ../rust/target/cohesive-sdk.tar.gz -C "$sdk"
+          cd "$sdk"
+          PATH="$sdk/bin:$PATH" python3 Tests/Runtime.py
       - name: Verify C# bridge and solver protocol
         run: |
           dotnet build Bridge -m:1

@@ -1,7 +1,8 @@
 # Cohesive Lean SDK
 
-Start with the [runnable examples](Examples/README.md) and the
-[implementation roadmap](ROADMAP.md).
+Start with the [runnable examples](Examples/README.md) and
+[Rust host guide](../rust/README.md). The [implementation roadmap](ROADMAP.md)
+tracks which semantics reach the runtime.
 
 From this directory with Lean 4.36.0, use `lake build Cohesive` for the SDK,
 `lake build Examples` for the examples and proofs, or `lake build` for both
@@ -67,6 +68,7 @@ Its seeds are rows. The exporter derives each ID and collects the root and
 its direct targets in canonical ID order. Both export and runtime admission
 reject key writes, including writes in branches. The portable target currently
 supports one root per artifact and no refinements on reference targets.
+See the [partitioned HTTP example](../rust/README.md#partitioned-entities).
 Run `lake build Examples.Fulfillment` followed by
 `lake env lean Tests/Entities.lean` for the positive and negative type checks.
 
@@ -102,7 +104,8 @@ Write event fields and response cases in declaration order. Lean checks names,
 types and completeness, even for enum members the current body never returns.
 The portable target accepts flat scalar event fields and literal enum returns
 and rejections. The two-argument `Application` keeps legacy text outputs.
-JSON decisions use enum wire tokens. Run
+[HTTP examples](../rust/README.md#partitioned-entities) show
+how the same decisions use enum wire tokens. Run
 `lake env lean --run Examples/Fulfillment.lean fixtures` to inspect them.
 
 ## Checked inventory arithmetic
@@ -131,8 +134,11 @@ declared invariant. Arithmetic in input predicates and state invariants is
 currently unsupported by the portable target.
 
 To see a failure, remove the guard ending in `.insufficientStock;` in a copy
-of the example after building its imports. Run `lake env lean --run Copy.lean` on the copy. A request to reserve one from zero produces a negative candidate.
+of the example after building its imports. Run `cohesive verify` on that
+copy. A request to reserve one from zero produces a negative candidate.
 The exporter replays the solver assignment through Lean and refuses to publish.
+[Runtime tests](Tests/Runtime.py) exercise this edit and a calculation whose
+intermediate overflows even though its final mathematical result would fit.
 
 ## Named schemas and command validation
 
@@ -185,14 +191,15 @@ validity. The sample theorem `admitted_limits` uses this contract.
 [Validation.lean](Cohesive/Model/Validation.lean) proves that the predicate domain
 used for invariant checking includes every valid command. Ranges lower to
 ordinary comparisons. Export rejects unsatisfiable predicates. Bounds on
-UTF-16 length and collection count run in Lean and are omitted
+UTF-16 length and collection count run in Lean and Rust and are omitted
 from the SMT query. Consequently the solver can consider more commands
 than the runtime accepts. A counterexample outside the bounds blocks
 export as unresolved. Predicate satisfiability alone cannot establish that
 the full contract has an inhabitant.
 
 Run `lake build Cohesive.Portable` and `lake env lean --run Examples/Stock.lean fixtures`
-for the 60 reference cases.
+for the 60 reference cases. See the [HTTP example](../rust/README.md#validate-a-stock-command)
+for the deployed behavior.
 
 ## Closed enums
 

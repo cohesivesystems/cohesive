@@ -1,0 +1,296 @@
+# Lean applications on the Rust host
+
+[Prototype #700](https://github.com/cohesivesystems/cohesive/issues/700) builds
+on the Lean semantics from #687. Start with the [examples](../lean/Examples/README.md)
+or [model roadmap](../lean/ROADMAP.md). The Rust path runs without .NET,
+Azure or application-specific Rust code.
+
+## Runtime layout
+
+| Module | Responsibility |
+| --- | --- |
+| [plan](src/plan/mod.rs) | Decode the envelope, check its digest and prepare one immutable revision |
+| [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
+| [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
+| [host](src/host/mod.rs) and [HTTP](src/host/http.rs) | Publish revisions, own in-memory rows and commit under a per-key lock |
+| [cohesive](src/bin/cohesive.rs) and [cohesive-runtime](src/bin/cohesive-runtime.rs) | Build and watch sources, or run an existing artifact |
+
+## Run the sample
+
+With the host-platform SDK archive unpacked, install the Lean version in
+`lean-toolchain` via elan and put Z3 on PATH. CI uses `z3-solver==4.13.4.0`.
+From the extracted directory run
+
+```sh
+export PATH="$PWD/bin:$PATH"
+cohesive dev
+```
+
+To build both archives from this checkout, use Rust with edition 2024 support
+and the same Lean and Z3 tools. From the repository root run
+
+```sh
+bash rust/package.sh
+cd lean
+export PATH="$PWD/../rust/target/release:$PATH"
+cohesive dev
+```
+
+Try these requests from another terminal. The revision appears in
+`x-cohesive-revision`. The first activation returns the previous label
+`pending` followed by `activated`, even though the new label is `active`.
+
+```sh
+curl -i -H 'Content-Type: application/json' -d '{"ExpectedBlockers":0}' http://127.0.0.1:8787/drivers/ready/activate
+curl -i -H 'Content-Type: application/json' -d '{"ExpectedBlockers":1}' http://127.0.0.1:8787/drivers/blocked/activate
+```
+
+The second request returns 422. To see a compatible edit, insert
+`require cmd.ExpectedBlockers <= 0 else "stale";` before the existing guards
+in `Examples/Fleet.lean`. Repeat the second request for 409. Repeating the first still
+returns `already-active`. Undo the edit, then remove the zero-blocker guard.
+The compiler prints the violating state, command and candidate. That revision
+cannot replace the current one. Restore the guard before building.
+
+```sh
+cohesive verify
+lake env lean --run Examples/Fleet.lean check
+cohesive build Examples/Fleet.lean fleet.cohesive
+COHESIVE_ADDR=127.0.0.1:8788 cohesive-runtime run fleet.cohesive
+```
+
+The default entry and output are `Examples/Fleet.lean` and `fleet.cohesive`. The
+standalone service archive contains only `cohesive-runtime` and the artifact.
+Unpack it on the same OS and architecture and run
+`./cohesive-runtime run fleet.cohesive`. The process starts with the declared
+seeds every time. Keep the sample on loopback. It has no authentication.
+
+## Try an enum transition
+
+[Orders.lean](../lean/Examples/Orders.lean) is a one-transition schema example. It adds
+an expected-status check to the Aspire-first draft submission rule so both
+input and state exercise the same enum. It has no stock or reservation effects.
+From `lean/` with the CLI and solver on PATH run
+
+```sh
+cohesive build Examples/Orders.lean orders.cohesive
+cohesive-runtime run orders.cohesive
+```
+
+```sh
+curl -i -H 'Content-Type: application/json' -d '{"expected":"Draft"}' http://127.0.0.1:8787/orders/example/submit
+```
+
+The first request returns Submitted. Repeating it returns the stale rejection.
+A lowercase `draft` or a numeric position is an invalid wire value. Use
+`cohesive dev Examples/Orders.lean` for live edits. A change to any enum used by
+retained state blocks publication, even when the initial seed still decodes.
+The current policy requires an explicit restart, which loses in-memory state.
+
+Enum applications without validation or collections use IR v2. Its `enums` catalog binds each ID to
+one revision with unique case IDs and JSON strings. Fields reference the ID.
+Literal expressions carry the ID and case ID. Preparation checks both and
+resolves the wire code once. The interpreter supports IR versions 1 through 7.
+
+## Partitioned entities
+
+Run `cohesive dev Examples/Fulfillment.lean` from the Lean project directory
+or the SDK root. Try the same local reservation ID in two partitions.
+
+```sh
+for partition in west east west; do
+  curl -i -H 'Content-Type: application/json' -d '{"reason":"OrderCancelled"}' \
+    "http://127.0.0.1:8787/partitions/$partition/reservations/r1/mark-released"
+done
+```
+
+The first two calls return HTTP 200 with `Marked` and one event each.
+The third returns HTTP 409 with `AlreadyMarked` and an empty event list.
+A missing reason or an internal case ID such as `cancelled` returns HTTP 422.
+This example sets one reservation's release flag. It performs no stock
+update or order lookup. The caller-selected partition identifies a row.
+Production deployments would need separate authorization.
+
+Explicit entity declarations use the domain catalog introduced in IR v5. [Plan preparation](src/plan/entities.rs)
+resolves the root from `domain.entities`, then checks reference target IDs,
+revisions, field types and selector positions. Each identity and partition
+value must be a nonempty ASCII token containing only letters, digits,
+underscores or hyphens. The same restriction applies to referenced IDs.
+Reload requires compatible root and target definitions, including enum
+wire codes. The in-memory host indexes rows by partition and local ID
+within the active entity. Legacy models retain their string keys.
+
+IR v6 adds `outputs.event` (an ordered field shape) and `outputs.outcome`
+(an enum ID) to either key model. The command keeps the existing input
+contract. Event expressions are ordered name/expression pairs, evaluated
+against the original snapshot and normalized command. Each return, guard
+rejection and HTTP mapping names a stable case ID in the outcome schema.
+[Admission](src/plan/transitions.rs) checks every branch and requires one
+response per declared case in order. The decision uses the catalog's JSON
+token. Earlier formats continue to use text emissions and outcomes.
+
+Decisions project reference keys from the
+resulting row. A key includes the entity ID, revision, partition and local ID.
+Cross-entity queries and referential integrity checks are outside this slice.
+
+## Checked stock adjustments
+
+Start `cohesive dev Examples/Inventory.lean` and send the
+[reserve and release requests](../lean/Examples/README.md#reserve-and-compensate).
+The inventory host exposes one POST at `/partitions/{partition}/inventory/{id}/adjust`.
+The `change` field selects the branch on a single locked row.
+
+| Condition | HTTP | Result |
+| --- | --- | --- |
+| Missing or malformed input, including a quantity outside signed 32-bit bounds | 422 | Validation issues |
+| Nonpositive quantity | 422 | `InvalidQuantity` |
+| Reserve exceeds available stock | 409 | `InsufficientStock` |
+| Release would exceed 2,147,483,647 | 409 | `CapacityExceeded` |
+| Applied change | 200 | `Reserved` or `Released` |
+
+IR v7 enables `add` and `sub` in transition guards and bodies. The compiler
+checks [every evaluated intermediate](../lean/Cohesive/Portable/Arithmetic.lean)
+over the admitted input and state domain, including computations in events.
+The [shared evaluator](src/plan/expressions.rs) uses checked signed 64-bit
+operations. If a malformed producer supplies an
+overflowing computation despite the verification marker, the host returns
+HTTP 500 and discards the entire candidate and its events. Arithmetic in input predicates and invariants fails plan preparation.
+
+## Validate a stock command
+
+[Stock.lean](../lean/Examples/Stock.lean) reuses the named schemas `Quantity` and
+`ShortNote` across state and command fields. The only additional input rules
+are interval ordering and recipient count. From `lean/`
+run `cohesive dev Examples/Stock.lean` with the CLI and Z3 on PATH. In another terminal
+try a reversed interval and a missing name.
+
+```sh
+curl -i -H 'Content-Type: application/json' \
+  -d '{"low":5,"high":2,"notify":[{}]}' http://127.0.0.1:8787/stock/ready/limits
+```
+
+The host returns HTTP 422 with this body.
+
+```json
+{
+  "errors": [
+    {"path":"/notify/0/name","code":"required","message":"missing field 'name'"},
+    {"path":"/high","code":"limits.order","message":"High must be at least low."}
+  ],
+  "truncated":false
+}
+```
+
+Try `{"low":1,"high":2,"notify":[{"name":"Jo"}]}`. The command applies
+and emits the empty string. Explicit `"note":null` emits `"none"`. Omission
+and null each require their own typed scalar default. Both defaults still
+pass through the rules. The same valid command at `/stock/locked/limits`
+returns a 409 decision with outcome `locked`.
+
+[Named scalar refinements](../lean/README.md#named-schemas-and-command-validation)
+use IR v4. Its `refinements.schemas` array is sorted by ID. Each entry
+contains a revision, code, message and either integer range or text length.
+The ordered `refinements.state` and `refinements.command` bindings pair field
+names with IDs. A definition is stored once and participates in the model
+digest. Preparation rejects unresolved IDs, duplicate bindings and
+incompatible base kinds. The runtime checks initial rows
+and candidate states against their refinements and the explicit invariant.
+Changing a retained state's binding or definition requires an explicit
+restart. This in-memory adapter discards data on restart.
+
+Applications with defaults, input rules or command collections and no named
+refinements use IR v3.
+[Plan preparation](src/plan/validation.rs) resolves field names to slots,
+checks default types and unique triggers, and checks each predicate against
+the command alone. The pair of field and code identifies each rule in a
+revision. The target accepts one level of record arrays in commands. The
+interpreter can check their shape and count. Reading an array in a transition
+expression is unsupported. Size bounds are inclusive unsigned 32-bit values.
+Text length counts UTF-16 code units.
+
+* Malformed JSON returns 400. Extra object keys are ignored. For v3 through v7, decoding
+  failures and failed rules return 422 before locking the entity. Fields are
+  visited in schema order and elements in index order. Named rules run in field order,
+  followed by explicit input rules in declaration order. Predicates with undecodable inputs are skipped.
+  Responses contain up to 32 diagnostics with escaped JSON Pointer paths.
+  The empty path indicates the whole input. Additional failures set `truncated`.
+* A domain rejection remains a decision with `applied: false`, even if a
+  declared outcome also uses HTTP 422. Older v1 and v2 applications keep
+  their original HTTP 400 response for malformed commands.
+
+## What crosses the boundary
+
+* [Lower.lean](../lean/Cohesive/Portable/Lower.lean) lowers typed paths, expressions
+  and transition bodies. Only the entry's final compact JSON goes to stdout.
+  A source location identifies the application declaration. Entity and operation
+  names identify the contract. Ordered record schemas define field bindings.
+* v1 uses UTF-8 Lean `Json.compress` with sorted object keys, ordered arrays and
+  no outer whitespace. SHA-256 covers the exact model bytes including the source
+  location, seeds, HTTP policy, version and verification result. The CLI wraps
+  those bytes as `{"sha256":"…","model":{…}}`. A change to any covered byte
+  creates a new revision. No target plan is persisted. Trust the build producer.
+  A digest detects corruption but anyone able to replace the artifact can
+  recompute it. There is no signature or proof certificate.
+* [Plan preparation](src/plan/mod.rs) prepares named reads and writes as typed slot indices.
+  The scalar fragment supports flags, text, enums and signed 64-bit
+  integers, literal text or enum outcomes, ordered guards, sets, emissions, branches,
+  equality, integer comparison, conjunction and Boolean choice. Lean checks
+  preservation over mathematical integers. IR v7 additionally checks each evaluated
+  addition and subtraction for overflow.
+  The POST template has a single `/{id}` segment. A domain catalog also requires
+  an earlier `/{partition}` segment. IDs use ASCII
+  letters, digits, underscores and hyphens. The JSON body supplies the command, including all fields without
+  missing-value defaults. Extra fields are ignored. Outcomes map to HTTP status codes in Lean.
+* [The native host](src/host/mod.rs) implements the `atomicEntity` requirement in memory.
+  The first failed guard rejects without mutation. Every expression reads
+  the original row. Only a safe final candidate replaces it under a per-key
+  lock. Emissions are returned to the caller. No delivery, durable receipt or
+  retry guarantee is implied. A durable requirement fails preparation.
+* [The CLI](src/bin/cohesive.rs) builds the SDK modules once, polls the entry file every
+  75 ms and launches Lean with the cached module path for each edit. Restart
+  after changing SDK or shared example modules. Loading and verification run off the request
+  executor. Requests pin the revision after buffering the body and before
+  routing. Publication waits for admitted requests, requires identical entity,
+  ordered state shape and seeds, and checks every retained row against the new
+  invariant. This scan pauses admission. Invalid changes leave the previous
+  revision intact. An explicit restart discards memory. There is no migration.
+
+## Evidence and limits
+
+The Lean kernel checks `safe_iff`, `admitted_limits` and the imported symbolic execution theorems.
+The independent bounded check explores up to four commands from the seeds with
+expected counts −1, 0 and 1. The release and dev paths both require valid seeds
+and a Z3 unsatisfiable result for the one-step violation formula. Unknown or
+failed checks stop publication. A satisfying model is replayed through Lean's
+`Transition.decide`. Rust still checks the candidate invariant before commit.
+
+Run `python3 Tests/Runtime.py` from `lean/` with the release binaries on PATH.
+The suite compares Lean decisions to HTTP, tests malformed artifacts, checks
+concurrent activation and exercises reload failures in a disposable directory.
+[Rust wire decoding](src/plan/mod.rs) is handwritten. Conformance examples provide
+evidence for this subset, with no formal equivalence claim.
+
+Local observations on macOS arm64, release binaries, 1,072-byte sample,
+Lean 4.36.0 and Z3 4.13.4. These measurements describe one development machine. The CLI logs phase timings for each revision.
+
+| Measurement | Observed |
+| --- | ---: |
+| Freshly unpacked SDK to listening, toolchain already installed | 4.62 s |
+| Dev process to observed ready with SDK modules cached | 0.81 s |
+| Guard save to changed HTTP response in two runs | 0.68 s, 0.95 s |
+| Standalone process to listening | 50 ms |
+| Standalone artifact file read | 49 µs |
+| Digest verification and JSON decode | 116 µs |
+| Plan preparation | 6 µs |
+| Standalone loopback HTTP p50 / p95 | 65 / 93 µs |
+
+The HTTP sample used a single persistent Python client, 100 warmup requests
+and 1,000 sequential already-active requests. It includes client and loopback
+overhead. Dev compilation, solver execution and stdout transfer are timed
+together. The standalone file read measures transfer separately for that path.
+The observed edit time is dominated by Lean and verification. Measure persistent
+elaboration before investing in a binary format or incremental plan replacement.
+
+[Cosmos persistence](https://github.com/cohesivesystems/cohesive/issues/706)
+and [relation and process execution](https://github.com/cohesivesystems/cohesive/issues/707)
+remain follow-on work.

@@ -8,20 +8,64 @@ references, a typed release command, a record event and a closed result.
 The integration target is the [Aspire-first fulfillment scenario](../eng/examples/aspire-first/FULFILLMENT.md).
 The existing C# implementation provides observable behaviors for comparisons.
 
-## Portable application boundary
+## Where a feature goes
 
-[Model](Cohesive/Model) defines contracts, paths, refinements and codecs.
-[Syntax](Cohesive/Syntax) resolves names into typed expressions.
-[Transitions](Cohesive/Transitions) interprets decisions and computes weakest
-preconditions. [Lowering](Cohesive/Portable/Lower.lean) selects a versioned
-wire representation and [export](Cohesive/Portable/Export.lean) checks
-the verification obligations.
+| Area | Lean authority | Rust support today |
+| --- | --- | --- |
+| Contracts and values | [Model](Cohesive/Model) holds shapes, paths, expressions, enums, refinements and codecs | [Model](../rust/src/plan/model.rs) and [validation](../rust/src/plan/validation.rs) support flat state, scalar command fields and one level of command arrays |
+| Authoring | [Syntax](Cohesive/Syntax) resolves names and builds typed terms | The runtime consumes the derived artifact |
+| Entities | [Entity](Cohesive/Model/Entity.lean) defines typed identity and partition selectors and same-partition references | [Entity preparation](../rust/src/plan/entities.rs) resolves a root and its targets and projects typed keys |
+| Decisions | [Transitions](Cohesive/Transitions) defines guards, snapshot reads, writes, emissions and weakest preconditions | [Transitions](../rust/src/plan/transitions.rs) executes one operation with typed record emissions and closed outcomes or legacy text outputs |
+| Queries | [Relations](Cohesive/Relations) defines projections, joins, enrichments and Datalog | Lean reference execution only |
+| Workflows | [Processes](Cohesive/Processes) interprets finite control flow over one entity and an immutable relation snapshot | Lean reference execution only |
+| Assurance | [Verification](Cohesive/Verification) contains solver translation and compatibility analysis | Rust checks the declared evidence marker, model digest, typed plan and runtime invariants. It trusts the build producer |
+| Transport and adapters | [Application](Cohesive/Portable/Application.lean) declares the operation, POST mapping and repository requirement | [Host](../rust/src/host) currently provides one route, one in-memory repository and atomic single-key updates |
 
-The next interpreter will prepare those artifacts in Rust, run an HTTP host
-and project the same decisions into browser clients. Compare each target
-against the deterministic fixtures in [Examples](Examples). Keep
-[relations](Cohesive/Relations) and [processes](Cohesive/Processes) in the
-Lean reference interpreter until their portable contracts are qualified.
+Keep the Lean definition executable as a reference. Add syntax only after
+the semantic operation is clear. Extend [lowering](Cohesive/Portable/Lower.lean)
+with a versioned encoding and explicit unsupported cases. Keep publication
+checks in [export](Cohesive/Portable/Export.lean). Resolve IDs and capabilities
+once during [plan preparation](../rust/src/plan/mod.rs). Model-specific Rust,
+TypeScript or HTTP handlers would create an additional source of behavior.
+
+## Next executable slices
+
+1. **Entity catalog** ([#711](https://github.com/cohesivesystems/cohesive/issues/711)).
+   The first slice binds one operation to Reservation and resolves Order
+   and InventoryItem as reference targets. Native tests exercise
+   two partitions sharing a local ID. Further work will bind several operations
+   to the same catalog and execute reads across entities.
+2. **Typed operations and arithmetic** ([#712](https://github.com/cohesivesystems/cohesive/issues/712),
+   [#713](https://github.com/cohesivesystems/cohesive/issues/713)).
+   MarkReleased exercises schema-indexed commands, events and outcomes with
+   exhaustive HTTP mappings in native Rust. Inventory checks signed
+   64-bit intermediates at export and execution. Its [Lean proofs](Examples/Proofs/Inventory.lean)
+   cover stock bounds and immediate compensation. The next step is to bind
+   the inventory operation to the fulfillment process and its reservation facts.
+3. **Relations and processes** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
+   Begin with a stock lookup, then project reservation availability.
+   Compare ordering, duplicates, missing rows and join multiplicity to
+   `Query.eval`. Extend the process model with typed entity references
+   before sequencing reserve, submit and reservation creation. A failed
+   submission must take the release edge. The guarded write checks current
+   stock even after a successful advisory lookup.
+4. **Persistence and recovery** ([#706](https://github.com/cohesivesystems/cohesive/issues/706),
+   [#715](https://github.com/cohesivesystems/cohesive/issues/715)).
+   Match repository capabilities to the required transaction boundary.
+   Require durable receipts where replay is promised. Restart after each
+   step, replay the same occurrence, and reject changed input under the
+   same occurrence ID. Compare the full trace with Aspire-first, including
+   the case where reserving two of five leaves three and creates one reservation.
+5. **Client and deployment projections** ([#714](https://github.com/cohesivesystems/cohesive/issues/714),
+   [#717](https://github.com/cohesivesystems/cohesive/issues/717)).
+   Carry exact revisions into API contracts, TypeScript, forms and browser
+   previews. Expose only operations the local target supports. Recheck
+   contextual validation, authorization and concurrency at the native commit.
+
+For each slice, add an example under [Examples](Examples) and use Lean to
+generate expected results. Extend [native tests](Tests/Runtime.py) where supported. Include invalid
+artifacts and unsupported capabilities. Demonstrate deterministic regeneration
+and explain any deliberate change to the wire version or fingerprint.
 
 ## Separate C# bridge pilot
 

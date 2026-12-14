@@ -1,0 +1,289 @@
+//! Decode a closed application once. Only prepared, typed slots reach execution.
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+mod entities;
+mod expressions;
+mod model;
+mod transitions;
+mod validation;
+
+use expressions::{Bindings, Expr};
+use model::{Catalog, EnumSchema, Kind, Shape, Value, catalog, expect};
+pub(crate) use model::{Object, Row};
+use transitions::{Body, Outputs, Response, check_outcome};
+
+type Check<T> = Result<T, String>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Model {
+    version: u32,
+    validation: Option<validation::Contract>,
+    refinements: Option<validation::Refinements>,
+    #[serde(default)]
+    enums: Vec<EnumSchema>,
+    entity: String,
+    operation: String,
+    source: String,
+    repository: String,
+    verification: String,
+    state: Option<Shape>,
+    domain: Option<entities::Domain>,
+    command: Shape,
+    outputs: Option<Outputs>,
+    invariant: Expr<String>,
+    guards: Vec<(Expr<String>, String)>,
+    body: Body<String>,
+    post: String,
+    responses: Vec<(String, u16)>,
+    seeds: Vec<(String, Object)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Artifact<'a> {
+    sha256: String,
+    #[serde(borrow)]
+    model: &'a RawValue,
+}
+
+/// Immutable, validated executable revision for the in-memory target.
+pub struct Plan {
+    pub(crate) revision: String,
+    enums: Catalog,
+    validation: Option<validation::Prepared>,
+    refinements: validation::Refinements,
+    state_rules: Vec<validation::Rule<usize>>,
+    pub(crate) entity: String,
+    pub(crate) operation: String,
+    pub(crate) source: String,
+    pub(crate) state: Shape,
+    pub(crate) command: Shape,
+    domain: Option<entities::Prepared>,
+    pub(crate) seeds: BTreeMap<(String, String), Row>,
+    pub(crate) route: String,
+    responses: BTreeMap<String, Response>,
+    invariant: Expr<usize>,
+    guards: Vec<(Expr<usize>, String)>,
+    body: Body<usize>,
+}
+
+fn fingerprint(model: &str) -> String {
+    format!("{:x}", Sha256::digest(model.as_bytes()))
+}
+
+/// Preserve Lean's exact compact JSON bytes. Evidence is covered by the digest.
+pub fn package(model: &str) -> String {
+    format!(r#"{{"sha256":"{}","model":{}}}"#, fingerprint(model), model)
+}
+
+impl Plan {
+    /// Check integrity, schema, references and target support before admission.
+    pub fn load(bytes: &[u8]) -> Check<Self> {
+        let start = Instant::now();
+        let artifact: Artifact =
+            serde_json::from_slice(bytes).map_err(|e| format!("artifact: {e}"))?;
+        let raw = artifact.model.get();
+        if fingerprint(raw) != artifact.sha256 {
+            return Err("model SHA-256 mismatch".into());
+        }
+        let model: Model = serde_json::from_str(raw).map_err(|e| format!("model: {e}"))?;
+        let decoded = Instant::now();
+        let source = model.source.clone();
+        let plan = model
+            .prepare(artifact.sha256)
+            .map_err(|e| format!("{source}: {e}"))?;
+        eprintln!(
+            "{} {} revision={} bytes={} decode_hash={:?} prepare={:?}",
+            plan.source,
+            plan.operation,
+            plan.revision,
+            bytes.len(),
+            decoded - start,
+            decoded.elapsed()
+        );
+        Ok(plan)
+    }
+}
+
+impl Model {
+    fn prepare(self, revision: String) -> Check<Plan> {
+        let enums = catalog(self.version, self.enums)?;
+        if self.verification != "z3-unsat" {
+            return Err("pending or unsupported verification".into());
+        }
+        if self.repository != "atomicEntity" {
+            return Err(format!(
+                "memory repository cannot provide {}",
+                self.repository
+            ));
+        }
+        if self.entity.is_empty() || self.operation.is_empty() || self.source.is_empty() {
+            return Err("missing identity or source".into());
+        }
+
+        let (state, domain) = match (self.version, self.state, self.domain) {
+            (5..=7, None, Some(domain)) => {
+                let (state, domain) = domain.prepare(&self.entity, &enums)?;
+                (state, Some(domain))
+            }
+            (1..=4 | 6..=7, Some(state), None) => {
+                state.validate(&enums, false)?;
+                (state, None)
+            }
+            _ => {
+                return Err(
+                    "expected state for v1-v4, domain for v5 or exactly one for v6+".into(),
+                );
+            }
+        };
+        self.command.validate(&enums, self.version >= 3)?;
+        if (self.version >= 3) != self.validation.is_some() {
+            return Err("validation requires IR version 3 or later and vice versa".into());
+        }
+        if self.version < 5 && (self.version == 4) != self.refinements.is_some() {
+            return Err("refinements require IR version 4 and vice versa".into());
+        }
+        let has_refinements = self.refinements.is_some();
+        let refinements = self.refinements.unwrap_or_default();
+        if self.version >= 4 && has_refinements && refinements.schemas.is_empty() {
+            return Err("empty refinement catalog".into());
+        }
+        refinements.validate()?;
+        let state_rules = refinements.rules(&state, &refinements.state)?;
+        let validation = self
+            .validation
+            .map(|v| v.prepare(&self.command, &enums, &refinements))
+            .transpose()?;
+        let (prefix, suffix) = self.post.split_once("/{id}").ok_or("POST requires /{id}")?;
+        let (prefix, middle) = if domain.is_some() {
+            prefix
+                .split_once("/{partition}")
+                .ok_or("partitioned POST requires /{partition} before /{id}")?
+        } else {
+            (prefix, "")
+        };
+        if !self.post.starts_with('/')
+            || (!suffix.is_empty() && !suffix.starts_with('/'))
+            || (!middle.is_empty() && !middle.starts_with('/'))
+            || ![prefix, middle, suffix].iter().all(|s| {
+                s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+            })
+        {
+            return Err(format!("unsupported POST path {}", self.post));
+        }
+        if self.version < 7 && (self.version == 6) != self.outputs.is_some() {
+            return Err("typed outputs require v6+ and are mandatory for v6".into());
+        }
+        let responses = transitions::responses(self.outputs.as_ref(), self.responses, &enums)?;
+        let invariant = Bindings {
+            arithmetic: false,
+            state: &state,
+            enums: &enums,
+            command: &Shape(vec![]),
+        }
+        .checked(self.invariant, Kind::Flag)
+        .map_err(|e| format!("invariant: {e}"))?;
+        let bindings = Bindings {
+            arithmetic: self.version >= 7,
+            state: &state,
+            enums: &enums,
+            command: &self.command,
+        };
+        let mut guards = Vec::with_capacity(self.guards.len());
+        for (i, (p, r)) in self.guards.into_iter().enumerate() {
+            check_outcome(&r, &responses)?;
+            guards.push((
+                bindings
+                    .checked(p, Kind::Flag)
+                    .map_err(|e| format!("guard[{i}]: {e}"))?,
+                r,
+            ));
+        }
+        let body = bindings.body(
+            self.body,
+            &responses,
+            domain.as_ref(),
+            self.outputs.as_ref(),
+        )?;
+        let mut seeds = BTreeMap::new();
+        for (id, obj) in self.seeds {
+            if obj.len() != state.0.len() {
+                return Err(format!("seed '{id}' must match the state shape"));
+            }
+            let row = state.read(obj, &enums)?;
+            let partition = match &domain {
+                Some(d) => d.seed_partition(&row, &id)?,
+                None => String::new(),
+            };
+            if let Some(rule) = state_rules.iter().find(|rule| rule.failed(&row, false)) {
+                return Err(format!("seed '{id}' violates refinement '{}'", rule.code));
+            }
+            if !valid_id(&id)
+                || !invariant.test(&row, &[])?
+                || seeds.insert((partition, id.clone()), row).is_some()
+            {
+                return Err(format!("invalid, duplicate or unsafe seed '{id}'"));
+            }
+        }
+        Ok(Plan {
+            revision,
+            enums,
+            validation,
+            refinements,
+            state_rules,
+            entity: self.entity,
+            source: self.source,
+            operation: self.operation,
+            state,
+            domain,
+            command: self.command,
+            seeds,
+            route: self.post,
+            responses,
+            invariant,
+            guards,
+            body,
+        })
+    }
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+impl Plan {
+    pub(crate) fn structured_errors(&self) -> bool {
+        self.validation.is_some()
+    }
+
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        self.domain == other.domain
+            && self.state == other.state
+            && self.refinements.same_state(&other.refinements)
+            && self.domain.as_ref().map_or_else(
+                || self.state.0.iter().all(|(_, k)| self.same_kind(k, other)),
+                |d| d.domain.kinds().all(|k| self.same_kind(k, other)),
+            )
+    }
+
+    fn same_kind(&self, k: &Kind, other: &Self) -> bool {
+        match k {
+            Kind::Enum(id) => self.enums[id] == other.enums[id],
+            _ => true,
+        }
+    }
+
+    pub(crate) fn safe(&self, row: &Row) -> bool {
+        self.domain.as_ref().is_none_or(|d| d.valid(row))
+            && self.invariant.test(row, &[]) == Ok(true)
+            && !self.state_rules.iter().any(|rule| rule.failed(row, false))
+    }
+}

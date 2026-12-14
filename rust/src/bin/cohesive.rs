@@ -1,0 +1,139 @@
+//! Compiler driver only. The standalone host links no Lean tooling.
+use cohesive_host::{Host, Plan, package};
+use std::{
+    env, fs,
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+fn run(command: &mut Command) -> Result<String, String> {
+    let output = command.output().map_err(|e| format!("{command:?}: {e}"))?;
+    let stdout = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!("{stdout}{stderr}"));
+    }
+    eprint!("{stderr}");
+    Ok(stdout)
+}
+
+struct Compiler {
+    entry: String,
+    lean_path: String,
+}
+
+impl Compiler {
+    fn new(entry: String) -> Result<Self, String> {
+        // Lake can resolve shared modules for entries in the Examples library.
+        // Standalone files outside that library need only the SDK.
+        let relative = Path::new(&entry)
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        let cwd = env::current_dir().map_err(|e| e.to_string())?;
+        let target = match relative.strip_prefix(cwd) {
+            Ok(path) if path.starts_with("Examples") => format!("{}:deps", path.display()),
+            _ => "Cohesive".into(),
+        };
+        run(Command::new("lake").args(["build", &target]))?;
+        let lean_path = run(Command::new("lake").args(["env", "printenv", "LEAN_PATH"]))?;
+        run(Command::new("z3").arg("-version"))
+            .map_err(|e| format!("Z3 required on PATH for verification: {e}"))?;
+        Ok(Self {
+            entry,
+            lean_path: lean_path.trim_end().into(),
+        })
+    }
+    fn compile(&self) -> Result<(String, Plan), String> {
+        let started = Instant::now();
+        let output = run(Command::new("lean")
+            .env("LEAN_PATH", &self.lean_path)
+            .args(["-DwarningAsError=true", "--run", &self.entry]))?;
+        eprintln!("lean_verify_export={:?}", started.elapsed());
+        let start = Instant::now();
+        let artifact = package(output.trim());
+        eprintln!("package={:?}", start.elapsed());
+        let plan = Plan::load(artifact.as_bytes()).map_err(|e| format!("{}: {e}", self.entry))?;
+        Ok((artifact, plan))
+    }
+}
+
+fn watch(compiler: Compiler, host: Host, mut previous: Vec<u8>) {
+    // Poll only the application entry. Compile off the request executor.
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(75));
+            let Ok(current) = fs::read(&compiler.entry) else {
+                continue;
+            };
+            if previous == current {
+                continue;
+            }
+            previous = current;
+            let started = Instant::now();
+            let result = compiler.compile().and_then(|(_, plan)| {
+                if fs::read(&compiler.entry).as_ref().ok() != Some(&previous) {
+                    return Err("source changed during compilation".into());
+                }
+                host.publish(plan)
+            });
+            match result {
+                Ok(()) => eprintln!("published reload={:?}", started.elapsed()),
+                Err(e) => eprintln!("retained previous revision: {e}"),
+            }
+        }
+    });
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match drive().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn drive() -> Result<(), String> {
+    let started = Instant::now();
+    let args: Vec<_> = env::args().skip(1).collect();
+    const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
+    let usage =
+        format!("usage: cohesive dev|verify|build [{DEFAULT_ENTRY}] [fleet.cohesive (build only)]");
+    let Some(mode) = args.first() else {
+        return Err(usage);
+    };
+    if !matches!(mode.as_str(), "dev" | "verify" | "build")
+        || args.len() > if mode == "build" { 3 } else { 2 }
+    {
+        return Err(usage);
+    }
+    let entry = args.get(1).cloned().unwrap_or_else(|| DEFAULT_ENTRY.into());
+    let initial = fs::read(&entry).map_err(|e| format!("{entry}: {e}"))?;
+    let compiler = Compiler::new(entry)?;
+    let (artifact, plan) = compiler.compile()?;
+    match mode.as_str() {
+        "verify" => {
+            println!("Lean elaboration passed, invariant preservation checked by Z3 (unsat)")
+        }
+        "build" => {
+            let path = Path::new(args.get(2).map(String::as_str).unwrap_or("fleet.cohesive"));
+            if path.extension().and_then(|s| s.to_str()) != Some("cohesive") {
+                return Err("expected .cohesive output".into());
+            }
+            let tmp = path.with_extension(format!("cohesive.{}.tmp", std::process::id()));
+            fs::write(&tmp, artifact)
+                .and_then(|_| fs::rename(&tmp, path))
+                .map_err(|e| e.to_string())?;
+            println!("built {}", path.display())
+        }
+        _ => {
+            let host = Host::new(plan);
+            watch(compiler, host.clone(), initial);
+            host.serve(started).await?
+        }
+    }
+    Ok(())
+}
