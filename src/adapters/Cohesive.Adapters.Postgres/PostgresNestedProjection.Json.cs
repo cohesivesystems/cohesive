@@ -16,6 +16,7 @@ public readonly record struct PostgresWebJson(ReadOnlyMemory<byte> Bytes, int Ch
 
 internal sealed partial class PostgresNestedProjection<TResult>
 {
+    static readonly ReadOnlyMemory<Row>[] EmptyChildren = [ReadOnlyMemory<Row>.Empty];
     PropertyInfo[]? jsonMembers;
 
     internal sealed record JsonPlan(Func<Accumulator<PostgresWebJson?>> Begin, Func<TResult, PostgresWebJson?> Fallback);
@@ -264,7 +265,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
 
         void Write(Utf8JsonWriter writer, Row row, List<T> items, ReadOnlySpan<ulong> order)
         {
-            var parent = construct(row, [], 0);
+            var parent = construct(row, EmptyChildren);
             writer.WriteStartObject();
             foreach (var property in properties)
             {

@@ -156,17 +156,17 @@ projection. Its `Artifact` remains inspectable. The builder is registration-loca
 retain immutable prepared artifacts and require concurrency-safe projection callbacks. Native data-source
 ownership remains with the caller. PostgreSQL configuration stays outside the semantic query declaration.
 
-For a canonical single-parent query with one child collection, registration can bind the
+For a canonical single-parent query with one or more sibling collections, registration can bind the
 projected column ordinals and outer-join presence flags directly to CLR constructors.
 `HasCompiledProjection` reports whether the reader prepared this factory. It supports
 unconstrained structural DTOs with ordinary string, Int32, Int64, Boolean and supported
 string-enum properties. The default JSON constructor rules still apply. Custom result callbacks,
-unsupported layouts, additional collections and constrained shapes retain generic assembly.
+unsupported layouts, explicit child ordering and constrained shapes retain generic assembly.
 
 Both ordinary and transaction-bound reads use the same bounded provider decoder.
 By default all rows are buffered and checked before invoking user constructors. Rejected
-rows go to the canonical assembler on the same snapshot. The factory sorts children by
-ordinal identity and collapses equal copies. Conflicting copies fail the read.
+rows go to the canonical assembler on the same snapshot. The factory sorts each collection independently by
+ordinal identity and collapses equal copies from joined rows. Conflicting copies fail the read.
 
 ### Reuse command text across reads
 
@@ -200,7 +200,7 @@ var details = await reader.ReadAsync(orderId, cancellationToken);
 ```
 
 `UsesStreamingProjection` indicates whether the compiler selected this path. It requires
-a projected string child identity and reversible scalar child fields. Enum properties on
+one collection with a projected string child identity and reversible scalar child fields. Enum properties on
 the parent are supported. Other shapes keep buffered execution. The reader constructs
 children in provider order, potentially including duplicates and rows later rejected by a
 limit. Use `Query` for effectful or normalizing constructors.

@@ -16,6 +16,101 @@ public sealed class PostgresNestedProjectionTests
     public sealed record Item(string Code, int Quantity);
     public sealed record Detail(string Id, State Status, IReadOnlyList<Item> Lines);
 
+    public sealed record Siblings(string Id, IReadOnlyList<Item> Lines, IReadOnlyList<Item> Notes);
+
+    // Declare Notes first, opposite the DTO binding order, and reuse the item type.
+    static RelationQuery<string, Siblings?> SiblingQuery(bool ordered = false) =>
+        new QueryModelBuilder().WithInput<string>("id").SingleOrDefault<Siblings>("siblings", (q, id, output) =>
+        {
+            var rows = q.Source<Input>().Where(row => row.Id == id.Value);
+            return output.From(rows).Key(rows, row => row.Id, d => d.Id)
+                .Collection(d => d.Notes, rows, row => row.Code, c => c.Code, items =>
+                {
+                    items.Field(c => c.Quantity, rows, row => row.Quantity);
+                    if (ordered) items.OrderBy(c => c.Quantity);
+                })
+                .Collection(d => d.Lines, rows, row => row.Code, c => c.Code,
+                    items => items.Field(c => c.Quantity, rows, row => row.Quantity));
+        });
+
+    static PostgresNestedProjection<Siblings?>? PrepareSiblings(RelationQuery<string, Siblings?> query)
+    {
+        var request = query.CompilationRequest;
+        var assembly = request.DefinitionDocument.Definition.Assembly!;
+        var graph = request.ShapeDocuments.Single(d => d.Graph.Id == assembly.Shape.GraphId).Graph;
+        return PostgresNestedProjection<Siblings?>.Prepare(assembly, graph,
+            ["slot_0", "slot_1", "slot_2", "slot_3", "slot_4"], [[], [5], [5], [6], [6]], stream: true);
+    }
+
+    [Fact]
+    public void Siblings_match_portable_assembly_with_independent_presence_identity_and_order()
+    {
+        var query = SiblingQuery();
+        var plan = Assert.IsType<PostgresNestedProjection<Siblings?>>(PrepareSiblings(query));
+        Assert.False(plan.CanStream);
+        Assert.Null(plan.PrepareJson());
+        Assert.Null(PrepareSiblings(SiblingQuery(ordered: true)));
+        Assert.True(plan.TryProject([], default, out var missing));
+        Assert.Null(missing);
+
+        Row a = ["p", "b", 2, "a", 3, true, true];
+        Row b = ["p", "a", 1, "b", 4, true, true];
+        Row c = ["p", "a", 1, "a", 3, true, true];
+        Row d = ["p", "b", 2, "b", 4, true, true];
+        Row note = ["p", "a", 1, "hidden", 7, true, false];
+        Row line = ["p", null, null, "a", 3, true, true];
+        Row empty = ["p", null, null, null, null, false, false];
+        Check([a, b, d, a, c, line, note, empty]);
+        Check([line, line]);
+        Check([note]);
+        Check([empty]);
+
+        void Check(ImmutableArray<Row> rows)
+        {
+            var expected = query.AssembleResult([.. rows.Select(ObserveSiblings)]);
+            Assert.True(plan.TryProject(rows, default, out var actual));
+            Assert.Equal(JsonSerializer.Serialize(expected), JsonSerializer.Serialize(actual));
+        }
+
+        static ObservationValue ObserveSiblings(Row row)
+        {
+            var fields = new Dictionary<string, object?> { ["slot_0"] = row[0] };
+            if (row[5] is true)
+            {
+                fields.Add("slot_1", row[1]);
+                fields.Add("slot_2", row[2]);
+            }
+            if (row[6] is true)
+            {
+                fields.Add("slot_3", row[3]);
+                fields.Add("slot_4", row[4]);
+            }
+            return ObservationValue.FromObject(fields);
+        }
+    }
+
+    [Fact]
+    public void Either_sibling_can_reject_without_mutating_buffered_rows()
+    {
+        var plan = PrepareSiblings(SiblingQuery())!;
+        Row first = ["p", "a", 1, "a", 2, true, true];
+        Check(["p", "a", 3, "a", 2, true, true], PostgresProjectionRejection.ConflictingChild);
+        Check(["p", "a", 1, "a", 3, true, true], PostgresProjectionRejection.ConflictingChild);
+        Check(["p", "a", null, "a", 2, true, true], PostgresProjectionRejection.InvalidChildField);
+        Check(["p", " ", 1, "a", 2, true, true], PostgresProjectionRejection.InvalidChildIdentity);
+        Check(["q", "a", 1, "a", 2, true, true], PostgresProjectionRejection.ConflictingParent);
+        Assert.Throws<OperationCanceledException>(() => plan.TryProject([first], new(true), out _));
+
+        void Check(Row other, PostgresProjectionRejection expected)
+        {
+            ImmutableArray<Row> rows = [first, first, other];
+            Assert.False(plan.TryProject(rows, default, out var result, out var reason));
+            Assert.Null(result);
+            Assert.Equal(expected, reason);
+            Assert.Equal(new[] { first, first, other }, rows);
+        }
+    }
+
     static RelationQuery<string, Detail?> Query() =>
         new QueryModelBuilder().WithInput<string>("id").SingleOrDefault<Detail>("details", (q, id, output) =>
         {

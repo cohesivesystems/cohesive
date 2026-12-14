@@ -31,22 +31,30 @@ internal sealed partial class PostgresNestedProjection<TResult>
 
     readonly record struct Field(Slot Slot, Func<object?, bool> Accept);
 
-    readonly Slot parentKey;
-    readonly Slot childKey;
-    readonly Field[] parentFields;
-    readonly Field[] childFields;
-    readonly Func<Row, Row[], int, TResult> construct;
-    readonly Comparison<Row> compare;
+    sealed class CollectionPlan(Slot key, Field[] fields)
+    {
+        internal Slot Key => key;
+        internal Field[] Fields => fields;
+        internal readonly Comparison<Row> Compare = (a, b) =>
+            string.CompareOrdinal((string)a[key.Index]!, (string)b[key.Index]!);
+    }
 
-    PostgresNestedProjection(Slot parentKey, Slot childKey, Field[] parentFields, Field[] childFields,
-        Func<Row, Row[], int, TResult> construct)
+    readonly Slot parentKey;
+    readonly Field[] parentFields;
+    readonly CollectionPlan[] collections;
+    readonly Func<Row, ReadOnlyMemory<Row>[], TResult> construct;
+
+    // Streaming and JSON writers are only prepared for a single reversible collection.
+    Slot childKey => collections[0].Key;
+    Field[] childFields => collections[0].Fields;
+
+    PostgresNestedProjection(Slot parentKey, Field[] parentFields, CollectionPlan[] collections,
+        Func<Row, ReadOnlyMemory<Row>[], TResult> construct)
     {
         this.parentKey = parentKey;
-        this.childKey = childKey;
         this.parentFields = parentFields;
-        this.childFields = childFields;
+        this.collections = collections;
         this.construct = construct;
-        compare = (a, b) => string.CompareOrdinal((string)a[childKey.Index]!, (string)b[childKey.Index]!);
     }
 
     internal static PostgresNestedProjection<TResult>? Prepare(NestedQueryResultAssembly assembly, ShapeGraph graph,
@@ -55,58 +63,66 @@ internal sealed partial class PostgresNestedProjection<TResult>
         serializerOptions ??= JsonSerializerOptions.Default;
         if (!RuntimeFeature.IsDynamicCodeSupported || serializerOptions.RespectNullableAnnotations
             || serializerOptions.RespectRequiredConstructorParameters
-            || assembly.Collections is not [var collection] || names.Length != dependencies.Length
+            || assembly.Collections.IsDefaultOrEmpty || names.Length != dependencies.Length
+            || assembly.Collections.Any(c => c.OrderBy is not null)
             || !graph.TryGetShape(assembly.Shape, out var shape) || !shape.Constraints.IsEmpty
-            || shape.Fields.Any(f => !f.Constraints.IsEmpty)
-            || shape.GetField(Name(collection.Target)) is not { Cardinality: FieldCardinality.Many, Type: NamedTypeRef childType }
-            || !graph.TryGetType(childType.TypeId, out var definition)
-            || definition is not TypeDefinition.Structural child || !child.Constraints.IsEmpty
-            || child.Fields.Any(f => f.Cardinality != FieldCardinality.Single || !f.Constraints.IsEmpty)
-            || shape.Fields.Any(f => f.Name.Value != Name(collection.Target) && f.Cardinality != FieldCardinality.Single))
+            || shape.Fields.Any(f => !f.Constraints.IsEmpty))
             return null;
 
+        var targets = assembly.Collections.ToDictionary(c => Name(c.Target), StringComparer.Ordinal);
+        if (shape.Fields.Any(f => !targets.ContainsKey(f.Name.Value) && f.Cardinality != FieldCardinality.Single))
+            return null;
         var slots = new Dictionary<string, Slot>(StringComparer.Ordinal);
         for (var i = 0; i < names.Length; i++)
             if (!slots.TryAdd(names[i], new(i, dependencies[i]))) return null;
-        if (!slots.TryGetValue(Name(assembly.Identity), out var parentKey)
-            || !slots.TryGetValue(Name(collection.Identity), out var childKey)) return null;
+        if (!slots.TryGetValue(Name(assembly.Identity), out var parentKey)) return null;
 
         var row = Expression.Parameter(typeof(Row));
-        var children = Expression.Parameter(typeof(Row[]));
-        var count = Expression.Parameter(typeof(int));
+        var children = Expression.Parameter(typeof(ReadOnlyMemory<Row>[]));
         var parentFields = new List<Field>();
-        var childFields = new List<Field>();
+        var plans = new List<CollectionPlan>();
         var members = new List<PropertyInfo>();
         Expression? collectionValue = null;
         Delegate? itemFactory = null;
-        var body = Bind(typeof(TResult), assembly.Fields, parentFields, true);
-        if (body is null) return null;
-        var plan = new PostgresNestedProjection<TResult>(parentKey, childKey, [.. parentFields], [.. childFields],
-            Expression.Lambda<Func<Row, Row[], int, TResult>>(body, row, children, count).Compile());
-        if (stream && collectionValue is not null && itemFactory is not null && members.Count == childFields.Count)
+        var body = Bind(typeof(TResult), assembly.Fields, parentFields, null);
+        if (body is null || plans.Count != targets.Count) return null;
+        var plan = new PostgresNestedProjection<TResult>(parentKey, [.. parentFields], [.. plans],
+            Expression.Lambda<Func<Row, ReadOnlyMemory<Row>[], TResult>>(body, row, children).Compile());
+        if (stream && plans.Count == 1 && collectionValue is not null && itemFactory is not null
+            && members.Count == plans[0].Fields.Length)
             plan.PrepareStream(row, body, collectionValue, itemFactory, members);
         return plan;
 
-        Expression? Bind(Type type, ImmutableArray<QueryResultFieldMapping> fields, List<Field> checks, bool parent)
+        Expression? Bind(Type type, ImmutableArray<QueryResultFieldMapping> fields, List<Field> checks,
+            TypeDefinition.Structural? child)
         {
+            var parent = child is null;
             if (DtoConstructor.Properties(type) is not { } properties
-                || properties.Length != fields.Length + (parent ? 1 : 0)) return null;
+                || properties.Length != fields.Length + (parent ? targets.Count : 0)) return null;
             var bindings = new Dictionary<PropertyInfo, Expression>();
             var remaining = fields.ToDictionary(f => Name(f.Target), StringComparer.Ordinal);
             foreach (var property in properties.OrderBy(DefaultClrTypeRefMapper.GetSerializedMemberName, StringComparer.Ordinal))
             {
                 var name = DefaultClrTypeRefMapper.GetSerializedMemberName(property);
                 var target = property.PropertyType;
-                if (parent && name == Name(collection.Target))
+                if (parent && targets.TryGetValue(name, out var collection))
                 {
-                    if (!target.IsGenericType || !(target.GetGenericTypeDefinition() == typeof(IReadOnlyList<>)
+                    if (!slots.TryGetValue(Name(collection.Identity), out var key)
+                        || shape.GetField(name) is not { Cardinality: FieldCardinality.Many, Type: NamedTypeRef childType }
+                        || !graph.TryGetType(childType.TypeId, out var definition)
+                        || definition is not TypeDefinition.Structural element || !element.Constraints.IsEmpty
+                        || element.Fields.Any(f => f.Cardinality != FieldCardinality.Single || !f.Constraints.IsEmpty)
+                        || !target.IsGenericType || !(target.GetGenericTypeDefinition() == typeof(IReadOnlyList<>)
                         || target.GetGenericTypeDefinition() == typeof(List<>))) return null;
                     var item = target.GetGenericArguments()[0];
-                    var value = Bind(item, collection.Fields, childFields, false);
+                    var itemFields = new List<Field>();
+                    var value = Bind(item, collection.Fields, itemFields, element);
                     if (value is null) return null;
                     var factory = Expression.Lambda(typeof(Func<,>).MakeGenericType(typeof(Row), item), value, row).Compile();
+                    var admitted = Expression.ArrayIndex(children, Expression.Constant(plans.Count));
+                    plans.Add(new(key, [.. itemFields]));
                     var list = Expression.Call(typeof(PostgresNestedProjection<TResult>), nameof(Materialize),
-                        [item], children, count, Expression.Constant(factory));
+                        [item], admitted, Expression.Constant(factory));
                     itemFactory = factory;
                     collectionValue = Expression.Convert(list, target);
                     bindings.Add(property, collectionValue);
@@ -114,7 +130,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
                 }
                 if (!remaining.Remove(name, out var mapping) || !slots.TryGetValue(Name(mapping.Source), out var slot))
                     return null;
-                var semantic = parent ? shape.GetField(name).Type : child.GetField(name).Type;
+                var semantic = child is null ? shape.GetField(name).Type : child.GetField(name).Type;
                 var raw = Expression.Property(row, "Item", Expression.Constant(slot.Index));
                 if (semantic is ScalarTypeRef { Format: PrimitiveFormat.None } scalar
                     && DefaultClrTypeRefMapper.TryMapScalarTypeKind(target, out var kind) && kind == scalar.Kind
@@ -123,7 +139,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
                     if (!parent) members.Add(property);
                     if (target == typeof(string))
                     {
-                        var nullability = parent ? shape.GetField(name).Nullability : child.GetField(name).Nullability;
+                        var nullability = child is null ? shape.GetField(name).Nullability : child.GetField(name).Nullability;
                         checks.Add(new(slot, nullability == FieldNullability.Nullable
                             ? static v => v is null || ValidText(v)
                             : ValidText));
@@ -171,10 +187,10 @@ internal sealed partial class PostgresNestedProjection<TResult>
         return values;
     }
 
-    static List<T> Materialize<T>(Row[] rows, int count, Func<Row, T> construct)
+    static List<T> Materialize<T>(ReadOnlyMemory<Row> rows, Func<Row, T> construct)
     {
-        var result = new List<T>(count);
-        for (var i = 0; i < count; i++) result.Add(construct(rows[i]));
+        var result = new List<T>(rows.Length);
+        foreach (var row in rows.Span) result.Add(construct(row));
         return result;
     }
 
@@ -182,6 +198,11 @@ internal sealed partial class PostgresNestedProjection<TResult>
     PostgresProjectionRejection? RejectReason(Row first, Row row, out bool hasChild)
     {
         hasChild = false;
+        return RejectParent(first, row) ?? RejectChild(collections[0], row, out hasChild);
+    }
+
+    PostgresProjectionRejection? RejectParent(Row first, Row row)
+    {
         if (first.IsDefault)
         {
             if (parentKey.Read(row) is not string id || string.IsNullOrWhiteSpace(id))
@@ -190,10 +211,16 @@ internal sealed partial class PostgresNestedProjection<TResult>
         }
         else if (!Equals(parentKey.Read(first), parentKey.Read(row)) || !Matches(parentFields, first, row))
             return PostgresProjectionRejection.ConflictingParent;
-        if (childKey.Read(row) is not { } identity) return null;
+        return null;
+    }
+
+    static PostgresProjectionRejection? RejectChild(CollectionPlan plan, Row row, out bool hasChild)
+    {
+        hasChild = false;
+        if (plan.Key.Read(row) is not { } identity) return null;
         if (identity is not string text || string.IsNullOrWhiteSpace(text))
             return PostgresProjectionRejection.InvalidChildIdentity;
-        if (!Valid(childFields, row)) return PostgresProjectionRejection.InvalidChildField;
+        if (!Valid(plan.Fields, row)) return PostgresProjectionRejection.InvalidChildField;
         hasChild = true;
         return null;
     }
@@ -209,37 +236,50 @@ internal sealed partial class PostgresNestedProjection<TResult>
         reason = default;
         token.ThrowIfCancellationRequested();
         if (rows.IsEmpty) return true;
-        Row first = default;
+        // Reuse one sort buffer across the Cartesian product. Only distinct rows
+        // from earlier collections must survive until the final admission check.
+        var children = new ReadOnlyMemory<Row>[collections.Length];
         var ordered = new Row[rows.Length];
-        var count = 0;
-        foreach (var row in rows)
+        for (var index = 0; index < collections.Length; index++)
         {
-            token.ThrowIfCancellationRequested();
-            if (RejectReason(first, row, out var hasChild) is { } failure)
+            var plan = collections[index];
+            var count = 0;
+            for (var i = 0; i < rows.Length; i++)
             {
-                reason = failure;
-                return false;
-            }
-            if (first.IsDefault) first = row;
-            if (hasChild) ordered[count++] = row;
-        }
-        ordered.AsSpan(0, count).Sort(compare);
-        var distinct = 0;
-        for (var i = 0; i < count; i++)
-        {
-            var row = ordered[i];
-            if (distinct != 0 && compare(ordered[distinct - 1], row) == 0)
-            {
-                if (!Matches(childFields, ordered[distinct - 1], row))
+                token.ThrowIfCancellationRequested();
+                var row = rows[i];
+                if (index == 0 && RejectParent(i == 0 ? default : rows[0], row) is { } parentFailure)
                 {
-                    reason = PostgresProjectionRejection.ConflictingChild;
+                    reason = parentFailure;
                     return false;
                 }
+                if (RejectChild(plan, row, out var hasChild) is { } failure)
+                {
+                    reason = failure;
+                    return false;
+                }
+                if (hasChild) ordered[count++] = row;
             }
-            else ordered[distinct++] = row;
+            ordered.AsSpan(0, count).Sort(plan.Compare);
+            var distinct = 0;
+            for (var i = 0; i < count; i++)
+            {
+                var row = ordered[i];
+                if (distinct != 0 && plan.Compare(ordered[distinct - 1], row) == 0)
+                {
+                    if (!Matches(plan.Fields, ordered[distinct - 1], row))
+                    {
+                        reason = PostgresProjectionRejection.ConflictingChild;
+                        return false;
+                    }
+                }
+                else ordered[distinct++] = row;
+            }
+            var admitted = ordered.AsMemory(0, distinct);
+            children[index] = index == collections.Length - 1 ? admitted : admitted.ToArray();
         }
         token.ThrowIfCancellationRequested();
-        result = construct(first, ordered, distinct);
+        result = construct(rows[0], children);
         return true;
     }
 
