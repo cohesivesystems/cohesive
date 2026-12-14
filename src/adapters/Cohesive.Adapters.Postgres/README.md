@@ -190,6 +190,12 @@ Each call rebinds the parameters, checks the original row and byte limits and
 uses the same projection policy. Internal operations can reuse suspended async
 state. Each public task remains safe to await again and each page owns its data.
 
+Native direct arrays with a single text, Boolean, Int32 or Int64 input and
+immutable constants share a prepared command description. Each read validates
+its own input and supplies it separately when binding the provider command.
+Independent sessions can use the same reader with different inputs. Raw
+executors still receive a complete snapshot of the parameters.
+
 Compiled direct arrays retain at most one cleared workspace per projection.
 The cache holds up to 1,024 slots including list capacity. Each cell uses two
 slots for a reference and a signed number. Concurrent reads use independent

@@ -25,6 +25,28 @@ internal sealed record PostgresNpgsqlCommand(
     int? MaximumRows = null,
     bool PermitTemporalValues = true);
 
+// Position is one-based, like PostgreSQL placeholders. Zero denotes an
+// already bound command. A prepared scalar invocation never mutates its template.
+internal readonly record struct PostgresNpgsqlArgument(int Position, object Value)
+{
+    internal PostgresNpgsqlParameter Apply(int index, PostgresNpgsqlParameter parameter) =>
+        Position == index + 1 ? parameter with { Value = Value } : parameter;
+}
+
+internal readonly record struct PostgresNpgsqlInvocation(PostgresNpgsqlCommand Command, PostgresNpgsqlArgument Argument = default)
+{
+    // Executors that own a raw command can retain it. Flattened projections
+    // can additionally omit trailing constants.
+    internal PostgresNpgsqlCommand Materialize(int? count = null)
+    {
+        if (Argument.Position == 0) return Command;
+        var slots = Command.Parameters.AsSpan(0, count ?? Command.Parameters.Length).ToArray();
+        var index = Argument.Position - 1;
+        slots[index] = Argument.Apply(index, slots[index]);
+        return Command with { Parameters = System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(slots) };
+    }
+}
+
 internal sealed record PostgresNpgsqlCommandResult(
     ImmutableArray<ImmutableArray<object?>> Rows);
 
@@ -103,12 +125,18 @@ internal static class PostgresNpgsqlExecution
         BindParameters(command.Parameters, parameters, resultTypes, permitTemporalValues);
 
     internal static void BindParameters(NpgsqlParameterCollection destination, ImmutableArray<PostgresNpgsqlParameter> parameters,
-        ImmutableArray<PostgresRelationQueryScalarType> resultTypes, bool permitTemporalValues, bool rebind = false)
+        ImmutableArray<PostgresRelationQueryScalarType> resultTypes, bool permitTemporalValues, bool rebind = false,
+        PostgresNpgsqlArgument argument = default)
     {
+        if (argument.Position < 0 || argument.Position > parameters.Length || (argument.Position != 0 && argument.Value is null))
+            throw new ArgumentException("Invalid scalar parameter position or value.");
+        PostgresNpgsqlParameter At(int index) => argument.Apply(index, parameters[index]);
+
         var temporalMetadata = resultTypes.Any(IsTemporal);
         var temporalValues = temporalMetadata;
-        foreach (var parameter in parameters)
+        for (var i = 0; i < parameters.Length; i++)
         {
+            var parameter = At(i);
             if (parameter.ScalarType is not { } type || !IsTemporal(type)) continue;
             temporalMetadata = true;
             temporalValues |= parameter.Value is not DBNull;
@@ -120,7 +148,7 @@ internal static class PostgresNpgsqlExecution
             throw new InvalidOperationException("The session parameter count changed.");
         for (var i = 0; i < parameters.Length; i++)
         {
-            var parameter = parameters[i];
+            var parameter = At(i);
             if (parameter.ScalarType is null && (parameter.Value is not DBNull || parameter.IsArray))
                 throw new ArgumentException("An untyped PostgreSQL parameter must be a scalar SQL null.", nameof(parameters));
             var type = parameter.ScalarType is { } scalar
@@ -133,7 +161,7 @@ internal static class PostgresNpgsqlExecution
         }
         if (rebind)
             for (var i = 0; i < parameters.Length; i++)
-                destination[i].Value = parameters[i].Value;
+                destination[i].Value = At(i).Value;
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -143,7 +171,7 @@ internal static class PostgresNpgsqlExecution
         CancellationToken cancellationToken)
     {
         var rows = ImmutableArray.CreateBuilder<T>();
-        await ConsumeRowsAsync(command, sourceCommand, Collect, cancellationToken).ConfigureAwait(false);
+        await ConsumeRowsAsync(command, new(sourceCommand), Collect, cancellationToken).ConfigureAwait(false);
         return rows.ToImmutable();
 
         async ValueTask Collect(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken token) =>
@@ -155,19 +183,19 @@ internal static class PostgresNpgsqlExecution
     // Public readers still return ordinary Tasks and own their results.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     static async ValueTask ConsumeProjectionAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,
-        PostgresNpgsqlCommand command, CancellationToken token, PostgresSingletonProjection? singleton,
+        PostgresNpgsqlInvocation invocation, CancellationToken token, PostgresSingletonProjection? singleton,
         NpgsqlCommand? session, bool wholeRow, int physicalWidth,
         Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, CancellationToken, ValueTask> decode)
     {
         // Use the same physical projection and header checks on either connection.
-        var sql = singleton?.Sql ?? command.Text;
+        var sql = singleton?.Sql ?? invocation.Command.Text;
         if (transaction is not null && session is not null)
             throw new ArgumentException("A read session cannot borrow a transaction.", nameof(session));
         if (session is not null && session.CommandText != sql)
             throw new InvalidOperationException("The session command belongs to a different projection.");
         var native = session ?? (transaction is null ? source.CreateCommand(sql) : TransactionCommand(transaction));
         await using var owned = session is null ? native : null;
-        await ConsumeRowsAsync(native, command, decode, token,
+        await ConsumeRowsAsync(native, invocation, decode, token,
             wholeRow ? CommandBehavior.Default : CommandBehavior.SequentialAccess, physicalWidth).ConfigureAwait(false);
 
         NpgsqlCommand TransactionCommand(NpgsqlTransaction current)
@@ -184,11 +212,12 @@ internal static class PostgresNpgsqlExecution
         && command.ResultTypes.All(PostgresRelationQueryScalarCatalog.CanReadBuffered);
 
     internal static ValueTask ProjectArrayAsync<TResult>(NpgsqlDataSource source, NpgsqlTransaction? transaction,
-        PostgresNpgsqlCommand command, PostgresArrayProjection<TResult>.Buffer page, CancellationToken token,
+        PostgresNpgsqlInvocation invocation, PostgresArrayProjection<TResult>.Buffer page, CancellationToken token,
         NpgsqlCommand? session)
     {
+        var command = invocation.Command;
         var buffered = CanBufferRow(command);
-        return ConsumeProjectionAsync(source, transaction, command, token, null, session, buffered,
+        return ConsumeProjectionAsync(source, transaction, invocation, token, null, session, buffered,
             command.ResultTypes.Length, Decode);
 
         async ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
@@ -219,7 +248,7 @@ internal static class PostgresNpgsqlExecution
         var wholeRow = CanBufferRow(command);
         if (singleton is not null && !wholeRow)
             throw new InvalidOperationException("Singleton decoding requires a fully buffered provider row.");
-        return ConsumeProjectionAsync(source, transaction, command, token, singleton, session, wholeRow, physicalWidth, Decode);
+        return ConsumeProjectionAsync(source, transaction, new(command), token, singleton, session, wholeRow, physicalWidth, Decode);
 
         // A buffered row is already resident after ReadAsync. Keep the per-row
         // callback synchronous and enter the async decoder only for sequential IO.
@@ -260,10 +289,11 @@ internal static class PostgresNpgsqlExecution
 
     // As with ProjectAsync, never cache or re-await the returned ValueTask.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal static async ValueTask ConsumeRowsAsync(NpgsqlCommand command, PostgresNpgsqlCommand sourceCommand,
+    internal static async ValueTask ConsumeRowsAsync(NpgsqlCommand command, PostgresNpgsqlInvocation invocation,
         Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, CancellationToken, ValueTask> consume,
         CancellationToken cancellationToken, CommandBehavior behavior = CommandBehavior.SequentialAccess, int? physicalWidth = null)
     {
+        var sourceCommand = invocation.Command;
         ArgumentNullException.ThrowIfNull(command);
         ArgumentNullException.ThrowIfNull(sourceCommand);
         cancellationToken.ThrowIfCancellationRequested();
@@ -278,7 +308,7 @@ internal static class PostgresNpgsqlExecution
         // Only session commands survive a projection. Always validate the
         // complete parameter shape before refreshing their positional values.
         BindParameters(command.Parameters, sourceCommand.Parameters, sourceCommand.ResultTypes,
-            sourceCommand.PermitTemporalValues, rebind: command.Parameters.Count != 0);
+            sourceCommand.PermitTemporalValues, command.Parameters.Count != 0, invocation.Argument);
 
         await using var reader = await command
             .ExecuteReaderAsync(behavior, cancellationToken)

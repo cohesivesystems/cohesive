@@ -29,7 +29,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     readonly PostgresRelationQueryScalarType?[] parameterTypes;
     readonly ImmutableArray<PostgresRelationQueryScalarType> resultTypes;
     readonly string commandText;
-    readonly PostgresNpgsqlParameter[]? scalarTemplate;
+    readonly PostgresNpgsqlCommand? scalarTemplate;
     readonly int[][] presenceOrdinals;
     readonly PostgresNpgsqlCommandExecutor executeCommand;
     readonly bool nativeExecution;
@@ -125,7 +125,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
 
     // The artifact already proved a one-to-one correspondence between runtime
     // slots and binding positions. Only immutable constants can be shared.
-    PostgresNpgsqlParameter[]? PrepareScalarTemplate()
+    PostgresNpgsqlCommand? PrepareScalarTemplate()
     {
         if (artifact.Parameters is not [var input]
             || input.Encoding is not (PostgresRelationQueryValueEncoding.Text or PostgresRelationQueryValueEncoding.Boolean
@@ -141,7 +141,12 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             PostgresSqlDialect.Instance.ValidateParameter(value);
             slots[slot.Position - 1] = new(value ?? DBNull.Value, parameterTypes[slot.Position - 1], IsArray: false);
         }
-        return slots;
+        // The single runtime position is an immutable, typed SQL-null placeholder.
+        // Its bound value always belongs to the invocation, never to the plan.
+        var index = input.Position - 1;
+        slots[index] = new(DBNull.Value, parameterTypes[index], IsArray: false);
+        return new(commandText, System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(slots),
+            resultTypes, maximumBytes, maximumRows, PermitTemporalValues: permitTemporalValues);
     }
 
     /// <summary>Prepares native ordinal query-row admission retaining exact join contributors.</summary>
@@ -225,11 +230,11 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         RequireUnattributed();
         if (transaction is not null && session is not null)
             throw new ArgumentException("A read session cannot borrow a transaction.", nameof(session));
-        var command = CreateCommand(reader.Definition, input, token);
+        var invocation = BindInput(reader.Definition, input, token);
         if (projection is { CanStream: true })
         {
             var stream = projection.Begin();
-            await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, transaction, command, stream.Add, token, session: session).ConfigureAwait(false);
+            await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, transaction, invocation.Materialize(), stream.Add, token, session: session).ConfigureAwait(false);
             if (stream.TryFinish(token, out var value)) return value;
             return reader.AssembleFallback(new(stream.FallbackRows), stream.Rejection);
         }
@@ -238,13 +243,13 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             using var page = array.Begin();
             if (nativeExecution || transaction is not null || session is not null)
             {
-                await PostgresNpgsqlExecution.ProjectArrayAsync<TResult>(runtime.DataSource, transaction, command,
+                await PostgresNpgsqlExecution.ProjectArrayAsync<TResult>(runtime.DataSource, transaction, invocation,
                     page, token, session).ConfigureAwait(false);
             }
             else
             {
                 // Injected executors supply complete raw rows instead of a provider cursor.
-                var supplied = await ReadRawAsync(command, executeCommand, token).ConfigureAwait(false);
+                var supplied = await ReadRawAsync(invocation.Materialize(), executeCommand, token).ConfigureAwait(false);
                 foreach (var row in supplied.Rows) page.Add(row.AsSpan());
             }
             if (array.TryProject(page, token, out var values)) return values;
@@ -252,7 +257,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         }
         var execute = transaction is null ? executeCommand : PostgresNpgsqlExecution.CreateTransactionExecutor(
             transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active."), transaction);
-        var raw = await ReadRawAsync(command, execute, token, session).ConfigureAwait(false);
+        var raw = await ReadRawAsync(invocation.Materialize(), execute, token, session).ConfigureAwait(false);
         var reason = PostgresProjectionRejection.Unavailable;
         if (projection is not null && projection.TryProject(raw.Rows, token, out var result, out reason)) return result;
         return reader.AssembleFallback(raw, reason);
@@ -287,7 +292,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         PostgresNestedProjection<TResult>.JsonPlan writer, TInput input, CancellationToken token,
         PostgresFactoredProjection? factor, PostgresSingletonProjection? singleton = null, NpgsqlCommand? session = null)
     {
-        var command = CreateCommand(reader.Definition, input, token, singleton?.ParameterCount);
+        var command = BindInput(reader.Definition, input, token, singleton?.ParameterCount).Materialize(singleton?.ParameterCount);
         var stream = writer.Begin();
         if (factor is null)
             await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, null, command, stream.Add, token, stream.TryBuffered, singleton, session).ConfigureAwait(false);
@@ -328,17 +333,17 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         return result.MoveToImmutable();
     }
 
-    PostgresNpgsqlCommand CreateCommand<TInput, TResult>(RelationQuery<TInput, TResult> query, TInput input,
+    PostgresNpgsqlInvocation BindInput<TInput, TResult>(RelationQuery<TInput, TResult> query, TInput input,
         CancellationToken cancellationToken, int? parameterCount = null)
     {
         // The typed query declares exactly one key or none. Only bypass its dictionary
         // when the compiled artifact expects the very same scalar.
         if (scalarTemplate is null || query.InvocationParameter != artifact.Parameters[0].Parameter)
-            return CreateCommand(query.BindParameters(input), cancellationToken, parameterCount);
+            return new(CreateCommand(query.BindParameters(input), cancellationToken, parameterCount));
 
-        var supplied = ObservationValue.FromObject(input);
+        var supplied = input is int number ? ObservationValue.FromInt64(number) : ObservationValue.FromObject(input);
         CheckExecution(cancellationToken);
-        return BindScalar(scalarTemplate, supplied, parameterCount);
+        return BindScalar(scalarTemplate, supplied);
     }
 
     static void CheckExecution(CancellationToken cancellationToken)
@@ -347,17 +352,13 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         if (Transaction.Current is not null) throw new InvalidOperationException("Native query execution does not enlist in an ambient transaction.");
     }
 
-    PostgresNpgsqlCommand BindScalar(PostgresNpgsqlParameter[] template, in ObservationValue supplied, int? parameterCount)
+    PostgresNpgsqlInvocation BindScalar(PostgresNpgsqlCommand template, in ObservationValue supplied)
     {
         var binding = artifact.Parameters[0];
         var value = PostgresRelationQueryCompiledArtifact.BindParameter(binding, supplied);
         if (value is string text) SqlUtf8.RequireText(text, "parameters");
         PostgresSqlDialect.Instance.ValidateParameter(value);
-        // Flattened queries can discard trailing constants. Always own the mutable slots.
-        var slots = template[..(parameterCount ?? template.Length)];
-        slots[binding.Position - 1] = new(value ?? DBNull.Value, parameterTypes[binding.Position - 1], IsArray: false);
-        return new(commandText, System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(slots),
-            resultTypes, maximumBytes, maximumRows, PermitTemporalValues: permitTemporalValues);
+        return new(template, new(binding.Position, value ?? DBNull.Value));
     }
 
     PostgresNpgsqlCommand CreateCommand(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
@@ -367,7 +368,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         if (scalarTemplate is not null && parameters is Dictionary<QueryParameterId, ObservationValue> { Count: 1 } input
             && input.Comparer == EqualityComparer<QueryParameterId>.Default
             && input.TryGetValue(artifact.Parameters[0].Parameter, out var supplied))
-            return BindScalar(scalarTemplate, supplied, parameterCount);
+            return BindScalar(scalarTemplate, supplied).Materialize(parameterCount);
 
         var statement = artifact.Bind(parameters);
         var length = parameterCount ?? statement.Parameters.Length;

@@ -6,6 +6,37 @@ namespace Cohesive.Tests.Postgres;
 
 public sealed class PostgresNpgsqlExecutionTests
 {
+    [Fact]
+    public void ScalarInvocationPreservesConstantsSnapshotsAndPriorBindingsOnShapeFailure()
+    {
+        var template = new PostgresNpgsqlCommand("SELECT $1, $2, $3",
+            [new("k", Scalar.Text, false), new(DBNull.Value, Scalar.Int32, false), new(8, Scalar.Int32, false)],
+            [Scalar.Int32], 128);
+        var first = new PostgresNpgsqlInvocation(template, new(2, int.MinValue));
+        var second = new PostgresNpgsqlInvocation(template, new(2, int.MaxValue));
+        var snapshot = first.Materialize();
+        var prefix = second.Materialize(2);
+        Assert.Equal(2, prefix.Parameters.Length);
+        Assert.Equal(int.MaxValue, prefix.Parameters[1].Value);
+        Assert.Equal(int.MinValue, snapshot.Parameters[1].Value);
+        Assert.Same(DBNull.Value, template.Parameters[1].Value);
+
+        using var command = new NpgsqlCommand();
+        var parameters = command.Parameters;
+        PostgresNpgsqlExecution.BindParameters(parameters, template.Parameters, template.ResultTypes, true, argument: first.Argument);
+        Assert.Equal("k", parameters[0].Value);
+        Assert.Equal(int.MinValue, parameters[1].Value);
+        Assert.Equal(8, parameters[2].Value);
+        var wrong = template.Parameters.SetItem(2, new("8", Scalar.Text, false));
+        Assert.Throws<InvalidOperationException>(() =>
+            PostgresNpgsqlExecution.BindParameters(parameters, wrong, template.ResultTypes, true, true, second.Argument));
+        Assert.Equal(int.MinValue, parameters[1].Value);
+        PostgresNpgsqlExecution.BindParameters(parameters, template.Parameters, template.ResultTypes, true, true, second.Argument);
+        Assert.Equal(int.MaxValue, parameters[1].Value);
+        Assert.Equal(int.MinValue, snapshot.Parameters[1].Value);
+        Assert.Same(DBNull.Value, template.Parameters[1].Value);
+    }
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task PositionedIntegersReuseScratchWithoutConsumingAdjacentFields()
     {

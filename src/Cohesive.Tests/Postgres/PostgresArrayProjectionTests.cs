@@ -197,6 +197,15 @@ public sealed class PostgresArrayProjectionTests
             var session = await reader.OpenReadSessionAsync();
             await using (session)
             {
+                await using (var other = await reader.OpenReadSessionAsync())
+                {
+                    var pages = await Task.WhenAll(session.ReadAsync(0), other.ReadAsync(3));
+                    Assert.Equal(expected, pages[0]);
+                    Assert.Empty(pages[1]);
+                    pages = await Task.WhenAll(session.ReadAsync(3), other.ReadAsync(2));
+                    Assert.Empty(pages[0]);
+                    Assert.Equal(expected[0], Assert.Single(pages[1]));
+                }
                 var retained = session.ReadAsync(0);
                 var page = await retained;
                 Assert.Equal(expected, page);

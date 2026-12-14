@@ -44,7 +44,7 @@ internal sealed class PostgresFactoredProjection
         var maximumRows = command.MaximumRows
             ?? throw new InvalidOperationException("Factored projection requires a complete-result row bound.");
         var remaining = maximumRows;
-        await PostgresNpgsqlExecution.ConsumeRowsAsync(native, command, Decode, token, CommandBehavior.Default).ConfigureAwait(false);
+        await PostgresNpgsqlExecution.ConsumeRowsAsync(native, new(command), Decode, token, CommandBehavior.Default).ConfigureAwait(false);
 
         ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken ct)
         {
