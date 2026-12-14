@@ -67,6 +67,39 @@ public sealed class IndependentCollectionPageTests
         if (missing) Assert.Contains(new("a", plan.TraversalInput<Place>(), "missing"), page.Dependencies);
     }
 
+    [Fact]
+    public async Task ReusedBuffersPreserveOrderingAndSeparateOwners()
+    {
+        var plan = Plan();
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Task.FromResult<Visit[]>([
+                new("z", "a", int.MinValue, "first"), new("a", "a", int.MaxValue, "last"),
+                new("2", "a", 0, "shared"), new("10", "a", 0, "shared"),
+                new("c1", "c", 1, "first")]))
+            .Bind<Place>((_, _) => Task.FromResult<Place[]>([
+                new("first", "Dock"), new("last", "Port"), new("shared", "Depot")]))
+            .Bind<Note>((_, _) => Task.FromResult<Note[]>([
+                new("n", "a", "Alpha"), new("m", "b", "Beta")]));
+        var page = await plan.ReadPageAsync<Root>([new("c"), new("a"), new("b")], sources, new(3, 5, 10));
+        Assert.Collection(page.Rows,
+            a =>
+            {
+                Assert.Equal(["z", "10", "2", "a"], a.Visits.Select(v => v.Id));
+                Assert.Equal(["Dock", "Depot", "Depot", "Port"], a.Visits.Select(v => v.Name));
+                Assert.Equal("Alpha", Assert.Single(a.Notes).Name);
+            },
+            b =>
+            {
+                Assert.Empty(b.Visits);
+                Assert.Equal("Beta", Assert.Single(b.Notes).Name);
+            },
+            c =>
+            {
+                Assert.Equal(new Entry("c1", 1, "Dock"), Assert.Single(c.Visits));
+                Assert.Empty(c.Notes);
+            });
+    }
+
     public sealed record Caption(string Text);
     public sealed record Summary(string Id, IReadOnlyList<Caption> Visits, IReadOnlyList<Caption> Notes);
 

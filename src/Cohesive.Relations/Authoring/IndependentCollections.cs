@@ -117,22 +117,21 @@ public sealed partial class RootedRelation<TResult>
             // dictionaries escape the page, so concurrent readers never share scratch state.
             var slots = new ObservationValue[Math.Max(parent.Slots.Count, children.Max(c => c.Slots.Count))];
             var documents = new ObservationValue[roots.Count];
+            var items = children.Select(_ => new NestedQueryResultAssembler.ChildCollection()).ToArray();
             var position = 0;
             foreach (var root in roots.OrderBy(r => r.Id, StringComparer.Ordinal))
             {
                 if (!Read(parent, root) || slots[parent.Identity].String != root.Id) return null;
                 var fields = Project(parent, children.Length);
-                var items = new SortedDictionary<string, ObservationValue>[children.Length];
                 for (var i = 0; i < children.Length; i++)
                 {
                     var branch = children[i];
-                    items[i] = new(StringComparer.Ordinal);
                     foreach (var child in byOwner[i][root.Id])
                     {
                         if (!Read(branch, child)) return null;
                         var key = NestedQueryResultAssembler.IdentityKey(slots[branch.Identity]);
                         if (key is not null)
-                            NestedQueryResultAssembler.AddChild(key, Project(branch, 0), items[i]);
+                            items[i].Add(key, ProjectChild(branch));
                     }
                 }
                 var document = NestedQueryResultAssembler.Finish(assembly, fields, items);
@@ -159,6 +158,20 @@ public sealed partial class RootedRelation<TResult>
                     slots[i] = value;
                 }
                 return true;
+            }
+
+            ObservationValue ProjectChild(Branch branch)
+            {
+                if (branch.Outputs.Count > SmallObservationFields.JsonFieldLimit)
+                    return ObservationValue.FromOwnedObject(Project(branch, 0));
+
+                var fields = new KeyValuePair<string, ObservationValue>[branch.Outputs.Count];
+                for (var i = 0; i < fields.Length; i++)
+                {
+                    var (name, index) = branch.Outputs[i];
+                    fields[i] = new(name, NestedQueryResultAssembler.RequireField(slots[index]));
+                }
+                return ObservationValue.FromObject(SmallObservationFields.FromOwnedProperties(fields, fields.Length));
             }
 
             Dictionary<string, ObservationValue> Project(Branch branch, int collections)

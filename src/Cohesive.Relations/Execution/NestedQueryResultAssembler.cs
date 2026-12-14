@@ -29,7 +29,7 @@ public static class NestedQueryResultAssembler
     {
         var parentId = Key(rows[0], definition.Identity, required: true)!;
         var parent = Project(rows[0], definition.Fields, definition.Collections.Length);
-        var children = definition.Collections.Select(_ => new SortedDictionary<string, ObservationValue>(StringComparer.Ordinal)).ToArray();
+        var children = definition.Collections.Select(_ => new ChildCollection()).ToArray();
         foreach (var row in rows)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -42,34 +42,51 @@ public static class NestedQueryResultAssembler
     }
 
     static void AddChild(QueryResultCollectionAssembly collection, ObservationValue row,
-        SortedDictionary<string, ObservationValue> children)
+        ChildCollection children)
     {
         var key = Key(row, collection.Identity, required: false);
         if (key is null) return;
-        AddChild(key, Project(row, collection.Fields), children);
+        children.Add(key, ObservationValue.FromOwnedObject(Project(row, collection.Fields)));
     }
 
-    internal static void AddChild(string key, Dictionary<string, ObservationValue> fields,
-        SortedDictionary<string, ObservationValue> children)
+    // Each page owns its scratch buffers. Only the final immutable array escapes.
+    internal sealed class ChildCollection
     {
-        var child = ObservationValue.FromOwnedObject(fields);
-        if (children.TryGetValue(key, out var existing) && !existing.Equals(child))
-            throw new InvalidOperationException("Nested result contains conflicting fields for a repeated child identity.");
-        children[key] = child;
+        readonly Dictionary<string, ObservationValue> values = new(StringComparer.Ordinal);
+        readonly List<(string Key, long Rank)> order = [];
+
+        internal void Add(string key, ObservationValue child)
+        {
+            if (!values.TryAdd(key, child) && !values[key].Equals(child))
+                throw new InvalidOperationException("Nested result contains conflicting fields for a repeated child identity.");
+        }
+
+        internal ObservationValue Finish(QueryResultCollectionAssembly collection)
+        {
+            if (values.Count == 0) return ObservationValue.FromImmutableArray([]);
+            var field = values.Count > 1 ? collection.OrderBy?.Segments[0].Segment : null;
+            foreach (var (key, value) in values)
+                order.Add((key, field is null ? 0 : value.GetProperty(field).GetInt64()));
+            // The identity may be absent from the projected child. Keep it for ordinal ties.
+            order.Sort(static (a, b) => a.Rank != b.Rank
+                ? a.Rank.CompareTo(b.Rank)
+                : StringComparer.Ordinal.Compare(a.Key, b.Key));
+            var items = ImmutableArray.CreateBuilder<ObservationValue>(order.Count);
+            foreach (var item in order)
+                items.Add(values[item.Key]);
+            order.Clear();
+            values.Clear();
+            return ObservationValue.FromImmutableArray(items.MoveToImmutable());
+        }
     }
 
     internal static ObservationValue Finish(NestedQueryResultAssembly definition, Dictionary<string, ObservationValue> parent,
-        SortedDictionary<string, ObservationValue>[] children)
+        ChildCollection[] children)
     {
         for (var index = 0; index < definition.Collections.Length; index++)
         {
             var collection = definition.Collections[index];
-            IEnumerable<ObservationValue> items = children[index].Values;
-            // The identity map has already deduplicated and ordered children. Stable sorting
-            // keeps ordinal ties even when the projection omits the identity property.
-            if (collection.OrderBy is { } order && children[index].Count > 1)
-                items = items.OrderBy(item => item.GetProperty(order.Segments[0].Segment!).GetInt64());
-            parent.Add(collection.Target.Segments[0].Segment!, ObservationValue.FromArray([.. items]));
+            parent.Add(collection.Target.Segments[0].Segment!, children[index].Finish(collection));
         }
         return ObservationValue.FromOwnedObject(parent);
     }
@@ -146,8 +163,11 @@ public static class NestedQueryResultAssembler
 
     internal static void AddField(Dictionary<string, ObservationValue> values, string name, ObservationValue value)
     {
-        if (value.Kind == ObservationValueKind.Undefined)
-            throw new InvalidOperationException("Nested result is missing a declared field.");
-        values.Add(name, value);
+        values.Add(name, RequireField(value));
     }
+
+    internal static ObservationValue RequireField(ObservationValue value) =>
+        value.Kind == ObservationValueKind.Undefined
+            ? throw new InvalidOperationException("Nested result is missing a declared field.")
+            : value;
 }
