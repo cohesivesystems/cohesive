@@ -219,7 +219,7 @@ pub(crate) struct Prepared {
 
 // Only a loop body can advance. The singleton continuation must terminate.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
+pub(super) enum Scope {
     Request,
     Coordinator,
     DurableChild,
@@ -588,18 +588,14 @@ impl<'a> Compiler<'a> {
 }
 
 impl Process {
-    pub(super) fn coordinator(&self) -> bool {
-        self.entry.get("fetch").is_some()
-    }
-
-    pub(super) fn prepare(self, linker: &Linker, durable: bool) -> Check<Prepared> {
-        let expected = if durable {
-            "continueAttempt"
-        } else {
+    pub(super) fn prepare(self, linker: &Linker, scope: Scope) -> Check<Prepared> {
+        let expected = if scope == Scope::Request {
             "ephemeral"
+        } else {
+            "continueAttempt"
         };
-        let coordinator = durable && self.coordinator();
-        let child = durable && !coordinator;
+        let coordinator = scope == Scope::Coordinator;
+        let child = scope == Scope::DurableChild;
         if self.recovery != expected
             || self.finalizer.is_some()
             || (!child && !self.continuations.is_empty())
@@ -617,18 +613,12 @@ impl Process {
             serde_json::from_value(block)
                 .map_err(|e| format!("{}: unsupported or invalid process node: {e}", self.source))
         };
-        let mut compiler = Compiler::new(
-            linker,
-            &self.input,
-            if coordinator {
-                Scope::Coordinator
-            } else if child {
-                Scope::DurableChild
-            } else {
-                Scope::Request
-            },
-        );
-        let entry = compiler.flow(decode(self.entry)?)?;
+        let mut compiler = Compiler::new(linker, &self.input, scope);
+        let entry = decode(self.entry)?;
+        if coordinator && !matches!(entry, Flow::Fetch(..)) {
+            return Err("journal coordinator requires an initial fetch".into());
+        }
+        let entry = compiler.flow(entry)?;
         let mut blocks = BTreeMap::new();
         for (label, body) in self.continuations {
             if !valid_id(&label)
@@ -798,6 +788,16 @@ impl Iteration<usize> {
     }
 }
 
+// Local workers cannot drive asynchronous I/O. Fail the delivery if a
+// future interpreter change admits a task that needs an executor.
+fn local_result<T, E>(
+    work: impl Future<Output = Result<T, E>>,
+    invalid: impl FnOnce(String) -> E,
+) -> Result<T, E> {
+    work.now_or_never()
+        .unwrap_or_else(|| Err(invalid("local workflow unexpectedly suspended".into())))
+}
+
 // A declared batch is one admission decision. Worker availability only
 // affects physical scheduling. Drain the entire batch even when it exceeds
 // local capacity. An adapter fault outranks any domain exit, then the
@@ -812,6 +812,7 @@ async fn parallel_rows<
     batches: impl IntoIterator<Item = &'b [T]>,
     run: impl Fn(&T) -> F + Sync,
     local: bool,
+    invalid: impl Fn(String) -> E + Sync,
 ) -> Result<Option<R>, E> {
     for batch in batches {
         let mut outcome = Ok(None);
@@ -819,9 +820,7 @@ async fn parallel_rows<
             let results = if local && chunk.len() > 1 {
                 // Only predicates, point reads and commits can occur on this
                 // path. They are synchronous and require no Tokio context.
-                scoped_batch(chunk, |row| {
-                    run(row).now_or_never().expect("local row suspended")
-                })
+                scoped_batch(chunk, |row| local_result(run(row), &invalid))
             } else {
                 futures_util::future::join_all(chunk.iter().map(&run)).await
             };
@@ -1173,10 +1172,17 @@ impl<'a> Request<'a> {
                                     batches.iter().map(Vec::as_slice),
                                     |&i| run(&rows[i]),
                                     local,
+                                    invalid,
                                 )
                                 .await?
                             } else {
-                                parallel_rows(rows.chunks(limit.get() as usize), run, local).await?
+                                parallel_rows(
+                                    rows.chunks(limit.get() as usize),
+                                    run,
+                                    local,
+                                    invalid,
+                                )
+                                .await?
                             };
                             if let Some(exit) = outcome {
                                 return Ok(Stop::Finished(Some(exit)));
@@ -1443,16 +1449,16 @@ impl<'a> Work<'a> {
                     .ok_or("unknown child continuation")?,
                 None => &child.program.entry,
             };
-            let stop = child
-                .walk_from(
+            let stop = local_result(
+                child.walk_from(
                     start,
                     app,
                     &apply,
                     &|_, _| std::future::ready(Err("unexpected child read".to_owned())),
                     &std::convert::identity,
-                )
-                .now_or_never()
-                .expect("local child polled external input")?;
+                ),
+                std::convert::identity,
+            )?;
             match stop {
                 Stop::Finished(Some((outcome, failed))) => {
                     Ok(ChildStep::Returned(outcome.to_owned(), failed))
@@ -1488,6 +1494,9 @@ impl<'a> Work<'a> {
             };
             refused |= *failed || outcome != accepted;
         }
+        // Lean's require-child handles a failure through the same authored
+        // else return as a declined outcome. Preserve the failure on the
+        // individual reply, never turn that parent return into a failure.
         self.finish_batch(refused.then_some((rejected, false)));
         Ok(())
     }
@@ -1524,7 +1533,7 @@ impl<'a> Work<'a> {
                     .await
             }
         };
-        let exit = parallel_rows([batch], run, true).await?;
+        let exit = parallel_rows([batch], run, true, std::convert::identity).await?;
         self.finish_batch(exit);
         Ok(())
     }
@@ -1583,6 +1592,15 @@ mod tests {
         assert!(matches!(reads.claim(2, true, |i| i == 0), Err(1)));
     }
 
+    #[test]
+    fn pending_local_task_is_a_delivery_error() {
+        let work = std::future::pending::<Result<(), String>>();
+        assert_eq!(
+            super::local_result(work, std::convert::identity),
+            Err("local workflow unexpectedly suspended".into())
+        );
+    }
+
     #[tokio::test]
     async fn concurrent_rows_drain_and_choose_by_position() {
         let (send, recv) = mpsc::channel();
@@ -1605,6 +1623,7 @@ mod tests {
                 })
             },
             true,
+            |_| std::sync::mpsc::RecvTimeoutError::Disconnected,
         )
         .await;
         assert_eq!(result, Ok(Some(0)));
@@ -1628,6 +1647,7 @@ mod tests {
                 })
             },
             false,
+            |_| usize::MAX,
         )
         .await;
         assert_eq!(result, Err(width - 2));

@@ -200,16 +200,24 @@ impl Observation {
 }
 
 impl Wait<i64> {
-    pub(crate) fn resume(&self, observation: &Observation) -> Check<&str> {
+    // Match Effect.resumeWait. An ineligible observation selects no edge.
+    // The journal decides how to report that to a delivery client.
+    pub(crate) fn resume(&self, previous: Option<i64>, observation: &Observation) -> Option<&str> {
+        if previous
+            .zip(observation.at())
+            .is_some_and(|(prior, at)| at < prior)
+        {
+            return None;
+        }
         match (self, observation) {
-            (Self::Checkpoint { next }, Observation::Continue) => Ok(next),
-            (Self::Timer { due_at, next }, Observation::Clock(at)) if at >= due_at => Ok(next),
+            (Self::Checkpoint { next }, Observation::Continue) => Some(next),
+            (Self::Timer { due_at, next }, Observation::Clock(at)) if at >= due_at => Some(next),
             (
                 Self::Signal {
                     due_at, expired, ..
                 },
                 Observation::Clock(at),
-            ) if at >= due_at => Ok(expired),
+            ) if at >= due_at => Some(expired),
             (
                 Self::Signal {
                     due_at,
@@ -221,8 +229,8 @@ impl Wait<i64> {
                     contract: actual,
                     at,
                 },
-            ) if actual == contract && at <= due_at => Ok(received),
-            _ => Err("observation does not match child wait or deadline".into()),
+            ) if actual == contract && at <= due_at => Some(received),
+            _ => None,
         }
     }
 }
@@ -277,5 +285,53 @@ impl Prepared {
             return Err("unreachable child continuation".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_continue_crosses_a_checkpoint_and_only_a_due_clock_crosses_a_timer() {
+        let cut = Wait::Checkpoint {
+            next: "open".into(),
+        };
+        assert_eq!(cut.resume(Some(12), &Observation::Continue), Some("open"));
+        assert_eq!(cut.resume(None, &Observation::Clock(12)), None);
+        let timer = Wait::Timer {
+            due_at: 10,
+            next: "scan".into(),
+        };
+        assert_eq!(timer.resume(None, &Observation::Continue), None);
+        assert_eq!(timer.resume(None, &Observation::Clock(9)), None);
+        assert_eq!(timer.resume(None, &Observation::Clock(10)), Some("scan"));
+        assert_eq!(timer.resume(Some(12), &Observation::Clock(11)), None);
+    }
+
+    #[test]
+    fn first_eligible_signal_or_clock_wins_at_the_deadline() {
+        let contract = |revision| Target {
+            id: "scan".into(),
+            revision,
+        };
+        let wait = Wait::Signal {
+            contract: contract(1),
+            due_at: 20,
+            retention_ms: 1,
+            received: "yes".into(),
+            expired: "no".into(),
+        };
+        let scan = |revision, at| Observation::Delivered {
+            contract: contract(revision),
+            at,
+        };
+        assert_eq!(wait.resume(Some(20), &scan(1, 20)), Some("yes"));
+        assert_eq!(wait.resume(Some(20), &scan(1, 19)), None);
+        assert_eq!(wait.resume(None, &scan(1, 21)), None);
+        assert_eq!(wait.resume(None, &scan(2, 20)), None);
+        assert_eq!(wait.resume(None, &Observation::Clock(19)), None);
+        assert_eq!(wait.resume(Some(20), &Observation::Clock(20)), Some("no"));
+        assert_eq!(wait.resume(Some(21), &Observation::Clock(20)), None);
     }
 }

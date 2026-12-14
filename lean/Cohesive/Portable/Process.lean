@@ -216,7 +216,7 @@ structure Clause where
 
 /-- Retention and handling of unmatched deliveries. -/
 structure AwaitPolicy where
-  /-- Retain delivery identities for this many milliseconds. -/
+  /-- Retain delivery identities for at least this many milliseconds. This is not a deadline. -/
   retentionMs : Nat
   /-- Arrived after the deadline. -/
   late : Disposition := .reject
@@ -500,11 +500,12 @@ def Effect.resumeWait (effect : Effect) (deadline : ValuePath → Except String 
   | .awaitMatch [notice, timeout] _ =>
     let .interaction contract _ none none := notice.source | throw "expected an unguarded signal"
     let .timer path := timeout.source | throw "expected a deadline"
+    unless notice.priority < timeout.priority do throw "expected signal priority before deadline"
     let due ← deadline path
     match observation with
     | .clock t => if t ≥ due then return some timeout.next
     | .delivered actual t =>
-      if actual == contract && (t < due || (t == due && notice.priority < timeout.priority)) then
+      if actual == contract && t ≤ due then
         return some notice.next
     | .activate => pure ()
   | _ => throw "unsupported child wait"

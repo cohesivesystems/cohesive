@@ -228,15 +228,32 @@ impl Application {
             let query = super::query::QueryPlan::embedded(model.get())?;
             linker.add(query.target.clone(), 0, Action::Catalog(Arc::new(query)))?;
         }
-        // Link acyclic children before coordinators, independent of the
-        // author's declaration order. Children cannot invoke other children.
+        // Journal entry points are declared by the transport bindings. A
+        // malformed coordinator must still be diagnosed as a coordinator.
+        use process::Scope;
+        let exposed: BTreeSet<_> = spec
+            .endpoints
+            .iter()
+            .filter_map(|endpoint| match endpoint {
+                Endpoint::JsonLines(_, target) => Some((target.id.as_str(), target.revision)),
+                Endpoint::Http(..) => None,
+            })
+            .collect();
+        let scope = |target: &Target| {
+            if !durable {
+                Scope::Request
+            } else if exposed.contains(&(target.id.as_str(), target.revision)) {
+                Scope::Coordinator
+            } else {
+                Scope::DurableChild
+            }
+        };
+        // Private children have no child dependencies and must link first.
         let mut workflows = spec.workflows;
-        if durable {
-            workflows.sort_by_key(|(_, body)| body.coordinator());
-        }
+        workflows.sort_by_key(|(target, _)| scope(target) == Scope::Coordinator);
         for (target, body) in workflows {
             let prepared = body
-                .prepare(&linker, durable)
+                .prepare(&linker, scope(&target))
                 .map_err(|e| format!("{}: {e}", target.id))?;
             linker.add(target, 0, Action::Workflow(Box::new(prepared)))?;
         }

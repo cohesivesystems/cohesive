@@ -178,7 +178,12 @@ registered signal can select an authored edge. Waiting children retain
 capacity. A repeated execute or drain cannot cross a wait. The driver
 submits one observation at a time and orders equal-time events. The
 [Lean reference cases](../lean/Tests/ChildWait.lean) exercise clocks and
-signals at both boundaries.
+signals at both boundaries, including a previous activation past the deadline.
+The [C# wait builder](../src/Cohesive.Processes/Authoring/ProcessBuilder.Nodes.cs)
+defines a minimum addressability horizon. Rust keeps accepted observations
+for the journal lifetime. Only an explicit clock delivery expires a signal.
+A refusal stops later batches after the join. It does not cancel pending
+siblings or prevent them from committing further writes.
 
 One trusted journal permits atomic publication without a separate worker
 receipt store. There is no general inbox, outgoing request dispatch, nested

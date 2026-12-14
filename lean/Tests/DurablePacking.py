@@ -24,6 +24,7 @@ def build(directory):
     def loop(workflow):
         return workflow["entry"]["fetch"][3]["nonempty"][2]["forEach"]
 
+    reject(lambda w: w.update(entry={"return": "Packed"}), "coordinator requires an initial fetch")
     reject(lambda w: w.update(recovery="ephemeral"), "expected continueAttempt")
     reject(lambda w: loop(w).__setitem__(1, {"parallel": {"limit": 2}}), "partitioned parallel for")
     reject(lambda w: loop(w)[2]["perform"].__setitem__(0, {"someRows": [
@@ -50,6 +51,7 @@ def build(directory):
     reject(lambda w: w["continuations"].append(w["continuations"][0]),
            "duplicate child continuation", 4)
     reject(lambda w: timer(w)["dueAt"].update(fields=["sku"]), "expected Integer", 4)
+    reject(lambda w: signal(w)["clauses"][0].update(priority=1), "wait policy", 4)
     reject(lambda w: signal(w)["policy"].update(late="accept"), "wait policy", 4)
     reject(lambda w: signal(w)["clauses"][0]["source"]["interaction"]["contract"].update(revision=2),
            "signal binding", 4)
@@ -70,7 +72,7 @@ def build(directory):
     run("lake", "build", "Examples.DurablePacking")
     oracle = run("lake", "env", "lean", "-DwarningAsError=true", "Tests/ChildWait.lean")
     observations = [json.loads(line) for line in oracle.stdout.splitlines()]
-    assert len(observations) == 10
+    assert len(observations) == 54
     return app, observations
 
 
@@ -184,7 +186,7 @@ def check(bundle, deployment, env, suites, seed, cases):
     registered = failing(child_start(5))
     dispatched = failing(registered["next"])
     failed = failing(dispatched["next"])
-    assert failed["outcome"] == "Unavailable"
+    assert failed["outcome"] == "Unavailable" and "failed" not in failed
     assert all(c["result"] == {"outcome": "Packed", "failed": True} for c in failed["children"])
 
     parent = deliver(child_start(5))
@@ -343,6 +345,7 @@ def check_waits(root, send, slot, observations, interrupt):
         assert timer["wait"]["timer"]["dueAt"] == 10
         deliver(resume(timer, {"clock": 9}), error="does not match")
         deliver(scan(timer), error="does not match")
+        before_clock = journal.read_bytes()
         observed = deliver(resume(timer, {"clock": 10}))
         signal = observed["children"][1]
         assert signal["wait"]["signal"]["dueAt"] == 20
@@ -353,14 +356,22 @@ def check_waits(root, send, slot, observations, interrupt):
             # Fork one identical suspended history for each Lean decision.
             probe = root / "probe"
             probe.mkdir()
+            fork = probe / "application.journal"
+            snapshots = {}
             for case in observations:
-                (probe / "application.journal").write_bytes(saved)
+                previous = case["previous"]
+                if previous not in snapshots:
+                    fork.write_bytes(before_clock)
+                    ready = send(resume(timer, {"clock": previous}), folder=probe)
+                    snapshots[previous] = fork.read_bytes(), ready["children"][1]
+                baseline, waiting = snapshots[previous]
+                fork.write_bytes(baseline)
                 at = case["at"]
-                msg = scan(signal, at) if case["kind"] == "scan" else resume(signal, {"clock": at})
+                msg = (resume(waiting, {"clock": at}) if case["kind"] == "clock" else
+                       scan(waiting, at, revision=2 if case["kind"] == "wrongRevision" else 1))
                 if case["result"] is None:
-                    send(msg, folder=probe, error="child observation" if at < 10 and case["kind"] == "scan"
-                         else "does not match")
-                    assert (probe / "application.journal").read_bytes() == saved
+                    send(msg, folder=probe, error="does not match")
+                    assert fork.read_bytes() == baseline
                 else:
                     actual = send(msg, folder=probe)
                     assert actual["children"][1]["result"] == case["result"]
@@ -393,6 +404,12 @@ def check_waits(root, send, slot, observations, interrupt):
         final = deliver(resume(again["children"][0], {"clock": 10}))
         closed = deliver(scan(final["children"][0]))
         assert closed["outcome"] == "Packed" and deliver(y["next"]) == closed
+        # The earlier batch is gone from working state. Exact retries still
+        # succeed, conflicting observations still fail, and neither appends.
+        receipts = journal.read_bytes()
+        assert deliver(decision) == closed
+        deliver(scan(signal, at=19), error="conflicting child observation")
+        assert journal.read_bytes() == receipts
         assert [slot(k, folder=folder)["units"] for k in ("X", "Y")] == [5, 1]
 
         # Recompute the outer digest so semantic replay must detect the edit.
@@ -408,6 +425,11 @@ def check_waits(root, send, slot, observations, interrupt):
             change(history["events"])
             write_model(journal, history)
             deliver(error=error)
+        # An exact retry in the prefix must not bypass validation of the suffix.
+        history = json.loads(good)["model"]
+        history["events"][-1]["resolved"]["result"][0] = "Unavailable"
+        write_model(journal, history)
+        deliver(decision, error="inconsistent child reply")
         journal.write_bytes(good)
         assert deliver() == closed
 
@@ -425,3 +447,20 @@ def check_waits(root, send, slot, observations, interrupt):
     partial = send(decision, **options)
     assert partial["children"][0]["result"]["outcome"] == "Confirmed"
     assert send(decision, **options) == partial and slot("X", **options)["units"] == 2
+
+    # A decline cannot cancel an admitted sibling. Y can commit its first
+    # write on a later resume, even after X has returned Declined.
+    options["folder"] = root / "late-sibling"
+    small = {"start": start["start"] | {"body": start["start"]["body"] | {"capacity": 1}}}
+    state = send(small, **options)
+    while "next" in state:
+        state = send(state["next"], **options)
+    ready = send(resume(state["children"][0], {"clock": 10}), **options)
+    declined = send(scan(ready["children"][0]), **options)
+    assert declined["waiting"] and "outcome" not in declined
+    assert declined["children"][0]["result"] == {"outcome": "Declined", "failed": False}
+    assert slot("Y", **options)["units"] == 0
+    later = send(resume(declined["children"][1], {"clock": 10}), **options)
+    joined = send(scan(later["children"][1]), **options)
+    assert joined["outcome"] == "Unavailable" and "failed" not in joined
+    assert [slot(k, **options)["units"] for k in ("X", "Y")] == [0, 1]

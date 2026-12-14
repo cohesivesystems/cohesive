@@ -187,8 +187,11 @@ Releasing them would require an explicit compensating transition.
 The registration binds a wait to the exact capture, batch and occurrence.
 Retry the same message after uncertainty. Changing an accepted observation
 is a conflict. An invalid or early delivery leaves the wait open. The
-journal keeps all accepted registrations for its lifetime, covering the
-requested retention interval. It has no early signal inbox or background timer.
+journal keeps all accepted registrations for its lifetime. `retainMs` is
+the minimum time to keep delivery identities addressable. It sets no
+deadline for a child or its siblings. Only an explicit clock observation
+can trigger the timeout. Without one, the parent can wait indefinitely.
+The driver has no early signal inbox or background timer.
 
 ## Delivery and recovery contract
 
@@ -204,9 +207,15 @@ requested retention interval. It has no early signal inbox or background timer.
 
 The last reply joins the batch in the same commit. Only a successful return
 of the declared case satisfies `returns`. A different case or authored
-failure takes the parent's `else` exit after all siblings finish. Earlier
-writes remain visible and later batches never start. An execution fault
-publishes none of that delivery's decisions. Retry the same ticket.
+failure takes the parent's `else` exit after all siblings finish. The
+child reply keeps its failure flag. In the example, `else .unavailable`
+returns a normal parent outcome even when a child fails with `Expired`.
+
+**A decline neither rolls back writes nor stops admitted siblings.** If X
+declines while Y waits for a scan, Y can still resume and commit a write
+before the parent returns `Unavailable`. Later batches never start.
+An execution fault publishes none of that delivery's decisions. Retry
+the same ticket.
 
 Reuse the instance ID after a lost reply. An identical start or a previously
 accepted ticket returns current status. A different body, wrong capture
@@ -231,6 +240,14 @@ ordered rows. Restore rechecks the schedule, projected child
 requests, waits, observations, exact replies, exits and final entity digest.
 The durable state is the ordered event history. There is no separate entity
 write that can get ahead of the cursor.
+
+Replay checks the incoming registration against accepted observations
+in the same pass. Each instance keeps activation data for only the current
+or most recently joined batch. A batch number alone cannot distinguish
+an exact retry from a conflicting observation. The journal retains both
+the registration and its evidence. The `keyed-batches-v1` identifier is
+SHA-256 over the compact JSON tuple of ticket, position and bound wait.
+The field order and wire names are part of that format.
 
 Use a private, trusted directory on a local Unix filesystem with file
 locking, atomic rename and file and directory sync. The journal contains

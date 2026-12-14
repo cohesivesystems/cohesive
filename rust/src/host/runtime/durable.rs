@@ -106,23 +106,62 @@ struct Instance<'a> {
     // Keep only the current (or most recently joined) batch for inspection.
     // Earlier exact requests and replies remain in the ordered journal.
     batch: Option<Children>,
-    // Keep prior dispositions across joins. Reusing a registration with a
-    // different observation or occurrence is never an idempotent retry.
-    consumed: BTreeMap<String, (usize, usize, Observation)>,
+}
+
+// Per-position metadata belongs to the current dispatch only. The verified
+// journal itself is the receipt store for retries, including older batches.
+#[derive(Default, Clone)]
+struct Activation {
+    observed_at: Option<i64>,
+    registration: Option<String>,
 }
 
 struct Children {
     ticket: Ticket,
     requests: Vec<ChildRequest>,
     results: Vec<Option<ChildStep>>,
-    // Derived solely from accepted observations, including across cuts.
-    observed_at: Vec<Option<i64>>,
+    activations: Vec<Activation>,
 }
 
 // The capture pins the application and parent, the position pins the child.
 // Acyclic continuation graphs cannot revisit a wait within one occurrence.
+// keyed-batches-v1 fixes the compact tuple encoding, including field
+// order and wire names. Change it only with a journal migration. The
+// compatibility vectors below pin all three wait forms.
 fn registration(ticket: &Ticket, position: usize, wait: &Wait<i64>) -> String {
     fingerprint(&serde_json::to_string(&(ticket, position, wait)).expect("serializable child wait"))
+}
+
+impl Event {
+    // Only an incoming delivery can be a retry. A repeated journal event
+    // must still pass normal replay, which rejects a consumed registration.
+    fn is_retry(&self, owner: &str, delivery: &Delivery) -> Result<bool, String> {
+        let (
+            Self::Resolved {
+                instance,
+                ticket,
+                position: Some(slot),
+                resume: Some((id, accepted)),
+                ..
+            },
+            Delivery::Resume {
+                ticket: incoming,
+                position,
+                registration,
+                observation,
+            },
+        ) = (self, delivery)
+        else {
+            return Ok(false);
+        };
+        if registration != id {
+            return Ok(false);
+        }
+        if instance != owner || incoming != ticket || position != slot || observation != accepted {
+            return Err("conflicting child observation".into());
+        }
+        Ok(true)
+    }
 }
 
 impl Instance<'_> {
@@ -155,17 +194,21 @@ impl Instance<'_> {
         }
         if let Some(batch) = &self.batch {
             let mut children = Vec::with_capacity(batch.requests.len());
-            for (request, result) in batch.requests.iter().zip(&batch.results) {
+            for ((request, result), activation) in batch
+                .requests
+                .iter()
+                .zip(&batch.results)
+                .zip(&batch.activations)
+            {
                 let mut child = json!({"request": request, "ticket": batch.ticket});
                 match result {
                     Some(ChildStep::Returned(outcome, failed)) => {
                         child["result"] = json!({"outcome": outcome, "failed": failed});
                     }
                     Some(ChildStep::Waiting(wait)) => {
-                        let id = registration(&batch.ticket, request.position, wait);
                         child["wait"] = json!(wait);
                         let mut target = json!({"ticket": batch.ticket, "position": request.position,
-                            "registration": id});
+                            "registration": activation.registration});
                         if matches!(wait, Wait::Checkpoint { .. }) {
                             target["observation"] = json!(Observation::Continue);
                             child["next"] = json!({"resume": target});
@@ -213,18 +256,10 @@ impl Instance<'_> {
         {
             return Err("invalid child ticket".into());
         }
-        if let Some((id, observation)) = &resume {
-            let i = position.ok_or("missing child position")?;
-            if let Some((batch, pos, prior)) = self.consumed.get(id) {
-                if *batch == ticket.batch && *pos == i && prior == observation {
-                    return Ok(None);
-                }
-                return Err("conflicting child observation".into());
-            }
-            if ticket.batch < self.work.completed {
+        if ticket.batch < self.work.completed {
+            if resume.is_some() {
                 return Err("stale child registration".into());
             }
-        } else if ticket.batch < self.work.completed {
             return Ok(None);
         }
         if !self.active() {
@@ -239,19 +274,15 @@ impl Instance<'_> {
             let Some(ChildStep::Waiting(wait)) = &batch.results[slot] else {
                 return Err("child is not waiting".into());
             };
-            if *id != registration(ticket, i, wait) {
+            let activation = &batch.activations[slot];
+            if activation.registration.as_ref() != Some(id) {
                 return Err("invalid child registration".into());
             }
-            continuation = Some(wait.resume(observation)?);
-            if let Some(at) = observation.at() {
-                if batch.observed_at[slot].is_some_and(|previous| at < previous) {
-                    return Err("child observation precedes previous activation".into());
-                }
-                batch.observed_at[slot] = Some(at);
-            }
+            continuation = Some(
+                wait.resume(activation.observed_at, observation)
+                    .ok_or("observation does not match child wait or deadline")?,
+            );
             selected.push(i);
-            self.consumed
-                .insert(id.clone(), (ticket.batch, i, observation.clone()));
         } else {
             for (&i, result) in members.iter().zip(&batch.results) {
                 if result.is_none() && position.is_none_or(|p| p == i) {
@@ -272,10 +303,25 @@ impl Instance<'_> {
         let mut waits = Vec::new();
         for (i, decision) in selected.into_iter().zip(decisions) {
             let slot = members.binary_search(&i).expect("selected position");
-            match &decision {
-                ChildStep::Returned(outcome, failed) => replies.push((i, outcome.clone(), *failed)),
-                ChildStep::Waiting(wait) => waits.push((i, wait.clone())),
+            // Never advance the clock or retire a registration before all
+            // selected continuations have executed successfully.
+            let activation = &mut batch.activations[slot];
+            if let Some(at) = resume
+                .as_ref()
+                .and_then(|(_, observation)| observation.at())
+            {
+                activation.observed_at = Some(at);
             }
+            activation.registration = match &decision {
+                ChildStep::Returned(outcome, failed) => {
+                    replies.push((i, outcome.clone(), *failed));
+                    None
+                }
+                ChildStep::Waiting(wait) => {
+                    waits.push((i, wait.clone()));
+                    Some(registration(ticket, i, wait))
+                }
+            };
             batch.results[slot] = Some(decision);
         }
         self.work.join_children(&batch.results)?;
@@ -299,7 +345,7 @@ impl Instance<'_> {
             self.batch = Some(Children {
                 ticket: self.ticket(),
                 results: vec![None; requests.len()],
-                observed_at: vec![None; requests.len()],
+                activations: vec![Activation::default(); requests.len()],
                 requests: requests.clone(),
             });
             return Ok(Event::Dispatched {
@@ -384,13 +430,17 @@ impl Live {
         Ok(Instance {
             request: request.clone(),
             batch: None,
-            consumed: BTreeMap::new(),
             capture,
             work,
         })
     }
 
-    async fn restore(&self, history: &History) -> Result<BTreeMap<String, Instance<'_>>, String> {
+    async fn restore(
+        &self,
+        history: &History,
+        owner: &str,
+        delivery: &mut Option<Delivery>,
+    ) -> Result<BTreeMap<String, Instance<'_>>, String> {
         if history.format != FORMAT {
             return Err("unsupported journal format".into());
         }
@@ -424,11 +474,20 @@ impl Live {
                         .get_mut(instance)
                         .ok_or("unregistered journal instance")?;
                     if state
-                        .resolve(self, instance, ticket, *position, resume.clone())?
+                        .resolve(self, instance, ticket, *position, resume.clone())
+                        .map_err(|e| format!("inconsistent child reply: {e}"))?
                         .as_ref()
                         != Some(event)
                     {
                         return Err("inconsistent child reply".into());
+                    }
+                    // Match just the incoming receipt during verified replay.
+                    // An exact retry becomes a status read. Keep replaying
+                    // through the final projection even after a match.
+                    if let Some(input) = delivery
+                        && event.is_retry(owner, input)?
+                    {
+                        *delivery = None;
                     }
                 }
                 Event::Dispatched { instance, .. } | Event::Committed { instance, .. } => {
@@ -477,7 +536,7 @@ impl Runtime {
         if !valid_id(instance) || instance.len() > 128 {
             return Err("invalid instance ID".into());
         }
-        let delivery: Option<Delivery> =
+        let mut delivery: Option<Delivery> =
             serde_json::from_slice(input).map_err(|e| e.to_string())?;
         let storage = Storage::lock(dir, "application")?;
         let mut history = match storage.read::<History>()? {
@@ -491,7 +550,7 @@ impl Runtime {
                 events: vec![],
             },
         };
-        let mut states = live.restore(&history).await?;
+        let mut states = live.restore(&history, instance, &mut delivery).await?;
         let count = history.events.len();
         let mut projection = None;
         match delivery {
@@ -572,5 +631,67 @@ impl Runtime {
             reply["read"] = value;
         }
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_receipt_requires_the_exact_occurrence_and_observation() {
+        let ticket = Ticket {
+            capture: "capture".into(),
+            batch: 1,
+        };
+        let event = Event::Resolved {
+            instance: "a".into(),
+            ticket: ticket.clone(),
+            position: Some(2),
+            resume: Some(("id".into(), Observation::Clock(10))),
+            waits: vec![],
+            replies: vec![],
+            result: None,
+        };
+        let resume = |batch, position, id: &str, at| Delivery::Resume {
+            ticket: Ticket {
+                batch,
+                ..ticket.clone()
+            },
+            position,
+            registration: id.into(),
+            observation: Observation::Clock(at),
+        };
+        assert!(event.is_retry("a", &resume(1, 2, "id", 10)).unwrap());
+        assert!(!event.is_retry("a", &resume(1, 2, "new", 10)).unwrap());
+        assert!(event.is_retry("b", &resume(1, 2, "id", 10)).is_err());
+        assert!(event.is_retry("a", &resume(2, 2, "id", 10)).is_err());
+        assert!(event.is_retry("a", &resume(1, 3, "id", 10)).is_err());
+        assert!(event.is_retry("a", &resume(1, 2, "id", 11)).is_err());
+    }
+
+    #[test]
+    fn keyed_batches_v1_registration_vectors() {
+        let ticket = Ticket {
+            capture: "c".repeat(64),
+            batch: 1,
+        };
+        for (wire, digest) in [
+            (
+                r#"{"checkpoint":{"next":"go"}}"#,
+                "519821b6636395dd984d3dd3d2904d5d41ad2224d707297f282ebb55d59ee37b",
+            ),
+            (
+                r#"{"timer":{"dueAt":-1,"next":"go"}}"#,
+                "833a2d1c2b6e79552d8e4e50b0e2d3886fa39dc89acfc1eec0be934a4979a7ff",
+            ),
+            (
+                r#"{"signal":{"contract":{"id":"scan","revision":2},"dueAt":20,"retentionMs":86400000,"received":"yes","expired":"no"}}"#,
+                "49abc368e51e43ea1aecc12eed184377cff0249cccbb8309cb108f308e28ca26",
+            ),
+        ] {
+            let wait = serde_json::from_str(wire).unwrap();
+            assert_eq!(registration(&ticket, 2, &wait), digest);
+        }
     }
 }
