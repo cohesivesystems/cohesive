@@ -221,8 +221,8 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             artifact.ResultFields.Select(f => f.Field.Path.Segments[0].Segment!).ToArray(), presenceOrdinals, stream);
     }
 
-    // The session consumes each operation once. Ordinary readers convert it to
-    // a reusable Task at the public boundary. Only suspended state is pooled.
+    // Sessions and ReadOnceAsync consume each operation once. ReadAsync converts
+    // it to a reusable Task at the public boundary. Only suspended state is pooled.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<TResult> ReadTypedAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
         PostgresNestedProjection<TResult>? projection, TInput input, NpgsqlTransaction? transaction, CancellationToken token,

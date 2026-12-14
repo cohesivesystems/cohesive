@@ -376,7 +376,17 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
     /// <returns>The query's typed result, including its declared empty-result policy.</returns>
     /// <remarks>No compilation or retry occurs here. Provider, validation and result-projection failures propagate.</remarks>
     public Task<TResult> ReadAsync(TInput input, CancellationToken cancellationToken = default) =>
-        rows.ReadTypedAsync(this, projection, input, null, cancellationToken).AsTask();
+        ReadOnceAsync(input, cancellationToken).AsTask();
+
+    /// <summary>Execute the prepared query for a caller that awaits the result exactly once.</summary>
+    /// <param name="input">Value for the declared canonical parameter.</param>
+    /// <param name="cancellationToken">Cancels native I/O.</param>
+    /// <returns>The same bounded result as <see cref="ReadAsync(TInput, CancellationToken)"/>.</returns>
+    /// <remarks>Await the returned value directly and only once. Its backing state may be
+    /// pooled. Use <see cref="ReadAsync(TInput, CancellationToken)"/> to store, share or
+    /// await the same operation multiple times. Each call starts an independent read.</remarks>
+    public ValueTask<TResult> ReadOnceAsync(TInput input, CancellationToken cancellationToken = default) =>
+        rows.ReadTypedAsync(this, projection, input, null, cancellationToken);
 }
 
 /// <summary>A strict reader could not admit a complete result through its compiled projection.</summary>

@@ -39,6 +39,8 @@ public sealed class PostgresArrayProjectionTests
         Counted.Calls = 0;
         var error = await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => strict.ReadAsync());
         Assert.Equal(PostgresProjectionRejection.InvalidRowField, error.Reason);
+        await Assert.ThrowsAsync<PostgresProjectionRejectedException>(async () =>
+            await strict.ReadOnceAsync(default));
         Assert.Equal(0, Counted.Calls);
         var result = await reader.ReadAsync();
         Assert.Equal(3, Counted.Calls);
@@ -218,6 +220,10 @@ public sealed class PostgresArrayProjectionTests
             var ordinary = reader.ReadAsync(0);
             var first = await ordinary;
             Assert.Equal(expected, first);
+            Assert.Equal(expected, await reader.ReadOnceAsync(0));
+            Assert.Same(first, await ordinary);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await reader.ReadOnceAsync(0, new(true)));
             var buffered = store.Query(query, 2, long.MaxValue).RequireCompiledProjection();
             Assert.Equal(expected, await buffered.ReadAsync(0));
             first[0] = first[1];
@@ -244,12 +250,18 @@ public sealed class PostgresArrayProjectionTests
                     connection.UnprepareAll();
                     var one = pooled.ReadAsync(2);
                     var empty = pooled.ReadAsync(3);
+                    var single = pooled.ReadOnceAsync(2);
+                    Assert.False(single.IsCompleted);
                     await connection.CloseAsync();
                     Assert.Equal(expected[0], Assert.Single(await one));
                     Assert.Empty(await empty);
+                    Assert.Equal(expected[0], Assert.Single(await single));
                 }
                 await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => pooled.ReadAsync(0));
                 Assert.Equal(expected[0], Assert.Single(await pooled.ReadAsync(2)));
+                await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+                    await pooled.ReadOnceAsync(0));
+                Assert.Equal(expected[0], Assert.Single(await pooled.ReadOnceAsync(2)));
                 pool.Clear();
                 Assert.Empty(await pooled.ReadAsync(3));
             }
