@@ -9,7 +9,10 @@ using Cohesive.Processes.IR;
 using Cohesive.Relations.Serialization;
 using Cohesive.Semantics;
 using Cohesive.Transitions.IR;
+using ModelContextProtocol;
 using ModelContextProtocol.Server;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Cohesive.Adapters.Mcp.Development;
 
@@ -95,15 +98,23 @@ public static class DevelopmentMcpServer
         ArgumentException.ThrowIfNullOrWhiteSpace(guide.Version);
         ArgumentException.ThrowIfNullOrWhiteSpace(guide.Content);
         var tools = new DevelopmentTools(workspace, guide);
+        // Positional record fields are required by the advertised schema even when nullable.
+        // Keep nulls on the wire, including the last page's nextOffset.
+        var serializer = new JsonSerializerOptions(McpJsonUtilities.DefaultOptions)
+        {
+            DefaultIgnoreCondition = JsonIgnoreCondition.Never
+        };
+        McpServerTool Tool(Delegate method) => McpServerTool.Create(method, new() { SerializerOptions = serializer });
+
         return new()
         {
             ServerInfo = new() { Name = "cohesive-development", Version = Version },
             ServerInstructions = "Use learn for host guidance and runnable authoring examples without a snapshot. Call workspace for exported semantics and retain snapshotId. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
             ToolCollection =
             [
-                McpServerTool.Create(tools.Workspace), McpServerTool.Create(tools.Lookup), McpServerTool.Create(tools.Resolve),
-                McpServerTool.Create(tools.Inspect), McpServerTool.Create(tools.Check),
-                McpServerTool.Create(tools.Compare), McpServerTool.Create(tools.Learn), McpServerTool.Create(tools.References), McpServerTool.Create(tools.Impact), McpServerTool.Create(tools.Compatibility)
+                Tool(tools.Workspace), Tool(tools.Lookup), Tool(tools.Resolve),
+                Tool(tools.Inspect), Tool(tools.Check),
+                Tool(tools.Compare), Tool(tools.Learn), Tool(tools.References), Tool(tools.Impact), Tool(tools.Compatibility)
             ]
         };
     }

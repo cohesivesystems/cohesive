@@ -574,6 +574,13 @@ public sealed class SemanticWorkspaceTests : IDisposable
         }), cancellationToken: timeout.Token);
         var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
         Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "references", "resolve", "workspace"], tools.Select(t => t.Name).Order());
+        void ValidateOutput(string name, JsonElement output)
+        {
+            var schema = tools.Single(tool => tool.Name == name).ProtocolTool.OutputSchema!.Value;
+            var validation = Json.Schema.JsonSchema.FromText(schema.GetRawText()).Evaluate(output);
+            Assert.True(validation.IsValid, $"Response for {name} does not match tools/list: {output}");
+        }
+
         var lookup = tools.Single(tool => tool.Name == "lookup").JsonSchema.GetProperty("properties");
         Assert.Equal(1, lookup.GetProperty("limit").GetProperty("minimum").GetInt32());
         Assert.Equal(10, lookup.GetProperty("limit").GetProperty("maximum").GetInt32());
@@ -587,6 +594,7 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var discovery = await client.CallToolAsync("workspace", cancellationToken: timeout.Token);
         Assert.False(discovery.IsError ?? false);
         var snapshot = discovery.StructuredContent!.Value.GetProperty("snapshotId").GetString()!;
+        ValidateOutput("workspace", discovery.StructuredContent.Value);
         var index = discovery.StructuredContent.Value.GetProperty("result").GetProperty("authoringCapabilities");
         Assert.InRange(index.GetRawText().Length, 1, 900);
         var integration = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "interaction");
@@ -610,7 +618,14 @@ public sealed class SemanticWorkspaceTests : IDisposable
             var result = await client.CallToolAsync(tool, arguments, cancellationToken: timeout.Token);
             Assert.False(result.IsError ?? false, JsonSerializer.Serialize(result.Content));
             Assert.NotNull(result.StructuredContent);
+            ValidateOutput(tool, result.StructuredContent.Value);
         }
+        var empty = await client.CallToolAsync("resolve", new Dictionary<string, object?>
+        {
+            ["query"] = "no-such-order", ["expectedSnapshot"] = snapshot
+        }, cancellationToken: timeout.Token);
+        ValidateOutput("resolve", empty.StructuredContent!.Value);
+        Assert.Equal(0, empty.StructuredContent.Value.GetProperty("result").GetProperty("total").GetInt32());
         File.AppendAllText(Path.Combine(root, "source.cs"), " // edited through the agent's normal editor");
         var stale = await client.CallToolAsync("workspace", cancellationToken: timeout.Token);
         Assert.Equal("source.cs", stale.StructuredContent!.Value.GetProperty("changedInputs")[0].GetString());
@@ -625,7 +640,23 @@ public sealed class SemanticWorkspaceTests : IDisposable
             ["expectedSnapshot"] = refreshed.StructuredContent!.Value.GetProperty("snapshotId").GetString()
         }, cancellationToken: timeout.Token);
         Assert.False(comparison.IsError ?? false);
+        ValidateOutput("compare", comparison.StructuredContent!.Value);
         Assert.Equal(2, comparison.StructuredContent!.Value.GetProperty("result").GetProperty("changes").GetProperty("total").GetInt32());
+
+        Export([Document("a", "first"), OrderModel.Create()]);
+        for (var offset = 0; offset < 2; offset++)
+        {
+            var page = await client.CallToolAsync("workspace", new Dictionary<string, object?>
+            {
+                ["offset"] = offset, ["limit"] = 1
+            }, cancellationToken: timeout.Token);
+            ValidateOutput("workspace", page.StructuredContent!.Value);
+            var next = page.StructuredContent.Value.GetProperty("result").GetProperty("nextOffset");
+            if (offset == 0)
+                Assert.Equal(1, next.GetInt32());
+            else
+                Assert.Equal(JsonValueKind.Null, next.ValueKind);
+        }
     }
 
     [Fact]
