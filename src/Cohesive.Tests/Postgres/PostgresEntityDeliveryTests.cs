@@ -20,7 +20,7 @@ public sealed class PostgresEntityDeliveryTests
     public sealed record Job(string Id, string Tenant, string RenderKey, string PublishKey,
         bool Publish, string Rendered, string Published);
     public sealed record Input([property: JsonPropertyName("render_source")] string Source);
-    public sealed record Receipt(string Reference);
+    public sealed record Receipt(string Reference, string Source = "");
 
     sealed class Exports : IntegrationModel<Input>
     {
@@ -141,6 +141,34 @@ public sealed class PostgresEntityDeliveryTests
         internal EntityRequestEffect<Job,Input,Receipt,bool> Publish() =>
             jobs.RequestEffect(model.Publish, key: j => j.PublishKey, input: j => new(j.Rendered),
                 record: publish, receipt: j => j.Published, reference: r => r.Reference, outstanding: j => j.Publish);
+
+        internal EntityRequestEffect<Job,Input,Receipt,bool> PublishWithSource()
+        {
+            var record = jobs.Transition<Receipt,bool>(new("studio/source-checked"), new("1"), t => t
+                .Requires((j, r) => j.Publish && j.Rendered != "" && j.Rendered == r.Source &&
+                    j.Published == "" && r.Reference != "", (_, _) => false)
+                .Set(new("store-url"), j => j.Published, (_, r) => r.Reference).Return(true));
+            return jobs.RequestEffect(model.Publish, key: j => j.PublishKey, input: j => new(j.Rendered),
+                record: record, receipt: j => j.Published, reference: r => r.Reference, outstanding: j => j.Publish);
+        }
+
+        internal EntityRequestEffect<Job,Input,Receipt,bool> ReplayablePublish()
+        {
+            var record = jobs.Transition<Receipt,bool>(new("studio/replayable"), new("1"), t => t
+                .Requires((j, r) => j.Publish && j.Rendered != "" && r.Reference != "" &&
+                    (j.Published == "" || j.Published == r.Reference), (_, _) => false)
+                .Set(new("store-url"), j => j.Published, (_, r) => r.Reference).Return(true));
+            return jobs.RequestEffect(model.Publish, key: j => j.PublishKey, input: j => new(j.Rendered),
+                record: record, receipt: j => j.Published, reference: r => r.Reference);
+        }
+
+        internal PostgresDeliveryWorker ReplayWorker(HttpClient client) =>
+            storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
+                routes.Bind(ReplayablePublish(), model.Publish.BindIdempotentJson(client, "publish", "publications")));
+
+        internal PostgresDeliveryWorker SourceWorker(HttpClient client) =>
+            storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
+                routes.Bind(PublishWithSource(), model.Publish.BindIdempotentJson(client, "publish", "publications")));
 
         internal PostgresDeliveryWorker Worker(HttpClient client, PostgresDeliveryOptions? options = null,
             bool wrongTransition = false, bool wrongContract = false, bool changedKey = false) =>
@@ -389,6 +417,157 @@ public sealed class PostgresEntityDeliveryTests
             else
                 Assert.Throws<InvalidOperationException>(() => effect.Prepare(row));
         }
+    }
+
+    [Fact]
+    public async Task ReceiptComparisonRunsOnlyOnCompletionAndPreservesIndependentGuards()
+    {
+        await using var fixture = new Fixture(live: false);
+        var effect = fixture.PublishWithSource();
+        var ready = new Job("a", "one", "r", "p", true, "artifact", "");
+        EntityRequestStatus Inspect(Job job) => effect.Definition.Inspect(ObservationValue.FromObject(job));
+        Assert.Equal(3, effect.Definition.Conditions.Length);
+        Assert.Equal(EntityRequestStatus.NotRequested, Inspect(ready with { Publish = false }));
+        Assert.Equal(EntityRequestStatus.Waiting, Inspect(ready with { Rendered = "" }));
+        Assert.Equal(EntityRequestStatus.Recorded, Inspect(ready with { Published = "url" }));
+        Assert.Equal(EntityRequestStatus.Ready, Inspect(ready));
+        Assert.Equal(("p", new Input("artifact")), effect.Prepare(ObservationValue.FromObject(ready)));
+
+        var probe = OfflineTransition.Prepare(effect.Record);
+        var wrong = probe.Execute(ready, new("url", "other"), new("wrong"));
+        Assert.False(wrong.Outcome);
+        Assert.Equal(ready, wrong.State);
+        Assert.False(probe.Execute(ready, new("", "artifact"), new("missing")).Outcome);
+        Assert.Equal(ready with { Published = "url" },
+            probe.Execute(ready, new("url", "artifact"), new("correct")).State);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task MismatchedReceiptParksWithoutAdvancingAndMatchingLookupRecovers()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        var source = "other";
+        var calls = new List<string>();
+        using var client = Client((request, _) =>
+        {
+            calls.Add($"{request.Method} {request.RequestUri!.AbsolutePath}");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new Receipt("url", source))
+            });
+        });
+        using var worker = fixture.SourceWorker(client);
+        Assert.Equal(0, await worker.RunOnceAsync());
+        await fixture.Sql("UPDATE #table SET artifact='artifact', publish=false WHERE tenant='one'");
+        Assert.Equal(0, await worker.RunOnceAsync());
+        Assert.Empty(calls);
+        await fixture.Sql("UPDATE #table SET publish=true WHERE tenant='one'");
+        Assert.Equal(new DeliveryBatch(0, 0, 1, 0), await worker.RunBatchAsync());
+        Assert.True((await fixture.Claim()).Parked);
+        Assert.Equal("artifact//7,//8", await fixture.Status());
+        Assert.Equal(0, await worker.RunOnceAsync());
+
+        // Reconcile the provider record, then release the parked row with the same key.
+        source = "artifact";
+        await fixture.Due();
+        Assert.Equal(new DeliveryBatch(1, 0, 0, 0), await worker.RunBatchAsync());
+        Assert.Equal("artifact/url/8,//8", await fixture.Status());
+        Assert.Equal(0, await worker.RunOnceAsync());
+        Assert.Equal(["GET /publications/existing-publish", "GET /publications/existing-publish"], calls);
+    }
+
+    [Fact]
+    public async Task SameReceiptMayReplayButOnlyAnEmptyTargetIsEligible()
+    {
+        await using var fixture = new Fixture(live: false);
+        var effect = fixture.ReplayablePublish();
+        var ready = new Job("a", "one", "r", "p", true, "artifact", "");
+        var recorded = ready with { Published = "url" };
+        EntityRequestStatus Inspect(Job job) => effect.Definition.Inspect(ObservationValue.FromObject(job));
+
+        Assert.Equal(3, effect.Definition.Conditions.Length);
+        Assert.Equal(EntityRequestStatus.Ready, Inspect(ready));
+        Assert.NotEqual(EntityRequestStatus.Ready, Inspect(ready with { Publish = false }));
+        Assert.NotEqual(EntityRequestStatus.Ready, Inspect(ready with { Rendered = "" }));
+        Assert.Equal(EntityRequestStatus.Recorded, Inspect(recorded));
+        Assert.Throws<NotSupportedException>(() => effect.Record.Definition.StateConditions());
+
+        var probe = OfflineTransition.Prepare(effect.Record);
+        var initial = probe.Execute(ready, new("url"), new("first"));
+        Assert.True(initial.Outcome);
+        Assert.Equal(recorded, initial.State);
+        var replay = probe.Execute(recorded, new("url"), new("repeat"));
+        Assert.True(replay.Outcome);
+        Assert.Equal(recorded, replay.State);
+        var conflict = probe.Execute(recorded, new("different"), new("conflict"));
+        Assert.False(conflict.Outcome);
+        Assert.Equal(recorded, conflict.State);
+        Assert.False(probe.Execute(ready, new(""), new("empty")).Outcome);
+    }
+
+    [Fact]
+    public void ReplayRecognitionRequiresBothDeclaredFieldsAndEquality()
+    {
+        var jobs = new DomainModelBuilder().Entity<Job>("studio/receipts");
+        var api = new Exports();
+        EntityRequestEffect<Job,Input,Receipt,bool> Declare(Transition<Job,Receipt,bool> record) =>
+            jobs.RequestEffect(api.Publish, key: j => j.PublishKey, input: j => new(j.Rendered),
+                record: record, receipt: j => j.Published, reference: r => r.Reference);
+
+        var reversed = jobs.Transition<Receipt,bool>(new("reverse"), new("1"), t => t
+            .Requires((j, r) => r.Reference == j.Published || "" == j.Published, (_, _) => false).Return(true));
+        Assert.Single(Declare(reversed).Definition.Conditions);
+        var wrongTarget = jobs.Transition<Receipt,bool>(new("other"), new("1"), t => t
+            .Requires((j, r) => j.Rendered == "" || j.Rendered == r.Reference, (_, _) => false).Return(true));
+        var wrongReference = jobs.Transition<Receipt,bool>(new("source"), new("1"), t => t
+            .Requires((j, r) => j.Published == "" || j.Published == r.Source, (_, _) => false).Return(true));
+        var differentFields = jobs.Transition<Receipt,bool>(new("different"), new("1"), t => t
+            .Requires((j, r) => j.Published == "" || j.Rendered == r.Reference, (_, _) => false).Return(true));
+        var inequality = jobs.Transition<Receipt,bool>(new("unequal"), new("1"), t => t
+            .Requires((j, r) => j.Published == "" || j.Published != r.Reference, (_, _) => false).Return(true));
+        var nonempty = jobs.Transition<Receipt,bool>(new("sentinel"), new("1"), t => t
+            .Requires((j, r) => j.Published == "pending" || j.Published == r.Reference, (_, _) => false).Return(true));
+        foreach (var unsupported in new[] { wrongTarget, wrongReference, differentFields, inequality, nonempty })
+            Assert.Throws<NotSupportedException>(() => Declare(unsupported));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ReplayGuardNeverRedispatchesAfterRecordingEvenOnWorkerReplacement()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        await fixture.Sql("UPDATE #table SET artifact='ready' WHERE tenant='one'");
+        var calls = new List<string>();
+        using var client = Client((request, _) =>
+        {
+            calls.Add(request.Method.Method);
+            return Task.FromResult(request.Method == HttpMethod.Get
+                ? new HttpResponseMessage(HttpStatusCode.NotFound) : Accepted("url"));
+        });
+        using (var first = fixture.ReplayWorker(client))
+            Assert.Equal(1, await first.RunOnceAsync());
+        await fixture.Due();
+        using var replacement = fixture.ReplayWorker(client);
+        Assert.Equal(0, await replacement.RunOnceAsync());
+        Assert.Equal(["GET", "POST"], calls);
+        Assert.Equal("ready/url/8,//8", await fixture.Status());
+    }
+
+    [Fact]
+    public void ReversedReceiptComparisonDoesNotConcealAStateOnlyRequirement()
+    {
+        var jobs = new DomainModelBuilder().Entity<Job>("studio/reversed");
+        var transition = jobs.Transition<Receipt,bool>(new("compare"), new("1"), t => t
+            .Requires((job, receipt) => receipt.Source == job.Rendered && job.Publish, (_, _) => false)
+            .Return(true));
+        var required = Assert.Single(transition.Definition.StateConditions());
+        Assert.Equal(FieldPath.FromField("Publish"), Assert.IsType<FieldExpr>(required.Predicate).Path);
+        var probe = OfflineTransition.Prepare(transition);
+        var job = new Job("a", "one", "r", "p", true, "artifact", "");
+        Assert.True(probe.Execute(job, new("url", "artifact"), new("valid")).Outcome);
+        Assert.False(probe.Execute(job, new("url", "other"), new("invalid")).Outcome);
+        Assert.False(probe.Execute(job with { Publish = false }, new("url", "artifact"), new("blocked")).Outcome);
     }
 
     [Fact]

@@ -200,7 +200,7 @@ public static class EntityEffects
             throw new ArgumentException("The receipt cannot supply its own key or input.", nameof(receipt));
 
         var conditions = new Dictionary<FieldPath,EffectCondition>();
-        foreach (var term in definition.StateConditions()) Add(Condition(term));
+        foreach (var term in definition.StateConditionsForReceipt(target, response)) Add(Condition(term));
         Add(new(target, EffectFieldTest.Empty, null));
         if (intent is { } flag) Add(new(flag, EffectFieldTest.True, null));
 
