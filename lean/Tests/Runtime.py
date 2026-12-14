@@ -45,8 +45,8 @@ def wait_for(proc, log, marker, start=0):
 
 
 @contextlib.contextmanager
-def serve(directory, *args):
-    env = dict(os.environ, COHESIVE_ADDR="127.0.0.1:0")
+def serve(directory, *args, environment=None):
+    env = dict(os.environ if environment is None else environment, COHESIVE_ADDR="127.0.0.1:0")
     if args[0] == RUNTIME:
         env["PATH"] = ""  # No Lean, Z3, cargo or other executables.
     log = directory / "server.log"
@@ -1047,8 +1047,7 @@ def check_live(directory, entry, artifact):
         assert post(port, "blocked", blocked)[0] == 422
 
 
-with tempfile.TemporaryDirectory(dir=".") as tmp:
-    directory = Path(tmp)
+def main(directory):
     artifact = directory / "fleet.cohesive"
     entry = directory / "Fleet.lean"
     entry.write_text(SOURCE)
@@ -1075,3 +1074,8 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         check_schedule(directory)
     check_live(directory, entry, artifact)
     print("portable application checks passed")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(dir=".") as tmp:
+        main(Path(tmp))

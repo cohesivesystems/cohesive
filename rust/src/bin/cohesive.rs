@@ -1,4 +1,6 @@
 //! Compiler driver only. The standalone host links no Lean tooling.
+#[path = "shared/database.rs"]
+mod database;
 use cohesive_host::{Runtime, package};
 use std::{
     env, fs,
@@ -65,8 +67,9 @@ impl Compiler {
     }
 }
 
-fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>) {
+fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>, files: Vec<String>) {
     // Poll only the application entry. Compile off the request executor.
+    let executor = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(75));
@@ -84,7 +87,7 @@ fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>) {
                 if fs::read(&compiler.entry).as_ref().ok() != Some(&previous) {
                     return Err("source changed during compilation".into());
                 }
-                host.publish(plan)
+                executor.block_on(async { host.publish(database::bind(plan, &files)?).await })
             });
             match result {
                 Ok(()) => eprintln!("published reload={:?}", started.elapsed()),
@@ -116,7 +119,7 @@ async fn drive() -> Result<(), String> {
     if let [mode, path] = args.as_slice()
         && mode == "types"
     {
-        let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let bytes = database::read_file(path)?;
         print!("{}", Runtime::load(&bytes)?.typescript()?);
         return Ok(());
     }
@@ -133,18 +136,19 @@ async fn drive() -> Result<(), String> {
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive types FILE or cohesive schedule|query ENTRY FILE"
+        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types FILE or cohesive schedule|query ENTRY FILE"
     );
     let Some(mode) = args.first() else {
         return Err(usage);
     };
     if !matches!(mode.as_str(), "dev" | "verify" | "build")
-        || args.len() > if mode == "build" { 3 } else { 2 }
+        || (args.len() > 2
+            && !(mode == "build" && args.len() == 3 || mode == "dev" && args.len() == 4))
     {
         return Err(usage);
     }
     let entry = args.get(1).cloned().unwrap_or_else(|| DEFAULT_ENTRY.into());
-    let initial = fs::read(&entry).map_err(|e| format!("{entry}: {e}"))?;
+    let initial = database::read_file(&entry)?;
     run(Command::new("z3").arg("-version"))
         .map_err(|e| format!("Z3 required on PATH for verification: {e}"))?;
     let compiler = Compiler::new(entry)?;
@@ -161,8 +165,9 @@ async fn drive() -> Result<(), String> {
             publish(path, &artifact)?;
         }
         _ => {
-            let host = plan;
-            watch(compiler, host.clone(), initial);
+            let files = args.into_iter().skip(2).collect::<Vec<_>>();
+            let host = database::bind(plan, &files)?;
+            watch(compiler, host.clone(), initial, files);
             host.serve(started).await?
         }
     }

@@ -52,12 +52,12 @@ struct Input {
 /// access, transition execution or remote reads occur during evaluation.
 pub struct QueryPlan {
     revision: String,
-    target: Target,
+    pub(super) target: Target,
     source: String,
-    enums: Catalog,
+    pub(super) enums: Catalog,
     sources: Vec<Source>,
-    params: Shape,
-    result: Shape,
+    pub(super) params: Shape,
+    pub(super) result: Shape,
     plan: Prepared,
 }
 
@@ -70,10 +70,20 @@ impl QueryPlan {
     /// both sides of every join and the inferred result schema before reading rows.
     pub fn load(bytes: &[u8]) -> Check<Self> {
         let artifact = Artifact::decode(bytes)?;
-        let spec: Spec = serde_json::from_str(artifact.model.get())
-            .map_err(|e| format!("query artifact: {e}"))?;
+        Self::decode(artifact.model.get(), artifact.sha256)
+    }
+
+    // Hash the exact embedded Lean document so an independent export of the
+    // same declaration retains the same placement and physical fingerprint.
+    #[cfg(feature = "host")]
+    pub(super) fn embedded(model: &str) -> Check<Self> {
+        Self::decode(model, super::fingerprint(model))
+    }
+
+    fn decode(model: &str, digest: String) -> Check<Self> {
+        let spec: Spec = serde_json::from_str(model).map_err(|e| format!("query artifact: {e}"))?;
         let source = format!("{}: {}@{}", spec.source, spec.query.id, spec.query.revision);
-        Self::prepare(spec, artifact.sha256).map_err(|e| format!("{source}: {e}"))
+        Self::prepare(spec, digest).map_err(|e| format!("{source}: {e}"))
     }
 
     fn prepare(spec: Spec, revision: String) -> Check<Self> {
@@ -113,6 +123,11 @@ impl QueryPlan {
         })
     }
 
+    #[cfg(feature = "host")]
+    pub(crate) fn id(&self) -> &str {
+        &self.target.id
+    }
+
     /// SHA-256 of the exact Lean model, independent of invocation data.
     pub fn revision(&self) -> &str {
         &self.revision
@@ -132,7 +147,7 @@ impl QueryPlan {
         self.output(self.plan.run(&tables, &args))
     }
 
-    fn arguments(&self, partition: &str, args: Object) -> Check<Row> {
+    pub(crate) fn arguments(&self, partition: &str, args: Object) -> Check<Row> {
         if partition.is_empty() {
             return Err("empty query partition".into());
         }

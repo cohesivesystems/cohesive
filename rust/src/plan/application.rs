@@ -5,6 +5,7 @@ use super::{Artifact, Check, Model, Object, Plan, collection, reads, valid_id, v
 use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub(super) use super::model::{Target, check_target};
 
@@ -14,6 +15,8 @@ struct Spec {
     application: Target,
     partition: String,
     entities: Vec<Module>,
+    #[serde(default)]
+    queries: Vec<Box<serde_json::value::RawValue>>,
     workflows: Vec<(Target, process::Process)>,
     endpoints: Vec<Endpoint>,
 }
@@ -37,6 +40,7 @@ enum Endpoint {
 pub(crate) enum Action {
     Command(Box<Plan>),
     Query(reads::Prepared),
+    Catalog(Arc<super::query::QueryPlan>),
     Create(collection::Prepared),
     Workflow(Box<process::Prepared>),
 }
@@ -146,8 +150,11 @@ impl Application {
         let spec: Spec =
             serde_json::from_str(artifact.model.get()).map_err(|e| format!("application: {e}"))?;
         check_target(&spec.application)?;
-        if !valid_id(&spec.partition) || spec.entities.is_empty() || spec.endpoints.is_empty() {
-            return Err("application requires a partition, roots and endpoints".into());
+        if !valid_id(&spec.partition)
+            || (spec.entities.is_empty() && spec.queries.is_empty())
+            || spec.endpoints.is_empty()
+        {
+            return Err("application requires a partition, roots or queries, and endpoints".into());
         }
         let mut linker = Linker::default();
         let mut roots = Vec::new();
@@ -195,6 +202,10 @@ impl Application {
                 )?;
                 linker.add(target, root, Action::Create(create))?;
             }
+        }
+        for model in spec.queries {
+            let query = super::query::QueryPlan::embedded(model.get())?;
+            linker.add(query.target.clone(), 0, Action::Catalog(Arc::new(query)))?;
         }
         for (target, body) in spec.workflows {
             let prepared = body
@@ -298,6 +309,16 @@ impl Application {
             routes,
             lines,
         })
+    }
+
+    pub(crate) fn queries(&self) -> impl Iterator<Item = (usize, &Arc<super::query::QueryPlan>)> {
+        self.ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| match &op.action {
+                Action::Catalog(q) => Some((i, q)),
+                _ => None,
+            })
     }
 
     pub(crate) fn root(&self, root: usize) -> &Plan {

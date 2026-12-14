@@ -36,6 +36,9 @@ fn check_numbers(
                     "{path}.{name}: unbounded integer, declare a safe JavaScript integer range"
                 ));
             }
+            Kind::Object(item) | Kind::Optional(item) => {
+                check_numbers(item, &[], None, &format!("{path}.{name}"))?
+            }
             Kind::Collection(item) => check_numbers(item, &[], None, &format!("{path}.{name}[]"))?,
             _ => (),
         }
@@ -269,7 +272,10 @@ fn fields(
                     Kind::Enum(id) => {
                         format!("EnumValues[{}]", serde_json::to_string(id).unwrap())
                     }
-                    Kind::Object(_) | Kind::Optional(_) => unreachable!("query-only output"),
+                    Kind::Object(item) => format!("{{ {} }}", fields(item, None, &[], inline)),
+                    Kind::Optional(item) => {
+                        format!("{{ {} }} | null", fields(item, None, &[], inline))
+                    }
                     Kind::Collection(item) => {
                         format!("ReadonlyArray<{{ {} }}>", fields(item, None, &[], inline))
                     }
@@ -331,6 +337,17 @@ impl super::application::Application {
                         .collect::<Vec<_>>()
                         .join(" | ");
                     format!("{{ readonly applied: boolean; readonly outcome: {tokens} }}")
+                }
+                Action::Catalog(q) => {
+                    check_numbers(&q.params, &[], None, &route.name)?;
+                    check_numbers(&q.result, &[], None, &route.name)?;
+                    let params = fields(&q.params, None, &[], Some(&q.enums));
+                    args.push_str(&format!(", input: {{ {params} }}"));
+                    body = "input";
+                    format!(
+                        "{{ readonly rows: ReadonlyArray<{{ {} }}> }}",
+                        fields(&q.result, None, &[], Some(&q.enums))
+                    )
                 }
                 Action::Query(q) => {
                     let p = self.root(op.root);

@@ -1,9 +1,12 @@
 //! Standalone host and one-activation journal driver.
 //! Admit the packaged artifact before opening the listener. A fresh process
 //! starts from the artifact's seeds or replays a revision-pinned local journal.
+#[path = "shared/database.rs"]
+mod database;
 use cohesive_host::{QueryPlan, Runtime};
+use database::read_file;
 use std::io::BufRead;
-use std::{env, fs, time::Instant};
+use std::{env, time::Instant};
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
@@ -13,9 +16,8 @@ async fn main() -> Result<(), String> {
         && (cmd == "explain" && rest.len() <= 1
             || matches!(cmd.as_str(), "simulate" | "live") && rest.len() == 3)
     {
-        let read = |file: &String| fs::read(file).map_err(|e| format!("{file}: {e}"));
-        let query = QueryPlan::load(&read(path)?)?;
-        let configuration = rest.first().map(read).transpose()?;
+        let query = QueryPlan::load(&read_file(path)?)?;
+        let configuration = rest.first().map(|p| read_file(p)).transpose()?;
         let plan = query.place(configuration.as_deref())?;
         if cmd == "explain" {
             println!("{}", plan.explain());
@@ -39,7 +41,7 @@ async fn main() -> Result<(), String> {
     if let [cmd, path, partition] = args.as_slice()
         && cmd == "query"
     {
-        let plan = QueryPlan::load(&fs::read(path).map_err(|e| e.to_string())?)?;
+        let plan = QueryPlan::load(&read_file(path)?)?;
         for line in std::io::stdin().lock().lines() {
             let line = line.map_err(|e| e.to_string())?;
             println!("{}", plan.execute(partition, line.as_bytes())?);
@@ -50,7 +52,7 @@ async fn main() -> Result<(), String> {
     if let [cmd, path, dir, instance] = args.as_slice()
         && cmd == "resume"
     {
-        let schedule = cohesive_host::Schedule::load(&fs::read(path).map_err(|e| e.to_string())?)?;
+        let schedule = cohesive_host::Schedule::load(&read_file(path)?)?;
         let input = std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?;
         println!(
             "{}",
@@ -58,62 +60,37 @@ async fn main() -> Result<(), String> {
         );
         return Ok(());
     }
-    let [command, path] = args.as_slice() else {
-        return Err("usage: cohesive-runtime run|stdio FILE, query FILE PARTITION, explain FILE [DEPLOYMENT], simulate|live FILE DEPLOYMENT PIN PARTITION or resume FILE DIR INSTANCE".into());
+    if let [cmd, path, deployment] = args.as_slice()
+        && cmd == "explain-queries"
+    {
+        let runtime = Runtime::load(&read_file(path)?)?;
+        println!("{}", runtime.explain_queries(&read_file(deployment)?)?);
+        return Ok(());
+    }
+    let [command, path, rest @ ..] = args.as_slice() else {
+        return Err("usage: cohesive-runtime run|stdio FILE [DEPLOYMENT PINS], explain-queries FILE DEPLOYMENT, query FILE PARTITION, explain FILE [DEPLOYMENT], simulate|live FILE DEPLOYMENT PIN PARTITION or resume FILE DIR INSTANCE".into());
     };
     if command != "run" && command != "stdio" {
         return Err(format!("unknown command '{command}'"));
     }
-    let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = read_file(path)?;
     eprintln!("file_read={:?}", start.elapsed());
     let runtime = Runtime::load(&bytes)?;
+    let runtime = database::bind(runtime, rest)?;
     if command == "stdio" {
-        runtime.stdio()
+        runtime.stdio().await
     } else {
         runtime.serve(start).await
     }
 }
 
-// Credentials and the domain-to-database registration belong to the host,
-// independently of the model, deployment file and incoming JSON lines.
 #[cfg(feature = "databases")]
 async fn live(
     plan: &cohesive_host::PhysicalPlan<'_>,
     pin: &str,
     partition: &str,
 ) -> Result<(), String> {
-    use cohesive_host::{QueryLimits, SqlxDriver};
-    use std::{path::Path, time::Duration};
-
-    fn limit<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
-        match env::var(name) {
-            Ok(value) => value.parse().map_err(|_| format!("invalid {name}")),
-            Err(env::VarError::NotPresent) => Ok(default),
-            Err(_) => Err(format!("invalid {name}")),
-        }
-    }
-
-    let defaults = QueryLimits::default();
-    let limits = QueryLimits {
-        max_rows: limit("COHESIVE_QUERY_MAX_ROWS", defaults.max_rows)?,
-        max_bytes: limit("COHESIVE_QUERY_MAX_BYTES", defaults.max_bytes)?,
-        timeout: Duration::from_millis(limit(
-            "COHESIVE_QUERY_TIMEOUT_MS",
-            defaults.timeout.as_millis() as u64,
-        )?),
-    };
-    let domain =
-        env::var("COHESIVE_DATABASE_DOMAIN").map_err(|_| "missing COHESIVE_DATABASE_DOMAIN")?;
-    let driver = match (
-        env::var_os("COHESIVE_SQLITE_PATH"),
-        env::var_os("COHESIVE_POSTGRES_URL"),
-    ) {
-        (Some(path), None) => SqlxDriver::sqlite(&domain, Path::new(&path), 1)?,
-        (None, Some(url)) => {
-            SqlxDriver::postgres(&domain, url.to_str().ok_or("invalid PostgreSQL URL")?, 1)?
-        }
-        _ => return Err("set exactly one of COHESIVE_SQLITE_PATH or COHESIVE_POSTGRES_URL".into()),
-    };
+    let (driver, limits) = database::database(1)?;
     let reader = plan.live(pin, &driver, limits)?;
     for line in std::io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;

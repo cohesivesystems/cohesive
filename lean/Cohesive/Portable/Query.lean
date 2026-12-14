@@ -93,3 +93,10 @@ def Plan.exportQuery (q : Plan db a r) (id : String) (revision : Nat) (source : 
   IO.println (← IO.ofExcept (q.lowerQuery id revision source)).compress
 
 end Cohesive.Catalog
+
+/-- Export the exact same named declaration for standalone evaluation or
+placement review. The source span and logical fingerprint match the linked
+application's embedded query. -/
+def Cohesive.Portable.CatalogQuery.exportQuery {db : Cohesive.Catalog}
+    {params result : Cohesive.Shape} (q : Cohesive.Portable.CatalogQuery db params result) : IO Unit :=
+  q.plan.exportQuery q.id q.revision q.source

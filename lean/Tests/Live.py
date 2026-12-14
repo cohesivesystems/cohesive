@@ -48,6 +48,8 @@ def postgres():
 
 
 def check(runtime, artifact, suites, package, with_postgres):
+    import ApplicationQueries
+    application = ApplicationQueries.build(artifact.parent)
     file = artifact.with_suffix(".db").resolve()
     missing = file.with_name("missing.sqlite")
     with closing(sqlite3.connect(file)) as db:
@@ -58,15 +60,15 @@ def check(runtime, artifact, suites, package, with_postgres):
                 seed_sqlite(db, fixture)
 
         run(runtime, artifact, suites, package, "sqlite", {"COHESIVE_SQLITE_PATH": str(file)},
-            seed, lambda: db.execute("BEGIN EXCLUSIVE"))
+            seed, lambda: db.execute("BEGIN EXCLUSIVE"), application)
         assert not missing.exists()
     if with_postgres:
         with postgres() as (url, seed_pg, stall):
             run(runtime, artifact, suites, package, "postgres", {"COHESIVE_POSTGRES_URL": url},
-                seed_pg, stall)
+                seed_pg, stall, application)
 
 
-def run(runtime, artifact, suites, package, provider, connection, seed, stall):
+def run(runtime, artifact, suites, package, provider, connection, seed, stall, application):
     deployment = EXAMPLES / (provider + ".json")
     domain = json.loads(deployment.read_text())["bindings"][0]["domain"]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("COHESIVE_", "PG"))}
@@ -147,6 +149,8 @@ def run(runtime, artifact, suites, package, provider, connection, seed, stall):
         if quantities in ([2**63 - 1, 1], [2**63 - 1, 1, -1], [-2**63, -1], [-2**63, 2**63 - 1]):
             seed(tables(case))
             compare_cases("active", [case])
+    import ApplicationQueries
+    ApplicationQueries.check(application, deployment, env, suites, seed)
     # Force the read to block beyond its deadline. Neither backend may
     # publish a prefix on cancellation.
     seed(fixture)

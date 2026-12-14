@@ -11,6 +11,7 @@ export PATH="$out/release:$PATH"
     name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
     case "$name" in
       availability|demand) continue ;; # Shared query definitions, no main.
+      orderqueries) cohesive build "$entry" "$out/$name.cohesive" ;;
       queries|reservationavailability|activedemand) cohesive query "$entry" "$out/$name.cohesive" ;;
       *) cohesive build --browser "$entry" "$out/$name.cohesive" ;;
     esac
@@ -21,5 +22,5 @@ mkdir -p "$out/sdk/bin"
 cp "$out/release/cohesive" "$out/release/cohesive-runtime" "$out/sdk/bin/"
 tar -czf "$out/cohesive-sdk.tar.gz" \
   -C "$out/sdk" bin/cohesive bin/cohesive-runtime \
-  -C "$PWD/lean" lean-toolchain lakefile.toml lake-manifest.json Cohesive Cohesive.lean Bridge/Main.lean Examples Examples.lean Tests/Entities.lean Tests/Enums.lean Tests/References.lean Tests/SMT.lean Tests/Runtime.py Tests/Queries.lean Tests/Queries.py Tests/Placement.py Tests/Aggregates.py Tests/Live.py
+  -C "$PWD/lean" lean-toolchain lakefile.toml lake-manifest.json Cohesive Cohesive.lean Bridge/Main.lean Examples Examples.lean Tests/Entities.lean Tests/Enums.lean Tests/References.lean Tests/SMT.lean Tests/Runtime.py Tests/Queries.lean Tests/Queries.py Tests/Placement.py Tests/Aggregates.py Tests/Live.py Tests/ApplicationQueries.py Tests/OrderQueries.lean
 echo "Created $out/cohesive-{sdk,service}.tar.gz"

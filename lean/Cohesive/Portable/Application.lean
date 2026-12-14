@@ -1,5 +1,6 @@
 import Cohesive.Portable.IR
 import Cohesive.Portable.Process
+import Cohesive.Relations.Plan
 import Cohesive.Model.Json
 import Cohesive.Transitions.Transition
 
@@ -247,12 +248,34 @@ structure EntityModule where
   /-- Optional server-generated identity initializers for this root. -/
   creates : List (IR.Create root) := []
 
+/-- A typed, versioned catalog operation. Deployment and trusted scope are
+supplied independently. Both workflows and endpoints reference this value. -/
+structure CatalogQuery (db : Catalog) (params result : Shape) where
+  /-- Stable identity in the application operation namespace. -/
+  id : String
+  /-- Positive semantic revision. -/
+  revision : Nat
+  /-- Lean source location for admission diagnostics. -/
+  source : String
+  /-- The logical plan also used by the Lean reference interpreter. -/
+  plan : Catalog.Plan db params result
+
+/-- Register differently shaped queries without erasing their plans. -/
+inductive CatalogQuery.Packed where
+  /-- Preserve all three type indices until lowering. -/
+  | pack {db : Catalog} {params result : Shape} (query : CatalogQuery db params result)
+
+instance : CoeOut (CatalogQuery db params result) CatalogQuery.Packed := ⟨.pack⟩
+
 /-- A read or command in a sequential or parallel branch. Keys are read
 from the original request. Payload labels and types come from the operation. -/
 inductive Workflow.Task (input : Shape) where
   /-- Observe a point query without reserving the row. -/
   | read {s : Schema} {root : Entity s} (query : IR.PointRead root)
       (key : Path input text) (policy : Option IR.Process.ReadPolicy := none)
+  /-- Test the top-level bag for nonemptiness. Evaluation errors abort the step. -/
+  | someRows {db : Catalog} {params result : Shape} (query : CatalogQuery db params result)
+      (args : Expr input .nil (object params))
   /-- Apply one transition with a named argument expression. -/
   | invoke {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
       (op : Transition root cmd result event) (key : Path input text)
@@ -309,6 +332,9 @@ structure Workflow (input : Shape) (result : EnumSchema) where
 inductive Workflow.Step where
   /-- Test for a row in the supplied scope. -/
   | existsRow {s : Schema} {root : Entity s} (query : IR.PointRead root) (key : EntityKey root)
+  /-- Observe a catalog query within the workflow's trusted partition. -/
+  | someRows {db : Catalog} {params result : Shape} (query : CatalogQuery db params result)
+      (partition : String) (args : Record params)
   /-- Evaluate and commit one typed command. -/
   | call {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
       (op : Transition root cmd result event) (key : EntityKey root)
@@ -337,14 +363,15 @@ def Workflow.checkLocal (limits : IR.Process.WorkLimits) (join : IR.Process.Join
 -- Check all possible paths, including a compensation payload or conflict
 -- reached only after other commits. Key equality is scoped to the root.
 private def Workflow.Task.access (request : Record input) :
-    Task input → Except String (String × String × Bool)
+    Task input → Except String (Option (String × String × Bool))
+  | .someRows .. => pure none
   | .read (root := root) _ key policy => do
     if policy.isSome then throw "read policy requires an adapter"
-    return (root.id, key.read request, false)
+    return some (root.id, key.read request, false)
   | .invoke (root := root) op key expr => do
     unless (op.input.violations (expr.eval request ())).isEmpty do
       throw s!"{op.id}: invalid workflow command"
-    return (root.id, key.read request, true)
+    return some (root.id, key.read request, true)
 
 /-- Validate all local inputs and potential cross-branch write conflicts
 without invoking any adapter. Local forks may share read-only rows. -/
@@ -353,10 +380,10 @@ def Workflow.preflight (w : Workflow input result) (request : Record input) : Ex
     throw "workflow requires a scheduler"
   visit w.body
 where
-  check (task : Task input) : Except String (String × String × Bool) := do
-    let access ← task.access request
+  check (task : Task input) : Except String (Option (String × String × Bool)) := do
+    let some access ← task.access request | return none
     unless Get.validPartition access.2.1 do throw "invalid workflow key"
-    return access
+    return some access
   visit : Body input result → Except String Unit
     | .done _ | .fail _ => pure ()
     | .effect _ => throw "workflow requires a process adapter"
@@ -373,7 +400,7 @@ where
         if !Get.validPartition branch.id || branch.tasks.isEmpty || branch.capacity.isSome ||
             names.contains branch.id then throw "invalid local branch"
         names := branch.id :: names
-        let accesses ← branch.tasks.mapM check
+        let accesses ← branch.tasks.filterMapM check
         for (root, key, write) in accesses do
           if seen.any (fun (r, k, w) => r == root && k == key && (w || write)) then
             throw "parallel branches conflict on the same entity key"
@@ -390,6 +417,7 @@ def Workflow.run [Monad m] [MonadExceptOf String m] (w : Workflow input result) 
   go w.body
 where
   perform : Task input → m Bool
+    | .someRows q args => step (.someRows q partition (args.eval request ()))
     | .read q k none => step (.existsRow q ⟨partition, k.read request⟩)
     | .read _ _ (some _) => throwThe String "read policy requires an adapter"
     | .invoke op k expr => step (.call op ⟨partition, k.read request⟩ (expr.eval request ()))
@@ -431,10 +459,13 @@ instance : CoeOut (Workflow input result) Mutation := ⟨fun w => .workflow (.pa
 inductive Handler where
   /-- Project a single row. -/
   | query {s : Schema} {root : Entity s} (definition : IR.PointRead root)
+  /-- Read a bag with named parameters and a host-supplied partition. -/
+  | catalog {db : Catalog} {params result : Shape} (query : CatalogQuery db params result)
   /-- Execute a creation, command or workflow. -/
   | mutation (definition : Mutation)
 
 instance : CoeOut (IR.PointRead root) Handler := ⟨.query⟩
+instance : CoeOut (CatalogQuery db params result) Handler := ⟨.catalog⟩
 instance : Coe Mutation Handler := ⟨.mutation⟩
 
 /-- Only HTTP command routes map cases. Queries, creates and workflows use
@@ -453,6 +484,10 @@ inductive Endpoint where
 /-- Bind a named HTTP GET. Only a point read can supply the result. -/
 def Endpoint.get (name path : String) (q : IR.PointRead root) : Endpoint :=
   .http name path (.query q) ()
+
+/-- Bind a read-only POST with a JSON object of named query arguments. -/
+def Endpoint.query (name path : String) (q : CatalogQuery db params result) : Endpoint :=
+  .http name path (.catalog q) ()
 
 /-- Bind a named HTTP POST. A command requires an exhaustive response table
 for its exact enum. Creates and workflows take no extra argument. -/
@@ -473,7 +508,9 @@ structure Application where
   /-- Minimum guarantee required for each individual commit. -/
   repository : Repository
   /-- Each root is declared once. -/
-  entities : List EntityModule
+  entities : List EntityModule := []
+  /-- Parameterized read operations over independently deployed catalogs. -/
+  queries : List CatalogQuery.Packed := []
   /-- Named control-flow trees over the operation catalog. -/
   workflows : List Workflow.Packed := []
   /-- Protocol projections. Several endpoints may bind the same target. -/

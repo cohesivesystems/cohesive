@@ -23,6 +23,7 @@ pub(super) struct Process {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Task {
+    SomeRows(Target, BTreeMap<String, Arg>),
     EvaluateRelation(Target, String, Option<Json>),
     InvokeTransition(Target, String, BTreeMap<String, Arg>),
 }
@@ -96,8 +97,9 @@ enum Flow {
 
 struct Step {
     operation: usize,
-    key: usize,
-    command: Option<Row>,
+    // Only local point reads and transitions address an entity key.
+    key: Option<usize>,
+    payload: Option<Row>,
     // (request slot, command slot). Constant fields stay in the prepared row.
     copies: Vec<(usize, usize)>,
 }
@@ -140,9 +142,50 @@ impl Compiler<'_> {
         Ok(slot)
     }
 
+    // Commands and catalog reads share the same named, typed payload grammar.
+    fn payload(
+        &self,
+        operation: &str,
+        shape: &Shape,
+        enums: &Catalog,
+        mut args: BTreeMap<String, Arg>,
+        copies: &mut Vec<(usize, usize)>,
+    ) -> Check<Row> {
+        if args.len() != shape.0.len() {
+            return Err(format!("{}: invalid workflow fields", operation));
+        }
+        let mut row = Vec::with_capacity(args.len());
+        for (name, kind) in &shape.0 {
+            match args
+                .remove(name)
+                .ok_or_else(|| format!("missing argument '{name}'"))?
+            {
+                Arg::Input(field) => {
+                    let (slot, actual) = self.input.resolve(&field)?;
+                    expect(actual, kind.clone())?;
+                    copies.push((slot, row.len()));
+                    row.push(Value::Invalid);
+                }
+                Arg::Lit(v) => {
+                    // Use the ordinary shape decoder for literals, including
+                    // enum tokens and collection items. This runs once at link time.
+                    let field = Shape(vec![(name.clone(), kind.clone())]);
+                    let data = Object::from_iter([(name.clone(), v)]);
+                    row.extend(
+                        field
+                            .read(data, enums)
+                            .map_err(|e| format!("{}.{name}: {e}", operation))?,
+                    );
+                }
+            }
+        }
+
+        Ok(row)
+    }
+
     fn step(&mut self, task: Task) -> Check<usize> {
         let mut copies = Vec::new();
-        let (operation, key, command) = match task {
+        let (operation, key, payload) = match task {
             Task::EvaluateRelation(target, key, policy) => {
                 if policy.is_some() {
                     return Err("read policy requires a scheduling adapter".into());
@@ -151,52 +194,38 @@ impl Compiler<'_> {
                 if !matches!(self.linker.ops[i].action, Action::Query(_)) {
                     return Err("invalid existence step".into());
                 }
-                (i, key, None)
+                (i, Some(self.key(&key)?), None)
             }
-            Task::InvokeTransition(target, key, mut args) => {
+            Task::SomeRows(target, args) => {
+                let i = self.linker.resolve(target)?;
+                let Action::Catalog(q) = &self.linker.ops[i].action else {
+                    return Err("workflow requires a catalog query".into());
+                };
+                let row = self.payload(q.id(), &q.params, &q.enums, args, &mut copies)?;
+                (i, None, Some(row))
+            }
+            Task::InvokeTransition(target, key, args) => {
                 let i = self.linker.resolve(target)?;
                 let Action::Command(plan) = &self.linker.ops[i].action else {
                     return Err("workflow requires a transition".into());
                 };
-                if args.len() != plan.command.0.len() {
-                    return Err(format!("{}: invalid workflow fields", plan.operation));
-                }
-                let mut row = Vec::with_capacity(args.len());
-                for (name, kind) in &plan.command.0 {
-                    match args
-                        .remove(name)
-                        .ok_or_else(|| format!("missing argument '{name}'"))?
-                    {
-                        Arg::Input(field) => {
-                            let (slot, actual) = self.input.resolve(&field)?;
-                            expect(actual, kind.clone())?;
-                            copies.push((slot, row.len()));
-                            row.push(Value::Invalid);
-                        }
-                        Arg::Lit(v) => {
-                            // Use the ordinary shape decoder for literals, including
-                            // enum tokens and collection items. This runs once at link time.
-                            let field = Shape(vec![(name.clone(), kind.clone())]);
-                            let data = Object::from_iter([(name.clone(), v)]);
-                            row.extend(
-                                field
-                                    .read(data, &plan.enums)
-                                    .map_err(|e| format!("{}.{name}: {e}", plan.operation))?,
-                            );
-                        }
-                    }
-                }
+                let row = self.payload(
+                    &plan.operation,
+                    &plan.command,
+                    &plan.enums,
+                    args,
+                    &mut copies,
+                )?;
                 if copies.is_empty() {
                     plan.check_workflow_command(&row)?;
                 }
-                (i, key, Some(row))
+                (i, Some(self.key(&key)?), Some(row))
             }
         };
-        let key = self.key(&key)?;
         self.steps.push(Step {
             operation,
             key,
-            command,
+            payload,
             copies,
         });
         Ok(self.steps.len() - 1)
@@ -427,19 +456,20 @@ impl Prepared {
         let input = self.input.read(args, &Catalog::new())?;
         let mut overrides = BTreeMap::new();
         for (i, step) in self.steps.iter().enumerate() {
-            if !matches!(&input[step.key], Value::Text(id) if valid_id(id)) {
+            if let Some(slot) = step.key
+                && !matches!(&input[slot], Value::Text(id) if valid_id(id))
+            {
                 return Err("invalid workflow key".into());
             }
             if !step.copies.is_empty() {
-                let mut command = step.command.clone().expect("linked command");
+                let mut payload = step.payload.clone().expect("linked arguments");
                 for &(src, dest) in &step.copies {
-                    command[dest] = input[src].clone();
+                    payload[dest] = input[src].clone();
                 }
-                let Action::Command(plan) = &app.ops[step.operation].action else {
-                    unreachable!()
-                };
-                plan.check_workflow_command(&command)?;
-                overrides.insert(i, command);
+                if let Action::Command(plan) = &app.ops[step.operation].action {
+                    plan.check_workflow_command(&payload)?;
+                }
+                overrides.insert(i, payload);
             }
         }
         let request = Request {
@@ -453,8 +483,8 @@ impl Prepared {
 }
 
 impl<'a> Request<'a> {
-    fn key(&self, step: &Step) -> &str {
-        let Value::Text(key) = &self.input[step.key] else {
+    fn key(&self, slot: usize) -> &str {
+        let Value::Text(key) = &self.input[slot] else {
             unreachable!()
         };
         key
@@ -469,8 +499,9 @@ impl<'a> Request<'a> {
             for (branch, tasks) in branches.iter().enumerate() {
                 for &i in tasks {
                     let step = &self.program.steps[i];
-                    let row = (app.ops[step.operation].root, self.key(step));
-                    let writes = step.command.is_some();
+                    let Some(slot) = step.key else { continue };
+                    let row = (app.ops[step.operation].root, self.key(slot));
+                    let writes = step.payload.is_some();
                     let previous = seen.entry(row).or_insert((branch, false));
                     if previous.0 != branch && (previous.1 || writes) {
                         return Err("parallel branches conflict on the same entity key".into());
@@ -485,14 +516,31 @@ impl<'a> Request<'a> {
 
     /// Typed predicates contain no arithmetic or external operations. All
     /// adapter faults escape without selecting an authored rejection edge.
-    pub(crate) fn run<E: Send>(
-        &self,
+    pub(crate) async fn run<'r, E: Send, F: Future<Output = Result<bool, E>> + Send>(
+        &'r self,
         apply: impl Fn(usize, &str, Option<&Row>) -> Result<bool, E> + Sync,
+        read: impl Fn(usize, &'r Row) -> F + Sync,
     ) -> Result<(&'a str, bool), E> {
-        let task = |i: usize| {
+        let payload = |i: usize| {
+            self.overrides
+                .get(&i)
+                .or(self.program.steps[i].payload.as_ref())
+        };
+        let local = |i: usize| {
             let step = &self.program.steps[i];
-            let command = self.overrides.get(&i).or(step.command.as_ref());
-            apply(step.operation, self.key(step), command)
+            apply(
+                step.operation,
+                self.key(step.key.expect("local step")),
+                payload(i),
+            )
+        };
+        let read = &read;
+        let task = |i: usize| async move {
+            let step = &self.program.steps[i];
+            match step.key {
+                Some(_) => local(i),
+                None => read(step.operation, payload(i).expect("query arguments")).await,
+            }
         };
         let mut node = &self.program.entry;
         loop {
@@ -500,7 +548,7 @@ impl<'a> Request<'a> {
                 Node::Exit { outcome, failed } => return Ok((outcome, *failed)),
                 Node::Decide(test, yes, no) => {
                     let ok = match test {
-                        Test::Task(i) => task(*i)?,
+                        Test::Task(i) => task(*i).await?,
                         Test::Predicate(p) => {
                             p.test(&self.input, &[]).expect("total workflow predicate")
                         }
@@ -508,7 +556,36 @@ impl<'a> Request<'a> {
                             branches,
                             width,
                             threshold,
-                        } => parallel(branches, *width, &task)? >= *threshold,
+                        } => {
+                            if branches
+                                .iter()
+                                .flatten()
+                                .all(|i| self.program.steps[*i].key.is_some())
+                            {
+                                parallel(branches, *width, &local)? >= *threshold
+                            } else {
+                                // Poll database branches concurrently without holding a
+                                // thread per checkout. Drain each batch in identity order.
+                                let mut count = 0;
+                                for batch in branches.chunks((*width).min(EXTRA_WORKERS + 1)) {
+                                    let results = futures_util::future::join_all(batch.iter().map(
+                                        |branch| async move {
+                                            for i in branch {
+                                                if !task(*i).await? {
+                                                    return Ok::<_, E>(false);
+                                                }
+                                            }
+                                            Ok(true)
+                                        },
+                                    ))
+                                    .await;
+                                    for result in results {
+                                        count += usize::from(result?);
+                                    }
+                                }
+                                count >= *threshold
+                            }
+                        }
                     };
                     node = if ok { yes } else { no };
                 }

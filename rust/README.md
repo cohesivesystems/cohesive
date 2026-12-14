@@ -245,11 +245,21 @@ adapter. It has no background dispatcher, automatic clock, distributed lease,
 retention collector or general child-process executor. The HTTP service
 continues to reject scheduled effects.
 
+### Database-backed application queries
+
+The [linked query walkthrough](DATABASES.md#serve-a-linked-application)
+uses the same catalog plan for POST, JSON Lines and workflow guards.
+Bind approved physical pins with `Runtime::with_queries` before serving.
+The [C# comparison](RELATIONS-PARITY.md#services-and-processes)
+describes scope, consistency and recovery differences.
+
 ### Linked application publication
 
 Both adapters use the same dispatch function. Run one per process. The
 HTTP development watcher holds one revision across an entire workflow.
-Compatible publication preserves all roots and counters. A changed root
+The host holds an async read lease while awaiting a database query, with
+no entity row lock across the await. `Runtime::publish` and
+`Runtime::stdio` are now async. Compatible publication preserves all roots and counters. A changed root
 order, schema, seeds, scope or invalid retained row blocks the entire swap.
 
 From the checkout, run `bash rust/browser.sh rust/target/store.cohesive`

@@ -907,6 +907,11 @@ Both SQL profiles can group demand, join inventory and collect each order’s
 lines in one statement. The [live query walkthrough](../rust/DATABASES.md)
 runs that artifact from the SDK against a temporary SQLite file and
 describes how to bind the PostgreSQL deployment.
+[OrderQueries](Examples/OrderQueries.lean) registers two of these plans on
+an application. Use `.query` to expose a read-only HTTP POST and
+`require exists demand { orderId := request.orderId, minimum := request.minimum }`
+to test the same query in a workflow. The [application walkthrough](../rust/DATABASES.md#serve-a-linked-application)
+covers the trusted partition, deployment and physical pins.
 
 [ReservationAvailability](Examples/ReservationAvailability.lean) exports
 the existing reference-based join. Run `cohesive-runtime explain` with the

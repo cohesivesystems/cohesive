@@ -83,6 +83,20 @@ handler. Both stream through one typed binding and result path. Only fully
 drained statements return their connection to the pool. The [driver tests](../lean/Tests/Live.py)
 compare both engines with Lean and force a timeout on each.
 
+## Services and processes
+
+The [linked example](../lean/Examples/OrderQueries.lean) declares a catalog
+read once. Its proof of identity is the checked Lean definition, the
+application digest and the separately approved physical plan. Each
+protocol and process call resolves to the same operation slot.
+
+| C# reference | Rust and Lean interpretation |
+| --- | --- |
+| [ServiceQueryBinding and ServiceRuntime](../src/Cohesive.Api.Execution/Services/ServiceQueryBinding.cs) | C# checks the canonical definition reference, authorizes the operation, injects scope and rejects overrides. Lean compares the entire lowered definition before emitting the target. Rust validates the application, derives the query fingerprint from its exact embedded bytes and injects the application partition separately. Per-user authorization is still open. |
+| [ASP.NET query binding](../src/adapters/Cohesive.Adapters.AspNet/Relations/RelationQueryEvaluationApiOperationBinding.cs) | The transport binds the request and propagates cancellation. Rust uses typed JSON arguments and the shared reader deadline. Dropping the read future discards its checkout. Explicit propagation of client disconnects through a process remains unqualified. |
+| [ProcessQuery](../src/Cohesive.Processes/Authoring/ProcessQuery.cs) | The C# contract carries an exact query dependency, consistency and row and byte budgets. Rust takes consistency from the approved deployment and uses host-wide per-invocation limits. The workflow observes nonemptiness only after validating the complete bag. |
+| [Async process interpreter](../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.Async.cs) | C# retains results by occurrence and checks request equality before reuse. The local Rust profile awaits each occurrence once and rejects recovery profiles requiring a scheduler. Durable execution would need to record the exact observation for replay. |
+
 ## Remaining differences
 
 - **Composition.** The C# adapter finds a unique maximal closed projection

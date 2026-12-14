@@ -78,6 +78,101 @@ query uses qualified relations and the session search path is `pg_catalog`.
 SQLite requires an absolute path to an existing file. It uses a read-only
 handle, query-only mode, a 250 ms busy timeout and a VM progress callback.
 
+## Serve a linked application
+
+[OrderQueries.lean](../lean/Examples/OrderQueries.lean) registers two typed
+catalog operations from [shared declarations](../lean/Examples/Shared/Queries.lean).
+Their standalone and embedded placement reports are identical. The same `demand` definition backs an HTTP read and a
+workflow guard. The endpoint name and URL stay out of the query plan.
+
+```lean
+def demand := CatalogQuery.mk "fulfillment/active-demand" 1 location% activeDemand
+
+def checkDemand : Workflow DemandFilter DemandStatus :=
+  workflow "fulfillment/check-demand" 1 fun request => do
+    require exists demand { orderId := request.orderId, minimum := request.minimum } else .absent
+    return .present
+```
+
+Continue in the shell from **Try order coverage**, with that SQLite file
+and domain. A read-only POST takes the named fields directly. JSON Lines
+uses the same object in `body`. Neither accepts snapshot rows or a partition
+override. This example fixes the scope to `west` in Lean.
+
+```sh
+app="$work/orders.cohesive"
+binding=Examples/Placement/sqlite.json
+pins="$work/pins.json"
+cohesive build Examples/OrderQueries.lean "$app"
+cohesive-runtime explain-queries "$app" "$binding" > "$work/plans.json"
+python3 - "$work/plans.json" "$pins" <<'PY'
+import json, sys
+plans = json.load(open(sys.argv[1]))
+assert all(plan["location"] == "database" for plan in plans.values())
+with open(sys.argv[2], "w") as out:
+    json.dump({name: plan["physical"] for name, plan in plans.items()}, out)
+PY
+cohesive-runtime stdio "$app" "$binding" "$pins" <<'JSON'
+{"method":"coverage","body":{"orderId":"A","minimum":0}}
+{"method":"checkDemand","body":{"orderId":"A","minimum":3}}
+JSON
+```
+
+The second result is `Absent`. The largest active total per SKU in this
+fixture is two. Start the HTTP host in the same shell.
+
+```sh
+cohesive-runtime run "$app" "$binding" "$pins"
+```
+
+From a second terminal, request the matching demand rows and check the
+same threshold in the workflow. The first response contains X with two
+units. The second returns `{"outcome":"Present"}`.
+
+```sh
+curl -fsS -H 'Content-Type: application/json' -d '{"orderId":"A","minimum":2}' http://127.0.0.1:8787/orders/demand
+curl -fsS -H 'Content-Type: application/json' -d '{"orderId":"A","minimum":2}' http://127.0.0.1:8787/orders/check
+```
+
+For local editing, stop the host and run
+`cohesive dev Examples/OrderQueries.lean "$binding" "$pins"`.
+Each entry edit rechecks the links, placement and pins before publishing
+the routes, workflows and readers together. A rejected revision leaves the
+previous application live. Restart after changing imports or only the
+deployment files. To switch to PostgreSQL, change the connection settings
+and binding as described above, then review fresh plans for that deployment.
+
+### What the host checks
+
+- `Runtime::load` checks the application and embedded logical definitions
+  without credentials. `Runtime::explain_queries` returns the placement
+  report per ID. The example derives pins for a disposable fixture. In a
+  deployment, review the reports independently and retain the approved
+  ID-to-fingerprint map. The application digest covers the composed model,
+  including its scope and routes. A query pin covers its own model and
+  placement. Check both when deploying a revision.
+- `Runtime::with_queries` accepts one deployment and one trusted driver
+  for all registered catalog queries. The CLI shares a pool of up to eight
+  connections. Missing, stale, extra or mismatched bindings fail before
+  serving. Connections open lazily. The first read can still fail if
+  credentials, database access or session requirements are invalid.
+- The HTTP adapter returns 200 with ordered `rows`, 422 for invalid query
+  arguments or a named evaluation failure, and 503 for provider or result
+  budget failures. Malformed workflow inputs return 400. The published
+  application digest travels in `x-cohesive-revision`. Supplying a stale
+  digest on a request yields 412.
+- `require exists` tests the complete top-level result. An existing order
+  with no lines still counts as a row. Only an empty bag takes the rejection
+  edge. Failures abort the workflow and retain any earlier independent
+  commits. Each query gets one statement snapshot, including in parallel
+  branches. The ephemeral interpreter provides no cross-step snapshot,
+  shared transaction, durable replay or binding of result fields to later
+  commands. In-memory entity writes do not update the database.
+- The local host has no authentication. A fixed application partition is
+  appropriate for this isolated example. Keep the service on loopback.
+  This example uses unrestricted signed integers, so browser client
+  generation rejects it under the existing JavaScript safe-integer policy.
+
 ## Execution contract
 
 Choose exactly one connection variable. A Rust host can share
@@ -98,7 +193,7 @@ connections. There is no retry, mixed execution or local fallback.
 These bounds protect publication. An engine can materialize a large cell
 before the byte check. Native cancellation is best effort and provider work
 can continue past the deadline. A protocol, limit or driver error stops the
-CLI without emitting a partial result for that line. Named query failures
+standalone `live` CLI without emitting a partial result for that line. Named query failures
 are complete observations and the next input can still run.
 
 Run `python3 Tests/Queries.py --live` for SQLite. Add `--postgres` with

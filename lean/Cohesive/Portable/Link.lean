@@ -1,4 +1,5 @@
 import Cohesive.Portable.Export
+import Cohesive.Portable.Query
 
 /-!
 # Link a portable application
@@ -16,6 +17,7 @@ private abbrev Target := IR.Process.Ref
 -- A record update can change a definition while keeping its ID and revision.
 -- Compare portable semantics before erasing the typed reference to a Target.
 private inductive Definition where
+  | catalog (model : Json)
   | command (model : Json)
   | query (owner projection : Json)
   | create (owner initial : Json)
@@ -65,6 +67,10 @@ private def commandSymbol (op : Transition root cmd result event) : Except Strin
 private def querySymbol (q : IR.PointRead root) : Except String Symbol := do
   return ⟨⟨q.id, q.revision⟩, .query (← lowerEntityContract root) (← q.lower)⟩
 
+private def catalogSymbol (q : CatalogQuery db params result) : Except String Symbol := do
+  let model ← q.plan.lowerQuery q.id q.revision q.source
+  return ⟨⟨q.id, q.revision⟩, .catalog model⟩
+
 private def createTarget (c : IR.Create root) : Target := ⟨c.id, c.revision⟩
 
 private def createSymbol {root : Entity s} (c : IR.Create root) : Except String Symbol := do
@@ -100,6 +106,9 @@ private def arguments : {s : Shape} → Expr input .nil (object s) → FlowM (Li
   | _, _ => throw "expected named workflow arguments"
 
 private def task (symbols : Symbols) : Workflow.Task input → FlowM Json
+  | .someRows q args => do
+    let target ← ofExcept (catalogSymbol q >>= resolve symbols)
+    return Json.mkObj [("someRows", .arr #[toJson target, Json.mkObj (← arguments args)])]
   | .read q key policy => do
     let target ← ofExcept (querySymbol q >>= resolve symbols)
     if let some p := policy then ofExcept p.check
@@ -223,6 +232,7 @@ def Workflow.checkStandalone (w : Workflow input result) : Except String Unit :=
 
 private def handlerTarget (table : Symbols) (handler : Handler) : Except String Target := do
   let sym ← match handler with
+    | .catalog q => catalogSymbol q
     | .query q => querySymbol q
     | .mutation (.command op) => commandSymbol op
     | .mutation (.create c) => createSymbol c
@@ -243,7 +253,7 @@ private def statuses : (h : Handler) → h.Responses → Except String Json
       if status < 200 || status >= 600 || [204, 205, 304].contains status then
         throw s!"{op.id}: invalid HTTP status {status} for '{c.id}'"
     return table.lower
-  | .query _, _ | .mutation (.create _), _ | .mutation (.workflow _), _ => pure (.arr #[])
+  | .catalog _, _ | .query _, _ | .mutation (.create _), _ | .mutation (.workflow _), _ => pure (.arr #[])
 
 private def bindings (table : Symbols) (entries : List Endpoint) : Except String (Array Json) := do
   let mut routes : List (String × String × Bool) := []
@@ -261,7 +271,7 @@ private def bindings (table : Symbols) (entries : List Endpoint) : Except String
       let (read, keyed) := match handler with
         | .query _ => (true, true)
         | .mutation (.command _) => (false, true)
-        | .mutation _ => (false, false)
+        | .catalog _ | .mutation _ => (false, false)
       if name.isEmpty || !(if keyed then Get.validPath path else
           path.startsWith "/" && ((path.splitOn "/").drop 1).all Get.validPartition) then
         throw s!"invalid HTTP binding '{name}' at '{path}'"
@@ -275,8 +285,8 @@ private def bindings (table : Symbols) (entries : List Endpoint) : Except String
 
 private def symbols (app : Application) : Except String (Symbols × Array Json) := do
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
-      app.entities.isEmpty || app.endpoints.isEmpty then
-    throw "expected a named, versioned application with entities and endpoints"
+      (app.entities.isEmpty && app.queries.isEmpty) || app.endpoints.isEmpty then
+    throw "expected a named, versioned application with entities or queries and endpoints"
   let mut result := ({} : Symbols)
   let mut roots := ([] : List String)
   for group in app.entities do
@@ -285,6 +295,7 @@ private def symbols (app : Application) : Except String (Symbols × Array Json) 
     for .pack op in group.transitions do result ← register result (← commandSymbol op)
     for q in group.queries do result ← register result (← querySymbol q)
     for c in group.creates do result ← register result (← createSymbol c)
+  for .pack q in app.queries do result ← register result (← catalogSymbol q)
   let mut workflows := #[]
   for w in app.workflows do
     let (sym, body) ← workflowSymbol result w
@@ -336,7 +347,8 @@ The verification markers cover individual transitions, not workflow atomicity. -
 def Application.exportVerified (app : Application) : IO Unit := do
   let (workflows, endpoints) ← IO.ofExcept (link app)
   let modules ← app.entities.mapM (moduleJson app)
-  IO.println (Json.mkObj [("application", toJson (⟨app.id, app.revision⟩ : Target)),
+  let queries ← app.queries.mapM fun (.pack q) => IO.ofExcept (q.plan.lowerQuery q.id q.revision q.source)
+  IO.println (Json.mkObj [("queries", toJson queries), ("application", toJson (⟨app.id, app.revision⟩ : Target)),
     ("partition", .str app.partition), ("entities", toJson modules),
     ("workflows", toJson workflows), ("endpoints", toJson endpoints)]).compress
 

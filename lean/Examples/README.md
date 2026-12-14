@@ -16,6 +16,11 @@ or build its checks with `lake build Examples.Proofs.Demand`.
 [ReservationAvailability](ReservationAvailability.lean) demonstrates [SQL and mixed placement](../../rust/PLACEMENT.md).
 [Queries](Queries.lean) exports order coverage for the [Rust query runner](../../rust/README.md#run-a-catalog-query).
 
+[OrderQueries](OrderQueries.lean) serves order coverage and active demand
+on HTTP and calls the same queries from sequential and parallel workflow
+guards. Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
+for a runnable example.
+
 | Example | Run | What to inspect |
 | --- | --- | --- |
 | [Fleet](Fleet.lean) | `cohesive dev` | Guards, ordered emissions and compatible live reload |

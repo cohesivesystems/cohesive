@@ -95,7 +95,13 @@ pub trait QueryDriver: Sync {
 pub struct LiveQuery<'a, D> {
     driver: &'a D,
     query: &'a QueryPlan,
-    sql: &'a str,
+    statement: Statement,
+}
+
+// Owned by the linked host after admission, independent of the temporary
+// placement report. Only the borrowed plan and the driver live elsewhere.
+pub(crate) struct Statement {
+    sql: String,
     slots: Vec<Option<usize>>,
     aggregate_limit: Option<usize>,
     limits: QueryLimits,
@@ -111,6 +117,19 @@ impl PhysicalPlan<'_> {
         driver: &'a D,
         limits: QueryLimits,
     ) -> Check<LiveQuery<'a, D>> {
+        Ok(LiveQuery {
+            driver,
+            query: self.query,
+            statement: self.admit(pin, driver, limits)?,
+        })
+    }
+
+    pub(crate) fn admit(
+        &self,
+        pin: &str,
+        driver: &impl QueryDriver,
+        limits: QueryLimits,
+    ) -> Check<Statement> {
         self.check_pin(pin)?;
         let Strategy::Statement(stage) = &self.strategy else {
             return Err("live query requires one admitted database statement".into());
@@ -139,10 +158,8 @@ impl PhysicalPlan<'_> {
                 }
             })
             .collect::<Check<_>>()?;
-        Ok(LiveQuery {
-            driver,
-            query: self.query,
-            sql: statement,
+        Ok(Statement {
+            sql: statement.clone(),
             slots,
             limits,
             aggregate_limit: aggregate.as_ref().map(|c| c.max_input_rows),
@@ -164,6 +181,20 @@ impl<D: QueryDriver> LiveQuery<'_, D> {
         let Request { args } =
             serde_json::from_slice(request).map_err(|_| "invalid database query input")?;
         let args = self.query.arguments(partition, args)?;
+        self.statement
+            .run(self.query, self.driver, partition, &args)
+            .await
+    }
+}
+
+impl Statement {
+    pub(crate) async fn run(
+        &self,
+        query: &QueryPlan,
+        driver: &impl QueryDriver,
+        partition: &str,
+        args: &Row,
+    ) -> Check<Json> {
         let parameters = self
             .slots
             .iter()
@@ -176,20 +207,20 @@ impl<D: QueryDriver> LiveQuery<'_, D> {
             })
             .collect();
         let command = QueryCommand {
-            sql: self.sql,
+            sql: &self.sql,
             parameters,
             timeout: self.limits.timeout,
         };
         let mut output = result::Results::new(
-            &self.query.result,
-            &self.query.enums,
+            &query.result,
+            &query.enums,
             self.aggregate_limit,
             &self.limits,
         );
         // A callback error poisons the invocation even if an adapter
         // mistakenly swallows it while draining or closing its reader.
         let mut accepted = Ok(());
-        let read = self.driver.read(command, |raw| {
+        let read = driver.read(command, |raw| {
             if accepted.is_ok() {
                 accepted = output.accept(raw);
             }

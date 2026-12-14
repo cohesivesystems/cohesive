@@ -21,6 +21,8 @@ open scoped Cohesive.ExpressionSyntax
 declare_syntax_cat workflowTask
 /-- A direct point observation. -/
 scoped syntax "exists" ident "(" ident ")" : workflowTask
+/-- A parameterized observation succeeds for a nonempty top-level result. -/
+scoped syntax "exists" ident projectionFields : workflowTask
 /-- The declared command shape checks the name, order and type of each argument. -/
 scoped syntax "call" ident "(" ident ")" projectionFields : workflowTask
 /-- A complete block ending in a terminal or adapter instruction. -/
@@ -65,6 +67,9 @@ private def task (t : TSyntax `workflowTask) : MacroM Term := withRef t do
   match t with
   | `(workflowTask| exists $q:ident ($k:ident)) =>
     `(Workflow.Task.read $q $(← key k) none)
+  | `(workflowTask| exists $q:ident $args:projectionFields) =>
+    let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
+    `(Workflow.Task.someRows $q $arg)
   | `(workflowTask| call $op:ident ($k:ident) $args:projectionFields) =>
     let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
     `(Workflow.Task.invoke $op $(← key k) $arg)
