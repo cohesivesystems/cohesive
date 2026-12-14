@@ -32,6 +32,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     readonly PostgresNpgsqlParameter[]? scalarTemplate;
     readonly int[][] presenceOrdinals;
     readonly PostgresNpgsqlCommandExecutor executeCommand;
+    readonly bool nativeExecution;
     readonly PostgresRelationQueryScalarType[] contributorTypes;
     readonly int[] contributorPresence;
     readonly string[] occurrencePrefixes;
@@ -49,14 +50,13 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     /// <exception cref="ArgumentOutOfRangeException">A result bound is not positive, or the row bound cannot accommodate an overflow row.</exception>
     public PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
         int maximumRows, long maximumBytes)
-        : this(artifact, runtime, maximumRows, maximumBytes,
-            (command, token) => PostgresNpgsqlExecution.ExecuteAsync(runtime.DataSource, command, token)) { }
+        : this(artifact, runtime, maximumRows, maximumBytes, PostgresNpgsqlTemporalSemantics.Unsupported) { }
 
     /// <summary>Prepare a typed row reader using the caller's exact PostgreSQL temporal policy.</summary>
     public PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
         int maximumRows, long maximumBytes, PostgresNpgsqlTemporalSemantics temporalSemantics)
         : this(artifact, runtime, maximumRows, maximumBytes,
-            (command, token) => PostgresNpgsqlExecution.ExecuteAsync(runtime.DataSource, command, token), temporalSemantics) { }
+            (command, token) => PostgresNpgsqlExecution.ExecuteAsync(runtime.DataSource, command, token), temporalSemantics) => nativeExecution = true;
 
     internal PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
         int maximumRows, long maximumBytes, PostgresNpgsqlCommandExecutor executeCommand,
@@ -233,14 +233,26 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             if (stream.TryFinish(token, out var value)) return value;
             return reader.AssembleFallback(new(stream.FallbackRows), stream.Rejection);
         }
+        if (reader.ArrayProjection is { } array)
+        {
+            using var page = array.Begin();
+            if (nativeExecution || transaction is not null || session is not null)
+            {
+                await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, transaction, command,
+                    page.Accept, token, session: session).ConfigureAwait(false);
+            }
+            else
+            {
+                // Injected executors supply complete raw rows instead of a provider cursor.
+                var supplied = await ReadRawAsync(command, executeCommand, token).ConfigureAwait(false);
+                foreach (var row in supplied.Rows) page.Add(row.AsSpan());
+            }
+            if (array.TryProject(page, token, out var values)) return values;
+            return reader.AssembleFallback(page.Snapshot(), PostgresProjectionRejection.InvalidRowField);
+        }
         var execute = transaction is null ? executeCommand : PostgresNpgsqlExecution.CreateTransactionExecutor(
             transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active."), transaction);
         var raw = await ReadRawAsync(command, execute, token, session).ConfigureAwait(false);
-        if (reader.ArrayProjection is { } array)
-        {
-            if (array.TryProject(raw.Rows, token, out var values)) return values;
-            return reader.AssembleFallback(raw, PostgresProjectionRejection.InvalidRowField);
-        }
         var reason = PostgresProjectionRejection.Unavailable;
         if (projection is not null && projection.TryProject(raw.Rows, token, out var result, out reason)) return result;
         return reader.AssembleFallback(raw, reason);

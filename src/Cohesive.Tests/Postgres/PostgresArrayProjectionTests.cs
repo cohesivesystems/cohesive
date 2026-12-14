@@ -47,6 +47,49 @@ public sealed class PostgresArrayProjectionTests
     }
 
     [Fact]
+    public void ScratchIsExclusiveClearedAndBoundedAndFallbackOwnsItsRows()
+    {
+        var query = RelationQuery.Expression().Source<Counted>().BuildArrayQuery(new("rows"), new("Rows"));
+        var bindings = PostgresPersistenceBindings.Define(new("test"), b =>
+            b.ReadTable<Counted>("items", t => t.Identity(r => r.Id)));
+        var projection = Assert.IsType<PostgresArrayProjection<Counted[]>>(
+            PostgresArrayProjection<Counted[]>.Prepare(query, bindings.Prepare(query)));
+        var first = projection.Begin();
+        using var overlapping = projection.Begin();
+        Assert.NotSame(first, overlapping);
+        object?[] source = ["first"];
+        first.Accept(source);
+        source[0] = "second";
+        first.Accept(source);
+        overlapping.Accept(["independent"]);
+        var snapshot = first.Snapshot();
+        var scratch = first[0];
+        first.Dispose();
+        Assert.Null(scratch[0]);
+        using (var next = projection.Begin())
+        {
+            Assert.Same(first, next);
+            Assert.Equal(0, next.Count);
+            next.Accept(["replacement"]);
+            Assert.Same(scratch, next[0]);
+            Assert.Throws<OperationCanceledException>(() => projection.TryProject(next, new(true), out _));
+        }
+        Assert.Null(scratch[0]);
+        Assert.Equal("first", snapshot.Rows[0][0]);
+        Assert.Equal("second", snapshot.Rows[1][0]);
+        Assert.Equal("independent", overlapping[0][0]);
+
+        var large = projection.Begin();
+        for (var i = 0; i < 2048; i++) large.Accept(source);
+        Assert.True(projection.TryProject(large, default, out var values));
+        large.Dispose();
+        Assert.Equal(2048, values.Length);
+        Assert.All(values, item => Assert.Equal("second", item.Id));
+        using var small = projection.Begin();
+        Assert.NotSame(large, small);
+    }
+
+    [Fact]
     public void UnsupportedScalarsKeepCanonicalAssembly()
     {
         var query = RelationQuery.Expression().Source<Ticket>().BuildArrayQuery(new("tickets"), new("Tickets"));

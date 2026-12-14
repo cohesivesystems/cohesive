@@ -189,6 +189,12 @@ var next = await session.ReadAsync(nextCursor, token);
 Each call rebinds the parameters, checks the original row and byte limits and
 uses the same projection policy. Internal operations can reuse suspended async
 state. Each public task remains safe to await again and each page owns its data.
+Compiled direct arrays retain at most one cleared workspace per projection, up
+to 1,024 reference slots including the row list. Concurrent reads use independent
+storage. All rows pass admission before DTO construction. Canonical fallback
+receives its own copy on rejection. Larger pages remain subject to the declared
+limits and their workspace is discarded after use.
+
 A later call can observe a concurrent commit.
 Use a transaction at the appropriate isolation level when a stable snapshot is
 required. Ambient transactions are rejected. Finish the active read before

@@ -8,7 +8,6 @@ using Cohesive.Model.Authoring;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Execution;
 using Cohesive.Relations.Compilation;
-using Row = System.Collections.Immutable.ImmutableArray<object?>;
 
 namespace Cohesive.Adapters.Postgres;
 
@@ -35,9 +34,9 @@ internal static class PostgresDtoScalar
 internal sealed class PostgresArrayProjection<TResult>
 {
     readonly Func<object?, bool>[] checks;
-    readonly Func<ImmutableArray<Row>, TResult> materialize;
+    readonly Func<Buffer, TResult> materialize;
 
-    PostgresArrayProjection(Func<object?, bool>[] checks, Func<ImmutableArray<Row>, TResult> materialize) =>
+    PostgresArrayProjection(Func<object?, bool>[] checks, Func<Buffer, TResult> materialize) =>
         (this.checks, this.materialize) = (checks, materialize);
 
     internal static PostgresArrayProjection<TResult>? Prepare<TInput>(
@@ -57,7 +56,7 @@ internal sealed class PostgresArrayProjection<TResult>
         foreach (var property in properties)
             if (!members.TryAdd(DefaultClrTypeRefMapper.GetSerializedMemberName(property), property)) return null;
 
-        var row = Expression.Parameter(typeof(Row));
+        var row = Expression.Parameter(typeof(object[]));
         var bindings = new Dictionary<PropertyInfo, Expression>();
         var checks = new Func<object?, bool>[properties.Length];
         for (var index = 0; index < artifact.ResultFields.Length; index++)
@@ -69,33 +68,87 @@ internal sealed class PostgresArrayProjection<TResult>
                     field.ValueContract.Nullability) is not { } accept)
                 return null;
             checks[index] = accept;
-            var value = Expression.Property(row, "Item", Expression.Constant(index));
+            var value = Expression.ArrayIndex(row, Expression.Constant(index));
             bindings.Add(property, Expression.Convert(value, property.PropertyType));
         }
 
         if (DtoConstructor.Bind(item, bindings) is not { } body) return null;
-        var factory = Expression.Lambda(typeof(Func<,>).MakeGenericType(typeof(Row), item), body, row).Compile();
-        var rows = Expression.Parameter(typeof(ImmutableArray<Row>));
+        var factory = Expression.Lambda(typeof(Func<,>).MakeGenericType(typeof(object[]), item), body, row).Compile();
+        var rows = Expression.Parameter(typeof(Buffer));
         var call = Expression.Call(typeof(PostgresArrayProjection<TResult>), nameof(CreateArray),
             [item], rows, Expression.Constant(factory));
-        return new(checks, Expression.Lambda<Func<ImmutableArray<Row>, TResult>>(call, rows).Compile());
+        return new(checks, Expression.Lambda<Func<Buffer, TResult>>(call, rows).Compile());
     }
 
-    static T[] CreateArray<T>(ImmutableArray<Row> rows, Func<Row, T> create)
+    static T[] CreateArray<T>(Buffer rows, Func<object?[], T> create)
     {
-        var result = new T[rows.Length];
-        for (var i = 0; i < rows.Length; i++) result[i] = create(rows[i]);
+        var result = new T[rows.Count];
+        for (var i = 0; i < rows.Count; i++) result[i] = create(rows[i]);
         return result;
     }
 
-    internal bool TryProject(ImmutableArray<Row> rows, CancellationToken token, out TResult result)
+    // A prepared reader retains at most one small, cleared workspace. Overlapping
+    // reads (including reentrant DTO constructors) always own distinct buffers.
+    Buffer? spare;
+
+    internal Buffer Begin() => Interlocked.Exchange(ref spare, null) ?? new(this);
+
+    internal sealed class Buffer : IDisposable
+    {
+        // Cap retention by both row and cell count, independently of the query's
+        // admission limits. Larger results still grow on demand for this call.
+        const int MaximumRetainedSlots = 1024;
+        readonly List<object?[]> rows = [];
+        readonly PostgresArrayProjection<TResult> owner;
+        internal Action<object?[]> Accept { get; }
+
+        internal Buffer(PostgresArrayProjection<TResult> owner)
+        {
+            this.owner = owner;
+            Accept = values => Add(values);
+        }
+
+        internal int Count { get; private set; }
+        internal object?[] this[int index] => rows[index];
+
+        internal void Add(ReadOnlySpan<object?> values)
+        {
+            if (values.Length != owner.checks.Length)
+                throw new InvalidOperationException("The native row width differs from its compiled projection.");
+            if (Count == rows.Count) rows.Add(new object?[values.Length]);
+            values.CopyTo(rows[Count++]);
+        }
+
+        internal PostgresNpgsqlCommandResult Snapshot()
+        {
+            var snapshot = ImmutableArray.CreateBuilder<ImmutableArray<object?>>(Count);
+            for (var i = 0; i < Count; i++) snapshot.Add(ImmutableArray.CreateRange(rows[i]));
+            return new(snapshot.MoveToImmutable());
+        }
+
+        public void Dispose()
+        {
+            if ((long)rows.Count * owner.checks.Length + rows.Capacity > MaximumRetainedSlots)
+            {
+                rows.Clear();
+                Count = 0;
+                return;
+            }
+            for (var i = 0; i < Count; i++) Array.Clear(rows[i]);
+            Count = 0;
+            Interlocked.CompareExchange(ref owner.spare, this, null);
+        }
+    }
+
+    internal bool TryProject(Buffer rows, CancellationToken token, out TResult result)
     {
         // Check the whole buffer before invoking user code. A late rejection must
         // be able to hand the original rows to canonical assembly exactly once.
         result = default!;
-        foreach (var row in rows)
+        for (var index = 0; index < rows.Count; index++)
         {
             token.ThrowIfCancellationRequested();
+            var row = rows[index];
             for (var i = 0; i < checks.Length; i++)
                 if (!checks[i](row[i])) return false;
         }
