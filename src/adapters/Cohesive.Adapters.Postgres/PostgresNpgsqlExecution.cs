@@ -80,7 +80,7 @@ internal static class PostgresNpgsqlExecution
         return await ExecuteCommandRowsAsync(command, sourceCommand, decode, cancellationToken).ConfigureAwait(false);
     }
 
-    static async ValueTask<PostgresNpgsqlCommandResult> ExecuteCommandAsync(NpgsqlCommand command,
+    internal static async ValueTask<PostgresNpgsqlCommandResult> ExecuteCommandAsync(NpgsqlCommand command,
         PostgresNpgsqlCommand sourceCommand, CancellationToken cancellationToken)
     {
         return new(await ExecuteCommandRowsAsync(command, sourceCommand, DecodeRaw, cancellationToken).ConfigureAwait(false));

@@ -246,6 +246,12 @@ public sealed class PostgresSingletonProjectionTests
             var isolated = bindings.Bind(pool, "session").QueryWithStreamingProjection(query, 10, long.MaxValue).RequireCompiledProjection();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
                 isolated.OpenKeyedWebJsonSessionAsync(cancellationToken: new(true)));
+            await using (var typed = await isolated.OpenReadSessionAsync())
+            {
+                Assert.Null(await typed.ReadAsync("missing"));
+                await Assert.ThrowsAsync<PostgresProjectionRejectedException>(() => typed.ReadAsync("blank"));
+                Assert.Equal(3, Assert.Single((await typed.ReadAsync("ok"))!.Lines).Quantity);
+            }
             await using (var session = await isolated.OpenKeyedWebJsonSessionAsync(false, true))
             {
                 Assert.Null(await session.ReadAsync("missing"));

@@ -218,6 +218,20 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
         return await rows.ReadTypedAsync(this, projection, input, transaction, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Lease one connection for a bounded sequence of independent typed reads.</summary>
+    /// <param name="cancellationToken">Cancels acquisition from the registration's pool.</param>
+    /// <returns>An exclusive session. Await each read before the next and dispose promptly.</returns>
+    /// <remarks>Each invocation binds fresh inputs and enforces the reader's limits and projection
+    /// policy. This does not open a transaction or pin a snapshot. Session state persists across
+    /// calls, so use only within one trust boundary and leave pool capacity for other callers.</remarks>
+    /// <exception cref="InvalidOperationException">An ambient transaction is present.</exception>
+    public async Task<PostgresQuerySession<TInput, TResult>> OpenReadSessionAsync(CancellationToken cancellationToken = default)
+    {
+        var command = await rows.OpenReadCommandAsync(null, cancellationToken).ConfigureAwait(false);
+        return new(new([command]), (slot, input, token) =>
+            rows.ReadTypedAsync(this, projection, input, null, token, slot));
+    }
+
     /// <summary>Prepares a Web-default JSON reader that skips constructing child DTOs.</summary>
     /// <remarks>Opt in only for transparent DTOs whose constructors preserve the mapped values
     /// without side effects. The delegate returns null for a missing parent. Bytes are buffered
@@ -329,7 +343,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
         }
         catch
         {
-            await PostgresWebJsonSession<TInput>.ReleaseAsync(commands).ConfigureAwait(false);
+            await PostgresQuerySession<TInput, PostgresWebJson?>.ReleaseAsync(commands).ConfigureAwait(false);
             throw;
         }
     }

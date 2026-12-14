@@ -215,20 +215,23 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     }
 
     internal async Task<TResult> ReadTypedAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
-        PostgresNestedProjection<TResult>? projection, TInput input, NpgsqlTransaction? transaction, CancellationToken token)
+        PostgresNestedProjection<TResult>? projection, TInput input, NpgsqlTransaction? transaction, CancellationToken token,
+        NpgsqlCommand? session = null)
     {
         RequireUnattributed();
+        if (transaction is not null && session is not null)
+            throw new ArgumentException("A read session cannot borrow a transaction.", nameof(session));
         var command = CreateCommand(reader.Definition, input, token);
         if (projection is { CanStream: true })
         {
             var stream = projection.Begin();
-            await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, transaction, command, stream.Add, token).ConfigureAwait(false);
+            await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, transaction, command, stream.Add, token, session: session).ConfigureAwait(false);
             if (stream.TryFinish(token, out var value)) return value;
             return reader.AssembleFallback(new(stream.FallbackRows), stream.Rejection);
         }
         var execute = transaction is null ? executeCommand : PostgresNpgsqlExecution.CreateTransactionExecutor(
             transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active."), transaction);
-        var raw = await ReadRawAsync(command, execute, token).ConfigureAwait(false);
+        var raw = await ReadRawAsync(command, execute, token, session).ConfigureAwait(false);
         if (reader.ArrayProjection is { } array)
         {
             if (array.TryProject(raw.Rows, token, out var values)) return values;
@@ -285,9 +288,13 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     }
 
     async Task<PostgresNpgsqlCommandResult> ReadRawAsync(PostgresNpgsqlCommand command,
-        PostgresNpgsqlCommandExecutor execute, CancellationToken cancellationToken)
+        PostgresNpgsqlCommandExecutor execute, CancellationToken cancellationToken, NpgsqlCommand? session = null)
     {
-        var raw = await execute(command, cancellationToken).ConfigureAwait(false);
+        if (session is not null && session.CommandText != command.Text)
+            throw new InvalidOperationException("The session command belongs to a different query.");
+        var raw = session is null
+            ? await execute(command, cancellationToken).ConfigureAwait(false)
+            : await PostgresNpgsqlExecution.ExecuteCommandAsync(session, command, cancellationToken).ConfigureAwait(false);
         if (raw.Rows.Length > maximumRows) throw new PostgresNpgsqlResultRowLimitExceededException(maximumRows);
         foreach (var row in raw.Rows)
             if (row.Length != resultTypes.Length) throw new InvalidOperationException("The native row width differs from its compiled projection.");

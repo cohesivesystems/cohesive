@@ -88,6 +88,38 @@ public sealed class PostgresArrayProjectionTests
             Assert.Equal(expected, await reader.ReadAsync(0));
             Assert.Empty(await reader.ReadAsync(3));
             Assert.Equal(expected[0], Assert.Single(await reader.ReadAsync(2)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.OpenReadSessionAsync(new(true)));
+            using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+                await Assert.ThrowsAsync<InvalidOperationException>(() => reader.OpenReadSessionAsync());
+
+            var session = await reader.OpenReadSessionAsync();
+            await using (session)
+            {
+                Assert.Equal(expected, await session.ReadAsync(0));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.ReadAsync(2, new(true)));
+                using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+                    await Assert.ThrowsAsync<InvalidOperationException>(() => session.ReadAsync(2));
+                Assert.Empty(await session.ReadAsync(3));
+                Assert.Equal(expected[0], Assert.Single(await session.ReadAsync(2)));
+                // Independent statements see a commit made outside the lease.
+                await using var change = db.CreateCommand($"UPDATE {schema}.entries SET id='x' WHERE number=3");
+                await change.ExecuteNonQueryAsync();
+                Assert.Equal("x", Assert.Single(await session.ReadAsync(2)).Identifier);
+                change.CommandText = $"UPDATE {schema}.entries SET id='π' WHERE number=3";
+                await change.ExecuteNonQueryAsync();
+            }
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => session.ReadAsync(0));
+            await using (var limited = await store.Query(query, 2, 20).RequireCompiledProjection().OpenReadSessionAsync())
+            {
+                await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => limited.ReadAsync(0));
+                Assert.Equal(expected[0], Assert.Single(await limited.ReadAsync(2)));
+            }
+            await using (var limited = await store.Query(query, 1, 21).OpenReadSessionAsync())
+            {
+                await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() => limited.ReadAsync(0));
+                Assert.Empty(await limited.ReadAsync(3));
+            }
+
             await store.InTransactionAsync(System.Data.IsolationLevel.RepeatableRead, async tx =>
             {
                 Assert.Equal(expected, await reader.ReadAsync(tx, 0));

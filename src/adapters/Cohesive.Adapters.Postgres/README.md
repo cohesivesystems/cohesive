@@ -176,6 +176,26 @@ By default all rows are buffered and checked before invoking user constructors. 
 rows go to the canonical assembler on the same snapshot. The factory sorts each collection independently by
 ordinal identity and collapses equal copies from joined rows. Conflicting copies fail the read.
 
+For a short sequence of independent typed reads within one trust boundary, use
+`OpenReadSessionAsync` to retain one pool connection and command. For example,
+a caller processing two pages can write
+
+```csharp
+await using var session = await reader.OpenReadSessionAsync(token);
+var first = await session.ReadAsync(startCursor, token);
+var next = await session.ReadAsync(nextCursor, token);
+```
+
+Each call rebinds the parameters, checks the original row and byte limits and
+uses the same projection policy. A later call can observe a concurrent commit.
+Use a transaction at the appropriate isolation level when a stable snapshot is
+required. Ambient transactions are rejected. Finish the active read before
+another call or disposal. Do not share a lease across users, since server
+session state persists. Keep capacity for other pool users, dispose before the
+data source and replace a failed connection by opening a new session. The SDK
+never retries a failed statement. Regular reads keep the pool's reset policy.
+
+
 ### Reuse command text across reads
 
 Direct equality and inequality comparisons use ordinary SQL operators when both the
