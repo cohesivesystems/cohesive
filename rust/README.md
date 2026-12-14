@@ -17,6 +17,35 @@ Azure or application-specific Rust code.
 | [TypeScript](src/plan/typescript.rs) and [Wasm](src/wasm.rs) | Generate bindings and run the shared interpreter locally |
 | [cohesive](src/bin/cohesive.rs) and [cohesive-runtime](src/bin/cohesive-runtime.rs) | Build and watch sources, or run an existing artifact |
 
+## Collection bindings
+
+[OrderService](../lean/Examples/OrderService.lean) starts with no rows. A
+[collection plan](src/plan/collection.rs) links the initializer and the
+existing transition to the point read's exact root, fixed scope and result.
+The template must satisfy the state rules with a vacant identity. The host
+checks the concrete candidate again after supplying an ID. The command shape
+must be empty. Only a successful command returns projected fields. Failed
+guards return a code. Internal state and emissions stay out of these replies.
+
+From the generated TypeScript module, all three requests use one revision.
+
+```ts
+import { app } from "./application.js"
+
+const origin = "http://127.0.0.1:8787"
+const { id } = await app.create(origin)
+const draft = await app.read(origin, id)
+const result = await app.invoke(origin, id)
+if (result && "code" in result) console.log(result.code)
+```
+
+A missing key yields `undefined` for reads and commands. Wasm previews the
+underlying decision on a supplied snapshot. It cannot allocate or persist IDs.
+The native adapter allocates decimal IDs under an exclusive index lock, skips
+existing keys and retains its counter through compatible publications. Lookups
+release the index lock before waiting on the row. There is no retry deduplication,
+authentication or persistent storage. Keep this unbounded example on loopback.
+
 ## Trace a stock adjustment
 
 Follow [Inventory.lean](../lean/Examples/Inventory.lean) from a command to
@@ -409,14 +438,16 @@ the preview page and proxies real commands to the native host.
   equality, integer comparison, conjunction and Boolean choice. Lean checks
   preservation over mathematical integers. IR v7 additionally checks each evaluated
   addition and subtraction for overflow.
-  The POST template has a single `/{id}` segment. A domain catalog also requires
-  an earlier `/{partition}` segment. IDs use ASCII
-  letters, digits, underscores and hyphens. The JSON body supplies the command, including all fields without
+  A command POST has one `/{id}` segment. A domain catalog also requires
+  an earlier `/{partition}` segment unless the collection supplies the scope.
+  Collection creates use a separate literal path and both collection POSTs
+  have empty bodies. IDs use ASCII
+  letters, digits, underscores and hyphens. For other applications the JSON body supplies the command, including all fields without
   missing-value defaults. Extra fields are ignored. Outcomes map to HTTP status codes in Lean.
 * [The native host](src/host/mod.rs) implements the `atomicEntity` requirement in memory.
   The first failed guard rejects without mutation. Every expression reads
   the original row. Only a safe final candidate replaces it under a per-key
-  lock. Emissions are returned to the caller. No delivery, durable receipt or
+  lock. Full decision responses include emissions. No delivery, durable receipt or
   retry guarantee is implied. A durable requirement fails preparation.
 * [The CLI](src/bin/cohesive.rs) builds the SDK modules once, polls the entry file every
   75 ms and launches Lean with the cached module path for each edit. Restart

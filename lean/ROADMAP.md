@@ -19,7 +19,7 @@ application parity and benchmark participation.
 | Queries | [Relations](Cohesive/Relations) defines projections, joins, enrichments and Datalog | Typed root point reads with field projection. General relational queries remain Lean-only |
 | Workflows | [Processes](Cohesive/Processes) interprets finite control flow over one entity and an immutable relation snapshot | Lean reference execution only |
 | Assurance | [Verification](Cohesive/Verification) contains solver translation and compatibility analysis | Rust checks the declared evidence marker, model digest, typed plan and runtime invariants. It trusts the build producer |
-| Transport and adapters | [Application](Cohesive/Portable/Application.lean) declares the operation, HTTP bindings and repository requirement | [Host](../rust/src/host) currently provides a POST and optional fixed-scope GET, one in-memory repository and atomic single-key updates |
+| Transport and adapters | [Application](Cohesive/Portable/Application.lean) declares the operation, HTTP bindings and repository requirement | [Host](../rust/src/host) currently provides a command POST, optional fixed-scope GET and optional collection POST, one in-memory repository and atomic single-key updates |
 
 Keep the Lean definition executable as a reference. Add syntax only after
 the semantic operation is clear. Extend [lowering](Cohesive/Portable/Lower.lean)
@@ -64,10 +64,12 @@ work. A process spans independent commits.
    one POST and one optional GET share the current in-memory row. The example
    pins the GET partition and uses restricted URL identifiers. It is a development
    fixture, with a partition-selecting adjustment route that must stay off the
-   benchmark surface. Next, link multiple operations to one catalog. Separate
+   benchmark surface. [OrderService](Examples/OrderService.lean) now links
+   creation, lookup and direct submit to the same order declaration. This
+   profile supports one initializer and one bodyless transition. Next, link
+   independently declared operations across roots in one catalog. Separate
    semantic fingerprints from route, source and artifact identities, generate
-   Rust codecs and check required capabilities before admission. Use order
-   create-if-absent, lookup and direct submit as the first multi-operation test.
+   Rust codecs and check required capabilities before admission.
 2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
    Bind a trusted local scope. Resolve the order and existing reservation,
    read stock, guard reserve against current availability, submit, then create

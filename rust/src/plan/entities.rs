@@ -149,6 +149,19 @@ impl Prepared {
             && valid_id(text(row, self.partition))
             && self.links.iter().all(|&slot| valid_id(text(row, slot)))
     }
+    /// Only the identity may be vacant. Other references still need valid local IDs.
+    pub(super) fn initializer_slot(&self, row: &Row, partition: &str) -> Check<usize> {
+        if !text(row, self.identity).is_empty()
+            || text(row, self.partition) != partition
+            || self
+                .links
+                .iter()
+                .any(|&slot| slot != self.identity && !valid_id(text(row, slot)))
+        {
+            return Err("invalid initializer key, partition or reference".into());
+        }
+        Ok(self.identity)
+    }
     pub(super) fn seed_partition(&self, row: &Row, id: &str) -> Check<String> {
         if !self.valid(row) || text(row, self.identity) != id {
             return Err(format!("seed '{id}': invalid entity key or reference"));

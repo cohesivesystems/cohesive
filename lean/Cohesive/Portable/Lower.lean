@@ -233,6 +233,26 @@ private def addRead (model : Json) : (b : Binding s) → Option b.Get → Lower 
     return model.setObjVal! "pointRead" (Json.mkObj [
       ("query", query), ("partition", .str get.partition), ("path", .str get.path)])
 
+private def addCollection (model : Json) (app : Application s c e o) : (b : Binding s) → (g : Option b.Get) →
+    Option (b.Collection g) → Lower Json
+  | _, _, none => pure model
+  | .external _, _, some impossible => nomatch impossible
+  | .declared .., none, some impossible => nomatch impossible
+  | .declared root _, some _, some binding => do
+    let op := binding.create
+    unless app.safe op.initial do throw "unsafe collection initializer"
+    if op.id == app.operation then throw "duplicate operation ID"
+    unless c.shape.names.isEmpty && Get.validPath app.post.path do
+      throw "collection command requires an empty shape and a fixed-scope path with one {id}"
+    let create := binding.path.splitOn "/"
+    let post := app.post.path.splitOn "/"
+    if create.length == post.length && (create.zip post).all (fun (a, b) => a == b || b == "{id}") then
+      throw "overlapping POST routes"
+    return model.setObjVal! "collection" (Json.mkObj [
+      ("path", .str binding.path), ("id", .str op.id), ("revision", toJson op.revision),
+      ("target", .str root.id), ("targetRevision", toJson root.revision),
+      ("initial", encode s.shape op.initial)])
+
 private def application (app : Application s c e o) : Lower Json := do
   if (Arithmetic.expression app.invariant).isSome then throw "invariant: arithmetic requires a transition"
   if app.entity.partitioned || !s.fields.isEmpty then checkWrites s c app.entity app.action.body
@@ -255,6 +275,7 @@ private def application (app : Application s c e o) : Lower Json := do
     ("seeds", toJson ((app.seeds.map app.entity.seed).map fun (id, x) => (id, encode s.shape x)))])
 
   let model ← addRead model app.entity app.get
+  let model ← addCollection model app app.entity app.get app.collection
   unless needsValidation app do return model
   let model := model.setObjVal! "validation" (Json.mkObj [
     ("defaults", toJson (← app.input.defaults.mapM lowerDefault)),
@@ -264,7 +285,7 @@ private def application (app : Application s c e o) : Lower Json := do
 
 /-- Derive a model for inspection before verification. Return a diagnostic for
 unsupported terms or conflicting definitions. The selected version describes the
-required transition encoding. A point read adds an optional section to that encoding. -/
+required transition encoding. Point reads and collection bindings add optional sections. -/
 def lower (app : Application s c e o) : Except String Json := do
   let (model, catalog) ← (application app).run {}
   let version := if (Arithmetic.safety app.action).isSome then 7

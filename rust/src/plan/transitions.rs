@@ -13,7 +13,6 @@ pub(super) struct Outputs {
 
 pub(super) struct Response {
     pub(super) wire: String,
-    #[cfg(feature = "host")]
     pub(super) code: u16,
 }
 
@@ -57,16 +56,7 @@ pub(super) fn responses(
         };
         if !(200..600).contains(&code)
             || matches!(code, 204 | 205 | 304)
-            || result
-                .insert(
-                    id.clone(),
-                    Response {
-                        wire,
-                        #[cfg(feature = "host")]
-                        code,
-                    },
-                )
-                .is_some()
+            || result.insert(id.clone(), Response { wire, code }).is_some()
         {
             return Err(format!("invalid or duplicate response '{id}' ({code})"));
         }
@@ -227,6 +217,11 @@ impl Decision<'_> {
     #[cfg(feature = "host")]
     pub(crate) fn status(&self) -> u16 {
         self.outcome.code
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn outcome(&self) -> &str {
+        &self.outcome.wire
     }
 
     pub(crate) fn response<'a>(&'a self, plan: &'a Plan) -> impl Serialize + 'a {

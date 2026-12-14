@@ -108,8 +108,10 @@ async function pinned(response: Response, revision: string) {
 
 /** Bind generated application types to one exact model revision. */
 export function bind<State, Command, Outcome extends string,
-  Key extends string | PartitionKey = string, References = never, Event = string, ReadResult = never>(
-  binding: Binding & ([ReadResult] extends [never] ? { get?: never } : { get: string }),
+  Key extends string | PartitionKey = string, References = never, Event = string, ReadResult = never,
+  Rejection extends { readonly code: string } | undefined = undefined>(
+  binding: Binding & ([ReadResult] extends [never] ? { get?: never } : { get: string }) &
+    ([Rejection] extends [undefined] ? { createPath?: never } : { createPath: string; get: string }),
 ) {
   const { revision, post } = binding;
   type Result = Decision<State, Outcome, Event> &
@@ -161,6 +163,17 @@ export function bind<State, Command, Outcome extends string,
     };
   }
 
+  async function send(origin: string, path: string, signal?: AbortSignal, body?: string) {
+    const response = await fetch(new URL(origin).origin + path, {
+      method: "POST", signal, redirect: "error", body,
+      headers: {
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        "x-cohesive-revision": revision,
+      },
+    });
+    return { response, result: await pinned(response, revision) };
+  }
+
   /** The server re-evaluates the command against its own row under the pinned revision. */
   async function invoke(origin: string, key: Key, command: Command, signal?: AbortSignal): Promise<Result> {
     const id = typeof key === "string" ? key : key?.id;
@@ -173,12 +186,7 @@ export function bind<State, Command, Outcome extends string,
     } else if (typeof key !== "string") {
       throw new Error("Unexpected partitioned key");
     }
-    const response = await fetch(new URL(origin).origin + path, {
-      method: "POST", signal, redirect: "error",
-      headers: { "content-type": "application/json", "x-cohesive-revision": revision },
-      body: JSON.stringify(command, exact),
-    });
-    const result = await pinned(response, revision);
+    const { result } = await send(origin, path, signal, JSON.stringify(command, exact));
     // Domain rejections (including 409 and 422) are ordinary typed decisions.
     if ("errors" in result) throw new ValidationError(result);
     if ("error" in result) throw new Error(result.error);
@@ -188,5 +196,27 @@ export function bind<State, Command, Outcome extends string,
   const access = binding.get === undefined ? {} : { read: bindRead<ReadResult>(revision, binding.get, binding.idChars) };
   // The binding above requires a GET route exactly when a result type was supplied.
   type Access = [ReadResult] extends [never] ? {} : { read: ReturnType<typeof bindRead<ReadResult>> };
-  return Object.freeze({ ...binding, load, invoke, ...access as Access });
+  const base = { ...binding, load, ...access as Access };
+
+  // A collection has a fixed scope and bodyless commands. The served projection
+  // can omit private state and events still present in the local preview.
+  async function create(origin: string, signal?: AbortSignal): Promise<{ readonly id: string }> {
+    if (binding.createPath === undefined) throw new Error("Missing create route");
+    const { response, result } = await send(origin, binding.createPath, signal);
+    if (response.status !== 201 || !valid(result.id, binding.idChars)) throw new Error(result.error ?? "Create failed");
+    return result;
+  }
+
+  async function submit(origin: string, id: string, signal?: AbortSignal): Promise<ReadResult | Rejection | undefined> {
+    if (!valid(id, binding.idChars)) throw new Error("Invalid entity ID");
+    const { response, result } = await send(origin, post.replace("{id}", id), signal);
+    if (response.status === 404 && result.error === "unknown entity") return undefined;
+    if (!response.ok && !("code" in result)) throw new Error(result.error ?? "Command failed");
+    return result;
+  }
+
+  type Actions = [Rejection] extends [undefined] ? { invoke: typeof invoke }
+    : { create: typeof create; invoke: typeof submit };
+  const actions = binding.createPath === undefined ? { invoke } : { create, invoke: submit };
+  return Object.freeze({ ...base, ...actions as Actions });
 }

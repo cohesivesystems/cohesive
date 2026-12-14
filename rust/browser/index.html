@@ -44,11 +44,16 @@
     document.querySelector("h1").textContent = app.operation;
     el("revision").textContent = "WebAssembly · " + runtime.revision;
     const root = model.domain?.entities.find(e => e.id === model.entity);
-    for (const [id, row] of model.seeds) {
+    // An empty collection has no stored snapshot. Supply a local preview ID
+    // through the declared selector, without creating anything on the server.
+    const snapshots = model.seeds.length === 0 && model.collection
+      ? [["preview", { ...model.collection.initial, [root.identity]: "preview" }]]
+      : model.seeds;
+    for (const [id, row] of snapshots) {
       const label = root ? row[root.partition] + " / " + id : id;
       el("seed").add(new Option(label, label));
     }
-    const seed = () => { el("state").value = format(model.seeds[el("seed").selectedIndex]?.[1] ?? {}); };
+    const seed = () => { el("state").value = format(snapshots[el("seed").selectedIndex]?.[1] ?? {}); };
     el("seed").onchange = seed;
     seed();
     const defaults = { integer: 0, flag: false, text: "" };

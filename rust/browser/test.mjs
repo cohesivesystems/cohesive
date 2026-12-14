@@ -1,3 +1,4 @@
+import { app as service } from "./orderservice.js";
 import { app as inventory } from "./inventory.js";
 import { app as reservations } from "./fulfillment.js";
 import { app } from "./application.js";
@@ -79,6 +80,17 @@ async function run() {
   check((await inventory.read(location.origin, "sku1")).available === 5, "initial read");
   check(await inventory.read(location.origin, "unknown") === undefined, "missing read");
   await rejects(() => inventory.read(location.origin, "a/b"), /Invalid entity ID/);
+  check(await service.invoke(location.origin, "missing") === undefined, "missing order");
+  const { id } = await service.create(location.origin);
+  const orderRuntime = await service.load(wasm, await bytes("orderservice.cohesive"));
+  const submissions = await (await fetch("orderservice.json")).json();
+  check(submissions.length === 2, "missing submission fixtures");
+  for (const { before, command, ...decision } of submissions) {
+    check(canonical(orderRuntime.preview(before, command)) === canonical(decision), "submit preview");
+    check(canonical(await service.read(location.origin, id)) === canonical({id, status: before.status}), "order read");
+    const expected = decision.applied ? {id, status: decision.after.status} : {code: decision.outcome};
+    check(canonical(await service.invoke(location.origin, id)) === canonical(expected), "projected submit");
+  }
   const stockRuntime = await inventory.load(wasm, await bytes("inventory.cohesive"));
   const trace = await (await fetch("inventory.json")).json();
   check(trace.length === 28, "inventory fixtures");

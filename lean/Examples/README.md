@@ -7,6 +7,7 @@ project directory, put the SDK binaries and Z3 on PATH, then run one example.
 | --- | --- | --- |
 | [Fleet](Fleet.lean) | `cohesive dev` | Guards, ordered emissions and compatible live reload |
 | [Orders](Orders.lean) | `cohesive dev Examples/Orders.lean` | Order submission and enum wire tokens |
+| [OrderService](OrderService.lean) | `cohesive dev Examples/OrderService.lean` | Create a draft, read its public fields and submit it in one local scope |
 | [Fulfillment](Fulfillment.lean) | `cohesive dev Examples/Fulfillment.lean` | Typed release commands, events, outcomes and partitioned references |
 | [Inventory](Inventory.lean) | `cohesive dev Examples/Inventory.lean` | Projected reads, reserve, release, stock bounds and compensation on the same row |
 | [Stock](Stock.lean) | `cohesive dev Examples/Stock.lean` | Named refinements, validation and invariant preservation |
@@ -44,6 +45,25 @@ partition, reservation ID, order ID, SKU, quantity and reason. A repeat returns 
 with `AlreadyMarked` and no events. The other valid reason is `ReservationExpired`.
 An absent or unknown reason returns HTTP 422 at `/reason`. The operation returns
 the order and inventory keys without modifying those entities.
+
+## Create and submit an order
+
+Run `cohesive dev Examples/OrderService.lean`. In another terminal, create a draft
+and use the returned ID for both reads and direct submission.
+
+```sh
+base=http://127.0.0.1:8787
+id=$(curl -fsS -X POST "$base/orders" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -i "$base/orders/$id"
+curl -i -X POST "$base/orders/$id/submit"
+curl -i -X POST "$base/orders/$id/submit"
+```
+
+Creation returns 201. The read shows `Draft`. The first submit returns 200
+with the same ID and `Submitted`. The second returns 409 with
+`{"code":"OrderNotDraft"}`. Unknown IDs return 404. Both POSTs expect an
+empty body. Neither reserves stock. Each create is a new request, including
+a retry after a lost response. Restarting discards this in-memory collection.
 
 ## Reserve and compensate
 

@@ -27,4 +27,25 @@ def PointRead.eval {root : Entity s} (q : PointRead root) (rows : List (Record s
   (rows.find? fun row => root.key row == key).map fun row =>
     q.project.build (fun p => p.read row)
 
+/-- Construct one candidate for a fresh local ID. The identity slot must be
+empty in the template. All other fields, including scope, come from the model. -/
+structure Create (root : Entity s) where
+  /-- Stable operation name, independent of the HTTP route. -/
+  id : String
+  /-- Revision of the initializer, independent of the root revision. -/
+  revision : Nat
+  /-- Typed initial values in the declaration order of the root schema. -/
+  initial : Record s.shape
+  /-- Prevent a supplied ID from being silently overwritten. -/
+  vacant : root.identity.read initial = "" := by decide
+  /-- Require a named, positive and browser-representable revision. -/
+  validIdentity : id ≠ "" ∧ 0 < revision ∧ revision < 2^53 := by decide
+
+/-- The adapter supplies the ID. A collision produces no candidate. The caller
+must check row safety and publish under the same isolation as the absence check. -/
+def Create.eval {root : Entity s} (op : Create root) (rows : List (Record s.shape))
+    (id : String) : Option (Record s.shape) :=
+  let candidate := root.identity.write id op.initial
+  if rows.any fun row => root.key row == root.key candidate then none else some candidate
+
 end Cohesive.Portable.IR

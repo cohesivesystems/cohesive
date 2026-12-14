@@ -27,7 +27,8 @@ abbrev Responses : Contract → Type
   | .scalar (.enumeration e) => ClosedResponses e
   | _ => Empty
 
-/-- The path contains one {id}, preceded by {partition} for explicit entities. The JSON request body is the entire command. -/
+/-- A command path has one {id}. Declared entities also take {partition}
+unless a collection supplies a fixed scope. -/
 structure Post (o : Contract := text) where
   /-- Absolute path template. The router matches whole segments and ignores the query string. -/
   path : String
@@ -95,6 +96,25 @@ abbrev Binding.Get : Binding s → Type
   | .external _ => Empty
   | .declared root _ => Portable.Get root
 
+/-- HTTP profile for a fixed-scope collection with a bodyless create and
+command. Successful commands reuse the point read projection. Rejections return
+the outcome wire token in a code field. -/
+structure Collection {root : Entity s} (get : Get root) where
+  /-- Initializer for the same root as the point read. -/
+  create : IR.Create root
+  /-- Literal POST path accepting no key or command fields. -/
+  path : String
+  /-- Prevent creating records that are unreachable through this binding. -/
+  samePartition : root.partition.read create.initial = get.partition := by decide
+  /-- The collection route contains only nonempty literal segments. -/
+  pathValid : path.toList.head? = some '/' ∧
+    ((path.toList.splitOnP (· == '/')).drop 1).all (fun p => Get.validPartition (String.ofList p)) = true := by decide
+
+/-- Only an application with a point read can reuse its scope and result. -/
+abbrev Binding.Collection : (b : Binding s) → Option b.Get → Type
+  | .declared _ _, some get => Portable.Collection get
+  | _, _ => Empty
+
 /-- One portable operation over state schema `s` and command schema `c`.
 The current exporter accepts a flat record event with an enum outcome, or text for both.
 A typed declaration can still use features outside the Rust subset. Run `cohesive verify`
@@ -120,6 +140,8 @@ structure Application (s c : Schema) (event outcome : Contract := text) where
   input : InputContract c := {}
   /-- Optional projection over the same root. A read reserves no stock and locks no future write. -/
   get : Option entity.Get := none
+  /-- Opt in to server-generated IDs and projected command responses in the read scope. -/
+  collection : Option (entity.Collection get) := none
 
 /-- Both schema refinements and the application invariant must hold. -/
 def Application.safe (app : Application s c e o) (x : Record s.shape) : Bool :=
