@@ -207,15 +207,21 @@ their workspace after use.
 For finite budgets, native direct arrays use a 128-byte scratch buffer shared
 by successive scalar reads in one exclusive workspace. For a positioned,
 non-null text, varchar or bpchar column mapped to string on a UTF-8 data
-source, the reader checks the wire length without consuming the payload.
-When the field fits, the reader charges that exact UTF-8 length before
-copying, completes a partial read asynchronously and decodes once with
-strict UTF-8 validation. It clears the scratch buffer on workspace return.
+source, the reader charges the column stream's byte length before copying
+any payload. When fewer bytes remain than the scratch capacity, a resumable
+length check first rejects an oversized value without opening the stream.
 
-Longer text, other encodings and borrowed transactions keep the positioned
-Npgsql text reader and its cumulative decoded UTF-8 limit. Values spanning
-provider buffers can still be read asynchronously. Finite limits never
-require whole-row buffering.
+A short field can reuse the previous row's string at the same ordinal only
+when the bytes match that string exactly as ASCII. Every occurrence counts
+against the limit. Reuse ends at the page boundary. The reader clears the
+scratch buffer on workspace return. Text above 128 bytes through 8 KiB uses
+a temporary pooled buffer cleared on return. Larger text is decoded as a
+stream, preserving leading U+FEFF. All three paths validate strict UTF-8.
+
+Other encodings and borrowed transactions keep the positioned Npgsql text
+reader and its cumulative decoded UTF-8 limit. Values spanning provider
+buffers can still be read asynchronously. Finite limits never require
+whole-row buffering.
 
 The sequential decoder charges the budget before asynchronously reading a
 binary PostgreSQL `integer`. Other physical types keep Npgsql's conversion
