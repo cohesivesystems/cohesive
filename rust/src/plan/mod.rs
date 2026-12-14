@@ -1,4 +1,8 @@
-//! Decode a closed application once. Only prepared, typed slots reach execution.
+//! Admission boundary shared by native execution and Wasm.
+//!
+//! `Artifact` borrows the model bytes for hashing. `Model` decodes names and
+//! wire contracts. Only `Plan` reaches the evaluators. Keep errors tied to the
+//! source declaration and resolve names before executing user commands.
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -56,8 +60,11 @@ struct Artifact<'a> {
     model: &'a RawValue,
 }
 
-/// Immutable, validated executable revision for the in-memory target.
-// The browser prepares the same validated contract but never mounts routes or stores seeds.
+/// An immutable application revision with checked expressions and resolved field slots.
+///
+/// Each revision describes one transition and optionally one point read. State
+/// belongs to the host or preview caller. The Wasm build validates seeds during
+/// admission and discards them. Loading a plan never binds a port or commits a row.
 pub struct Plan {
     pub(crate) revision: String,
     enums: Catalog,
@@ -85,13 +92,29 @@ fn fingerprint(model: &str) -> String {
     format!("{:x}", Sha256::digest(model.as_bytes()))
 }
 
-/// Preserve Lean's exact compact JSON bytes. Evidence is covered by the digest.
+/// Wrap the compact model emitted by Lean in a JSON envelope with a SHA-256 digest.
+///
+/// Pass one JSON object without surrounding whitespace. The CLI trims the
+/// exporter's trailing newline. Every byte of `model` contributes to the revision,
+/// including the source location and verification marker.
+///
+/// This function only frames and hashes the input. Use [`Plan::load`] to detect
+/// malformed or unsupported artifacts before publishing them.
 pub fn package(model: &str) -> String {
     format!(r#"{{"sha256":"{}","model":{}}}"#, fingerprint(model), model)
 }
 
 impl Plan {
-    /// Check integrity, schema, references and target support before admission.
+    /// Prepare a complete artifact from the envelope returned by [`package`].
+    ///
+    /// The returned plan owns all decoded data. The digest detects changes to
+    /// the model bytes. A trusted producer must establish the verification claim.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic for malformed JSON, a digest mismatch, unsupported
+    /// features or repository guarantees, unresolved references, invalid expressions
+    /// or unsafe seeds. Call [`Self::typescript`] separately for browser admission.
     pub fn load(bytes: &[u8]) -> Check<Self> {
         #[cfg(feature = "host")]
         let start = Instant::now();
@@ -123,6 +146,8 @@ impl Plan {
 }
 
 impl Model {
+    /// Validate every branch and seed, even if the first request cannot reach them.
+    /// Publish the plan only after the full catalog and all slot indices agree.
     fn prepare(self, revision: String) -> Check<Plan> {
         let enums = catalog(self.version, self.enums)?;
         if self.verification != "z3-unsat" {
@@ -288,15 +313,23 @@ pub(crate) fn valid_id(id: &str) -> bool {
 /// Legacy commands have one diagnostic. Structured input issues remain available
 /// to both transports, independently of domain rejection and execution errors.
 pub(crate) enum Failure {
+    /// Field diagnostics for a model with structured input validation.
     Input(validation::Issues),
+    /// First input diagnostic for the legacy command format.
     Malformed(String),
+    /// The adapter could not provide the current row.
     Snapshot(String),
+    /// The snapshot or candidate was unsafe, or checked evaluation failed.
     Execution(String),
 }
 
 impl Plan {
-    /// Normalize before taking the row lock. Return the same guard to the caller
-    /// so the native adapter can commit the decision against its original snapshot.
+    /// Admit a raw command before requesting its snapshot, then evaluate once.
+    ///
+    /// The provider returns a borrowed row for preview or an exclusive guard for
+    /// commit. Returning that guard with the decision prevents a second lookup
+    /// from observing another version. A failed business guard is a successful
+    /// evaluation with `applied == false`. A [`Failure`] supplies no candidate.
     pub(crate) fn execute<S: std::ops::Deref<Target = Row>>(
         &self,
         raw: serde_json::Value,
@@ -323,6 +356,8 @@ impl Plan {
     }
 
     #[cfg(feature = "host")]
+    /// Compare stored layouts and their referenced contracts. Publication separately
+    /// checks the entity, seed set and every retained row against the new invariant.
     pub(crate) fn same_state(&self, other: &Self) -> bool {
         self.domain == other.domain
             && self.state == other.state

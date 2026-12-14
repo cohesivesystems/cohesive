@@ -13,7 +13,16 @@ use serde_json::json;
 use std::time::Instant;
 
 impl Host {
-    /// Serve HTTP on COHESIVE_ADDR, defaulting to loopback.
+    /// Serve the declared routes at `COHESIVE_ADDR` (default `127.0.0.1:8787`).
+    ///
+    /// `started` is the caller's start instant for the startup timing log. This
+    /// future runs the listener until it stops. Keep a clone of [`Host`] to publish
+    /// revisions concurrently. The prototype provides no authentication or TLS.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic if binding the listener or serving the application
+    /// fails. Individual application errors are returned as HTTP responses.
     pub async fn serve(self, started: Instant) -> Result<(), String> {
         let address =
             std::env::var("COHESIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_owned());
@@ -83,7 +92,8 @@ async fn request(
     };
     let plan = &live.plan;
     let error = |code, message: &str| reply(code, json!({"error":message}), &plan.revision);
-    // Compare under the same lease as the commit. A stale client cannot run new rules.
+    // Clients that supply a revision pin it through commit. The header identifies
+    // the model, so two reads with the same header can still see different stock.
     if let Some(expected) = headers.get("x-cohesive-revision")
         && expected.as_bytes() != plan.revision.as_bytes()
     {
@@ -146,7 +156,9 @@ async fn request(
         Err(Failure::Snapshot(e)) => return error(StatusCode::SERVICE_UNAVAILABLE, &e),
         Err(Failure::Execution(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
-    // The lock is the adapter's single-key transaction boundary. Never await I/O here.
+    // Serialize while the decision still owns its candidate, then move that row
+    // into storage before releasing the write lock. Network delivery happens later.
+    // A lost HTTP response does not imply rollback. Never await I/O here.
     let response = reply(
         StatusCode::from_u16(decision.status()).unwrap(),
         decision.response(plan),
