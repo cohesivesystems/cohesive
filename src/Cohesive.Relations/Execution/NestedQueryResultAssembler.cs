@@ -41,12 +41,18 @@ public static class NestedQueryResultAssembler
         return Finish(definition, parent, children);
     }
 
-    internal static void AddChild(QueryResultCollectionAssembly collection, ObservationValue row,
+    static void AddChild(QueryResultCollectionAssembly collection, ObservationValue row,
         SortedDictionary<string, ObservationValue> children)
     {
         var key = Key(row, collection.Identity, required: false);
         if (key is null) return;
-        var child = ObservationValue.FromOwnedObject(Project(row, collection.Fields));
+        AddChild(key, Project(row, collection.Fields), children);
+    }
+
+    internal static void AddChild(string key, Dictionary<string, ObservationValue> fields,
+        SortedDictionary<string, ObservationValue> children)
+    {
+        var child = ObservationValue.FromOwnedObject(fields);
         if (children.TryGetValue(key, out var existing) && !existing.Equals(child))
             throw new InvalidOperationException("Nested result contains conflicting fields for a repeated child identity.");
         children[key] = child;
@@ -105,11 +111,14 @@ public static class NestedQueryResultAssembler
 
     static string? Key(ObservationValue row, FieldPath path, bool required)
     {
-        if (!row.TryGetField(path, out var value) || value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined)
-        {
-            if (required) throw new InvalidOperationException("Nested result requires a parent identity.");
-            return null;
-        }
+        var key = row.TryGetField(path, out var value) ? IdentityKey(value) : null;
+        if (required && key is null) throw new InvalidOperationException("Nested result requires a parent identity.");
+        return key;
+    }
+
+    internal static string? IdentityKey(ObservationValue value)
+    {
+        if (value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined) return null;
         if (value.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(value.String)) throw new InvalidOperationException("Nested result identities must be nonempty ordinal strings.");
         return value.String;
     }
@@ -123,16 +132,22 @@ public static class NestedQueryResultAssembler
         return true;
     }
 
-    internal static Dictionary<string, ObservationValue> Project(ObservationValue row,
+    static Dictionary<string, ObservationValue> Project(ObservationValue row,
         ImmutableArray<QueryResultFieldMapping> fields, int collections = 0)
     {
         var values = new Dictionary<string, ObservationValue>(fields.Length + collections, StringComparer.Ordinal);
         foreach (var field in fields)
         {
-            if (!row.TryGetField(field.Source, out var value) || value.Kind == ObservationValueKind.Undefined)
-                throw new InvalidOperationException("Nested result is missing a declared field.");
-            values.Add(field.Target.Segments[0].Segment!, value);
+            AddField(values, field.Target.Segments[0].Segment!,
+                row.TryGetField(field.Source, out var value) ? value : default);
         }
         return values;
+    }
+
+    internal static void AddField(Dictionary<string, ObservationValue> values, string name, ObservationValue value)
+    {
+        if (value.Kind == ObservationValueKind.Undefined)
+            throw new InvalidOperationException("Nested result is missing a declared field.");
+        values.Add(name, value);
     }
 }

@@ -52,30 +52,40 @@ public sealed partial class RootedRelation<TResult>
             }
 
             var resolver = new RelationQueryShapeResolver([.. plan.Provenance.ShapeDocuments.Select(d => d.Graph)]);
-            var fields = new Dictionary<FieldPath, ValueBindingId>();
+            var fields = new Dictionary<FieldPath, (ValueBindingId Binding, int Index)>();
             foreach (var assignment in project.Assignments)
             {
                 if (assignment.Value is not FieldExpr { Binding: { } binding } field
                     || !branches.TryGetValue(binding, out var branch) || !field.Path.TryGetDirectFieldName(out _)
-                    || !assignment.Target.TryGetDirectFieldName(out var name)
+                    || !assignment.Target.TryGetDirectFieldName(out _)
                     || !resolver.TryGetFieldContract(project.ResultShape, assignment.Target, out var contract))
                     return null;
-                branch.Slots.Add(new(name, binding, field.Path, contract));
-                fields.Add(assignment.Target, binding);
+                fields.Add(assignment.Target, (binding, branch.Slots.Count));
+                branch.Slots.Add(new(binding, field.Path, contract));
             }
 
-            bool Local(Branch branch, QueryResultFieldMapping field) =>
-                fields.TryGetValue(field.Source, out var binding) && branches[binding] == branch;
+            // Resolve output fields once. The grouping key can be omitted from the DTO.
+            bool Map(Branch branch, FieldPath identity, IEnumerable<QueryResultFieldMapping> mappings)
+            {
+                if (!fields.TryGetValue(identity, out var key) || key.Binding != branch.Start) return false;
+                branch.Identity = key.Index;
+                foreach (var mapping in mappings)
+                {
+                    if (!fields.TryGetValue(mapping.Source, out var slot) || branches[slot.Binding] != branch
+                        || !mapping.Target.TryGetDirectFieldName(out var name)) return false;
+                    branch.Outputs.Add((name, slot.Index));
+                }
+                return true;
+            }
 
-            if (fields[result.Identity] != root.Binding || !result.Fields.All(f => Local(parent, f)))
-                return null;
+            if (!Map(parent, result.Identity, result.Fields)) return null;
             var children = new List<Branch>();
             foreach (var collection in result.Collections)
             {
-                var binding = fields[collection.Identity];
-                var branch = branches[binding];
-                if (branch == parent || branch.Start != binding || children.Contains(branch)
-                    || !collection.Fields.All(f => Local(branch, f)))
+                if (!fields.TryGetValue(collection.Identity, out var key)) return null;
+                var branch = branches[key.Binding];
+                if (branch == parent || children.Contains(branch)
+                    || !Map(branch, collection.Identity, collection.Fields))
                     return null;
                 children.Add(branch);
             }
@@ -103,21 +113,26 @@ public sealed partial class RootedRelation<TResult>
             var byOwner = children.Select(c => inputs[c.Start].ToLookup(r => r.Roots.Single(), StringComparer.Ordinal)).ToArray();
             token.ThrowIfCancellationRequested();
             var bound = new Dictionary<ValueBindingId, ObservationValue>();
+            // All slots of the current branch are overwritten before use. Only the final
+            // dictionaries escape the page, so concurrent readers never share scratch state.
+            var slots = new ObservationValue[Math.Max(parent.Slots.Count, children.Max(c => c.Slots.Count))];
             var documents = new ObservationValue[roots.Count];
             var position = 0;
             foreach (var root in roots.OrderBy(r => r.Id, StringComparer.Ordinal))
             {
-                if (!Project(parent, root, out var row) || !row.TryGetField(assembly.Identity, out var id)
-                    || id.String != root.Id) return null;
-                var fields = NestedQueryResultAssembler.Project(row, assembly.Fields, assembly.Collections.Length);
+                if (!Read(parent, root) || slots[parent.Identity].String != root.Id) return null;
+                var fields = Project(parent, children.Length);
                 var items = new SortedDictionary<string, ObservationValue>[children.Length];
                 for (var i = 0; i < children.Length; i++)
                 {
+                    var branch = children[i];
                     items[i] = new(StringComparer.Ordinal);
                     foreach (var child in byOwner[i][root.Id])
                     {
-                        if (!Project(children[i], child, out var slots)) return null;
-                        NestedQueryResultAssembler.AddChild(assembly.Collections[i], slots, items[i]);
+                        if (!Read(branch, child)) return null;
+                        var key = NestedQueryResultAssembler.IdentityKey(slots[branch.Identity]);
+                        if (key is not null)
+                            NestedQueryResultAssembler.AddChild(key, Project(branch, 0), items[i]);
                     }
                 }
                 var document = NestedQueryResultAssembler.Finish(assembly, fields, items);
@@ -126,10 +141,9 @@ public sealed partial class RootedRelation<TResult>
             }
             return documents;
 
-            bool Project(Branch branch, PageRow source, out ObservationValue row)
+            bool Read(Branch branch, PageRow source)
             {
                 token.ThrowIfCancellationRequested();
-                row = default;
                 bound[branch.Start] = source.Value;
                 foreach (var edge in branch.Lookups)
                 {
@@ -137,25 +151,34 @@ public sealed partial class RootedRelation<TResult>
                     if (key is null || !targets[edge.Result].TryGetValue(key, out var target)) return false;
                     bound[edge.Result] = target.Value;
                 }
-                var values = new Dictionary<string, ObservationValue>(branch.Slots.Count, StringComparer.Ordinal);
-                foreach (var slot in branch.Slots)
+                for (var i = 0; i < branch.Slots.Count; i++)
                 {
+                    var slot = branch.Slots[i];
                     if (!bound[slot.Binding].TryGetField(slot.Path, out var value)
                         || !slot.Contract.IsSatisfiedByConstant(value)) return false;
-                    values.Add(slot.Name, value);
+                    slots[i] = value;
                 }
-                row = ObservationValue.FromOwnedObject(values);
                 return true;
+            }
+
+            Dictionary<string, ObservationValue> Project(Branch branch, int collections)
+            {
+                var values = new Dictionary<string, ObservationValue>(branch.Outputs.Count + collections, StringComparer.Ordinal);
+                foreach (var (name, index) in branch.Outputs)
+                    NestedQueryResultAssembler.AddField(values, name, slots[index]);
+                return values;
             }
         }
     }
 
     sealed class Branch(ValueBindingId start)
     {
+        internal int Identity { get; set; }
+        internal List<(string Name, int Index)> Outputs { get; } = [];
         internal ValueBindingId Start => start;
         internal List<RelationQueryTraversalInputContract> Lookups { get; } = [];
         internal List<Slot> Slots { get; } = [];
     }
 
-    sealed record Slot(string Name, ValueBindingId Binding, FieldPath Path, ValueContract Contract);
+    sealed record Slot(ValueBindingId Binding, FieldPath Path, ValueContract Contract);
 }
