@@ -68,6 +68,66 @@ public sealed class IndependentCollectionPageTests
     }
 
     [Fact]
+    public async Task MissingOptionalTargetDoesNotMultiplyIndependentCollections()
+    {
+        Root[] roots = [new("a")];
+        var visits = Enumerable.Range(0, 10)
+            .Select(i => new Visit($"v{i}", "a", i, i == 1 ? "missing" : "p")).ToArray();
+        var notes = Enumerable.Range(0, 10).Select(i => new Note($"n{i}", "a", "text")).ToArray();
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Task.FromResult(visits))
+            .Bind<Place>((_, _) => Task.FromResult<Place[]>([new("p", "Shared")]))
+            .Bind<Note>((_, _) => Task.FromResult(notes));
+        var plan = Plan();
+        // 1 root + 10 visits + 10 lookup occurrences + 10 notes. A product would exceed the bound.
+        var page = await plan.ReadPageAsync(roots, sources, new(1, 10, 10, ExecutionRows: 31));
+        var doc = Assert.Single(page.Rows);
+        Assert.Equal(10, doc.Notes.Count);
+        Assert.Equal(10, doc.Visits.Count);
+        Assert.Equal("Shared", doc.Visits[0].Name);
+        Assert.Null(doc.Visits[1].Name);
+        Assert.Equal("Shared", doc.Visits[2].Name);
+        Assert.Contains(new("a", plan.TraversalInput<Place>(), "missing"), page.Dependencies);
+    }
+
+    public sealed record Catalog(string Id, string? Publisher);
+    public sealed record Publisher(string Id, string Country);
+    public sealed record Country(string Id, string Name);
+    public sealed record Card(string Id, string? Country, IReadOnlyList<Label> Notes, IReadOnlyList<Label> Places);
+
+    [Fact]
+    public async Task AbsentIntermediateClearsDescendantsWithoutLosingOtherBranches()
+    {
+        var catalogs = RelationQuery.Expression().Rooted<Catalog>(c => c.Id);
+        var publishers = catalogs.Optional<Publisher>(c => c.Publisher);
+        var countries = catalogs.Optional<Publisher, Country>(publishers, p => p.Country);
+        var notes = catalogs.Children<Note>(n => n.Owner);
+        var places = catalogs.Children<Visit>(v => v.Owner);
+        var plan = catalogs.Project<Card>().Identity(c => c.Id)
+            .Field(c => c.Country, countries, c => c.Name)
+            .Collection(c => c.Notes, notes, n => n.Id, l => l.Id, b => b.Field(l => l.Name, notes, n => n.Name))
+            .Collection(c => c.Places, places, v => v.Id, l => l.Id, b => b.Field(l => l.Name, places, v => v.Place))
+            .BuildRelation(new("Catalog"));
+        Catalog[] roots = [new("a", "p"), new("b", "missing"), new("c", null)];
+        Publisher[] companies = [new("p", "us")];
+        Country[] regions = [new("us", "USA")];
+        Note[] rows = [new("n", "b", "text")];
+        Visit[] visits = [new("v", "b", 1, "here")];
+        var sources = new RootedPageSources()
+            .Bind<Publisher>((_, _) => Task.FromResult(companies))
+            .Bind<Country>((_, _) => Task.FromResult(regions))
+            .Bind<Note>((_, _) => Task.FromResult(rows))
+            .Bind<Visit>((_, _) => Task.FromResult(visits));
+        var page = await plan.ReadPageAsync(roots, sources, new(3, 10, 30));
+        var canonical = await plan.EvaluateInMemoryAsync(roots, s => s
+            .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull)
+            .Bind(companies).Bind(regions).Bind(rows).Bind(visits));
+        Assert.Equal(JsonSerializer.Serialize(plan.Materialize(canonical)), JsonSerializer.Serialize(page.Rows));
+        Assert.Contains(new("b", plan.TraversalInput<Publisher>(), "missing"), page.Dependencies);
+        Assert.DoesNotContain(new RootDependency("b", plan.TraversalInput<Country>(), "us"), page.Dependencies);
+    }
+
+    [Fact]
     public async Task ConflictingChildKeysFailAndSharedLookupsCountPerOccurrence()
     {
         Root[] roots = [new("a")];
