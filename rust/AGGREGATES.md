@@ -15,7 +15,8 @@ cohesive-runtime explain demand.cohesive Examples/Placement/sqlite.json
 ```
 
 Both reports should show `location: database` and a single statement.
-Inspect `stages[0].parameters` to bind arguments in first-use order.
+Inspect `stages[0].parameters` for the slot order. The trusted partition comes first, followed by referenced
+arguments in schema order.
 For this query the slots are partition (text), orderId (text) and minimum
 (signed 64-bit integer). With the [fixture](../lean/Examples/Proofs/Demand.lean)
 and inputs `west`, `A`, `5`, both engines return
@@ -29,15 +30,63 @@ nothing. SKU Y has one unit and misses the threshold. The CLI compiles SQL.
 The [test harness](../lean/Tests/Aggregates.py) supplies database connections,
 physical rows and typed arguments. Live Rust drivers remain separate work.
 
+## Join and correlate in one statement
+
+[Order coverage](../lean/Examples/Queries.lean) finds an order, groups its
+active reservations, filters the groups, left joins inventory and collects
+the resulting lines into the order. Run the same commands with this query.
+
+```sh
+cohesive query Examples/Queries.lean coverage.cohesive
+cohesive-runtime explain coverage.cohesive Examples/Placement/postgres.json
+cohesive-runtime explain coverage.cohesive Examples/Placement/sqlite.json
+```
+
+For order A in west with minimum 0, the `withItems` fixture yields two X
+lines. Both carry the five-unit total. The first has zero stock and the
+second has five. Y has one unit and `stock: null`. Order C exists and has
+`lines: []`. Order D is absent and yields no rows.
+
+The location of the group in the [Lean source](../lean/Tests/Queries.lean)
+determines which occurrences contribute. For SKU X the same fixture gives
+
+| Query | Where the group runs | Count | Sum |
+| --- | --- | ---: | ---: |
+| `activeDemand` | Before the join | 2 | 5 |
+| `rawTotals` | After pairing two reservations with two stock rows | 4 | 10 |
+| `joinedTotals` | After pairing one demand group with two stock rows | 2 | 10 |
+
+The [SQL compiler](src/plan/query/sql/compose.rs) assigns every parent
+occurrence a distinct invocation number. The report calls this
+`aggregate.correlation: parentOccurrence`. Child rows carry that number
+through filtering, grouping and joining. Equal parent keys stay separate.
+One statement covers all parents, with no application loop over child queries.
+
+- A left join orders pairs by left position and then right position. A missing
+  match contributes one row. The right ordinal witnesses presence.
+- A global group starts from the argument rows, so even a parent with no
+  matches gets the empty aggregate. Its placeholder contributes to no measure.
+- `collect` preserves order. `exists` checks for at least one result after
+  evaluating the child. `scalar` requires exactly one row. For example, two
+  rows for `line` produce `{"error":{"cardinality":["line",2]}}`.
+- Errors follow the Lean evaluation order. Both join inputs are evaluated
+  before pairing, even if the left is empty. The first failing parent wins.
+  Its child errors precede its own scalar cardinality check.
+
 ## Eligibility
 
-The [planner](src/plan/query/aggregate.rs) accepts a complete global or keyed
-group over one scoped scan. A mandatory equality between an indexed text
-field and a named parameter must occur in the row filter. The declared index
-starts with partition and that field. A direct projection may precede
-grouping. The final filter over measures implements `having`.
+The [planner](src/plan/query/aggregate.rs) requires a shared execution domain,
+SQL profile and statement snapshot for every source. An indexed scan needs a
+mandatory text field equality with a named argument. A direct right input
+can instead use the join equality. The declared index begins with partition
+and the lookup field. A derived right input must qualify independently.
 
-- Keys and numeric or distinct selectors use direct scalar fields. Grouping
+An unfiltered outer driver such as the orders in `hasDemand` needs
+`adapter.allowPartitionDriver` set to `true` on that binding and an index
+beginning with the partition field. This permission is off by default.
+It permits enumeration within the trusted partition only.
+
+- Group keys use direct scalar fields. Grouping
   retains keys omitted from the result. Text comparison uses binary equality.
 - Measures include count, distinct count, sum, minimum, maximum, floor
   average, any and all. Each can have a local filter. Predicates can use
@@ -47,9 +96,11 @@ grouping. The final filter over measures implements `having`.
   and encoding evidence. SQLite needs JSON functions and support for
   materialized CTEs (3.35 or later). Integer storage classes matter for
   arithmetic and Boolean columns must contain 0 or 1.
-- Computed projections, groups over joins, correlation and partial aggregate
-  transfers have no remote recipe. A rejected deployment reports the
-  logical node and reason. Explicit local evaluation remains available.
+- Joins require direct equality between fields. Correlated children must
+  contain an aggregate. Project the fields of nested bindings explicitly.
+  Checked arithmetic expressions, text literals, cross-domain joins and
+  partial aggregate transfers have no remote recipe. A rejection reports
+  the logical node and reason. Explicit local evaluation remains available.
 
 ## Results and limits
 
@@ -67,9 +118,12 @@ empty minimum, maximum or floor average yields a named failure such as
 without removing the group.
 
 Set `adapter.maxAggregateRows` on the SQL binding to a value from 1 through
-1,000,000. The default is 1,000,000. The statement probes for one extra
-matching row after partition and row filtering, before grouping. For example,
-a cap of 2 on the example above returns `{"error":{"workLimit":2}}`. This
+1,000,000. The default is 1,000,000. The strictest participating binding
+sets the limit for each input listed in `aggregate.boundedInputs`. These
+are the qualifying scan results and the outputs of joins, each measured
+across all parent invocations. A direct right lookup is counted through
+its join output. Each probe reads up to one excess occurrence. For example,
+a cap of 2 on active demand for A in west returns `{"error":{"workLimit":2}}`. This
 resource failure takes precedence over measure evaluation. No partial
 groups escape. The cap bounds accumulator input. It provides no bound on
 rows examined by the database, bytes read or final JSON size.

@@ -38,6 +38,73 @@
           {"field": "released", "column": "released", "encoding": "zeroOne", "nullable": false}
         ]
       }
+    },
+    {
+      "id": "example/inventory",
+      "schema": "186c1bef8d6f24064ed01480679f0740bde083b58d629d36afc8eef9094effb3",
+      "domain": "orders-local",
+      "relation": "inventory",
+      "indexes": [
+        [
+          "partition",
+          "sku"
+        ]
+      ],
+      "guarantees": [
+        "partitionScope",
+        "complete",
+        "orderedBag",
+        "binaryText",
+        "exactI64",
+        "statementSnapshot"
+      ],
+      "adapter": {
+        "profile": "sqliteOrderedV1",
+        "namespace": "main",
+        "ordinal": {
+          "column": "__ordinal",
+          "uniqueWithinPartition": true,
+          "nullable": false
+        },
+        "columns": [
+          {"field": "sku", "column": "sku", "encoding": "text", "nullable": false},
+          {"field": "partition", "column": "partition", "encoding": "text", "nullable": false},
+          {"field": "available", "column": "available", "encoding": "int64", "nullable": false}
+        ]
+      }
+    },
+    {
+      "id": "example/order",
+      "schema": "58c4eadea1f2b233714dd603f67ba5db6dbb34748ba18d66a148a09845ccf8fa",
+      "domain": "orders-local",
+      "relation": "orders",
+      "indexes": [
+        [
+          "partition",
+          "id"
+        ]
+      ],
+      "guarantees": [
+        "partitionScope",
+        "complete",
+        "orderedBag",
+        "binaryText",
+        "statementSnapshot"
+      ],
+      "adapter": {
+        "profile": "sqliteOrderedV1",
+        "namespace": "main",
+        "ordinal": {
+          "column": "__ordinal",
+          "uniqueWithinPartition": true,
+          "nullable": false
+        },
+        "columns": [
+          {"field": "id", "column": "id", "encoding": "text", "nullable": false},
+          {"field": "partition", "column": "partition", "encoding": "text", "nullable": false},
+          {"field": "status", "column": "status", "encoding": "text", "nullable": false}
+        ]
+      }
     }
   ]
 }

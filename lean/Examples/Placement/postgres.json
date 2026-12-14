@@ -72,6 +72,39 @@
           {"field": "available", "column": "available", "encoding": "int64", "nullable": false}
         ]
       }
+    },
+    {
+      "id": "example/order",
+      "schema": "58c4eadea1f2b233714dd603f67ba5db6dbb34748ba18d66a148a09845ccf8fa",
+      "domain": "orders",
+      "relation": "orders",
+      "indexes": [
+        [
+          "partition",
+          "id"
+        ]
+      ],
+      "guarantees": [
+        "partitionScope",
+        "complete",
+        "orderedBag",
+        "binaryText",
+        "statementSnapshot"
+      ],
+      "adapter": {
+        "profile": "postgres16OrderedV2",
+        "namespace": "public",
+        "ordinal": {
+          "column": "__ordinal",
+          "uniqueWithinPartition": true,
+          "nullable": false
+        },
+        "columns": [
+          {"field": "id", "column": "id", "encoding": "text", "nullable": false},
+          {"field": "partition", "column": "partition", "encoding": "text", "nullable": false},
+          {"field": "status", "column": "status", "encoding": "text", "nullable": false}
+        ]
+      }
     }
   ]
 }

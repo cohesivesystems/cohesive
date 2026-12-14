@@ -33,7 +33,8 @@ The CLI does not open provider connections.
 
 The [C# reconciliation](RELATIONS-PARITY.md) maps each supported behavior
 to a reference implementation and tracks provider-specific gaps. Placement
-v3 adds [scoped aggregation](AGGREGATES.md) and changes physical fingerprints.
+v4 supports [joined and correlated aggregates](AGGREGATES.md) and changes
+physical fingerprints.
 For deployments predating v2, replace the original
 top-level profile string on each binding with the versioned `adapter`
 object shown in the examples and approve a fresh physical fingerprint.
@@ -111,8 +112,9 @@ A point reader that discards duplicates cannot satisfy this contract.
 The split requires a different domain and explicit `transfer` grants for
 every intermediate field, including outbound join keys. The authorized
 partition is implicit in both requests. [Aggregate pushdown](AGGREGATES.md)
-uses one statement over an indexed source. Computed projections, groups
-over joins and correlation remain memory-only in this release.
+requires one complete statement. The compiler can group before and after
+a left join and bind aggregate children as scalar, collection or existence
+results in a single database. It rejects cross-domain aggregate plans.
 
 ## Exercise the split
 

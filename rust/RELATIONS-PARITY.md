@@ -37,12 +37,28 @@ provides aggregate grammar. SQLite needs separate evidence for integer
 accumulation across cancellation. See [arithmetic and limits](AGGREGATES.md)
 and the [cross-engine comparisons](../lean/Tests/Aggregates.py).
 
+## Joined and correlated groups
+
+The [PostgreSQL join compiler](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.cs)
+compiles derived inputs separately and preserves right-side presence. The
+[SQLite compiler](../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryCompiler.cs)
+also distinguishes missing bindings from matched values. The Rust
+[statement compiler](src/plan/query/sql/compose.rs) uses the right ordinal
+as its witness. The Lean IR counts joined occurrences. Counting non-null
+values of an optional record would require a separate measure contract.
+
+The C# supplied-root correlation check requires an unambiguous occurrence.
+A Lean child can have many parent invocations in one statement. Give each
+parent position its own identity and preserve that identity through each
+reduction. Test repeated keys, empty global groups, missing rows and error
+precedence with the [Lean fixtures](../lean/Tests/Queries.lean).
+
 ## Remaining differences
 
 - **Composition.** The C# adapter finds a unique maximal closed projection
   and rejects incomparable candidates. The current Rust subset has one
-  possible cut. Derived inputs, remote correlation and arbitrary residual
-  filters stay unavailable. Future search must check closure and ambiguity
+  possible cut for a mixed join. Aggregate plans require complete native
+  placement. Future search must check closure and ambiguity
   before choosing by cost.
 - **Source-specific evidence.** The [Cosmos profile](../src/adapters/Cohesive.Adapters.Cosmos/CosmosRelationQueryTargetProfile.cs)
   constrains container placement and exact binary64 integers. The simulated

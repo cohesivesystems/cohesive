@@ -61,7 +61,13 @@ impl Adapter {
 
     pub(super) fn methods(&self) -> &'static [&'static str] {
         if self.native().is_some() {
-            &["scopedLookup", "orderedLeftJoin", "scopedAggregate"]
+            &[
+                "scopedLookup",
+                "orderedLeftJoin",
+                "scopedAggregate",
+                "aggregateJoin",
+                "correlatedAggregate",
+            ]
         } else {
             &["partitionBatch"]
         }
@@ -80,17 +86,6 @@ impl Adapter {
         self.native().is_some() && std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 
-    pub(super) fn aggregate(&self, group: &aggregate::Group<'_>) -> Admission<Stage> {
-        let (dialect, table) = self.native().ok_or_else(|| {
-            reject(
-                "aggregateUnavailable",
-                group.input.node,
-                "a key reader cannot aggregate a complete scoped input",
-            )
-        })?;
-        dialect.aggregate(table, group)
-    }
-
     pub(super) fn compile(
         &self,
         plan: &Lookup<'_>,
@@ -99,7 +94,7 @@ impl Adapter {
         let (dialect, table) = self.native().ok_or_else(|| {
             reject(
                 "nativeUnavailable",
-                plan.left.node,
+                &plan.left.node,
                 "a batch reader cannot compile a statement",
             )
         })?;
@@ -110,8 +105,9 @@ impl Adapter {
 impl Input<'_> {
     pub(super) fn indexed(&self) -> bool {
         self.binding.indexes.iter().any(|cols| {
-            matches!(cols.as_slice(),[scope,key,..]
-            if scope==self.name(self.partition) && key==self.name(self.key))
+            cols.first().is_some_and(|s| s == self.name(self.partition))
+                && (self.partition == self.key
+                    || cols.get(1).is_some_and(|s| s == self.name(self.key)))
         })
     }
 
@@ -120,7 +116,7 @@ impl Input<'_> {
     pub(super) fn validate(&self, q: &QueryPlan, slots: &BTreeSet<usize>) -> Admission<()> {
         use Guarantee::*;
         let b = self.binding;
-        let fail = |code, reason: String| reject(code, self.node, format!("{}: {reason}", b.id));
+        let fail = |code, reason: String| reject(code, &self.node, format!("{}: {reason}", b.id));
         if b.schema != q.schema(self.index) {
             return Err(fail("schemaMismatch", "stale source schema".into()));
         }
@@ -128,6 +124,19 @@ impl Input<'_> {
             return Err(fail(
                 "binding",
                 "missing execution domain or relation".into(),
+            ));
+        }
+        // A lookup on the scope field alone would also enumerate the
+        // partition. It requires the same grant as a bare parent scan.
+        if self.partition == self.key
+            && !b
+                .adapter
+                .native()
+                .is_some_and(|(_, table)| table.allow_partition_driver)
+        {
+            return Err(fail(
+                "partitionDriver",
+                "partition-only access needs allowPartitionDriver".into(),
             ));
         }
         if !self.indexed() {

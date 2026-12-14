@@ -902,6 +902,9 @@ cardinality failures and missing join partners.
 [ActiveDemand](Examples/ActiveDemand.lean) exports the grouped example above.
 Compare [PostgreSQL and SQLite plans](../rust/AGGREGATES.md) for the same
 artifact, including how each engine preserves exact sums and floor averages.
+[Queries](Examples/Queries.lean) exports the complete order coverage query.
+Both SQL profiles can group demand, join inventory and collect each order’s
+lines in one statement.
 
 [ReservationAvailability](Examples/ReservationAvailability.lean) exports
 the existing reference-based join. Run `cohesive-runtime explain` with the

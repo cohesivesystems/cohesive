@@ -10,6 +10,7 @@ use super::{
 };
 use serde::Serialize;
 mod aggregate;
+mod compose;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Dialect {
@@ -57,7 +58,14 @@ pub(super) struct Table {
         rename = "maxAggregateRows",
         skip_serializing_if = "Option::is_none"
     )]
-    max_aggregate_rows: Option<usize>,
+    pub(super) max_aggregate_rows: Option<usize>,
+    /// A bare correlated parent may enumerate the authorized partition.
+    #[serde(
+        default,
+        rename = "allowPartitionDriver",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub(super) allow_partition_driver: bool,
 }
 
 // Physical columns are keyed by logical field. Input order must not affect
@@ -69,7 +77,7 @@ fn canonical_columns<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Colu
 }
 
 impl Dialect {
-    fn check_identifier(self, name: &str, node: &'static str) -> Admission<()> {
+    fn check_identifier(self, name: &str, node: &str) -> Admission<()> {
         if name.trim().is_empty()
             || name.contains('\0')
             || (self == Self::Postgres && name.len() > 63)
@@ -101,7 +109,7 @@ impl Dialect {
         source: &Input<'_>,
         fields: &BTreeSet<usize>,
     ) -> Admission<()> {
-        let node = source.node;
+        let node = &source.node;
         let ordinal = &table.ordinal;
         for s in [&table.namespace, &source.binding.relation, &ordinal.column] {
             self.check_identifier(s, node)?
@@ -169,7 +177,14 @@ impl Dialect {
     }
 
     fn json_value(self, value: String, kind: &Kind) -> String {
-        if self == Self::Sqlite && *kind == Kind::Flag {
+        if self == Self::Sqlite
+            && matches!(
+                kind,
+                Kind::Optional(_) | Kind::Collection(_) | Kind::Object(_)
+            )
+        {
+            format!("json({value})")
+        } else if self == Self::Sqlite && *kind == Kind::Flag {
             format!("json(CASE WHEN {value} THEN 'true' ELSE 'false' END)")
         } else {
             value

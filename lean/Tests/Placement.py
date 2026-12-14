@@ -28,13 +28,13 @@ def check(runtime, path, suites, package, postgres=False):
             assert any(reason in r["reason"] for r in report["rejected"]), (report, reason)
         return report
 
-    # Full aggregate and correlated plans remain eligible in memory. A
-    # database policy cannot accidentally execute a per-parent remote loop.
+    # The complete fulfillment query is one database stage across all parents.
     package(path, suites["fulfillment/order-coverage"]["model"])
     demands = explain()["requirements"]
     assert any("exactSumI64" in n.get("requires", []) for n in demands)
     assert any(n["op"] == "collect" for n in demands)
-    explain(database, "correlated")
+    coverage = explain(database)
+    assert coverage["location"] == "database" and len(coverage["stages"]) == 1
 
     subprocess.run(["cohesive", "query", "Examples/ReservationAvailability.lean", path],
                    check=True, capture_output=True, timeout=120)

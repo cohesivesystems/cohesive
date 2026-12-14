@@ -15,7 +15,7 @@ pub(super) struct Input<'a> {
     pub shape: &'a Shape,
     pub partition: usize,
     pub key: usize,
-    pub node: &'static str,
+    pub node: String,
 }
 
 impl Input<'_> {
@@ -31,7 +31,7 @@ impl Input<'_> {
                 if !self.binding.transfer.contains(field) {
                     return Err(reject(
                         "transferDenied",
-                        self.node,
+                        &self.node,
                         format!("{}: transfer denied for '{field}'", self.binding.id),
                     ));
                 }
@@ -65,7 +65,7 @@ impl<'a> Input<'a> {
         bindings: &BTreeMap<&str, &'a Binding>,
         n: &Prepared,
         key: usize,
-        node: &'static str,
+        node: &str,
     ) -> Admission<Self> {
         let Node::Scan(index) = n else {
             return Err(reject(
@@ -92,12 +92,12 @@ impl<'a> Input<'a> {
             shape: &source.entity.fields,
             partition: source.partition,
             key,
-            node,
+            node: node.to_owned(),
         })
     }
 }
 
-pub(super) fn equality(p: &Expr<Path>, node: &'static str) -> Admission<(usize, usize)> {
+pub(super) fn equality(p: &Expr<Path>, node: &str) -> Admission<(usize, usize)> {
     if let Expr::Eq(a, b) = p
         && let (Expr::Entity(a), Expr::Command(b)) | (Expr::Command(b), Expr::Entity(a)) =
             (&**a, &**b)
@@ -120,13 +120,9 @@ impl<'a> Lookup<'a> {
             Bind(..) => reject(
                 "correlation",
                 path,
-                "correlated driver requires bounded decorrelation",
+                "correlation outside a qualified aggregate query",
             ),
-            Group(..) => reject(
-                "aggregation",
-                path,
-                "no qualified remote aggregation strategy",
-            ),
+            Group(..) => reject("aggregation", path, "unsupported aggregate input"),
             _ => reject(
                 "topology",
                 path,
@@ -225,21 +221,21 @@ impl<'a> Lookup<'a> {
         let reader = r.binding.adapter.reader().ok_or_else(|| {
             reject(
                 "batchUnavailable",
-                r.node,
+                &r.node,
                 "right input requires a bounded key reader",
             )
         })?;
         if r.binding.domain == self.left.binding.domain {
             return Err(reject(
                 "domain",
-                r.node,
+                &r.node,
                 "split acquisition requires independent execution domains",
             ));
         }
         if reader.max_key_bytes == 0 || limits.batch_size > reader.max_batch_keys {
             return Err(reject(
                 "readerLimits",
-                r.node,
+                &r.node,
                 "batch width exceeds reader capacity or key byte limit is zero",
             ));
         }
@@ -260,7 +256,7 @@ impl<'a> Lookup<'a> {
                 },
             ),
             Stage {
-                node: r.node,
+                node: "root.right",
                 location: r.binding.domain.clone(),
                 action: Action::PartitionBatch {
                     key: r.name(r.key).to_owned(),

@@ -31,15 +31,15 @@ enum Consistency {
 #[derive(Serialize)]
 pub(super) struct Issue {
     code: &'static str,
-    node: &'static str,
+    node: String,
     reason: String,
 }
 pub(super) type Admission<T> = Result<T, Issue>;
 
-pub(super) fn reject(code: &'static str, node: &'static str, reason: impl Into<String>) -> Issue {
+pub(super) fn reject(code: &'static str, node: &str, reason: impl Into<String>) -> Issue {
     Issue {
         code,
-        node,
+        node: node.to_owned(),
         reason: reason.into(),
     }
 }
@@ -89,6 +89,8 @@ pub(super) enum Parameter {
 #[serde(rename_all = "camelCase")]
 pub(super) struct AggregateContract {
     pub max_input_rows: usize,
+    pub bounded_inputs: Vec<String>,
+    pub correlation: Option<&'static str>,
     pub accumulator: &'static str,
     pub result: &'static str,
 }
@@ -228,8 +230,8 @@ impl QueryPlan {
                 ));
                 return Ok(Strategy::Memory);
             }
-            if let Some(group) = aggregate::Group::resolve(self, &bindings)? {
-                stages.push(group.input.binding.adapter.aggregate(&group)?);
+            if let Some(plan) = aggregate::Plan::resolve(self, &bindings)? {
+                stages.push(plan.compile(self)?);
                 return Ok(Strategy::Statement);
             }
             let access = Lookup::resolve(self, &bindings)?;
@@ -299,7 +301,7 @@ impl QueryPlan {
             }
         }
         let mut report = json!({
-            "planner":"catalog-placement-v3","query":self.target,"source":self.source,
+            "planner":"catalog-placement-v4","query":self.target,"source":self.source,
             "logical":self.revision,"policy":deployment.policy,"consistency":deployment.consistency,
             "methods":methods,"bindings":bindings,"requirements":requirements,"location":location,
             "decision":decision,"stages":stages,"rejected":rejected

@@ -1,90 +1,11 @@
-//! Compile a complete group operation in one statement. The source probe
-//! bounds accumulation. First-occurrence order, failure order and HAVING are
-//! visible to the caller, so each gets a distinct step in the SQL.
-use super::*;
-use crate::plan::query::{aggregate::Group, placement::AggregateContract, wire::Measure};
-
-#[derive(Clone, Copy)]
-enum Phase {
-    Scan,
-    Group,
-    Result,
-}
-
-struct Render<'a> {
-    plan: &'a Group<'a>,
-    source: Relation<'a>,
-    dialect: Dialect,
-    slots: Slots,
-}
-
-impl Render<'_> {
-    fn expression(&mut self, e: &Expr<Path>, phase: Phase) -> String {
-        let (sql, kind) = match e {
-            Expr::Entity(p) => {
-                let i = p[0];
-                match phase {
-                    Phase::Scan => (self.source.column(i), &self.plan.input.shape.0[i].1),
-                    Phase::Group => {
-                        let slot = self.plan.projected.as_ref().map_or(i, |p| p[i]);
-                        (format!("c{slot}"), &self.plan.input.shape.0[slot].1)
-                    }
-                    Phase::Result => (format!("m{i}"), &self.plan.result.0[i].1),
-                }
-            }
-            Expr::Command(p) => {
-                let (name, k) = &self.plan.params.0[p[0]];
-                let marker = self.slots.bind(Parameter::Argument(name.clone()));
-                let value = match self.dialect {
-                    Dialect::Sqlite => marker,
-                    Dialect::Postgres => {
-                        let ty = match k {
-                            Kind::Integer => "bigint",
-                            Kind::Flag => "boolean",
-                            _ => "text",
-                        };
-                        format!("CAST({marker} AS {ty})")
-                    }
-                };
-                (value, k)
-            }
-            // SQLite resolves TRUE and FALSE as column names when present.
-            Expr::Lit(Value::Flag(v)) => {
-                return match self.dialect {
-                    Dialect::Sqlite => u8::from(*v).to_string(),
-                    Dialect::Postgres => v.to_string(),
-                };
-            }
-            Expr::Eq(a, b) | Expr::Le(a, b) | Expr::Both(a, b) => {
-                let op = match e {
-                    Expr::Eq(..) => "=",
-                    Expr::Le(..) => "<=",
-                    _ => "AND",
-                };
-                return format!(
-                    "({} {op} {})",
-                    self.expression(a, phase),
-                    self.expression(b, phase)
-                );
-            }
-            _ => unreachable!("admitted aggregate expressions"),
-        };
-        if matches!(kind, Kind::Text | Kind::Enum(_)) {
-            self.dialect.binary(sql)
-        } else {
-            sql
-        }
-    }
-}
-
-// Keep reduction separate from narrowing. A NULL here is an internal
-// marker for a failed measure. Admitted source cells cannot contain NULL.
-#[derive(Default)]
-struct Reductions {
-    raw: Vec<String>,
-    values: Vec<String>,
-    errors: Vec<String>,
-}
+//! Reduce each invocation independently. A left join from the argument
+//! relation supplies exactly one empty global group per missing context.
+//! Exclude that placeholder from every measure, including COUNT(*).
+use super::{
+    compose::{Builder, Env, Rows},
+    *,
+};
+use crate::plan::query::wire::Measure;
 
 impl Dialect {
     fn total(
@@ -138,49 +59,71 @@ impl Dialect {
             }
         }
     }
+}
 
-    fn reduce(self, r: &mut Render<'_>, keys: &[String]) -> Admission<Reductions> {
+// A NULL after narrowing marks a failed measure. Check it before HAVING
+// or any enclosing projection can hide the failure.
+#[derive(Default)]
+struct Reductions {
+    raw: Vec<String>,
+    values: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl Builder<'_> {
+    pub(super) fn group(
+        &mut self,
+        rows: &Rows,
+        args: &Rows,
+        keys: &Columns<Expr<Path>>,
+        measures: &Columns<Measure<Path>>,
+    ) -> Admission<Rows> {
         use Measure::*;
+        let dialect = self.dialect;
+        let env = Env::new(dialect, rows, args);
+        let keys = keys
+            .iter()
+            .map(|(_, e)| env.expr(e))
+            .collect::<Admission<Vec<_>>>()?;
         let mut out = Reductions::default();
-        out.raw.push("MIN(pos) AS seq".into());
-        out.values.push("seq".into());
-        for (i, (name, m)) in r.plan.measures.iter().enumerate() {
+        let mut shape = vec![];
+        out.raw.push("a.ctx".into());
+        out.raw.push("COALESCE(MIN(x.pos),0) AS pos".into());
+        out.values.push("ctx".into());
+        out.values.push("pos".into());
+        for (i, (name, m)) in measures.iter().enumerate() {
             let mut measure = m;
-            let mut conditions = vec![];
+            let mut conditions = vec!["x.pos IS NOT NULL".to_string()];
             while let Filter(pred, inner) = measure {
-                conditions.push(r.expression(pred, Phase::Group));
+                conditions.push(env.expr(pred)?.0);
                 measure = inner;
             }
-            let filter = if conditions.is_empty() {
-                String::new()
-            } else {
-                format!(" FILTER (WHERE {})", conditions.join(" AND "))
-            };
-            let mut expr = |e| r.expression(e, Phase::Group);
+            let filter = format!(" FILTER (WHERE {})", conditions.join(" AND "));
+            let expr = |e| env.expr(e).map(|v| v.0);
             let sql = match measure {
-                Key(p) => keys[p[0]].clone(),
+                Key(p) => keys[p[0]].0.clone(),
                 Count => format!("COUNT(*){filter}"),
-                CountDistinct(e) => format!("COUNT(DISTINCT {}){filter}", expr(e)),
+                CountDistinct(e) => format!("COUNT(DISTINCT {}){filter}", expr(e)?),
                 Min(e) | Max(e) => {
                     let op = if matches!(measure, Min(_)) {
                         "MIN"
                     } else {
                         "MAX"
                     };
-                    format!("{op}({}){filter}", expr(e))
+                    format!("{op}({}){filter}", expr(e)?)
                 }
                 Any(e) | All(e) => {
                     let any = matches!(measure, Any(_));
-                    let op = match (self, any) {
-                        (Self::Postgres, true) => "BOOL_OR",
-                        (Self::Postgres, false) => "BOOL_AND",
-                        (Self::Sqlite, true) => "MAX",
-                        (Self::Sqlite, false) => "MIN",
+                    let op = match (dialect, any) {
+                        (Dialect::Postgres, true) => "BOOL_OR",
+                        (Dialect::Postgres, false) => "BOOL_AND",
+                        (Dialect::Sqlite, true) => "MAX",
+                        (Dialect::Sqlite, false) => "MIN",
                     };
                     let empty = if any { "FALSE" } else { "TRUE" };
-                    format!("COALESCE({op}({}){filter},{empty})", expr(e))
+                    format!("COALESCE({op}({}){filter},{empty})", expr(e)?)
                 }
-                Sum(e) | AvgFloor(e) => self.total(i, &expr(e), &filter, measure, &mut out.raw),
+                Sum(e) | AvgFloor(e) => dialect.total(i, &expr(e)?, &filter, measure, &mut out.raw),
                 Filter(..) => unreachable!("peeled filters"),
             };
             let value = if matches!(measure, Sum(_) | AvgFloor(_)) {
@@ -190,134 +133,48 @@ impl Dialect {
                 format!("v{i}")
             };
             out.values.push(format!("{value} AS m{i}"));
+            let kind = match measure {
+                Key(p) => keys[p[0]].1.clone(),
+                Any(_) | All(_) => Kind::Flag,
+                _ => Kind::Integer,
+            };
+            shape.push((name.clone(), kind));
             let failure = match measure {
                 Min(_) | Max(_) | AvgFloor(_) => "empty",
                 Sum(_) => "overflow",
                 _ => continue,
             };
-            let detail = self.object(vec![format!("'{failure}', {}", self.label(name)?)])?;
-            let error = self.object(vec![format!("'error', {detail}")])?;
+            let detail = dialect.object(vec![format!("'{failure}', {}", dialect.label(name)?)])?;
+            let error = dialect.object(vec![format!("'error', {detail}")])?;
             out.errors.push(format!("WHEN m{i} IS NULL THEN {error}"));
         }
-        Ok(out)
-    }
 
-    pub(in crate::plan::query) fn aggregate(
-        self,
-        table: &Table,
-        plan: &Group<'_>,
-    ) -> Admission<Stage> {
-        // Include the overflow probe itself in the bound for SQLite limbs.
-        const _: () = assert!(QueryPlan::WORK_LIMIT < 1 << 30);
-        let limit = table.max_aggregate_rows.unwrap_or(QueryPlan::WORK_LIMIT);
-        if !(1..=QueryPlan::WORK_LIMIT).contains(&limit) {
-            return Err(reject(
-                "aggregateLimit",
-                plan.input.node,
-                "aggregate limit must be positive and within the runtime work limit",
+        let join = if keys.is_empty() { "LEFT JOIN" } else { "JOIN" };
+        let by = keys
+            .iter()
+            .map(|(sql, _)| format!(", {sql}"))
+            .collect::<String>();
+        let raw = self.cte(format!(
+            "SELECT {} FROM {} a {join} {} x ON a.ctx=x.ctx GROUP BY a.ctx{by}",
+            out.raw.join(", "),
+            args.name,
+            rows.name
+        ));
+        let measured = self.cte(format!("SELECT {} FROM {raw}", out.values.join(", ")));
+        if !out.errors.is_empty() {
+            self.errors.push(format!(
+                "SELECT ctx,pos,err FROM (SELECT ctx,pos,CASE {} END AS err \
+                FROM {measured}) e WHERE err IS NOT NULL",
+                out.errors.join(" ")
             ));
         }
-        let mut r = Render {
-            plan,
-            source: Relation {
-                source: &plan.input,
-                table,
-                alias: "s",
-            },
-            slots: Slots::default(),
-            dialect: self,
-        };
-        let scope = self.equality(
-            r.source.column(plan.input.partition),
-            r.slots.bind(Parameter::Partition),
-        );
-        let predicate = r.expression(plan.predicate, Phase::Scan);
-        let mut columns = vec![format!("{} AS pos", r.source.ordinal())];
-        for &i in &plan.fields {
-            columns.push(format!("{} AS c{i}", r.source.column(i)))
-        }
-        let source = format!(
-            "SELECT {} FROM {} WHERE {scope} AND {predicate} LIMIT {}",
-            columns.join(", "),
-            r.source.table_name(),
-            limit + 1
-        );
-        let keys = plan
-            .keys
-            .iter()
-            .map(|(_, e)| r.expression(e, Phase::Group))
-            .collect::<Vec<_>>();
-        let group = if keys.is_empty() {
-            String::new()
-        } else {
-            format!(" GROUP BY {}", keys.join(", "))
-        };
-        let reductions = self.reduce(&mut r, &keys)?;
-        let having = plan
-            .having
-            .map(|e| r.expression(e, Phase::Result))
-            .unwrap_or_else(|| "TRUE".into());
-        let fields = plan
-            .result
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, (name, k))| {
-                Ok(format!(
-                    "{}, {}",
-                    self.label(name)?,
-                    self.json_value(format!("m{i}"), k)
-                ))
-            })
-            .collect::<Admission<Vec<_>>>()?;
-        let row = self.object(fields)?;
-        let (accumulator, rows) = match self {
-            Self::Postgres => (
-                "numeric",
-                format!(
-                    "SELECT jsonb_build_object('rows', COALESCE(jsonb_agg({row} ORDER BY seq),'[]'::jsonb)) FROM measured WHERE {having}"
-                ),
-            ),
-            Self::Sqlite => (
-                "signedLimbs32",
-                format!(
-                    "SELECT json_object('rows',json_group_array(json(item))) FROM (SELECT {row} AS item FROM measured WHERE {having} ORDER BY seq)"
-                ),
-            ),
-        };
-        let result = if reductions.errors.is_empty() {
-            format!("({rows})")
-        } else {
-            format!(
-                "COALESCE((SELECT err FROM (SELECT seq, CASE {} END AS err FROM measured) AS checked WHERE err IS NOT NULL ORDER BY seq LIMIT 1), ({rows}))",
-                reductions.errors.join(" ")
-            )
-        };
-        let exhausted = self.object(vec![format!(
-            "'error', {}",
-            self.object(vec![format!("'workLimit', {limit}")])?
-        )])?;
-        let statement = format!(
-            "WITH scoped AS MATERIALIZED ({source}), \
-            reduced AS (SELECT {} FROM scoped{group}), \
-            measured AS MATERIALIZED (SELECT {} FROM reduced) \
-            SELECT CASE WHEN (SELECT COUNT(*) FROM scoped) > {limit} THEN {exhausted} \
-            ELSE {result} END",
-            reductions.raw.join(", "),
-            reductions.values.join(", ")
-        );
-        Ok(Stage {
-            node: "root",
-            location: plan.input.binding.domain.clone(),
-            action: Action::Statement {
-                statement,
-                parameters: r.slots.0,
-                aggregate: Some(AggregateContract {
-                    max_input_rows: limit,
-                    accumulator,
-                    result: "queryResult",
-                }),
-            },
+        let cols = (0..shape.len())
+            .map(|i| format!(", m{i} AS c{i}"))
+            .collect::<String>();
+        let name = self.cte(format!("SELECT ctx,pos{cols} FROM {measured}"));
+        Ok(Rows {
+            name,
+            shape: Shape(shape),
         })
     }
 }

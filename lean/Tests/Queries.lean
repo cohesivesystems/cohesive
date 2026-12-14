@@ -67,6 +67,70 @@ private def filtered := relation sources fun p : DemandFilter => {
   }
 }
 
+-- Join first, then combine every occurrence of the original quantity.
+private def rawLines := relation sources fun p : DemandFilter => {
+  from r in Reservation where r.orderId == p.orderId && r.released == false
+  leftJoin i in InventoryItem on r.sku == i.sku
+  select { sku := r.sku, quantity := r.quantity }
+  optional stock { available := i.available }
+}
+
+private def rawTotals := relation sources fun p : DemandFilter => {
+  from line of rawLines
+  groupBy { sku := line.sku } into g
+  aggregate { sku := g.sku, n := count(), units := sum(line.quantity), mean := avgFloor(line.quantity) }
+}
+
+example : rawTotals.eval withItems "west" ("A", 0, ()) =
+    .ok [("X", 4, 10, 2, ()), ("Y", 1, 1, 1, ())] := rfl
+
+-- Two inventory matches multiply the contributions of X. An unmatched Y
+-- still contributes exactly one occurrence to the downstream aggregate.
+private def joinedTotals := relation sources fun p : DemandFilter => {
+  from r of demandWithStock
+  groupBy { sku := r.sku } into g
+  aggregate { sku := g.sku, copies := count(), repeated := sum(r.units), mean := avgFloor(r.units) }
+}
+
+private def joinedMax : sources.Snapshot :=
+  ⟨((quantities [Int64.maxValue.toInt]).rows.1, withItems.rows.2)⟩
+
+example : joinedTotals.eval withItems "west" ("A", 0, ()) =
+    .ok [("X", 2, 10, 5, ()), ("Y", 1, 1, 1, ())] := rfl
+example : joinedTotals.eval joinedMax "west" ("A", 0, ()) =
+    .error (.overflow "repeated") := rfl
+
+-- Each reservation owns its own scalar result, even for duplicate SKU keys.
+private def repeatedTotals := relation sources fun p : DemandFilter => {
+  from r in Reservation where r.orderId == p.orderId
+  with own := scalar skuTotals { orderId := r.orderId, sku := r.sku }
+  select { units := r.own.units, n := r.own.reservations }
+}
+
+private def byParent := relation sources fun p : DemandFilter => {
+  from r of repeatedTotals
+  aggregate { combined := sum(r.units), n := count(), largest := max(r.n) }
+}
+
+example : byParent.eval withItems "west" ("A", 0, ()) = .ok [(16, 4, 2, ())] := rfl
+
+-- Compare errors across parents, including an empty scalar before a later overflow.
+private def perOrder := relation sources fun p : DemandFilter => {
+  from o in Order
+  with line := scalar activeDemand { orderId := o.id, minimum := p.minimum }
+  select { units := o.line.units }
+}
+
+private def failureOrder (first second : String) : sources.Snapshot :=
+  ⟨((quantities [Int64.maxValue.toInt, 1]).rows.1, [], [
+    (first, "west", OrderStatus.member "draft", ()),
+    (second, "west", OrderStatus.member "draft", ())], ())⟩
+
+example : perOrder.eval (failureOrder "C" "A") "west" ("A", 0, ()) =
+    .error (.cardinality "line" 0) := rfl
+example : perOrder.eval (failureOrder "A" "C") "west" ("A", 0, ()) =
+    .error (.overflow "units") := rfl
+
 -- B comes first. Filtering on the final total must never conceal an error.
 private def unorderedRows : sources.Snapshot :=
   ⟨([("r", "west", "A", "B", 1, false, ()),
@@ -100,7 +164,13 @@ def main : IO Unit := do
   suite "filtered" filtered cases
   suite "mean" averageOnly cases
   suite "unindexed" unindexed [("west", fixture, "A", 0, ())]
-  suite "correlated" correlatedDemand (matrix ++ edge)
+  suite "correlated" correlatedDemand cases
+  suite "rawTotals" rawTotals cases
+  suite "joinedTotals" joinedTotals (cases.concat ("west", joinedMax, "A", 0, ()))
+  suite "byParent" byParent cases
+  suite "repeated" repeatedTotals cases
+  suite "perOrder" perOrder [("west", failureOrder "A" "C", "A", 0, ()),
+    ("west", failureOrder "C" "A", "A", 0, ())]
   suite "fulfillment/order-coverage" orderCoverage matrix
   suite "joined" demandWithStock matrix
   suite "global" skuTotals [("west", fixture, "A", "X", ()), ("east", fixture, "C", "X", ())]

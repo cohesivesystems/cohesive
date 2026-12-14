@@ -86,8 +86,8 @@ producer. Source locations refer to the export declaration.
 
 See [Inspect query placement](PLACEMENT.md) to compare the same artifact
 under memory, PostgreSQL and bounded mixed policies before reading any rows.
-[Aggregate pushdown](AGGREGATES.md) walks through a grouped fulfillment query
-on PostgreSQL and SQLite, including the exact arithmetic and failure contracts.
+[Aggregate pushdown](AGGREGATES.md) walks through fulfillment on PostgreSQL and
+SQLite, including grouped joins, correlated children and failure ordering.
 
 ## Linked applications
 
