@@ -1,0 +1,48 @@
+<Project>
+  <!-- Pack exclusively from generated copies. A text writer preserves shell backslashes
+       and C# semicolons that MSBuild item lists would interpret as paths or separators. -->
+  <UsingTask TaskName="PrepareCohesiveGuides" TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Guides ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+      <OutputDir Required="true" />
+      <Revision Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Linq" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        const string blob = "https://github.com/cohesivesystems/cohesive/blob/";
+        var root = blob + Revision + "/";
+        foreach (var guide in Guides)
+        {
+            // Every importing package lives at src/<package>. Leave links between
+            // local guides relative, including those in nested directories.
+            var relative = guide.ItemSpec.Replace('\\', '/');
+            var up = string.Concat(Enumerable.Repeat("../", relative.Split('/').Length - 1));
+            var text = File.ReadAllText(guide.GetMetadata("FullPath"))
+                .Replace("](" + up + "../../", "](" + root)
+                .Replace("](" + up + "../", "](" + root + "src/")
+                .Replace(blob + "main/", root);
+            var output = Path.Combine(OutputDir, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(output));
+            File.WriteAllText(output, text);
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="PreparePackageGuides" BeforeTargets="_GetPackageFiles"
+          DependsOnTargets="InitializeSourceControlInformation">
+    <PropertyGroup>
+      <_DocsRevision>$(RepositoryCommit)</_DocsRevision>
+      <_DocsRevision Condition="'$(_DocsRevision)' == ''">$(SourceRevisionId)</_DocsRevision>
+      <_DocsRevision Condition="'$(_DocsRevision)' == ''">main</_DocsRevision>
+    </PropertyGroup>
+    <PrepareCohesiveGuides Guides="@(PackageGuide)" Revision="$(_DocsRevision)"
+                           OutputDir="$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(IntermediateOutputPath)', 'package'))" />
+    <ItemGroup>
+      <None Remove="$(MSBuildProjectDirectory)/README.md" />
+      <None Include="$(IntermediateOutputPath)package/%(PackageGuide.Identity)" Pack="true" PackagePath="%(PackageGuide.Identity)" />
+    </ItemGroup>
+  </Target>
+</Project>

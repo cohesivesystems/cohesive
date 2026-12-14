@@ -26,6 +26,31 @@ dotnet add package Cohesive.Analyzers
 `Cohesive.Analyzers` supplies the expression-first C# source generator. Add it as an analyzer reference when using
 project references.
 
+## Try a checkpoint locally
+
+In a .NET 10 console project with `Cohesive.Processes` installed, replace `Program.cs` with
+the following code and run `dotnet run`. It prints `True` when the checkpoint and return
+form a valid process. This checks the definition locally. Persisting and resuming a
+checkpoint requires a runtime host.
+
+```csharp
+using System;
+using Cohesive.Execution;
+using Cohesive.Model.Serialization;
+using Cohesive.Processes.Authoring;
+using Cohesive.Processes.IR;
+
+var metadata = new ProcessAuthoringMetadata(
+    new("orders/checkpoint"), new("1"), new("save"), ProcessRecoveryPolicy.ContinueAttempt,
+    new(new("example", "1"), new("Program.cs"), DocumentOrigin.User));
+var workflow = ProcessAuthoring.Create<string, string>(metadata, process =>
+{
+    process.DurableCut(new("save"), process.Edge(new("save"), "next", new("finish")));
+    process.Return(new("finish"), process.Input.Value);
+});
+Console.WriteLine(workflow.IsValid);
+```
+
 ## One process per instance
 
 Tag a partial `ProcessModel<TInput, TResult>` subtype with `[Process(id: "orders/fulfill", revision: "1")]`

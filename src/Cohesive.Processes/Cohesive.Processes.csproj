@@ -1,5 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <ItemGroup>
+    <PackageGuide Include="README.md;INTERNALS.md;Machines/README.md" />
+  </ItemGroup>
+  <Import Project="../../eng/PackageReadme.targets" />
+
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
