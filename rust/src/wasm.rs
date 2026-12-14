@@ -1,5 +1,14 @@
 //! Synchronous ABI v1. One instance owns one prepared plan and a reusable mailbox.
-//! The caller copies bytes before the next call. No caller-supplied pointer is dereferenced.
+//! Calls are synchronous and must not overlap on one instance.
+//!
+//! 1. Call `input(len)`, refresh the memory view and copy exactly `len` bytes.
+//! 2. Call one operation. Its signed return value gives the response length
+//!    in bytes. Positive means JSON, negative means a UTF-8 diagnostic.
+//! 3. Read `output()` from a fresh memory view and copy the absolute length
+//!    before reusing the mailbox. Both allocation and execution may grow memory.
+//!
+//! A returned diagnostic permits another request. After a trap, discard the
+//! instance because execution may have stopped with a live mutable borrow.
 use crate::{
     Plan,
     plan::{Failure, Object},
@@ -11,6 +20,7 @@ thread_local! {
     static BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Resize the mailbox and return its writable address. The guest retains ownership.
 #[unsafe(no_mangle)]
 pub extern "C" fn input(len: usize) -> *mut u8 {
     BYTES.with_borrow_mut(|b| {
@@ -19,6 +29,7 @@ pub extern "C" fn input(len: usize) -> *mut u8 {
     })
 }
 
+/// Borrow the last response. Its length comes from the preceding operation.
 #[unsafe(no_mangle)]
 pub extern "C" fn output() -> *const u8 {
     BYTES.with_borrow(|b| b.as_ptr())
@@ -38,6 +49,8 @@ fn exchange(f: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>) -> i32 {
     })
 }
 
+/// Admit the original artifact bytes and return the revision as a JSON string.
+/// A failed load leaves the last admitted plan available.
 #[unsafe(no_mangle)]
 pub extern "C" fn load_v1() -> i32 {
     exchange(|bytes| {
@@ -48,6 +61,9 @@ pub extern "C" fn load_v1() -> i32 {
     })
 }
 
+/// Evaluate a JSON pair `[snapshot, command]` without storing the resulting row.
+/// Domain rejections and structured input issues are JSON results. Malformed
+/// snapshots, unsafe states and evaluation failures use the diagnostic channel.
 #[unsafe(no_mangle)]
 pub extern "C" fn preview_v1() -> i32 {
     exchange(|bytes| {
@@ -68,6 +84,9 @@ pub extern "C" fn preview_v1() -> i32 {
     })
 }
 
+/// Decode a command without a snapshot. Return the normalized command under
+/// `value` or the input issues under `errors`. Business guards run only in preview
+/// or native execution.
 #[unsafe(no_mangle)]
 pub extern "C" fn validate_v1() -> i32 {
     exchange(|bytes| {

@@ -157,6 +157,8 @@ enum Event<'a> {
     Record(BTreeMap<&'a str, Value>),
 }
 
+/// A completed domain decision. On rejection, `after` is the input row and
+/// emissions are empty. Only an applied decision may replace repository state.
 pub(crate) struct Decision<'a> {
     pub applied: bool,
     pub after: Row,
@@ -176,6 +178,8 @@ impl Plan {
                 });
             }
         }
+        // Mirror Lean's Body.run. Writes accumulate in program order, but every
+        // expression (including an emission after a write) reads the original x.
         let mut after = x.clone();
         let mut emissions = vec![];
         let mut body = &self.body;

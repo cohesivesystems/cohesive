@@ -18,6 +18,8 @@ fn run(command: &mut Command) -> Result<String, String> {
     Ok(stdout)
 }
 
+/// Entry module and the Lean search path resolved once at startup. A change
+/// to imported modules requires restarting the watcher to rebuild dependencies.
 struct Compiler {
     entry: String,
     lean_path: String,
@@ -44,6 +46,8 @@ impl Compiler {
             lean_path: lean_path.trim_end().into(),
         })
     }
+    /// Keep the exact packaged bytes paired with the plan admitted from them.
+    /// Callers can publish to disk or memory only after both compilation stages succeed.
     fn compile(&self) -> Result<(String, Plan), String> {
         let started = Instant::now();
         let output = run(Command::new("lean")
@@ -71,6 +75,8 @@ fn watch(compiler: Compiler, host: Host, mut previous: Vec<u8>) {
             }
             previous = current;
             let started = Instant::now();
+            // An edit during verification supersedes the result. Leave the old
+            // revision live and let the next poll compile the newest source.
             let result = compiler.compile().and_then(|(_, plan)| {
                 if fs::read(&compiler.entry).as_ref().ok() != Some(&previous) {
                     return Err("source changed during compilation".into());

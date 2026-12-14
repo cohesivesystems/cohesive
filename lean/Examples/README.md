@@ -8,7 +8,7 @@ project directory, put the SDK binaries and Z3 on PATH, then run one example.
 | [Fleet](Fleet.lean) | `cohesive dev` | Guards, ordered emissions and compatible live reload |
 | [Orders](Orders.lean) | `cohesive dev Examples/Orders.lean` | Order submission and enum wire tokens |
 | [Fulfillment](Fulfillment.lean) | `cohesive dev Examples/Fulfillment.lean` | Typed release commands, events, outcomes and partitioned references |
-| [Inventory](Inventory.lean) | `cohesive dev Examples/Inventory.lean` | Reserve, release, stock bounds and compensation on the same row |
+| [Inventory](Inventory.lean) | `cohesive dev Examples/Inventory.lean` | Projected reads, reserve, release, stock bounds and compensation on the same row |
 | [Stock](Stock.lean) | `cohesive dev Examples/Stock.lean` | Named refinements, validation and invariant preservation |
 
 For a source checkout, first run `bash rust/package.sh` at the repository root,
@@ -17,7 +17,7 @@ For an extracted SDK, run `export PATH="$PWD/bin:$PATH"` from its root.
 
 ```sh
 cohesive verify Examples/Stock.lean
-cohesive build Examples/Stock.lean stock.cohesive
+cohesive build --browser Examples/Stock.lean stock.cohesive
 cohesive types stock.cohesive
 cohesive-runtime run stock.cohesive
 ```

@@ -1,5 +1,14 @@
 import Cohesive.Portable.Arithmetic
 
+/-!
+# Lowering to the portable wire format
+
+Resolve typed paths to names and register each enum once. Keep field, guard and event
+order, but sort catalogs by stable ID. The receiver resolves names to slots in its own
+layout. A construct without a portable interpretation must fail here or during target
+admission. This pass performs no solver calls and produces no verification marker.
+-/
+
 namespace Cohesive.Portable
 open Lean (Json toJson)
 
@@ -207,6 +216,8 @@ private def domain (root : Entity s) (refs : List (Reference root)) : Lower Json
   return Json.mkObj [("entities", toJson (entities.toList.map Prod.snd)),
     ("references", toJson (links.toList.map Prod.snd))]
 
+-- Store output names separately from source paths so a projection can rename a field.
+-- Rust recovers the scalar type from the exact root revision when binding each slot.
 private def columns : {t : Shape} → Projection (Path s) t → Lower (List (String × String))
   | .nil, .nil => pure []
   | .field name _ _, .cons p ps => do return (name, ← field p) :: (← columns ps)
@@ -251,7 +262,9 @@ private def application (app : Application s c e o) : Lower Json := do
   if s.fields.isEmpty && c.fields.isEmpty then return model
   return model.setObjVal! "refinements" (← lowerRefinements s c)
 
-/-- Derive the portable model without publication evidence. -/
+/-- Derive a model for inspection before verification. Return a diagnostic for
+unsupported terms or conflicting definitions. The selected version describes the
+required transition encoding. A point read adds an optional section to that encoding. -/
 def lower (app : Application s c e o) : Except String Json := do
   let (model, catalog) ← (application app).run {}
   let version := if (Arithmetic.safety app.action).isSome then 7

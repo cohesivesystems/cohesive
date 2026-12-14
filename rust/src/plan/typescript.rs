@@ -74,8 +74,18 @@ fn check_events(body: &Body<usize>) -> Check<()> {
     }
 }
 
-/// Project a checked revision into a client contract. Domain names are always quoted data.
 impl Plan {
+    /// Generate an ES module in TypeScript for this exact revision.
+    ///
+    /// The module imports `./runtime.js` and exports the typed `app` binding.
+    /// HTTP calls need no Wasm instance. Local validation and preview use
+    /// `app.load` with the corresponding artifact and Wasm bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic when the projection cannot establish exact JavaScript
+    /// integers. This includes unbounded command fields and arithmetic event values
+    /// without range evidence. Native admission alone permits a wider domain.
     pub fn typescript(&self) -> Check<String> {
         // Emit number literals only if TypeScript tooling can read them exactly.
         let mut refined_values = String::new();

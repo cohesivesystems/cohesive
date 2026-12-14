@@ -20,6 +20,8 @@ pub(super) struct Get {
     path: String,
 }
 
+/// Output field names and types in projection order. Each native slot indexes
+/// the source row at the matching output position, including renamed fields.
 pub(crate) struct Prepared {
     #[cfg(feature = "host")]
     pub(crate) partition: String,
@@ -30,6 +32,8 @@ pub(crate) struct Prepared {
 }
 
 impl Get {
+    /// Link the query to the exact root. A referenced entity in the same
+    /// catalog cannot supply rows for this endpoint.
     pub(super) fn prepare(
         self,
         root: &str,
@@ -74,6 +78,8 @@ impl Get {
 
 #[cfg(feature = "host")]
 impl Prepared {
+    /// Borrow only the selected fields. The host keeps the read guard alive
+    /// until serialization finishes, so every field comes from one snapshot.
     pub(crate) fn project<'a>(
         &'a self,
         row: &'a super::Row,

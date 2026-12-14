@@ -1,3 +1,6 @@
+//! Standalone service entry point for `cohesive-runtime run FILE`.
+//! Admit the packaged artifact before opening the listener. A fresh process
+//! starts from the artifact's seeds and never watches or recompiles Lean source.
 use cohesive_host::{Host, Plan};
 use std::{env, fs, time::Instant};
 

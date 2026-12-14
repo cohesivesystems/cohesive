@@ -46,24 +46,43 @@ scoped elab "path% " id:ident : term <= expected => withRef id do
     contract := next
   elabTermEnsuringType result expected
 
+/-- Expression grammar shared across declarations. The enclosing construct supplies the binding names. -/
 declare_syntax_cat cohesiveExpr
+/-- Named expressions in the order required by the target record. -/
 declare_syntax_cat projectionFields
+/-- Assign an expression to each output field, for example `{ sku := entity.sku }`. -/
 syntax "{" (ident ":=" cohesiveExpr),* "}" : projectionFields
+/-- Build an object expression from a projection, including a record event. -/
 syntax projectionFields : cohesiveExpr
+/-- Select a field with a qualified path such as `cmd.quantity`. -/
 syntax ident : cohesiveExpr
+/-- Resolve `.member` by semantic ID in the expected enum. -/
 syntax "." ident : cohesiveExpr
+/-- A text literal. Use `.member` when an enum case is expected. -/
 syntax str : cohesiveExpr
+/-- Nonnegative integer literal, interpreted in Lean as `Int`. -/
 syntax num : cohesiveExpr
+/-- Negative integer literal. Subtraction has its own binary form. -/
 syntax "-" num : cohesiveExpr
+/-- The Boolean constant that admits an unconditional guard. -/
 syntax &"true" : cohesiveExpr
+/-- The Boolean constant that rejects an unconditional guard. -/
 syntax &"false" : cohesiveExpr
+/-- Group an expression to override the default precedence. -/
 syntax "(" cohesiveExpr ")" : cohesiveExpr
+/-- Embed a typed expression term with `expr(...)`. Other function names are rejected. -/
 syntax ident "(" term ")" : cohesiveExpr
+/-- Add integer operands. Portable execution requires a safe intermediate result. -/
 syntax:65 cohesiveExpr:65 " + " cohesiveExpr:66 : cohesiveExpr
+/-- Subtract the right operand from the left. The result can be negative. -/
 syntax:65 cohesiveExpr:65 " - " cohesiveExpr:66 : cohesiveExpr
+/-- Short-circuit OR lowers to a choice whose true branch skips the second operand. -/
 syntax:30 cohesiveExpr:31 " || " cohesiveExpr:30 : cohesiveExpr
+/-- Compare equal-typed scalars, including cases of a single enum. -/
 syntax:50 cohesiveExpr:51 " == " cohesiveExpr:51 : cohesiveExpr
+/-- Compare integers using an inclusive upper bound. -/
 syntax:50 cohesiveExpr:51 " <= " cohesiveExpr:51 : cohesiveExpr
+/-- Short-circuit AND evaluates the second operand only if the first is true. -/
 syntax:35 cohesiveExpr:36 " && " cohesiveExpr:35 : cohesiveExpr
 
 /-- Lower the same expression grammar with the bindings available at this use site. -/
