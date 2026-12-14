@@ -914,7 +914,7 @@ var status = publish.Definition.Inspect(ObservationValue.FromObject(job));
 The flag records the obligation. Omit it only when every admitted row owes the request. The receipt is empty until completion. A transition guard such as `j.Publish && j.Rendered != "" && j.Published == ""` supplies the state conditions. A guard on the incoming receipt runs at completion. The definition retains the request and transition references, input field assignments, and guard origins. It contains no provider client, polling configuration or physical column names.
 
 - **Inspection** distinguishes no request, waiting for prerequisites, eligible to try, and locally recorded. A ready row may already have a result at the provider. Inspecting a snapshot never authorizes a commit.
-- **Scope** is existing entities, stable keyed requests with one result, direct field projections, Boolean flags and empty or nonempty text guards. Write dispatch requirements as independent AND terms. Only state conditions determine eligibility. Direct comparisons between state and receipt fields (equality, inequality and ordering) run when the receipt arrives, along with the full transition. Mixed ORs, conditional expressions combining both sources, unknown roots, unsupported state predicates and machine-bound transitions fail during setup.
+- **Scope** is existing entities, stable keyed requests with one result, direct field projections, Boolean flags and empty or nonempty text guards. Write dispatch requirements as independent AND terms. Only state conditions determine eligibility. Direct comparisons between state and receipt fields (equality, inequality and ordering) run when the receipt arrives, along with the full transition. Except for the same-receipt guard below, mixed ORs, conditional expressions combining both sources, unknown roots, unsupported state predicates and machine-bound transitions fail during setup.
 - **Recovery** requires latched intent and stable request inputs once eligible. Retain the key and provider disposition across worker replacement. For revocable work, retain attempted identities separately and reconcile with the bound provider's `LookupAsync` even after eligibility changes. A lookup miss never triggers a POST in that method. The application must resolve conflicts or escalate unknown outcomes. The polling worker alone does not support revocation.
 
 For example, a publication must be requested, have a rendered source and lack a URL. A provider receipt must identify the same source.
@@ -925,6 +925,16 @@ For example, a publication must be requested, have a rendered source and lack a 
 ```
 
 The first three terms determine whether to send. The last compares the response with the current state on completion. A rejected response cannot record the URL. A mixed comparison alone does not require that the source exists. Declare that prerequisite explicitly.
+
+For idempotent completion, allow the same reference to be recorded again.
+
+```csharp
+.Requires((job, receipt) => job.Publish && job.Rendered != "" &&
+    receipt.Reference != "" &&
+    (job.Published == "" || job.Published == receipt.Reference), (_, _) => false)
+```
+
+With `receipt: job => job.Published` and `reference: receipt => receipt.Reference`, the worker still requires an empty `Published` field before dispatch. The transition accepts an identical replay and rejects a different reference. Either equality and the OR can be written in either order. An OR involving another field, a computed expression or inequality fails at registration. General transition analysis has no declared receipt pair and still rejects this mixed OR.
 
 If the provider returns only a URL, use the original immutable request to construct the declared receipt. Preserve any source returned by the provider so a mismatch reaches the guard.
 
