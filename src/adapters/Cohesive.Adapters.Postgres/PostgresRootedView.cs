@@ -321,9 +321,31 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         {
             await ReplayRound(generation, WriteMode.Replay, ct);
             if (await TryPublish(generation, drain: round == maxReplayRounds - 1, ct))
+            {
+                if (GroupDependenciesByRoot)
+                    await RefreshDependencyStatistics(ct);
                 return count;
+            }
         }
         throw new InvalidOperationException("Final cutover did not publish.");
+    }
+
+    // A replacement changes the scope UUID for every root. Statistics for the
+    // retired scope can make a sparse lookup scan the whole new generation.
+    // Publication has committed and released the write gate. This maintenance
+    // must not turn a successful cutover into a request to retry the rebuild.
+    async Task RefreshDependencyStatistics(CancellationToken ct)
+    {
+        try
+        {
+            await using var analyze = Command($"analyze (skip_locked) {store}.cohesive_root_dependencies");
+            await analyze.ExecuteNonQueryAsync(ct);
+        }
+        catch (Exception error) when (error is NpgsqlException or OperationCanceledException or InvalidOperationException)
+        {
+            System.Diagnostics.Trace.TraceWarning(
+                "Published rooted view {0}, but dependency statistics refresh failed: {1}", view, error.Message);
+        }
     }
 
     async Task<(Guid Id, string Cursor)> BeginBuild(CancellationToken ct)
@@ -719,6 +741,14 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         // only this page against one snapshot, so retained keys require no delete or insert.
         // Drive the grouped upsert from every present root. Losing the final
         // lookup clears its old array. Missing roots already cascaded above.
+        // ON CONFLICT locks the tuple before its WHERE check, even for an
+        // identical array. Probe the unique (scope, root) row first for changes
+        // and replay. A fresh scan normally has no existing rows to compare.
+        var changed = GroupDependenciesByRoot && mode != WriteMode.Scan ? $"""
+            where (select prior.keys from {store}.cohesive_root_dependencies prior
+                   where prior.scope=$1 and prior.root=r.id)
+                is distinct from coalesce(p.keys, array[]::text[])
+            """ : "";
         Add(GroupDependenciesByRoot ? $"""
             with packed as (
                 select root collate "C" as root,
@@ -729,6 +759,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             insert into {store}.cohesive_root_dependencies as stored(scope,root,keys)
             select $1, r.id, coalesce(p.keys, array[]::text[])
             from unnest($5::text[]) r(id) left join packed p on p.root=r.id
+            {changed}
             on conflict(scope,root) do update set keys=excluded.keys
             where stored.keys is distinct from excluded.keys
             """ : $"""
