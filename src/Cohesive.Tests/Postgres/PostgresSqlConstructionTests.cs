@@ -87,6 +87,19 @@ public sealed class PostgresSqlConstructionTests
         var actual = query.FoldResultProjections().ToCommandTemplate(PostgresSqlDialect.Instance);
         Assert.Equal(expected.Text, actual.Text);
 
+        // An explicit order immediately before the page must also collapse.
+        var ordered = new SqlSelectBuilder(source, "e")
+            .Select(id, "key").Select(name, "value").Select(id, "hidden")
+            .Where(SqlExpression.Binary(SqlBinaryOperator.GreaterThan, id, SqlExpression.RuntimeParameter("after")))
+            .OrderBy(name, SqlSortDirection.Descending, SqlNullPlacement.First)
+            .OrderBy(id).BuildQuery();
+        var projectedPage = new SqlSelectBuilder(ordered, "q")
+            .Select(SqlExpression.Column("q", "value"), "title")
+            .Select(SqlExpression.Column("q", "key"), "number")
+            .OrderBy(SqlExpression.Column("q", "value"), SqlSortDirection.Descending, SqlNullPlacement.First)
+            .OrderBy(SqlExpression.Column("q", "hidden")).OffsetLimit(3, 8).BuildQuery();
+        Assert.Equal(expected.Text, projectedPage.FoldResultProjections().ToCommandTemplate(PostgresSqlDialect.Instance).Text);
+
         var key = SqlExpression.Column("q", "hidden");
         foreach (var barrier in new[]
         {

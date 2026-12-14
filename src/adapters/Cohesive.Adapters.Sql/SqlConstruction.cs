@@ -1362,9 +1362,9 @@ public sealed partial class SqlSelectQuery
     public SqlSelectQuery FoldResultProjections()
     {
         var result = this;
-        while (result.IsProjection && result.joins.IsEmpty && result.predicates.IsEmpty
+        while (result.joins.IsEmpty && result.predicates.IsEmpty
             && result.from is SqlDerivedFromItem { Query: var input } source
-            && (result.orderings.IsEmpty ? input.IsPlainSelect : input.IsOrderedPage))
+            && result.CanComposeWith(input))
         {
             // Never drop or duplicate computed expressions, including parameter slots and presence markers.
             var columns = new Dictionary<SqlIdentifier, SqlExpression>(input.selections.Length);
@@ -1400,14 +1400,25 @@ public sealed partial class SqlSelectQuery
             }
 
             result = new(input.from, projected.MoveToImmutable(), input.joins, input.predicates,
-                [], input.orderings, distinct: false, input.limit, input.offset, forUpdate: false);
+                [], input.orderings, distinct: false, result.limit ?? input.limit, result.offset ?? input.offset, forUpdate: false);
         }
         return result;
     }
 
-    bool IsProjection => !distinct && !forUpdate && limit is null && offset is null && groupings.IsEmpty;
-    bool IsPlainSelect => IsProjection && orderings.IsEmpty;
-    bool IsOrderedPage => !distinct && !forUpdate && limit is not null && groupings.IsEmpty && !orderings.IsEmpty;
+    bool IsPlainSelect => !distinct && !forUpdate && limit is null && offset is null
+        && groupings.IsEmpty && orderings.IsEmpty;
+
+    bool CanComposeWith(SqlSelectQuery input)
+    {
+        if (orderings.IsEmpty) return IsPlainSelect && input.IsPlainSelect;
+        if (distinct || forUpdate || !groupings.IsEmpty || input.distinct || input.forUpdate || !input.groupings.IsEmpty)
+            return false;
+        // Collapse a repeated order on either side of one page. A second
+        // limit or offset can change which rows are returned.
+        return limit is not null
+            ? input.limit is null && input.offset is null
+            : offset is null && input.limit is not null;
+    }
 
     internal void RequireScalarSubquery()
     {
