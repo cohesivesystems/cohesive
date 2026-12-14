@@ -171,7 +171,7 @@ public sealed class PostgresRequest<TInput,TResult> : BackgroundService where TI
     static T Decode<T>(byte[] bytes) where T : class =>
         JsonSerializer.Deserialize<T>(bytes) ?? throw new JsonException("Unexpected null stored value.");
 
-    /// <summary>Attempt one due intent. Return false if none is due. Errors propagate. Permanent row failures are parked.</summary>
+    /// <summary>Attempt one due intent. Return false if none is due. Errors propagate. Permanent row failures trigger a fenced parking attempt.</summary>
     public Task<bool> RunOnceAsync(CancellationToken ct = default) => DispatchAsync(ct, manual: true);
 
     async Task<bool> DispatchAsync(CancellationToken ct, bool manual)
@@ -213,8 +213,7 @@ public sealed class PostgresRequest<TInput,TResult> : BackgroundService where TI
             complete.Parameters.AddWithValue(JsonSerializer.SerializeToUtf8Bytes(result));
             await complete.ExecuteNonQueryAsync(ct);
         }
-        catch (Exception error) when (!ct.IsCancellationRequested && !DeliveryLoop.Retryable(error)
-            && DeliveryLoop.RowFailure(error))
+        catch (Exception error) when (DeliveryLoop.CanIsolate(error, ct) && !DeliveryLoop.Retryable(error))
         {
             await using var park = database.CreateCommand("""
                 UPDATE public.cohesive_request_intents SET due='infinity'
@@ -222,10 +221,12 @@ public sealed class PostgresRequest<TInput,TResult> : BackgroundService where TI
                 """);
             park.Parameters.AddWithValue(key);
             park.Parameters.AddWithValue(owner);
-            var parked = await park.ExecuteNonQueryAsync(ct);
-            logger.LogError("Intent delivery in {Scope} failed with {Failure}. Parked {Count} rows.",
-                scope, error.GetType().Name, parked);
+            var parked = await DeliveryLoop.TryParkAsync(park, logger, scope, error, ct);
+            if (parked.HasValue)
+                logger.LogError("Intent delivery in {Scope} failed with {Failure}. Parked {Count} rows.",
+                    scope, DeliveryLoop.FailureCode(error), parked.Value);
             if (manual) throw;
+            return parked.HasValue;
         }
         return true;
     }

@@ -85,11 +85,15 @@ public sealed class PostgresEntityDeliveryTests
             await command.ExecuteNonQueryAsync();
         }
 
-        internal async Task<int> Backfill(string sql, string partition = "one")
+        internal async Task<(long Missing, long Pinned)> Backfill(string sql, string partition = "one")
         {
             await using var command = db.CreateCommand(sql);
             command.Parameters.AddWithValue(partition);
-            return await command.ExecuteNonQueryAsync();
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            var result = (reader.GetInt64(reader.GetOrdinal("missing_keys")), reader.GetInt64(reader.GetOrdinal("pinned_rows")));
+            Assert.False(await reader.ReadAsync());
+            return result;
         }
 
         internal async Task WithFirstJobLocked(Func<Task> run)
@@ -527,10 +531,90 @@ public sealed class PostgresEntityDeliveryTests
         Assert.Equal(new DeliveryBatch(0, 0, 1, 0), await next.RunBatchAsync());
         Assert.Equal(("existing-render", 4, true, true), await fixture.Claim());
         Assert.Equal(3, calls);
-        await fixture.Sql("UPDATE #table SET source_key=delivery_key, next_attempt=now() WHERE tenant='one'");
+        await fixture.Sql("UPDATE #table SET source_key=delivery_key, delivery_attempts=0, next_attempt=now() WHERE tenant='one'");
+        Assert.Equal(("existing-render", 0, false, false), await fixture.Claim());
+        using var unavailable = fixture.Worker(client);
+        Assert.Equal(new DeliveryBatch(0, 1, 0, 0), await unavailable.RunBatchAsync());
+        Assert.Equal(("existing-render", 1, false, false), await fixture.Claim());
+        await fixture.Due();
         using var good = Client((_, _) => Task.FromResult(Accepted("retained")));
         using var repaired = fixture.Worker(good);
         Assert.Equal(new DeliveryBatch(1, 0, 0, 0), await repaired.RunBatchAsync());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task UnexpectedFaultAndFailedParkLeaveLeaseRecoverableWhilePeersCommit()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        await fixture.Sql("""
+            ALTER TABLE #table ADD CONSTRAINT prevent_parking CHECK (next_attempt <> 'infinity');
+            INSERT INTO #table VALUES ('b','one','healthy','unused',false,'','',1);
+            """);
+        using var client = Client((request, _) => request.RequestUri!.AbsolutePath == "/renders/healthy"
+            ? Task.FromResult(Accepted("ok"))
+            : throw new NullReferenceException("Unexpected application error"));
+        using var worker = fixture.Worker(client);
+        Assert.Equal(new DeliveryBatch(1, 1, 0, 0), await worker.RunBatchAsync());
+        Assert.Equal(("existing-render", 1, false, false), await fixture.Claim());
+        Assert.Equal(0, await worker.RunOnceAsync());
+        await fixture.Sql("ALTER TABLE #table DROP CONSTRAINT prevent_parking");
+        await fixture.Due();
+        Assert.Equal(new DeliveryBatch(0, 0, 1, 0), await worker.RunBatchAsync());
+        Assert.Equal(("existing-render", 2, true, true), await fixture.Claim());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task HostedWorkerContinuesPollingAfterParkingFails()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        await fixture.Sql("""
+            ALTER TABLE #table ADD CHECK (next_attempt <> 'infinity');
+            INSERT INTO #table VALUES ('b','one','healthy','unused',false,'','',1);
+            """);
+        var reachedPeer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client = Client((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath != "/renders/healthy")
+                throw new NullReferenceException("Unexpected callback failure");
+            reachedPeer.TrySetResult();
+            return Task.FromResult(Accepted("ok"));
+        });
+        using var worker = fixture.Worker(client, new() { Parallelism = 1, RetryAfter = TimeSpan.FromMinutes(1) });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await worker.StartAsync(timeout.Token);
+        try
+        {
+            await reachedPeer.Task.WaitAsync(timeout.Token);
+            Assert.False(worker.ExecuteTask!.IsCompleted);
+            Assert.Equal(("existing-render", 1, false, false), await fixture.Claim());
+        }
+        finally { await worker.StopAsync(timeout.Token); }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task HistoricalNullAndBlankKeysBlockTheEntirePartitionBeforeStartup()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        // A migration can precede the NOT NULL and schema checks that protect live delivery.
+        await fixture.Sql("""
+            ALTER TABLE #table ALTER COLUMN source_key DROP NOT NULL;
+            INSERT INTO #table VALUES ('b','one',NULL,'unused',false,'','',1),
+                                      ('c','one','rc','  ',true,'ready','',1),
+                                      ('d','one',NULL,'unused',false,'done','',1);
+            """);
+        using var client = Client((_, _) => throw new InvalidOperationException("No HTTP"));
+        using var worker = fixture.Worker(client);
+        Assert.Equal((2L, 0L), await fixture.Backfill(worker.KeyBackfillSql));
+        Assert.Equal(("", 0, false, false), await fixture.Claim());
+        Assert.Equal((0L, 1L), await fixture.Backfill(worker.KeyBackfillSql, "two"));
+        await fixture.Sql("UPDATE #table SET output_key='pc' WHERE job_id='c'");
+        Assert.Equal((1L, 0L), await fixture.Backfill(worker.KeyBackfillSql));
+        await fixture.Sql("UPDATE #table SET source_key='rb' WHERE job_id='b'");
+        Assert.Equal((0L, 3L), await fixture.Backfill(worker.KeyBackfillSql));
+        Assert.Equal((0L, 0L), await fixture.Backfill(worker.KeyBackfillSql));
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
@@ -549,15 +633,15 @@ public sealed class PostgresEntityDeliveryTests
         using var worker = fixture.Worker(client);
         Assert.Null(await worker.InspectAsync("missing"));
         Assert.Equal(new PostgresDeliveryState(0, false, true, false, null), await worker.InspectAsync("a"));
-        Assert.Equal(2, await fixture.Backfill(worker.KeyBackfillSql));
-        Assert.Equal(0, await fixture.Backfill(worker.KeyBackfillSql));
+        Assert.Equal((0L, 2L), await fixture.Backfill(worker.KeyBackfillSql));
+        Assert.Equal((0L, 0L), await fixture.Backfill(worker.KeyBackfillSql));
         Assert.Equal(new PostgresDeliveryState(0, false, true, true, true), await worker.InspectAsync("a"));
         Assert.Equal(new PostgresDeliveryState(0, false, true, true, true), await worker.InspectAsync("b"));
         Assert.Equal(new PostgresDeliveryState(0, false, false, false, null), await worker.InspectAsync("c"));
         Assert.Equal(new PostgresDeliveryState(0, false, false, false, null), await worker.InspectAsync("d"));
         Assert.Equal(new PostgresDeliveryState(7, true, true, true, false), await worker.InspectAsync("e"));
         Assert.Equal(("existing-render", 0, false, true), await fixture.Claim());
-        Assert.Equal(1, await fixture.Backfill(worker.KeyBackfillSql, "two"));
+        Assert.Equal((0L, 1L), await fixture.Backfill(worker.KeyBackfillSql, "two"));
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
@@ -569,8 +653,8 @@ public sealed class PostgresEntityDeliveryTests
         using var original = fixture.Worker(client);
         using var changed = fixture.Worker(client, changedKey: true);
         Assert.NotEqual(original.KeyBackfillSql, changed.KeyBackfillSql);
-        Assert.Equal(1, await fixture.Backfill(original.KeyBackfillSql));
-        Assert.Equal(0, await fixture.Backfill(changed.KeyBackfillSql));
+        Assert.Equal((0L, 1L), await fixture.Backfill(original.KeyBackfillSql));
+        Assert.Equal((0L, 0L), await fixture.Backfill(changed.KeyBackfillSql));
         Assert.Equal(new PostgresDeliveryState(0, false, true, true, false), await changed.InspectAsync("a"));
         Assert.Equal(new DeliveryBatch(0, 0, 1, 0), await changed.RunBatchAsync());
         using var restart = fixture.Worker(client, changedKey: true);

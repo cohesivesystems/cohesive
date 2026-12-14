@@ -93,10 +93,10 @@ public sealed class PostgresRequestTests
         await using var db = NpgsqlDataSource.Create(Connection!);
         await PostgresRequest.MigrateAsync(db);
         var scope = Guid.NewGuid().ToString();
-        using var client = Client(_ => throw new InvalidOperationException("Invalid input"));
+        using var client = Client(_ => throw new NullReferenceException("Unexpected callback failure"));
         using var worker = Worker(client, db, scope);
         await worker.AdmitAsync("bad", new("bad"));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => worker.RunOnceAsync());
+        await Assert.ThrowsAsync<NullReferenceException>(() => worker.RunOnceAsync());
         await using var read = db.CreateCommand("""
             SELECT due = 'infinity' FROM public.cohesive_request_intents WHERE scope=$1
             """);

@@ -57,8 +57,22 @@ public sealed class PostgresDeliveryWorker : BackgroundService
         var keys = string.Join(" ", routes.Select((r, i) => $"WHEN {i} THEN e.{r.Key}"));
         var selectedKey = $"CASE ({route}) {keys} END";
         KeyBackfillSql = $"""
-            UPDATE {table} AS e SET delivery_key = {selectedKey}
-            WHERE e.{scope} = $1 AND e.delivery_key IS NULL AND ({pending})
+            WITH candidates AS MATERIALIZED (
+                SELECT e.{id} AS subject, {selectedKey} AS original_key
+                FROM {table} AS e
+                WHERE e.{scope} = $1 AND e.delivery_key IS NULL AND ({pending})
+                FOR UPDATE
+            ), missing AS (
+                SELECT count(*) AS missing_keys FROM candidates
+                WHERE original_key IS NULL OR btrim(original_key) = ''
+            ), pinned AS (
+                UPDATE {table} AS e SET delivery_key = c.original_key
+                FROM candidates AS c
+                WHERE e.{scope} = $1 AND e.{id} = c.subject AND e.delivery_key IS NULL
+                    AND (SELECT missing_keys FROM missing) = 0
+                RETURNING 1
+            )
+            SELECT missing_keys, (SELECT count(*) FROM pinned) AS pinned_rows FROM missing
             """;
         inspect = $"""
             SELECT e.delivery_attempts, e.{due} = 'infinity'::timestamptz, e.delivery_key,
@@ -88,7 +102,9 @@ public sealed class PostgresDeliveryWorker : BackgroundService
     /// <remarks>Export from the original reviewed routes before changing selectors or route order.
     /// Preserve the SQL with the migration. Bind the authorized partition as text parameter $1 after
     /// draining workers and adding the delivery columns. Includes leased rows. Leaves pins, attempt
-    /// counts and due times intact. No input, provider key or partition value is embedded.</remarks>
+    /// counts and due times intact. Read the single result row (missing_keys, pinned_rows) as two
+    /// Int64 counts. A null or space-only key prevents all updates. Stop rollout when missing_keys
+    /// is nonzero. No input, provider key or partition value is embedded.</remarks>
     public string KeyBackfillSql { get; }
 
     /// <summary>Read delivery metadata for one entity without claiming work or contacting a provider.</summary>
@@ -157,7 +173,7 @@ public sealed class PostgresDeliveryWorker : BackgroundService
                 EntitySnapshot? snapshot = null;
                 Exception? invalid = null;
                 try { snapshot = repository.ReadSnapshot(reader, null); }
-                catch (Exception error) when (DeliveryLoop.RowFailure(error) && error is not NpgsqlException)
+                catch (Exception error) when (DeliveryLoop.CanIsolate(error, cancellationToken) && error is not NpgsqlException)
                 {
                     invalid = error;
                 }
@@ -183,22 +199,29 @@ public sealed class PostgresDeliveryWorker : BackgroundService
             if (item.Invalid != null) throw new InvalidOperationException("Invalid entity snapshot.", item.Invalid);
             if (await item.Route.Deliver(item.Snapshot!, item.Key, ct).ConfigureAwait(false)) return Outcome.Recorded;
         }
-        catch (Exception error) when (!ct.IsCancellationRequested && DeliveryLoop.Retryable(error))
+        catch (Exception error) when (DeliveryLoop.CanIsolate(error, ct) && DeliveryLoop.Retryable(error))
         {
             logger.LogWarning("Deferred delivery {Partition}/{Entity} attempt {Attempt} after {Failure}.",
                 partition, item.Id, item.Count, error.GetType().Name);
             return Outcome.Deferred;
         }
-        catch (Exception error) when (!ct.IsCancellationRequested && DeliveryLoop.RowFailure(error))
+        catch (Exception error) when (DeliveryLoop.CanIsolate(error, ct))
         {
             await using var command = database.CreateCommand(park);
             command.Parameters.AddWithValue(partition);
             command.Parameters.AddWithValue(item.Id);
             command.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.Xid, item.Version);
-            if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) == 1)
+            var parked = await DeliveryLoop.TryParkAsync(command, logger, partition, error, ct).ConfigureAwait(false);
+            if (parked == null)
+            {
+                logger.LogError("Unconfirmed parking for {Partition}/{Entity} attempt {Attempt}.",
+                    partition, item.Id, item.Count);
+                return Outcome.Deferred;
+            }
+            if (parked == 1)
             {
                 logger.LogError("Parked delivery {Partition}/{Entity} attempt {Attempt} after {Failure}. Reconcile before retry.",
-                    partition, item.Id, item.Count, error is PostgresException pg ? pg.SqlState : error.GetType().Name);
+                    partition, item.Id, item.Count, DeliveryLoop.FailureCode(error));
                 return Outcome.Parked;
             }
         }
@@ -214,7 +237,7 @@ public sealed class PostgresDeliveryWorker : BackgroundService
 
 /// <summary>Disposition counts for one bounded delivery pass.</summary>
 /// <param name="Recorded">Receipts committed.</param>
-/// <param name="Deferred">Retryable failures.</param>
+/// <param name="Deferred">Retryable failures and unconfirmed parking attempts.</param>
 /// <param name="Parked">Invalid work requiring operator intervention.</param>
 /// <param name="Superseded">Claims lost before recording or parking.</param>
 public sealed record DeliveryBatch(int Recorded, int Deferred, int Parked, int Superseded)
