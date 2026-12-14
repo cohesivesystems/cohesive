@@ -143,10 +143,10 @@ public sealed partial class RootedRelation<TResult>
         var sources = new RelationQueryInMemorySources(Plan, sourceTypes, limits.ExecutionRows, prepareScalarReaders: true)
             .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull);
         var rootShape = sources.RootShape;
-        var admit = RootedInputAdmission<TRoot>.PrepareValue(rootShape);
         var identity = sources.DefaultRootIdentity;
         var identities = new HashSet<string>();
         var capacity = roots switch { TRoot[] array => array.Length, List<TRoot> list => list.Count, _ => 0 };
+        var admit = RootedInputAdmission<TRoot>.PrepareValue(rootShape, capacity <= limits.Roots ? capacity : 0);
         var rootRows = ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>(
             capacity <= limits.Roots ? capacity : 0);
         foreach (var root in roots)

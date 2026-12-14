@@ -1,4 +1,5 @@
 using Cohesive.Relations.Compilation;
+using Property = System.Collections.Generic.KeyValuePair<string, Cohesive.Model.ObservationValue>;
 using Cohesive.Relations.Execution;
 using Cohesive.Relations.IR;
 using Cohesive.Relations.Model;
@@ -121,33 +122,36 @@ public sealed partial class RootedRelation<TResult>
                 var input = inputs[c.Start];
                 var positions = Enumerable.Range(0, input.Rows.Length)
                     .ToLookup(i => input.Owners(i).Single(), StringComparer.Ordinal);
-                return (Input: input, Positions: positions);
+                return (Input: input, Positions: positions, Fields: new PageFieldRows<Property>(c.Outputs.Count, input.Rows.Length));
             }).ToArray();
             token.ThrowIfCancellationRequested();
             var bound = new Dictionary<ValueBindingId, ObservationValue>();
             // All slots of the current branch are overwritten before use. Only the final
-            // dictionaries escape the page, so concurrent readers never share scratch state.
+            // completed output ranges escape the page.
             var slots = new ObservationValue[Math.Max(parent.Slots.Count, children.Max(c => c.Slots.Count))];
+            var parents = new PageFieldRows<Property>(parent.Outputs.Count + children.Length, roots.Length);
             var documents = new ObservationValue[roots.Length];
             var items = children.Select(_ => new NestedQueryResultAssembler.ChildCollection()).ToArray();
             var position = 0;
             foreach (var root in roots.OrderBy(r => r.Id, StringComparer.Ordinal))
             {
                 if (!Read(parent, root.Value) || slots[parent.Identity].String != root.Id) return null;
-                var fields = Project(parent, children.Length);
+                var fields = Project(parent, ref parents, children.Length);
                 for (var i = 0; i < children.Length; i++)
                 {
                     var branch = children[i];
-                    var (input, positions) = byOwner[i];
-                    foreach (var child in positions[root.Id])
+                    ref var group = ref byOwner[i];
+                    foreach (var child in group.Positions[root.Id])
                     {
-                        if (!Read(branch, input.Rows[child].Value)) return null;
+                        if (!Read(branch, group.Input.Rows[child].Value)) return null;
                         var key = NestedQueryResultAssembler.IdentityKey(slots[branch.Identity]);
                         if (key is not null)
-                            items[i].Add(key, ProjectChild(branch));
+                            items[i].Add(key, Project(branch, ref group.Fields, 0).Finish());
                     }
+                    var collection = assembly.Collections[i];
+                    fields.Add(collection.Target.Segments[0].Segment!, items[i].Finish(collection));
                 }
-                var document = NestedQueryResultAssembler.Finish(assembly, fields, items);
+                var document = fields.Finish();
                 if (!ObservationValidator.TryValidateAgainstShape(document, shape, out _, graph)) return null;
                 documents[position++] = document;
             }
@@ -174,27 +178,44 @@ public sealed partial class RootedRelation<TResult>
                 return true;
             }
 
-            ObservationValue ProjectChild(Branch branch)
+            ProjectedRow Project(Branch branch, ref PageFieldRows<Property> rows, int collections)
             {
-                if (branch.Outputs.Count > SmallObservationFields.JsonFieldLimit)
-                    return ObservationValue.FromOwnedObject(Project(branch, 0));
-
-                var fields = new KeyValuePair<string, ObservationValue>[branch.Outputs.Count];
-                for (var i = 0; i < fields.Length; i++)
-                {
-                    var (name, index) = branch.Outputs[i];
-                    fields[i] = new(name, NestedQueryResultAssembler.RequireField(slots[index]));
-                }
-                return ObservationValue.FromObject(SmallObservationFields.FromOwnedProperties(fields, fields.Length));
-            }
-
-            Dictionary<string, ObservationValue> Project(Branch branch, int collections)
-            {
-                var values = new Dictionary<string, ObservationValue>(branch.Outputs.Count + collections, StringComparer.Ordinal);
+                var row = new ProjectedRow(ref rows, branch.Outputs.Count + collections);
                 foreach (var (name, index) in branch.Outputs)
-                    NestedQueryResultAssembler.AddField(values, name, slots[index]);
-                return values;
+                    row.Add(name, NestedQueryResultAssembler.RequireField(slots[index]));
+                return row;
             }
+        }
+
+        // Reserve the final row before reading children, which overwrite the projection slots.
+        // Wide objects keep dictionary lookup instead of an unbounded linear search.
+        struct ProjectedRow
+        {
+            readonly Dictionary<string, ObservationValue>? wide;
+            readonly Property[] buffer;
+            readonly int offset;
+            int count;
+
+            internal ProjectedRow(ref PageFieldRows<Property> rows, int width)
+            {
+                if (width <= SmallObservationFields.ProjectionLimit)
+                    (buffer, offset) = rows.Take();
+                else
+                {
+                    buffer = [];
+                    wide = new(width, StringComparer.Ordinal);
+                }
+            }
+
+            internal void Add(string name, ObservationValue value)
+            {
+                if (wide is not null) wide.Add(name, value);
+                else buffer[offset + count++] = new(name, value);
+            }
+
+            internal readonly ObservationValue Finish() => wide is not null
+                ? ObservationValue.FromOwnedObject(wide)
+                : ObservationValue.FromObject(SmallObservationFields.FromOwnedProperties(buffer, count, offset));
         }
     }
 

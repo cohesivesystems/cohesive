@@ -219,7 +219,6 @@ public sealed class RelationQueryInMemorySources
         if (sources.ContainsKey(input.Id))
             throw new InvalidOperationException($"Source '{input.Node}' is already configured.");
         var graphShape = GetGraphShape(input);
-        var admit = prepareScalarReaders ? RootedInputAdmission<T>.PrepareValue(graphShape) : null;
         var children = ownerScoped && prepareScalarReaders
             ? new OwnerScopedChildIndex(rows.TryGetNonEnumeratedCount(out var size) ? Math.Min(size, maximumRows) : 0)
             : null;
@@ -227,6 +226,7 @@ public sealed class RelationQueryInMemorySources
         // probing arbitrary enumerables or trusting a count beyond the execution limit.
         var count = rows switch { T[] array => array.Length, List<T> list => list.Count, _ => 0 };
         var capacity = count <= maximumRows ? count : 0;
+        var admit = prepareScalarReaders ? RootedInputAdmission<T>.PrepareValue(graphShape, capacity) : null;
         var snapshot = children is null ? ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>(capacity) : null;
         var keys = children is null ? new HashSet<string>(capacity, StringComparer.Ordinal) : null;
         foreach (var row in rows)

@@ -1,4 +1,3 @@
-using System.Collections.Immutable;
 using System.Runtime.InteropServices;
 
 namespace Cohesive.Relations.Execution;
@@ -11,25 +10,26 @@ static class RootedInputAdmission<T> where T : notnull
     static readonly WeakPreparationCache<ObservationLayout, Reader?> readers = new();
 
     internal static Func<T, Observation> Prepare(GraphShapeId shape) =>
-        Prepare(shape, static row => row, static (admission, slots) => admission.Admit(slots));
+        Prepare(shape, static row => row, static (admission, slots, _) => admission.Admit(ImmutableCollectionsMarshal.AsImmutableArray(slots)), 1);
 
-    internal static Func<T, ObservationValue> PrepareValue(GraphShapeId shape) =>
-        Prepare(shape, static row => row.Value, static (admission, slots) => admission.AdmitValue(slots));
+    internal static Func<T, ObservationValue> PrepareValue(GraphShapeId shape, int count = 1) =>
+        Prepare(shape, static row => row.Value, static (admission, slots, offset) => admission.AdmitRow(slots, offset), count);
 
     static Func<T, TResult> Prepare<TResult>(GraphShapeId shape, Func<Observation, TResult> fallback,
-        Func<Observation.CompleteProjectionAdmission, ImmutableArray<ObservationValue>, TResult> admit)
+        Func<Observation.CompleteProjectionAdmission, ObservationValue[], int, TResult> admit, int count)
     {
         var layout = ObservationLayout.Create(shape);
         var reader = readers.Get(layout, static l => ObservationValue.CompileCompleteScalarProjection(typeof(T), l)
             is { } project ? new(new(l), project) : null);
+        var rows = new PageFieldRows<ObservationValue>(layout.Count, count);
         return value =>
         {
             ArgumentNullException.ThrowIfNull(value);
             if (reader is null || value.GetType() != typeof(T))
                 return fallback(Observation.Create(shape, ObservationValue.FromObject(value)));
-            var slots = new ObservationValue[layout.Count];
-            reader.Project(value, slots, 0);
-            return admit(reader.Admission, ImmutableCollectionsMarshal.AsImmutableArray(slots));
+            var (slots, offset) = rows.Take();
+            reader.Project(value, slots, offset);
+            return admit(reader.Admission, slots, offset);
         };
     }
 }

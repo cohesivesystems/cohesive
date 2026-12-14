@@ -10,6 +10,24 @@ namespace Cohesive.Tests.Model;
 
 public sealed class ObservationSharedLayoutConformanceTests
 {
+    [Fact]
+    public void ProjectedRangesSortAndRemoveFieldsIndependently()
+    {
+        KeyValuePair<string, ObservationValue>[] fields =
+        [
+            new("z", ObservationValue.FromInt64(1)), new("a", ObservationValue.FromInt64(2)),
+            new("z", ObservationValue.FromInt64(3)), new("a", ObservationValue.FromInt64(4))
+        ];
+        var first = SmallObservationFields.FromOwnedProperties(fields, 2);
+        var next = SmallObservationFields.FromOwnedProperties(fields, 2, 2);
+        Assert.Equal(["a", "z"], next.Keys);
+        Assert.Equal([4L, 3L], next.Values.Select(v => v.GetInt64()));
+        Assert.Equal(3, next.Without("a")["z"].GetInt64());
+        Assert.Equal(4, next.Without("z")["a"].GetInt64());
+        Assert.Equal(2, first["a"].GetInt64());
+        Assert.Equal(1, first.At(1).Value.GetInt64());
+    }
+
     [Theory]
     [InlineData(4)]
     [InlineData(16)]
@@ -163,25 +181,38 @@ public sealed class ObservationSharedLayoutConformanceTests
         GraphShapeId shape = new(graph, definition.Id);
         var layout = ObservationLayout.Create(shape, ["total", "count", "id"]);
         var admission = new Observation.CompleteProjectionAdmission(layout);
-        var guard = Assert.IsType<Func<ObservationValue[], bool>>(ObservationValidator.CompileCompleteProjectionGuard(layout));
+        var guard = Assert.IsType<Func<ObservationValue[], int, bool>>(ObservationValidator.CompileCompleteProjectionGuard(layout));
         ObservationValue[] slots = [ObservationValue.FromInt64(long.MinValue), ObservationValue.Null, ObservationValue.FromString("a")];
-        Assert.True(guard(slots));
+        Assert.True(guard(slots, 0));
         slots[0] = ObservationValue.FromInt64(long.MaxValue);
         foreach (var number in new[] { int.MinValue, 0, int.MaxValue })
         {
             slots[1] = ObservationValue.FromInt64(number);
-            Assert.True(guard(slots));
+            Assert.True(guard(slots, 0));
             Assert.Equal(CanonicalRow(), admission.Admit([.. slots]));
             Assert.Equal(CanonicalRow().Value, admission.AdmitValue([.. slots]));
         }
 
+        ObservationValue[] batch = [.. slots, .. slots];
+        batch[5] = ObservationValue.FromString("b");
+        var first = admission.AdmitRow(batch, 0);
+        var second = admission.AdmitRow(batch, 3);
+        Assert.Equal(CanonicalRow().Value, first);
+        Assert.Equal("b", second.GetProperty("id").String);
+        Assert.Equal(3, first.Fields!.Count);
+        Assert.False(guard(batch, 4));
+        ObservationValue[] invalid = [.. slots, .. slots, .. slots];
+        invalid[5] = ObservationValue.Null;
+        Assert.False(guard(invalid, 3));
+        Assert.Throws<ArgumentException>(() => admission.AdmitRow(invalid, 3));
+
         var before = GC.GetAllocatedBytesForCurrentThread();
         for (var i = 0; i < 256; i++)
-            if (!guard(slots)) throw new InvalidOperationException();
+            if (!guard(slots, 0)) throw new InvalidOperationException();
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
 
         slots[1] = ObservationValue.FromString("42");
-        Assert.False(guard(slots));
+        Assert.False(guard(slots, 0));
         Assert.Equal(CanonicalRow(), admission.Admit([.. slots]));
         foreach (var number in new[] { (long)int.MinValue - 1, (long)int.MaxValue + 1 })
         {
@@ -191,7 +222,7 @@ public sealed class ObservationSharedLayoutConformanceTests
         slots[1] = ObservationValue.Null;
         slots[2] = ObservationValue.Null;
         AssertCanonicalFailure();
-        Assert.False(guard([]));
+        Assert.False(guard([], 0));
         Assert.Throws<ArgumentException>(() => admission.Admit([]));
         Assert.Throws<ArgumentException>(() => admission.Admit(default));
 
@@ -200,7 +231,7 @@ public sealed class ObservationSharedLayoutConformanceTests
 
         void AssertCanonicalFailure()
         {
-            Assert.False(guard(slots));
+            Assert.False(guard(slots, 0));
             var expected = Assert.Throws<ArgumentException>(() => CanonicalRow());
             Assert.Equal(expected.Message, Assert.Throws<ArgumentException>(() => admission.Admit([.. slots])).Message);
             Assert.Equal(expected.Message, Assert.Throws<ArgumentException>(() => admission.AdmitValue([.. slots])).Message);
