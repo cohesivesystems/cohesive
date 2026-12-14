@@ -133,6 +133,52 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [PostgresFact]
+    public async Task RootedViewResumesOverReplayedRowsEvenWithAnEmptyCursor()
+    {
+        var schema = "resumed_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        var sources = new RootedPageSources().Bind<Stop>((_, _) => Task.FromResult(Array.Empty<Stop>()));
+        var view = new PostgresRootedView<Load, Route>(sql, "routes", Routes(false), sources,
+            "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 1, 1), schema);
+        await Execute($"create schema {schema}");
+        try
+        {
+            await Execute($"create table {schema}.loads(id text collate \"C\" primary key)");
+            await view.InitializeAsync();
+            await Execute($"insert into {schema}.loads values ('a')");
+            Assert.Equal(1, await view.BackfillAsync());
+
+            // Model an interrupted replay after an initially empty scan. Its private
+            // document and stale dependency exist even though the cursor never moved.
+            await Execute($"""
+                insert into {schema}.cohesive_root_generations(id,name,revision,last_root)
+                select gen_random_uuid(),name,revision,'' from {schema}.cohesive_root_generations;
+                insert into {schema}.cohesive_root_documents(scope,root,body)
+                select id,'a',null from {schema}.cohesive_root_generations where last_root='';
+                insert into {schema}.cohesive_root_dependencies(scope,input_id,lookup,root)
+                select id,'stale','old','a' from {schema}.cohesive_root_generations where last_root='';
+                """);
+            var pending = await view.PendingBackfillAsync();
+            Assert.NotNull(pending);
+            Assert.Equal(1, await view.BackfillAsync());
+            Assert.Equal("a", (await view.GetAsync("a"))!.Id);
+            await using var keys = new NpgsqlCommand(
+                $"select lookup from {schema}.cohesive_root_dependencies where scope=$1", sql);
+            keys.Parameters.AddWithValue(pending.Value);
+            await using var reader = await keys.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("a", reader.GetString(0));
+            Assert.False(await reader.ReadAsync());
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
+    [PostgresFact]
     public async Task RootedViewPublishesOnlyCompleteRevisionsAndResumesAfterRollback()
     {
         var schema = "rooted_" + Guid.NewGuid().ToString("N");

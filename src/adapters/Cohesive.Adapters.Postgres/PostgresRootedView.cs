@@ -46,7 +46,7 @@ public sealed class RootedViewOperatorMismatchException : InvalidOperationExcept
 /// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
 public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class where TDocument : class
 {
-    enum WriteMode { Scan, Replay, Atomic }
+    enum WriteMode { FreshScan, ResumedScan, Replay, Atomic }
 
     readonly NpgsqlConnection sql;
     readonly Dictionary<string, RelationQueryTraversalInputContract> routes;
@@ -265,8 +265,12 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     async Task<long> Build(CancellationToken ct)
     {
-        var (generation, cursor) = await BeginBuild(ct);
-        var count = await Scan(generation, cursor, WriteMode.Scan, ct);
+        var proposed = Guid.NewGuid();
+        var (generation, cursor) = await BeginBuild(proposed, ct);
+        // Only the worker that inserted this generation knows its pages are empty.
+        // Replay may have populated roots beyond a resumed cursor, even an empty one.
+        var mode = generation == proposed ? WriteMode.FreshScan : WriteMode.ResumedScan;
+        var count = await Scan(generation, cursor, mode, ct);
         for (var round = 0; round < maxReplayRounds; round++)
         {
             await ReplayRound(generation, WriteMode.Replay, ct);
@@ -276,7 +280,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         throw new InvalidOperationException("Final cutover did not publish.");
     }
 
-    async Task<(Guid Id, string Cursor)> BeginBuild(CancellationToken ct)
+    async Task<(Guid Id, string Cursor)> BeginBuild(Guid proposed, CancellationToken ct)
     {
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await Gate(ct);
@@ -288,7 +292,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             values ($1,$2,$3,'',$4::jsonb)
             on conflict (name, (last_root is null)) do update set lookup_routes=excluded.lookup_routes
             where g.revision=excluded.revision returning id,last_root
-            """, Guid.NewGuid(), view, revision, JsonSerializer.Serialize(lookupRoutes));
+            """, proposed, view, revision, JsonSerializer.Serialize(lookupRoutes));
         (Guid, string) build;
         await using (var reader = await begin.ExecuteReaderAsync(ct))
         {
@@ -626,10 +630,12 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (present.Count != ids.Count)
             Add($"delete from {store}.cohesive_root_documents where scope=$1 and root=any($2)",
                 generation, ids.Except(present, StringComparer.Ordinal).ToArray());
+        var fresh = mode == WriteMode.FreshScan;
+        var conflict = fresh ? "" : "on conflict (scope, root) do update set body=excluded.body";
         Add($"""
             insert into {store}.cohesive_root_documents
             select $1, root, body from jsonb_to_recordset($2::jsonb) d(root text, body jsonb)
-            on conflict (scope, root) do update set body=excluded.body
+            {conflict}
             """, generation, JsonSerializer.Serialize(present.Select(root => new { root, body = bodies.GetValueOrDefault(root) })));
 
         // Fill the columns together so PostgreSQL can zip them without JSON field names or parsing.
@@ -644,24 +650,34 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             owners[position] = dependency.Root;
             position++;
         }
-        // The write gate (live) or generation lease (rebuild) serializes changes. Compare
-        // only this page against one snapshot, so retained keys require no delete or insert.
-        Add($"""
-            with wanted as (
-                select input_id, lookup, root collate "C" as root
-                from unnest($2::text[], $3::text[], $4::text[]) d(input_id, lookup, root)
-            ), existing as (
-                select input_id, lookup, root from {store}.cohesive_root_dependencies
-                where scope=$1 and root=any($5)
-            ), removed as (
-                delete from {store}.cohesive_root_dependencies d
-                using (select * from existing except select * from wanted) stale
-                where d.scope=$1 and (d.input_id,d.lookup,d.root)=(stale.input_id,stale.lookup,stale.root)
-            )
-            insert into {store}.cohesive_root_dependencies (scope, input_id, lookup, root)
-            select $1, added.* from (select * from wanted except select * from existing) added
-            """, generation, inputs, lookups, owners, present.ToArray());
-        var advance = mode == WriteMode.Scan ? Add($"""
+        if (fresh)
+        {
+            Add($"""
+                insert into {store}.cohesive_root_dependencies (scope, input_id, lookup, root)
+                select $1, * from unnest($2::text[], $3::text[], $4::text[])
+                """, generation, inputs, lookups, owners);
+        }
+        else
+        {
+            // The write gate (live) or generation lease (rebuild) serializes changes. Compare
+            // only this page against one snapshot, so retained keys require no delete or insert.
+            Add($"""
+                with wanted as (
+                    select input_id, lookup, root collate "C" as root
+                    from unnest($2::text[], $3::text[], $4::text[]) d(input_id, lookup, root)
+                ), existing as (
+                    select input_id, lookup, root from {store}.cohesive_root_dependencies
+                    where scope=$1 and root=any($5)
+                ), removed as (
+                    delete from {store}.cohesive_root_dependencies d
+                    using (select * from existing except select * from wanted) stale
+                    where d.scope=$1 and (d.input_id,d.lookup,d.root)=(stale.input_id,stale.lookup,stale.root)
+                )
+                insert into {store}.cohesive_root_dependencies (scope, input_id, lookup, root)
+                select $1, added.* from (select * from wanted except select * from existing) added
+                """, generation, inputs, lookups, owners, present.ToArray());
+        }
+        var advance = mode is WriteMode.FreshScan or WriteMode.ResumedScan ? Add($"""
             update {store}.cohesive_root_generations set last_root=$2 where id=$1 and last_root is not null
             """, generation, ids[^1]) : null;
         await batch.ExecuteNonQueryAsync(ct);
