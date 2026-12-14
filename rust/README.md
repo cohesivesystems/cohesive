@@ -715,7 +715,9 @@ the preview page and proxies real commands to the native host.
   lock. Full decision responses include emissions. No delivery, durable receipt or
   retry guarantee is implied. A durable requirement fails preparation.
 * [The CLI](src/bin/cohesive.rs) builds the SDK modules once, polls the entry file every
-  75 ms and launches Lean with the cached module path for each edit. Restart
+  75 ms and checks changed bytes again after 25 ms before launching Lean.
+  An edit during compilation discards both stale plans and stale diagnostics.
+  Save by atomic replacement to avoid exposing a partial file. Restart
   after changing SDK or shared example modules. Loading and verification run off the request
   executor. Requests pin the revision after buffering the body and before
   routing. Publication waits for admitted requests, requires identical entity,
