@@ -18,6 +18,8 @@ fn run(command: &mut Command) -> Result<String, String> {
     Ok(stdout)
 }
 
+/// Entry module and the Lean search path resolved once at startup. A change
+/// to imported modules requires restarting the watcher to rebuild dependencies.
 struct Compiler {
     entry: String,
     lean_path: String,
@@ -44,6 +46,8 @@ impl Compiler {
             lean_path: lean_path.trim_end().into(),
         })
     }
+    /// Keep the exact packaged bytes paired with the plan admitted from them.
+    /// Callers can publish to disk or memory only after both compilation stages succeed.
     fn compile(&self) -> Result<(String, Plan), String> {
         let started = Instant::now();
         let output = run(Command::new("lean")
@@ -71,6 +75,8 @@ fn watch(compiler: Compiler, host: Host, mut previous: Vec<u8>) {
             }
             previous = current;
             let started = Instant::now();
+            // An edit during verification supersedes the result. Leave the old
+            // revision live and let the next poll compile the newest source.
             let result = compiler.compile().and_then(|(_, plan)| {
                 if fs::read(&compiler.entry).as_ref().ok() != Some(&previous) {
                     return Err("source changed during compilation".into());
@@ -98,10 +104,23 @@ async fn main() -> std::process::ExitCode {
 
 async fn drive() -> Result<(), String> {
     let started = Instant::now();
-    let args: Vec<_> = env::args().skip(1).collect();
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let browser =
+        args.first().is_some_and(|s| s == "build") && args.get(1).is_some_and(|s| s == "--browser");
+    if browser {
+        args.remove(1);
+    }
+    if let [mode, path] = args.as_slice()
+        && mode == "types"
+    {
+        let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        print!("{}", Plan::load(&bytes)?.typescript()?);
+        return Ok(());
+    }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
-    let usage =
-        format!("usage: cohesive dev|verify|build [{DEFAULT_ENTRY}] [fleet.cohesive (build only)]");
+    let usage = format!(
+        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive types FILE"
+    );
     let Some(mode) = args.first() else {
         return Err(usage);
     };
@@ -119,6 +138,9 @@ async fn drive() -> Result<(), String> {
             println!("Lean elaboration passed, invariant preservation checked by Z3 (unsat)")
         }
         "build" => {
+            if browser {
+                plan.typescript()?;
+            }
             let path = Path::new(args.get(2).map(String::as_str).unwrap_or("fleet.cohesive"));
             if path.extension().and_then(|s| s.to_str()) != Some("cohesive") {
                 return Err("expected .cohesive output".into());

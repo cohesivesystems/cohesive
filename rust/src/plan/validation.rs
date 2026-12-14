@@ -94,6 +94,7 @@ impl Refinements {
             .ok()
             .map(|i| &self.schemas[i])
     }
+    #[cfg(feature = "host")]
     pub(super) fn same_state(&self, other: &Self) -> bool {
         self.state == other.state
             && self
@@ -262,6 +263,9 @@ fn scalar(raw: Json, k: &Kind, enums: &Catalog) -> Result<Value, (&'static str, 
 }
 
 impl Shape {
+    /// Normalize fields first, then run rules whose operands decoded successfully.
+    /// Temporary invalid slots let independent checks report useful diagnostics
+    /// in the same response. No partially decoded row reaches a decision.
     pub(super) fn decode(
         &self,
         obj: Object,
@@ -393,6 +397,8 @@ impl Rule<usize> {
 }
 
 impl Plan {
+    /// Shared command admission for HTTP, validation and preview. The resulting
+    /// slots include explicit defaults and exclude undeclared JSON properties.
     pub(crate) fn command_row(&self, raw: Json) -> Result<Row, Issues> {
         let Json::Object(obj) = raw else {
             let mut errors = Issues::default();
@@ -401,5 +407,27 @@ impl Plan {
         };
         self.command
             .decode(obj, &self.enums, self.validation.as_ref())
+    }
+}
+
+#[cfg(any(test, not(feature = "host")))]
+impl Shape {
+    /// Materialize JSON only when a caller requests the normalized command.
+    pub(crate) fn normalized(&self, row: Row) -> Object {
+        self.0
+            .iter()
+            .zip(row)
+            .map(|((name, k), value)| {
+                let json = match (k, value) {
+                    (Kind::Collection(item), Value::Records(rows)) => Json::Array(
+                        rows.into_iter()
+                            .map(|r| Json::Object(item.normalized(r)))
+                            .collect(),
+                    ),
+                    (_, scalar) => serde_json::to_value(scalar).expect("admitted scalar"),
+                };
+                (name.clone(), json)
+            })
+            .collect()
     }
 }

@@ -8,7 +8,7 @@ project directory, put the SDK binaries and Z3 on PATH, then run one example.
 | [Fleet](Fleet.lean) | `cohesive dev` | Guards, ordered emissions and compatible live reload |
 | [Orders](Orders.lean) | `cohesive dev Examples/Orders.lean` | Order submission and enum wire tokens |
 | [Fulfillment](Fulfillment.lean) | `cohesive dev Examples/Fulfillment.lean` | Typed release commands, events, outcomes and partitioned references |
-| [Inventory](Inventory.lean) | `cohesive dev Examples/Inventory.lean` | Reserve, release, stock bounds and compensation on the same row |
+| [Inventory](Inventory.lean) | `cohesive dev Examples/Inventory.lean` | Projected reads, reserve, release, stock bounds and compensation on the same row |
 | [Stock](Stock.lean) | `cohesive dev Examples/Stock.lean` | Named refinements, validation and invariant preservation |
 
 For a source checkout, first run `bash rust/package.sh` at the repository root,
@@ -17,7 +17,8 @@ For an extracted SDK, run `export PATH="$PWD/bin:$PATH"` from its root.
 
 ```sh
 cohesive verify Examples/Stock.lean
-cohesive build Examples/Stock.lean stock.cohesive
+cohesive build --browser Examples/Stock.lean stock.cohesive
+cohesive types stock.cohesive
 cohesive-runtime run stock.cohesive
 ```
 
@@ -55,14 +56,19 @@ for change in Reserve Release; do
   curl -i -H 'Content-Type: application/json' \
     -d "{\"change\":\"$change\",\"quantity\":2}" \
     http://127.0.0.1:8787/partitions/west/inventory/sku1/adjust
+  curl -i http://127.0.0.1:8787/inventory/sku1
 done
 ```
+
+The GET projects only `sku` and `available` from the current west row.
+Run `lake env lean --run Examples/Inventory.lean reads` for the initial
+Lean results for a found and a missing key.
 
 Try reserving six in `west` or releasing one in `east`, which starts at
 capacity. Both requests return 409 without changing the row. See the
 [proofs](Proofs/Inventory.lean) and run
 `lake env lean --run Examples/Inventory.lean fixtures` for the full traces.
-The host runs one operation per artifact, so this example uses a typed
+The host runs one transition per artifact, so this example uses a typed
 `change` field to select reserve or release. It does not check reservation
 ownership or prevent duplicate releases.
 
@@ -81,5 +87,5 @@ under `Proofs/`. Put shared declarations under `Shared/`, such as
 at startup. Restart the watcher after editing shared files. The package script builds each top-level entry using its
 lowercase filename stem. Reserve stdout for the verified model. Supply a
 `fixtures` mode with deterministic Lean results and exercise it against
-the relevant native interpreter. For example, run
+the relevant native and browser interpreters. For example, run
 `lake env lean --run Examples/Stock.lean fixtures`.

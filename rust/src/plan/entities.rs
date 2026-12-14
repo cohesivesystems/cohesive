@@ -54,12 +54,21 @@ fn selector(shape: &Shape, field: &str) -> Check<usize> {
 
 impl Domain {
     /// Include referenced shapes when checking whether retained rows are compatible.
+    #[cfg(feature = "host")]
     pub(super) fn kinds(&self) -> impl Iterator<Item = &Kind> {
         self.entities
             .iter()
             .flat_map(|entity| entity.fields.0.iter().map(|(_, k)| k))
     }
 
+    pub(super) fn contains(&self, id: &str, revision: u64) -> bool {
+        self.entities
+            .iter()
+            .any(|e| e.id == id && e.revision == revision)
+    }
+
+    /// Resolve selectors and reference slots against one canonical catalog.
+    /// A link binds the target definition and revision without fetching a row.
     pub(super) fn prepare(self, root: &str, enums: &Catalog) -> Check<(Shape, Prepared)> {
         let mut catalog = BTreeMap::new();
         let mut previous = "";
@@ -146,6 +155,8 @@ impl Prepared {
         }
         Ok(text(row, self.partition).to_owned())
     }
+    /// Project same-partition addresses from the decision's resulting row.
+    /// Consumers must still establish whether each target exists.
     pub(super) fn addresses<'a>(&'a self, row: &'a Row) -> BTreeMap<&'a str, Address<'a>> {
         let partition = text(row, self.partition);
         self.domain

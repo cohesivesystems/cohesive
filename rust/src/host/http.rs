@@ -1,6 +1,6 @@
 //! HTTP routing, revision pinning and single-key command execution.
 use super::Host;
-use crate::plan::valid_id;
+use crate::plan::{Failure, valid_id};
 use axum::{
     Router,
     body::Bytes,
@@ -13,7 +13,16 @@ use serde_json::json;
 use std::time::Instant;
 
 impl Host {
-    /// Serve HTTP on COHESIVE_ADDR, defaulting to loopback.
+    /// Serve the declared routes at `COHESIVE_ADDR` (default `127.0.0.1:8787`).
+    ///
+    /// `started` is the caller's start instant for the startup timing log. This
+    /// future runs the listener until it stops. Keep a clone of [`Host`] to publish
+    /// revisions concurrently. The prototype provides no authentication or TLS.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic if binding the listener or serving the application
+    /// fails. Individual application errors are returned as HTTP responses.
     pub async fn serve(self, started: Instant) -> Result<(), String> {
         let address =
             std::env::var("COHESIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".to_owned());
@@ -37,6 +46,7 @@ fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> Response {
         [
             ("content-type", "application/json"),
             ("x-cohesive-revision", revision),
+            ("cache-control", "no-store"),
         ],
         serde_json::to_vec(&body).expect("scalar response"),
     )
@@ -68,14 +78,22 @@ async fn request(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    bytes: Bytes,
+    bytes: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
-    let Ok(live) = host.0.read() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let live = match host.0.read() {
+        Ok(live) => live,
+        Err(poison) => {
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"application unavailable"}),
+                &poison.get_ref().plan.revision,
+            );
+        }
     };
     let plan = &live.plan;
     let error = |code, message: &str| reply(code, json!({"error":message}), &plan.revision);
-    // Compare under the same lease as the commit. A stale client cannot run new rules.
+    // Clients that supply a revision pin it through commit. The header identifies
+    // the model, so two reads with the same header can still see different stock.
     if let Some(expected) = headers.get("x-cohesive-revision")
         && expected.as_bytes() != plan.revision.as_bytes()
     {
@@ -84,34 +102,63 @@ async fn request(
             "application revision changed",
         );
     }
-    let Some(id) = key(&plan.route, uri.path()) else {
-        return error(StatusCode::NOT_FOUND, "unknown route");
+    // Route identity includes the method. A GET and POST may match the same URL.
+    let path = uri.path();
+    let get = plan
+        .read
+        .as_ref()
+        .and_then(|read| key(&read.path, path).map(|(_, id)| (read, id)));
+    let id = match (method, get, key(&plan.route, path)) {
+        (Method::GET, Some((read, id)), _) => {
+            let Some(entry) = live.rows.get(&(read.partition.clone(), id)) else {
+                return error(StatusCode::NOT_FOUND, "unknown entity");
+            };
+            // Borrow one committed snapshot through serialization. Readers can share it.
+            let Ok(row) = entry.read() else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "repository unavailable");
+            };
+            return reply(StatusCode::OK, read.project(&row), &plan.revision);
+        }
+        (Method::POST, _, Some(id)) => id,
+        (_, None, None) => return error(StatusCode::NOT_FOUND, "unknown route"),
+        (_, get, post) => {
+            let allow = match (get.is_some(), post.is_some()) {
+                (true, true) => "GET, POST",
+                (true, false) => "GET",
+                _ => "POST",
+            };
+            let mut response = error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            response
+                .headers_mut()
+                .insert("allow", allow.parse().unwrap());
+            return response;
+        }
     };
-    if method != Method::POST {
-        return error(StatusCode::METHOD_NOT_ALLOWED, "expected POST");
-    }
     let Some(entry) = live.rows.get(&id) else {
         return error(StatusCode::NOT_FOUND, "unknown entity");
+    };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(e) => return error(e.status(), &e.body_text()),
     };
     let raw = match serde_json::from_slice(&bytes) {
         Ok(raw) => raw,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
-    let cmd = match plan.command_row(raw) {
-        Ok(cmd) => cmd,
-        Err(issues) if plan.structured_errors() => {
+    let (mut row, decision) = match plan.execute(raw, || {
+        entry.write().map_err(|_| "repository unavailable".into())
+    }) {
+        Ok(result) => result,
+        Err(Failure::Input(issues)) => {
             return reply(StatusCode::UNPROCESSABLE_ENTITY, issues, &plan.revision);
         }
-        Err(issues) => return error(StatusCode::BAD_REQUEST, &issues.first()),
+        Err(Failure::Malformed(e)) => return error(StatusCode::BAD_REQUEST, &e),
+        Err(Failure::Snapshot(e)) => return error(StatusCode::SERVICE_UNAVAILABLE, &e),
+        Err(Failure::Execution(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
-    let Ok(mut row) = entry.lock() else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "repository unavailable");
-    };
-    let decision = match plan.decide(&row, &cmd) {
-        Ok(d) => d,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    };
-    // The lock is the adapter's single-key transaction boundary. Never await I/O here.
+    // Serialize while the decision still owns its candidate, then move that row
+    // into storage before releasing the write lock. Network delivery happens later.
+    // A lost HTTP response does not imply rollback. Never await I/O here.
     let response = reply(
         StatusCode::from_u16(decision.status()).unwrap(),
         decision.response(plan),

@@ -4,10 +4,21 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["host"]
+host = ["dep:axum", "dep:tokio"]
+
+[[bin]]
+name = "cohesive"
+required-features = ["host"]
+
+[[bin]]
+name = "cohesive-runtime"
+required-features = ["host"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
-
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+axum = { optional = true, version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { optional = true, version = "1", features = ["macros", "rt-multi-thread", "time"] }

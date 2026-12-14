@@ -13,6 +13,7 @@ pub(super) struct Outputs {
 
 pub(super) struct Response {
     pub(super) wire: String,
+    #[cfg(feature = "host")]
     pub(super) code: u16,
 }
 
@@ -56,7 +57,16 @@ pub(super) fn responses(
         };
         if !(200..600).contains(&code)
             || matches!(code, 204 | 205 | 304)
-            || result.insert(id.clone(), Response { wire, code }).is_some()
+            || result
+                .insert(
+                    id.clone(),
+                    Response {
+                        wire,
+                        #[cfg(feature = "host")]
+                        code,
+                    },
+                )
+                .is_some()
         {
             return Err(format!("invalid or duplicate response '{id}' ({code})"));
         }
@@ -147,6 +157,8 @@ enum Event<'a> {
     Record(BTreeMap<&'a str, Value>),
 }
 
+/// A completed domain decision. On rejection, `after` is the input row and
+/// emissions are empty. Only an applied decision may replace repository state.
 pub(crate) struct Decision<'a> {
     pub applied: bool,
     pub after: Row,
@@ -166,6 +178,8 @@ impl Plan {
                 });
             }
         }
+        // Mirror Lean's Body.run. Writes accumulate in program order, but every
+        // expression (including an emission after a write) reads the original x.
         let mut after = x.clone();
         let mut emissions = vec![];
         let mut body = &self.body;
@@ -210,6 +224,7 @@ impl Plan {
 }
 
 impl Decision<'_> {
+    #[cfg(feature = "host")]
     pub(crate) fn status(&self) -> u16 {
         self.outcome.code
     }

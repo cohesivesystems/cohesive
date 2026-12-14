@@ -10,8 +10,13 @@ where
   emptyPath : ∀ {t}, Path .nil t → False
     | _, .down p _ => emptyPath p
 
-/-- Only an unsatisfiable violation query qualifies for this prototype.
-The solver result is evidence, never promoted to a Lean theorem. -/
+/-- Check seeds, command feasibility, arithmetic safety and preservation of the state
+invariant. The solver domain conservatively omits length and count rules. A witness
+outside those rules leaves verification pending.
+
+On success, write one compact model with the `z3-unsat` marker to stdout. Lowering
+failures, counterexamples and inconclusive checks raise an IO error. Rust trusts this
+producer assertion. It neither reruns Z3 nor checks a Lean proof certificate. -/
 def exportVerified (app : Application s c e o) : IO Unit := do
   let model ← IO.ofExcept ((lower app).mapError fun e => s!"{app.source}: {e}")
   let inv : Expr s.shape c.shape flag := Expr.subst (c := .nil) .snapshot .left noCommand app.invariant
