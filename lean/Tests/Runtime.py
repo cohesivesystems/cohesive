@@ -1011,7 +1011,11 @@ def check_live(directory, entry, artifact):
 
         def edit(source, marker):
             start = len(log.read_text())
-            entry.write_text(source)
+            # Each assertion below describes one complete edit. Publish it
+            # atomically so an intermediate empty file is never a test case.
+            staged = entry.with_suffix(".saving")
+            staged.write_text(source)
+            staged.replace(entry)
             return wait_for(proc, log, marker, start)
 
         # A new rejection wins before the original stale guard.
