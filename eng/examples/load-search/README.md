@@ -172,3 +172,17 @@ The adapter trades reverse source queries for indexed writes in PostgreSQL. Stor
 ## Testing recovery
 
 The SDK conformance suite includes [RootedViewTestFaults](../../../src/Cohesive.Tests/Storage/Conformance/RootedViewTestFaults.cs). The [test-only project](../../testing/Cohesive.Adapters.Postgres.Testing/) packages the same source for external scorers. Never use it with live data. With a disposable store it can truncate one published lookup or advance a pending cursor from an expected checkpoint. Both operations reject incompatible storage versions and no-ops. The production adapter has no fault injection API.
+
+### Experimental dependency storage
+
+The default v3 store uses one row per dependency. For a **separate new storage schema** you can opt into v4 on the typed builder before opening the view.
+
+```csharp
+var view = tables.GroupDependenciesByRoot().Open("loads", relation, d => d.Id, operators,
+    storageSchema: "grouped_search");
+await view.InitializeAsync(ct);
+```
+
+V4 stores a sorted array of input and lookup pairs per root and generation. A length prefix separates the input from the key. A GIN index supports reverse lookup. A change to one key rewrites the root's set. The document foreign key, cascade and page checkpoint transaction still apply. Direct bindings can set the GroupDependenciesByRoot init property. Choose the same layout for every worker and view sharing this storage schema.
+
+For an existing SDK-managed v3 store, stop all readers and writers, back up the store, and use an owner connection with room for a temporary copy and index build. Call `await view.MigrateDependenciesByRootAsync(ct)` on a grouped binding **instead of** the first InitializeAsync. This offline operation takes an exclusive table lock, rewrites all generations in one transaction and advances the schema version. It preserves pending receipts and scan positions. A failed transaction leaves v3 intact. Retry on v4 is safe. Initialize older stores at v3 before opting in. Resume with only v4 bindings. There is no in-place downgrade. Restore the backup to revert.

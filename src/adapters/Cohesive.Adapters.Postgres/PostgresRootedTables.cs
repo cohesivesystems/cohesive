@@ -32,6 +32,16 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
     sealed record TableRead(string Sql, ReadResult Read);
     readonly Dictionary<Type, TableRead> tables = [];
     bool built;
+    bool grouped;
+
+    /// <summary>Use one indexed dependency set per root. All views sharing the storage schema
+    /// must use this layout. Existing stores require an explicit offline migration.</summary>
+    public PostgresRootedTables<TRoot> GroupDependenciesByRoot()
+    {
+        if (built) throw new InvalidOperationException("The view is already bound.");
+        grouped = true;
+        return this;
+    }
 
     internal PostgresRootedTables(NpgsqlConnection sql, string table, Expression<Func<TRoot, string>> key,
         RootedPageLimits limits, string schema)
@@ -133,7 +143,10 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
         if (built) throw new InvalidOperationException("The view is already bound.");
         var reader = RecordReader<TRoot>.Create();
         var view = new PostgresRootedView<TRoot, TDocument>(sql, name, relation, sources, table, key,
-            reader.Map, documentId, limits, schema, storageSchema, operatorDataSource: operatorDataSource);
+            reader.Map, documentId, limits, schema, storageSchema, operatorDataSource: operatorDataSource)
+        {
+            GroupDependenciesByRoot = grouped
+        };
         built = true;
         return view;
     }

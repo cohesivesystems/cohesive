@@ -48,6 +48,9 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 {
     enum WriteMode { Scan, Replay, Atomic }
 
+    /// <summary>Use the schema-wide grouped layout. Defaults to individual dependency rows.</summary>
+    public bool GroupDependenciesByRoot { get; init; }
+
     readonly NpgsqlConnection sql;
     readonly Dictionary<string, RelationQueryTraversalInputContract> routes;
     readonly Func<NpgsqlConnection, PostgresRootedView<TRoot, TDocument>> onSession;
@@ -107,7 +110,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         keyColumn = rootKey;
         routes = CompileRoutes(relation.Plan.InputContract.Traversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
-            limits, schema, storageSchema, maxReplayRounds);
+            limits, schema, storageSchema, maxReplayRounds) { GroupDependenciesByRoot = GroupDependenciesByRoot };
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
         view = name;
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
@@ -136,7 +139,19 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     /// <summary>Install the versioned store in the selected schema. Unknown or unversioned
     /// tables are never adopted. Initialize once before using a store.</summary>
-    public async Task InitializeAsync(CancellationToken ct = default)
+    public Task InitializeAsync(CancellationToken ct = default) => InitializeStore(false, ct);
+
+    /// <summary>Convert the entire v3 store to grouped dependencies in one transaction.
+    /// Stop all writers first. This operation requires the grouped binding and is one-way.
+    /// A retry on an already migrated store is safe.</summary>
+    public Task MigrateDependenciesByRootAsync(CancellationToken ct = default)
+    {
+        if (!GroupDependenciesByRoot)
+            throw new InvalidOperationException("Migration requires a grouped dependency binding.");
+        return InitializeStore(true, ct);
+    }
+
+    async Task InitializeStore(bool migrate, CancellationToken ct)
     {
         if (operatorDataSource is not null)
         {
@@ -152,6 +167,10 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         await metadata.ExecuteNonQueryAsync(ct);
         await using var check = Command($"select version from {store}.cohesive_root_schema");
         var version = await check.ExecuteScalarAsync(ct);
+        if (migrate && version is not (3 or 4))
+            throw new InvalidOperationException("Initialize the existing store at version 3 before migration.");
+        if (GroupDependenciesByRoot && version is not (null or 4) && !migrate)
+            throw new InvalidOperationException("Stop writers and call MigrateDependenciesByRootAsync on the v3 store.");
         if (version is null)
         {
             // Install v1 atomically. Future migrations run under the same lock before advancing the version.
@@ -193,9 +212,39 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
                 """);
             await upgrade.ExecuteNonQueryAsync(ct);
         }
-        else if (version is not 3)
+        else if (version is not 3 && !(version is 4 && GroupDependenciesByRoot))
             throw new InvalidOperationException($"Unsupported rooted view schema version {version}.");
+        if (GroupDependenciesByRoot && version is not 4)
+            await InstallGroupedDependencies(ct);
         await transaction.CommitAsync(ct);
+    }
+
+    // Prefix the input by its PostgreSQL character count. Neither input IDs nor
+    // lookups need a reserved separator. Use exactly this encoding on all paths.
+    const string DependencyToken = "length(input_id)::text || ':' || input_id || lookup";
+
+    async Task InstallGroupedDependencies(CancellationToken ct)
+    {
+        // Keep the original table, document FK and grants. Failure at any point,
+        // including index creation, rolls back both the rewrite and the version.
+        await using var rewrite = Command($"""
+            set local row_security = off;
+            lock table {store}.cohesive_root_dependencies in access exclusive mode;
+            create temporary table grouped_root_keys on commit drop as
+                select scope, root, array_agg({DependencyToken} order by input_id collate "C", lookup collate "C") as keys
+                from {store}.cohesive_root_dependencies group by scope, root;
+            truncate {store}.cohesive_root_dependencies;
+            drop index {store}.cohesive_root_dependencies_by_root;
+            alter table {store}.cohesive_root_dependencies
+                drop column input_id, drop column lookup, add column keys text[] collate "C" not null;
+            alter table {store}.cohesive_root_dependencies add primary key(scope,root);
+            insert into {store}.cohesive_root_dependencies(scope,root,keys)
+                select scope,root,keys from pg_temp.grouped_root_keys;
+            create index cohesive_root_dependencies_by_key on {store}.cohesive_root_dependencies
+                using gin(keys) with (fastupdate=off);
+            update {store}.cohesive_root_schema set version=4;
+            """);
+        await rewrite.ExecuteNonQueryAsync(ct);
     }
 
     async Task<PostgresSessionLease> AcquireOperator(CancellationToken ct)
@@ -558,14 +607,20 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     {
         long count = 0;
         var cursor = "";
+        var requests = GroupDependenciesByRoot
+            ? "(select $5::text as input_id, lookup from unnest($4::text[]) u(lookup)) k"
+            : "unnest($4::text[]) k(lookup)";
+        var predicate = GroupDependenciesByRoot
+            ? $"keys @> array[{DependencyToken}]"
+            : "input_id=$5 and lookup=k.lookup";
         while (true)
         {
             List<string> ids = [];
             await using (var page = Command($"""
-                select distinct d.root from unnest($4::text[]) k(lookup)
+                select distinct d.root from {requests}
                 cross join lateral (
                     select root from {store}.cohesive_root_dependencies
-                    where scope=$1 and input_id=$5 and lookup=k.lookup and root > $2 order by root limit $3
+                    where scope=$1 and {predicate} and root > $2 order by root limit $3
                 ) d order by d.root limit $3
                 """, generation, cursor, pageSize, keys, input))
             await using (var reader = await page.ExecuteReaderAsync(ct))
@@ -646,7 +701,21 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         }
         // The write gate (live) or generation lease (rebuild) serializes changes. Compare
         // only this page against one snapshot, so retained keys require no delete or insert.
-        Add($"""
+        // Drive the grouped upsert from every present root. Losing the final
+        // lookup clears its old array. Missing roots already cascaded above.
+        Add(GroupDependenciesByRoot ? $"""
+            with packed as (
+                select root collate "C" as root,
+                    array_agg({DependencyToken} order by input_id collate "C", lookup collate "C") as keys
+                from unnest($2::text[], $3::text[], $4::text[]) d(input_id, lookup, root)
+                group by root collate "C"
+            )
+            insert into {store}.cohesive_root_dependencies as stored(scope,root,keys)
+            select $1, r.id, coalesce(p.keys, array[]::text[])
+            from unnest($5::text[]) r(id) left join packed p on p.root=r.id
+            on conflict(scope,root) do update set keys=excluded.keys
+            where stored.keys is distinct from excluded.keys
+            """ : $"""
             with wanted as (
                 select input_id, lookup, root collate "C" as root
                 from unnest($2::text[], $3::text[], $4::text[]) d(input_id, lookup, root)
