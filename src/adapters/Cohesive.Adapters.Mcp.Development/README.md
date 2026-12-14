@@ -40,6 +40,11 @@ up `ReadTable` can surface `ReadTables` when installed. These are naming hints, 
 representative overload per method. They do not count toward the page limit or total.
 Look up a suggested method by its qualified name to see its overloads.
 
+Use `learn(query: "atomic commands")` then `learn(topic: "atomic-service")` for the
+[library example](../../../eng/examples/atomic-service/Program.cs). It issues a card and debits one credit
+atomically, then checks a protected read on a separate host. Set `LIBRARY_DB` to a disposable
+PostgreSQL database and run `dotnet run --project eng/examples/atomic-service`.
+
 Run the [studio example](../../../eng/examples/entity-delivery/Program.cs) with
 `STUDIO_DB` set to a disposable PostgreSQL database and `dotnet run --project eng/examples/entity-delivery`.
 It creates and drops a unique table and simulates the provider in memory.

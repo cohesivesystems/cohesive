@@ -36,7 +36,7 @@ internal sealed record WorkspaceDiscovery(
                 "External HTTP requests, typed rejections and keyed recovery. BindIdempotentJson for transport. RequestEffect + DeliverFrom for durable PostgreSQL delivery.",
                 SdkCatalog.ProviderRequests),
             Entry(ProcessDefinitionDocuments.Kind.Value,
-                "Resume durable work. See processes for compensation and cancellation.",
+                $"Resume durable work. See processes for compensation and cancellation. See {SdkCatalog.AtomicService} for transactional creation and protected reads.",
                 SdkCatalog.DurableExecution)
         ], inventory.Page.Items, inventory.Page.Total, inventory.Page.NextOffset);
     }
@@ -98,7 +98,7 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
     [McpServerTool(Name = "learn", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Discover SDK features with topic=capabilities and an optional query in ordinary words. Use a returned topic for a focused guide. Examples include external-postgres for typed queries, provider-requests for HTTP and entity-delivery for durable work. Omit both for host guidance. No snapshot required.")]
+    [Description("Discover SDK features with topic=capabilities and an optional query in ordinary words. Use a returned topic for a focused guide. Examples include external-postgres for typed queries, provider-requests for HTTP, entity-delivery for durable work and atomic-service for transactional commands and reads. Omit both for host guidance. No snapshot required.")]
     public DevelopmentGuide Learn(string? topic = null, string? query = null) =>
         topic is null && query is null ? guide : Invoke(() => DevelopmentMcpServer.Learn(topic ?? "capabilities", query));
 
