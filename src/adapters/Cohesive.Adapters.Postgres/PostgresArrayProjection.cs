@@ -149,7 +149,8 @@ internal sealed class PostgresArrayProjection<TResult>
         const int MaximumRetainedSlots = 1024;
         readonly List<PostgresArrayCell[]> rows = [];
         readonly PostgresArrayProjection<TResult> owner;
-        internal byte[] IntegerBytes { get; } = new byte[sizeof(int)];
+        // Shared by successive fields only while this workspace is exclusively leased.
+        internal byte[] ScalarBytes { get; } = new byte[128];
 
         internal Buffer(PostgresArrayProjection<TResult> owner) => this.owner = owner;
 
@@ -185,7 +186,7 @@ internal sealed class PostgresArrayProjection<TResult>
 
         public void Dispose()
         {
-            Array.Clear(IntegerBytes);
+            Array.Clear(ScalarBytes);
             // Account for both the reference and the integer in each cell.
             if (2L * rows.Count * owner.checks.Length + rows.Capacity > MaximumRetainedSlots)
             {

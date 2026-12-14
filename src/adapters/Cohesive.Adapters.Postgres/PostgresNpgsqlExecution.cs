@@ -213,7 +213,7 @@ internal static class PostgresNpgsqlExecution
 
     internal static ValueTask ProjectArrayAsync<TResult>(NpgsqlDataSource source, NpgsqlTransaction? transaction,
         PostgresNpgsqlInvocation invocation, PostgresArrayProjection<TResult>.Buffer page, CancellationToken token,
-        NpgsqlCommand? session)
+        NpgsqlCommand? session, bool utf8Text)
     {
         var command = invocation.Command;
         var buffered = CanBufferRow(command);
@@ -232,7 +232,7 @@ internal static class PostgresNpgsqlExecution
                     row[i] = default;
                 else
                     row[i] = await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i,
-                        command.ResultTypes[i], budget, cancellation, buffered, page.IntegerBytes).ConfigureAwait(false);
+                        command.ResultTypes[i], budget, cancellation, buffered, page.ScalarBytes, utf8Text).ConfigureAwait(false);
             }
         }
     }
@@ -978,18 +978,30 @@ internal static class PostgresRelationQueryScalarCatalog
     // width cross an object-returning API before the compiled constructor.
     internal static ValueTask<PostgresArrayCell> ReadArrayCellAsync(NpgsqlDataReader reader, int ordinal,
         PostgresRelationQueryScalarType type, PostgresNpgsqlResultBudget budget, CancellationToken token,
-        bool buffered, byte[] integerBytes)
+        bool buffered, byte[] scalarBytes, bool utf8Text = false)
     {
         token.ThrowIfCancellationRequested();
         if (type is PostgresRelationQueryScalarType.Int32 or PostgresRelationQueryScalarType.Int64)
-            return ReadArrayIntegerAsync(reader, ordinal, type, budget, token, buffered, integerBytes);
+            return ReadArrayIntegerAsync(reader, ordinal, type, budget, token, buffered, scalarBytes);
 
         if (buffered)
             return new(PostgresArrayCell.FromObject(ReadBuffered(reader, ordinal, type, budget)));
 
-        // A positioned short string is usually already decoded. Avoid a second
-        // async state machine per cell while keeping all byte admission in the
-        // positioned reader. A pending read must still be awaited exactly once.
+        // The header is resident after IsDBNullAsync. A null destination asks
+        // only for its length, leaving large fields to the positioned decoder.
+        if (utf8Text && type == PostgresRelationQueryScalarType.Text
+            && AcceptsPostgresType(type, reader.GetDataTypeOID(ordinal))
+            && reader.GetFieldType(ordinal) == typeof(string))
+        {
+            var length = checked((int)reader.GetBytes(ordinal, 0, null, 0, 0));
+            if (length <= scalarBytes.Length)
+            {
+                budget.Consume(length);
+                return ReadUtf8CellAsync(reader, ordinal, scalarBytes.AsMemory(0, length), token);
+            }
+        }
+
+        // A pending read must still be awaited exactly once.
         var read = ReadPositionedAsync(reader, ordinal, type, budget, token);
         return read.IsCompletedSuccessfully
             ? new(PostgresArrayCell.FromObject(read.Result))
@@ -997,6 +1009,52 @@ internal static class PostgresRelationQueryScalarCatalog
 
         static async ValueTask<PostgresArrayCell> FinishAsync(ValueTask<object> pending) =>
             PostgresArrayCell.FromObject(await pending.ConfigureAwait(false));
+    }
+
+    static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    static ValueTask<PostgresArrayCell> ReadUtf8CellAsync(NpgsqlDataReader reader, int ordinal,
+        Memory<byte> bytes, CancellationToken token)
+    {
+        // A positioned field header guarantees its size, not that its bytes
+        // have arrived. Transfer ownership to the async path on a short read.
+        var stream = reader.GetStream(ordinal);
+        ValueTask<int> read;
+        try
+        {
+            read = stream.ReadAsync(bytes, token);
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+        if (!read.IsCompletedSuccessfully)
+            return FinishAsync(stream, bytes, read, token);
+
+        var count = read.Result;
+        if (count != bytes.Length)
+            return FinishAsync(stream, bytes, new ValueTask<int>(count), token);
+        stream.Dispose();
+        return new(Decode(bytes.Span));
+
+        static async ValueTask<PostgresArrayCell> FinishAsync(Stream stream, Memory<byte> bytes,
+            ValueTask<int> pending, CancellationToken token)
+        {
+            await using (stream.ConfigureAwait(false))
+            {
+                var count = await pending.ConfigureAwait(false);
+                await stream.ReadExactlyAsync(bytes[count..], token).ConfigureAwait(false);
+                return Decode(bytes.Span);
+            }
+        }
+
+        static PostgresArrayCell Decode(ReadOnlySpan<byte> bytes)
+        {
+            if (bytes.Contains((byte)0))
+                throw new ArgumentException("A SQL text value cannot contain a zero character.");
+            return PostgresArrayCell.FromObject(StrictUtf8.GetString(bytes));
+        }
     }
 
     static async ValueTask<PostgresArrayCell> ReadArrayIntegerAsync(NpgsqlDataReader reader, int ordinal,
@@ -1062,9 +1120,9 @@ internal static class PostgresRelationQueryScalarCatalog
         // IsDBNullAsync has positioned the field, but the four payload bytes
         // can straddle receives. Read exactly this column without blocking.
         await using var stream = reader.GetStream(ordinal);
-        if (stream.Length != sizeof(int) || bytes.Length != sizeof(int))
+        if (stream.Length != sizeof(int) || bytes.Length < sizeof(int))
             throw new InvalidDataException("A PostgreSQL binary integer must contain four bytes.");
-        await stream.ReadExactlyAsync(bytes, token).ConfigureAwait(false);
+        await stream.ReadExactlyAsync(bytes.AsMemory(0, sizeof(int)), token).ConfigureAwait(false);
         return BinaryPrimitives.ReadInt32BigEndian(bytes);
     }
 

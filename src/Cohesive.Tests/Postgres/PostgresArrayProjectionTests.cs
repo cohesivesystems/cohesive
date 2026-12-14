@@ -64,10 +64,10 @@ public sealed class PostgresArrayProjectionTests
         overlapping.Add(["independent"]);
         var snapshot = first.Snapshot();
         var scratch = first[0];
-        first.IntegerBytes[0] = 42;
-        Assert.NotSame(first.IntegerBytes, overlapping.IntegerBytes);
+        Array.Fill(first.ScalarBytes, (byte)42);
+        Assert.NotSame(first.ScalarBytes, overlapping.ScalarBytes);
         first.Dispose();
-        Assert.Equal(0, first.IntegerBytes[0]);
+        Assert.All(first.ScalarBytes, value => Assert.Equal(0, value));
         Assert.Null(scratch[0].Snapshot());
         using (var next = projection.Begin())
         {
@@ -247,6 +247,20 @@ public sealed class PostgresArrayProjectionTests
             await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() =>
                 store.Query(query, 2, 20).RequireCompiledProjection().ReadAsync(0));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(0, new(true)));
+
+            // A single-byte wire encoding must still charge two UTF-8 bytes for é.
+            await using var rewrite = db.CreateCommand($"UPDATE {schema}.entries SET id=chr(233) WHERE number=3");
+            await rewrite.ExecuteNonQueryAsync();
+            var latinOptions = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!)
+            {
+                ClientEncoding = "LATIN1",
+                Encoding = "iso-8859-1"
+            };
+            await using var latin = NpgsqlDataSource.Create(latinOptions.ConnectionString);
+            var latinStore = bindings.Bind(latin, "test");
+            Assert.Equal("é", Assert.Single(await latinStore.Query(query, 2, 11).RequireCompiledProjection().ReadAsync(2)).Identifier);
+            await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() =>
+                latinStore.Query(query, 2, 10).RequireCompiledProjection().ReadAsync(2));
         }
         finally
         {

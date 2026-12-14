@@ -122,17 +122,58 @@ public sealed class PostgresNpgsqlExecutionTests
                 {
                     await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
                         await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, 0, Scalar.Text,
-                            budget, new(true), false, scratch));
+                            budget, new(true), false, scratch, utf8Text: true));
                     Assert.Equal(0, budget.ConsumedBytes);
                 }
                 var cell = PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i, Scalar.Text,
-                    budget, default, false, scratch);
+                    budget, default, false, scratch, utf8Text: true);
                 if (i == 0 && limit >= 4) Assert.True(cell.IsCompletedSuccessfully);
                 Assert.Equal(expected[i], (await cell).Reference);
             }
             Assert.Equal(exact, budget.ConsumedBytes);
             Assert.False(await reader.ReadAsync());
         }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task PositionedUtf8ChecksBytesBeforeCopyingAndPreservesFollowingColumns()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var cmd = db.CreateCommand("""
+            SELECT repeat('x', 4096 + n), repeat('π', 64)::varchar, repeat('π', 64) || 'x', -12, ''::text
+            FROM generate_series(0, 7) n
+            """);
+        await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+        var bytes = new byte[128];
+        for (var row = 0; row < 8; row++)
+        {
+            Assert.True(await reader.ReadAsync());
+            Assert.False(await reader.IsDBNullAsync(1));
+            var shortBudget = new PostgresNpgsqlResultBudget(127);
+            Array.Fill(bytes, (byte)0x5a);
+            await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+                await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, 1, Scalar.Text,
+                    shortBudget, default, false, bytes, utf8Text: true));
+            Assert.Equal(0, shortBudget.ConsumedBytes);
+            Assert.All(bytes, value => Assert.Equal(0x5a, value));
+
+            var budget = new PostgresNpgsqlResultBudget(128 + 129 + sizeof(int));
+            var expected = new string('π', 64);
+            var value = await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, 1, Scalar.Text,
+                budget, default, false, bytes, utf8Text: true);
+            Assert.Equal(expected, value.Reference);
+            Assert.Equal(System.Text.Encoding.UTF8.GetBytes(expected), bytes);
+            for (int ordinal = 2; ordinal <= 4; ordinal++)
+            {
+                Assert.False(await reader.IsDBNullAsync(ordinal));
+                var cell = await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, ordinal,
+                    ordinal == 3 ? Scalar.Int32 : Scalar.Text, budget, default, false, bytes, utf8Text: true);
+                if (ordinal == 3) Assert.Equal(-12, cell.Int32);
+                else Assert.Equal(ordinal == 2 ? expected + "x" : "", cell.Reference);
+            }
+            Assert.Equal(budget.MaximumBytes, budget.ConsumedBytes);
+        }
+        Assert.False(await reader.ReadAsync());
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]

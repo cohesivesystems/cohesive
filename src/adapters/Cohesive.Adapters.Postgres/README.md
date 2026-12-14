@@ -202,11 +202,18 @@ slots for a reference and a signed number. Concurrent reads use independent
 storage. Larger pages still follow the declared query limits and discard
 their workspace after use.
 
-For direct arrays, a positioned scalar that completes inline (typically a
-short text field) goes straight into its cell. The same positioned reader
-checks the decoded UTF-8 size against the cumulative budget. Text spanning
-provider buffers still uses the bounded asynchronous reader. The optimization
-does not switch finite limits to whole-row buffering.
+For finite budgets, native direct arrays use a 128-byte scratch buffer shared
+by successive scalar reads in one exclusive workspace. For a positioned,
+non-null text, varchar or bpchar column mapped to string on a UTF-8 data
+source, the reader checks the wire length without consuming the payload.
+When the field fits, the reader charges that exact UTF-8 length before
+copying, completes a partial read asynchronously and decodes once with
+strict UTF-8 validation. It clears the scratch buffer on workspace return.
+
+Longer text, other encodings and borrowed transactions keep the positioned
+Npgsql text reader and its cumulative decoded UTF-8 limit. Values spanning
+provider buffers can still be read asynchronously. Finite limits never
+require whole-row buffering.
 
 The sequential decoder charges the budget before asynchronously reading a
 binary PostgreSQL `integer`. Other physical types keep Npgsql's conversion
