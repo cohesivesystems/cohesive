@@ -67,6 +67,39 @@ public sealed class IndependentCollectionPageTests
         if (missing) Assert.Contains(new("a", plan.TraversalInput<Place>(), "missing"), page.Dependencies);
     }
 
+    public sealed record Caption(string Text);
+    public sealed record Summary(string Id, IReadOnlyList<Caption> Visits, IReadOnlyList<Caption> Notes);
+
+    [Fact]
+    public async Task OmittedGroupingKeysStayDistinctFromOutputFieldsAcrossBranches()
+    {
+        var roots = RelationQuery.Expression().Rooted<Root>(r => r.Id);
+        var visits = roots.Children<Visit>(v => v.Owner);
+        var notes = roots.Children<Note>(n => n.Owner);
+        var plan = roots.Project<Summary>().Identity(s => s.Id)
+            .Collection(s => s.Visits, visits, v => v.Id,
+                child => child.Field(c => c.Text, visits, v => v.Place))
+            .Collection(s => s.Notes, notes, n => n.Name,
+                child => child.Field(c => c.Text, notes, n => n.Owner))
+            .BuildRelation(new("Summary"));
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Task.FromResult<Visit[]>([new("z", "a", 1, "First"), new("a", "a", 2, "Last")]))
+            .Bind<Note>((_, _) => Task.FromResult<Note[]>([new("1", "a", "same"), new("2", "a", "same"),
+                new("3", "b", "same")]));
+        var page = await plan.ReadPageAsync([new Root("b"), new Root("a")], sources, new(2, 3, 4));
+        Assert.Collection(page.Rows,
+            a =>
+            {
+                Assert.Equal(["Last", "First"], a.Visits.Select(v => v.Text));
+                Assert.Equal("a", Assert.Single(a.Notes).Text);
+            },
+            b =>
+            {
+                Assert.Empty(b.Visits);
+                Assert.Equal("b", Assert.Single(b.Notes).Text);
+            });
+    }
+
     [Fact]
     public async Task ConflictingChildKeysFailAndSharedLookupsCountPerOccurrence()
     {
