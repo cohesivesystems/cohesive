@@ -37,6 +37,7 @@ private def fields (allowLists : Bool) : Shape → Lower (List (String × Json))
     unless allowLists do throw s!"{name}: collections supported only on root command fields"
     let kind := node "collection" (toJson (← fields false item))
     return (name, kind) :: (← fields true rest)
+  | .field name (.optional _) _ => throw s!"{name}: optional records require query runtime support"
   | .field name _ _ => throw s!"{name}: unsupported object field"
 
 private def field (p : Path s k) : Lower String := do
@@ -116,7 +117,7 @@ private def responseTable : (o : Contract) → Responses o → Json
   | .scalar .text, table => toJson table
   | .scalar (.enumeration _), table => table.lower
   | .scalar .integer, impossible | .scalar .flag, impossible
-  | .object _, impossible | .collection _, impossible => nomatch impossible
+  | .object _, impossible | .optional _, impossible | .collection _, impossible => nomatch impossible
 
 private def lowerRule (rule : InputRule c) : Lower Json := do
   let (name, test) ← match rule.check with

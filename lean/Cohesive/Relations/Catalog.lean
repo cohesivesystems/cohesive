@@ -1,5 +1,4 @@
 import Cohesive.Portable.IR
-import Cohesive.Relations.Mapping
 
 namespace Cohesive
 
@@ -51,43 +50,6 @@ def read (db : Catalog) {root : Entity s} (q : Portable.IR.PointRead root)
     (slot : Slot root db.entries := by resolveCatalogSlot) :
     Option (Record q.result) :=
   q.eval (slot.path.read snapshot.rows) key
-
-/-- A key-filtered left join over two entity sources. The parameter and the
-join target are determined by the two references on the driving row. Keep
-this outside positive `Query` since a new match can retract an absent result. -/
-structure LeftJoin (db : Catalog) {s : Schema} (root : Entity s) where
-  /-- Compare this scoped reference with the caller's key before joining. -/
-  restrictBy : Reference root
-  /-- Resolve each surviving row against the exact referenced entity. -/
-  link : Reference root
-  /-- Required columns survive even when the lookup misses. -/
-  required : Shape
-  /-- Columns present as a group for each matching pair. -/
-  matched : Shape
-  /-- Only the driving row is available here. -/
-  project : Mapping s.shape required
-  /-- Both rows are available here. -/
-  projectMatch : Project s.shape link.targetSchema.shape matched
-  /-- Driving collection in the supplied catalog. -/
-  left : Slot root db.entries := by resolveCatalogSlot
-  /-- Target collection in the same catalog. -/
-  right : Slot link.target db.entries := by resolveCatalogSlot
-
-/-- Nested-loop reference semantics. Keep left order, then right order, and
-emit one absent result for each unmatched left occurrence. Unlike a point read,
-this operation preserves all matching occurrences even in a bag fixture. -/
-def LeftJoin.eval {db : Catalog} {root : Entity s} (q : db.LeftJoin root)
-    (snapshot : db.Snapshot) (key : EntityKey q.restrictBy.target) :
-    List (Record q.required × Option (Record q.matched)) :=
-  let right := q.right.path.read snapshot.rows
-  (q.left.path.read snapshot.rows).flatMap fun x =>
-    if q.restrictBy.key x == key then
-      let required := q.project.eval x ()
-      let target := q.link.key x
-      match right.filter (fun y => q.link.target.key y == target) with
-      | [] => [(required, none)]
-      | ys => ys.map fun y => (required, some (q.projectMatch.eval x y))
-    else []
 
 end Catalog
 end Cohesive

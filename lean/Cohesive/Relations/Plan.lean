@@ -1,4 +1,5 @@
 import Cohesive.Relations.Catalog
+import Cohesive.Relations.Enrichment
 
 namespace Cohesive.Catalog
 
@@ -115,6 +116,12 @@ inductive Plan (db : Catalog) : Shape → Shape → Type where
   | filter : Plan db a r → Expr r a flag → Plan db a r
   /-- Compute named result fields from the current row and parameters. -/
   | project : Plan db a r → Project r a out → Plan db a out
+  /-- Join two plans in the same invocation. Every left occurrence contributes
+  its required columns. Only a matching pair can supply the named optional record. -/
+  | leftJoin (name : String) (left : Plan db a l) (right : Plan db a r)
+      (onRow : Expr l r flag) (required : Mapping l fields) (matched : Project l r item)
+      (fresh : name ∉ fields.names := by decide) :
+      Plan db a (.field name (.optional item) fields)
   /-- Evaluate one projection per group before any downstream filter. -/
   | group : Plan db a r → Projection (KeyField r a) g →
       Projection (Measure r a g) out → Plan db a out
@@ -134,6 +141,15 @@ def Plan.eval {db : Catalog} (q : Plan db params result) (snapshot : db.Snapshot
     return (← input.eval snapshot partition args).filter fun x => pred.eval x args
   | .project input proj => do
     return (← input.eval snapshot partition args).map fun x => proj.eval x args
+  | .leftJoin _ left right onRow required matched _ => do
+    -- Evaluate each input once, left first. A failed right plan is never a miss.
+    let xs ← left.eval snapshot partition args
+    let ys ← right.eval snapshot partition args
+    return xs.flatMap fun x =>
+      let fields := required.apply x
+      match onRow.matchingRows ys x with
+      | [] => [(none, fields)]
+      | hits => hits.map fun y => (some (matched.eval x y), fields)
   | .group input keys measures => do
     let rows ← input.eval snapshot partition args
     (groups args rows keys).mapM fun (k, xs) => summarize args k xs measures
@@ -143,9 +159,37 @@ def Plan.eval {db : Catalog} (q : Plan db params result) (snapshot : db.Snapshot
       let inner ← child.eval snapshot partition (arguments.eval x args)
       return (← mode.apply name inner, x)
 
+/-- Recover the inferred row contract for inspection and JSON projection. -/
+abbrev Plan.resultShape (_ : Plan db params result) := result
+
 /-- Materialize the invocation's closed argument projection in declaration order. -/
 def Plan.run {db : Catalog} (q : Plan db params result) (snapshot : db.Snapshot)
     (partition : String) (args : Mapping .nil params) :=
   q.eval snapshot partition (args.eval () ())
+
+/-- A typed entity key supplies the invocation partition and a single ID argument.
+The underlying plan remains available as a source for other queries. -/
+structure Keyed (db : Catalog) {s : Schema} (target : Entity s) (result : Shape) where
+  /-- The reference target fixes the allowed key, even for identical ID layouts. -/
+  plan : Plan db (.field "id" text .nil) result
+
+/-- Run the ordinary plan with both parts of the caller's key. -/
+def Keyed.eval {db : Catalog} {target : Entity s} (q : Keyed db target result)
+    (snapshot : db.Snapshot) (key : EntityKey target) :=
+  q.plan.eval snapshot key.partition (key.id, ())
+
+/-- Lower the reference shorthand to scans, a filter and the same left join
+used for derived inputs. Both scans already enforce the key's partition. -/
+def byReference (db : Catalog) (root : Entity s) (restrictBy link : Reference root)
+    (name : String) (required : Mapping s.shape fields)
+    (matched : Project s.shape link.targetSchema.shape item)
+    (left : Slot root db.entries := by resolveCatalogSlot)
+    (right : Slot link.target db.entries := by resolveCatalogSlot)
+    (fresh : name ∉ fields.names := by decide) :
+    Keyed db restrictBy.target (.field name (.optional item) fields) :=
+  ⟨.leftJoin name
+    (.filter (.scan root left) (.eq (.left restrictBy.field) (.right .here)))
+    (.scan link.target right) (.eq (.left link.field) (.right link.target.identity))
+    required matched fresh⟩
 
 end Cohesive.Catalog

@@ -678,7 +678,7 @@ def availability := relation sources {
   from r in Reservation whereKey reservationOrder
   leftJoin item via reservationItem
   select { reservationId := r.id, sku := r.sku, quantity := r.quantity, released := r.released }
-  optional { available := item.available }
+  optional stock { available := item.available }
 }
 ```
 
@@ -689,11 +689,19 @@ existence check against the order collection. This example covers the inventory
 join within fulfillment. The full service view also needs the initial order
 lookup and traversal for orders with no reservations.
 
-`select` sees only the reservation. `optional` can use both aliases and returns
-one optional record per pair. The [reference evaluator](Cohesive/Relations/Catalog.lean)
-keeps every matching occurrence in left then right input order. A miss contributes
-one row with `none`. This operation lives outside the monotone algebra for Datalog
-because adding a match replaces that absent result.
+The shorthand lowers to scans, a filter and `Catalog.Plan.leftJoin`. Access
+the [logical plan](Cohesive/Relations/Plan.lean) as `availability.plan` for
+composition. `select` sees only the reservation. `optional stock` can use both
+aliases and names the optional record in each result. Omitting the name
+defaults to `matched`. The name must be distinct from all required fields.
+This operation stays outside the monotone algebra for Datalog because a new
+match can replace an absent result.
+
+**Migration from the standalone join.** `availability.eval snapshot key`
+now returns `Except Catalog.QueryError (List ...)`. Match `.ok rows` for
+success. Each row starts with the optional record followed by the required
+fields in selection order. Previously the evaluator returned a bare list
+of pairs with the optional value last.
 
 Run this separate snippet after `lake build Examples.Availability`. Each collection
 in the snapshot follows catalog order. The point read uses the same `orderSummary`
@@ -785,6 +793,55 @@ literals is uncorrelated. Each `with` adds a fresh field to the outer row.
 See `orderDemand` for an order with nested groups. The reference evaluator
 runs the child for each outer row and propagates child errors even for
 `exists`. A future rewrite must preserve those errors.
+
+### Join grouped demand to stock
+
+The [fulfillment queries](Examples/Demand.lean) use the same left join for a
+derived input. Grouping first keeps a SKU's demand independent of the number
+of matching inventory rows. Run this example after `lake build Examples.Demand`.
+
+```lean
+import Examples.Demand
+open Cohesive Fulfillment
+open scoped Cohesive.RelationSyntax
+
+def coverage := relation sources fun p : DemandFilter => {
+  from d of activeDemand
+  leftJoin i in InventoryItem on d.sku == i.sku
+  select { sku := d.sku, units := d.units }
+  optional stock { available := i.available, covered := d.units <= i.available }
+}
+
+def sampleRows : sources.Snapshot := ⟨([
+  ("r1", "west", "A", "X", 2, false, ()),
+  ("r2", "west", "A", "X", 3, false, ()),
+  ("r3", "west", "A", "Y", 1, false, ())],
+  [("X", "west", 0, ()), ("Y", "east", 12, ())], [], ())⟩
+
+#eval (runQuery coverage sampleRows "west" { orderId := "A", minimum := 0 }).map
+  (fun lines => lines.map fun line => (encode coverage.resultShape line).compress)
+```
+
+X has five units of demand and a present stock record with zero available.
+Y has one unit of demand and `"stock": null` because its inventory is in
+another partition. The field name is required in JSON even when the value is
+absent. A later projection can carry `line.stock` as a whole. Compute fields
+such as `covered` inside the optional projection, where both rows exist.
+Lean rejects an unconditional read of `line.stock.available`.
+
+Both sides accept an entity with `in` or a plan with `of`. They share the
+catalog, snapshot, parameter shape and partition. Use `where` or an input
+plan for parameter-dependent filters. The `on` predicate sees both row
+aliases. The evaluator runs the left input once, then the right once, even
+when the left returns no rows. An error from either input fails the query.
+The nested loop visits left rows in order and emits one result per matching
+right occurrence, or one result with `none` if there are no matches.
+
+`orderCoverage` collects the joined rows for each order. The
+[tests](Examples/Proofs/Demand.lean) also consume a joined plan in another
+group, distinguish empty orders from missing orders and verify JSON round trips.
+This is a Lean reference implementation. Portable lowering rejects optional
+records until the runtime can interpret them.
 
 ### Aggregate semantics
 

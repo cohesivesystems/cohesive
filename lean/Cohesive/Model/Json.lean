@@ -14,6 +14,8 @@ mutual
     | .scalar .text, v => .str v
     | .scalar (.enumeration _), v => .str v.wire
     | .object s, r => .obj (encodeFields s r)
+    | .optional _, none => .null
+    | .optional s, some r => .obj (encodeFields s r)
     | .collection s, rs => .arr (rs.map (fun r => Json.obj (encodeFields s r))).toArray
 
   private def encodeFields : (s : Shape) → Record s → Fields
@@ -41,6 +43,8 @@ mutual
     | .scalar .text, j => j.getStr?
     | .scalar (.enumeration e), j => j.getStr?.bind e.decode
     | .object s, j => j.getObj?.bind (decodeFields s)
+    | .optional _, .null => .ok none
+    | .optional s, j => (j.getObj?.bind (decodeFields s)).map some
     | .collection s, j => do
       decodeItems (fun item => item.getObj?.bind (decodeFields s)) 0 (← j.getArr?).toList
 
@@ -52,7 +56,7 @@ mutual
       return (v, ← decodeFields tail fields)
 end
 
-/-- All fields are required. Unknown keys are ignored at each object boundary. -/
+/-- Every field name is required. Absent optional records use JSON null. Unknown keys are ignored at each object boundary. -/
 def decode (s : Shape) (j : Json) : Except String (Record s) :=
   j.getObj?.bind (decodeFields s)
 
@@ -96,6 +100,13 @@ private theorem decode_agree (s : Shape) (r : Record s) (wf : s.WellFormed)
         | _ => rfl
       | object child =>
         exact decode_agree child v childWF (encodeFields child v) (fun _ _ => rfl)
+      | optional child =>
+        cases v with
+        | none => rfl
+        | some row =>
+          change (decodeFields child (encodeFields child row)).map some = .ok (some row)
+          rw [decode_agree child row childWF _ (fun _ _ => rfl)]
+          rfl
       | collection child =>
         simp only [encodeValue, decodeValue, Json.getArr?, bind, Except.bind]
         exact decode_list (fun r => Json.obj (encodeFields child r))

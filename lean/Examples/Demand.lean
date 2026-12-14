@@ -63,4 +63,20 @@ def orderDemand := relation sources fun p : DemandFilter => {
   select { id := o.id, demand := o.demand }
 }
 
+/-- Group demand before joining to stock. Missing inventory keeps the group.
+Only a matched pair can produce a coverage decision. -/
+def demandWithStock := relation sources fun p : DemandFilter => {
+  from d of activeDemand
+  leftJoin i in InventoryItem on d.sku == i.sku
+  select { orderId := d.orderId, sku := d.sku, units := d.units, reservations := d.reservations }
+  optional stock { available := i.available, covered := d.units <= i.available }
+}
+
+/-- Compose the join as a correlated child, keeping orders with no demand. -/
+def orderCoverage := relation sources fun p : DemandFilter => {
+  from o in Order where o.id == p.orderId
+  with lines := collect demandWithStock { orderId := o.id, minimum := p.minimum }
+  select { id := o.id, lines := o.lines }
+}
+
 end Fulfillment

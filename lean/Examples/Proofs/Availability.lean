@@ -22,21 +22,29 @@ private def reservations : List (Record Reservation.schema.shape) := [
 private def rows : sources.Snapshot :=
   ⟨(reservations, [("X", "east", 11, ()), ("X", "west", 0, ())], [], ())⟩
 
+-- The shorthand lowers to exactly the same plan as explicit scans.
+example : availability.plan = (relation sources fun key : (shape { id : text }) => {
+  from r in Reservation where r.orderId == key.id
+  leftJoin item in InventoryItem on r.sku == item.sku
+  select { reservationId := r.id, sku := r.sku, quantity := r.quantity, released := r.released }
+  optional stock { available := item.available }
+}) := rfl
+
 -- No join to Order is implied by the parameter. Every historical reservation
 -- survives, in source order, including the release and the repeated SKU.
-example : availability.eval rows ⟨"west", "A"⟩ = [
-    (("r1", "X", 2, false, ()), some (0, ())),
-    (("r3", "X", 3, false, ()), some (0, ())),
-    (("r4", "X", 7, true, ()), some (0, ()))] := rfl
+example : availability.eval rows ⟨"west", "A"⟩ = .ok [
+    (some (0, ()), "r1", "X", 2, false, ()),
+    (some (0, ()), "r3", "X", 3, false, ()),
+    (some (0, ()), "r4", "X", 7, true, ())] := rfl
 
 example : availability.eval rows ⟨"east", "A"⟩ =
-    [(("r1", "X", 9, false, ()), some (11, ()))] := rfl
+    .ok [(some (11, ()), "r1", "X", 9, false, ())] := rfl
 
-example : availability.eval rows ⟨"west", "C"⟩ = [] := rfl
+example : availability.eval rows ⟨"west", "C"⟩ = .ok [] := rfl
 
 -- A match in the wrong partition leaves the required projection intact.
 example : availability.eval ⟨(reservations, [("X", "east", 11, ())], [], ())⟩ ⟨"west", "B"⟩ =
-    [(("r2", "X", 4, false, ()), none)] := rfl
+    .ok [(none, "r2", "X", 4, false, ())] := rfl
 
 -- Deliberately use a bag with repeated keys, outside the point-read contract.
 -- Keep both matching occurrences and expose both lexical rows in the expression.
@@ -48,7 +56,7 @@ private def remaining := relation sources {
 }
 
 example : remaining.eval ⟨(reservations, [("X", "west", 7, ()), ("X", "west", 5, ())], [], ())⟩
-    ⟨"west", "B"⟩ = [(("r2", ()), some (3, ())), (("r2", ()), some (1, ()))] := rfl
+    ⟨"west", "B"⟩ = .ok [(some (3, ()), "r2", ()), (some (1, ()), "r2", ())] := rfl
 
 private def oldStock : Entity InventoryItem.schema := {
   id := InventoryItem.id, revision := 3

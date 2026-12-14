@@ -47,6 +47,42 @@ example : (runQuery skuTotals fixture "west" { sku := "X", orderId := "A" }) =
 example : (runQuery skuTotals fixture "west" { orderId := "C", sku := "X" }) =
     .ok [(0, 0, ())] := rfl
 
+-- X has two matches in this synthetic bag. The east Y is not a west match.
+-- Group before the join, so duplicates repeat the total without inflating it.
+private def withItems : sources.Snapshot :=
+  ⟨(fixture.rows.1, [("X", "west", 0, ()), ("Y", "east", 8, ()), ("X", "west", 5, ())],
+    fixture.rows.2.2)⟩
+
+example : (runQuery orderCoverage withItems "west" { minimum := 0, orderId := "A" }) =
+    .ok [("A", [(some (0, false, ()), "A", "X", 5, 2, ()),
+                (some (5, true, ()), "A", "X", 5, 2, ()),
+                (none, "A", "Y", 1, 1, ())], ())] := rfl
+example : orderCoverage.eval withItems "west" ("C", 0, ()) = .ok [("C", [], ())] := rfl
+example : orderCoverage.eval withItems "west" ("D", 0, ()) = .ok [] := rfl
+
+-- An optional record travels intact through another projection.
+private def report := relation sources fun p : DemandFilter => {
+  from d of demandWithStock where d.sku == "Y"
+  select { sku := d.sku, stock := d.stock }
+}
+
+example : report.eval withItems "west" ("A", 0, ()) = .ok [("Y", none, ())] := rfl
+example (row : Record report.resultShape) :
+    decode report.resultShape (encode report.resultShape row) = .ok row :=
+  decode_encode _ row (by simp [Shape.WellFormed, Shape.names])
+
+#guard ((encode report.resultShape ("Y", none, ())).getObjVal? "stock").toOption == some Lean.Json.null
+#guard ((encode report.resultShape ("X", some (0, false, ()), ())).getObjVal? "stock").toOption ==
+  some (Lean.Json.mkObj [("available", .num 0), ("covered", .bool false)])
+#guard (decode report.resultShape (Lean.Json.mkObj [("sku", .str "Y")])).isOk == false
+#guard (Portable.lowerWorkflowInput report.resultShape).isOk == false
+
+-- A downstream group sees both matching occurrences and the unmatched row.
+private def lineCount := relation sources fun p : DemandFilter => {
+  from line of demandWithStock aggregate { n := count() }
+}
+example : lineCount.eval withItems "west" ("A", 0, ()) = .ok [(3, ())] := rfl
+
 -- Correlate across several parents and compare to an uncorrelated invocation.
 private def hasDemand := relation sources fun p : DemandFilter => {
   from o in Order
@@ -67,6 +103,18 @@ private def singleSku := relation sources fun p : DemandFilter => {
 example : singleSku.eval fixture "west" ("C", 0, ()) = .error (.cardinality "line" 0) := rfl
 example : singleSku.eval fixture "west" ("A", 0, ()) = .error (.cardinality "line" 2) := rfl
 example : singleSku.eval fixture "west" ("B", 0, ()) = .ok [("X", ())] := rfl
+
+-- The right side may itself be a plan. Failure is observable even when the
+-- left side is empty, because both sides run once before pairing begins.
+private def joinSingle := relation sources fun p : DemandFilter => {
+  from r of activeLines
+  leftJoin d of singleSku on r.sku == d.sku
+  select { sku := r.sku }
+  optional selection { sku := d.sku }
+}
+example : joinSingle.eval fixture "west" ("A", 0, ()) = .error (.cardinality "line" 2) := rfl
+example : joinSingle.eval fixture "west" ("C", 0, ()) = .error (.cardinality "line" 0) := rfl
+example : joinSingle.eval fixture "west" ("B", 0, ()) = .ok [(some ("X", ()), "X", ())] := rfl
 
 private def stats := relation sources fun p : DemandFilter => {
   from r in Reservation where r.orderId == p.orderId
@@ -120,7 +168,25 @@ example := runQuery activeDemand fixture "west" { orderId := "A", minimum := 1, 
 #guard_msgs in
 example := runQuery activeDemand fixture "west" { orderId := "A", minimum := 0, scope := "east" }
 
+/-- error: cannot select 'available' directly from an optional record -/
+#guard_msgs in
+example := relation sources fun p : DemandFilter => {
+  from d of demandWithStock select { stock := d.stock.available }
+}
+
 example : True := by
+  fail_if_success
+    let _ := relation sources fun p : DemandFilter => {
+      from d of activeDemand leftJoin i in InventoryItem on d.sku == i.sku
+      select { stock := d.sku } optional stock { units := i.available } }
+  fail_if_success
+    let _ := relation sources fun p : DemandFilter => {
+      from d of activeDemand leftJoin i in InventoryItem on d.sku == i.available
+      select { sku := d.sku } optional stock { units := i.available } }
+  fail_if_success
+    let _ := relation sources fun p : DemandFilter => {
+      from d of activeDemand leftJoin i in InventoryItem on d.sku == i.sku
+      select { sku := i.sku } optional stock { units := i.available } }
   fail_if_success
     let _ := relation sources fun p : DemandFilter => {
       from r in Reservation groupBy {} into g aggregate { n := count() } }

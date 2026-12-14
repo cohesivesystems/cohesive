@@ -149,23 +149,41 @@ private def joinFields (left : Ident) (right : Option Ident)
     (fs : TSyntax `projectionFields) : MacroM Term :=
   buildFields fs fun _ => projectWith (boundExpr left right)
 
+-- Required fields see only the left row. The optional projection runs
+-- on a matching pair, and therefore can safely read either binding.
+declare_syntax_cat joinOutput
+scoped syntax "select" projectionFields &"optional" (ident)? projectionFields : joinOutput
+
+private def joinOutputTerms (l r : Ident) (output : TSyntax `joinOutput) :
+    MacroM (Term × Term × Term) := do
+  if l.getId == r.getId then Macro.throwErrorAt r "duplicate row binding"
+  let `(joinOutput| select $required:projectionFields optional $[$name:ident]? $matched:projectionFields) :=
+    output | Macro.throwUnsupported
+  let label := (name.map Schema.label).getD "matched"
+  let a ← joinFields l none required
+  let b ← joinFields l (some r) matched
+  return (quote label, a, b)
+
 /-- Both references belong to the driving entity. The first fixes the input
 key type and the second fixes the joined source, including its partition. -/
 scoped macro "relation" db:term:max "{"
     "from" l:ident "in" root:term:max &"whereKey" byKey:term:max
-    &"leftJoin" r:ident &"via" link:term:max
-    "select" required:projectionFields &"optional" matched:projectionFields "}" : term => do
-  if l.getId == r.getId then Macro.throwErrorAt r "duplicate row binding"
-  let a ← joinFields l none required
-  let b ← joinFields l (some r) matched
-  `(({ restrictBy := $byKey, link := $link, required := _, matched := _,
-       project := $a, projectMatch := $b } : Catalog.LeftJoin $db $root))
+    "leftJoin" r:ident &"via" link:term:max output:joinOutput "}" : term => do
+  let (label, a, b) ← joinOutputTerms l r output
+  `(Catalog.byReference $db $root $byKey $link $label $a $b)
 
 /- Parameterized catalog queries. A source plan receives the same parameters.
    A nested plan receives only the named argument projection at its binding. -/
 declare_syntax_cat catalogInput
 scoped syntax "in" term:max : catalogInput
 scoped syntax "of" term:max : catalogInput
+private def queryInput (db params : Term) (src : TSyntax `catalogInput) : MacroM Term := do
+  let base ← match src with
+    | `(catalogInput| in $entity:term) => `(Catalog.Plan.scan $entity)
+    | `(catalogInput| of $plan:term) => pure plan
+    | _ => Macro.throwUnsupported
+  `(($base : Catalog.Plan $db $params _))
+
 declare_syntax_cat catalogObservation
 scoped syntax "scalar" : catalogObservation
 scoped syntax "collect" : catalogObservation
@@ -175,6 +193,7 @@ scoped syntax ident : catalogMeasure
 scoped syntax ident "(" (cohesiveExpr)? ")" ("where" cohesiveExpr)? : catalogMeasure
 declare_syntax_cat catalogOutput
 scoped syntax "select" projectionFields : catalogOutput
+scoped syntax "leftJoin" ident catalogInput "on" cohesiveExpr joinOutput : catalogOutput
 scoped syntax ("groupBy" projectionFields &"into" ident)?
   "aggregate" "{" (ident ":=" catalogMeasure),+ "}"
   (&"having" ident "=>" cohesiveExpr)? : catalogOutput
@@ -259,11 +278,7 @@ macro_rules
     distinctBinder row [param]
     let fields := joinFields row (some param)
     let lower := boundExpr row (some param)
-    let base ← match src with
-      | `(catalogInput| in $entity:term) => `(Catalog.Plan.scan $entity)
-      | `(catalogInput| of $plan:term) => pure plan
-      | _ => Macro.throwUnsupported
-    let mut input ← `(($base : Catalog.Plan $db $params _))
+    let mut input ← queryInput db params src
     if let some condition := pred then
       input ← `(Catalog.Plan.filter $input $(← lower condition))
     for name in names, mode in modes, child in children, arguments in args do
@@ -275,6 +290,12 @@ macro_rules
       input ← `(Catalog.Plan.bind $(quote (Schema.label name)) $input $child
         $(← argumentsFor lower arguments) $observation)
     match output with
+    | `(catalogOutput| leftJoin $other:ident $rhs:catalogInput on $test:cohesiveExpr $out:joinOutput) =>
+      distinctBinder other [param]
+      let (label, a, b) ← joinOutputTerms row other out
+      let right ← queryInput db params rhs
+      let onRow ← boundExpr row (some other) test
+      `(Catalog.Plan.leftJoin $label $input $right $onRow $a $b)
     | `(catalogOutput| select $fs:projectionFields) =>
       `(Catalog.Plan.project $input $(← fields fs))
     | `(catalogOutput| $[groupBy $keys:projectionFields into $key:ident]?

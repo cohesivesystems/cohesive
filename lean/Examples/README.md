@@ -8,6 +8,8 @@ For a Lean-only query over the fulfillment entities, build
 Try the [catalog example](../README.md#query-a-typed-entity-catalog) to inspect
 a projected order and reservation availability on the same snapshot.
 [Demand](Demand.lean) adds named parameters, grouping and correlated queries.
+[Stock coverage](../README.md#join-grouped-demand-to-stock) then joins those
+groups to inventory and preserves missing items.
 Follow the [worked example](../README.md#group-rows-and-correlate-subqueries)
 or build its checks with `lake build Examples.Proofs.Demand`.
 

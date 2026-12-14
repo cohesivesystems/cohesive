@@ -15,7 +15,7 @@ def availability := relation sources {
   from r in Reservation whereKey reservationOrder
   leftJoin item via reservationItem
   select { reservationId := r.id, sku := r.sku, quantity := r.quantity, released := r.released }
-  optional { available := item.available }
+  optional stock { available := item.available }
 }
 
 end Fulfillment
