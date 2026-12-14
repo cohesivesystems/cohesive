@@ -52,7 +52,7 @@ def markReleased : Application Reservation.schema MarkReleased
            reason := cmd.reason };
     return .marked
   }
-  invariant := transitionExpr% 1 <= entity.quantity
+  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= expr(.lit Int32.maxValue.toInt)
   post := ⟨"/partitions/{partition}/reservations/{id}/mark-released",
     respond { marked => 200, alreadyMarked => 409 }⟩
   repository := .atomicEntity

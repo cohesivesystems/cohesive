@@ -6,7 +6,7 @@ artifact="${1:-$root/target/fleet.cohesive}"
 out="$root/target/browser"
 mkdir -p "$out"
 cargo build --manifest-path "$root/Cargo.toml" --release --locked --bin cohesive
-cargo build --manifest-path "$root/Cargo.toml" --release --locked --lib --target wasm32-unknown-unknown
+cargo rustc --manifest-path "$root/Cargo.toml" --release --locked --lib --no-default-features --crate-type cdylib --target wasm32-unknown-unknown
 "$root/target/release/cohesive" types "$artifact" > "$out/application.ts"
 cp "$artifact" "$out/application.cohesive"
 cp "$root/target/wasm32-unknown-unknown/release/cohesive_host.wasm" "$out/cohesive.wasm"

@@ -98,7 +98,12 @@ async fn main() -> std::process::ExitCode {
 
 async fn drive() -> Result<(), String> {
     let started = Instant::now();
-    let args: Vec<_> = env::args().skip(1).collect();
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let browser =
+        args.first().is_some_and(|s| s == "build") && args.get(1).is_some_and(|s| s == "--browser");
+    if browser {
+        args.remove(1);
+    }
     if let [mode, path] = args.as_slice()
         && mode == "types"
     {
@@ -108,7 +113,7 @@ async fn drive() -> Result<(), String> {
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive types FILE"
+        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive types FILE"
     );
     let Some(mode) = args.first() else {
         return Err(usage);
@@ -127,6 +132,9 @@ async fn drive() -> Result<(), String> {
             println!("Lean elaboration passed, invariant preservation checked by Z3 (unsat)")
         }
         "build" => {
+            if browser {
+                plan.typescript()?;
+            }
             let path = Path::new(args.get(2).map(String::as_str).unwrap_or("fleet.cohesive"));
             if path.extension().and_then(|s| s.to_str()) != Some("cohesive") {
                 return Err("expected .cohesive output".into());

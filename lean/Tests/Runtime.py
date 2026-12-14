@@ -102,6 +102,17 @@ def check_artifact(directory, original):
         write_model(path, model | change)
         run(RUNTIME, "run", path, error=diagnostic)
 
+    # Native-only i64 remains available. Browser admission requires evidence on both rows.
+    for field, message in [("state", "state.RemainingBlockers"), ("command", "command.ExpectedBlockers")]:
+        write_model(path, model | {"refinements": model["refinements"] | {field: []}})
+        run(CLI, "types", path, error=message)
+    unbounded = directory / "Native.lean"
+    unbounded.write_text(SOURCE.replace("ExpectedBlockers : BlockerCount", "ExpectedBlockers : integer"))
+    run(CLI, "build", unbounded, path)
+    previous = path.read_bytes()
+    run(CLI, "build", "--browser", unbounded, path, error="command.ExpectedBlockers")
+    assert path.read_bytes() == previous
+
     check_cases(directory, model, FLEET, 12)
 
 
@@ -205,6 +216,12 @@ def check_entities(directory):
     assert model["responses"] == [["marked", 200], ["alreadyMarked", 409]]
     def mark(partition, cmd=cases[0]["command"]):
         return post(port, "r1", cmd, model["post"].replace("{partition}", partition))
+    unsafe_event = json.loads(original)["model"]
+    fields = unsafe_event["body"]["set"][2]["emit"][0]
+    next(field for field in fields if field[0] == "quantity")[1] = {"lit": 2**53}
+    unprojectable = directory / "wide-event.cohesive"
+    write_model(unprojectable, unsafe_event)
+    run(CLI, "types", unprojectable, error="event.quantity")
     # A fresh repository for each reason lets both partitions exercise success and rejection.
     for reason in ("OrderCancelled", "ReservationExpired"):
         with serve(directory, RUNTIME, "run", path) as (_, _, port):
@@ -579,7 +596,7 @@ def check_live(directory, entry, artifact):
         assert post(port, "absent", cmd)[0] == 404
         assert post(port, "ready", cmd | {"extra": {"ignored": True}})[0] == 200
         for bad in [{}, {"ExpectedBlockers": False}, {"ExpectedBlockers": 2**63}]:
-            assert post(port, "ready", bad)[0] == 400
+            assert post(port, "ready", bad)[0] == 422
 
         def edit(source, marker):
             start = len(log.read_text())

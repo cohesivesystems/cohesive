@@ -16,7 +16,7 @@ permissions:
 jobs:
   lean-semantics:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: lean
@@ -42,6 +42,8 @@ jobs:
       - name: Check portable applications against the Rust HTTP runtime
         run: |
           cargo fmt --check --manifest-path ../rust/Cargo.toml
+          cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path ../rust/Cargo.toml
           bash ../rust/package.sh
           sdk=$(mktemp -d)
           tar -xzf ../rust/target/cohesive-sdk.tar.gz -C "$sdk"
@@ -54,6 +56,7 @@ jobs:
         working-directory: .
         run: |
           rustup target add wasm32-unknown-unknown
+          cargo clippy --locked --manifest-path rust/Cargo.toml --lib --no-default-features --target wasm32-unknown-unknown -- -D warnings
           corepack enable
           corepack pnpm --filter cohesive install --frozen-lockfile --ignore-scripts
           bash rust/browser.sh

@@ -35,7 +35,11 @@ class Handler(SimpleHTTPRequestHandler):
         self.proxy(data)
 
     def proxy(self, data):
-        conn = HTTPConnection("127.0.0.1", self.server.ports.get(self.headers["x-cohesive-revision"], self.server.fleet), timeout=5)
+        port = self.server.ports.get(self.headers["x-cohesive-revision"])
+        if port is None:
+            self.send_error(502, "unmapped test revision")
+            return
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             header = "x-cohesive-revision"
             conn.request(self.command, self.path, data, {header: self.headers[header]})
@@ -77,9 +81,10 @@ def check(folder, fleet, stock, fulfillment, inventory):
     shutil.copy(Path(__file__).with_name("test.mjs"), public)
     (public / "test.html").write_text('<!doctype html><body><script type="module" src="test.mjs"></script>')
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(public))) as server:
-        server.fleet = fleet
         server.ports = {json.loads((public / (name + ".cohesive")).read_bytes())["sha256"]: port
-                        for name, port in [("stock", stock), ("fulfillment", fulfillment), ("inventory", inventory)]}
+                        for name, port in [("application", fleet), ("stock", stock), ("fulfillment", fulfillment), ("inventory", inventory)]}
+        # Deliberate stale-client fixture. Every other unknown revision fails closed.
+        server.ports["0" * 64] = fleet
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}/test.html"
         with subprocess.Popen([CHROME, "--headless", "--disable-background-networking",

@@ -94,7 +94,7 @@ impl Refinements {
             .ok()
             .map(|i| &self.schemas[i])
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "host")]
     pub(super) fn same_state(&self, other: &Self) -> bool {
         self.state == other.state
             && self
@@ -405,7 +405,7 @@ impl Plan {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, not(feature = "host")))]
 impl Shape {
     /// Materialize JSON only when a caller requests the normalized command.
     pub(crate) fn normalized(&self, row: Row) -> Object {

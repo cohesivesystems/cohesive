@@ -45,6 +45,8 @@ export type ReferenceKeys<Links extends readonly {
 };
 
 export interface Binding {
+  readonly partitioned: boolean;
+  readonly idChars: string;
   readonly entity: string;
   readonly operation: string;
   readonly revision: string;
@@ -71,19 +73,10 @@ function exact(_key: string, value: unknown): unknown {
   return value;
 }
 
-const valid = (s: string) => typeof s === "string" && /^[a-zA-Z0-9_-]+$/.test(s);
-
-async function pinned(response: Response, revision: string) {
-  if (response.headers.get("x-cohesive-revision") !== revision) {
-    throw new Error("Server revision mismatch. Refresh the application before retrying.");
-  }
-  return JSON.parse(await response.text(), exact);
-}
-
 /** Read a current projection in the server-bound partition without loading Wasm. */
-function bindRead<Result>(revision: string, path: string) {
+function bindRead<Result>(revision: string, path: string, chars: string) {
   return async (origin: string, id: string, signal?: AbortSignal): Promise<Result | undefined> => {
-    if (!valid(id)) throw new Error("Invalid entity ID");
+    if (!valid(id, chars)) throw new Error("Invalid entity ID");
     const response = await fetch(new URL(origin).origin + path.replace("{id}", id), {
       signal, redirect: "error", cache: "no-store", headers: { "x-cohesive-revision": revision },
     });
@@ -92,6 +85,25 @@ function bindRead<Result>(revision: string, path: string) {
     if (!response.ok) throw new Error(result.error ?? "Point read failed");
     return result;
   };
+}
+
+function valid(s: string, chars: string) {
+  return typeof s === "string" && s.length > 0 && [...s].every(c => chars.includes(c));
+}
+
+async function pinned(response: Response, revision: string) {
+  const actual = response.headers.get("x-cohesive-revision");
+  if (!actual) throw new Error(`HTTP ${response.status}: missing Cohesive revision`);
+  if (actual !== revision) {
+    if (response.status >= 500) throw new Error(`HTTP ${response.status}: server unavailable`);
+    throw new Error("Server revision mismatch. Refresh the application before retrying.");
+  }
+  try {
+    return JSON.parse(await response.text(), exact);
+  } catch (cause) {
+    if (cause instanceof RangeError) throw cause;
+    throw new Error(`HTTP ${response.status}: invalid Cohesive JSON response`, { cause });
+  }
 }
 
 /** Bind generated application types to one exact model revision. */
@@ -107,7 +119,20 @@ export function bind<State, Command, Outcome extends string,
   async function load(wasm: ArrayBuffer, artifact: ArrayBuffer) {
     const { instance } = await WebAssembly.instantiate(wasm);
     const api = instance.exports as Interpreter;
+    let trapped = false;
     function exchange(bytes: Uint8Array, call: () => number) {
+      if (trapped) throw new Error("Wasm instance unusable after trap. Reload the application.");
+      try {
+        return transfer(bytes, call);
+      } catch (cause) {
+        if (cause instanceof WebAssembly.RuntimeError) {
+          trapped = true;
+          throw new Error("Wasm trapped. Reload the application.", { cause });
+        }
+        throw cause;
+      }
+    }
+    function transfer(bytes: Uint8Array, call: () => number) {
       const ptr = api.input(bytes.length);
       // Either call may grow linear memory and detach the previous view.
       new Uint8Array(api.memory.buffer, ptr, bytes.length).set(bytes);
@@ -139,10 +164,10 @@ export function bind<State, Command, Outcome extends string,
   /** The server re-evaluates the command against its own row under the pinned revision. */
   async function invoke(origin: string, key: Key, command: Command, signal?: AbortSignal): Promise<Result> {
     const id = typeof key === "string" ? key : key?.id;
-    if (!valid(id)) throw new Error("Invalid entity ID");
+    if (!valid(id, binding.idChars)) throw new Error("Invalid entity ID");
     let path = post.replace("{id}", id);
-    if (post.includes("{partition}")) {
-      if (typeof key === "string" || !valid(key.partition)) throw new Error("Invalid entity partition");
+    if (binding.partitioned) {
+      if (typeof key === "string" || !valid(key.partition, binding.idChars)) throw new Error("Invalid entity partition");
       if (key.entity !== undefined && key.entity !== binding.entity) throw new Error("Wrong entity type");
       path = path.replace("{partition}", key.partition);
     } else if (typeof key !== "string") {
@@ -160,7 +185,7 @@ export function bind<State, Command, Outcome extends string,
     return result;
   }
 
-  const access = binding.get === undefined ? {} : { read: bindRead<ReadResult>(revision, binding.get) };
+  const access = binding.get === undefined ? {} : { read: bindRead<ReadResult>(revision, binding.get, binding.idChars) };
   // The binding above requires a GET route exactly when a result type was supplied.
   type Access = [ReadResult] extends [never] ? {} : { read: ReturnType<typeof bindRead<ReadResult>> };
   return Object.freeze({ ...binding, load, invoke, ...access as Access });

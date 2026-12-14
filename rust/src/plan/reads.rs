@@ -20,11 +20,12 @@ pub(super) struct Get {
     path: String,
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct Prepared {
+    #[cfg(feature = "host")]
     pub(crate) partition: String,
     pub(crate) path: String,
     pub(super) result: Shape,
+    #[cfg(feature = "host")]
     slots: Vec<usize>,
 }
 
@@ -61,15 +62,17 @@ impl Get {
         }
         result.validate(enums, false)?;
         Ok(Prepared {
+            #[cfg(feature = "host")]
             partition: self.partition,
             path: self.path,
             result,
+            #[cfg(feature = "host")]
             slots,
         })
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "host")]
 impl Prepared {
     pub(crate) fn project<'a>(
         &'a self,

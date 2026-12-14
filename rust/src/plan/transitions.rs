@@ -13,7 +13,7 @@ pub(super) struct Outputs {
 
 pub(super) struct Response {
     pub(super) wire: String,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(feature = "host")]
     pub(super) code: u16,
 }
 
@@ -57,7 +57,16 @@ pub(super) fn responses(
         };
         if !(200..600).contains(&code)
             || matches!(code, 204 | 205 | 304)
-            || result.insert(id.clone(), Response { wire, code }).is_some()
+            || result
+                .insert(
+                    id.clone(),
+                    Response {
+                        wire,
+                        #[cfg(feature = "host")]
+                        code,
+                    },
+                )
+                .is_some()
         {
             return Err(format!("invalid or duplicate response '{id}' ({code})"));
         }
@@ -211,7 +220,7 @@ impl Plan {
 }
 
 impl Decision<'_> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "host")]
     pub(crate) fn status(&self) -> u16 {
         self.outcome.code
     }

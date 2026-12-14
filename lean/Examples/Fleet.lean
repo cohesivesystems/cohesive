@@ -1,12 +1,19 @@
 import Cohesive.Portable
 
 open Cohesive Cohesive.Portable
-open scoped Cohesive.TransitionSyntax
+open scoped Cohesive.TransitionSyntax Cohesive.Schema
 
-def Driver := shape { Active : flag, RemainingBlockers : integer, Label : text }
-def ActivateDriver := shape { ExpectedBlockers : integer }
+abbrev BlockerCount : Refinement where
+  id := "fleet/blockers"
+  revision := 1
+  code := "blockers.int32"
+  message := "Use a signed 32-bit blocker count."
+  bounds := .range Int32.minValue.toInt Int32.maxValue.toInt
 
-def safe : Expr Driver .nil flag :=
+def Driver := schema { Active : flag, RemainingBlockers : BlockerCount, Label : text }
+def ActivateDriver := schema { ExpectedBlockers : BlockerCount }
+
+def safe : Expr Driver.shape .nil flag :=
   .choose (transitionExpr% entity.Active) (transitionExpr% entity.RemainingBlockers == 0) (.lit true)
 
 -- Kernel-checked meaning of the property. Inductiveness is checked separately on every export.
@@ -39,16 +46,16 @@ def fleet : Application Driver ActivateDriver where
 
 def main (args : List String) : IO Unit := do
   if args == ["check"] then
-    let commands : List (Record ActivateDriver) := [(-1, ()), (0, ()), (1, ())]
+    let commands : List (Record ActivateDriver.shape) := [(-1, ()), (0, ()), (1, ())]
     for (id, seed) in fleet.seeds do
       if let some trace := fleet.counterexample commands 4 seed then
-        throw (IO.userError s!"{id}: {(Lean.toJson (trace.map (encode ActivateDriver))).compress}")
+        throw (IO.userError s!"{id}: {(Lean.toJson (trace.map (encode ActivateDriver.shape))).compress}")
     IO.println "bounded check passed (seeded states, depth 4, expected blockers -1/0/1)"
   else if args == ["fixtures"] then
     for active in [false, true] do
       for n in [-1, 0, 1] do
         for expected in [-1, 0, 1] do
-          let x : Record Driver := (active, n, "pending", ())
+          let x : Record Driver.shape := (active, n, "pending", ())
           if safe.eval x () then
             IO.println (fixture fleet x (expected, ())).compress
   else

@@ -1,6 +1,9 @@
 //! Synchronous ABI v1. One instance owns one prepared plan and a reusable mailbox.
 //! The caller copies bytes before the next call. No caller-supplied pointer is dereferenced.
-use crate::{Plan, plan::Object};
+use crate::{
+    Plan,
+    plan::{Failure, Object},
+};
 use std::cell::RefCell;
 
 thread_local! {
@@ -53,18 +56,14 @@ pub extern "C" fn preview_v1() -> i32 {
             let (state, command): (Object, serde_json::Value) =
                 serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
             let before = plan.snapshot(state)?;
-            if !plan.safe(&before) {
-                return Err("snapshot violates invariant".into());
-            }
-            let cmd = match plan.command_row(command) {
-                Ok(row) => row,
-                Err(issues) if plan.structured_errors() => {
-                    return serde_json::to_vec(&issues).map_err(|e| e.to_string());
+            match plan.execute(command, || Ok(&before)) {
+                Ok((_, decision)) => serde_json::to_vec(&decision.response(plan)),
+                Err(Failure::Input(issues)) => serde_json::to_vec(&issues),
+                Err(Failure::Malformed(e) | Failure::Snapshot(e) | Failure::Execution(e)) => {
+                    return Err(e);
                 }
-                Err(issues) => return Err(issues.first()),
-            };
-            let result = plan.decide(&before, &cmd)?;
-            serde_json::to_vec(&result.response(plan)).map_err(|e| e.to_string())
+            }
+            .map_err(|e| e.to_string())
         })
     })
 }
@@ -84,4 +83,65 @@ pub extern "C" fn validate_v1() -> i32 {
             .map_err(|e| e.to_string())
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn call(entry: extern "C" fn() -> i32, bytes: &[u8]) -> Result<Value, String> {
+        input(bytes.len());
+        BYTES.with_borrow_mut(|buf| buf.copy_from_slice(bytes));
+        let size = entry();
+        BYTES.with_borrow(|buf| {
+            assert_eq!(size.unsigned_abs() as usize, buf.len());
+            if size < 0 {
+                Err(String::from_utf8(buf.clone()).unwrap())
+            } else {
+                Ok(serde_json::from_slice(buf).unwrap())
+            }
+        })
+    }
+
+    fn load() {
+        let model = json!({
+            "version":3, "entity":"Test", "operation":"Run", "source":"test",
+            "repository":"atomicEntity", "verification":"z3-unsat",
+            "state":[["ok","flag"]], "invariant":{"entity":"ok"},
+            "command":[["tags",{"collection":[["label","text"]]}],["active","flag"]],
+            "validation":{"defaults":[["active","missing",true]],"rules":[]},
+            "guards":[], "body":{"ret":"ok"}, "responses":[["ok",200]],
+            "post":"/rows/{id}", "seeds":[]
+        });
+        let artifact = crate::package(&model.to_string());
+        let revision = call(load_v1, artifact.as_bytes()).unwrap();
+        assert_eq!(revision.as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn normalization_preserves_admitted_fields_and_defaults() {
+        load();
+        let result = call(validate_v1, br#"{"tags":[{"label":"A","other":2}]}"#).unwrap();
+        assert_eq!(
+            result,
+            json!({"value":{"tags":[{"label":"A"}],"active":true}})
+        );
+        let invalid = call(validate_v1, br#"{"tags":[{}]}"#).unwrap();
+        assert_eq!(invalid["errors"][0]["path"], "/tags/0/label");
+    }
+
+    #[test]
+    fn bad_snapshot_and_failed_reload_leave_the_original_plan_usable() {
+        load();
+        assert!(call(load_v1, b"{}").is_err());
+        assert!(
+            call(preview_v1, br#"[{"ok":false},{"tags":[]}]"#)
+                .unwrap_err()
+                .contains("invariant")
+        );
+        let result = call(preview_v1, br#"[{"ok":true},{"tags":[]}]"#).unwrap();
+        assert_eq!(result["after"], json!({"ok":true}));
+        assert_eq!(result["outcome"], "ok");
+    }
 }

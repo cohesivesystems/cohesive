@@ -2,10 +2,10 @@
 mod plan;
 pub use plan::{Plan, package};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "host")]
 mod host;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "host")]
 pub use host::Host;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, not(feature = "host")))]
 mod wasm;
