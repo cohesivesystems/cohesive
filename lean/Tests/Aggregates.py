@@ -66,7 +66,7 @@ def check(runtime, path, suites, package, postgres):
 
     batches = []
     simple = ("active", "counts", "filtered", "stats", "spread", "mean", "global")
-    for name in (*simple, "correlated", "joined", "lineCount", "scalar", "joinSingle",
+    for name in (*simple, "selectedOrders", "correlated", "joined", "lineCount", "scalar", "joinSingle",
                  "fulfillment/order-coverage", "joinedTotals", "rawTotals", "byParent", "repeated", "exists", "perOrder"):
         suite = suites[name]
         if name == "active":

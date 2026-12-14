@@ -243,7 +243,11 @@ impl Issues {
 }
 
 // One decoder for defaults, snapshots, command fields and collection members.
-fn scalar(raw: Json, k: &Kind, enums: &Catalog) -> Result<Value, (&'static str, String)> {
+pub(super) fn scalar(
+    raw: Json,
+    k: &Kind,
+    enums: &Catalog,
+) -> Result<Value, (&'static str, String)> {
     if raw.is_null() {
         return Err(("null", "Null is not allowed.".into()));
     }

@@ -33,6 +33,15 @@ private def orders := relation sources fun p : DemandFilter => {
   select { id := o.id, status := o.status, next := p.minimum + 1 }
 }
 
+-- Exercise enum wire values and flag parameters alongside signed thresholds
+-- and quoted text. No SQL-specific parameter conversions in the model.
+private def selectedOrders := relation sources fun p :
+    (shape { id : text, status : enumeration OrderStatus, keep : flag }) => {
+  from o in Order where o.id == p.id && o.status == p.status && p.keep
+  groupBy { status := o.status } into g
+  aggregate { status := g.status, n := count() }
+}
+
 -- A narrower request has no dependency on quantity, released or inventory.
 private def reservationIds := relation sources fun p : (shape { id : text }) => {
   from r in Reservation where r.orderId == p.id
@@ -186,3 +195,8 @@ def main : IO Unit := do
   suite "lineCount" lineCount matrix
   suite "report" report matrix
   suite "orders" orders matrix
+  suite "selectedOrders" selectedOrders [
+    ("west", withItems, "A", OrderStatus.member "draft", true, ()),
+    ("west", withItems, "A", OrderStatus.member "draft", false, ()),
+    ("west", withItems, "A", OrderStatus.member "submitted", true, ()),
+    ("west", withItems, "O'Brien", OrderStatus.member "draft", true, ())]

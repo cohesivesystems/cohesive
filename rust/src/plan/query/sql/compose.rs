@@ -501,6 +501,8 @@ impl Dialect {
             node: "root",
             location: domain.to_owned(),
             action: Action::Statement {
+                #[cfg(feature = "host")]
+                dialect: self,
                 statement,
                 parameters: slots.0,
                 aggregate: Some(AggregateContract {

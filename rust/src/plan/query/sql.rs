@@ -12,9 +12,12 @@ use serde::Serialize;
 mod aggregate;
 mod compose;
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Dialect {
+/// SQL grammar, parameter conventions and result encodings of a placed query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    /// PostgreSQL with signed bigint and native Boolean parameters.
     Postgres,
+    /// SQLite with integer flags and signed integer parameters.
     Sqlite,
 }
 
@@ -103,7 +106,7 @@ impl Dialect {
         }
     }
 
-    pub fn validate(
+    pub(super) fn validate(
         self,
         table: &Table,
         source: &Input<'_>,
@@ -220,7 +223,7 @@ impl Dialect {
         })
     }
 
-    pub fn compile(
+    pub(super) fn compile(
         self,
         table: &Table,
         plan: &Lookup<'_>,
@@ -314,6 +317,8 @@ impl Dialect {
             node,
             location: plan.left.binding.domain.clone(),
             action: Action::Statement {
+                #[cfg(feature = "host")]
+                dialect: self,
                 statement,
                 parameters: slots.0,
                 aggregate: None,

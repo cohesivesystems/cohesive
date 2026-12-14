@@ -5,6 +5,8 @@ mod adapter;
 mod aggregate;
 mod batch;
 mod eval;
+#[cfg(feature = "host")]
+pub(crate) mod live;
 mod placement;
 mod requirements;
 mod sql;
@@ -130,16 +132,20 @@ impl QueryPlan {
         self.output(self.plan.run(&tables, &args))
     }
 
-    fn snapshot(&self, partition: &str, request: &[u8]) -> Check<(Row, Vec<Vec<Row>>)> {
+    fn arguments(&self, partition: &str, args: Object) -> Check<Row> {
         if partition.is_empty() {
             return Err("empty query partition".into());
         }
-        let mut input: Input =
-            serde_json::from_slice(request).map_err(|e| format!("query input: {e}"))?;
-        if input.args.len() != self.params.0.len() {
+        if args.len() != self.params.0.len() {
             return Err("query argument count mismatch".into());
         }
-        let args = self.params.read(input.args, &self.enums)?;
+        self.params.read(args, &self.enums)
+    }
+
+    fn snapshot(&self, partition: &str, request: &[u8]) -> Check<(Row, Vec<Vec<Row>>)> {
+        let mut input: Input =
+            serde_json::from_slice(request).map_err(|e| format!("query input: {e}"))?;
+        let args = self.arguments(partition, input.args)?;
         let mut tables = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
             let entity = &source.entity;

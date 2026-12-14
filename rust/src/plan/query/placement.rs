@@ -116,6 +116,10 @@ pub(super) enum Action {
         work_limit: usize,
     },
     Statement {
+        // The versioned adapter profile is already included in the pin.
+        #[cfg(feature = "host")]
+        #[serde(skip)]
+        dialect: sql::Dialect,
         statement: String,
         parameters: Vec<Parameter>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,7 +164,7 @@ impl Stage {
 
 pub(super) enum Strategy {
     Memory,
-    Statement,
+    Statement(Box<Stage>),
     Split(Batch),
     Unavailable,
 }
@@ -183,6 +187,13 @@ impl PhysicalPlan<'_> {
     /// A database plan still requires a provider to run its statement.
     pub fn available(&self) -> bool {
         !matches!(self.strategy, Strategy::Unavailable)
+    }
+
+    pub(super) fn check_pin(&self, expected: &str) -> Check<()> {
+        if self.fingerprint() != expected {
+            return Err("stale physical plan".into());
+        }
+        Ok(())
     }
 
     /// SHA-256 over logical identity, planning profile, policy, mappings and decision.
@@ -231,15 +242,11 @@ impl QueryPlan {
                 return Ok(Strategy::Memory);
             }
             if let Some(plan) = aggregate::Plan::resolve(self, &bindings)? {
-                stages.push(plan.compile(self)?);
-                return Ok(Strategy::Statement);
+                return Ok(Strategy::Statement(Box::new(plan.compile(self)?)));
             }
             let access = Lookup::resolve(self, &bindings)?;
             match access.statement() {
-                Ok(stage) => {
-                    stages.push(stage);
-                    return Ok(Strategy::Statement);
-                }
+                Ok(stage) => return Ok(Strategy::Statement(Box::new(stage))),
                 Err(issue) => rejected.push(("database", issue)),
             }
             let Policy::BoundedMixed(limits) = deployment.policy else {
@@ -266,9 +273,15 @@ impl QueryPlan {
         });
         let (location, decision) = match strategy {
             Strategy::Memory => ("memory", "native"),
-            Strategy::Statement => ("database", "constrained"),
+            Strategy::Statement(_) => ("database", "constrained"),
             Strategy::Split(_) => ("mixed", "composed"),
             Strategy::Unavailable => ("unavailable", "unavailable"),
+        };
+        // Execution and explanation consume the same typed statement. Never
+        // accept a serialized plan or parse SQL back out of a report.
+        let stages = match &strategy {
+            Strategy::Statement(stage) => std::slice::from_ref(stage.as_ref()),
+            _ => stages.as_slice(),
         };
         let rejected: Vec<_> = rejected
             .into_iter()

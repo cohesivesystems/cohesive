@@ -89,6 +89,39 @@ under memory, PostgreSQL and bounded mixed policies before reading any rows.
 [Aggregate pushdown](AGGREGATES.md) walks through fulfillment on PostgreSQL and
 SQLite, including grouped joins, correlated children and failure ordering.
 
+### Native execution boundary
+
+A native host can supply a [`QueryDriver`](src/plan/query/live/mod.rs) for
+one database domain. Bind the admitted physical plan to the approved pin
+once and reuse the reader across invocations. For example, given a
+host-owned driver, trusted partition and the two deployment artifacts,
+
+```rust
+use cohesive_host::{QueryDriver, QueryLimits, QueryPlan};
+
+async fn coverage(driver: &impl QueryDriver, artifact: &[u8], deployment: &[u8],
+                  pin: &str, partition: &str) -> Result<serde_json::Value, String> {
+    let query = QueryPlan::load(artifact)?;
+    let plan = query.place(Some(deployment))?;
+    let reader = plan.live(pin, driver, QueryLimits::default())?;
+    reader.execute(partition, br#"{"args":{"orderId":"A","minimum":0}}"#).await
+}
+```
+
+Use this API on Tokio. The caller supplies only named arguments and an
+authorized partition. The driver receives the generated SQL and positional
+values after input validation. It owns connection acquisition, execution,
+native cancellation and cleanup. Only complete database placements qualify.
+The [C# comparison](RELATIONS-PARITY.md) records the ownership decisions.
+
+Default limits are 10,000 top-level and collected rows combined, 8 MiB of
+provider JSON and a 10-second timeout for the driver future. A timeout drops
+the future. Provider work can outlive that deadline. A single JSON cell can
+already be buffered by the engine or driver before its size is checked.
+The byte budget covers returned cell contents, excluding protocol overhead.
+Successful statements return the same rows or named failures as the local
+runner. An aggregate input probe can also return a `workLimit` error.
+
 ## Linked applications
 
 The [native runtime](src/host/runtime.rs) accepts the original standalone

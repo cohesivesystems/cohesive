@@ -53,6 +53,29 @@ parent position its own identity and preserve that identity through each
 reduction. Test repeated keys, empty global groups, missing rows and error
 precedence with the [Lean fixtures](../lean/Tests/Queries.lean).
 
+## Connecting an execution driver
+
+The [native query boundary](src/plan/query/live/mod.rs) borrows the typed
+statement retained by the planner. The connection registry belongs to the
+host. The deployment and explanation contain no connection strings. The
+registry must establish that a driver really serves the named execution
+domain. Matching a domain label alone cannot prove that two connections
+reach the same server, database or effective role.
+
+| C# reference | Rust contract and qualification |
+| --- | --- |
+| [PostgresQueryRowsReader](../src/adapters/Cohesive.Adapters.Postgres/PostgresQueryRowsReader.cs) and [tests](../src/Cohesive.Tests/Postgres/PostgresRelationQueryCompilerTests.cs) | Match the planned database and resolve argument slots before I/O. Reject stale pins, mixed execution, malformed arguments and mismatched providers. Fail the whole invocation on result overflow. |
+| [PostgresNpgsqlExecution](../src/adapters/Cohesive.Adapters.Postgres/PostgresNpgsqlExecution.cs) | Bind provider values by type. Consume results sequentially under a deadline. The current Rust SQL contract returns a single JSON column with an ordered stream of records or one aggregate envelope. Row and byte limits apply before publication. |
+| [SqliteDatabase](../src/adapters/Cohesive.Adapters.SQLite/SqliteDatabase.cs) and [command scope](../src/adapters/Cohesive.Adapters.SQLite/SqliteCommandScope.cs) | Keep command reuse within the owning connection. Read existing files without creating, migrating or changing their durability profile. A caller deadline needs a separate native interrupt or lock-wait policy to limit work after cancellation. |
+| [SQLite row reader](../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryRowReader.cs) and [tests](../src/Cohesive.Adapters.SQLite.Tests/SqliteRelationQueryRowReaderTests.cs) | Validate the complete [result layout](src/plan/query/live/result.rs), including enum tokens, i64 bounds, nested collections and optional records. An invalid final row must invalidate all prior rows in the request. |
+
+The C# SQLite write profile configures WAL, foreign keys, synchronization
+and a minimum engine version. A query-only adapter must never silently
+adopt those write-side responsibilities. Similarly, PostgreSQL session
+leases protect cooperating operator writes. A single query obtains a
+statement snapshot without taking a lease. Callers needing a shared
+transaction across multiple queries require a separate ownership contract.
+
 ## Remaining differences
 
 - **Composition.** The C# adapter finds a unique maximal closed projection

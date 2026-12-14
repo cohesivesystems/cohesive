@@ -36,6 +36,10 @@ mod host;
 #[cfg(feature = "host")]
 pub use host::{Host, Runtime};
 #[cfg(feature = "host")]
+pub use plan::query::live::{
+    LiveQuery, QueryCommand, QueryDialect, QueryDriver, QueryLimits, QueryParameter,
+};
+#[cfg(feature = "host")]
 pub use plan::schedule::Schedule;
 
 #[cfg(any(test, not(feature = "host")))]

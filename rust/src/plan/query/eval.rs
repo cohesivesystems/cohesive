@@ -8,7 +8,7 @@ use super::{
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Failure {
     Overflow(String),

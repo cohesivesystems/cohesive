@@ -150,9 +150,7 @@ impl PhysicalPlan<'_> {
     /// expected physical fingerprint before decoding rows. Live database
     /// statements are deliberately never redirected to this fixture executor.
     pub fn simulator(&self, pin: &str) -> Check<impl Fn(&str, &[u8]) -> Check<Json> + '_> {
-        if pin != self.fingerprint() {
-            return Err("stale physical plan".into());
-        }
+        self.check_pin(pin)?;
         let Strategy::Split(batch) = &self.strategy else {
             return Err("simulation requires an admitted mixed plan".into());
         };
