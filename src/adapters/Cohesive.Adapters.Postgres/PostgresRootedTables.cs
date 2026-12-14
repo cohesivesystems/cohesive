@@ -1,6 +1,7 @@
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Cohesive.Adapters.Sql;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Execution;
@@ -20,7 +21,7 @@ public static class PostgresRootedView
 
 /// <summary>Single-use binding for one view. Record constructor parameters map by CLR property name.
 /// Each table lookup consumes the page budget, including one extra row to detect incomplete input.</summary>
-public sealed class PostgresRootedTables<TRoot> where TRoot : class
+public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
 {
     readonly NpgsqlConnection sql;
     readonly string table;
@@ -29,7 +30,7 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
     readonly RootedPageLimits limits;
     readonly RootedPageSources sources = new();
     delegate Task<Action<RelationQueryInMemorySources>> ReadResult(NpgsqlDataReader? rows, int limit, CancellationToken ct);
-    sealed record TableRead(string Sql, ReadResult Read);
+    sealed record TableRead(string Sql, ReadResult Read, TableBinding Binding);
     readonly Dictionary<Type, TableRead> tables = [];
     bool built;
     bool grouped;
@@ -89,7 +90,7 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
                 result.Add(read.Map(rows));
             }
             return sources => sources.Bind(result);
-        }));
+        }, new TableBinding(table, column, read.Fields)));
         return this;
     }
 
@@ -145,13 +146,14 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
         var view = new PostgresRootedView<TRoot, TDocument>(sql, name, relation, sources, table, key,
             reader.Map, documentId, limits, schema, storageSchema, operatorDataSource: operatorDataSource)
         {
-            GroupDependenciesByRoot = grouped
+            GroupDependenciesByRoot = grouped,
+            SourceQueries = CompileSourceQueries(relation, reader.Fields)
         };
         built = true;
         return view;
     }
 
-    sealed record RecordReader<T>(string[] Columns, Func<NpgsqlDataReader, T> Map)
+    sealed record RecordReader<T>(string[] Columns, Dictionary<string, string> Fields, Func<NpgsqlDataReader, T> Map)
     {
         // Compile once per record type. Resolve names on the current result because root tables
         // can have additional columns and PostgreSQL column order need not match the constructor.
@@ -164,6 +166,7 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
                 throw new ArgumentException($"{typeof(T)} needs one public record constructor.");
             var row = Expression.Parameter(typeof(NpgsqlDataReader));
             var names = new List<string>();
+            var fields = new Dictionary<string, string>(StringComparer.Ordinal);
             var args = new List<Expression>();
             var nullability = new NullabilityInfoContext();
             foreach (var parameter in ctor.GetParameters())
@@ -175,6 +178,11 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
                 if (names.Contains(name))
                     throw new ArgumentException($"Duplicate PostgreSQL column '{name}' for {typeof(T)}.");
                 names.Add(name);
+                if (property.PropertyType == typeof(string))
+                {
+                    var field = property.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name ?? property.Name;
+                    if (!fields.TryAdd(field, name)) fields[field] = ""; // Ambiguous semantic name.
+                }
                 var ordinal = Expression.Call(row, nameof(NpgsqlDataReader.GetOrdinal), null, Expression.Constant(name));
                 Expression value = Expression.Call(row, nameof(NpgsqlDataReader.GetFieldValue), [parameter.ParameterType], ordinal);
                 if (nullability.Create(parameter).ReadState == NullabilityState.Nullable)
@@ -182,7 +190,7 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
                         Expression.Default(parameter.ParameterType), value);
                 args.Add(value);
             }
-            return new(names.ToArray(), Expression.Lambda<Func<NpgsqlDataReader, T>>(Expression.New(ctor, args), row).Compile());
+            return new(names.ToArray(), fields, Expression.Lambda<Func<NpgsqlDataReader, T>>(Expression.New(ctor, args), row).Compile());
         }
     }
 }

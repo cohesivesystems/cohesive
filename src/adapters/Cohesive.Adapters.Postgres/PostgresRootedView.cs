@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text.Json;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
@@ -50,6 +51,26 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     /// <summary>Use the schema-wide grouped layout. Defaults to individual dependency rows.</summary>
     public bool GroupDependenciesByRoot { get; init; }
+
+    readonly ImmutableSortedDictionary<string, SourceQuery> sourceQueries =
+        ImmutableSortedDictionary<string, SourceQuery>.Empty;
+
+    /// <summary>Traversal input IDs resolved against current source rows instead of published memberships.</summary>
+    public IEnumerable<string> SourceLookupInputs => sourceQueries.Keys;
+
+    internal ImmutableSortedDictionary<string, SourceQuery> SourceQueries
+    {
+        init
+        {
+            sourceQueries = value;
+            // A persisted writer must never bind to a generation that omitted its dependency rows.
+            if (value.Count == 0) return;
+            revision = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                new { Profile = "cohesive/rooted/source/v1", revision, Queries = value })));
+        }
+    }
+
+    bool StoresDependencies => sourceQueries.Count == 0 || sourceQueries.Count < routes.Count;
 
     readonly NpgsqlConnection sql;
     readonly Dictionary<string, RelationQueryTraversalInputContract> routes;
@@ -110,7 +131,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         keyColumn = rootKey;
         routes = CompileRoutes(relation.Plan.InputContract.Traversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
-            limits, schema, storageSchema, maxReplayRounds) { GroupDependenciesByRoot = GroupDependenciesByRoot };
+            limits, schema, storageSchema, maxReplayRounds) { GroupDependenciesByRoot = GroupDependenciesByRoot, SourceQueries = sourceQueries };
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
         view = name;
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
@@ -322,7 +343,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             await ReplayRound(generation, WriteMode.Replay, ct);
             if (await TryPublish(generation, drain: round == maxReplayRounds - 1, ct))
             {
-                if (GroupDependenciesByRoot)
+                if (GroupDependenciesByRoot && StoresDependencies)
                     await RefreshDependencyStatistics(ct);
                 return count;
             }
@@ -663,11 +684,15 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     {
         long count = 0;
         var cursor = "";
-        var query = ReversePageSql(keys.Length);
+        var direct = sourceQueries.GetValueOrDefault(input);
+        var query = direct is null ? ReversePageSql(keys.Length)
+            : keys.Length == 1 ? direct.Single : direct.Multiple;
         while (true)
         {
             List<string> ids = [];
-            await using (var page = Command(query, generation, cursor, pageSize, keys, input))
+            await using (var page = direct is null
+                ? Command(query, generation, cursor, pageSize, keys, input)
+                : Command(query, cursor, keys.Length == 1 ? (object)keys[0] : keys, pageSize))
             await using (var reader = await page.ExecuteReaderAsync(ct))
             {
                 while (await reader.ReadAsync(ct))
@@ -714,24 +739,43 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         // A resumed scan may revisit rows written by an interrupted replay. Delete only
         // missing documents so the foreign key retains dependencies for surviving roots.
         await using var batch = new NpgsqlBatch(sql);
-        NpgsqlBatchCommand Add(string text, params object[] values)
-        {
-            var command = new NpgsqlBatchCommand(text);
-            foreach (var value in values)
-                command.Parameters.AddWithValue(value);
-            batch.BatchCommands.Add(command);
-            return command;
-        }
-
         if (present.Count != ids.Count)
-            Add($"delete from {store}.cohesive_root_documents where scope=$1 and root=any($2)",
+            Add(batch, $"delete from {store}.cohesive_root_documents where scope=$1 and root=any($2)",
                 generation, ids.Except(present, StringComparer.Ordinal).ToArray());
-        Add($"""
+        Add(batch, $"""
             insert into {store}.cohesive_root_documents
             select $1, root, body from jsonb_to_recordset($2::jsonb) d(root text, body jsonb)
             on conflict (scope, root) do update set body=excluded.body
             """, generation, JsonSerializer.Serialize(present.Select(root => new { root, body = bodies.GetValueOrDefault(root) })));
 
+        if (StoresDependencies)
+        {
+            if (sourceQueries.Count != 0)
+                dependencies = dependencies.Where(d => !sourceQueries.ContainsKey(d.Input.Value)).ToArray();
+            AddDependencies(batch, mode, generation, present, dependencies);
+        }
+        var advance = mode == WriteMode.Scan ? Add(batch, $"""
+            update {store}.cohesive_root_generations set last_root=$2 where id=$1 and last_root is not null
+            """, generation, ids[^1]) : null;
+        await batch.ExecuteNonQueryAsync(ct);
+        if (advance is not null && advance.Rows != 1)
+            throw new InvalidOperationException("Cannot checkpoint an inactive build.");
+        if (transaction != null)
+            await transaction.CommitAsync(ct);
+    }
+
+    static NpgsqlBatchCommand Add(NpgsqlBatch batch, string text, params object[] values)
+    {
+        var command = new NpgsqlBatchCommand(text);
+        foreach (var value in values)
+            command.Parameters.AddWithValue(value);
+        batch.BatchCommands.Add(command);
+        return command;
+    }
+
+    void AddDependencies(NpgsqlBatch batch, WriteMode mode, Guid generation, HashSet<string> present,
+        IReadOnlyCollection<RootDependency> dependencies)
+    {
         // Fill the columns together so PostgreSQL can zip them without JSON field names or parsing.
         var inputs = new string[dependencies.Count];
         var lookups = new string[inputs.Length];
@@ -756,7 +800,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
                    where prior.scope=$1 and prior.root=r.id)
                 is distinct from coalesce(p.keys, array[]::text[])
             """ : "";
-        Add(GroupDependenciesByRoot ? $"""
+        var query = GroupDependenciesByRoot ? $"""
             with packed as (
                 select root collate "C" as root,
                     array_agg({DependencyToken()} order by input_id collate "C", lookup collate "C") as keys
@@ -783,15 +827,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             )
             insert into {store}.cohesive_root_dependencies (scope, input_id, lookup, root)
             select $1, added.* from (select * from wanted except select * from existing) added
-            """, generation, inputs, lookups, owners, present.ToArray());
-        var advance = mode == WriteMode.Scan ? Add($"""
-            update {store}.cohesive_root_generations set last_root=$2 where id=$1 and last_root is not null
-            """, generation, ids[^1]) : null;
-        await batch.ExecuteNonQueryAsync(ct);
-        if (advance is not null && advance.Rows != 1)
-            throw new InvalidOperationException("Cannot checkpoint an inactive build.");
-        if (transaction != null)
-            await transaction.CommitAsync(ct);
+            """;
+        Add(batch, query, generation, inputs, lookups, owners, present.ToArray());
     }
 
     NpgsqlCommand Command(string text, params object[] values)

@@ -192,3 +192,34 @@ For live updates and replay, the view compares each sorted key array with the st
 When a change affects one lookup key, v4 passes it directly to PostgreSQL. With up-to-date array statistics, the planner can use GIN for a rare key or walk the ordered primary key for a widely shared one, stopping at the page limit. A move affecting multiple keys still merges ordered pages and removes duplicate roots.
 
 For an existing SDK-managed v3 store, stop all readers and writers, back up the store, and use an owner connection with room for a temporary copy and index build. Call `await view.MigrateDependenciesByRootAsync(ct)` on a grouped binding **instead of** the first InitializeAsync. This offline operation takes an exclusive table lock, rewrites all generations in one transaction and advances the schema version. It preserves pending receipts and scan positions. A failed transaction leaves v3 intact. Retry on v4 is safe. Initialize older stores at v3 before opting in. Resume with only v4 bindings. There is no in-place downgrade. Restore the backup to revert.
+
+### Optional source lookups
+
+By default the PostgreSQL view stores the owners observed during materialization.
+If the application can tolerate temporary disagreement with the published view,
+call `.UseSourceLookup<Facility>()` on the typed table builder before `.Open(...)`.
+Repeat for other indexed inputs, or use `.UseSourceLookups()` for all supported paths.
+This choice is independent of grouped storage. Inspect `view.SourceLookupInputs`
+against `plan.TraversalInput<Facility>().Value` to check the effective strategy.
+
+For example, a facility rename can find current loads through the stops table
+even if facilities live in MongoDB. Index stops on (facility_id, load_id)
+and use C-collated text load IDs. A missing facility can still have referencing
+stops. The query deduplicates loads and pages by root ID. Direct children use
+the owner keys in the change images. Forward references use the root table
+or a single intermediate table bound with Table. Longer paths, opaque intermediate
+readers and unsupported field mappings retain persisted dependencies. Use stable
+string identities, matching ordinal equality and complete, unfiltered source tables
+visible to both sessions. Index the reference and join columns before opting in.
+The builder does not inspect database indexes or create them.
+
+Deliver every committed change, including root deletes and both images of owner moves.
+If a stop moves from A to Z and a facility update arrives first, a source lookup can
+refresh Z while A still contains the stop. Delivering the move refreshes both. A lost
+move can leave A stale until a rebuild. Keep persisted lookup for inputs requiring
+the published owner set. Source lookups still enforce the in-memory dependency budget.
+
+Changing the effective routes changes the view revision. Backfill the new revision
+while delivering changes through the published binding, then rebind writers at
+cutover and retry deliveries rejected with RootedViewRevisionChangedException.
+Switching back to stored dependencies also requires a rebuild.
