@@ -273,7 +273,7 @@ internal static class PostgresNpgsqlExecution
         ValueTask<PostgresArrayCell> ReadValue(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
             CancellationToken cancellation, int i) =>
             PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i,
-                command.ResultTypes[i], budget, cancellation, buffered, page.ScalarBytes, utf8Text, page.Modes);
+                command.ResultTypes[i], budget, cancellation, buffered, page.ScalarBytes, utf8Text, page.Modes, page.PreviousRow);
     }
 
     internal static ValueTask ProjectAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,
@@ -1040,7 +1040,8 @@ internal static class PostgresRelationQueryScalarCatalog
     // construction, including provider conversions from other physical widths.
     internal static ValueTask<PostgresArrayCell> ReadArrayCellAsync(NpgsqlDataReader reader, int ordinal,
         PostgresRelationQueryScalarType type, PostgresNpgsqlResultBudget budget, CancellationToken token,
-        bool buffered, byte[] scalarBytes, bool utf8Text = false, PostgresArrayReadMode[]? modes = null)
+        bool buffered, byte[] scalarBytes, bool utf8Text = false, PostgresArrayReadMode[]? modes = null,
+        PostgresArrayCell[]? previousRow = null)
     {
         token.ThrowIfCancellationRequested();
         if (buffered)
@@ -1078,7 +1079,8 @@ internal static class PostgresRelationQueryScalarCatalog
             if (length <= scalarBytes.Length)
             {
                 budget.Consume(length);
-                return ReadWireCellAsync(reader, ordinal, scalarBytes.AsMemory(0, length), mode, token);
+                var previous = mode == PostgresArrayReadMode.Utf8 ? previousRow?[ordinal].Reference as string : null;
+                return ReadWireCellAsync(reader, ordinal, scalarBytes.AsMemory(0, length), mode, token, previous);
             }
         }
         if (type is PostgresRelationQueryScalarType.Int32 or PostgresRelationQueryScalarType.Int64)
@@ -1097,7 +1099,7 @@ internal static class PostgresRelationQueryScalarCatalog
     static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     static ValueTask<PostgresArrayCell> ReadWireCellAsync(NpgsqlDataReader reader, int ordinal,
-        Memory<byte> bytes, PostgresArrayReadMode mode, CancellationToken token)
+        Memory<byte> bytes, PostgresArrayReadMode mode, CancellationToken token, string? previous)
     {
         // A positioned field header guarantees its size, not that its bytes
         // have arrived. Transfer ownership to the async path on a short read.
@@ -1115,34 +1117,38 @@ internal static class PostgresRelationQueryScalarCatalog
             throw;
         }
         if (!read.IsCompletedSuccessfully)
-            return FinishAsync(stream, bytes, read, mode, token);
+            return FinishAsync(stream, bytes, read, mode, token, previous);
 
         var count = read.Result;
         if (count != bytes.Length)
-            return FinishAsync(stream, bytes, new ValueTask<int>(count), mode, token);
+            return FinishAsync(stream, bytes, new ValueTask<int>(count), mode, token, previous);
         stream.Dispose();
-        return new(Decode(bytes.Span, mode));
+        return new(Decode(bytes.Span, mode, previous));
 
         static async ValueTask<PostgresArrayCell> FinishAsync(Stream stream, Memory<byte> bytes,
-            ValueTask<int> pending, PostgresArrayReadMode mode, CancellationToken token)
+            ValueTask<int> pending, PostgresArrayReadMode mode, CancellationToken token, string? previous)
         {
             await using (stream.ConfigureAwait(false))
             {
                 var count = await pending.ConfigureAwait(false);
                 await stream.ReadExactlyAsync(bytes[count..], token).ConfigureAwait(false);
-                return Decode(bytes.Span, mode);
+                return Decode(bytes.Span, mode, previous);
             }
         }
 
-        static PostgresArrayCell Decode(ReadOnlySpan<byte> bytes, PostgresArrayReadMode mode)
+        static PostgresArrayCell Decode(ReadOnlySpan<byte> bytes, PostgresArrayReadMode mode, string? previous)
         {
             if (mode == PostgresArrayReadMode.Int32)
                 return PostgresArrayCell.FromInt32(BinaryPrimitives.ReadInt32BigEndian(bytes));
             if (mode == PostgresArrayReadMode.Int64)
                 return PostgresArrayCell.FromInt64(BinaryPrimitives.ReadInt64BigEndian(bytes));
+            // ASCII equality proves an exact match with already decoded text.
+            // Always charge and read the entire field, including on a match.
+            if (previous is not null && Ascii.Equals(bytes, previous.AsSpan()))
+                return PostgresArrayCell.FromText(previous);
             if (bytes.Contains((byte)0))
                 throw new ArgumentException("A SQL text value cannot contain a zero character.");
-            return PostgresArrayCell.FromObject(StrictUtf8.GetString(bytes));
+            return PostgresArrayCell.FromText(StrictUtf8.GetString(bytes));
         }
     }
 

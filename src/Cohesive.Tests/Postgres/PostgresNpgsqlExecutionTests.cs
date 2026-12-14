@@ -178,6 +178,35 @@ public sealed class PostgresNpgsqlExecutionTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task AdjacentTextReuseIsOrdinalAndChargesEveryOccurrence()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var command = db.CreateCommand("""
+            SELECT 'north'::text, 'North'::text, 'noπ'::text, 'northeast'::text, 'north'::text
+            """);
+        await using var reader = await command.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+        Assert.True(await reader.ReadAsync());
+        var original = new string("north".AsSpan());
+        var prior = Enumerable.Repeat(PostgresArrayCell.FromText(original), 5).ToArray();
+        var scratch = new byte[128];
+        var budget = new PostgresNpgsqlResultBudget(5 + 5 + 4 + 9 + 4);
+        string[] expected = ["north", "North", "noπ", "northeast"];
+        for (var i = 0; i < expected.Length; i++)
+        {
+            Assert.False(await reader.IsDBNullAsync(i));
+            var cell = await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i, Scalar.Text,
+                budget, default, false, scratch, utf8Text: true, previousRow: prior);
+            Assert.Equal(expected[i], cell.Reference);
+            if (i == 0) Assert.Same(original, cell.Reference);
+        }
+        Assert.False(await reader.IsDBNullAsync(4));
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+            await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, 4, Scalar.Text,
+                budget, default, false, scratch, utf8Text: true, previousRow: prior));
+        Assert.Equal(23, budget.ConsumedBytes);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task PositionedUtf8ChecksBytesBeforeCopyingAndPreservesFollowingColumns()
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);

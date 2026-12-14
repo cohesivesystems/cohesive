@@ -220,7 +220,11 @@ public sealed class PostgresArrayProjectionTests
             var ordinary = reader.ReadAsync(0);
             var first = await ordinary;
             Assert.Equal(expected, first);
-            Assert.Equal(expected, await reader.ReadOnceAsync(0));
+            Assert.Same(first[0].Tenant, first[1].Tenant);
+            var nextPage = await reader.ReadOnceAsync(0);
+            Assert.Equal(expected, nextPage);
+            Assert.NotSame(first[0].Tenant, nextPage[0].Tenant);
+            Assert.Same(nextPage[0].Tenant, nextPage[1].Tenant);
             Assert.Same(first, await ordinary);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
                 await reader.ReadOnceAsync(0, new(true)));
