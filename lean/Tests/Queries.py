@@ -123,8 +123,7 @@ def main():
             suites[name] = suite
             compare(path, suite)
         rejected(path, suites)
-        package(path, suites["fulfillment/order-coverage"]["model"])
-        Placement.check(RUNTIME, path, suites, options.postgres)
+        Placement.check(RUNTIME, path, suites, package, options.postgres)
     print(f"{sum(len(s['cases']) for s in suites.values())} Lean decisions matched "
           f"{len(suites)} Rust query plans. Admission and input checks passed.")
 

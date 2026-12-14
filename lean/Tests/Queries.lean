@@ -33,6 +33,12 @@ private def orders := relation sources fun p : DemandFilter => {
   select { id := o.id, status := o.status, next := p.minimum + 1 }
 }
 
+-- A narrower request has no dependency on quantity, released or inventory.
+private def reservationIds := relation sources fun p : (shape { id : text }) => {
+  from r in Reservation where r.orderId == p.id
+  select { reservationId := r.id }
+}
+
 def main : IO Unit := do
   let edge : List (String × sources.Snapshot × Record DemandFilter) :=
     [[Int64.maxValue.toInt, 1, -1], [Int64.maxValue.toInt, 1],
@@ -43,9 +49,10 @@ def main : IO Unit := do
   suite "fulfillment/order-coverage" orderCoverage matrix
   suite "joined" demandWithStock matrix
   suite "global" skuTotals [("west", fixture, "A", "X", ()), ("east", fixture, "C", "X", ())]
-  suite "historical" availability.plan <|
-    ["west", "east"].flatMap fun part =>
-      ["A", "B", "C"].map fun id => (part, withItems, id, ())
+  let byOrder := ["west", "east"].flatMap fun part =>
+    ["A", "B", "C"].map fun id => (part, withItems, id, ())
+  suite "historical" availability.plan byOrder
+  suite "reservationIds" reservationIds byOrder
   suite "stats" stats (matrix ++ edge)
   suite "spread" spread edge
   suite "exists" hasDemand matrix

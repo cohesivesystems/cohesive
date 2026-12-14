@@ -902,7 +902,7 @@ cardinality failures and missing join partners.
 [ReservationAvailability](Examples/ReservationAvailability.lean) exports
 the existing reference-based join. Run `cohesive-runtime explain` with the
 [same artifact and different deployments](../rust/PLACEMENT.md) to see
-which operations run in PostgreSQL, where rows move, and which guarantees
+which operations run in the database, where rows move, and which guarantees
 rule out a split. The [placement tests](Tests/Placement.py) check policy,
 scope, budgets and the full ordered result against Lean.
 

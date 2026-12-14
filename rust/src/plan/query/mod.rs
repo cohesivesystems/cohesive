@@ -1,10 +1,12 @@
 //! Read-only execution of catalog queries. Application and query loaders share
 //! the artifact envelope, source selectors, enum catalog and expression engine.
+mod access;
+mod adapter;
 mod batch;
 mod eval;
 mod placement;
-mod postgres;
 mod requirements;
+mod sql;
 pub use placement::PhysicalPlan;
 mod wire;
 

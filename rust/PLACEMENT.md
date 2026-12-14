@@ -31,6 +31,13 @@ means the supplied evidence meets a compiler recipe. Operators remain
 responsible for validating those claims against the actual storage system.
 The CLI does not open provider connections.
 
+The [C# reconciliation](RELATIONS-PARITY.md) maps each supported behavior
+to a reference implementation and tracks provider-specific gaps. Placement
+v2 changes the deployment and explanation formats. Replace the original
+top-level profile string on each binding with the versioned `adapter`
+object shown in the examples and approve a fresh physical fingerprint.
+The Lean artifact and its logical identity are unchanged.
+
 ## Read the evidence
 
 - `logical` pins the exact Lean artifact. `physical` also covers the planner
@@ -42,14 +49,16 @@ The CLI does not open provider connections.
   the source revision, partition selector and `schema` digest. The digest
   covers the complete entity and referenced enum definitions. Obtain it from
   the memory explanation and verify the actual mapping before pinning it.
-- `profiles` describes the supported methods and required guarantees.
+- `methods` shows each source's advertised operations.
   `bindings` records the deployment's evidence. The caller must trust the
   deployment separately from the model. A domain identifies one execution
   and snapshot boundary. Two servers running PostgreSQL need separate IDs.
 - `stages` exposes the actual statement with positional parameters, projected
   fields, batch size and enforced limits. `$1` is the trusted partition and
   `$2` the named key argument. Bind both as text. `rejected` records why
-  an alternative was unavailable. Source locations identify the Lean export.
+  an alternative was unavailable. Match its stable `code` and logical `node`
+  when tooling needs to distinguish a missing mapping from a policy failure.
+  The report's source location identifies the Lean export.
   Reports omit row values, arguments, credentials and partition tokens.
 
 ## What qualifies
@@ -61,25 +70,42 @@ a single snapshot or switching the split deployment to `databaseOnly`
 rejects the plan. No policy authorizes an implicit fallback to the memory
 runner. `cohesive-runtime query` is always the explicit local interpreter.
 
-The [PostgreSQL recipe](src/plan/query/postgres.rs) accepts a direct
+The [shared lookup planner](src/plan/query/access.rs) accepts a direct
 text-field equality with a named parameter on a scoped scan, followed by
 a flat projection or a left join on text fields with direct projections.
 Both sources need a declared index beginning with partition and lookup key.
 Database execution requires one domain and the same adapter profile.
-Index evidence checks access eligibility. PostgreSQL still chooses its own
+Index evidence checks access eligibility. Each engine still chooses its own
 physical access path. The compiler does not promise a particular index scan.
 
-The `postgres16OrderedV1` contract uses UTF-8 PostgreSQL 16 with tables
-in `public`, non-null scalar columns matching the IR (text including enum
-wire codes, bigint and boolean), binary C collation for keys, and a reserved
-non-null bigint `__ordinal` unique within each partition that encodes source
-order. Text must be PostgreSQL-representable. The restricted SQL renderer
-accepts ASCII letters, digits and underscores up to 63 bytes for emitted
-identifiers. Each JSON object supports up to 50 fields. Partition scope for
-the right side stays in the join condition so absent stock remains visible.
+[Adapter profiles](src/plan/query/adapter.rs) distinguish statement
+compilers from batch readers. The [SQL renderer](src/plan/query/sql.rs)
+checks explicit namespace, table, logical-to-physical column mappings and
+a dedicated non-null signed 64-bit ordinal unique within the partition.
+That ordinal defines source order and witnesses right-side presence. An
+unmatched join produces a missing record. A matched zero stays zero.
+Each JSON object supports up to 50 fields. SQL parameters identify the
+trusted partition separately from an argument with any user-defined name.
 
-The `partitionBatchV1` contract accepts distinct keys in one trusted
+| Profile | Required physical evidence |
+| --- | --- |
+| `postgres16OrderedV2` | UTF-8 PostgreSQL 16, text including enum codes, bigint and Boolean columns, binary C key comparison. Each quoted identifier fits 63 UTF-8 bytes. |
+| `sqliteOrderedV1` | SQLite with JSON functions, text including enum codes, signed 64-bit integer columns and Boolean integers restricted to 0 or 1. Keys use BINARY equality and identifier collisions are checked ignoring ASCII case. |
+
+Only demanded fields require mappings. Columns used for filtering, partition
+scope or correlation count even when they never appear in the result.
+Mapped values must use the declared encoding and be non-null. The deployment
+attests the actual storage domain, including text representability and
+SQLite storage classes. The compiler trusts those facts. See the
+[SQLite comparison](../lean/Tests/Placement.py) for an alternate mapping
+of the same fields using a quoted column name and a different ordinal.
+
+The `partitionBatchV2` contract accepts distinct keys in one trusted
 partition and must return every occurrence in source order within each key.
+The deployment supplies `maxBatchKeys` and `maxKeyBytes`. An oversized
+batch policy fails placement. A key over the UTF-8 limit fails before
+any key batch is sent. The mixed SQL driver requests at most the transfer
+row limit plus one. A consumer must reject an overflow probe row.
 A point reader that discards duplicates cannot satisfy this contract.
 The split requires a different domain and explicit `transfer` grants for
 every intermediate field, including outbound join keys. The authorized
@@ -117,7 +143,9 @@ Input decoding, fixture indexing and final JSON size have no memory cap.
 Use bounded fixtures. Live provider metrics and catalog discovery remain open.
 
 Run `python3 Tests/Queries.py` to compare memory and mixed observations
-with Lean. With the repository's `postgres:16-alpine` Docker image already
-present, add `--postgres` to execute both generated statements in a disposable,
-network-isolated database. The test checks the complete ordered result
-against Lean and the projected driver against the scoped fixture.
+with Lean and execute the generated statements using Python's SQLite
+module. With the repository's `postgres:16-alpine` Docker image already
+present, add `--postgres` to execute the generated statements in a disposable,
+network-isolated database. Both database tests compare the full ordered
+join and an ID-only projection with Lean, and the mixed driver with its
+scoped input fixture.

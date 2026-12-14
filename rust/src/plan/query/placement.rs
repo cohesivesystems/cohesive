@@ -1,6 +1,6 @@
 //! Policy grants permission to consider a placement. Only a successful
 //! adapter lowering supplies evidence that a particular query fits it.
-use super::{batch::Batch, *};
+use super::{access::Lookup, adapter::Binding, batch::Batch, *};
 use serde::Serialize;
 
 #[derive(Deserialize, Serialize)]
@@ -26,71 +26,22 @@ enum Consistency {
     Independent,
 }
 
-/// Versioned adapter contracts. A batched key reader cannot answer a relational
-/// request just because it happens to be deployed beside a SQL source.
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "camelCase")]
-pub(super) enum Profile {
-    Postgres16OrderedV1,
-    PartitionBatchV1,
+/// Stable, machine-readable rejection attached to an occurrence in the
+/// logical tree. The enclosing report carries the Lean declaration.
+#[derive(Serialize)]
+pub(super) struct Issue {
+    code: &'static str,
+    node: &'static str,
+    reason: String,
 }
+pub(super) type Admission<T> = Result<T, Issue>;
 
-#[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-#[serde(rename_all = "camelCase")]
-enum Guarantee {
-    PartitionScope,
-    Complete,
-    OrderedBag,
-    BinaryText,
-    ExactI64,
-    StatementSnapshot,
-}
-
-/// Access methods are narrow contracts. Statement rendering remains the
-/// final check for supported predicates, projection shapes and parameter types.
-#[derive(Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(super) enum Method {
-    ScopedLookup,
-    OrderedLeftJoin,
-    PartitionBatch,
-}
-
-impl Profile {
-    fn methods(self) -> &'static [Method] {
-        use Method::*;
-        match self {
-            Self::Postgres16OrderedV1 => &[ScopedLookup, OrderedLeftJoin],
-            Self::PartitionBatchV1 => &[PartitionBatch],
-        }
+pub(super) fn reject(code: &'static str, node: &'static str, reason: impl Into<String>) -> Issue {
+    Issue {
+        code,
+        node,
+        reason: reason.into(),
     }
-
-    fn guarantees(self) -> impl Iterator<Item = Guarantee> {
-        use Guarantee::*;
-        [PartitionScope, Complete, OrderedBag, BinaryText, ExactI64]
-            .into_iter()
-            .chain(match self {
-                Self::Postgres16OrderedV1 => Some(StatementSnapshot),
-                Self::PartitionBatchV1 => None,
-            })
-    }
-}
-
-/// Trusted deployment evidence. The schema digest covers ordered fields, key
-/// selectors, revision and referenced enum definitions. An index is an ordered
-/// list of logical columns. Transfer permission is denied by default.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Binding {
-    pub id: String,
-    schema: String,
-    pub domain: String,
-    pub profile: Profile,
-    pub relation: String,
-    indexes: BTreeSet<Vec<String>>,
-    guarantees: BTreeSet<Guarantee>,
-    #[serde(default)]
-    pub transfer: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -123,31 +74,13 @@ impl Limits {
     }
 }
 
-impl Binding {
-    pub(super) fn supports(&self, method: Method) -> bool {
-        self.profile.methods().contains(&method)
-    }
-
-    pub(super) fn validate(&self, q: &QueryPlan, index: usize, key: usize) -> Check<()> {
-        let source = &q.sources[index];
-        let fields = &source.entity.fields.0;
-        if self.schema != q.schema(index) {
-            return Err(format!("{}: stale source schema", self.id));
-        }
-        if self.domain.trim().is_empty() || self.relation.trim().is_empty() {
-            return Err(format!("{}: missing execution domain or relation", self.id));
-        }
-        let required = [fields[source.partition].0.clone(), fields[key].0.clone()];
-        if !self.indexes.iter().any(|cols| cols.starts_with(&required)) {
-            return Err(format!("{}: missing scoped index {required:?}", self.id));
-        }
-        for g in self.profile.guarantees() {
-            if !self.guarantees.contains(&g) {
-                return Err(format!("{}: missing guarantee {}", self.id, json!(g)));
-            }
-        }
-        Ok(())
-    }
+/// Scope and user arguments are separate namespaces even if an argument
+/// happens to use the same spelling as the host's partition.
+#[derive(Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Parameter {
+    Partition,
+    Argument(String),
 }
 
 /// Stage roots identify the logical subtree they cover. Auxiliary transfer
@@ -172,7 +105,7 @@ pub(super) enum Action {
     },
     Statement {
         statement: String,
-        parameters: [String; 2],
+        parameters: Vec<Parameter>,
     },
     Transfer {
         fields: Vec<String>,
@@ -183,6 +116,7 @@ pub(super) enum Action {
     PartitionBatch {
         key: String,
         batch_size: usize,
+        max_key_bytes: usize,
         fields: Vec<String>,
     },
     OrderedLeftJoin {
@@ -265,13 +199,14 @@ impl QueryPlan {
         }
         let mut rejected = Vec::new();
         let mut stages = Vec::new();
-        let mut select = || -> Check<Strategy> {
+        let mut select = || -> Admission<Strategy> {
             if matches!(deployment.policy, Policy::Memory) {
                 if !bindings.is_empty() {
-                    return Err(
-                        "memory policy requires caller-owned snapshots without remote bindings"
-                            .into(),
-                    );
+                    return Err(reject(
+                        "policy",
+                        "root",
+                        "memory policy requires caller-owned snapshots without remote bindings",
+                    ));
                 }
                 stages.push(Stage::local(
                     "root",
@@ -281,28 +216,34 @@ impl QueryPlan {
                 ));
                 return Ok(Strategy::Memory);
             }
-            let access = postgres::Access::resolve(self, &bindings)?;
+            let access = Lookup::resolve(self, &bindings)?;
             match access.statement() {
                 Ok(stage) => {
                     stages.push(stage);
                     return Ok(Strategy::Statement);
                 }
-                Err(reason) => {
-                    rejected.push(json!({"candidate":"database","node":"root","reason":reason}))
-                }
+                Err(issue) => rejected.push(("database", issue)),
             }
             let Policy::BoundedMixed(limits) = deployment.policy else {
-                return Err("databaseOnly prohibits local residuals".into());
+                return Err(reject(
+                    "policy",
+                    "root",
+                    "databaseOnly prohibits local residuals",
+                ));
             };
             if deployment.consistency != Consistency::Independent {
-                return Err("split acquisition cannot guarantee a single snapshot".into());
+                return Err(reject(
+                    "consistency",
+                    "root",
+                    "split acquisition cannot guarantee a single snapshot",
+                ));
             }
             let (batch, steps) = access.split(limits)?;
             stages = steps;
             Ok(Strategy::Split(batch))
         };
-        let strategy = select().unwrap_or_else(|reason| {
-            rejected.push(json!({"candidate":"deployment","node":"root","reason":reason}));
+        let strategy = select().unwrap_or_else(|issue| {
+            rejected.push(("deployment", issue));
             Strategy::Unavailable
         });
         let (location, decision) = match strategy {
@@ -311,15 +252,17 @@ impl QueryPlan {
             Strategy::Split(_) => ("mixed", "composed"),
             Strategy::Unavailable => ("unavailable", "unavailable"),
         };
-        let profiles: BTreeMap<_, _> = bindings
-            .values()
-            .map(|b| {
-                let p = b.profile;
-                (
-                    p,
-                    json!({"methods":p.methods(),"requires":p.guarantees().collect::<Vec<_>>()}),
-                )
+        let rejected: Vec<_> = rejected
+            .into_iter()
+            .map(|(candidate, issue)| {
+                let mut detail = json!(issue);
+                detail["candidate"] = json!(candidate);
+                detail
             })
+            .collect();
+        let methods: BTreeMap<_, _> = bindings
+            .iter()
+            .map(|(id, b)| (*id, b.adapter.methods()))
             .collect();
         let mut requirements = self.demands();
         // A statement covers its whole subtree. The local mixed join consumes
@@ -340,9 +283,9 @@ impl QueryPlan {
             }
         }
         let mut report = json!({
-            "planner":"catalog-placement-v1","query":self.target,"source":self.source,
+            "planner":"catalog-placement-v2","query":self.target,"source":self.source,
             "logical":self.revision,"policy":deployment.policy,"consistency":deployment.consistency,
-            "profiles":profiles,"bindings":bindings,"requirements":requirements,"location":location,
+            "methods":methods,"bindings":bindings,"requirements":requirements,"location":location,
             "decision":decision,"stages":stages,"rejected":rejected
         });
         report["physical"] = json!(super::super::fingerprint(&report.to_string()));

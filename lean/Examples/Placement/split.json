@@ -15,7 +15,6 @@
       "id": "example/reservation",
       "schema": "75ff39ab97cf6986b2bca4a4319f66d5cc3abfbd5a1cff7cdb86817a70bbf7db",
       "domain": "orders",
-      "profile": "postgres16OrderedV1",
       "relation": "reservations",
       "indexes": [
         [
@@ -36,13 +35,29 @@
         "sku",
         "quantity",
         "released"
-      ]
+      ],
+      "adapter": {
+        "profile": "postgres16OrderedV2",
+        "namespace": "public",
+        "ordinal": {
+          "column": "__ordinal",
+          "uniqueWithinPartition": true,
+          "nullable": false
+        },
+        "columns": [
+          {"field": "id", "column": "id", "encoding": "text", "nullable": false},
+          {"field": "partition", "column": "partition", "encoding": "text", "nullable": false},
+          {"field": "orderId", "column": "orderId", "encoding": "text", "nullable": false},
+          {"field": "sku", "column": "sku", "encoding": "text", "nullable": false},
+          {"field": "quantity", "column": "quantity", "encoding": "int64", "nullable": false},
+          {"field": "released", "column": "released", "encoding": "boolean", "nullable": false}
+        ]
+      }
     },
     {
       "id": "example/inventory",
       "schema": "186c1bef8d6f24064ed01480679f0740bde083b58d629d36afc8eef9094effb3",
       "domain": "stock",
-      "profile": "partitionBatchV1",
       "relation": "inventory",
       "indexes": [
         [
@@ -60,7 +75,12 @@
       "transfer": [
         "sku",
         "available"
-      ]
+      ],
+      "adapter": {
+        "profile": "partitionBatchV2",
+        "maxBatchKeys": 100,
+        "maxKeyBytes": 256
+      }
     }
   ]
 }

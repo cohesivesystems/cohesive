@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 pub(super) struct Batch {
     pub limits: Limits,
+    pub max_key_bytes: usize,
     pub left: BTreeSet<usize>,
     pub right: BTreeSet<usize>,
     pub left_key: usize,
@@ -88,6 +89,12 @@ impl Batch {
         let mut keys = Vec::new();
         for row in &rows {
             let key = &row[self.left_key];
+            let Value::Text(text) = key else {
+                unreachable!("admitted text key")
+            };
+            if text.len() > self.max_key_bytes {
+                return Err("lookup key byte limit exceeded".to_owned().into());
+            }
             if matches.insert(key, Vec::new()).is_none() {
                 keys.push(key)
             }
