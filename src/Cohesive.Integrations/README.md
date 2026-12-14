@@ -897,3 +897,24 @@ Bind the provider's typed SDK method with `BindSingleAttempt(client.SampleAsync)
 Each explicit invocation makes one attempt. Configure the provider client with retries disabled.
 Cancellation before dispatch skips the call, and a lost reply propagates to the caller; the host decides
 whether a new proposal is appropriate. The surrounding service owns the declared response horizon.
+
+## Entity request effects
+
+An entity can carry a durable obligation to make a keyed request. Declare the request on the entity and bind the transport and worker separately. For a publishing job, admission creates a render obligation. The user can request publication before rendering completes.
+
+```csharp
+var publish = jobs.RequestEffect(exports.Publish,
+    key: j => j.PublishKey, input: j => new(j.Rendered),
+    record: recordPublication, receipt: j => j.Published,
+    reference: r => r.Reference, outstanding: j => j.Publish);
+
+var status = publish.Definition.Inspect(ObservationValue.FromObject(job));
+```
+
+The flag records the obligation. Omit it only when every admitted row owes the request. The receipt is empty until completion. A transition guard such as `j.Publish && j.Rendered != "" && j.Published == ""` supplies the state conditions. A guard on the incoming receipt runs at completion. The definition retains the request and transition references, input field assignments, and guard origins. It contains no provider client, polling configuration or physical column names.
+
+- **Inspection** distinguishes no request, waiting for prerequisites, eligible to try, and locally recorded. A ready row may already have a result at the provider. Inspecting a snapshot never authorizes a commit.
+- **Scope** is existing entities, stable keyed requests with one result, direct field projections, Boolean flags and empty or nonempty text guards. Independent AND terms can be separated. Inseparable state/input terms, unsupported predicates, and machine-bound transitions fail during setup. Recheck the full transition with the actual receipt.
+- **Recovery** requires latched intent and stable request inputs once eligible. Retain the key and provider disposition across worker replacement. For revocable work, retain attempted identities separately and reconcile with the bound provider's `LookupAsync` even after eligibility changes. A lookup miss never triggers a POST in that method. The application must resolve conflicts or escalate unknown outcomes. The polling worker alone does not support revocation.
+
+See the [PostgreSQL realization](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#deliver-from-an-existing-entity) for worker configuration.

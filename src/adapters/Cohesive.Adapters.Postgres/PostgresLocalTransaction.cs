@@ -96,15 +96,20 @@ public sealed class PostgresLocalTransition<TEntity, TInput, TOutcome> where TEn
 
     /// <summary>Lock a scoped row, decide with the canonical interpreter and persist an applied change.
     /// Returns null when the row is absent. Rejections preserve the row and its observation version.</summary>
-    public async Task<PostgresTransitionResult<TEntity, TOutcome>?> ApplyAsync(PostgresLocalTransaction scope,
-        OperationContext context, string partition, string id, TInput input, ActivationId invocation)
+    public Task<PostgresTransitionResult<TEntity, TOutcome>?> ApplyAsync(PostgresLocalTransaction scope,
+        OperationContext context, string partition, string id, TInput input, ActivationId invocation) =>
+        ApplyIfCurrentAsync(scope, context, partition, id, input, invocation, null);
+
+    internal async Task<PostgresTransitionResult<TEntity, TOutcome>?> ApplyIfCurrentAsync(PostgresLocalTransaction scope,
+        OperationContext context, string partition, string id, TInput input, ActivationId invocation,
+        EntityConcurrencyToken? expected)
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(context);
         ArgumentException.ThrowIfNullOrWhiteSpace(partition);
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         var applied = await repository.ApplyLocalAsync(scope.Borrow(registration), context, partition, id,
-            plan, PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(input)), invocation).ConfigureAwait(false);
+            plan, PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(input)), invocation, expected: expected).ConfigureAwait(false);
         if (applied is not { } result) return null;
         var state = result.State.Deserialize<TEntity>()!;
         var outcome = (result.Decision.Outcome?.Value ?? throw new InvalidOperationException("Missing transition outcome.")).Deserialize<TOutcome>()!;
@@ -117,10 +122,11 @@ public sealed partial class PostgresEntityRepository
     internal async Task<(TransitionDecision Decision, ObservationValue State)?> ApplyLocalAsync(
         NpgsqlTransaction transaction, OperationContext context, string partition, string id,
         CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
-        Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null)
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null, EntityConcurrencyToken? expected = null)
     {
         var before = await LockLocalRow(transaction, partition, id, context.CancellationToken).ConfigureAwait(false);
-        if (before is null) return null;
+        // Compare under the same row lock as the transition. A later claim or business write supersedes this reply.
+        if (before is null || (expected.HasValue && before.ConcurrencyToken != expected.Value)) return null;
         if (authorize is not null && !await authorize(context, before).ConfigureAwait(false))
             throw new UnauthorizedAccessException("Access to the locked entity was denied.");
         var decision = TransitionReferenceInterpreter.DecideFullState(plan, invocation, input,
