@@ -138,7 +138,7 @@ async fn workflow_reuses_one_ordered_bag_for_two_passes() {
     let workflow = json!({"id":"test/reuse","revision":1});
     let args = |key: Json| json!({"unused":{"lit":0},"key":key});
     let visit = |next: Json| {
-        json!({"visit":["items","missing",null,
+        json!({"forEach":["items",
         {"perform":[{"someRows":[lookup,args(json!({"input":"$row.id"}))]},
             "advance",{"return":"missing"}]},next]})
     };
@@ -163,10 +163,9 @@ async fn workflow_reuses_one_ordered_bag_for_two_passes() {
         panic!()
     };
     let input = Object::from_iter([("key".into(), json!("start"))]);
+    let request = w.bind(&app, input).unwrap();
     let calls = std::sync::Mutex::new(Vec::new());
-    let result = w
-        .bind(&app, input)
-        .unwrap()
+    let result = request
         .run(
             &app,
             |_, _, _| panic!("unexpected entity step"),
@@ -188,4 +187,21 @@ async fn workflow_reuses_one_ordered_bag_for_two_passes() {
         calls.into_inner().unwrap(),
         ["start", "b", "a", "b", "b", "a", "b"]
     );
+
+    // Both unguarded loops skip an empty bag and reach the next statement.
+    let reads = AtomicUsize::new(0);
+    let empty = request
+        .run(
+            &app,
+            |_, _, _| panic!("unexpected entity step"),
+            |_, _| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Ok(Vec::new()))
+            },
+            std::convert::identity,
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty, ("done", false));
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
 }

@@ -179,10 +179,15 @@ def ready : Workflow FulfillmentRequest CheckResult :=
   }
 ```
 
+Here `parallel all` means both the order and stock checks must succeed
+before the workflow returns `.present`. Either missing row selects
+`.unknown`. The checks do not share a transaction or a snapshot.
+
 Each branch runs its tasks in order until a missing row or a rejected
 command. `all`, `any` and `required N` count successful branches. Even
-`any` waits for the remaining work. `limit` bounds concurrency, so a
-single worker is also a valid schedule. Lean evaluates in branch ID order.
+`any` waits for the remaining work. `limit 2` permits up to two branches
+to run concurrently. A single worker is also a valid schedule.
+Lean evaluates in branch ID order.
 The native host can overlap independent branches. A read shared by two
 branches is legal. A write to the same root and key as another branch's
 read or write rejects the request before any effect.
@@ -219,8 +224,11 @@ def ship : Workflow ShippingRequest Result :=
 settlement cases. Acceptance binds a symbolic receipt in Lean. Refusal
 exits before either branch starts. The notification forwards the receipt.
 The other branch waits for delivery or the deadline in `request.dueAt`.
-`retainMs` specifies how long to retain delivery identities. The successful
-return follows the shared all-join.
+`retainMs` specifies how long to retain delivery identities. The workflow
+returns `.confirmed` once both publication and delivery succeed, in either
+order. If the deadline wins, the [shipping scheduler](Cohesive/Portable/Schedule.lean)
+waits for any outstanding publication acknowledgement before reporting
+`.expired`. It does not retract a notification.
 
 The [authoring monad](Cohesive/Portable/Script.lean) is
 `Workflow.Script input result α`. A helper can accept a
@@ -917,18 +925,34 @@ with `fetch`. Lean infers the row shape from the declaration.
 def review : Workflow DemandFilter Review :=
   workflow "fulfillment/review" 1 fun request => do
     let lines ← fetch demand { orderId := request.orderId, minimum := request.minimum }
-    oneRow line in lines empty .absent many .multiple do
-      require that line.units <= 4 else .bulk
+    let line ← require one lines
+      empty .absent
+      many .multiple
+    require line.units <= 4 else .bulk
     return .standard
 ```
 
-`oneRow` makes both cardinality exceptions explicit. For multiple rows use
-`eachRow line in lines else .empty do`. Direct scalar fields are available
-only inside the row action. They can supply a predicate, entity key or
-typed argument alongside the original request. The [picking walkthrough](../rust/DATABASES.md#use-query-rows-in-a-workflow)
-reuses one result for a capacity check and a second pass of commands.
-Each pass preserves order and duplicates. No command in a pass runs
-until its derived inputs have been validated for every row.
+Choose the construct that expresses the business rule. These forms use the
+already fetched result without issuing another read.
+
+| Workflow statement | Effect |
+| --- | --- |
+| `require nonempty lines else .empty` | Return `.empty` for zero rows. Continue for any positive count. |
+| `for line in lines do` | Run the body sequentially in result order, including duplicates. Skip it for zero rows. |
+| `let line ← require one lines empty .absent many .multiple` | Bind exactly one row for the rest of the block. Otherwise return the corresponding outcome. |
+| `require line.units <= request.capacity else .oversized` | Return `.oversized` from the workflow if the predicate is false, even inside a loop. |
+
+The [picking walkthrough](../rust/DATABASES.md#use-query-rows-in-a-workflow)
+checks nonemptiness once and traverses the same result twice. The first
+pass checks capacity for all groups. The second issues the commands.
+Each pass validates all derived keys and payloads before its first write.
+
+The local runtime supports one active row. Use its direct scalar fields
+alongside the original request for predicates, keys and arguments.
+A loop variable is scoped to its body. A singleton variable is scoped
+to the rest of the workflow block. Neither scope supports another
+`fetch`, nested traversal or suspension. Lean still handles loops over
+ordinary authoring-time collections.
 
 For reference execution, supply `Workflow.run` with a `Workflow.Reader`
 after the point-read and transition callback. Both `require exists` and

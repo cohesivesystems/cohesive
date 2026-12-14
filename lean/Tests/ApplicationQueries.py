@@ -27,25 +27,31 @@ def build(directory):
     write_model(bad, model)
     run(RUNTIME, "stdio", bad, error="unresolved target")
     # The wire decoder must enforce scope and type even for corrupted IR.
-    def reject(change, diagnostic):
+    def reject(change, diagnostic, workflow=3):
         model = json.loads(app.read_bytes())["model"]
-        entry = model["workflows"][3][1]["entry"]
+        entry = model["workflows"][workflow][1]["entry"]
         change(entry)
         write_model(bad, model)
         run(RUNTIME, "stdio", bad, error=diagnostic)
 
-    def visit(entry):
-        return entry["fetch"][3]["visit"]
+    def guard(entry):
+        return entry["fetch"][3]["nonempty"]
+
+    def loop(entry):
+        return guard(entry)[2]["forEach"]
 
     def command(entry):
-        return visit(entry)[4]["visit"][3]["perform"][0]["invokeTransition"]
+        return loop(entry)[2]["forEach"][1]["perform"][0]["invokeTransition"]
 
-    reject(lambda e: visit(e).__setitem__(0, "unknown"), "unbound query result")
+    reject(lambda e: guard(e).__setitem__(0, "unknown"), "unbound query result")
+    reject(lambda e: loop(e).__setitem__(0, "unknown"), "unbound query result")
+    reject(lambda e: e["fetch"][3]["one"].__setitem__(0, "unknown"), "unbound query result", workflow=2)
+    reject(lambda e: e["fetch"][3]["one"].__setitem__(3, "advance"), "advance outside iteration", workflow=2)
     reject(lambda e: command(e).__setitem__(1, "$row.units"), "expected Text")
     reject(lambda e: command(e)[2].update(units={"input": "$row.sku"}), "expected Integer")
     reject(lambda e: command(e)[2].update(units={"input": "$row.total"}), "unknown field")
     reject(lambda e: e["fetch"][2].update(orderId={"input": "$row.sku"}), "unknown field")
-    reject(lambda e: e["fetch"].__setitem__(3, "advance"), "advance outside row scope")
+    reject(lambda e: e["fetch"].__setitem__(3, "advance"), "advance outside iteration")
     standalone = []
     for entry in ("Queries", "ActiveDemand"):
         path = directory / (entry + ".cohesive")

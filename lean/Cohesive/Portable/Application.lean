@@ -300,10 +300,14 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
   /-- Acquire the complete ordered bag once and retain it for the continuation. -/
   | fetch {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
       (args : Expr input .nil (object params)) (next : Body input result) : Body input result
-  /-- Interpret each occurrence sequentially. A multiple-row case requests exactly one.
-  An empty result always has an explicit outcome. -/
-  | visit {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
-      (empty : Case result) (multiple : Option (Case result))
+  /-- Check cardinality without evaluating a query or traversing its rows. -/
+  | nonempty {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
+      (empty : Case result) (next : Body input result) : Body input result
+  /-- Bind the only row for the remainder of the block. Both exceptions are explicit. -/
+  | one {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
+      (empty multiple : Case result) (next : Body (Workflow.Focus input row) result) : Body input result
+  /-- Execute the action in order for each occurrence. Empty results skip to the next step. -/
+  | forEach {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
       (action : Body (Workflow.Focus input row) result) (next : Body input result) : Body input result
   /-- Complete one iteration. Legal only in a row action. -/
   | advance : Body input result
@@ -392,7 +396,8 @@ private def Workflow.checkAccess {i : Shape} (request : Record i) (task : Workfl
 -- Row-derived keys and payloads become available only after a complete read.
 private def Workflow.checkBody {i : Shape} (request : Record i) : Workflow.Body i result → Except String Unit
   | .done _ | .fail _ | .advance => pure ()
-  | .fetch _ _ _ next | .visit _ _ _ _ _ next => checkBody request next
+  | .fetch _ _ _ next | .nonempty _ _ _ next | .forEach _ _ _ next => checkBody request next
+  | .one .. => pure () -- The continuation is checked once its singleton is known.
   | .effect _ => throw "workflow requires a process adapter"
   | .perform task yes no => do
     let _ ← checkAccess request task
@@ -436,7 +441,7 @@ def Workflow.run [Monad m] [MonadExceptOf String m] (w : Workflow input result) 
     (read : Reader m := fun _ _ _ => throwThe String "missing workflow query reader") :
     m (Terminal result) := do
   ofExcept (w.preflight request)
-  let some result ← go request {} w.body | throwThe String "advance outside row scope"
+  let some result ← go request {} w.body | throwThe String "advance outside iteration"
   return result
 where
   perform {i : Shape} (x : Record i) : Task i → m Bool
@@ -446,6 +451,9 @@ where
     | .invoke op k expr => step (.call op ⟨partition, k.read x⟩ (expr.eval x ()))
   -- Only the heterogeneous store erases row types. The linker verifies every
   -- consumer refers to the exact producer. Reusing a name never re-runs SQL.
+  observation (bags : Std.TreeMap String (List Json)) (name : String) : m (List Json) := do
+    let some data := bags[name]? | throwThe String s!"unbound query result '{name}'"
+    return data
   go {i : Shape} (x : Record i) (bags : Std.TreeMap String (List Json)) :
       Body i result → m (Option (Terminal result))
     | .advance => pure none
@@ -454,11 +462,21 @@ where
     | .fetch (row := row) name q args next => do
       let rows ← read q partition (args.eval x ())
       go x (bags.insert name (rows.map (encode row))) next
-    | .visit (row := row) name _ empty multiple action next => do
-      let some data := bags[name]? | throwThe String "unbound query result"
+    | .nonempty name _ empty next => do
+      let data ← observation bags name
       if data.isEmpty then return some ⟨empty, false⟩
-      if let some many := multiple then
-        if data.length != 1 then return some ⟨many, false⟩
+      go x bags next
+    | .one (row := row) name _ empty multiple next => do
+      let data ← observation bags name
+      match data with
+      | [] => return some ⟨empty, false⟩
+      | [item] =>
+        let value ← ofExcept (decode row item)
+        ofExcept (checkBody (value, x) next)
+        go (value, x) bags next
+      | _ => return some ⟨multiple, false⟩
+    | .forEach (row := row) name _ action next => do
+      let data ← observation bags name
       let rows ← ofExcept (data.mapM (decode row))
       for value in rows do
         ofExcept (checkBody (value, x) action)

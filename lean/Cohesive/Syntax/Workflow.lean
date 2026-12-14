@@ -132,27 +132,16 @@ macro_rules
       { id := $id, revision := $revision, source := location%, body := $(← body entry),
         continuations := [$[($labels, $handlers)],*] })
 
--- Expand only the script's enum shorthand. Leave ordinary Lean statements
--- and the scope of their bindings to the native do elaborator.
-private def script (seq : TSyntax ``doSeq) : MacroM Term := do
-  let mut items := #[]
-  for elem in Parser.Term.getDoElems seq do
-    let item ← match elem with
-      | `(doElem| return .$name:ident) => `(doElem| return $(← terminal name))
-      | _ => pure elem
-    items := items.push (← `(doSeqItem| $item:doElem))
-  `(do $items:doSeqItem*)
-
 /-- Suspend until a direct integer field in the workflow input. -/
 scoped syntax:lead "sleepUntil" ident : term
 /-- Capture a complete query result in a lexical workflow binding. -/
 scoped syntax:lead "fetch" ident projectionFields : term
-/-- Visit all observed rows, returning the supplied outcome on an empty bag. -/
-scoped syntax:lead "eachRow" ident "in" ident "else" "." ident "do" doSeq : term
-/-- Enter a singleton scope with separate empty and multiple outcomes. -/
-scoped syntax:lead "oneRow" ident "in" ident &"empty" "." ident &"many" "." ident "do" doSeq : term
+/-- Explicit guard on an already fetched result. -/
+scoped syntax:lead "require" &"nonempty" ident "else" "." ident : term
+/-- Bind the only row for the remainder of the workflow block. -/
+scoped syntax:lead "require" &"one" ident &"empty" "." ident &"many" "." ident : term
 /-- Test a predicate over the input and the current row. -/
-scoped syntax:lead "require" &"that" cohesiveExpr "else" "." ident : term
+scoped syntax:lead "require" cohesiveExpr "else" "." ident : term
 /-- A local task may follow a scheduled continuation. -/
 scoped syntax:lead "require" workflowTask "else" "." ident : term
 /-- A rejection can run a terminal recovery script, including compensation. -/
@@ -168,15 +157,44 @@ scoped syntax:lead "emit" term:max term:max : term
 scoped syntax:lead "await" term:max &"until" ident &"retainMs" num "else" "fail" "." ident : term
 /-- Named scheduled branches, each an ordinary Lean program returning Unit. -/
 scoped syntax:lead "parallel" &"all" "{" (ident ":=" term),+ "}" : term
+
+-- Extend Lean's loop only for fetched workflow rows. Ordinary collections
+-- still use Lean's ForIn, even inside the same authoring script.
+@[scoped doElem_elab Lean.Parser.Term.doFor]
+private def elabRowsFor : Lean.Elab.Do.DoElab := fun stx cont => do
+  let `(doElem| for $x:ident in $rows:ident do $body:doSeq) := stx | Elab.throwUnsupportedSyntax
+  let some decl := (← getLCtx).findFromUserName? rows.getId | Elab.throwUnsupportedSyntax
+  unless (← Meta.whnf decl.type).isAppOf ``Workflow.Rows do Elab.throwUnsupportedSyntax
+  let action ← `(doElem| Workflow.Rows.forEach $rows fun $x => do $body:doSeq)
+  Lean.Elab.Do.elabDoElem action cont
+
+-- A singleton adds a typed field to the symbolic input. Wrap the remaining
+-- statements in the matching row scope, preserving their lexical binders.
+private def script (seq : TSyntax ``doSeq) : MacroM Term := do
+  let mut items : List (TSyntax ``doSeqItem) := []
+  for elem in (Parser.Term.getDoElems seq).reverse do
+    let item ← match elem with
+      | `(doElem| return .$name:ident) => `(doElem| return $(← terminal name))
+      | `(doElem| let $x:ident ← require one $rows:ident empty .$zero:ident many .$many:ident) =>
+        if items.isEmpty then Macro.throwErrorAt elem "expected a continuation after require one"
+        let rest := items.toArray
+        items := []
+        withRef elem `(doElem| Workflow.Rows.requireOne $rows $(← terminal zero) $(← terminal many)
+          fun $x => do $rest:doSeqItem*)
+      | _ => pure elem
+    items := (← `(doSeqItem| $item:doElem)) :: items
+  let body := items.toArray
+  `(do $body:doSeqItem*)
+
 macro_rules
   | `(fetch $q:ident $args:projectionFields) => do
     let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
     `(Workflow.Script.fetch $q $arg)
-  | `(eachRow $item:ident in $rows:ident else .$empty:ident do $seq:doSeq) => do
-    `(Workflow.Rows.each $rows $(← terminal empty) fun $item => do $seq:doSeq)
-  | `(oneRow $item:ident in $rows:ident empty .$zero:ident many .$many:ident do $seq:doSeq) => do
-    `(Workflow.Rows.one $rows $(← terminal zero) $(← terminal many) fun $item => do $seq:doSeq)
-  | `(require that $test:cohesiveExpr else .$outcome:ident) => do
+  | `(require one $_:ident empty .$_:ident many .$_:ident) =>
+    Macro.throwError "use 'let row ← require one rows empty .absent many .multiple' in a workflow"
+  | `(require nonempty $rows:ident else .$empty:ident) => do
+    `(Workflow.Rows.requireNonempty $rows $(← terminal empty))
+  | `(require $test:cohesiveExpr else .$outcome:ident) => do
     `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
   | `(sleepUntil $due:ident) => do
     `(Workflow.Script.sleepUntil $(← key due))

@@ -130,28 +130,43 @@ private def predicateFields : Expr input .nil k → List String
   | _ => []
 
 -- Each child receives only the definitions that dominate that edge.
+private inductive Context where
+  | request | iteration | singleton
+  deriving BEq
+
 private structure Scope where
   bags : List (String × Target) := []
-  inRow : Bool := false
+  context : Context := .request
+
+private def checkResult (symbols : Symbols) (scope : Scope) (name : String)
+    (q : CatalogQuery db params row) : FlowM Unit := do
+  let target ← ofExcept (catalogSymbol q >>= resolve symbols)
+  unless scope.context == .request && scope.bags.lookup name == some target do
+    throw s!"unbound or incompatible query result '{name}'"
 
 private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input result → FlowM Json
   | .fetch name q args next => do
-    if scope.inRow || !Get.validPartition name || (scope.bags.map Prod.fst).contains name then
+    if scope.context != .request || !Get.validPartition name || (scope.bags.map Prod.fst).contains name then
       throw s!"invalid query binding '{name}'"
     let target ← ofExcept (catalogSymbol q >>= resolve symbols)
     let values ← arguments args
     let tail ← flow symbols {scope with bags := (name, target) :: scope.bags} next
     return Json.mkObj [("fetch", .arr #[.str name, toJson target, Json.mkObj values, tail])]
-  | .visit name q empty many action next => do
-    let target ← ofExcept (catalogSymbol q >>= resolve symbols)
-    unless !scope.inRow && scope.bags.lookup name == some target do
-      throw s!"unbound or incompatible query result '{name}'"
-    modify fun s => {s with outcomes := empty.wire :: many.toList.map (·.wire) ++ s.outcomes}
-    let body ← flow symbols {scope with inRow := true} action
-    return Json.mkObj [("visit", .arr #[.str name, .str empty.wire, toJson (many.map (·.wire)),
-      body, ← flow symbols scope next])]
+  | .nonempty name q empty next => do
+    checkResult symbols scope name q
+    modify fun s => {s with outcomes := empty.wire :: s.outcomes}
+    return Json.mkObj [("nonempty", .arr #[.str name, .str empty.wire, ← flow symbols scope next])]
+  | .one name q empty multiple next => do
+    checkResult symbols scope name q
+    modify fun s => {s with outcomes := empty.wire :: multiple.wire :: s.outcomes}
+    let tail ← flow symbols {context := .singleton} next
+    return Json.mkObj [("one", .arr #[.str name, .str empty.wire, .str multiple.wire, tail])]
+  | .forEach name q action next => do
+    checkResult symbols scope name q
+    let body ← flow symbols {context := .iteration} action
+    return Json.mkObj [("forEach", .arr #[.str name, body, ← flow symbols scope next])]
   | .advance => do
-    unless scope.inRow do throw "advance outside row scope"
+    unless scope.context == .iteration do throw "advance outside iteration"
     return .str "advance"
   | .done outcome => do
     modify fun use => { use with outcomes := outcome.wire :: use.outcomes }
@@ -181,7 +196,7 @@ private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input resul
     let join := Json.mkObj [("policy", toJson policy), ("yes", ← flow symbols scope yes), ("no", ← flow symbols scope no)]
     return Json.mkObj [("fork", Json.mkObj [("branches", .arr tasks), ("limits", toJson limits), ("join", join)])]
   | .effect spec => do
-    if scope.inRow then throw "row actions cannot suspend"
+    if scope.context != .request then throw "row actions cannot suspend"
     let edges ← ofExcept spec.edges
     for path in spec.inputs do
       if path.binding.trimAscii.isEmpty || path.fields.any (·.trimAscii.isEmpty) then

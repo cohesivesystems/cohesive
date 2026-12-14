@@ -152,12 +152,20 @@ the same rows in both passes.
 def planPicks : Workflow PickingRequest PickingResult :=
   workflow "fulfillment/plan-picks" 1 fun request => do
     let lines ← fetch demand { orderId := request.orderId, minimum := 0 }
-    eachRow line in lines else .empty do
-      require that line.units <= request.capacity else .oversized
-    eachRow line in lines else .empty do
+    require nonempty lines else .empty
+
+    for line in lines do
+      require line.units <= request.capacity else .oversized
+
+    for line in lines do
       require call assign(line.sku) { orderId := request.orderId, units := line.units } else .unavailable
     return .assigned
 ```
+
+The empty case is explicit because a plain `for` skips an empty result
+and continues. Removing the guard here would report `Assigned` for an
+order with no demand. A failed `require` inside the first loop returns
+`Oversized` from the workflow before the assignment loop starts.
 
 The catalog determines the types of `line.sku` and `line.units`. The
 [assignment transition](../lean/Examples/Shared/Picking.lean) owns the
@@ -168,8 +176,8 @@ A later occupied slot leaves earlier assignments in place. Use a separate
 validation pass as above when an earlier row must depend on a later one.
 
 For a single result, the `review` workflow uses
-`oneRow line in lines empty .absent many .multiple do`. This keeps
-ambiguous results out of the singleton branch. With the same HTTP host
+`let line ← require one lines empty .absent many .multiple`. Only the
+single-row case reaches the next statement with `line` in scope. With the same HTTP host
 running, try two thresholds and inspect the local assignment.
 
 ```sh

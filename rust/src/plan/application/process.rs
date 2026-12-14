@@ -84,7 +84,9 @@ struct Join {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 enum Flow {
     Fetch(String, Target, BTreeMap<String, Arg>, Box<Self>),
-    Visit(String, String, Option<String>, Box<Self>, Box<Self>),
+    Nonempty(String, String, Box<Self>),
+    One(String, String, String, Box<Self>),
+    ForEach(String, Box<Self>, Box<Self>),
     Advance,
     Return(String),
     Fail(String),
@@ -134,6 +136,7 @@ fn capture(query: &crate::QueryPlan, rows: Vec<Json>) -> Check<Vec<Row>> {
 
 enum Test {
     Task(usize),
+    Nonempty(usize),
     Predicate(Expr<usize>),
     Fork {
         branches: Vec<Vec<usize>>,
@@ -146,10 +149,14 @@ enum Node {
     // A producer's step index is its lexical storage slot. There is no
     // mutable name lookup and no query execution at a later use site.
     Fetch(usize, Box<Self>),
-    Visit {
+    One {
         slot: usize,
         empty: String,
-        multiple: Option<String>,
+        multiple: String,
+        rest: Box<Prepared>,
+    },
+    ForEach {
+        slot: usize,
         action: Box<Prepared>,
         next: Box<Self>,
     },
@@ -169,22 +176,30 @@ pub(crate) struct Prepared {
     entry: Node,
 }
 
+// Only a loop body can advance. The singleton continuation must terminate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Request,
+    Iteration,
+    Singleton,
+}
+
 struct Compiler<'a> {
     linker: &'a Linker,
     input: &'a Shape,
     bindings: BTreeMap<String, usize>,
-    in_row: bool,
+    scope: Scope,
     steps: Vec<Step>,
     outcomes: BTreeSet<String>,
     can_fail: bool,
 }
 
 impl<'a> Compiler<'a> {
-    fn new(linker: &'a Linker, input: &'a Shape, in_row: bool) -> Self {
+    fn new(linker: &'a Linker, input: &'a Shape, scope: Scope) -> Self {
         Self {
             linker,
             input,
-            in_row,
+            scope,
             bindings: BTreeMap::new(),
             steps: vec![],
             outcomes: BTreeSet::new(),
@@ -333,17 +348,50 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    fn binding(&self, name: &str) -> Check<usize> {
+        self.bindings
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("unbound query result '{name}'"))
+    }
+
+    fn row_program(&mut self, slot: usize, scope: Scope, body: Flow) -> Check<Box<Prepared>> {
+        let Action::Catalog(query) = &self.linker.ops[self.steps[slot].operation].action else {
+            unreachable!()
+        };
+        let mut input = self.input.clone();
+        // Request fields cannot contain '$'. Only the current row's
+        // direct scalar fields extend this block's argument layout.
+        input
+            .0
+            .extend(columns(&query.result).map(|(n, k)| (format!("$row.{n}"), k.clone())));
+        let mut child = Compiler::new(self.linker, &input, scope);
+        let entry = child.flow(body)?;
+        self.outcomes.extend(child.outcomes.iter().cloned());
+        self.can_fail |= child.can_fail;
+        Ok(Box::new(Prepared {
+            steps: child.steps,
+            outcomes: child.outcomes.into_iter().collect(),
+            can_fail: child.can_fail,
+            entry,
+            input,
+        }))
+    }
+
     fn flow(&mut self, flow: Flow) -> Check<Node> {
         let failed = matches!(flow, Flow::Fail(_));
         let (test, yes, no) = match flow {
             Flow::Advance => {
-                if !self.in_row {
-                    return Err("advance outside row scope".into());
+                if self.scope != Scope::Iteration {
+                    return Err("advance outside iteration".into());
                 }
                 return Ok(Node::Advance);
             }
             Flow::Fetch(name, target, args, next) => {
-                if self.in_row || !valid_id(&name) || self.bindings.contains_key(&name) {
+                if self.scope != Scope::Request
+                    || !valid_id(&name)
+                    || self.bindings.contains_key(&name)
+                {
                     return Err(format!("invalid query binding '{name}'"));
                 }
                 let slot = self.step(Task::SomeRows(target, args))?;
@@ -353,39 +401,27 @@ impl<'a> Compiler<'a> {
                 self.bindings.remove(&name);
                 return Ok(Node::Fetch(slot, Box::new(next)));
             }
-            Flow::Visit(name, empty, multiple, body, next) => {
-                let slot = *self
-                    .bindings
-                    .get(&name)
-                    .ok_or_else(|| format!("unbound query result '{name}'"))?;
-                let Action::Catalog(query) = &self.linker.ops[self.steps[slot].operation].action
-                else {
-                    unreachable!()
-                };
-                let mut input = self.input.clone();
-                // Request fields cannot contain '$'. Only the current row's
-                // direct scalar fields extend this block's argument layout.
-                input
-                    .0
-                    .extend(columns(&query.result).map(|(n, k)| (format!("$row.{n}"), k.clone())));
-                let mut child = Compiler::new(self.linker, &input, true);
-                let entry = child.flow(*body)?;
+            Flow::Nonempty(name, empty, next) => (
+                Test::Nonempty(self.binding(&name)?),
+                next,
+                Box::new(Flow::Return(empty)),
+            ),
+            Flow::One(name, empty, multiple, rest) => {
+                let slot = self.binding(&name)?;
                 self.outcomes.insert(empty.clone());
-                self.outcomes.extend(multiple.iter().cloned());
-                self.outcomes.extend(child.outcomes.iter().cloned());
-                self.can_fail |= child.can_fail;
-                let action = Prepared {
-                    steps: child.steps,
-                    outcomes: child.outcomes.into_iter().collect(),
-                    can_fail: child.can_fail,
-                    entry,
-                    input,
-                };
-                return Ok(Node::Visit {
+                self.outcomes.insert(multiple.clone());
+                return Ok(Node::One {
                     slot,
                     empty,
                     multiple,
-                    action: Box::new(action),
+                    rest: self.row_program(slot, Scope::Singleton, *rest)?,
+                });
+            }
+            Flow::ForEach(name, body, next) => {
+                let slot = self.binding(&name)?;
+                return Ok(Node::ForEach {
+                    slot,
+                    action: self.row_program(slot, Scope::Iteration, *body)?,
                     next: Box::new(self.flow(*next)?),
                 });
             }
@@ -450,7 +486,7 @@ impl Process {
         }
         let flow = serde_json::from_value(self.entry)
             .map_err(|e| format!("{}: unsupported or invalid process node: {e}", self.source))?;
-        let mut compiler = Compiler::new(linker, &self.input, false);
+        let mut compiler = Compiler::new(linker, &self.input, Scope::Request);
         let entry = compiler.flow(flow)?;
         if self.outcomes.len() != compiler.outcomes.len()
             || self
@@ -600,8 +636,10 @@ impl<'a> Request<'a> {
     fn check_groups(&self, app: &Application, node: &Node) -> Check<()> {
         let (test, yes, no) = match node {
             Node::Decide(test, yes, no) => (test, yes, no),
-            Node::Fetch(_, next) | Node::Visit { next, .. } => return self.check_groups(app, next),
-            Node::Advance | Node::Exit { .. } => return Ok(()),
+            Node::Fetch(_, next) | Node::ForEach { next, .. } => {
+                return self.check_groups(app, next);
+            }
+            Node::One { .. } | Node::Advance | Node::Exit { .. } => return Ok(()),
         };
         if let Test::Fork { branches, .. } = test {
             let mut seen = BTreeMap::new();
@@ -689,21 +727,27 @@ impl<'a> Request<'a> {
                     bags.insert(*slot, capture(q, acquire(*slot).await?).map_err(invalid)?);
                     node = next;
                 }
-                Node::Visit {
+                Node::One {
                     slot,
                     empty,
                     multiple,
-                    action,
-                    next,
+                    rest,
                 } => {
+                    let row = match bags[slot].as_slice() {
+                        [] => return Ok(Some((empty, false))),
+                        [row] => row,
+                        _ => return Ok(Some((multiple, false))),
+                    };
+                    let mut input = self.input.clone();
+                    input.extend_from_slice(row);
+                    let bound = rest.bind_row(app, input).map_err(invalid)?;
+                    return Box::pin(bound.walk(app, apply, read, invalid)).await;
+                }
+                Node::ForEach { slot, action, next } => {
                     let rows = &bags[slot];
                     if rows.is_empty() {
-                        return Ok(Some((empty, false)));
-                    }
-                    if let Some(many) = multiple
-                        && rows.len() > 1
-                    {
-                        return Ok(Some((many, false)));
+                        node = next;
+                        continue;
                     }
                     // Preflight all commands before the first commit of the pass.
                     // Keep a single scratch row because the request may itself be large.
@@ -731,6 +775,7 @@ impl<'a> Request<'a> {
                 Node::Decide(test, yes, no) => {
                     let ok = match test {
                         Test::Task(i) => task(*i).await?,
+                        Test::Nonempty(slot) => !bags[slot].is_empty(),
                         Test::Predicate(p) => {
                             p.test(&self.input, &[]).expect("total workflow predicate")
                         }

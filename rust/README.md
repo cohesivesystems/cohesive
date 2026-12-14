@@ -172,7 +172,9 @@ The [process planner](src/plan/application/process.rs) resolves the request
 layout, command arguments, predicates, branch IDs and join thresholds once.
 A request supplies text, flag or signed 64-bit integer fields. Browser
 generation rejects unbounded integers. Before any read or write the host
-checks all possible keys and command payloads, including compensation.
+checks keys and command payloads derived from the initial request, including
+compensation. For a row scope, it checks all derived operands on entry,
+before executing any commands from that pass.
 Conflicting accesses across branches reject the request with 400 if either
 one writes the same root and key. Read-only sharing is allowed.
 
@@ -254,6 +256,11 @@ The [workflow planner](src/plan/application/process.rs) resolves each use
 to a preceding fetch and prepares scalar slots for the row and request.
 The interpreter retains the bounded observation across passes. A second
 fetch observes a new statement snapshot.
+
+The linked workflow encoding separates `nonempty`, `one` and `forEach`.
+Only a loop body can `advance`. A singleton continuation must produce a
+workflow outcome. Rebuild artifacts containing the former `visit` node
+with the matching [Lean SDK](../lean/README.md#group-rows-and-correlate-subqueries).
 Bind approved physical pins with `Runtime::with_queries` before serving.
 The [C# comparison](RELATIONS-PARITY.md#services-and-processes)
 describes scope, consistency and recovery differences.

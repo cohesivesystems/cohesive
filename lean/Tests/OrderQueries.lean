@@ -35,25 +35,50 @@ example : True := by
     let _ : Workflow DemandFilter Review :=
       workflow "bad" 1 fun input => do
         let xs ← fetch demand { orderId := input.orderId, minimum := input.minimum }
-        eachRow x in xs else .absent do
-          require that x.total <= 1 else .bulk
+        for x in xs do
+          require x.total <= 1 else .bulk
         return .standard
   fail_if_success
     let _ : Workflow DemandFilter Review :=
       workflow "bad" 1 fun input => do
         let xs ← fetch demand { orderId := input.orderId, minimum := input.minimum }
-        eachRow x in xs else .absent do
+        for x in xs do
           require call assign(x.sku) { orderId := input.orderId, units := x.sku } else .bulk
         return .standard
   fail_if_success
     let _ : Workflow DemandFilter Review :=
       workflow "bad" 1 fun input => do
         let xs ← fetch demand { orderId := input.orderId, minimum := input.minimum }
-        eachRow x in xs else .absent do
-          require that x.units <= input.minimum else .bulk
-        require that x.units <= 4 else .multiple
+        for x in xs do
+          require x.units <= input.minimum else .bulk
+        require x.units <= 4 else .multiple
         return .standard
   trivial
+
+-- A singleton is still checked against the declared row type.
+example : True := by
+  fail_if_success
+    let _ : Workflow DemandFilter Review :=
+      workflow "bad" 1 fun input => do
+        let rows ← fetch demand { orderId := input.orderId, minimum := input.minimum }
+        let item ← require one rows empty .absent many .multiple
+        require item.sku <= input.minimum else .bulk
+        return .standard
+  trivial
+
+-- Empty results are valid unless the author opts into a cardinality guard.
+-- A nonempty result still enters the body and can exit the whole workflow.
+private def scan : Workflow DemandFilter DemandStatus :=
+  workflow "test/scan" 1 fun input => do
+    let rows ← fetch demand { orderId := input.orderId, minimum := input.minimum }
+    -- Ordinary collections still use Lean iteration in a workflow block.
+    let checks := [true, true]
+    for check in checks do
+      if check then pure ()
+    let alias := rows
+    for item in alias do
+      require item.units <= 0 else .present
+    return .absent
 
 -- The same observation feeds both passes. Record the exact commands the
 -- reference workflow would send, and fail on a second database acquisition.
@@ -81,6 +106,9 @@ private def tracePicks (id : String) (capacity : Int) : IO Lean.Json := do
 
 -- Emit actual Lean workflow observations for the HTTP differential test.
 #eval do
+  unless (← runRead scan ("C", 0, ())) == "Absent" &&
+      (← runRead scan ("A", 0, ())) == "Present" do
+    throw (IO.userError "unexpected unguarded iteration result")
   for id in ["A", "B", "C", "D"] do
     for minimum in List.range 11 do
       let args := (id, Int.ofNat minimum, ())

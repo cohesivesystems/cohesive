@@ -37,8 +37,10 @@ branch reads the group total. -/
 def review : Workflow DemandFilter Review :=
   workflow "fulfillment/review" 1 fun request => do
     let lines ← fetch demand { orderId := request.orderId, minimum := request.minimum }
-    oneRow line in lines empty .absent many .multiple do
-      require that line.units <= 4 else .bulk
+    let line ← require one lines
+      empty .absent
+      many .multiple
+    require line.units <= 4 else .bulk
     return .standard
 
 def PickingResult := enum "fulfillment/picking-result" 1 {
@@ -52,9 +54,12 @@ assignment pass. A later occupied slot leaves prior assignments intact. -/
 def planPicks : Workflow PickingRequest PickingResult :=
   workflow "fulfillment/plan-picks" 1 fun request => do
     let lines ← fetch demand { orderId := request.orderId, minimum := 0 }
-    eachRow line in lines else .empty do
-      require that line.units <= request.capacity else .oversized
-    eachRow line in lines else .empty do
+    require nonempty lines else .empty
+
+    for line in lines do
+      require line.units <= request.capacity else .oversized
+
+    for line in lines do
       require call assign(line.sku) { orderId := request.orderId, units := line.units } else .unavailable
     return .assigned
 

@@ -121,14 +121,6 @@ def requireTrue (test : Expr i .nil flag) (otherwise : Case r) : Script i r Unit
     let (_, yes) ← k () (label ++ "_next")
     return (label, .choice test yes (.done otherwise))⟩
 
-private def visit (rows : Rows i r db params row) (empty : Case r) (many : Option (Case r))
-    (action : Item i row → Script (Focus i row) r Unit) : Script i r Unit :=
-  ⟨fun k label => do
-    let ((_, body), _) := ((action ⟨⟩).lower
-      (fun _ position => pure (position, .advance)) (label ++ "_item")).run {}
-    let (_, next) ← k () (label ++ "_next")
-    return (label, .visit rows.name rows.query empty many body next)⟩
-
 /-- Issue a request. Only acceptance supplies a receipt to the next statement. -/
 def issue (spec : Request) (refusal : Case r) : Script i r (Receipt spec.receipt) :=
   ⟨fun k label => do
@@ -200,15 +192,28 @@ def parallelAll (branches : List (String × Script i r Unit)) : Script i r Unit 
 
 end Script
 
-/-- Visit the ordered bag sequentially, retaining duplicates. An empty bag
-returns the given outcome. A rejected action exits the enclosing workflow. -/
-def Rows.each (rows : Rows i r db params row) (empty : Case r)
-    (action : Item i row → Script (Focus i row) r Unit) : Script i r Unit :=
-  Script.visit rows empty none action
+/-- Exit on an empty observation. This guard neither visits rows nor issues another read. -/
+def Rows.requireNonempty (rows : Rows i r db params row) (empty : Case r) : Script i r Unit :=
+  ⟨fun k label => do
+    let (_, next) ← k () (label ++ "_next")
+    return (label, .nonempty rows.name rows.query empty next)⟩
 
-/-- Execute the action only for a singleton. Distinguish absence from ambiguity. -/
-def Rows.one (rows : Rows i r db params row) (empty multiple : Case r)
+/-- Iterate the ordered result, including duplicates. The empty case does no work.
+A rejected action exits the enclosing workflow. The linker rejects suspension in row scope. -/
+def Rows.forEach (rows : Rows i r db params row)
     (action : Item i row → Script (Focus i row) r Unit) : Script i r Unit :=
-  Script.visit rows empty (some multiple) action
+  ⟨fun k label => do
+    let ((_, body), _) := ((action ⟨⟩).lower
+      (fun _ position => pure (position, .advance)) (label ++ "_item")).run {}
+    let (_, next) ← k () (label ++ "_next")
+    return (label, .forEach rows.name rows.query body next)⟩
+
+/-- Introduce a typed singleton for the remaining statements. Only the success
+branch has a row. Its terminal outcome completes the enclosing workflow. -/
+def Rows.requireOne (rows : Rows i r db params row) (empty multiple : Case r)
+    (rest : Item i row → Script (Focus i row) r (Case r)) : Script i r (Case r) :=
+  ⟨fun _ label => do
+    let ((_, next), _) := ((rest ⟨⟩).lower Script.finish (label ++ "_one")).run {}
+    return (label, .one rows.name rows.query empty multiple next)⟩
 
 end Cohesive.Portable.Workflow

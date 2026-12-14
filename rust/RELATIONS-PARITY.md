@@ -111,6 +111,11 @@ protocol and process call resolves to the same operation slot.
   the workflow. Empty and multiple results have explicit control flow.
   The [Lean oracle](../lean/Tests/OrderQueries.lean) checks the number of
   reads and the commands derived from those rows.
+- C# [partition work](../src/Cohesive.Processes/Authoring/ProcessBuilder.Nodes.cs)
+  dispatches child processes with distinct progress identities, work
+  limits and cancellation policies. Lean `for` visits each occurrence
+  locally, preserving duplicates and skipping empty results. The separate
+  `require nonempty` and `require one` guards express cardinality rules.
 - The local profile supports sequential traversal with one active row.
   Repeated passes reuse that invocation's result. Each transition commits
   independently. Arbitrary nested result projections, durable observations
