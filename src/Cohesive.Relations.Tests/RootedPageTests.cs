@@ -105,6 +105,24 @@ public sealed class RootedPageTests
     }
 
     [Fact]
+    public async Task CanonicalEvaluationDoesNotEnumerateRootsAgainForEvidence()
+    {
+        var reads = 0;
+        IEnumerable<Load> Roots()
+        {
+            Assert.Equal(1, ++reads);
+            yield return new("a");
+        }
+
+        var sources = new RootedPageSources()
+            .Bind<Stop>((_, _) => Task.FromResult<Stop[]>([new("1", "a", "f")]))
+            .Bind<Facility>((_, _) => Task.FromResult<Facility[]>([new("f", "Dock")]));
+        var page = await Routes().ReadPageAsync(Roots(), sources, new(1, 1, 2));
+        Assert.Equal(new Item("1", "Dock"), Assert.Single(Assert.Single(page.Rows).Stops));
+        Assert.Equal(1, reads);
+    }
+
+    [Fact]
     public async Task InvalidPagesFailBeforePublication()
     {
         var routes = Routes();

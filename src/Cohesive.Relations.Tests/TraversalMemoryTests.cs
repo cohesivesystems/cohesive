@@ -129,11 +129,13 @@ public sealed class TraversalMemoryTests
         var bounded = mapping.CreateInMemoryEvaluator(equipment, customers, maximumRows: 1);
         Load[] tooMany = [new("a", "c", "e"), new("b", "c", "e")];
         await Assert.ThrowsAsync<InvalidOperationException>(() => mapping.MapAsync(bounded, tooMany));
-        var evaluator = mapping.CreateInMemoryEvaluator(equipment, customers);
+        var list = customers.ToList();
+        var evaluator = mapping.CreateInMemoryEvaluator(s => s.Bind(equipment).Bind(list));
+        list.Clear();
         equipment[0] = new("e", "Changed");
         Load[] loads = [new("z", "c", "e")];
         Assert.Empty(await mapping.MapAsync(evaluator, Array.Empty<Load>()));
-        Assert.Equal("Truck", Assert.Single(await mapping.MapAsync(evaluator, loads)).Number);
+        Assert.Equal(new Result("z", "Ada", "Truck"), Assert.Single(await mapping.MapAsync(evaluator, loads)));
     }
 
     [Fact]

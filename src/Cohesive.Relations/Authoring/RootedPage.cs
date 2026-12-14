@@ -133,22 +133,21 @@ public sealed partial class RootedRelation<TResult>
 
         var sources = new RelationQueryInMemorySources(Plan, sourceTypes, limits.ExecutionRows, prepareScalarReaders: true)
             .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull);
-        var admit = RootedInputAdmission<TRoot>.Prepare(sources.RootShape);
+        var rootShape = sources.RootShape;
+        var admit = RootedInputAdmission<TRoot>.Prepare(rootShape);
         var identity = sources.DefaultRootIdentity;
-        var supplied = new List<RelationQuerySuppliedRoot>();
         var identities = new HashSet<string>();
         var rootRows = new List<PageRow>();
         foreach (var root in roots)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (supplied.Count == limits.Roots)
+            if (rootRows.Count == limits.Roots)
                 throw new ArgumentException("Root page exceeds its row limit.", nameof(roots));
             var row = admit(root);
             row.TryGetField(identity, out var key);
             var id = RelationQueryEvaluationBuilder.RequireRootIdentity(key, identity);
             if (!identities.Add(id))
                 throw new ArgumentException("Duplicate root identity.", nameof(roots));
-            supplied.Add(RelationQuerySuppliedRoot.FromObservation(id, row));
             rootRows.Add(new(id, row.Value, [id]));
         }
 
@@ -241,6 +240,9 @@ public sealed partial class RootedRelation<TResult>
             return new(documents, dependencies, identities);
         }
 
+        // Only canonical evaluation needs portable, sorted evidence. Reuse validated
+        // observations so fallback never re-enumerates roots or reads CLR members again.
+        var supplied = rootRows.Select(r => new RelationQuerySuppliedRoot(r.Id, rootShape.QualifiedId, r.Value.Fields!));
         var evaluation = new RelationQueryEvaluationBuilder(Definition, new(Guid.NewGuid().ToString("N")))
             .Supply(supplied).Build();
         var outcome = await evaluator.EvaluateAsync(evaluation, cancellationToken).ConfigureAwait(false);
