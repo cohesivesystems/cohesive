@@ -131,7 +131,7 @@ private def predicateFields : Expr input .nil k → List String
 
 -- Each child receives only the definitions that dominate that edge.
 private inductive Context where
-  | request | iteration | singleton
+  | request | iteration | parallelRow | singleton
   deriving BEq
 
 private structure Scope where
@@ -161,12 +161,14 @@ private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input resul
     modify fun s => {s with outcomes := empty.wire :: multiple.wire :: s.outcomes}
     let tail ← flow symbols {context := .singleton} next
     return Json.mkObj [("one", .arr #[.str name, .str empty.wire, .str multiple.wire, tail])]
-  | .forEach name q action next => do
+  | .forEach name q policy action next => do
     checkResult symbols scope name q
-    let body ← flow symbols {context := .iteration} action
-    return Json.mkObj [("forEach", .arr #[.str name, body, ← flow symbols scope next])]
+    ofExcept policy.check
+    let context := match policy with | .sequential => Context.iteration | .parallel _ => .parallelRow
+    let body ← flow symbols {context} action
+    return Json.mkObj [("forEach", .arr #[.str name, toJson policy, body, ← flow symbols scope next])]
   | .advance => do
-    unless scope.context == .iteration do throw "advance outside iteration"
+    unless scope.context == .iteration || scope.context == .parallelRow do throw "advance outside iteration"
     return .str "advance"
   | .done outcome => do
     modify fun use => { use with outcomes := outcome.wire :: use.outcomes }
@@ -183,6 +185,7 @@ private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input resul
   | .matchText key pattern yes no => do
     return Json.mkObj [("match", .arr #[← inputField key, .str pattern, ← flow symbols scope yes, ← flow symbols scope no])]
   | .parallel branches limits policy yes no => do
+    if scope.context == .parallelRow then throw "nested parallel work is unsupported"
     ofExcept (policy.check (branches.map (·.id)) limits)
     if let some edge := policy.onCancellation then
       modify fun s => {s with targets := edge.target :: s.targets}

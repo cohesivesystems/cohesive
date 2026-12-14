@@ -40,9 +40,21 @@ def build(directory):
     def loop(entry):
         return guard(entry)[2]["forEach"]
 
-    def command(entry):
-        return loop(entry)[2]["forEach"][1]["perform"][0]["invokeTransition"]
+    def assignments(entry):
+        return loop(entry)[3]["forEach"]
 
+    def command(entry):
+        return assignments(entry)[2]["perform"][0]["invokeTransition"]
+
+    original = json.loads(app.read_bytes())["model"]["workflows"][3][1]["entry"]
+    assert loop(original)[1] == "sequential"
+    assert assignments(original)[1] == {"parallel": {"limit": 4}}
+    for limit in (0, -1, 2**32, 1.5):
+        reject(lambda e: assignments(e)[1]["parallel"].update(limit=limit), "invalid process node")
+    reject(lambda e: assignments(e)[1]["parallel"].update(policy="unbounded"), "unknown field")
+
+    fork = json.loads(app.read_bytes())["model"]["workflows"][1][1]["entry"]
+    reject(lambda e: assignments(e).__setitem__(2, fork), "nested parallel work is unsupported")
     reject(lambda e: guard(e).__setitem__(0, "unknown"), "unbound query result")
     reject(lambda e: loop(e).__setitem__(0, "unknown"), "unbound query result")
     reject(lambda e: e["fetch"][3]["one"].__setitem__(0, "unknown"), "unbound query result", workflow=2)
@@ -57,11 +69,24 @@ def build(directory):
         path = directory / (entry + ".cohesive")
         run(CLI, "query", f"Examples/{entry}.lean", path)
         standalone.append(path)
-    return app, cases, standalone
+    # A legal but conflicting binding uses the same input key for every SKU.
+    # A limit of one still requires independence across batches.
+    conflict = directory / "conflict.cohesive"
+    source = Path("Examples/OrderQueries.lean").read_text()
+    variant = directory / "Conflict.lean"
+    variant.write_text(source.replace("assign(line.sku)", "assign(request.orderId)")
+                       .replace("limit 4 do", "limit 1 do"))
+    run(CLI, "build", variant, conflict)
+    shared = directory / "shared.cohesive"
+    variant.write_text(source.replace("      require call assign(line.sku)",
+        "      require exists pickSummary(request.orderId) else .unavailable\n"
+        "      require call assign(line.sku)"))
+    run(CLI, "build", variant, shared)
+    return app, cases, standalone, conflict, shared
 
 
 def check(application, deployment, env, suites, seed):
-    app, workflows, standalone = application
+    app, workflows, standalone, conflict, shared = application
     directory = app.parent
     rev = json.loads(app.read_bytes())["sha256"]
     reports = json.loads(run(RUNTIME, "explain-queries", app, deployment).stdout)
@@ -72,9 +97,9 @@ def check(application, deployment, env, suites, seed):
     assert len(pins) == 2 and all(p["location"] == "database" for p in reports.values())
     approved = directory / "pins.json"
 
-    def lines(values, requests=(), failure=None, **settings):
+    def lines(values, requests=(), failure=None, artifact=app, **settings):
         approved.write_text(json.dumps(values))
-        cmd = [RUNTIME, "stdio", app, deployment, approved]
+        cmd = [RUNTIME, "stdio", artifact, deployment, approved]
         data = "".join(json.dumps(r) + "\n" for r in requests)
         p = subprocess.run(cmd, env=env | settings, text=True, capture_output=True,
                            input=data, timeout=15)
@@ -130,15 +155,39 @@ def check(application, deployment, env, suites, seed):
         assert rejected[0]["status"] == 422, rejected
         assert [r["body"] for r in rejected[1:]] == [vacant, vacant]
 
-    # A valid but missing second key is a business rejection. In contrast
-    # to preflight errors, the first independent commit must remain visible.
+    # Both rows address slot X. No earlier batch may commit before the
+    # conflict is found, even when the parallel limit is one.
     seed(fixture | {"reservations": [
-        ("r1", "west", "A", "X", 1, False, 0),
-        ("r2", "west", "A", "MISSING", 1, False, 1),
-        ("r3", "west", "A", "Y", 1, False, 2)]})
-    partial = lines(pins, [candidate] + read_slots)
-    assert [r["body"] for r in partial] == [
-        {"outcome": "Unavailable"}, {"orderId": "A", "units": 1}, vacant]
+        ("r1", "west", "X", "X", 1, False, 0),
+        ("r2", "west", "X", "Y", 1, False, 1)]})
+    actions = [{"method": "planPicks", "body": {"orderId": "X", "capacity": 5}}] + read_slots
+    # First artifact writes X twice. The second reads X from both
+    # iterations while the first writes X.
+    for artifact in (conflict, shared):
+        collision = lines(pins, actions, artifact=artifact)
+        assert collision[0]["status"] == 422 and "positions 0 and 1" in str(collision[0]["body"]), collision
+        assert [r["body"] for r in collision[1:]] == [vacant, vacant]
+
+    # Sharing only reads of X allows the Y assignment to commit even
+    # though the other assignment addresses a missing slot.
+    seed(fixture | {"reservations": [
+        ("r1", "west", "X", "MISS", 1, False, 0),
+        ("r2", "west", "X", "Y", 1, False, 1)]})
+    allowed = lines(pins, actions, artifact=shared)
+    assert [r["body"] for r in allowed] == [
+        {"outcome": "Unavailable"}, vacant, {"orderId": "X", "units": 1}], allowed
+
+    # A business rejection drains the admitted four rows. Y commits in
+    # position 3, but remains vacant in position 4 (a new batch).
+    assigned = {"orderId": "A", "units": 1}
+    for skus, expected_y in [
+            (["X", "MISS1", "MISS2", "Y", "MISS3"], assigned),
+            (["X", "MISS1", "MISS2", "MISS3", "Y"], vacant)]:
+        seed(fixture | {"reservations": [
+            (f"r{i}", "west", "A", sku, 1, False, i) for i, sku in enumerate(skus)]})
+        partial = lines(pins, [candidate] + read_slots)
+        assert [r["body"] for r in partial] == [
+            {"outcome": "Unavailable"}, assigned, expected_y], partial
     seed(fixture)
     limited = lines(pins, [candidate] + read_slots, COHESIVE_QUERY_MAX_ROWS="1")
     assert limited[0]["status"] == 503 and limited[1]["body"] == vacant

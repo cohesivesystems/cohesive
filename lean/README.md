@@ -939,15 +939,37 @@ already fetched result without issuing another read.
 | --- | --- |
 | `require nonempty lines else .empty` | Return `.empty` for zero rows. Continue for any positive count. |
 | `for line in lines do` | Run the body sequentially in result order, including duplicates. Skip it for zero rows. |
+| `parallel for line in lines limit 4 do` | Admit up to four independent rows together. Continue after all batches succeed. |
 | `let line ← require one lines empty .absent many .multiple` | Bind exactly one row for the rest of the block. Otherwise return the corresponding outcome. |
 | `require line.units <= request.capacity else .oversized` | Return `.oversized` from the workflow if the predicate is false, even inside a loop. |
 
 The [picking walkthrough](../rust/DATABASES.md#use-query-rows-in-a-workflow)
 checks nonemptiness once and traverses the same result twice. The first
-pass checks capacity for all groups. The second issues the commands.
-Each pass validates all derived keys and payloads before its first write.
+pass checks capacity for all groups. The second assigns independent SKUs.
 
-The local runtime supports one active row. Use its direct scalar fields
+```lean
+parallel for line in lines limit 4 do
+  require call assign(line.sku) {
+    orderId := request.orderId, units := line.units
+  } else .unavailable
+```
+
+`parallel all` joins named branches. `parallel for` takes its work from a
+fetched result. The positive literal after `limit` bounds the number of
+iterations admitted together. The query budget bounds the total result.
+Both loops skip empty results. Use `require nonempty` to reject them.
+
+- Before starting the pass, check all potential keys and command payloads.
+  Parallel rows can read the same key. If either writes it, the entire
+  pass is rejected before any of its commands run, even at limit one.
+- Each row runs its statements in order. Batches follow result order,
+  including duplicates. If row two rejects in a batch of four, the other
+  three finish and row five never starts. Successful writes stay committed.
+- Within the batch, adapter faults take precedence over business outcomes.
+  The earliest position wins within each category. Lean runs each batch in
+  position order. Rust can overlap independent rows.
+
+Each iteration has its own typed row. Use its direct scalar fields
 alongside the original request for predicates, keys and arguments.
 A loop variable is scoped to its body. A singleton variable is scoped
 to the rest of the workflow block. Neither scope supports another

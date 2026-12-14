@@ -66,6 +66,25 @@ example : True := by
         return .standard
   trivial
 
+-- A parallel limit is a positive literal on the wire. Field checking uses
+-- the same typed row and request as sequential iteration.
+example : True := by
+  fail_if_success
+    let _ : Workflow DemandFilter DemandStatus :=
+      workflow "bad" 1 fun input => do
+        let rows ← fetch demand { orderId := input.orderId, minimum := input.minimum }
+        parallel for x in rows limit 0 do
+          require x.units <= input.minimum else .absent
+        return .present
+  fail_if_success
+    let _ : Workflow DemandFilter DemandStatus :=
+      workflow "bad" 1 fun input => do
+        let rows ← fetch demand { orderId := input.orderId, minimum := input.minimum }
+        parallel for x in rows limit 4 do
+          require x.sku <= input.minimum else .absent
+        return .present
+  trivial
+
 -- Empty results are valid unless the author opts into a cardinality guard.
 -- A nonempty result still enters the body and can exit the whole workflow.
 private def scan : Workflow DemandFilter DemandStatus :=
@@ -103,6 +122,60 @@ private def tracePicks (id : String) (capacity : Int) : IO Lean.Json := do
   unless count == 1 do throw (IO.userError "expected one read")
   return Lean.Json.mkObj [("args", encode PickingRequest args),
     ("outcome", .str result.outcome.wire), ("commands", .arr commands.reverse.toArray)]
+
+-- Observe attempts even when a callback throws. The first row rejects, the
+-- second can still complete or fault, and the third is never admitted.
+private abbrev Attempts := ExceptT String (StateM (List String))
+
+private def sampleRows (keys : List String) : Workflow.Reader Attempts :=
+  fun {_ _ row} _ _ _ => keys.mapM fun key => ofExcept (decode row (Lean.Json.mkObj
+    [("orderId", .str "A"), ("sku", .str key), ("units", .num 1), ("reservations", .num 1)]))
+
+private def attempted : Workflow.Step → Attempts Bool
+  | .call _ key _ => do
+    modify (key.id :: ·)
+    if key.id == "fault" then throw "unavailable"
+    return key.id != "reject"
+  | _ => throw "unexpected read"
+
+private def batch : Workflow DemandFilter Review :=
+  workflow "test/batch" 1 fun input => do
+    let rows ← fetch demand { orderId := input.orderId, minimum := input.minimum }
+    parallel for item in rows limit 2 do
+      require call assign(item.sku) { orderId := input.orderId, units := item.units } else .absent
+      require item.sku == "ok" else .bulk
+    return .standard
+
+private def attempt (keys : List String) : Except String String × List String :=
+  let (outcome, log) := (batch.run "west" ("A", 0, ()) attempted (sampleRows keys)).run.run []
+  (outcome.map (·.outcome.wire), log.reverse)
+
+#guard (attempt ["reject", "large", "late"]) matches (.ok "Absent", ["reject", "large"])
+#guard (attempt ["large", "reject", "late"]) matches (.ok "Bulk", ["large", "reject"])
+#guard (attempt ["reject", "fault", "late"]) matches (.error "unavailable", ["reject", "fault"])
+#guard (attempt ["ok", "other", "ok"]) matches (.error _, [])
+#guard (attempt []) matches (.ok "Standard", [])
+
+-- Reads of one shared key are legal. Reusing that same key for a write
+-- in another iteration must fail preflight, before the first point read.
+private def sharedRead : Workflow DemandFilter Review :=
+  workflow "test/shared" 1 fun input => do
+    let rows ← fetch demand { orderId := input.orderId, minimum := input.minimum }
+    parallel for item in rows limit 2 do
+      require exists pickSummary(input.orderId) else .absent
+      require call assign(item.sku) { orderId := input.orderId, units := item.units } else .bulk
+    return .standard
+
+private def readAndAssign (keys : List String) : Except String String × List String :=
+  let step : Workflow.Step → Attempts Bool := fun command => do
+    match command with
+    | .existsRow _ key => modify (key.id :: ·); return true
+    | other => attempted other
+  let (outcome, log) := (sharedRead.run "west" ("X", 0, ()) step (sampleRows keys)).run.run []
+  (outcome.map (·.outcome.wire), log.reverse)
+
+#guard (readAndAssign ["Y", "Z"]) matches (.ok "Standard", ["X", "Y", "X", "Z"])
+#guard (readAndAssign ["Y", "X"]) matches (.error _, [])
 
 -- Emit actual Lean workflow observations for the HTTP differential test.
 #eval do

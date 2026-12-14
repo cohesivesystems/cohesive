@@ -198,15 +198,15 @@ def Rows.requireNonempty (rows : Rows i r db params row) (empty : Case r) : Scri
     let (_, next) ← k () (label ++ "_next")
     return (label, .nonempty rows.name rows.query empty next)⟩
 
-/-- Iterate the ordered result, including duplicates. The empty case does no work.
-A rejected action exits the enclosing workflow. The linker rejects suspension in row scope. -/
-def Rows.forEach (rows : Rows i r db params row)
+/-- Iterate a captured result once per occurrence. The empty case does no work.
+A terminal outcome stops further admission after the current batch drains. -/
+def Rows.iterate (rows : Rows i r db params row) (policy : Iteration)
     (action : Item i row → Script (Focus i row) r Unit) : Script i r Unit :=
   ⟨fun k label => do
     let ((_, body), _) := ((action ⟨⟩).lower
       (fun _ position => pure (position, .advance)) (label ++ "_item")).run {}
     let (_, next) ← k () (label ++ "_next")
-    return (label, .forEach rows.name rows.query body next)⟩
+    return (label, .forEach rows.name rows.query policy body next)⟩
 
 /-- Introduce a typed singleton for the remaining statements. Only the success
 branch has a row. Its terminal outcome completes the enclosing workflow. -/

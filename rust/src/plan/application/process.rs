@@ -4,6 +4,7 @@ use super::{Action, Application, Linker, Target};
 use crate::plan::{
     Bindings, Catalog, Check, Expr, Kind, Object, Row, Shape, Value, expect, valid_id,
 };
+use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,11 +83,18 @@ struct Join {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+enum Iteration {
+    Sequential,
+    Parallel { limit: std::num::NonZeroU32 },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 enum Flow {
     Fetch(String, Target, BTreeMap<String, Arg>, Box<Self>),
     Nonempty(String, String, Box<Self>),
     One(String, String, String, Box<Self>),
-    ForEach(String, Box<Self>, Box<Self>),
+    ForEach(String, Iteration, Box<Self>, Box<Self>),
     Advance,
     Return(String),
     Fail(String),
@@ -157,6 +165,7 @@ enum Node {
     },
     ForEach {
         slot: usize,
+        policy: Iteration,
         action: Box<Prepared>,
         next: Box<Self>,
     },
@@ -181,6 +190,7 @@ pub(crate) struct Prepared {
 enum Scope {
     Request,
     Iteration,
+    ParallelRow,
     Singleton,
 }
 
@@ -382,7 +392,7 @@ impl<'a> Compiler<'a> {
         let failed = matches!(flow, Flow::Fail(_));
         let (test, yes, no) = match flow {
             Flow::Advance => {
-                if self.scope != Scope::Iteration {
+                if !matches!(self.scope, Scope::Iteration | Scope::ParallelRow) {
                     return Err("advance outside iteration".into());
                 }
                 return Ok(Node::Advance);
@@ -417,11 +427,16 @@ impl<'a> Compiler<'a> {
                     rest: self.row_program(slot, Scope::Singleton, *rest)?,
                 });
             }
-            Flow::ForEach(name, body, next) => {
+            Flow::ForEach(name, policy, body, next) => {
                 let slot = self.binding(&name)?;
+                let scope = match policy {
+                    Iteration::Sequential => Scope::Iteration,
+                    Iteration::Parallel { .. } => Scope::ParallelRow,
+                };
                 return Ok(Node::ForEach {
                     slot,
-                    action: self.row_program(slot, Scope::Iteration, *body)?,
+                    policy,
+                    action: self.row_program(slot, scope, *body)?,
                     next: Box::new(self.flow(*next)?),
                 });
             }
@@ -453,6 +468,9 @@ impl<'a> Compiler<'a> {
                 limits,
                 join,
             } => {
+                if self.scope == Scope::ParallelRow {
+                    return Err("nested parallel work is unsupported".into());
+                }
                 let Join { policy, yes, no } = *join;
                 (
                     self.group(branches, limits, policy)?,
@@ -530,8 +548,38 @@ impl Drop for Permit {
     }
 }
 
-// Always drain started work. Observe results in stable identity order, even
-// if a later branch was the first to finish. Never retry a failed mutation.
+// Named forks and local row batches share the same worker permits. The
+// output order is the admission order, even when a later task wins a race.
+fn scoped_batch<T: Sync, R: Send>(batch: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    std::thread::scope(|scope| {
+        let mut work = Vec::with_capacity(batch.len());
+        for item in &batch[1..] {
+            let worker = Permit::acquire().and_then(|permit| {
+                let run = &run;
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let _permit = permit;
+                        run(item)
+                    })
+                    .ok()
+            });
+            work.push((item, worker));
+        }
+        let mut results = Vec::with_capacity(batch.len());
+        results.push(run(&batch[0]));
+        for (item, worker) in work {
+            results.push(match worker {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                None => run(item),
+            });
+        }
+        results
+    })
+}
+
+// Always drain started work. Never retry a failed mutation.
 fn parallel<E: Send>(
     branches: &[Vec<usize>],
     width: usize,
@@ -547,35 +595,70 @@ fn parallel<E: Send>(
     };
     let mut count = 0;
     for batch in branches.chunks(width.min(EXTRA_WORKERS + 1)) {
-        std::thread::scope(|scope| {
-            let mut work = Vec::with_capacity(batch.len());
-            for branch in &batch[1..] {
-                let worker = Permit::acquire().and_then(|permit| {
-                    let run = &run;
-                    std::thread::Builder::new()
-                        .spawn_scoped(scope, move || {
-                            let _permit = permit;
-                            run(branch)
-                        })
-                        .ok()
-                });
-                work.push((branch, worker));
-            }
-            let mut result = run(&batch[0]).map(usize::from);
-            for (branch, worker) in work {
-                let done = match worker {
-                    Some(handle) => handle
-                        .join()
-                        .unwrap_or_else(|p| std::panic::resume_unwind(p)),
-                    None => run(branch),
-                };
-                result = result.and_then(|n| done.map(|ok| n + usize::from(ok)));
-            }
-            result
-        })
-        .map(|n| count += n)?;
+        for done in scoped_batch(batch, |branch| run(branch)) {
+            count += usize::from(done?);
+        }
     }
     Ok(count)
+}
+
+// A declared batch is one admission decision. Worker availability only
+// affects physical scheduling. Drain the entire batch even when it exceeds
+// local capacity. An adapter fault outranks any domain exit, then the
+// earliest input position wins. Keep only one physical chunk of futures.
+async fn parallel_rows<T: Sync, R: Send, E: Send, F: Future<Output = Result<Option<R>, E>>>(
+    rows: &[T],
+    limit: std::num::NonZeroU32,
+    run: impl Fn(&T) -> F + Sync,
+    local: bool,
+) -> Result<Option<R>, E> {
+    for batch in rows.chunks(limit.get() as usize) {
+        let mut outcome = Ok(None);
+        for chunk in batch.chunks(EXTRA_WORKERS + 1) {
+            let results = if local && chunk.len() > 1 {
+                // Only predicates, point reads and commits can occur on this
+                // path. They are synchronous and require no Tokio context.
+                scoped_batch(chunk, |row| {
+                    run(row).now_or_never().expect("local row suspended")
+                })
+            } else {
+                futures_util::future::join_all(chunk.iter().map(&run)).await
+            };
+            for result in results {
+                if matches!(outcome, Ok(None)) || (outcome.is_ok() && result.is_err()) {
+                    outcome = result;
+                }
+            }
+        }
+        if !matches!(outcome, Ok(None)) {
+            return outcome;
+        }
+    }
+    Ok(None)
+}
+
+// One application fixes the partition. Different branches or row positions
+// can share a root and key only if all their accesses are reads.
+#[derive(Default)]
+struct Owners<'a>(BTreeMap<(usize, &'a str), (usize, bool)>);
+
+impl<'a> Owners<'a> {
+    fn claim(&mut self, app: &Application, index: usize, step: &Step, key: &'a Value) -> Check<()> {
+        let Value::Text(key) = key else {
+            unreachable!("admitted text key")
+        };
+        let root = app.ops[step.operation].root;
+        let writes = step.payload.is_some();
+        let (first, written) = self.0.entry((root, key)).or_insert((index, false));
+        if *first != index && (*written || writes) {
+            return Err(format!(
+                "parallel work conflicts on entity '{}' at positions {first} and {index}",
+                app.root(root).entity
+            ));
+        }
+        *written |= writes;
+        Ok(())
+    }
 }
 
 pub(crate) struct Request<'a> {
@@ -642,23 +725,47 @@ impl<'a> Request<'a> {
             Node::One { .. } | Node::Advance | Node::Exit { .. } => return Ok(()),
         };
         if let Test::Fork { branches, .. } = test {
-            let mut seen = BTreeMap::new();
+            let mut seen = Owners::default();
             for (branch, tasks) in branches.iter().enumerate() {
                 for &i in tasks {
                     let step = &self.program.steps[i];
                     let Some(slot) = step.key else { continue };
-                    let row = (app.ops[step.operation].root, self.key(slot));
-                    let writes = step.payload.is_some();
-                    let previous = seen.entry(row).or_insert((branch, false));
-                    if previous.0 != branch && (previous.1 || writes) {
-                        return Err("parallel branches conflict on the same entity key".into());
-                    }
-                    previous.1 |= writes;
+                    seen.claim(app, branch, step, &self.input[slot])?;
                 }
             }
         }
         self.check_groups(app, yes)?;
         self.check_groups(app, no)
+    }
+
+    // Check all potential access paths before the first mutation, including
+    // later batches and recovery commands. Borrow keys from the immutable
+    // outer request or captured rows, never from the reusable scratch row.
+    fn preflight_rows(
+        &self,
+        app: &Application,
+        action: &Prepared,
+        rows: &[Row],
+        policy: &Iteration,
+    ) -> Check<Row> {
+        let mut input = self.input.clone();
+        let mut owners = Owners::default();
+        for (index, row) in rows.iter().enumerate() {
+            input.extend_from_slice(row);
+            input = action.bind_row(app, input)?.input;
+            input.truncate(self.input.len());
+            if let Iteration::Parallel { .. } = policy {
+                for step in &action.steps {
+                    let Some(slot) = step.key else { continue };
+                    let key = self
+                        .input
+                        .get(slot)
+                        .unwrap_or_else(|| &row[slot - self.input.len()]);
+                    owners.claim(app, index, step, key)?;
+                }
+            }
+        }
+        Ok(input)
     }
 
     /// Typed predicates contain no arithmetic or external operations. All
@@ -743,31 +850,47 @@ impl<'a> Request<'a> {
                     let bound = rest.bind_row(app, input).map_err(invalid)?;
                     return Box::pin(bound.walk(app, apply, read, invalid)).await;
                 }
-                Node::ForEach { slot, action, next } => {
+                Node::ForEach {
+                    slot,
+                    policy,
+                    action,
+                    next,
+                } => {
                     let rows = &bags[slot];
                     if rows.is_empty() {
                         node = next;
                         continue;
                     }
-                    // Preflight all commands before the first commit of the pass.
-                    // Keep a single scratch row because the request may itself be large.
-                    enum Pass {
-                        Validate,
-                        Execute,
-                    }
-                    let mut input = self.input.clone();
-                    for pass in [Pass::Validate, Pass::Execute] {
-                        for row in rows {
-                            input.extend_from_slice(row);
-                            let bound = action.bind_row(app, input).map_err(invalid)?;
-                            if matches!(pass, Pass::Execute)
-                                && let Some(exit) =
+                    let mut input = self
+                        .preflight_rows(app, action, rows, policy)
+                        .map_err(invalid)?;
+                    match policy {
+                        Iteration::Sequential => {
+                            for row in rows {
+                                input.extend_from_slice(row);
+                                let bound = action.bind_row(app, input).map_err(invalid)?;
+                                if let Some(exit) =
                                     Box::pin(bound.walk(app, apply, read, invalid)).await?
-                            {
+                                {
+                                    return Ok(Some(exit));
+                                }
+                                input = bound.input;
+                                input.truncate(self.input.len());
+                            }
+                        }
+                        Iteration::Parallel { limit } => {
+                            let local = action.steps.iter().all(|step| step.key.is_some());
+                            let run = |row: &Row| {
+                                let mut input = self.input.clone();
+                                input.extend_from_slice(row);
+                                async move {
+                                    let bound = action.bind_row(app, input).map_err(invalid)?;
+                                    Box::pin(bound.walk(app, apply, read, invalid)).await
+                                }
+                            };
+                            if let Some(exit) = parallel_rows(rows, *limit, run, local).await? {
                                 return Ok(Some(exit));
                             }
-                            input = bound.input;
-                            input.truncate(self.input.len());
                         }
                     }
                     node = next;
@@ -823,9 +946,64 @@ impl<'a> Request<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::parallel;
+    use super::{EXTRA_WORKERS, parallel, parallel_rows};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn concurrent_rows_drain_and_choose_by_position() {
+        let (send, recv) = mpsc::channel();
+        let recv = Mutex::new(recv);
+        let result = parallel_rows(
+            &[0, 1, 2],
+            2.try_into().unwrap(),
+            |&i| {
+                // Force the second worker to be running before the first can exit.
+                std::future::ready(match i {
+                    0 => recv
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .map(|_| Some(i)),
+                    1 => {
+                        send.send(()).unwrap();
+                        Ok(Some(i))
+                    }
+                    _ => panic!("later batch started after rejection"),
+                })
+            },
+            true,
+        )
+        .await;
+        assert_eq!(result, Ok(Some(0)));
+    }
+
+    #[tokio::test]
+    async fn adapter_fault_outranks_rejection_even_beyond_the_worker_budget() {
+        let width = EXTRA_WORKERS + 3;
+        let rows: Vec<_> = (0..=width).collect();
+        let observed = Mutex::new(Vec::new());
+        let result = parallel_rows(
+            &rows,
+            (width as u32).try_into().unwrap(),
+            |&i| {
+                observed.lock().unwrap().push(i);
+                std::future::ready(if i == 0 {
+                    Ok(Some(i))
+                } else if i >= width - 2 {
+                    Err(i)
+                } else {
+                    Ok(None)
+                })
+            },
+            false,
+        )
+        .await;
+        assert_eq!(result, Err(width - 2));
+        let mut seen = observed.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, rows[..width]);
+    }
 
     #[test]
     fn branches_overlap_and_rejection_stops_only_its_own_sequence() {

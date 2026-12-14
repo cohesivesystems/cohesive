@@ -155,6 +155,8 @@ scoped syntax:lead atomic(requestKeyword term:max "else" "fail") "." ident : ter
 scoped syntax:lead "emit" term:max term:max : term
 /-- Wait for a typed signal or fail at a deadline read from the request. -/
 scoped syntax:lead "await" term:max &"until" ident &"retainMs" num "else" "fail" "." ident : term
+/-- Admit bounded batches of independent rows. Each body runs sequentially. -/
+scoped syntax:lead "parallel" "for" ident "in" ident &"limit" num "do" doSeq : term
 /-- Named scheduled branches, each an ordinary Lean program returning Unit. -/
 scoped syntax:lead "parallel" &"all" "{" (ident ":=" term),+ "}" : term
 
@@ -165,7 +167,7 @@ private def elabRowsFor : Lean.Elab.Do.DoElab := fun stx cont => do
   let `(doElem| for $x:ident in $rows:ident do $body:doSeq) := stx | Elab.throwUnsupportedSyntax
   let some decl := (← getLCtx).findFromUserName? rows.getId | Elab.throwUnsupportedSyntax
   unless (← Meta.whnf decl.type).isAppOf ``Workflow.Rows do Elab.throwUnsupportedSyntax
-  let action ← `(doElem| Workflow.Rows.forEach $rows fun $x => do $body:doSeq)
+  let action ← `(doElem| Workflow.Rows.iterate $rows .sequential fun $x => do $body:doSeq)
   Lean.Elab.Do.elabDoElem action cont
 
 -- A singleton adds a typed field to the symbolic input. Wrap the remaining
@@ -209,6 +211,10 @@ macro_rules
   | `(await $signal:term until $due:ident retainMs $ms:num else fail .$outcome:ident) => do
     if ms.getNat == 0 then Macro.throwErrorAt ms "expected positive retention in milliseconds"
     `(Workflow.Script.waitFor $signal $(← key due) $ms $(← terminal outcome))
+  | `(parallel for $x:ident in $rows:ident limit $n:num do $body:doSeq) => do
+    if let .error message := (Workflow.Iteration.parallel n.getNat).check then
+      Macro.throwErrorAt n message
+    `(Workflow.Rows.iterate $rows (.parallel $n) fun $x => do $body:doSeq)
   | `(parallel all { $[$names:ident := $actions:term],* }) => do
     Schema.checkFieldNames names
     if names.size < 2 then Macro.throwError "parallel requires at least two named branches"

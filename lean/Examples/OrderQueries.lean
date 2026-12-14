@@ -50,7 +50,8 @@ def PickingResult := enum "fulfillment/picking-result" 1 {
 def PickingRequest := shape { orderId : text, capacity : integer }
 
 /-- Read once. Check every group against the request before starting the
-assignment pass. A later occupied slot leaves prior assignments intact. -/
+assignment pass. Each batch admits up to four distinct SKUs. A rejection
+leaves successful assignments in the same batch intact. -/
 def planPicks : Workflow PickingRequest PickingResult :=
   workflow "fulfillment/plan-picks" 1 fun request => do
     let lines ← fetch demand { orderId := request.orderId, minimum := 0 }
@@ -59,7 +60,7 @@ def planPicks : Workflow PickingRequest PickingResult :=
     for line in lines do
       require line.units <= request.capacity else .oversized
 
-    for line in lines do
+    parallel for line in lines limit 4 do
       require call assign(line.sku) { orderId := request.orderId, units := line.units } else .unavailable
     return .assigned
 

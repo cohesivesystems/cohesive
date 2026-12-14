@@ -157,7 +157,7 @@ def planPicks : Workflow PickingRequest PickingResult :=
     for line in lines do
       require line.units <= request.capacity else .oversized
 
-    for line in lines do
+    parallel for line in lines limit 4 do
       require call assign(line.sku) { orderId := request.orderId, units := line.units } else .unavailable
     return .assigned
 ```
@@ -171,9 +171,14 @@ The catalog determines the types of `line.sku` and `line.units`. The
 [assignment transition](../lean/Examples/Shared/Picking.lean) owns the
 unit refinement and occupied-slot guard. In each pass the interpreter
 validates all derived keys and command payloads before executing the
-first row. Business guards run in row order and can stop a pass early.
-A later occupied slot leaves earlier assignments in place. Use a separate
-validation pass as above when an earlier row must depend on a later one.
+first row. The demand query groups by SKU within the requested order.
+This makes each assignment independent. If different rows could write the
+same slot, the host would return 422 before starting any assignments.
+
+With a limit of four, an occupied slot in the first four rows yields
+`Unavailable` after those four finish. Row five never starts. Other
+assignments in the same batch can succeed and stay committed. Use plain
+`for` when each row must succeed before the next starts.
 
 For a single result, the `review` workflow uses
 `let line ← require one lines empty .absent many .multiple`. Only the
@@ -218,8 +223,9 @@ The SQL data stays unchanged. Restarting clears the local assignments.
   shared transaction or durable replay. In-memory entity writes do not
   update the database.
 - `fetch` waits for a complete, validated result within the query budgets.
-  Each binding lives for one workflow invocation. Traversals are sequential,
-  preserve order and duplicates, and reuse the captured scalar fields.
+  Each binding lives for one workflow invocation. Traversals reuse the
+  captured scalar fields. Each occurrence retains its result position.
+  Parallel iterations can finish in a different order.
   Nested collections, optional values, nested traversal and scheduling
   inside a row action are outside this profile.
 - The local host has no authentication. A fixed application partition is

@@ -178,6 +178,27 @@ before executing any commands from that pass.
 Conflicting accesses across branches reject the request with 400 if either
 one writes the same root and key. Read-only sharing is allowed.
 
+**Bounded row iteration** uses the same access conflict rule as named
+branches. Check every potential access across all row positions before
+dispatch, including rejection paths and later batches. Conflicting
+row-derived accesses return 422. Repeated access within a row is allowed.
+
+The result position identifies an occurrence within this invocation.
+Admit consecutive batches of at most the declared limit. Each iteration
+is sequential. Reject nested parallel work. The local host shares eight
+extra worker permits with named branches. It processes an admitted batch
+in chunks of at most nine rows, so a large limit cannot allocate an
+unbounded number of futures or threads. Local operations can run on
+scoped threads. Bodies containing catalog observations use asynchronous
+polling and the existing database pool.
+
+Finish all admitted rows. Return the first fault by input position,
+otherwise the first domain exit by position. In either case skip later
+batches. The limit therefore affects which writes may commit on rejection
+and is part of the model fingerprint. Provider limits apply per read.
+Cancellation of the host invocation has no durable recovery guarantee.
+
+**Named branches** follow their declared join policy.
 A branch stops at its first absent row or rejected command. All branches
 finish before the host compares the successful count with the `all`, `any`
 or `required N` threshold. Branch order is stable by ID. Within each batch
@@ -259,7 +280,10 @@ fetch observes a new statement snapshot.
 
 The linked workflow encoding separates `nonempty`, `one` and `forEach`.
 Only a loop body can `advance`. A singleton continuation must produce a
-workflow outcome. Rebuild artifacts containing the former `visit` node
+workflow outcome. The `forEach` operands are the captured binding, the
+iteration policy, the row body and the continuation. The policy is
+`"sequential"` or `{"parallel":{"limit":4}}` with a positive unsigned
+32-bit limit. Rebuild earlier `visit` and three-operand `forEach` artifacts
 with the matching [Lean SDK](../lean/README.md#group-rows-and-correlate-subqueries).
 Bind approved physical pins with `Runtime::with_queries` before serving.
 The [C# comparison](RELATIONS-PARITY.md#services-and-processes)

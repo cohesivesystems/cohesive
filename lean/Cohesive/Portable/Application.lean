@@ -294,6 +294,21 @@ structure Workflow.Branch (input : Shape) where
 /-- A lexical row scope preserves the immutable request as its tail. -/
 abbrev Workflow.Focus (input row : Shape) := Shape.field "$row" (object row) input
 
+/-- A captured query already bounds the item count. Parallel iteration admits
+contiguous batches of at most `limit` occurrences and drains each before
+admitting another. A sequential pass permits repeated writes to the same key. -/
+inductive Workflow.Iteration where
+  /-- Run one occurrence at a time, stopping immediately on a terminal result. -/
+  | sequential
+  /-- Check independence across the whole pass, including different batches. -/
+  | parallel (limit : Nat)
+  deriving Lean.ToJson
+
+/-- The wire limit must fit a positive unsigned 32-bit count on every target. -/
+def Workflow.Iteration.check : Iteration → Except String Unit
+  | .sequential => pure ()
+  | .parallel n => unless 0 < n && n < 2^32 do throw "parallel for limit must be in 1..4294967295"
+
 /-- Structured control flow. Each fork owns exactly one reciprocal join.
 External instructions resume through explicit labels in the same workflow. -/
 inductive Workflow.Body : Shape → EnumSchema → Type where
@@ -306,9 +321,10 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
   /-- Bind the only row for the remainder of the block. Both exceptions are explicit. -/
   | one {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
       (empty multiple : Case result) (next : Body (Workflow.Focus input row) result) : Body input result
-  /-- Execute the action in order for each occurrence. Empty results skip to the next step. -/
+  /-- Visit each occurrence under the declared policy. Empty results skip to the next step. -/
   | forEach {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
-      (action : Body (Workflow.Focus input row) result) (next : Body input result) : Body input result
+      (policy : Workflow.Iteration) (action : Body (Workflow.Focus input row) result)
+      (next : Body input result) : Body input result
   /-- Complete one iteration. Legal only in a row action. -/
   | advance : Body input result
   /-- Successful terminal outcome. -/
@@ -374,10 +390,25 @@ def Workflow.checkLocal (limits : IR.Process.WorkLimits) (join : IR.Process.Join
   let need := join.mode.threshold count
   if need == 0 || need > count then throw "invalid join threshold"
 
+private abbrev Workflow.Access := String × String × Bool
+private abbrev Workflow.Owners := Std.HashMap (String × String) (Nat × Bool)
+
+-- A branch or row may revisit its own key. Across distinct owners the
+-- only legal overlap is read/read, regardless of scheduling or batching.
+private def Workflow.claim (owners : Owners) (index : Nat) (accesses : List Access) :
+    Except String Owners := do
+  let mut seen := owners
+  for (root, key, write) in accesses do
+    let (first, writes) := seen.getD (root, key) (index, false)
+    if first != index && (writes || write) then
+      throw s!"parallel work conflicts on entity '{root}' at positions {first} and {index}"
+    seen := seen.insert (root, key) (first, writes || write)
+  return seen
+
 -- Check all possible paths, including a compensation payload or conflict
 -- reached only after other commits. Key equality is scoped to the root.
 private def Workflow.Task.access (request : Record input) :
-    Task input → Except String (Option (String × String × Bool))
+    Task input → Except String (Option Access)
   | .someRows .. => pure none
   | .read (root := root) _ key policy => do
     if policy.isSome then throw "read policy requires an adapter"
@@ -388,44 +419,44 @@ private def Workflow.Task.access (request : Record input) :
     return some (root.id, key.read request, true)
 
 private def Workflow.checkAccess {i : Shape} (request : Record i) (task : Workflow.Task i) :
-    Except String (Option (String × String × Bool)) := do
+    Except String (Option Access) := do
   let some access ← task.access request | return none
   unless Get.validPartition access.2.1 do throw "invalid workflow key"
   return some access
 
 -- Row-derived keys and payloads become available only after a complete read.
-private def Workflow.checkBody {i : Shape} (request : Record i) : Workflow.Body i result → Except String Unit
-  | .done _ | .fail _ | .advance => pure ()
-  | .fetch _ _ _ next | .nonempty _ _ _ next | .forEach _ _ _ next => checkBody request next
-  | .one .. => pure () -- The continuation is checked once its singleton is known.
+private def Workflow.checkBody {i : Shape} (request : Record i) (inParallelRow : Bool) :
+    Workflow.Body i result → Except String (List Access)
+  | .done _ | .fail _ | .advance => pure []
+  | .fetch _ _ _ next | .nonempty _ _ _ next => checkBody request inParallelRow next
+  | .forEach _ _ policy _ next => do
+    policy.check
+    checkBody request inParallelRow next
+  | .one .. => pure [] -- The continuation is checked once its singleton is known.
   | .effect _ => throw "workflow requires a process adapter"
   | .perform task yes no => do
-    let _ ← checkAccess request task
-    checkBody request yes
-    checkBody request no
-  | .choice _ yes no | .matchText _ _ yes no => checkBody request yes *> checkBody request no
+    let access ← checkAccess request task
+    return access.toList ++ (← checkBody request inParallelRow no) ++ (← checkBody request inParallelRow yes)
+  | .choice _ yes no | .matchText _ _ yes no => do
+    return (← checkBody request inParallelRow no) ++ (← checkBody request inParallelRow yes)
   | .parallel branches limits join yes no => do
+    if inParallelRow then throw "nested parallel work is unsupported"
     Workflow.checkLocal limits join branches.length
-    let mut seen : List (String × String × Bool) := []
+    let mut seen : Owners := {}
     let mut names := []
-    for branch in branches do
+    for branch in branches, index in [:branches.length] do
       if !Get.validPartition branch.id || branch.tasks.isEmpty || branch.capacity.isSome ||
           names.contains branch.id then throw "invalid local branch"
       names := branch.id :: names
-      let accesses ← branch.tasks.filterMapM (checkAccess request)
-      for (root, key, write) in accesses do
-        if seen.any (fun (r, k, w) => r == root && k == key && (w || write)) then
-          throw "parallel branches conflict on the same entity key"
-      seen := accesses ++ seen
-    checkBody request yes
-    checkBody request no
+      seen ← claim seen index (← branch.tasks.filterMapM (checkAccess request))
+    return (← checkBody request inParallelRow no) ++ (← checkBody request inParallelRow yes)
 
 /-- Validate all local inputs and potential cross-branch write conflicts
 without invoking any adapter. Local forks may share read-only rows. -/
 def Workflow.preflight (w : Workflow input result) (request : Record input) : Except String Unit := do
   unless w.recovery == .ephemeral && w.finalizer.isNone && w.continuations.isEmpty do
     throw "workflow requires a scheduler"
-  checkBody request w.body
+  discard <| checkBody request false w.body
 
 /-- The reader receives a typed declaration, trusted scope and evaluated
 parameters. Failures belong to the host monad, never to an empty bag. -/
@@ -472,16 +503,33 @@ where
       | [] => return some ⟨empty, false⟩
       | [item] =>
         let value ← ofExcept (decode row item)
-        ofExcept (checkBody (value, x) next)
+        discard <| ofExcept (checkBody (value, x) false next)
         go (value, x) bags next
       | _ => return some ⟨multiple, false⟩
-    | .forEach (row := row) name _ action next => do
+    | .forEach (row := row) name _ policy action next => do
       let data ← observation bags name
       let rows ← ofExcept (data.mapM (decode row))
-      for value in rows do
-        ofExcept (checkBody (value, x) action)
-      for value in rows do
-        if let some outcome ← go (value, x) bags action then return some outcome
+      let concurrent := policy matches .parallel _
+      let mut seen : Owners := {}
+      for value in rows, index in [:rows.length] do
+        let accesses ← ofExcept (checkBody (value, x) concurrent action)
+        if concurrent then seen ← ofExcept (claim seen index accesses)
+      -- The oracle serializes each admitted batch in position order. A fault
+      -- outranks a domain exit. Within each category the first position wins.
+      let width := match policy with | .sequential => 1 | .parallel limit => limit
+      let mut outcome := none
+      let mut fault := none
+      for value in rows, index in [:rows.length] do
+        let exit ← tryCatchThe String (Except.ok <$> go (value, x) bags action)
+          (fun error => pure (.error error))
+        match exit with
+        | .error error => fault := fault.orElse fun _ => some error
+        | .ok result => outcome := outcome.orElse fun _ => result
+        if (index + 1) % width == 0 then
+          if let some e := fault then throwThe String e
+          if outcome.isSome then return outcome
+      if let some e := fault then throwThe String e
+      if outcome.isSome then return outcome
       go x bags next
     | .perform task yes no => do if ← perform x task then go x bags yes else go x bags no
     | .choice test yes no => if test.eval x () then go x bags yes else go x bags no

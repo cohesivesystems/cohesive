@@ -137,8 +137,8 @@ async fn workflow_reuses_one_ordered_bag_for_two_passes() {
     let lookup = &spec["query"];
     let workflow = json!({"id":"test/reuse","revision":1});
     let args = |key: Json| json!({"unused":{"lit":0},"key":key});
-    let visit = |next: Json| {
-        json!({"forEach":["items",
+    let visit = |policy: Json, next: Json| {
+        json!({"forEach":["items",policy,
         {"perform":[{"someRows":[lookup,args(json!({"input":"$row.id"}))]},
             "advance",{"return":"missing"}]},next]})
     };
@@ -150,7 +150,7 @@ async fn workflow_reuses_one_ordered_bag_for_two_passes() {
             "source":"Test.lean:2","input":[["key","text"]],"outcomes":["done","missing"],
             "recovery":"ephemeral","continuations":[],
             "entry":{"fetch":["items",lookup,args(json!({"input":"key"})),
-                visit(visit(json!({"return":"done"})))]}
+                visit(json!("sequential"),visit(json!({"parallel":{"limit":2}}),json!({"return":"done"})))]}
         }]]
     }))
     .unwrap();
@@ -165,6 +165,8 @@ async fn workflow_reuses_one_ordered_bag_for_two_passes() {
     let input = Object::from_iter([("key".into(), json!("start"))]);
     let request = w.bind(&app, input).unwrap();
     let calls = std::sync::Mutex::new(Vec::new());
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
     let result = request
         .run(
             &app,
@@ -172,17 +174,27 @@ async fn workflow_reuses_one_ordered_bag_for_two_passes() {
             |_, args| {
                 let Value::Text(key) = &args[1] else { panic!() };
                 calls.lock().unwrap().push(key.clone());
-                std::future::ready(Ok(vec![
-                    json!({"id":"b"}),
-                    json!({"id":"a"}),
-                    json!({"id":"b"}),
-                ]))
+                // Make every read suspend. Serial execution peaks at one,
+                // unrestricted fan-out at three, and this policy at two.
+                async {
+                    let current = active.fetch_add(1, Ordering::Relaxed) + 1;
+                    peak.fetch_max(current, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                    active.fetch_sub(1, Ordering::Relaxed);
+                    Ok(vec![
+                        json!({"id":"b"}),
+                        json!({"id":"a"}),
+                        json!({"id":"b"}),
+                    ])
+                }
             },
             std::convert::identity,
         )
         .await
         .unwrap();
     assert_eq!(result, ("done", false));
+    assert_eq!(peak.load(Ordering::Relaxed), 2);
+    assert_eq!(active.load(Ordering::Relaxed), 0);
     assert_eq!(
         calls.into_inner().unwrap(),
         ["start", "b", "a", "b", "b", "a", "b"]

@@ -111,15 +111,24 @@ protocol and process call resolves to the same operation slot.
   the workflow. Empty and multiple results have explicit control flow.
   The [Lean oracle](../lean/Tests/OrderQueries.lean) checks the number of
   reads and the commands derived from those rows.
-- C# [partition work](../src/Cohesive.Processes/Authoring/ProcessBuilder.Nodes.cs)
-  dispatches child processes with distinct progress identities, work
-  limits and cancellation policies. Lean `for` visits each occurrence
-  locally, preserving duplicates and skipping empty results. The separate
-  `require nonempty` and `require one` guards express cardinality rules.
-- The local profile supports sequential traversal with one active row.
-  Repeated passes reuse that invocation's result. Each transition commits
-  independently. Arbitrary nested result projections, durable observations
-  and replay remain open.
+
+### Bounded iteration and C# partition work
+
+The C# [builder](../src/Cohesive.Processes/Authoring/ProcessBuilder.Nodes.cs)
+binds a finite collection to a child process, a progress identity and
+[explicit limits and failure policy](../src/Cohesive.Processes/IR/ProcessHigherOrderPolicies.cs).
+The [reference interpreter](../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
+validates and sorts identities, registers children, tracks active work
+and caps starts per activation and capacity domain. The [partition tests](../src/Cohesive.Tests/ExecutionKernel/ProcessHigherOrderReferenceInterpreterTests.cs)
+cover malformed identities, partial starts, cancellation and checkpoint restore.
+
+| Concern | Local query loop |
+| --- | --- |
+| Identity | A single validated result fixes the order. Position distinguishes duplicates within one invocation. It is unsuitable as a durable identifier across fresh reads. |
+| Limits | The reader bounds total rows, bytes and time. The model bounds admission with a positive literal. Rust can use fewer workers. |
+| Preflight | Check all derived keys and payloads before the pass. Across distinct positions, shared reads are legal and a conflicting write rejects the pass. |
+| Failure | C# supports cancelling sibling work or continuing admission after failure. The local loop drains its admitted batch and stops further admission. Faults precede domain exits, then the lowest position wins. |
+| Recovery | Each transition commits independently. The local row body has no child registration, activation checkpoint, cancellation propagation or capacity-domain policy. Lean's scheduled `forEachPartition` effect remains separate. |
 
 ## Remaining differences
 
