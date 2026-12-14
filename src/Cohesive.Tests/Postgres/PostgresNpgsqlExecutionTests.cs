@@ -38,6 +38,48 @@ public sealed class PostgresNpgsqlExecutionTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ArrayModesHandleLateValuesBigintBoundsAndProviderConversions()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var cmd = db.CreateCommand("""
+            SELECT CASE n WHEN 0 THEN NULL WHEN 1 THEN '-9223372036854775808'::int8 ELSE 9223372036854775807::int8 END,
+                   n::int4, repeat('π', n + 1)
+            FROM generate_series(0, 2) n ORDER BY n
+            """);
+        await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+        var modes = new PostgresArrayReadMode[3];
+        var bytes = new byte[sizeof(long)];
+        for (var n = 0; n < 3; n++)
+        {
+            Assert.True(await reader.ReadAsync());
+            var budget = new PostgresNpgsqlResultBudget((n == 0 ? 8 : 16) + 2 * (n + 1));
+            Assert.Equal(n == 0, await reader.IsDBNullAsync(0));
+            if (n != 0)
+            {
+                Array.Fill(bytes, (byte)0x5a);
+                await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+                    await Read(0, Scalar.Int64, new(7)));
+                Assert.All(bytes, b => Assert.Equal(0x5a, b));
+                var cell = await Read(0, Scalar.Int64, budget);
+                Assert.True(cell.IsInt64);
+                Assert.Equal(n == 1 ? long.MinValue : long.MaxValue, cell.Int64);
+            }
+            Assert.False(await reader.IsDBNullAsync(1));
+            Assert.Equal((long)n, (await Read(1, Scalar.Int64, budget)).Int64);
+            Assert.False(await reader.IsDBNullAsync(2));
+            Assert.Equal(new string('π', n + 1), (await Read(2, Scalar.Text, budget)).Reference);
+            Assert.Equal(budget.MaximumBytes, budget.ConsumedBytes);
+            Assert.Equal(n == 0 ? PostgresArrayReadMode.Unknown : PostgresArrayReadMode.Int64, modes[0]);
+            Assert.Equal(PostgresArrayReadMode.Provider, modes[1]);
+            Assert.Equal(PostgresArrayReadMode.Utf8, modes[2]);
+        }
+
+        ValueTask<PostgresArrayCell> Read(int ordinal, Scalar scalar, PostgresNpgsqlResultBudget budget) =>
+            PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, ordinal, scalar, budget, default,
+                buffered: false, bytes, utf8Text: true, modes);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task PositionedIntegersReuseScratchWithoutConsumingAdjacentFields()
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);

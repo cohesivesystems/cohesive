@@ -64,10 +64,13 @@ public sealed class PostgresArrayProjectionTests
         overlapping.Add(["independent"]);
         var snapshot = first.Snapshot();
         var scratch = first[0];
+        Array.Fill(first.Modes, PostgresArrayReadMode.Int32);
+        Assert.NotSame(first.Modes, overlapping.Modes);
         Array.Fill(first.ScalarBytes, (byte)42);
         Assert.NotSame(first.ScalarBytes, overlapping.ScalarBytes);
         first.Dispose();
         Assert.All(first.ScalarBytes, value => Assert.Equal(0, value));
+        Assert.All(first.Modes, mode => Assert.Equal(PostgresArrayReadMode.Unknown, mode));
         Assert.Null(scratch[0].Snapshot());
         using (var next = projection.Begin())
         {

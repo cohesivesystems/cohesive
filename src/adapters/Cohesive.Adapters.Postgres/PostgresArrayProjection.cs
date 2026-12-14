@@ -152,7 +152,15 @@ internal sealed class PostgresArrayProjection<TResult>
         // Shared by successive fields only while this workspace is exclusively leased.
         internal byte[] ScalarBytes { get; } = new byte[128];
 
-        internal Buffer(PostgresArrayProjection<TResult> owner) => this.owner = owner;
+        // The ordinal metadata is valid for one result only. Reset on release,
+        // including after a cancelled or partially consumed row.
+        internal PostgresArrayReadMode[] Modes { get; }
+
+        internal Buffer(PostgresArrayProjection<TResult> owner)
+        {
+            this.owner = owner;
+            Modes = new PostgresArrayReadMode[owner.checks.Length];
+        }
 
         internal int Count { get; private set; }
         internal PostgresArrayCell[] this[int index] => rows[index];
@@ -187,6 +195,7 @@ internal sealed class PostgresArrayProjection<TResult>
         public void Dispose()
         {
             Array.Clear(ScalarBytes);
+            Array.Clear(Modes);
             // Account for both the reference and the integer in each cell.
             if (2L * rows.Count * owner.checks.Length + rows.Capacity > MaximumRetainedSlots)
             {
