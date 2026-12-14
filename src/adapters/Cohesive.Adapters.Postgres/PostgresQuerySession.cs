@@ -58,11 +58,7 @@ public sealed class PostgresQuerySession<TInput, TResult> : IAsyncDisposable
         {
             // The reader is closed. Drop every input before making the slot
             // visible, including after a failed or cancelled statement.
-            if (command is not null)
-            {
-                for (var i = 0; i < command.Parameters.Count; i++)
-                    command.Parameters[i].Value = null;
-            }
+            if (command is not null) PostgresNpgsqlExecution.ClearInputs(command);
 
             lock (available)
             {

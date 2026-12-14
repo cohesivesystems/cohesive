@@ -120,6 +120,12 @@ internal static class PostgresNpgsqlExecution
         return System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(values);
     }
 
+    internal static void ClearInputs(NpgsqlCommand command)
+    {
+        for (var i = 0; i < command.Parameters.Count; i++)
+            command.Parameters[i].Value = null;
+    }
+
     internal static void BindParameters(NpgsqlCommand command, ImmutableArray<PostgresNpgsqlParameter> parameters,
         ImmutableArray<PostgresRelationQueryScalarType> resultTypes, bool permitTemporalValues) =>
         BindParameters(command.Parameters, parameters, resultTypes, permitTemporalValues);
@@ -145,7 +151,7 @@ internal static class PostgresNpgsqlExecution
             throw new NotSupportedException("This command does not admit temporal values.");
         if (temporalValues || (temporalMetadata && permitTemporalValues)) RequireExactTemporalSwitch();
         if (rebind && destination.Count != parameters.Length)
-            throw new InvalidOperationException("The session parameter count changed.");
+            throw new InvalidOperationException("The reusable command parameter count changed.");
         for (var i = 0; i < parameters.Length; i++)
         {
             var parameter = At(i);
@@ -157,7 +163,7 @@ internal static class PostgresNpgsqlExecution
             if (!rebind)
                 destination.Add(new NpgsqlParameter { NpgsqlDbType = type, Value = parameter.Value });
             else if (destination[i].NpgsqlDbType != type)
-                throw new InvalidOperationException("The session parameter type changed.");
+                throw new InvalidOperationException("The reusable command parameter type changed.");
         }
         if (rebind)
             for (var i = 0; i < parameters.Length; i++)
@@ -184,17 +190,17 @@ internal static class PostgresNpgsqlExecution
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     static async ValueTask ConsumeProjectionAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,
         PostgresNpgsqlInvocation invocation, CancellationToken token, PostgresSingletonProjection? singleton,
-        NpgsqlCommand? session, bool wholeRow, int physicalWidth,
+        NpgsqlCommand? reusable, bool wholeRow, int physicalWidth,
         Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, CancellationToken, ValueTask> decode)
     {
         // Use the same physical projection and header checks on either connection.
         var sql = singleton?.Sql ?? invocation.Command.Text;
-        if (transaction is not null && session is not null)
-            throw new ArgumentException("A read session cannot borrow a transaction.", nameof(session));
-        if (session is not null && session.CommandText != sql)
-            throw new InvalidOperationException("The session command belongs to a different projection.");
-        var native = session ?? (transaction is null ? source.CreateCommand(sql) : TransactionCommand(transaction));
-        await using var owned = session is null ? native : null;
+        if (transaction is not null && reusable is not null)
+            throw new ArgumentException("A reusable command cannot borrow a transaction.", nameof(reusable));
+        if (reusable is not null && reusable.CommandText != sql)
+            throw new InvalidOperationException("The reusable command belongs to a different projection.");
+        var native = reusable ?? (transaction is null ? source.CreateCommand(sql) : TransactionCommand(transaction));
+        await using var owned = reusable is null ? native : null;
         await ConsumeRowsAsync(native, invocation, decode, token,
             wholeRow ? CommandBehavior.Default : CommandBehavior.SequentialAccess, physicalWidth).ConfigureAwait(false);
 
@@ -213,11 +219,11 @@ internal static class PostgresNpgsqlExecution
 
     internal static ValueTask ProjectArrayAsync<TResult>(NpgsqlDataSource source, NpgsqlTransaction? transaction,
         PostgresNpgsqlInvocation invocation, PostgresArrayProjection<TResult>.Buffer page, CancellationToken token,
-        NpgsqlCommand? session, bool utf8Text)
+        NpgsqlCommand? reusable, bool utf8Text)
     {
         var command = invocation.Command;
         var buffered = CanBufferRow(command);
-        return ConsumeProjectionAsync(source, transaction, invocation, token, null, session, buffered,
+        return ConsumeProjectionAsync(source, transaction, invocation, token, null, reusable, buffered,
             command.ResultTypes.Length, Decode);
 
         async ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
@@ -305,8 +311,7 @@ internal static class PostgresNpgsqlExecution
                 "A PostgreSQL command result byte bound must be positive.");
         }
         if (sourceCommand.MaximumRows is <= 0) throw new ArgumentOutOfRangeException(nameof(sourceCommand));
-        // Only session commands survive a projection. Always validate the
-        // complete parameter shape before refreshing their positional values.
+        // Validate the complete parameter shape before rebinding a reused command.
         BindParameters(command.Parameters, sourceCommand.Parameters, sourceCommand.ResultTypes,
             sourceCommand.PermitTemporalValues, command.Parameters.Count != 0, invocation.Argument);
 

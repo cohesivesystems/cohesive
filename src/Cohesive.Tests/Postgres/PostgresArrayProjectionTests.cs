@@ -194,6 +194,32 @@ public sealed class PostgresArrayProjectionTests
             using (var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
                 await Assert.ThrowsAsync<InvalidOperationException>(() => reader.OpenReadSessionAsync());
 
+            // Ordinary reads release the sole pool slot even after a failed decode.
+            var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!)
+            {
+                MaxPoolSize = 1, MaxAutoPrepare = 8, AutoPrepareMinUsages = 2, Timeout = 3
+            };
+            await using (var pool = NpgsqlDataSource.Create(options.ConnectionString))
+            {
+                var pooled = bindings.Bind(pool, "test").Query(query, 2, 20).RequireCompiledProjection();
+                Assert.Empty(await pooled.ReadAsync(3));
+                Assert.Equal(expected[0], Assert.Single(await pooled.ReadAsync(2)));
+                await using (var connection = await pool.OpenConnectionAsync())
+                {
+                    // Invalidate plans and queue multiple callers behind a different borrower.
+                    connection.UnprepareAll();
+                    var one = pooled.ReadAsync(2);
+                    var empty = pooled.ReadAsync(3);
+                    await connection.CloseAsync();
+                    Assert.Equal(expected[0], Assert.Single(await one));
+                    Assert.Empty(await empty);
+                }
+                await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => pooled.ReadAsync(0));
+                Assert.Equal(expected[0], Assert.Single(await pooled.ReadAsync(2)));
+                pool.Clear();
+                Assert.Empty(await pooled.ReadAsync(3));
+            }
+
             var session = await reader.OpenReadSessionAsync();
             await using (session)
             {
