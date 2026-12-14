@@ -1,5 +1,6 @@
-import Cohesive.MappingExamples
-import Cohesive.DatalogExamples
-import Cohesive.Examples
-import Cohesive.NestedExamples
-import Cohesive.Import
+-- Public SDK. Keep examples and the C# importer in their own build targets.
+import Cohesive.Portable
+import Cohesive.Syntax.Process
+import Cohesive.Syntax.Relation
+import Cohesive.Relations.Parallel
+import Cohesive.Verification.Analysis

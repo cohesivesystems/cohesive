@@ -1,9 +1,13 @@
 name = "cohesive"
-defaultTargets = ["Cohesive", "cohesive-check"]
+defaultTargets = ["Cohesive", "Examples", "cohesive-check"]
 
 [[lean_lib]]
 name = "Cohesive"
 
+[[lean_lib]]
+name = "Examples"
+globs = ["Examples", "Examples.+"]
+
 [[lean_exe]]
 name = "cohesive-check"
-root = "Main"
+root = "Bridge.Main"
