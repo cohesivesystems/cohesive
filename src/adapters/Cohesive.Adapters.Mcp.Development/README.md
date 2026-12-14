@@ -4,18 +4,23 @@ A local stdio MCP server for inspecting and checking Cohesive domain semantics w
 authoring source. It uses the official `ModelContextProtocol.Core` SDK (pinned to 1.3.0) and the shared
 [`Cohesive.Semantics`](../../Cohesive.Semantics/README.md) workspace. It adds no runtime application access or source mutation tools.
 
+Call `learn` with the topic from a workspace entry to open the corresponding guide.
+Some guides also include runnable code.
+
 The `workspace` result begins with a compact `authoringCapabilities` index. Each entry names
 a semantic kind, counts all exported subjects of that kind across pages, and summarizes SDK
 authoring options. A zero count means there are no such subjects in this export. For an entry
-with a `learnTopic`, call `learn` with that `topic` to open its guide. Guidance
+with a `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
 describes the server's catalog. Check the project's package references and versions before use.
-Use `learn(query="order children by sequence")` to find `rooted-view`. Start with
-`durable-execution` for workflow recovery or `processes` for compensation. Start with
-`transition-admission` for rejection or `caller-authorization` for host policy.
 The index does not establish installation or target support and does not affect snapshot identity.
 
 Use `learn(topic: "capabilities")` for the SDK index or `learn(query: "atomic database transaction")` to find a guide by goal.
 The standalone `cohesive find` and `cohesive learn` commands use the same catalog.
+
+Use `learn(query: "order children by sequence")` to find `rooted-view`. Start with
+`durable-execution` for workflow recovery or `processes` for compensation. Start with
+`transition-admission` for rejection or `caller-authorization` for host policy.
+
 Pass an exact definition `id` to `check` with the expected snapshot to validate just that subject.
 
 For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
