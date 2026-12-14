@@ -25,11 +25,11 @@ def StockChanged := shape {
   partition : text, sku : text, change : enumeration StockChange, quantity : integer
 }
 
-def availableStock : IR.PointRead InventoryItem where
-  id := "inventory/available"
-  revision := 1
-  result := shape { sku : text, available : integer }
-  project := .cons (path% sku) (.cons (path% available) .nil)
+/-- Select only the public stock fields. The binding supplies the partition
+used to look up a row and keeps it out of the response. -/
+def availableStock := query InventoryItem "inventory/available" 1 {
+  select { sku := entity.sku, available := entity.available }
+}
 
 def inventoryRead : Get InventoryItem where
   query := availableStock

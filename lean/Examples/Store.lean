@@ -17,17 +17,15 @@ def submit : Operation Order where
   }
   responses := [("OrderNotDraft", 409), ("Submitted", 200)]
 
-def orderSummary : IR.PointRead Order where
-  id := "orders/summary"
-  revision := 1
-  result := shape { id : text, status : enumeration OrderStatus }
-  project := .cons (path% id) (.cons (path% status) .nil)
-
+/-- The create operation supplies the initial status. The repository replaces
+the empty ID when it commits a new order in the local partition. -/
 def draft : IR.Create Order where
   id := "orders/create"
   revision := 1
   initial := ("", "local", OrderStatus.member "draft", ())
 
+/-- Register the shared order summary once. The fulfillment workflow can
+check for an order through the same query served by both public adapters. -/
 def orders : EntityModule where
   schema := Order.schema
   root := Order
@@ -46,7 +44,9 @@ abbrev Units : Refinement where
   bounds := .range 1 maxUnits
 
 open scoped Cohesive.Schema in
-def Adjust := schema { quantity : Units }
+def Adjust := schema {
+  quantity : Units
+}
 
 -- Two distinct commands address the same row. Only the workflow may release.
 def reserve : Operation InventoryItem where
@@ -73,11 +73,12 @@ def release : Operation InventoryItem where
   }
   responses := [("Released", 200), ("Overflow", 409)]
 
-def stockSummary : IR.PointRead InventoryItem where
-  id := "inventory/summary"
-  revision := 1
-  result := shape { sku : text, available : integer }
-  project := .cons (path% sku) (.cons (path% available) .nil)
+def stockSummary := query InventoryItem "inventory/summary" 1 {
+  select {
+    sku := entity.sku
+    available := entity.available
+  }
+}
 
 def stock : EntityModule where
   schema := InventoryItem.schema
