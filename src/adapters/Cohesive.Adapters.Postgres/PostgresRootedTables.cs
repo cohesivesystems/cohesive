@@ -20,7 +20,7 @@ public static class PostgresRootedView
 
 /// <summary>Single-use binding for one view. Record constructor parameters map by CLR property name.
 /// Each table lookup consumes the page budget, including one extra row to detect incomplete input.</summary>
-public sealed class PostgresRootedTables<TRoot> where TRoot : class
+public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
 {
     readonly NpgsqlConnection sql;
     readonly string table;
@@ -29,7 +29,8 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
     readonly RootedPageLimits limits;
     readonly RootedPageSources sources = new();
     delegate Task<Action<RelationQueryInMemorySources>> ReadResult(NpgsqlDataReader? rows, int limit, CancellationToken ct);
-    sealed record TableRead(string Sql, ReadResult Read);
+    sealed record TableRead(string Sql, string Table, string Key, string[] Columns,
+        Func<int, RootedPageSources, Action<NpgsqlDataReader>> Capture, ReadResult Read);
     readonly Dictionary<Type, TableRead> tables = [];
     bool built;
 
@@ -65,11 +66,13 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
     {
         var column = Column(lookup);
         var read = RecordReader<T>.Create();
-        var query = $"select {string.Join(",", read.Columns.Select(Quote))} from {Quote(schema)}.{Quote(table)} " +
+        var qualified = $"{Quote(schema)}.{Quote(table)}";
+        var query = $"select {string.Join(",", read.Columns.Select(Quote))} from {qualified} " +
             $"where {Quote(column)}=any($1) limit $2";
         if (built) throw new InvalidOperationException("The view is already bound.");
         sources.Readers.Add(typeof(T), ReadTables);
-        tables.Add(typeof(T), new(query, async (rows, limit, ct) =>
+        tables.Add(typeof(T), new(query, qualified, column, read.Columns,
+            (offset, page) => Capture(read, column, offset, page), async (rows, limit, ct) =>
         {
             List<T> result = [];
             while (rows is not null && await rows.ReadAsync(ct).ConfigureAwait(false))
@@ -133,13 +136,17 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
         if (built) throw new InvalidOperationException("The view is already bound.");
         var reader = RecordReader<TRoot>.Create();
         var view = new PostgresRootedView<TRoot, TDocument>(sql, name, relation, sources, table, key,
-            reader.Map, documentId, limits, schema, storageSchema, operatorDataSource: operatorDataSource);
+            reader.Map, documentId, limits, schema, storageSchema, operatorDataSource: operatorDataSource)
+        {
+            Joins = CompileJoins(relation, reader.Columns)
+        };
         built = true;
         return view;
     }
 
-    sealed record RecordReader<T>(string[] Columns, Func<NpgsqlDataReader, T> Map)
+    sealed record RecordReader<T>(string[] Columns, Func<NpgsqlDataReader, int, T> Read)
     {
+        public T Map(NpgsqlDataReader row) => Read(row, -1);
         // Compile once per record type. Resolve names on the current result because root tables
         // can have additional columns and PostgreSQL column order need not match the constructor.
         static readonly Lazy<RecordReader<T>> Cached = new(Compile);
@@ -150,6 +157,7 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
             if (typeof(T).GetConstructors() is not [var ctor] || ctor.GetParameters().Length == 0)
                 throw new ArgumentException($"{typeof(T)} needs one public record constructor.");
             var row = Expression.Parameter(typeof(NpgsqlDataReader));
+            var offset = Expression.Parameter(typeof(int));
             var names = new List<string>();
             var args = new List<Expression>();
             var nullability = new NullabilityInfoContext();
@@ -162,14 +170,16 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
                 if (names.Contains(name))
                     throw new ArgumentException($"Duplicate PostgreSQL column '{name}' for {typeof(T)}.");
                 names.Add(name);
-                var ordinal = Expression.Call(row, nameof(NpgsqlDataReader.GetOrdinal), null, Expression.Constant(name));
+                var ordinal = Expression.Condition(Expression.LessThan(offset, Expression.Constant(0)),
+                    Expression.Call(row, nameof(NpgsqlDataReader.GetOrdinal), null, Expression.Constant(name)),
+                    Expression.Add(offset, Expression.Constant(names.Count - 1)));
                 Expression value = Expression.Call(row, nameof(NpgsqlDataReader.GetFieldValue), [parameter.ParameterType], ordinal);
                 if (nullability.Create(parameter).ReadState == NullabilityState.Nullable)
                     value = Expression.Condition(Expression.Call(row, nameof(NpgsqlDataReader.IsDBNull), null, ordinal),
                         Expression.Default(parameter.ParameterType), value);
                 args.Add(value);
             }
-            return new(names.ToArray(), Expression.Lambda<Func<NpgsqlDataReader, T>>(Expression.New(ctor, args), row).Compile());
+            return new(names.ToArray(), Expression.Lambda<Func<NpgsqlDataReader, int, T>>(Expression.New(ctor, args), row, offset).Compile());
         }
     }
 }

@@ -81,10 +81,12 @@ public sealed partial class RootedRelation<TResult>
     /// <returns>The canonical input and key required on each available image.</returns>
     /// <exception cref="ArgumentException">The type is absent or selects multiple inputs.</exception>
     /// <exception cref="InvalidOperationException">The input has no unambiguous string identity.</exception>
-    public RootedChangeRoute ChangeRoute<T>() where T : class
+    public RootedChangeRoute ChangeRoute<T>() where T : class => ChangeRoute(typeof(T));
+
+    internal RootedChangeRoute ChangeRoute(Type type)
     {
-        if (!sourceTypes.TryGetValue(typeof(T), out var shape))
-            throw new ArgumentException($"Unknown source type {typeof(T)}.");
+        if (!sourceTypes.TryGetValue(type, out var shape))
+            throw new ArgumentException($"Unknown source type {type}.");
         return ImmutableInterlocked.GetOrAdd(ref changeRoutes, shape,
             static (id, admission) => admission.Value.ChangeRoute(id), changeAdmission);
     }

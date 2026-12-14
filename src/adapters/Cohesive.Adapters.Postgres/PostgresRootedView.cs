@@ -73,6 +73,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     readonly string table;
     readonly string key;
     readonly string keyColumn;
+    internal PostgresRootedTables<TRoot>.JoinPlan? Joins { get; init; }
     readonly int pageSize;
     readonly int maxReplayRounds;
     readonly RootedPageLimits limits;
@@ -107,7 +108,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         keyColumn = rootKey;
         routes = CompileRoutes(relation.Plan.InputContract.Traversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
-            limits, schema, storageSchema, maxReplayRounds);
+            limits, schema, storageSchema, maxReplayRounds) { Joins = Joins };
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
         view = name;
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
@@ -446,7 +447,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (edge is null)
         {
             foreach (var chunk in keys.Chunk(pageSize))
-                await Replace(generation, [.. chunk], WriteMode.Atomic, ct);
+                await ReplacePage(generation, [.. chunk], WriteMode.Atomic, ct);
             count = keys.Length;
         }
         else
@@ -496,7 +497,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             lookup = reader.GetString(2);
         }
         if (route.Length == 0)
-            await Replace(generation, [lookup], mode, ct);
+            await ReplacePage(generation, [lookup], mode, ct);
         else
         {
             var edge = routes[route];
@@ -530,25 +531,10 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         long count = 0;
         while (true)
         {
-            // Read the cursor and root from the same row. Preserve the original column
-            // order for callers mapping by ordinal and close the reader before lookups.
             List<string> ids = [];
-            List<TRoot> roots = [];
-            await using (var page = Command($"""
-                select * from {table} where {key} collate "C" > $1 order by {key} collate "C" limit $2
-                """, cursor, pageSize))
-            await using (var reader = await page.ExecuteReaderAsync(ct))
-            {
-                var ordinal = reader.GetOrdinal(keyColumn);
-                while (await reader.ReadAsync(ct))
-                {
-                    ids.Add(reader.GetString(ordinal));
-                    roots.Add(read(reader));
-                }
-            }
+            await ReplacePage(generation, ids, mode, ct, cursor);
             if (ids.Count == 0)
                 return count;
-            await ReplacePage(generation, ids, roots, mode, ct);
             cursor = ids[^1];
             count += ids.Count;
         }
@@ -575,27 +561,45 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             }
             if (ids.Count == 0)
                 return count;
-            await Replace(generation, ids, mode, ct);
+            await ReplacePage(generation, ids, mode, ct);
             cursor = ids[^1];
             count += ids.Count;
         }
     }
 
-    async Task Replace(Guid generation, List<string> ids, WriteMode mode, CancellationToken ct)
+    async Task ReplacePage(Guid generation, List<string> ids, WriteMode mode, CancellationToken ct, string? cursor = null)
     {
+        var scan = cursor is not null;
+        var text = scan
+            ? $"select * from {table} where {key} collate \"C\" > $1 order by {key} collate \"C\" limit $2"
+            : $"select * from {table} where {key} = any($1) limit $2";
+        var bindings = sources;
+        if (Joins is not null)
+        {
+            text = Joins.Query(text, scan ? $" order by r.{key} collate \"C\"" : "");
+            bindings = new RootedPageSources();
+            foreach (var binding in sources.Readers) bindings.Readers.Add(binding.Key, binding.Value);
+        }
         var roots = new List<TRoot>();
-        await using (var query = Command($"select * from {table} where {key} = any($1) limit $2", ids.ToArray(), (long)ids.Count + 1))
+        await using (var query = scan ? Command(text, cursor!, pageSize) : Command(text, ids.ToArray(), (long)ids.Count + 1))
         await using (var reader = await query.ExecuteReaderAsync(ct))
         {
+            var collect = Joins?.Begin(reader.FieldCount, bindings);
+            var ordinal = reader.GetOrdinal(keyColumn);
+            var joined = Joins is null ? null : new HashSet<string>(StringComparer.Ordinal);
             while (await reader.ReadAsync(ct))
+            {
+                // A non-unique lookup must not multiply or truncate a page. The
+                // outer limit permits one extra row so even a final duplicate fails.
+                if (joined is not null && !joined.Add(reader.GetString(ordinal)))
+                    throw new InvalidOperationException("A joined root occurred more than once. Check lookup uniqueness.");
+                if (scan) ids.Add(reader.GetString(ordinal));
                 roots.Add(read(reader));
+                collect?.Invoke(reader);
+            }
         }
-        await ReplacePage(generation, ids, roots, mode, ct);
-    }
-
-    async Task ReplacePage(Guid generation, List<string> ids, List<TRoot> roots, WriteMode mode, CancellationToken ct)
-    {
-        var page = await relation.ReadPageAsync(roots, sources, limits, ct);
+        if (ids.Count == 0) return;
+        var page = await relation.ReadPageAsync(roots, bindings, limits, ct);
         var present = page.RootIds.ToHashSet(StringComparer.Ordinal);
         if (!present.IsSubsetOf(ids.ToHashSet(StringComparer.Ordinal)))
             throw new InvalidOperationException("Root reader returned unrelated identities.");
