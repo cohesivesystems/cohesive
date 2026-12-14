@@ -39,16 +39,13 @@ impl Compiler {
         };
         run(Command::new("lake").args(["build", &target]))?;
         let lean_path = run(Command::new("lake").args(["env", "printenv", "LEAN_PATH"]))?;
-        run(Command::new("z3").arg("-version"))
-            .map_err(|e| format!("Z3 required on PATH for verification: {e}"))?;
         Ok(Self {
             entry,
             lean_path: lean_path.trim_end().into(),
         })
     }
-    /// Keep the exact packaged bytes paired with the plan admitted from them.
-    /// Callers can publish to disk or memory only after both compilation stages succeed.
-    fn compile(&self) -> Result<(String, Runtime), String> {
+    /// Both targets use the same envelope. Their admission checks run before publication.
+    fn artifact(&self) -> Result<String, String> {
         let started = Instant::now();
         let output = run(Command::new("lean")
             .env("LEAN_PATH", &self.lean_path)
@@ -57,6 +54,11 @@ impl Compiler {
         let start = Instant::now();
         let artifact = package(output.trim());
         eprintln!("package={:?}", start.elapsed());
+        Ok(artifact)
+    }
+
+    fn compile(&self) -> Result<(String, Runtime), String> {
+        let artifact = self.artifact()?;
         let plan =
             Runtime::load(artifact.as_bytes()).map_err(|e| format!("{}: {e}", self.entry))?;
         Ok((artifact, plan))
@@ -118,9 +120,16 @@ async fn drive() -> Result<(), String> {
         print!("{}", Runtime::load(&bytes)?.typescript()?);
         return Ok(());
     }
+    if let [mode, entry, path] = args.as_slice()
+        && mode == "schedule"
+    {
+        let artifact = Compiler::new(entry.clone())?.artifact()?;
+        cohesive_host::Schedule::load(artifact.as_bytes())?;
+        return publish(Path::new(path), &artifact);
+    }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive types FILE"
+        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive types FILE or cohesive schedule ENTRY FILE"
     );
     let Some(mode) = args.first() else {
         return Err(usage);
@@ -132,6 +141,8 @@ async fn drive() -> Result<(), String> {
     }
     let entry = args.get(1).cloned().unwrap_or_else(|| DEFAULT_ENTRY.into());
     let initial = fs::read(&entry).map_err(|e| format!("{entry}: {e}"))?;
+    run(Command::new("z3").arg("-version"))
+        .map_err(|e| format!("Z3 required on PATH for verification: {e}"))?;
     let compiler = Compiler::new(entry)?;
     let (artifact, plan) = compiler.compile()?;
     match mode.as_str() {
@@ -143,14 +154,7 @@ async fn drive() -> Result<(), String> {
                 plan.typescript()?;
             }
             let path = Path::new(args.get(2).map(String::as_str).unwrap_or("fleet.cohesive"));
-            if path.extension().and_then(|s| s.to_str()) != Some("cohesive") {
-                return Err("expected .cohesive output".into());
-            }
-            let tmp = path.with_extension(format!("cohesive.{}.tmp", std::process::id()));
-            fs::write(&tmp, artifact)
-                .and_then(|_| fs::rename(&tmp, path))
-                .map_err(|e| e.to_string())?;
-            println!("built {}", path.display())
+            publish(path, &artifact)?;
         }
         _ => {
             let host = plan;
@@ -158,5 +162,17 @@ async fn drive() -> Result<(), String> {
             host.serve(started).await?
         }
     }
+    Ok(())
+}
+
+fn publish(path: &Path, artifact: &str) -> Result<(), String> {
+    if path.extension().and_then(|s| s.to_str()) != Some("cohesive") {
+        return Err("expected .cohesive output".into());
+    }
+    let tmp = path.with_extension(format!("cohesive.{}.tmp", std::process::id()));
+    fs::write(&tmp, artifact)
+        .and_then(|_| fs::rename(&tmp, path))
+        .map_err(|e| e.to_string())?;
+    println!("built {}", path.display());
     Ok(())
 }

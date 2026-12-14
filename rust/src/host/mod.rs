@@ -6,6 +6,8 @@ use std::{
 };
 
 mod http;
+#[cfg(unix)]
+mod journal;
 mod runtime;
 pub use runtime::Runtime;
 

@@ -88,6 +88,49 @@ exercise HTTP reloads. Run `lake env lean --run Examples/Store.lean fixtures`
 to inspect the Lean decisions. This example intentionally exposes a stock
 adjustment for testing and does not implement the full benchmark API.
 
+## Resume a shipment across restarts
+
+The [shipping workflow](Shared/Shipping.lean) requests a shipment, then
+publishes a receipt and waits for a delivery notice in parallel. The
+[entry point](Scheduled/Shipping.lean) compiles the schedule or exports
+reference traces. From the SDK root on Unix, run the following commands.
+Each invocation starts a fresh Rust process. The shell plays the external
+adapter, including recording time in milliseconds.
+
+```sh
+cohesive schedule Examples/Scheduled/Shipping.lean shipping.cohesive
+state=$(mktemp -d)
+resume_shipping() {
+  cohesive-runtime resume shipping.cohesive "$state" shipment42
+}
+
+start=$(echo '{"record":{"id":"begin","action":{"start":{"order":"42","dueAt":100}}}}' | resume_shipping)
+echo "$start"
+revision=$(echo "$start" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')
+
+record_shipping() {
+  printf '{"revision":"%s","record":{"id":"%s","action":%s}}\n' "$revision" "$1" "$2" | resume_shipping
+}
+record_shipping booking '{"settle":{"case":"accepted","receipt":"tracking42"}}'
+record_shipping notice '{"delivered":{"contract":{"id":"shipping/delivered","revision":1},"at":99}}'
+echo null | resume_shipping
+record_shipping sent '"published"'
+```
+
+After booking, `pending` contains a publication and a wait. The notice
+leaves publication outstanding. Reading with `null` recovers that same
+work. The last call returns `Confirmed` and an empty list. Retrying
+`sent` with the same action returns the current state without a new record.
+
+To try timeout, start a fresh instance and use
+`record_shipping timeout '{"clock":100}'` in place of the notice. After
+publication the outcome is `Expired`. To try cancellation after booking,
+send `record_shipping stop '"cancel"'` and then
+`record_shipping done '{"finalize":"cancelled"}'` to report the child result.
+No carrier or child service runs automatically. See the
+[journal contract](../../rust/README.md#scheduled-process-journal) for
+correlation, storage and retry guarantees.
+
 ## Create and submit an order
 
 Run `cohesive dev Examples/OrderService.lean`. In another terminal, create a draft

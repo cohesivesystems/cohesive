@@ -214,6 +214,12 @@ private def workflowSymbol (symbols : Symbols) : Workflow.Packed → Except Stri
       ("recovery", toJson w.recovery), ("finalizer", toJson (w.finalizer.map IR.Process.Effect.cancellationFinalizer))]
     return (⟨⟨w.id, w.revision⟩, .workflow input.names result (body.setObjVal! "source" .null)⟩, body)
 
+/-- Check a standalone process against an empty entity catalog. Scheduler
+targets use this to reject local entity calls before deriving a plan. -/
+def Workflow.checkStandalone (w : Workflow input result) : Except String Unit := do
+  let (sym, _) ← workflowSymbol {} (.pack w)
+  let _ ← register {} sym
+
 private def handlerTarget (table : Symbols) (handler : Handler) : Except String Target := do
   let sym ← match handler with
     | .query q => querySymbol q

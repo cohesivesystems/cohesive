@@ -17,6 +17,8 @@ mod entities;
 mod expressions;
 mod model;
 mod reads;
+#[cfg(feature = "host")]
+pub(crate) mod schedule;
 mod transitions;
 mod typescript;
 mod validation;

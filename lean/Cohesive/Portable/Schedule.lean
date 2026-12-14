@@ -1,0 +1,176 @@
+import Cohesive.Portable.Link
+
+/-!
+# Request, notification and deadline scheduling
+
+Compile one bounded graph shape into its reachable activation states. The
+runtime interprets the table and records observations. Only the adapter sees a
+clock, a journal or a transport. Every outgoing action is explicit. In
+particular, delivery and publication may settle in either order.
+-/
+namespace Cohesive.Portable.Schedule
+open IR.Process
+open Lean (Json toJson)
+
+/-- Observations supplied by the adapter. Acceptance carries an opaque receipt.
+A cancellation only targets a settled request with outstanding work. -/
+inductive Observation where
+  /-- The request produced a receipt. -/
+  | accept
+  /-- The request was refused. -/
+  | refuse
+  /-- Publication of the receipt was acknowledged. -/
+  | published
+  /-- An eligible interaction arrived. -/
+  | delivered
+  /-- A clock observation reached the deadline. -/
+  | expired
+  /-- The operator requested cleanup. -/
+  | cancel
+  /-- The finalizer completed. -/
+  | cleaned
+  /-- The finalizer failed. -/
+  | reconcile
+  deriving BEq, Lean.ToJson
+
+/-- The finite sets of outstanding obligations in this schedule. -/
+inductive Phase where
+  /-- Await request settlement. -/
+  | request
+  /-- Notification and interaction are both outstanding. -/
+  | parallel
+  /-- Only the interaction is pending. -/
+  | waiting
+  /-- The interaction won. Drain the outstanding publication. -/
+  | publishing
+  /-- The timer won. Drain the outstanding publication. -/
+  | draining
+  /-- The cancellation finalizer owns the receipt. -/
+  | cleanup
+  /-- Both branches completed. -/
+  | confirmed
+  /-- Refused before the fork. -/
+  | refused
+  /-- The timer won and publication settled. -/
+  | timedOut
+  /-- The finalizer returned. -/
+  | cancelled
+  /-- The finalizer failed. -/
+  | unresolved
+  deriving BEq, Lean.ToJson
+
+/-- Enabled observations, in stable order. Terminals have no successors. -/
+def edges : Phase → List (Observation × Phase)
+  | .request => [(.accept, .parallel), (.refuse, .refused)]
+  | .parallel => [(.published, .waiting), (.delivered, .publishing), (.expired, .draining),
+                  (.cancel, .cleanup)]
+  | .waiting => [(.delivered, .confirmed), (.expired, .timedOut), (.cancel, .cleanup)]
+  | .publishing => [(.published, .confirmed), (.cancel, .cleanup)]
+  | .draining => [(.published, .timedOut), (.cancel, .cleanup)]
+  | .cleanup => [(.cleaned, .cancelled), (.reconcile, .unresolved)]
+  | .confirmed | .refused | .timedOut | .cancelled | .unresolved => []
+
+/-- Reference interpreter over already classified and deduplicated observations. -/
+def replay (events : List Observation) : Option Phase :=
+  events.foldlM (fun p e => (edges p).lookup e) .request
+
+/-- Publication and delivery commute across the all-join. -/
+theorem delivery_order :
+    replay [.accept, .published, .delivered] = replay [.accept, .delivered, .published] := rfl
+
+/-- A deadline cannot discard an unacknowledged publication. -/
+theorem timeout_drains : replay [.accept, .expired] = some .draining := rfl
+
+private def isInteger (field : String) : Shape → Bool
+  | .nil => false
+  | .field name (.scalar .integer) rest => name == field || isInteger field rest
+  | .field _ _ rest => isInteger field rest
+
+private def node (w : Workflow input result) (label : String) :
+    Except String (Workflow.Body input result) :=
+  match w.continuations.lookup label with
+  | some b => pure b
+  | none => throw s!"unknown continuation '{label}'"
+
+private def failure (w : Workflow input result) (label : String) : Except String String := do
+  let .fail value ← node w label | throw s!"{label}: expected failure exit"
+  return value.wire
+
+private def cut (w : Workflow input result) (label : String) : Except String IR.Process.Effect := do
+  let .effect instruction ← node w label | throw s!"{label}: expected scheduled instruction"
+  return instruction
+
+private def plain (spec : IR.Process.Effect) : Except String Unit := do
+  unless (← spec.edges).all (·.output.isNone) do throw "unsupported edge binding"
+
+private def table (confirmed refused timedOut : String) (child : Child) : Json :=
+  let phases : List Phase := [.request, .parallel, .waiting, .publishing, .draining, .cleanup]
+  Json.mkObj [
+    ("initial", toJson Phase.request),
+    ("states", toJson (phases.map (fun p => (p, edges p)))),
+    ("exits", toJson [(Phase.confirmed, confirmed), (.refused, refused), (.timedOut, timedOut),
+                      (.cancelled, child.returned), (.unresolved, child.failed)])]
+
+/-- Derive a finite activation table from one request followed by independent
+publication and a timed interaction. Reject any policy or data dependency
+that the journal adapter cannot implement. The accepted outcome must lead to
+the fork and the refused outcome directly to a failure exit. -/
+def compile (w : Workflow input result) : Except String Json := do
+  w.checkStandalone
+  let some child := w.finalizer | throw "expected an explicit finalizer"
+  unless w.recovery == .continueAttempt do throw "expected continueAttempt recovery"
+  let .propagate := child.cancellation | throw "detached finalizer unsupported"
+  let .effect entry := w.body | throw "expected a request"
+  let .request request payload (some receipt) (some site) [x, y] := entry
+    | throw "expected a scoped request with a receipt and two outcomes"
+  plain entry
+  unless payload.binding == "input" && payload.fields.isEmpty && site.corrects.isNone &&
+      site.nestedScope.isNone && x.onCancellation.isNone && y.onCancellation.isNone do
+    throw "unsupported request bindings or compensation"
+  let (yes, no) := match ← node w x.next.target with
+    | .fail _ => (y, x)
+    | _ => (x, y)
+  let refused ← failure w no.next.target
+  let fork ← cut w yes.next.target
+  let .fork [a, b] limits joinId := fork | throw "expected two scheduled branches"
+  plain fork
+  let convergence ← cut w joinId
+  let .join policy next := convergence | throw "expected a join"
+  plain convergence
+  Workflow.checkLocal limits policy 2
+  unless policy.mode == .all && limits.maximumParallelism >= 2 && a.capacity.isNone && b.capacity.isNone do
+    throw "expected an unrestricted two-branch all-join"
+  let .done resultValue ← node w next.target | throw "expected successful join exit"
+  let left ← cut w a.entry.target
+  let right ← cut w b.entry.target
+  let (notify, wait) := match left with
+    | .emitEvent .. => (left, right)
+    | _ => (right, left)
+  plain notify
+  plain wait
+  let .emitEvent event path ack := notify | throw "expected event publication"
+  unless path.binding == receipt.name && path.fields.isEmpty && ack.target == joinId do
+    throw "event must publish the settled receipt and proceed to the join"
+  let .awaitMatch [c, d] retention := wait | throw "expected interaction and timer"
+  unless toJson retention == toJson ({retentionMs := retention.retentionMs} : AwaitPolicy) do
+    throw "unsupported late, stale or duplicate delivery policy"
+  let (incoming, timer) := match c.source with
+    | .interaction .. => (c, d)
+    | _ => (d, c)
+  let .interaction signal binding none none := incoming.source | throw "unsupported interaction"
+  let .timer due := timer.source | throw "expected a deadline"
+  let [field] := due.fields | throw "expected a direct deadline field"
+  unless binding.schema == signal && binding.name != receipt.name && incoming.next.target == joinId &&
+      due.binding == "input" && isInteger field input do throw "invalid wait binding or join"
+  let timedOut ← failure w timer.next.target
+  let deliveryFirst := incoming.priority < timer.priority ||
+    (incoming.priority == timer.priority && incoming.id < timer.id)
+  return Json.mkObj [
+    ("workflow", toJson (⟨w.id, w.revision⟩ : IR.Process.Ref)), ("source", toJson w.source),
+    ("input", ← lowerWorkflowInput input), ("request", toJson request), ("scope", toJson site.scope),
+    ("accept", toJson yes.caseId), ("refuse", toJson no.caseId), ("receipt", toJson receipt.schema),
+    ("event", toJson event), ("signal", toJson signal), ("deadline", toJson field),
+    ("deliveryFirst", toJson deliveryFirst), ("retentionMs", toJson retention.retentionMs),
+    ("cleanup", toJson child), ("machine", table resultValue.wire refused timedOut child)]
+
+end Cohesive.Portable.Schedule

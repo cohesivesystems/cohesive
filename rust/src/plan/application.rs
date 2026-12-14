@@ -6,9 +6,9 @@ use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Target {
+pub(super) struct Target {
     id: String,
     revision: u64,
 }
@@ -76,7 +76,7 @@ struct Linker {
     ops: Vec<Operation>,
 }
 
-fn check_target(target: &Target) -> Check<()> {
+pub(super) fn check_target(target: &Target) -> Check<()> {
     if target.id.is_empty() || !(1..(1 << 53)).contains(&target.revision) {
         return Err(format!(
             "invalid identity '{}@{}'",
