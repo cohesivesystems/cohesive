@@ -7,8 +7,11 @@ authoring source. It uses the official `ModelContextProtocol.Core` SDK (pinned t
 The `workspace` result begins with a compact `authoringCapabilities` index. Each entry names
 a semantic kind, counts all exported subjects of that kind across pages, and summarizes SDK
 authoring options. A zero count means there are no such subjects in this export. For an entry
-with a `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
+with a `learnTopic`, call `learn` with that `topic` to open its guide. Guidance
 describes the server's catalog. Check the project's package references and versions before use.
+Use `learn(query="order children by sequence")` to find `rooted-view`. Start with
+`durable-execution` for workflow recovery or `processes` for compensation. Start with
+`transition-admission` for rejection or `caller-authorization` for host policy.
 The index does not establish installation or target support and does not affect snapshot identity.
 
 Use `learn(topic: "capabilities")` for the SDK index or `learn(query: "atomic database transaction")` to find a guide by goal.

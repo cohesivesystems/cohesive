@@ -1,5 +1,9 @@
 # Cohesive.Transitions
 
+[Authorize callers at the host boundary](caller-authorization.md)
+
+[Reject a command without changing state](transition-admission.md)
+
 [Machine-bound transitions and retries](machine-replay.md)
 
 ## Instance composition

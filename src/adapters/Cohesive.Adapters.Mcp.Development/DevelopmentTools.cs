@@ -27,15 +27,17 @@ internal sealed record WorkspaceDiscovery(
 
         return new([
             Entry(DomainDocumentReaders.RelationKind,
-                "Typed PostgreSQL relations over external tables. ReadTable, composite keys, LeftJoin, missing rows, composed GroupBy, Sum and All.",
+                $"External PostgreSQL tables, LeftJoin and GroupBy. For nested indexes and child order see {SdkCatalog.RootedView}.",
                 SdkCatalog.ExternalPostgres),
             Entry(TransitionDefinitionDocuments.Kind.Value,
-                "Transition Assurance for offline execution and generated cases. Simulation for generated inputs."),
+                "Requires and rejection. See caller-authorization for host policies, Assurance and Simulation for tests.",
+                SdkCatalog.TransitionAdmission),
             Entry(Cohesive.Execution.InteractionContractDocuments.Kind.Value,
                 "External HTTP requests, typed rejections and keyed recovery. BindIdempotentJson for transport. RequestEffect + DeliverFrom for durable PostgreSQL delivery.",
                 SdkCatalog.ProviderRequests),
             Entry(ProcessDefinitionDocuments.Kind.Value,
-                "Typed process composition and durable execution with a configured adapter.")
+                "Resume durable work. See processes for compensation and cancellation.",
+                SdkCatalog.DurableExecution)
         ], inventory.Page.Items, inventory.Page.Total, inventory.Page.NextOffset);
     }
 }

@@ -6,6 +6,12 @@ Install the .NET 10 tool with `dotnet tool install --global Cohesive.Sdk.Cli --p
 cohesive capabilities
 cohesive find "durable external HTTP requests"
 cohesive learn entity-delivery
+cohesive find "order children by sequence"
+cohesive learn rooted-view
+cohesive learn durable-execution
+cohesive learn processes
+cohesive learn transition-admission
+cohesive learn caller-authorization
 cohesive examples
 cohesive example entity-delivery
 cohesive lookup DeliverFrom --lockfile src/App/packages.lock.json --feed packages --manifest dependency-manifest.json

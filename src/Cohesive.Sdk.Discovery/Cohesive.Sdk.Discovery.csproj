@@ -11,6 +11,11 @@
     <InternalsVisibleTo Include="Cohesive.Adapters.Mcp.Development" />
     <InternalsVisibleTo Include="Cohesive.Sdk.Cli" />
     <InternalsVisibleTo Include="Cohesive.Semantics.Tests" />
+    <EmbeddedResource Include="../Cohesive.Relations/rooted-view.md" LogicalName="rooted-view.md" />
+    <EmbeddedResource Include="../Cohesive.Processes/durable-execution.md" LogicalName="durable-execution.md" />
+    <EmbeddedResource Include="../Cohesive.Processes/processes.md" LogicalName="processes.md" />
+    <EmbeddedResource Include="../Cohesive.Transitions/transition-admission.md" LogicalName="transition-admission.md" />
+    <EmbeddedResource Include="../Cohesive.Transitions/caller-authorization.md" LogicalName="caller-authorization.md" />
     <EmbeddedResource Include="../Cohesive.Transitions/machine-replay.md" LogicalName="machine-replay.md" />
     <EmbeddedResource Include="../Cohesive.Relations/query-export.md" LogicalName="query-export.md" />
     <EmbeddedResource Include="../adapters/Cohesive.Adapters.Postgres/postgres-transactions.md" LogicalName="postgres-transactions.md" />

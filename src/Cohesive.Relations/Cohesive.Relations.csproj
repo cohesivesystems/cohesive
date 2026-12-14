@@ -16,5 +16,6 @@
 
   <ItemGroup>
     <None Update="query-export.md" Pack="true" PackagePath="/" />
+    <None Update="rooted-view.md" Pack="true" PackagePath="/" />
   </ItemGroup>
 </Project>

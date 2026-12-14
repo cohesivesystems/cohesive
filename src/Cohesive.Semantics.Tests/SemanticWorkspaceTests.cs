@@ -554,6 +554,9 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Equal(2, first.Result.Total);
         Assert.Equal(1, first.Result.NextOffset);
         var index = first.Result.AuthoringCapabilities;
+        Assert.Contains("rooted-view", index.Single(c => c.Kind == "relation-query").Guidance);
+        Assert.Equal("transition-admission", index.Single(c => c.Kind == transition.Kind.Value).LearnTopic);
+        Assert.Equal("durable-execution", index.Single(c => c.Kind == Cohesive.Processes.IR.ProcessDefinitionDocuments.Kind.Value).LearnTopic);
         Assert.Equal(1, index.Single(c => c.Kind == transition.Kind.Value).ExportedCount);
         Assert.Equal(0, index.Single(c => c.Kind == "relation-query").ExportedCount);
         Assert.Equal(index.ToArray(), tools.Workspace(1, 1).Result.AuthoringCapabilities.ToArray());

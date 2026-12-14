@@ -1,5 +1,7 @@
 # Cohesive.Relations
 
+[Order nested children and move them between roots](rooted-view.md)
+
 [Discover and export typed queries](query-export.md)
 
 ## Maintaining a nested document index

@@ -1,5 +1,9 @@
 # Cohesive.Processes
 
+[Compensate or cancel committed work](processes.md)
+
+[Resume durable work after a crash](durable-execution.md)
+
 `Cohesive.Processes` describes typed workflows that coordinate Relations, Transitions, requests, events, signals,
 waits, parallel work, recurrence, and terminal outcomes without binding the workflow to one runtime.
 

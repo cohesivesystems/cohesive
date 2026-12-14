@@ -45,12 +45,28 @@ public sealed class DiscoveryCommandTests
     [InlineData("grouping missing rows", "external-postgres")]
     [InlineData("state machine retry", "machine-replay")]
     [InlineData("test boundaries offline", "assurance")]
+    [InlineData("maintain a nested document index", "rooted-view")]
+    [InlineData("order children by sequence", "rooted-view")]
+    [InlineData("materialized projection", "materialization")]
+    [InlineData("async incremental projection", "materialization")]
+    [InlineData("query external PostgreSQL tables", "external-postgres")]
+    [InlineData("durable execution", "durable-execution")]
+    [InlineData("resume a workflow after a crash", "durable-execution")]
+    [InlineData("restart workflow", "durable-execution")]
+    [InlineData("compensate a failed payment", "processes")]
+    [InlineData("cancel a shipment", "processes")]
+    [InlineData("transition admission", "transition-admission")]
+    [InlineData("reject a command without changing state", "transition-admission")]
+    [InlineData("authorize a caller", "caller-authorization")]
+    [InlineData("ASP.NET permission policy", "caller-authorization")]
+    [InlineData("test transitions offline", "assurance")]
     public async Task GoalsRankFocusedTopics(string goal, string first)
     {
         var result = await Run("find", goal);
         Assert.Equal(0, result.Exit);
         Assert.StartsWith(first + " ", result.Output);
-        Assert.Equal(SdkCatalog.Learn("capabilities", goal), result.Output);
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "host guide"));
+        Assert.Equal(tools.Learn(query: goal).Content, result.Output);
         Assert.InRange(result.Output.Split('\n').Length, 1, 5);
     }
 

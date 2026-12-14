@@ -22,6 +22,9 @@ internal static class SdkCatalog
 {
     internal const string ExternalPostgres = "external-postgres";
     internal const string ProviderRequests = "provider-requests";
+    internal const string RootedView = "rooted-view";
+    internal const string DurableExecution = "durable-execution";
+    internal const string TransitionAdmission = "transition-admission";
     internal const string Delivery = "entity-delivery";
 
     internal static readonly string Version = typeof(SdkCatalog).Assembly
@@ -48,6 +51,15 @@ internal static class SdkCatalog
             "The writer owns the schema. ReadTable binds existing rows without migrating tables. Set bounds for the workload. " +
             "Run the SQL on disposable PostgreSQL. Use the C# in a .NET 10 console app referencing the listed package. Set METER_DATABASE to its connection string and run dotnet run -- 7. Expect [{\"MeterId\":1}].",
             "ExternalPostgres.cs", "writer.sql"),
+        new(RootedView, "Cohesive.Adapters.Postgres",
+            "Maintain a nested document index with PostgresRootedView and order children by sequence.",
+            "collection OrderBy child move parent roots backfill", Read("rooted-view.md")),
+        new(TransitionAdmission, "Cohesive.Transitions",
+            "Reject a command without changing state using Requires for transition admission.",
+            "precondition guard rejected business rule", Read("transition-admission.md")),
+        new("caller-authorization", "Cohesive.Adapters.AspNet",
+            "Authorize a caller at the HTTP boundary and enforce service grants.",
+            "permission actor scope policy ASP.NET forbidden", Read("caller-authorization.md")),
         new("postgres-transactions", "Cohesive.Adapters.Postgres",
             "Apply transitions atomically with InTransactionAsync and PrepareTransition.",
             "database PostgreSQL transaction rollback commit multiple rows locks", Read("postgres-transactions.md")),
@@ -61,10 +73,12 @@ internal static class SdkCatalog
             "Test transitions offline and generate cases with TransitionAssurance.",
             "testing tests verification invariants property boundaries machine sequences",
             "Prepare the transition once with TransitionAssurance.Prepare. Use Execute with an explicit starting state and activation identity. Check independent expectations on the decision, new state and outcome. Call EnsureGenerationSupported before GenerateCases. For command sequences see ForSequences and SelectSequences."),
+        new(DurableExecution, "Cohesive.Adapters.DurableTask",
+            "Resume a workflow after a crash with durable execution on Azure Durable Task.",
+            "restart recovery replay scheduler process checkpoint orchestration", Read("durable-execution.md")),
         new("processes", "Cohesive.Processes",
-            "Coordinate workflow effects and compensation with process.Scope.",
-            "saga durable execution failure cancellation orchestration reverse",
-            "Use scope.Effect for requests with a corrective action. CompensateOnFailure unwinds confirmed receipts in reverse order. Use CompensateOnCancellation to settle outstanding requests before unwinding. A compensation is another observable effect. For local database rollback see postgres-transactions."),
+            "Compensate a failed payment or cancel a shipment with confirmed receipts using process.Scope.",
+            "saga effects compensation failure cancellation reverse unwind", Read("processes.md")),
         new("validation", "Cohesive",
             "Validate typed inputs with InputValidator.",
             "request body DTO constraints attributes required length validation",
