@@ -287,6 +287,17 @@ private def application (app : SingleOperation s c e o) : Lower Json := do
   if s.fields.isEmpty && c.fields.isEmpty then return model
   return model.setObjVal! "refinements" (← lowerRefinements s c)
 
+private def enumCatalog (catalog : Catalog) : Json :=
+  toJson (catalog.toList.map fun (_, e) =>
+    Json.mkObj [("id", .str e.id), ("revision", toJson e.revision), ("cases", toJson e.cases)])
+
+/-- Compare the full owning schema when linking projections and initializers.
+Their compact wire encodings alone omit field types and refinements. -/
+def lowerEntityContract (root : Entity s) : Except String Json := do
+  let ((spec, refinements), catalog) ← (do
+    pure (← entitySpec root, ← lowerRefinements s Shape.nil) : Lower (Json × Json)).run {}
+  return Json.arr #[spec, refinements, enumCatalog catalog]
+
 /-- Derive a model for inspection before verification. Return a diagnostic for
 unsupported terms or conflicting definitions. The selected version describes the
 required transition encoding. Point reads and collection bindings add optional sections. -/
@@ -299,8 +310,6 @@ def lower (app : SingleOperation s c e o) : Except String Json := do
     else if needsValidation app then 3 else if catalog.isEmpty then 1 else 2
   let model := model.setObjVal! "version" (toJson version)
   if catalog.isEmpty then return model
-  let enums := catalog.toList.map fun (_, e) =>
-    Json.mkObj [("id", .str e.id), ("revision", toJson e.revision), ("cases", toJson e.cases)]
-  return model.setObjVal! "enums" (toJson enums)
+  return model.setObjVal! "enums" (enumCatalog catalog)
 
 end Cohesive.Portable

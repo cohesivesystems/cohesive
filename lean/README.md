@@ -41,7 +41,15 @@ seeds, references and the invariant common to all its transitions. Each
 `Operation` chooses a command schema, action, input rules and outcome policy.
 Only an explicit `Endpoint` makes a definition public.
 
-For example, after `lake build Examples.Store`, try this alternate binding.
+Workflow declarations own their identity, request shape and result enum.
+For example, Store registers `workflows := [check, fulfill]` and binds
+`.post "fulfill" "/fulfill" fulfill` and `.jsonLines "fulfill" fulfill`.
+The first string in each HTTP binding names the generated client method.
+Use `.get` for point queries and `.post` for creates, commands and workflows.
+Lean checks the kind of definition at the call site. Changing the revision
+on the definition updates all references during lowering.
+
+After `lake build Examples.Store`, try this alternate binding.
 It exposes just the summary through two adapters. The other definitions
 remain internal and still undergo verification.
 
@@ -53,25 +61,33 @@ def reporting : Application := {
   store with
   id := "example/reporting"
   endpoints := [
-    .http "summary" "/summary/{id}" orderSummary.target,
-    .jsonLines "lookup" orderSummary.target
+    .get "summary" "/summary/{id}" orderSummary,
+    .jsonLines "lookup" orderSummary
   ]
 }
 
-#eval (fulfillTwo.run (m := Id) fun _ _ _ => true)
+#eval reporting.checkLinks
+#eval (fulfill.run (m := Id) reporting.partition ("1", "sku1", ()) fun _ => true).wire
 ```
 
 The last line supplies a test interpreter that always takes the success
-edge. The full fixture runs the actual Lean decisions. `Workflow.call`
-accepts a typed constant command. Its key argument names a workflow input
-slot. `existsRow` tests a point query at the current step. A missing command
-target or failed guard takes the rejection edge. A physical failure stops
-the run. Previous commits remain visible, including to concurrent requests.
+edge. The full fixture runs the actual Lean decisions. A workflow selects
+direct text keys from its request with `path%`. Each `.existsRow` requires a
+point query, each `.call` accepts a command matching its operation, and
+each `.done` returns a member of the result enum. The interpreter receives
+a `Workflow.Step` with a scoped entity key and, for commands, the typed
+payload. A missing row or failed guard takes the negative branch. A
+physical failure stops the run. Previous commits remain visible.
 
-The [linker](Cohesive/Portable/Link.lean) checks a single namespace of exact
-operation IDs and revisions across all modules. It checks both branches of
-each finite workflow, then calls the existing verification pipeline for
-each transition. The Rust loader checks references and projections again.
+Use `checkLinks` for quick feedback without Z3. The
+[linker](Cohesive/Portable/Link.lean) checks both branches of each workflow,
+including private steps. Each reference must match the registered definition,
+even if a record update retains the same ID and revision. Only the derived
+ID and revision cross the wire at a use site. The current format carries
+constant step commands and infers the workflow contract from the tree, so
+every request field and result case must appear in the body. Export also
+runs the existing verification pipeline for each transition. The Rust loader
+checks references and projections again.
 These checks establish individual transition safety. Workflow liveness,
 compensation correctness and isolation across multiple commits require
 separate evidence.

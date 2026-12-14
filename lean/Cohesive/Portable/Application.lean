@@ -224,53 +224,95 @@ structure EntityModule where
   /-- Optional server-generated identity initializers for this root. -/
   creates : List (IR.Create root) := []
 
-/-- An exact symbolic reference. Linking rejects stale and ambiguous names. -/
-structure Target where
-  /-- Application-wide name of a command, query, initializer or workflow. -/
+/-- Finite control flow. Every key is selected from a text field of the
+request. Each terminal is a member of this workflow's result enum. -/
+inductive Workflow.Body (input : Shape) (result : EnumSchema) where
+  /-- Finish with a declared result case. -/
+  | done (outcome : Case result)
+  /-- Only a point query can supply an existence test. -/
+  | existsRow {s : Schema} {root : Entity s} (query : IR.PointRead root)
+      (key : Path input text) (present absent : Body input result)
+  /-- The operation fixes the command type. Rejection or absence takes the second edge.
+  Earlier steps have already committed. A physical fault stops execution. -/
+  | call {s : Schema} {root : Entity s} (op : Operation root) (key : Path input text)
+      (command : Record op.command.shape) (applied rejected : Body input result)
+
+/-- A workflow owns its public identity and contracts. Link it to an application
+and its endpoints by passing this definition directly. -/
+structure Workflow (input : Shape) (result : EnumSchema) where
+  /-- Stable name in the common namespace of executable definitions. -/
   id : String
-  /-- Expected definition revision. -/
+  /-- Positive version required by every reference to this definition. -/
   revision : Nat
-  deriving BEq, Repr, Lean.ToJson
+  /-- The portable host currently accepts text keys and constant step commands. -/
+  body : Workflow.Body input result
 
-/-- Refer to the registered operation without copying its implementation. -/
-def Operation.target (op : Operation root) : Target := ⟨op.id, op.revision⟩
+/-- One effect requested from a Lean interpreter. The key carries the exact
+root and partition. The command stays typed all the way to the interpreter. -/
+inductive Workflow.Step where
+  /-- Test for a row in the supplied scope. -/
+  | existsRow {s : Schema} {root : Entity s} (query : IR.PointRead root) (key : EntityKey root)
+  /-- Evaluate and commit one command, returning whether it applied. -/
+  | call {s : Schema} {root : Entity s} (op : Operation root) (key : EntityKey root)
+      (command : Record op.command.shape)
 
-/-- Pin a projection endpoint or existence check to a declared query. -/
-def IR.PointRead.target (q : IR.PointRead root) : Target := ⟨q.id, q.revision⟩
+/-- Execute against an explicit effect interpreter. `partition` comes from the
+host binding. A failure in the supplied monad stops before either continuation. -/
+def Workflow.run [Monad m] (w : Workflow input result) (partition : String)
+    (request : Record input) (step : Step → m Bool) : m (Case result) :=
+  go w.body
+where
+  go : Workflow.Body input result → m (Case result)
+    | .done outcome => pure outcome
+    | .existsRow q k yes no => do
+      if ← step (.existsRow q ⟨partition, k.read request⟩) then go yes else go no
+    | .call op k cmd yes no => do
+      if ← step (.call op ⟨partition, k.read request⟩ cmd) then go yes else go no
 
-/-- Pin a creation endpoint to its initializer. -/
-def IR.Create.target (c : IR.Create root) : Target := ⟨c.id, c.revision⟩
+/-- Keep each workflow's own indices when collecting heterogeneous definitions. -/
+inductive Workflow.Packed where
+  /-- Capture the request shape and result enum together with their body. -/
+  | pack {input : Shape} {result : EnumSchema} (definition : Workflow input result)
 
-/-- A finite workflow of single-key effects. Keys are named input slots.
-A step commits independently. Rejection or absence selects the second edge.
-An adapter fault stops execution and never takes a business rejection edge. -/
-inductive Workflow where
-  /-- Finish with the given public outcome. -/
-  | done (outcome : String)
-  /-- Test whether the query finds a row in the application scope. -/
-  | existsRow (query : Target) (key : String) (present absent : Workflow)
-  /-- Supply a typed constant command. Only its encoded fields and the exact
-  reference cross the wire. The catalog owns the implementation. -/
-  | call {s : Schema} {root : Entity s} (op : Operation root) (key : String)
-      (command : Record op.command.shape) (applied rejected : Workflow)
+instance : CoeOut (Workflow input result) Workflow.Packed := ⟨.pack⟩
 
-/-- Interpret control flow with an explicit effect interpreter. Nothing in the
-workflow itself reads a repository. An error in the supplied monad stops the run. -/
-def Workflow.run [Monad m] (step : Target → String → Option Json → m Bool) :
-    Workflow → m String
-  | .done outcome => pure outcome
-  | .existsRow q k yes no => do
-    if ← step q k none then yes.run step else no.run step
-  | .call op k cmd yes no => do
-    if ← step op.target k (some (encode op.command.shape cmd)) then yes.run step else no.run step
+/-- A POST can create a row, decide a command or start a workflow. -/
+inductive Mutation where
+  /-- Initialize a fresh identity under the application scope. -/
+  | create {s : Schema} {root : Entity s} (definition : IR.Create root)
+  /-- Invoke a single transition on the selected root. -/
+  | command {s : Schema} {root : Entity s} (definition : Operation root)
+  /-- Execute an entire finite workflow. -/
+  | workflow (definition : Workflow.Packed)
 
-/-- A binding exposes an existing definition. HTTP derives the method from the
-target kind. JSON Lines dispatches one request per line by method name. -/
+instance : CoeOut (IR.Create root) Mutation := ⟨.create⟩
+instance : CoeOut (Operation root) Mutation := ⟨.command⟩
+instance : CoeOut (Workflow input result) Mutation := ⟨fun w => .workflow (.pack w)⟩
+
+/-- A protocol binding stores a definition, never a caller-supplied ID pair. -/
+inductive Handler where
+  /-- Project a single row. -/
+  | query {s : Schema} {root : Entity s} (definition : IR.PointRead root)
+  /-- Execute a creation, command or workflow. -/
+  | mutation (definition : Mutation)
+
+instance : CoeOut (IR.PointRead root) Handler := ⟨.query⟩
+instance : Coe Mutation Handler := ⟨.mutation⟩
+
+/-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
-  /-- A named HTTP route. Commands and point reads take one local ID. -/
-  | http (name path : String) (target : Target)
-  /-- A method on the standard input/output adapter. -/
-  | jsonLines (method : String) (target : Target)
+  /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/
+  | http (name path : String) (handler : Handler)
+  /-- Standard input/output method name and the definition to execute. -/
+  | jsonLines (method : String) (handler : Handler)
+
+/-- Bind a named HTTP GET. Only a point read can supply the result. -/
+def Endpoint.get (name path : String) (q : IR.PointRead root) : Endpoint :=
+  .http name path (.query q)
+
+/-- Bind a named HTTP POST. The mutation determines the request contract. -/
+def Endpoint.post (name path : String) (action : Mutation) : Endpoint :=
+  .http name path (.mutation action)
 
 /-- One revision of a linked application. Entity state is scoped to this
 application. Only explicitly bound operations are externally reachable. -/
@@ -286,7 +328,7 @@ structure Application where
   /-- Each root is declared once. -/
   entities : List EntityModule
   /-- Named control-flow trees over the operation catalog. -/
-  workflows : List (Target × Workflow) := []
+  workflows : List Workflow.Packed := []
   /-- Protocol projections. Several endpoints may bind the same target. -/
   endpoints : List Endpoint
   /-- Reject keys the local adapter cannot address. -/
