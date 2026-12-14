@@ -5,6 +5,9 @@ using Cohesive.Relations.Execution;
 using Cohesive.Relations.IR;
 using Cohesive.Relations.Model;
 
+// The adapter can combine ready lookups without exposing admission internals to applications.
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Cohesive.Adapters.Postgres")]
+
 namespace Cohesive.Relations.Authoring;
 
 /// <summary>A lookup that can invalidate a root, including a missing target or an empty child set.</summary>
@@ -34,7 +37,8 @@ public sealed record RootedPage<TResult>(
 /// <summary>Provider bindings for complete, bounded lookups on a single rooted traversal tree.</summary>
 public sealed class RootedPageSources
 {
-    internal delegate Task<Action<RelationQueryInMemorySources>> Read(int limit, IReadOnlyList<string> keys, CancellationToken token);
+    internal readonly record struct Lookup(Type Type, string[] Keys);
+    internal delegate Task<Action<RelationQueryInMemorySources>[]> Read(int limit, Lookup[] requests, CancellationToken token);
     internal readonly Dictionary<Type, Read> Readers = [];
 
     /// <summary>Reads all matching rows by target ID or inverse owner ID. Throw on incomplete reads.
@@ -42,12 +46,13 @@ public sealed class RootedPageSources
     public RootedPageSources Bind<T>(Func<IReadOnlyList<string>, CancellationToken, Task<T[]>> read) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(read);
-        Readers.Add(typeof(T), async (limit, keys, token) =>
+        Readers.Add(typeof(T), async (limit, requests, token) =>
         {
-            T[] rows = keys.Count == 0 ? [] : await read(keys, token).ConfigureAwait(false);
+            var keys = requests.Single().Keys;
+            T[] rows = keys.Length == 0 ? [] : await read(keys, token).ConfigureAwait(false);
             if (rows.Length > limit)
                 throw new InvalidOperationException($"Reader for {typeof(T)} exceeded the source row limit.");
-            return sources => sources.Bind(rows);
+            return [sources => sources.Bind(rows)];
         });
         return this;
     }
@@ -155,30 +160,35 @@ public sealed partial class RootedRelation<TResult>
             || readers.Keys.Any(type => !sourceTypes.TryGetValue(type, out var bound)
                 || !pending.Any(edge => edge.ResultShape == bound)))
             throw new ArgumentException("Bind exactly one distinct CLR type per traversal.", nameof(bindings));
+        var types = readers.Keys.ToDictionary(type => sourceTypes[type]);
         while (pending.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var ready = pending.Where(t => inputs.ContainsKey(t.From)).Take(limits.ConcurrentReads).ToArray();
-            if (ready.Length == 0)
+            // A provider may handle multiple independent requests in one call. Group only
+            // ready edges, never a lookup that depends on another result in this batch.
+            var groups = pending.Where(t => inputs.ContainsKey(t.From))
+                .GroupBy(t => readers[types[t.ResultShape]]).Take(limits.ConcurrentReads).ToArray();
+            if (groups.Length == 0)
                 throw new NotSupportedException("Page reads require a rooted traversal tree.");
 
-            // Prepare every request before launching IO. Only external reads overlap. Admission
-            // mutates the placement builder and must follow deterministic traversal order.
-            var batch = ready.Select(Prepare).ToArray();
-            var admissions = await Task.WhenAll(batch.Select(item =>
-                item.Read(limits.SourceRows, item.Keys, cancellationToken))).ConfigureAwait(false);
-            for (var i = 0; i < ready.Length; i++)
+            var batch = groups.Select(group => (Read: group.Key, Items: group.Select(Prepare).ToArray())).ToArray();
+            var admissions = await Task.WhenAll(batch.Select(b => b.Read(limits.SourceRows,
+                b.Items.Select(item => item.Lookup).ToArray(), cancellationToken))).ConfigureAwait(false);
+            for (var i = 0; i < batch.Length; i++)
             {
-                admissions[i](sources);
-                Attach(ready[i], batch[i].Requests);
-                pending.Remove(ready[i]);
+                var items = batch[i].Items;
+                for (var j = 0; j < items.Length; j++)
+                {
+                    admissions[i][j](sources);
+                    Attach(items[j].Edge, items[j].Requests);
+                    pending.Remove(items[j].Edge);
+                }
             }
         }
 
-        (RootedPageSources.Read Read, string[] Keys, Dictionary<string, HashSet<string>> Requests)
+        (RelationQueryTraversalInputContract Edge, RootedPageSources.Lookup Lookup, Dictionary<string, HashSet<string>> Requests)
             Prepare(RelationQueryTraversalInputContract edge)
         {
-            var type = readers.Keys.Single(type => sourceTypes[type] == edge.ResultShape);
             // Retain the owners of each request even when the provider returns no matching row.
             var requests = new Dictionary<string, HashSet<string>>();
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
@@ -200,7 +210,7 @@ public sealed partial class RootedRelation<TResult>
                 }
             }
 
-            return (readers[type], requests.Keys.Order(StringComparer.Ordinal).ToArray(), requests);
+            return (edge, new(types[edge.ResultShape], requests.Keys.Order(StringComparer.Ordinal).ToArray()), requests);
         }
 
         void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, HashSet<string>> requests)

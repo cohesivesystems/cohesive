@@ -575,29 +575,70 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (bodies.Keys.Any(id => !present.Contains(id)))
             throw new InvalidOperationException("A document identity must be its root key.");
 
+        await Persist(generation, ids, mode, present, bodies, page.Dependencies, ct);
+    }
+
+    async Task Persist(Guid generation, List<string> ids, WriteMode mode, HashSet<string> present,
+        Dictionary<string, TDocument> bodies, IReadOnlyCollection<RootDependency> dependencies, CancellationToken ct)
+    {
         // Live changes and the final drain own their transaction. Other passes commit per page.
         await using var transaction = mode == WriteMode.Atomic ? null : await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
-        await using var remove = Command($"delete from {store}.cohesive_root_documents where scope=$1 and root=any($2)", generation, ids.ToArray());
-        await remove.ExecuteNonQueryAsync(ct);
-        await using var write = Command($"""
+        // A resumed scan may revisit rows written by an interrupted replay. Delete only
+        // missing documents so the foreign key retains dependencies for surviving roots.
+        await using var batch = new NpgsqlBatch(sql);
+        NpgsqlBatchCommand Add(string text, params object[] values)
+        {
+            var command = new NpgsqlBatchCommand(text);
+            foreach (var value in values)
+                command.Parameters.AddWithValue(value);
+            batch.BatchCommands.Add(command);
+            return command;
+        }
+
+        if (present.Count != ids.Count)
+            Add($"delete from {store}.cohesive_root_documents where scope=$1 and root=any($2)",
+                generation, ids.Except(present, StringComparer.Ordinal).ToArray());
+        Add($"""
             insert into {store}.cohesive_root_documents
             select $1, root, body from jsonb_to_recordset($2::jsonb) d(root text, body jsonb)
+            on conflict (scope, root) do update set body=excluded.body
             """, generation, JsonSerializer.Serialize(present.Select(root => new { root, body = bodies.GetValueOrDefault(root) })));
-        await write.ExecuteNonQueryAsync(ct);
-        await using var index = Command($"""
-            insert into {store}.cohesive_root_dependencies
-            select $1, input_id, lookup, root from jsonb_to_recordset($2::jsonb) d(input_id text, lookup text, root text)
-            """, generation, JsonSerializer.Serialize(page.Dependencies.Select(d =>
-                new { input_id = d.Input.Value, lookup = d.Key, root = d.Root })));
-        await index.ExecuteNonQueryAsync(ct);
-        if (mode == WriteMode.Scan)
+
+        // Fill the columns together so PostgreSQL can zip them without JSON field names or parsing.
+        var inputs = new string[dependencies.Count];
+        var lookups = new string[inputs.Length];
+        var owners = new string[inputs.Length];
+        var position = 0;
+        foreach (var dependency in dependencies)
         {
-            await using var advance = Command($"""
-                update {store}.cohesive_root_generations set last_root=$2 where id=$1 and last_root is not null
-                """, generation, ids[^1]);
-            if (await advance.ExecuteNonQueryAsync(ct) != 1)
-                throw new InvalidOperationException("Cannot checkpoint an inactive build.");
+            inputs[position] = dependency.Input.Value;
+            lookups[position] = dependency.Key;
+            owners[position] = dependency.Root;
+            position++;
         }
+        // The write gate (live) or generation lease (rebuild) serializes changes. Compare
+        // only this page against one snapshot, so retained keys require no delete or insert.
+        Add($"""
+            with wanted as (
+                select input_id, lookup, root collate "C" as root
+                from unnest($2::text[], $3::text[], $4::text[]) d(input_id, lookup, root)
+            ), existing as (
+                select input_id, lookup, root from {store}.cohesive_root_dependencies
+                where scope=$1 and root=any($5)
+            ), removed as (
+                delete from {store}.cohesive_root_dependencies d
+                using (select * from existing except select * from wanted) stale
+                where d.scope=$1 and (d.input_id,d.lookup,d.root)=(stale.input_id,stale.lookup,stale.root)
+            )
+            insert into {store}.cohesive_root_dependencies (scope, input_id, lookup, root)
+            select $1, added.* from (select * from wanted except select * from existing) added
+            """, generation, inputs, lookups, owners, present.ToArray());
+        var advance = mode == WriteMode.Scan ? Add($"""
+            update {store}.cohesive_root_generations set last_root=$2 where id=$1 and last_root is not null
+            """, generation, ids[^1]) : null;
+        await batch.ExecuteNonQueryAsync(ct);
+        if (advance is not null && advance.Rows != 1)
+            throw new InvalidOperationException("Cannot checkpoint an inactive build.");
         if (transaction != null)
             await transaction.CommitAsync(ct);
     }

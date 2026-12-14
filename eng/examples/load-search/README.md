@@ -82,7 +82,7 @@ This is an example integration with eventual convergence. The MongoDB replica se
 
 ## Typed bindings
 
-`PostgresRootedView.For<T>` maps a flat record with one public constructor. Each constructor parameter must match a property of the same type. Physical columns follow the snake_case CLR property name. Use a unique, C-collated text key for roots. `Table<T>` takes the lookup property (the owner key on an inverse edge) and fetches up to one row beyond the source budget. A custom reader must honor the supplied take value. The built-in page check rejects overflow. The typed builder shares a session and requires sequential reads. Use explicit readers for other mappings or parallel I/O.
+`PostgresRootedView.For<T>` maps a flat record with one public constructor. Each constructor parameter must match a property of the same type. Physical columns follow the snake_case CLR property name. Use a unique, C-collated text key for roots. `Table<T>` takes the lookup property (the owner key on an inverse edge) and fetches up to one row beyond the source budget. A custom reader must honor the supplied take value. The built-in page check rejects overflow. The typed builder shares a session and requires sequential reads. It sends ready table lookups together in one Npgsql batch, consuming each bounded result in order. An empty key set skips that statement. A lookup whose keys depend on another result waits for admission. Custom readers remain separate. Use explicit readers for other mappings or parallel I/O.
 
 `Rooted<T>` tracks the current rowset. `Children` and `Optional` add left traversals with inferred relationship identities. `Project` always groups by the original root key. To sort a collection, use `child.OrderBy(i => i.Sequence)` in its mapping with a mapped Int32 or Int64 property. Equal ranks keep ordinal child identity order. Each collection can have its own order. Changing the order changes the canonical assembly and requires rebuilding the stored revision.
 
@@ -91,6 +91,8 @@ This is an example integration with eventual convergence. The MongoDB replica se
 * The application binds a PostgreSQL root table, a batched stop query and a MongoDB facility lookup. It declares the route projection, sets bounds and consumes the subscriptions. The providers supply change images.
 * Relations uses the compiled traversal to request distinct keys and keep root ownership even for missing facilities and empty collections. It uses facility identity for a facility change, and both owner keys for a stop move.
 * [The PostgreSQL adapter](../../../src/adapters/Cohesive.Adapters.Postgres/PostgresRootedView.cs) owns root pagination, ordered reverse lookups, authoritative rereads and transactional replacement of JSON documents, dependency rows and backfill progress. A filtered root retains a null body and its dependencies. A deleted root loses both.
+
+A page write batches document changes, dependency changes and any scan checkpoint on the existing transaction. Missing roots cascade through the document foreign key. Surviving roots retain unchanged dependency rows. PostgreSQL compares the requested and stored keys for the page and writes only additions and removals. For tracing, observe both individual Npgsql commands and batches. A batch may contain several SQL statements.
 
 ## Publication and recovery
 

@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Text.Json;
 using Cohesive.Adapters.Sql;
 using Cohesive.Relations.Authoring;
+using Cohesive.Relations.Execution;
 using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
@@ -27,6 +28,9 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
     readonly string key;
     readonly RootedPageLimits limits;
     readonly RootedPageSources sources = new();
+    delegate Task<Action<RelationQueryInMemorySources>> ReadResult(NpgsqlDataReader? rows, int limit, CancellationToken ct);
+    sealed record TableRead(string Sql, ReadResult Read);
+    readonly Dictionary<Type, TableRead> tables = [];
     bool built;
 
     internal PostgresRootedTables(NpgsqlConnection sql, string table, Expression<Func<TRoot, string>> key,
@@ -63,17 +67,51 @@ public sealed class PostgresRootedTables<TRoot> where TRoot : class
         var read = RecordReader<T>.Create();
         var query = $"select {string.Join(",", read.Columns.Select(Quote))} from {Quote(schema)}.{Quote(table)} " +
             $"where {Quote(column)}=any($1) limit $2";
-        return Bind<T>(async (keys, take, ct) =>
+        if (built) throw new InvalidOperationException("The view is already bound.");
+        sources.Readers.Add(typeof(T), ReadTables);
+        tables.Add(typeof(T), new(query, async (rows, limit, ct) =>
         {
-            await using var command = new NpgsqlCommand(query, sql);
-            command.Parameters.AddWithValue(keys.ToArray());
-            command.Parameters.AddWithValue(take);
-            await using var rows = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
             List<T> result = [];
-            while (await rows.ReadAsync(ct).ConfigureAwait(false))
+            while (rows is not null && await rows.ReadAsync(ct).ConfigureAwait(false))
+            {
+                if (result.Count == limit)
+                    throw new InvalidOperationException($"Reader for {typeof(T)} exceeded the source row limit.");
                 result.Add(read.Map(rows));
-            return result.ToArray();
-        });
+            }
+            return sources => sources.Bind(result);
+        }));
+        return this;
+    }
+
+    async Task<Action<RelationQueryInMemorySources>[]> ReadTables(int limit, RootedPageSources.Lookup[] requests,
+        CancellationToken ct)
+    {
+        await using var batch = new NpgsqlBatch(sql);
+        foreach (var request in requests)
+        {
+            if (request.Keys.Length == 0) continue;
+            var command = new NpgsqlBatchCommand(tables[request.Type].Sql);
+            command.Parameters.AddWithValue(request.Keys);
+            command.Parameters.AddWithValue(checked(limit + 1));
+            batch.BatchCommands.Add(command);
+        }
+        await using var rows = batch.BatchCommands.Count == 0 ? null : await batch.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        var admissions = new Action<RelationQueryInMemorySources>[requests.Length];
+        // Empty key sets admit empty typed sources without consuming a result set.
+        var first = true;
+        for (var i = 0; i < requests.Length; i++)
+        {
+            var request = requests[i];
+            var hasKeys = request.Keys.Length > 0;
+            if (hasKeys)
+            {
+                if (!first && !await rows!.NextResultAsync(ct).ConfigureAwait(false))
+                    throw new InvalidOperationException("Missing table lookup result.");
+                first = false;
+            }
+            admissions[i] = await tables[request.Type].Read(hasKeys ? rows : null, limit, ct).ConfigureAwait(false);
+        }
+        return admissions;
     }
 
     /// <summary>Bind a non-table reader. Apply the supplied take value including the overflow row.
