@@ -17,9 +17,31 @@ this handle around without observing a runtime row during elaboration. -/
 structure Input (i : Shape) where
   private mk ::
 
-/-- Resolve a selector against the shape of its lexical receiver. Only
-the checked path survives in the workflow body. -/
-def Input.field (_ : Input i) (path : Path i k) : Path i k := path
+/-- An outer input remains readable inside the scope of one result row. -/
+class InScope (i scope : Shape) where
+  /-- Embed a checked request selector in the current lexical scope. -/
+  lift : Path i k → Path scope k
+
+instance : InScope i i := ⟨fun p => p⟩
+instance : InScope i (Focus i row) := ⟨Path.next⟩
+
+/-- Resolve a selector against the immutable request, even inside a row action. -/
+def Input.field (_ : Input i) (path : Path i k) [InScope i scope] : Path scope k :=
+  InScope.lift path
+
+/-- A symbolic occurrence, distinct from the workflow request even for equal shapes. -/
+structure Item (i row : Shape) where
+  private mk ::
+
+/-- A result field is selectable only in the matching row scope. -/
+def Item.field (_ : Item i row) (path : Path row k) : Path (Focus i row) k :=
+  .down .here path
+
+/-- A lexical reference to a complete observation, with its exact query type. -/
+structure Rows (i : Shape) (r : EnumSchema) (db : Catalog) (params row : Shape) where
+  private mk ::
+  private name : String
+  private query : CatalogQuery db params row
 
 /-- Supply the symbolic input once when materializing either workflow syntax.
 The expected workflow type determines both schemas. -/
@@ -83,6 +105,29 @@ def workflowOf (id : String) (revision : Nat) (source : String) (program : Scrip
     Workflow i r :=
   let ((_, body), blocks) := (program.lower finish "entry").run {}
   {id, revision, source, body, continuations := blocks.toList}
+
+/-- Bind one observation. Its stable label comes from the control-flow edge,
+independent of the spelling of the author's local variable. -/
+def fetch (q : CatalogQuery db params row) (args : Expr i .nil (object params)) :
+    Script i r (Rows i r db params row) :=
+  ⟨fun k label => do
+    let name := label ++ "_rows"
+    let (_, next) ← k ⟨name, q⟩ (label ++ "_next")
+    return (label, .fetch name q args next)⟩
+
+/-- Reject the workflow on a false predicate, otherwise continue. -/
+def requireTrue (test : Expr i .nil flag) (otherwise : Case r) : Script i r Unit :=
+  ⟨fun k label => do
+    let (_, yes) ← k () (label ++ "_next")
+    return (label, .choice test yes (.done otherwise))⟩
+
+private def visit (rows : Rows i r db params row) (empty : Case r) (many : Option (Case r))
+    (action : Item i row → Script (Focus i row) r Unit) : Script i r Unit :=
+  ⟨fun k label => do
+    let ((_, body), _) := ((action ⟨⟩).lower
+      (fun _ position => pure (position, .advance)) (label ++ "_item")).run {}
+    let (_, next) ← k () (label ++ "_next")
+    return (label, .visit rows.name rows.query empty many body next)⟩
 
 /-- Issue a request. Only acceptance supplies a receipt to the next statement. -/
 def issue (spec : Request) (refusal : Case r) : Script i r (Receipt spec.receipt) :=
@@ -154,4 +199,16 @@ def parallelAll (branches : List (String × Script i r Unit)) : Script i r Unit 
     return (label, .effect (.fork entries.reverse ⟨n, n, n, 1, []⟩ joinId))⟩
 
 end Script
+
+/-- Visit the ordered bag sequentially, retaining duplicates. An empty bag
+returns the given outcome. A rejected action exits the enclosing workflow. -/
+def Rows.each (rows : Rows i r db params row) (empty : Case r)
+    (action : Item i row → Script (Focus i row) r Unit) : Script i r Unit :=
+  Script.visit rows empty none action
+
+/-- Execute the action only for a singleton. Distinguish absence from ambiguity. -/
+def Rows.one (rows : Rows i r db params row) (empty multiple : Case r)
+    (action : Item i row → Script (Focus i row) r Unit) : Script i r Unit :=
+  Script.visit rows empty (some multiple) action
+
 end Cohesive.Portable.Workflow

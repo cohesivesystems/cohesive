@@ -83,6 +83,9 @@ struct Join {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 enum Flow {
+    Fetch(String, Target, BTreeMap<String, Arg>, Box<Self>),
+    Visit(String, String, Option<String>, Box<Self>, Box<Self>),
+    Advance,
     Return(String),
     Fail(String),
     Perform(Task, Box<Self>, Box<Self>),
@@ -104,6 +107,31 @@ struct Step {
     copies: Vec<(usize, usize)>,
 }
 
+// The validated result may include nested objects and collections. Only
+// scalar columns have direct operands in the local workflow profile. Both
+// admission and acquisition use this layout in query declaration order.
+fn columns(result: &Shape) -> impl Iterator<Item = &(String, Kind)> {
+    result
+        .0
+        .iter()
+        .filter(|(_, k)| matches!(k, Kind::Text | Kind::Integer | Kind::Flag | Kind::Enum(_)))
+}
+
+fn capture(query: &crate::QueryPlan, rows: Vec<Json>) -> Check<Vec<Row>> {
+    let fields: Vec<_> = columns(&query.result).collect();
+    rows.into_iter()
+        .map(|mut row| {
+            fields
+                .iter()
+                .map(|(name, k)| {
+                    crate::plan::validation::scalar(row[name].take(), k, &query.enums)
+                        .map_err(|_| format!("{}: invalid bound column '{name}'", query.id()))
+                })
+                .collect()
+        })
+        .collect()
+}
+
 enum Test {
     Task(usize),
     Predicate(Expr<usize>),
@@ -115,7 +143,21 @@ enum Test {
 }
 
 enum Node {
-    Exit { outcome: String, failed: bool },
+    // A producer's step index is its lexical storage slot. There is no
+    // mutable name lookup and no query execution at a later use site.
+    Fetch(usize, Box<Self>),
+    Visit {
+        slot: usize,
+        empty: String,
+        multiple: Option<String>,
+        action: Box<Prepared>,
+        next: Box<Self>,
+    },
+    Advance,
+    Exit {
+        outcome: String,
+        failed: bool,
+    },
     Decide(Test, Box<Self>, Box<Self>),
 }
 
@@ -130,12 +172,26 @@ pub(crate) struct Prepared {
 struct Compiler<'a> {
     linker: &'a Linker,
     input: &'a Shape,
+    bindings: BTreeMap<String, usize>,
+    in_row: bool,
     steps: Vec<Step>,
     outcomes: BTreeSet<String>,
     can_fail: bool,
 }
 
-impl Compiler<'_> {
+impl<'a> Compiler<'a> {
+    fn new(linker: &'a Linker, input: &'a Shape, in_row: bool) -> Self {
+        Self {
+            linker,
+            input,
+            in_row,
+            bindings: BTreeMap::new(),
+            steps: vec![],
+            outcomes: BTreeSet::new(),
+            can_fail: false,
+        }
+    }
+
     fn key(&self, name: &str) -> Check<usize> {
         let (slot, kind) = self.input.resolve(name)?;
         expect(kind, Kind::Text)?;
@@ -280,6 +336,59 @@ impl Compiler<'_> {
     fn flow(&mut self, flow: Flow) -> Check<Node> {
         let failed = matches!(flow, Flow::Fail(_));
         let (test, yes, no) = match flow {
+            Flow::Advance => {
+                if !self.in_row {
+                    return Err("advance outside row scope".into());
+                }
+                return Ok(Node::Advance);
+            }
+            Flow::Fetch(name, target, args, next) => {
+                if self.in_row || !valid_id(&name) || self.bindings.contains_key(&name) {
+                    return Err(format!("invalid query binding '{name}'"));
+                }
+                let slot = self.step(Task::SomeRows(target, args))?;
+                self.bindings.insert(name.clone(), slot);
+                let next = self.flow(*next)?;
+                // Do not leak a binding into a sibling or rejection edge.
+                self.bindings.remove(&name);
+                return Ok(Node::Fetch(slot, Box::new(next)));
+            }
+            Flow::Visit(name, empty, multiple, body, next) => {
+                let slot = *self
+                    .bindings
+                    .get(&name)
+                    .ok_or_else(|| format!("unbound query result '{name}'"))?;
+                let Action::Catalog(query) = &self.linker.ops[self.steps[slot].operation].action
+                else {
+                    unreachable!()
+                };
+                let mut input = self.input.clone();
+                // Request fields cannot contain '$'. Only the current row's
+                // direct scalar fields extend this block's argument layout.
+                input
+                    .0
+                    .extend(columns(&query.result).map(|(n, k)| (format!("$row.{n}"), k.clone())));
+                let mut child = Compiler::new(self.linker, &input, true);
+                let entry = child.flow(*body)?;
+                self.outcomes.insert(empty.clone());
+                self.outcomes.extend(multiple.iter().cloned());
+                self.outcomes.extend(child.outcomes.iter().cloned());
+                self.can_fail |= child.can_fail;
+                let action = Prepared {
+                    steps: child.steps,
+                    outcomes: child.outcomes.into_iter().collect(),
+                    can_fail: child.can_fail,
+                    entry,
+                    input,
+                };
+                return Ok(Node::Visit {
+                    slot,
+                    empty,
+                    multiple,
+                    action: Box::new(action),
+                    next: Box::new(self.flow(*next)?),
+                });
+            }
             Flow::Return(outcome) | Flow::Fail(outcome) => {
                 self.can_fail |= failed;
                 self.outcomes.insert(outcome.clone());
@@ -341,13 +450,7 @@ impl Process {
         }
         let flow = serde_json::from_value(self.entry)
             .map_err(|e| format!("{}: unsupported or invalid process node: {e}", self.source))?;
-        let mut compiler = Compiler {
-            linker,
-            input: &self.input,
-            steps: vec![],
-            outcomes: BTreeSet::new(),
-            can_fail: false,
-        };
+        let mut compiler = Compiler::new(linker, &self.input, false);
         let entry = compiler.flow(flow)?;
         if self.outcomes.len() != compiler.outcomes.len()
             || self
@@ -454,6 +557,10 @@ impl Prepared {
             return Err("invalid workflow fields".into());
         }
         let input = self.input.read(args, &Catalog::new())?;
+        self.bind_row(app, input)
+    }
+
+    fn bind_row<'a>(&'a self, app: &Application, input: Row) -> Check<Request<'a>> {
         let mut overrides = BTreeMap::new();
         for (i, step) in self.steps.iter().enumerate() {
             if let Some(slot) = step.key
@@ -491,8 +598,10 @@ impl<'a> Request<'a> {
     }
 
     fn check_groups(&self, app: &Application, node: &Node) -> Check<()> {
-        let Node::Decide(test, yes, no) = node else {
-            return Ok(());
+        let (test, yes, no) = match node {
+            Node::Decide(test, yes, no) => (test, yes, no),
+            Node::Fetch(_, next) | Node::Visit { next, .. } => return self.check_groups(app, next),
+            Node::Advance | Node::Exit { .. } => return Ok(()),
         };
         if let Test::Fork { branches, .. } = test {
             let mut seen = BTreeMap::new();
@@ -516,11 +625,28 @@ impl<'a> Request<'a> {
 
     /// Typed predicates contain no arithmetic or external operations. All
     /// adapter faults escape without selecting an authored rejection edge.
-    pub(crate) async fn run<'r, E: Send, F: Future<Output = Result<bool, E>> + Send>(
-        &'r self,
+    pub(crate) async fn run<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
+        &self,
+        app: &Application,
         apply: impl Fn(usize, &str, Option<&Row>) -> Result<bool, E> + Sync,
-        read: impl Fn(usize, &'r Row) -> F + Sync,
+        read: impl Fn(usize, Row) -> F + Sync,
+        invalid: impl Fn(String) -> E + Sync,
     ) -> Result<(&'a str, bool), E> {
+        Ok(self
+            .walk(app, &apply, &read, &invalid)
+            .await?
+            .expect("top-level workflow exit"))
+    }
+
+    // Only a row action can advance without returning an outcome. Nested
+    // acquisition or traversal inside an action is rejected at admission.
+    async fn walk<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
+        &self,
+        app: &Application,
+        apply: &(impl Fn(usize, &str, Option<&Row>) -> Result<bool, E> + Sync),
+        read: &(impl Fn(usize, Row) -> F + Sync),
+        invalid: &(impl Fn(String) -> E + Sync),
+    ) -> Result<Option<(&'a str, bool)>, E> {
         let payload = |i: usize| {
             self.overrides
                 .get(&i)
@@ -534,18 +660,74 @@ impl<'a> Request<'a> {
                 payload(i),
             )
         };
-        let read = &read;
+        let acquire = |i: usize| {
+            read(
+                self.program.steps[i].operation,
+                payload(i).expect("query arguments").clone(),
+            )
+        };
         let task = |i: usize| async move {
             let step = &self.program.steps[i];
             match step.key {
                 Some(_) => local(i),
-                None => read(step.operation, payload(i).expect("query arguments")).await,
+                None => Ok(!acquire(i).await?.is_empty()),
             }
         };
+        let mut bags = BTreeMap::new();
         let mut node = &self.program.entry;
         loop {
             match node {
-                Node::Exit { outcome, failed } => return Ok((outcome, *failed)),
+                Node::Exit { outcome, failed } => return Ok(Some((outcome, *failed))),
+                Node::Advance => return Ok(None),
+                Node::Fetch(slot, next) => {
+                    let Action::Catalog(q) = &app.ops[self.program.steps[*slot].operation].action
+                    else {
+                        unreachable!("linked catalog acquisition")
+                    };
+                    // Decode the complete observation once. No JSON lookups,
+                    // provider calls or name resolution during later passes.
+                    bags.insert(*slot, capture(q, acquire(*slot).await?).map_err(invalid)?);
+                    node = next;
+                }
+                Node::Visit {
+                    slot,
+                    empty,
+                    multiple,
+                    action,
+                    next,
+                } => {
+                    let rows = &bags[slot];
+                    if rows.is_empty() {
+                        return Ok(Some((empty, false)));
+                    }
+                    if let Some(many) = multiple
+                        && rows.len() > 1
+                    {
+                        return Ok(Some((many, false)));
+                    }
+                    // Preflight all commands before the first commit of the pass.
+                    // Keep a single scratch row because the request may itself be large.
+                    enum Pass {
+                        Validate,
+                        Execute,
+                    }
+                    let mut input = self.input.clone();
+                    for pass in [Pass::Validate, Pass::Execute] {
+                        for row in rows {
+                            input.extend_from_slice(row);
+                            let bound = action.bind_row(app, input).map_err(invalid)?;
+                            if matches!(pass, Pass::Execute)
+                                && let Some(exit) =
+                                    Box::pin(bound.walk(app, apply, read, invalid)).await?
+                            {
+                                return Ok(Some(exit));
+                            }
+                            input = bound.input;
+                            input.truncate(self.input.len());
+                        }
+                    }
+                    node = next;
+                }
                 Node::Decide(test, yes, no) => {
                     let ok = match test {
                         Test::Task(i) => task(*i).await?,

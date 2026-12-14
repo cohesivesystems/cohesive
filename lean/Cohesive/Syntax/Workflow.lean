@@ -55,7 +55,7 @@ scoped syntax "effect" term:max : workflowBody
 -- The existing path elaborator checks each field against that input shape.
 private def key (id : Ident) : MacroM Term := withRef id do
   let (receiver, p) ← ExpressionSyntax.splitField id "expected a workflow input field"
-  `(Workflow.Input.field $receiver (path% $p))
+  `(($receiver).field (path% $p))
 
 private def expression (e : TSyntax `cohesiveExpr) : MacroM Term :=
   ExpressionSyntax.lowerWith (fun id => do `(Expr.left $(← key id))) e
@@ -145,6 +145,14 @@ private def script (seq : TSyntax ``doSeq) : MacroM Term := do
 
 /-- Suspend until a direct integer field in the workflow input. -/
 scoped syntax:lead "sleepUntil" ident : term
+/-- Capture a complete query result in a lexical workflow binding. -/
+scoped syntax:lead "fetch" ident projectionFields : term
+/-- Visit all observed rows, returning the supplied outcome on an empty bag. -/
+scoped syntax:lead "eachRow" ident "in" ident "else" "." ident "do" doSeq : term
+/-- Enter a singleton scope with separate empty and multiple outcomes. -/
+scoped syntax:lead "oneRow" ident "in" ident &"empty" "." ident &"many" "." ident "do" doSeq : term
+/-- Test a predicate over the input and the current row. -/
+scoped syntax:lead "require" &"that" cohesiveExpr "else" "." ident : term
 /-- A local task may follow a scheduled continuation. -/
 scoped syntax:lead "require" workflowTask "else" "." ident : term
 /-- A rejection can run a terminal recovery script, including compensation. -/
@@ -161,6 +169,15 @@ scoped syntax:lead "await" term:max &"until" ident &"retainMs" num "else" "fail"
 /-- Named scheduled branches, each an ordinary Lean program returning Unit. -/
 scoped syntax:lead "parallel" &"all" "{" (ident ":=" term),+ "}" : term
 macro_rules
+  | `(fetch $q:ident $args:projectionFields) => do
+    let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
+    `(Workflow.Script.fetch $q $arg)
+  | `(eachRow $item:ident in $rows:ident else .$empty:ident do $seq:doSeq) => do
+    `(Workflow.Rows.each $rows $(← terminal empty) fun $item => do $seq:doSeq)
+  | `(oneRow $item:ident in $rows:ident empty .$zero:ident many .$many:ident do $seq:doSeq) => do
+    `(Workflow.Rows.one $rows $(← terminal zero) $(← terminal many) fun $item => do $seq:doSeq)
+  | `(require that $test:cohesiveExpr else .$outcome:ident) => do
+    `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
   | `(sleepUntil $due:ident) => do
     `(Workflow.Script.sleepUntil $(← key due))
   | `(require $action:workflowTask else .$outcome:ident) => do

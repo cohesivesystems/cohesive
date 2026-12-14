@@ -248,7 +248,12 @@ continues to reject scheduled effects.
 ### Database-backed application queries
 
 The [linked query walkthrough](DATABASES.md#serve-a-linked-application)
-uses the same catalog plan for POST, JSON Lines and workflow guards.
+uses the same catalog plan for POST, JSON Lines, workflow guards and
+[typed row actions](DATABASES.md#use-query-rows-in-a-workflow).
+The [workflow planner](src/plan/application/process.rs) resolves each use
+to a preceding fetch and prepares scalar slots for the row and request.
+The interpreter retains the bounded observation across passes. A second
+fetch observes a new statement snapshot.
 Bind approved physical pins with `Runtime::with_queries` before serving.
 The [C# comparison](RELATIONS-PARITY.md#services-and-processes)
 describes scope, consistency and recovery differences.

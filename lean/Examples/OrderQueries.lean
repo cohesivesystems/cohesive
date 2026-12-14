@@ -1,4 +1,5 @@
 import Cohesive.Portable
+import Examples.Shared.Picking
 import Examples.Shared.Queries
 
 open Cohesive Cohesive.Portable
@@ -27,16 +28,51 @@ def checkOrder : Workflow DemandFilter DemandStatus :=
     return .present
   }
 
+def Review := enum "fulfillment/review" 1 {
+  absent => "Absent", multiple => "Multiple", bulk => "Bulk", standard => "Standard"
+}
+
+/-- Zero, one and many groups have distinct semantics. Only the singleton
+branch reads the group total. -/
+def review : Workflow DemandFilter Review :=
+  workflow "fulfillment/review" 1 fun request => do
+    let lines ← fetch demand { orderId := request.orderId, minimum := request.minimum }
+    oneRow line in lines empty .absent many .multiple do
+      require that line.units <= 4 else .bulk
+    return .standard
+
+def PickingResult := enum "fulfillment/picking-result" 1 {
+  empty => "Empty", oversized => "Oversized", unavailable => "Unavailable", assigned => "Assigned"
+}
+
+def PickingRequest := shape { orderId : text, capacity : integer }
+
+/-- Read once. Check every group against the request before starting the
+assignment pass. A later occupied slot leaves prior assignments intact. -/
+def planPicks : Workflow PickingRequest PickingResult :=
+  workflow "fulfillment/plan-picks" 1 fun request => do
+    let lines ← fetch demand { orderId := request.orderId, minimum := 0 }
+    eachRow line in lines else .empty do
+      require that line.units <= request.capacity else .oversized
+    eachRow line in lines else .empty do
+      require call assign(line.sku) { orderId := request.orderId, units := line.units } else .unavailable
+    return .assigned
+
 def reads : Application where
   id := "fulfillment/queries"
   revision := 1
   partition := "west"
   repository := .atomicEntity
+  entities := [picks]
   queries := [coverage, demand]
-  workflows := [checkDemand, checkOrder]
+  workflows := [checkDemand, checkOrder, review, planPicks]
   endpoints := [
     .query "coverage" "/orders/coverage" coverage,
     .query "demand" "/orders/demand" demand,
+    .post "planPicks" "/orders/pick" planPicks,
+    .get "pick" "/picks/{id}" pickSummary,
+    .jsonLines "review" review, .jsonLines "planPicks" planPicks, .jsonLines "pick" pickSummary,
+    .post "review" "/orders/review" review,
     .post "checkDemand" "/orders/check" checkDemand,
     .post "checkOrder" "/orders/check-both" checkOrder,
     .jsonLines "coverage" coverage, .jsonLines "checkDemand" checkDemand ]

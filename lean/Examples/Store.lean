@@ -144,7 +144,6 @@ def store : Application where
 private abbrev Rows := Std.TreeMap String Lean.Json
 
 private def interpretStep : Workflow.Step → StateT Rows (Except String) Bool
-  | .someRows .. => throw "unexpected catalog read"
   | .existsRow (root := root) q key => do
     let some raw := (← get)[root.id]? | return false
     let row ← ofExcept (decode root.schema.shape raw)

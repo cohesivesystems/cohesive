@@ -2,9 +2,9 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn lookup() -> QueryPlan {
+fn lookup_spec() -> Json {
     let entity = json!({"id":"test/item","revision":1});
-    let spec = json!({
+    json!({
         "query":{"id":"test/lookup","revision":1}, "source":"Test.lean:1",
         "requires":["catalog-query","ordered-bags","checked-i64"],
         "enums":[],
@@ -13,8 +13,15 @@ fn lookup() -> QueryPlan {
         "params":[["unused","integer"],["key","text"]],"result":[["id","text"]],
         "plan":{"project":[{"filter":[{"scan":entity},
             {"eq":[{"entity":["id"]},{"command":["key"]}]}]},[["id",{"entity":["id"]}]]]}
-    });
-    QueryPlan::prepare(serde_json::from_value(spec).unwrap(), "synthetic".into()).unwrap()
+    })
+}
+
+fn lookup() -> QueryPlan {
+    QueryPlan::prepare(
+        serde_json::from_value(lookup_spec()).unwrap(),
+        "synthetic".into(),
+    )
+    .unwrap()
 }
 
 fn binding(q: &QueryPlan) -> Vec<u8> {
@@ -118,5 +125,67 @@ async fn admission_precedes_io_and_a_failed_read_never_publishes_a_prefix() {
     assert_eq!(
         reader.execute("west", &input("O'Brien")).await.unwrap(),
         json!({"rows":[{"id":"first"},{"id":"second"}]})
+    );
+}
+
+// A single acquisition supplies both passes. Observe each row via a downstream
+// query so a repeated acquisition, reordering or deduplication changes the trace.
+#[tokio::test]
+async fn workflow_reuses_one_ordered_bag_for_two_passes() {
+    use crate::plan::application::{Action, Application};
+    let spec = lookup_spec();
+    let lookup = &spec["query"];
+    let workflow = json!({"id":"test/reuse","revision":1});
+    let args = |key: Json| json!({"unused":{"lit":0},"key":key});
+    let visit = |next: Json| {
+        json!({"visit":["items","missing",null,
+        {"perform":[{"someRows":[lookup,args(json!({"input":"$row.id"}))]},
+            "advance",{"return":"missing"}]},next]})
+    };
+    let model = serde_json::value::to_raw_value(&json!({
+        "application":{"id":"test/app","revision":1},"partition":"west",
+        "entities":[],"queries":[spec],
+        "endpoints":[{"jsonLines":["reuse",workflow]}],
+        "workflows":[[workflow, {
+            "source":"Test.lean:2","input":[["key","text"]],"outcomes":["done","missing"],
+            "recovery":"ephemeral","continuations":[],
+            "entry":{"fetch":["items",lookup,args(json!({"input":"key"})),
+                visit(visit(json!({"return":"done"})))]}
+        }]]
+    }))
+    .unwrap();
+    let app = Application::prepare(Artifact {
+        model: &model,
+        sha256: "synthetic".into(),
+    })
+    .unwrap();
+    let Action::Workflow(w) = &app.ops[app.lines["reuse"]].action else {
+        panic!()
+    };
+    let input = Object::from_iter([("key".into(), json!("start"))]);
+    let calls = std::sync::Mutex::new(Vec::new());
+    let result = w
+        .bind(&app, input)
+        .unwrap()
+        .run(
+            &app,
+            |_, _, _| panic!("unexpected entity step"),
+            |_, args| {
+                let Value::Text(key) = &args[1] else { panic!() };
+                calls.lock().unwrap().push(key.clone());
+                std::future::ready(Ok(vec![
+                    json!({"id":"b"}),
+                    json!({"id":"a"}),
+                    json!({"id":"b"}),
+                ]))
+            },
+            std::convert::identity,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, ("done", false));
+    assert_eq!(
+        calls.into_inner().unwrap(),
+        ["start", "b", "a", "b", "b", "a", "b"]
     );
 }

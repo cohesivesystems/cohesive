@@ -250,7 +250,7 @@ Rebuild previously linked workflow artifacts to get the new process format.
 
 | Scope | Available behavior |
 | --- | --- |
-| Lean reference and native host | Point existence, applied/rejected commands, choices, text matches, bounded fork/join, return and fail |
+| Lean reference and native host | Point existence, typed catalog results, applied/rejected commands, choices, text matches, bounded fork/join, return and fail |
 | Lean authoring and inspection | Receipt and result bindings, request outcomes and compensation scopes, events, signals, scheduled forks and joins, interaction waits, timers, replies and durable cuts |
 | Lean authoring and inspection | Child processes, partition work, cross-activation recurrence, recovery and cancellation finalizers |
 
@@ -910,8 +910,31 @@ describes how to bind the PostgreSQL deployment.
 [OrderQueries](Examples/OrderQueries.lean) registers two of these plans on
 an application. Use `.query` to expose a read-only HTTP POST and
 `require exists demand { orderId := request.orderId, minimum := request.minimum }`
-to test the same query in a workflow. The [application walkthrough](../rust/DATABASES.md#serve-a-linked-application)
-covers the trusted partition, deployment and physical pins.
+to test the same query in a workflow. To use its fields, bind the result
+with `fetch`. Lean infers the row shape from the declaration.
+
+```lean
+def review : Workflow DemandFilter Review :=
+  workflow "fulfillment/review" 1 fun request => do
+    let lines ← fetch demand { orderId := request.orderId, minimum := request.minimum }
+    oneRow line in lines empty .absent many .multiple do
+      require that line.units <= 4 else .bulk
+    return .standard
+```
+
+`oneRow` makes both cardinality exceptions explicit. For multiple rows use
+`eachRow line in lines else .empty do`. Direct scalar fields are available
+only inside the row action. They can supply a predicate, entity key or
+typed argument alongside the original request. The [picking walkthrough](../rust/DATABASES.md#use-query-rows-in-a-workflow)
+reuses one result for a capacity check and a second pass of commands.
+Each pass preserves order and duplicates. No command in a pass runs
+until its derived inputs have been validated for every row.
+
+For reference execution, supply `Workflow.run` with a `Workflow.Reader`
+after the point-read and transition callback. Both `require exists` and
+`fetch` use this reader. It receives the typed query, trusted partition
+and parameters and returns a list of typed records. Omitting it raises an
+error on a catalog read. See the [in-memory oracle](Tests/OrderQueries.lean).
 
 [ReservationAvailability](Examples/ReservationAvailability.lean) exports
 the existing reference-based join. Run `cohesive-runtime explain` with the

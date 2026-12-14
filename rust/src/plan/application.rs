@@ -219,6 +219,18 @@ impl Application {
         let mut enums = BTreeMap::new();
         let mut refinements = BTreeMap::new();
         for op in &linker.ops {
+            // A query result may supply a command argument. Equal enum IDs
+            // must have identical revisions and wire cases in both catalogs.
+            let catalog = match &op.action {
+                Action::Command(p) => &p.enums,
+                Action::Catalog(q) => &q.enums,
+                _ => continue,
+            };
+            for (id, schema) in catalog {
+                if enums.insert(id, schema).is_some_and(|old| old != schema) {
+                    return Err(format!("conflicting enum '{id}'"));
+                }
+            }
             let Action::Command(p) = &op.action else {
                 continue;
             };
@@ -234,11 +246,7 @@ impl Application {
                     return Err(format!("conflicting entity '{}'", entity.id));
                 }
             }
-            for (id, schema) in &p.enums {
-                if enums.insert(id, schema).is_some_and(|old| old != schema) {
-                    return Err(format!("conflicting enum '{id}'"));
-                }
-            }
+
             for spec in &p.refinements.schemas {
                 if refinements
                     .insert(&spec.id, spec)

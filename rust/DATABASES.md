@@ -82,8 +82,8 @@ handle, query-only mode, a 250 ms busy timeout and a VM progress callback.
 
 [OrderQueries.lean](../lean/Examples/OrderQueries.lean) registers two typed
 catalog operations from [shared declarations](../lean/Examples/Shared/Queries.lean).
-Their standalone and embedded placement reports are identical. The same `demand` definition backs an HTTP read and a
-workflow guard. The endpoint name and URL stay out of the query plan.
+Their standalone and embedded placement reports are identical. The same `demand` definition backs an HTTP read, a
+workflow guard and a typed result binding. The endpoint name and URL stay out of the query plan.
 
 ```lean
 def demand := CatalogQuery.mk "fulfillment/active-demand" 1 location% activeDemand
@@ -142,6 +142,47 @@ previous application live. Restart after changing imports or only the
 deployment files. To switch to PostgreSQL, change the connection settings
 and binding as described above, then review fresh plans for that deployment.
 
+### Use query rows in a workflow
+
+Order A has two demand groups. Picking requires that *all* groups fit
+the supplied capacity before assigning *any* slot. Fetch once and use
+the same rows in both passes.
+
+```lean
+def planPicks : Workflow PickingRequest PickingResult :=
+  workflow "fulfillment/plan-picks" 1 fun request => do
+    let lines ← fetch demand { orderId := request.orderId, minimum := 0 }
+    eachRow line in lines else .empty do
+      require that line.units <= request.capacity else .oversized
+    eachRow line in lines else .empty do
+      require call assign(line.sku) { orderId := request.orderId, units := line.units } else .unavailable
+    return .assigned
+```
+
+The catalog determines the types of `line.sku` and `line.units`. The
+[assignment transition](../lean/Examples/Shared/Picking.lean) owns the
+unit refinement and occupied-slot guard. In each pass the interpreter
+validates all derived keys and command payloads before executing the
+first row. Business guards run in row order and can stop a pass early.
+A later occupied slot leaves earlier assignments in place. Use a separate
+validation pass as above when an earlier row must depend on a later one.
+
+For a single result, the `review` workflow uses
+`oneRow line in lines empty .absent many .multiple do`. This keeps
+ambiguous results out of the singleton branch. With the same HTTP host
+running, try two thresholds and inspect the local assignment.
+
+```sh
+curl -fsS -H 'Content-Type: application/json' -d '{"orderId":"A","minimum":0}' http://127.0.0.1:8787/orders/review
+curl -fsS -H 'Content-Type: application/json' -d '{"orderId":"A","minimum":2}' http://127.0.0.1:8787/orders/review
+curl -fsS -H 'Content-Type: application/json' -d '{"orderId":"A","capacity":2}' http://127.0.0.1:8787/orders/pick
+curl -fsS http://127.0.0.1:8787/picks/X
+```
+
+On a fresh host these return `Multiple`, `Standard`, `Assigned` and
+`{"orderId":"A","units":2}`. Repeating the pick returns `Unavailable`.
+The SQL data stays unchanged. Restarting clears the local assignments.
+
 ### What the host checks
 
 - `Runtime::load` checks the application and embedded logical definitions
@@ -166,8 +207,13 @@ and binding as described above, then review fresh plans for that deployment.
   edge. Failures abort the workflow and retain any earlier independent
   commits. Each query gets one statement snapshot, including in parallel
   branches. The ephemeral interpreter provides no cross-step snapshot,
-  shared transaction, durable replay or binding of result fields to later
-  commands. In-memory entity writes do not update the database.
+  shared transaction or durable replay. In-memory entity writes do not
+  update the database.
+- `fetch` waits for a complete, validated result within the query budgets.
+  Each binding lives for one workflow invocation. Traversals are sequential,
+  preserve order and duplicates, and reuse the captured scalar fields.
+  Nested collections, optional values, nested traversal and scheduling
+  inside a row action are outside this profile.
 - The local host has no authentication. A fixed application partition is
   appropriate for this isolated example. Keep the service on loopback.
   This example uses unrestricted signed integers, so browser client

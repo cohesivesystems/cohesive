@@ -26,6 +26,26 @@ def build(directory):
     step[0]["revision"] += 1
     write_model(bad, model)
     run(RUNTIME, "stdio", bad, error="unresolved target")
+    # The wire decoder must enforce scope and type even for corrupted IR.
+    def reject(change, diagnostic):
+        model = json.loads(app.read_bytes())["model"]
+        entry = model["workflows"][3][1]["entry"]
+        change(entry)
+        write_model(bad, model)
+        run(RUNTIME, "stdio", bad, error=diagnostic)
+
+    def visit(entry):
+        return entry["fetch"][3]["visit"]
+
+    def command(entry):
+        return visit(entry)[4]["visit"][3]["perform"][0]["invokeTransition"]
+
+    reject(lambda e: visit(e).__setitem__(0, "unknown"), "unbound query result")
+    reject(lambda e: command(e).__setitem__(1, "$row.units"), "expected Text")
+    reject(lambda e: command(e)[2].update(units={"input": "$row.sku"}), "expected Integer")
+    reject(lambda e: command(e)[2].update(units={"input": "$row.total"}), "unknown field")
+    reject(lambda e: e["fetch"][2].update(orderId={"input": "$row.sku"}), "unknown field")
+    reject(lambda e: e["fetch"].__setitem__(3, "advance"), "advance outside row scope")
     standalone = []
     for entry in ("Queries", "ActiveDemand"):
         path = directory / (entry + ".cohesive")
@@ -79,6 +99,44 @@ def check(application, deployment, env, suites, seed):
     assert all(r["status"] == 503 and r["body"] == {"error": "database query unavailable"}
                for r in limited) and len(limited) == 2
 
+    # Each stdio process starts with empty local pick slots. Compare all
+    # assignments with Lean, including empty demand and rejected capacity.
+    def pick(case):
+        return {"method": "planPicks", "body": case["picks"]["args"]}
+
+    read_slots = [{"method": "pick", "id": key} for key in ("X", "Y")]
+    vacant = {"orderId": "", "units": 0}
+    for case in workflows:
+        expected = case["picks"]
+        replies = lines(pins, [pick(case)] + read_slots)
+        assert replies[0]["status"] == 200 and replies[0]["body"] == {"outcome": expected["outcome"]}
+        by_sku = {c["sku"]: c["body"] for c in expected["commands"]}
+        assert [r["body"] for r in replies[1:]] == [by_sku.get(k, vacant) for k in ("X", "Y")]
+
+    # A bad second row must be rejected before the first assignment, even
+    # when the first SKU's payload and key are valid.
+    candidate = pick(workflows[5])
+    for sku, units in (("Y", 0), ("invalid/key", 1)):
+        seed(fixture | {"reservations": [
+            ("r1", "west", "A", "X", 1, False, 0),
+            ("r2", "west", "A", sku, units, False, 1)]})
+        rejected = lines(pins, [candidate] + read_slots)
+        assert rejected[0]["status"] == 422, rejected
+        assert [r["body"] for r in rejected[1:]] == [vacant, vacant]
+
+    # A valid but missing second key is a business rejection. In contrast
+    # to preflight errors, the first independent commit must remain visible.
+    seed(fixture | {"reservations": [
+        ("r1", "west", "A", "X", 1, False, 0),
+        ("r2", "west", "A", "MISSING", 1, False, 1),
+        ("r3", "west", "A", "Y", 1, False, 2)]})
+    partial = lines(pins, [candidate] + read_slots)
+    assert [r["body"] for r in partial] == [
+        {"outcome": "Unavailable"}, {"orderId": "A", "units": 1}, vacant]
+    seed(fixture)
+    limited = lines(pins, [candidate] + read_slots, COHESIVE_QUERY_MAX_ROWS="1")
+    assert limited[0]["status"] == 503 and limited[1]["body"] == vacant
+
     with serve(directory, RUNTIME, "run", app, deployment, approved, environment=env) as (_, _, port):
         def expect(route, fields, body, status=200):
             actual = post(port, "", fields, "/orders/" + route)
@@ -87,8 +145,10 @@ def check(application, deployment, env, suites, seed):
         for case in coverage:
             expect("coverage", case["request"]["args"], case["expected"])
         for case in workflows:
-            for route, outcome in zip(("check", "check-both"), case["outcomes"]):
+            for route, outcome in zip(("check", "check-both", "review"), case["outcomes"]):
                 expect(route, case["args"], {"outcome": outcome})
+        expect("pick", candidate["body"], {"outcome": "Assigned"})
+        expect("pick", candidate["body"], {"outcome": "Unavailable"})
         for malformed in (args | {"partition": "east"}, args | {"rows": {}},
                           args | {"minimum": True}, {"orderId": "A"}):
             assert post(port, "", malformed, "/orders/demand")[0] == 422
@@ -99,7 +159,7 @@ def check(application, deployment, env, suites, seed):
         overflow = next(c for c in suites["active"]["cases"]
                         if [r[4] for r in tables(c)["reservations"]] == [2**63 - 1, 1])
         seed(tables(overflow))
-        for route in ("demand", "check", "check-both"):
+        for route in ("demand", "check", "check-both", "review"):
             expect(route, overflow["request"]["args"], overflow["expected"], 422)
         seed(fixture)
         expect("coverage", args, coverage[0]["expected"])
@@ -125,4 +185,5 @@ def check(application, deployment, env, suites, seed):
             assert post(port, "", args, "/orders/coverage")[0] == 404
 
     print(f"{deployment.stem} linked HTTP matched {len(coverage)} reads and "
-          f"{2*len(workflows)} workflow decisions. JSON Lines, errors and pins passed.")
+          f"{3*len(workflows)} workflow decisions plus {len(workflows)} picking cases. "
+          "JSON Lines, errors and pins passed.")

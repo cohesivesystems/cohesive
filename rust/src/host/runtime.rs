@@ -340,17 +340,19 @@ impl Live {
                 let request = program.bind(&self.app, args).map_err(|e| bad(&e))?;
                 let (outcome, failed) = request
                     .run(
+                        &self.app,
                         |op, key, command| match command {
                             None => Ok(self.lookup(self.app.ops[op].root, key)?.is_some()),
                             Some(cmd) => Ok(self.commit(op, key, cmd)?.is_some_and(|r| r.0)),
                         },
                         |op, args| async move {
-                            let result = self.read_query(op, args).await?;
-                            Ok(!result["rows"]
-                                .as_array()
-                                .expect("validated rows")
-                                .is_empty())
+                            let mut result = self.read_query(op, &args).await?;
+                            let Json::Array(rows) = result["rows"].take() else {
+                                unreachable!("validated rows")
+                            };
+                            Ok(rows)
                         },
+                        |message| error(Status::UNPROCESSABLE_ENTITY, &message),
                     )
                     .await?;
                 let mut body = json!({"outcome":outcome});

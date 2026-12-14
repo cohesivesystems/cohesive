@@ -18,7 +18,9 @@ or build its checks with `lake build Examples.Proofs.Demand`.
 
 [OrderQueries](OrderQueries.lean) serves order coverage and active demand
 on HTTP and calls the same queries from sequential and parallel workflow
-guards. Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
+guards. `review` handles empty, single and multiple groups. `planPicks`
+reuses one read for a capacity check and [slot assignments](Shared/Picking.lean).
+Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
 for a runnable example.
 
 | Example | Run | What to inspect |

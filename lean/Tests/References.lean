@@ -336,7 +336,6 @@ private def eitherRow : Workflow FulfillmentRequest CheckResult :=
 -- The interpreter chooses the same outcome independently of branch order.
 private def observed (w : Workflow FulfillmentRequest CheckResult) : Option String :=
   (w.run (m := Except String) "local" ("1", "sku1", ()) fun
-    | .someRows .. => throw "unexpected catalog read"
     | .existsRow q _ => pure (q.id == stockSummary.id)
     | .call .. => throw "unexpected command").toOption.map (·.outcome.wire)
 

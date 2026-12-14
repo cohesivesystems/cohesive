@@ -88,7 +88,8 @@ private structure ContractUse where
 private abbrev FlowM := StateT ContractUse (Except String)
 
 private def inputField (path : Path input k) : FlowM Json := do
-  let some key := path.directName | throw "workflow operands must be direct input fields"
+  let some key := workflowField path | throw "expected a direct request field or scalar result column"
+  if key.startsWith "$row." then return .str key
   unless Get.validPartition key do throw s!"invalid workflow field '{key}'"
   modify fun use => { use with keys := key :: use.keys }
   return .str key
@@ -128,7 +129,30 @@ private def predicateFields : Expr input .nil k → List String
   | .choose p a b => predicateFields p ++ predicateFields a ++ predicateFields b
   | _ => []
 
-private def flow (symbols : Symbols) : Workflow.Body input result → FlowM Json
+-- Each child receives only the definitions that dominate that edge.
+private structure Scope where
+  bags : List (String × Target) := []
+  inRow : Bool := false
+
+private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input result → FlowM Json
+  | .fetch name q args next => do
+    if scope.inRow || !Get.validPartition name || (scope.bags.map Prod.fst).contains name then
+      throw s!"invalid query binding '{name}'"
+    let target ← ofExcept (catalogSymbol q >>= resolve symbols)
+    let values ← arguments args
+    let tail ← flow symbols {scope with bags := (name, target) :: scope.bags} next
+    return Json.mkObj [("fetch", .arr #[.str name, toJson target, Json.mkObj values, tail])]
+  | .visit name q empty many action next => do
+    let target ← ofExcept (catalogSymbol q >>= resolve symbols)
+    unless !scope.inRow && scope.bags.lookup name == some target do
+      throw s!"unbound or incompatible query result '{name}'"
+    modify fun s => {s with outcomes := empty.wire :: many.toList.map (·.wire) ++ s.outcomes}
+    let body ← flow symbols {scope with inRow := true} action
+    return Json.mkObj [("visit", .arr #[.str name, .str empty.wire, toJson (many.map (·.wire)),
+      body, ← flow symbols scope next])]
+  | .advance => do
+    unless scope.inRow do throw "advance outside row scope"
+    return .str "advance"
   | .done outcome => do
     modify fun use => { use with outcomes := outcome.wire :: use.outcomes }
     return Json.mkObj [("return", .str outcome.wire)]
@@ -136,13 +160,13 @@ private def flow (symbols : Symbols) : Workflow.Body input result → FlowM Json
     modify fun use => { use with outcomes := outcome.wire :: use.outcomes }
     return Json.mkObj [("fail", .str outcome.wire)]
   | .perform action yes no => do
-    return Json.mkObj [("perform", .arr #[← task symbols action, ← flow symbols yes, ← flow symbols no])]
+    return Json.mkObj [("perform", .arr #[← task symbols action, ← flow symbols scope yes, ← flow symbols scope no])]
   | .choice test yes no => do
     let predicate ← ofExcept (lowerWorkflowPredicate test)
     modify fun s => {s with keys := predicateFields test ++ s.keys}
-    return Json.mkObj [("choice", .arr #[predicate, ← flow symbols yes, ← flow symbols no])]
+    return Json.mkObj [("choice", .arr #[predicate, ← flow symbols scope yes, ← flow symbols scope no])]
   | .matchText key pattern yes no => do
-    return Json.mkObj [("match", .arr #[← inputField key, .str pattern, ← flow symbols yes, ← flow symbols no])]
+    return Json.mkObj [("match", .arr #[← inputField key, .str pattern, ← flow symbols scope yes, ← flow symbols scope no])]
   | .parallel branches limits policy yes no => do
     ofExcept (policy.check (branches.map (·.id)) limits)
     if let some edge := policy.onCancellation then
@@ -154,9 +178,10 @@ private def flow (symbols : Symbols) : Workflow.Body input result → FlowM Json
         throw s!"invalid fork branch '{branch.id}'"
       tasks := tasks.push (Json.mkObj [("id", .str branch.id), ("capacity", toJson branch.capacity),
         ("tasks", toJson (← branch.tasks.mapM (task symbols)))])
-    let join := Json.mkObj [("policy", toJson policy), ("yes", ← flow symbols yes), ("no", ← flow symbols no)]
+    let join := Json.mkObj [("policy", toJson policy), ("yes", ← flow symbols scope yes), ("no", ← flow symbols scope no)]
     return Json.mkObj [("fork", Json.mkObj [("branches", .arr tasks), ("limits", toJson limits), ("join", join)])]
   | .effect spec => do
+    if scope.inRow then throw "row actions cannot suspend"
     let edges ← ofExcept spec.edges
     for path in spec.inputs do
       if path.binding.trimAscii.isEmpty || path.fields.any (·.trimAscii.isEmpty) then
@@ -179,13 +204,13 @@ private def workflowSymbol (symbols : Symbols) : Workflow.Packed → Except Stri
     let labels := w.continuations.map Prod.fst
     unless labels.all Get.validPartition && labels.eraseDups.length == labels.length do
       throw s!"{w.id}: invalid or duplicate continuation"
-    let (entry, initial) ← (flow symbols w.body).run {}
+    let (entry, initial) ← (flow symbols {} w.body).run {}
     let mut use := initial
     let mut graph : Std.TreeMap String (List String) := {}
     let mut joins : Std.TreeMap String IR.Process.JoinPolicy := {}
     let mut blocks := #[]
     for (label, b) in w.continuations.mergeSort (fun a b => a.1 ≤ b.1) do
-      let (block, state) ← (flow symbols b).run {use with targets := []}
+      let (block, state) ← (flow symbols {} b).run {use with targets := []}
       graph := graph.insert label state.targets
       if let .effect (.join policy _) := b then joins := joins.insert label policy
       use := {state with targets := state.targets ++ use.targets}

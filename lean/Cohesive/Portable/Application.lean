@@ -291,24 +291,37 @@ structure Workflow.Branch (input : Shape) where
   /-- Optional resource budget to charge. -/
   capacity : Option String := none
 
+/-- A lexical row scope preserves the immutable request as its tail. -/
+abbrev Workflow.Focus (input row : Shape) := Shape.field "$row" (object row) input
+
 /-- Structured control flow. Each fork owns exactly one reciprocal join.
 External instructions resume through explicit labels in the same workflow. -/
-inductive Workflow.Body (input : Shape) (result : EnumSchema) where
+inductive Workflow.Body : Shape → EnumSchema → Type where
+  /-- Acquire the complete ordered bag once and retain it for the continuation. -/
+  | fetch {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
+      (args : Expr input .nil (object params)) (next : Body input result) : Body input result
+  /-- Interpret each occurrence sequentially. A multiple-row case requests exactly one.
+  An empty result always has an explicit outcome. -/
+  | visit {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
+      (empty : Case result) (multiple : Option (Case result))
+      (action : Body (Workflow.Focus input row) result) (next : Body input result) : Body input result
+  /-- Complete one iteration. Legal only in a row action. -/
+  | advance : Body input result
   /-- Successful terminal outcome. -/
-  | done (outcome : Case result)
+  | done (outcome : Case result) : Body input result
   /-- Authored failure is distinct from an adapter fault. -/
-  | fail (outcome : Case result)
+  | fail (outcome : Case result) : Body input result
   /-- Continue on success, otherwise follow the explicit absence or rejection edge. -/
-  | perform (task : Workflow.Task input) (yes no : Body input result)
+  | perform (task : Workflow.Task input) (yes no : Body input result) : Body input result
   /-- A typed predicate over the immutable request. -/
-  | choice (test : Expr input .nil flag) (yes no : Body input result)
+  | choice (test : Expr input .nil flag) (yes no : Body input result) : Body input result
   /-- Exact text pattern with an explicit fallback. -/
-  | matchText (key : Path input text) (pattern : String) (yes no : Body input result)
+  | matchText (key : Path input text) (pattern : String) (yes no : Body input result) : Body input result
   /-- Named branches, bounded dispatch and explicit threshold continuations. -/
   | parallel (branches : List (Workflow.Branch input)) (limits : IR.Process.WorkLimits)
-      (join : IR.Process.JoinPolicy) (yes no : Body input result)
+      (join : IR.Process.JoinPolicy) (yes no : Body input result) : Body input result
   /-- A scheduler or adapter instruction with labeled outgoing edges. -/
-  | effect (spec : IR.Process.Effect)
+  | effect (spec : IR.Process.Effect) : Body input result
 
 /-- A workflow owns its public identity, request and result contracts.
 Binding a definition does not make an unsupported capability executable. -/
@@ -332,9 +345,6 @@ structure Workflow (input : Shape) (result : EnumSchema) where
 inductive Workflow.Step where
   /-- Test for a row in the supplied scope. -/
   | existsRow {s : Schema} {root : Entity s} (query : IR.PointRead root) (key : EntityKey root)
-  /-- Observe a catalog query within the workflow's trusted partition. -/
-  | someRows {db : Catalog} {params result : Shape} (query : CatalogQuery db params result)
-      (partition : String) (args : Record params)
   /-- Evaluate and commit one typed command. -/
   | call {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
       (op : Transition root cmd result event) (key : EntityKey root)
@@ -373,66 +383,97 @@ private def Workflow.Task.access (request : Record input) :
       throw s!"{op.id}: invalid workflow command"
     return some (root.id, key.read request, true)
 
+private def Workflow.checkAccess {i : Shape} (request : Record i) (task : Workflow.Task i) :
+    Except String (Option (String × String × Bool)) := do
+  let some access ← task.access request | return none
+  unless Get.validPartition access.2.1 do throw "invalid workflow key"
+  return some access
+
+-- Row-derived keys and payloads become available only after a complete read.
+private def Workflow.checkBody {i : Shape} (request : Record i) : Workflow.Body i result → Except String Unit
+  | .done _ | .fail _ | .advance => pure ()
+  | .fetch _ _ _ next | .visit _ _ _ _ _ next => checkBody request next
+  | .effect _ => throw "workflow requires a process adapter"
+  | .perform task yes no => do
+    let _ ← checkAccess request task
+    checkBody request yes
+    checkBody request no
+  | .choice _ yes no | .matchText _ _ yes no => checkBody request yes *> checkBody request no
+  | .parallel branches limits join yes no => do
+    Workflow.checkLocal limits join branches.length
+    let mut seen : List (String × String × Bool) := []
+    let mut names := []
+    for branch in branches do
+      if !Get.validPartition branch.id || branch.tasks.isEmpty || branch.capacity.isSome ||
+          names.contains branch.id then throw "invalid local branch"
+      names := branch.id :: names
+      let accesses ← branch.tasks.filterMapM (checkAccess request)
+      for (root, key, write) in accesses do
+        if seen.any (fun (r, k, w) => r == root && k == key && (w || write)) then
+          throw "parallel branches conflict on the same entity key"
+      seen := accesses ++ seen
+    checkBody request yes
+    checkBody request no
+
 /-- Validate all local inputs and potential cross-branch write conflicts
 without invoking any adapter. Local forks may share read-only rows. -/
 def Workflow.preflight (w : Workflow input result) (request : Record input) : Except String Unit := do
   unless w.recovery == .ephemeral && w.finalizer.isNone && w.continuations.isEmpty do
     throw "workflow requires a scheduler"
-  visit w.body
-where
-  check (task : Task input) : Except String (Option (String × String × Bool)) := do
-    let some access ← task.access request | return none
-    unless Get.validPartition access.2.1 do throw "invalid workflow key"
-    return some access
-  visit : Body input result → Except String Unit
-    | .done _ | .fail _ => pure ()
-    | .effect _ => throw "workflow requires a process adapter"
-    | .perform task yes no => do
-      let _ ← check task
-      visit yes
-      visit no
-    | .choice _ yes no | .matchText _ _ yes no => visit yes *> visit no
-    | .parallel branches limits join yes no => do
-      checkLocal limits join branches.length
-      let mut seen : List (String × String × Bool) := []
-      let mut names := []
-      for branch in branches do
-        if !Get.validPartition branch.id || branch.tasks.isEmpty || branch.capacity.isSome ||
-            names.contains branch.id then throw "invalid local branch"
-        names := branch.id :: names
-        let accesses ← branch.tasks.filterMapM check
-        for (root, key, write) in accesses do
-          if seen.any (fun (r, k, w) => r == root && k == key && (w || write)) then
-            throw "parallel branches conflict on the same entity key"
-        seen := accesses ++ seen
-      visit yes
-      visit no
+  checkBody request w.body
+
+/-- The reader receives a typed declaration, trusted scope and evaluated
+parameters. Failures belong to the host monad, never to an empty bag. -/
+abbrev Workflow.Reader (m : Type → Type) :=
+  ∀ {db : Catalog} {params row : Shape}, CatalogQuery db params row → String →
+    Record params → m (List (Record row))
 
 /-- Execute the finite profile using the canonical branch order as a reference
 schedule. An adapter exception exits the process without taking a rejection edge.
 The reference interpreter rejects durable instructions before executing them. -/
 def Workflow.run [Monad m] [MonadExceptOf String m] (w : Workflow input result) (partition : String)
-    (request : Record input) (step : Step → m Bool) : m (Terminal result) := do
+    (request : Record input) (step : Step → m Bool)
+    (read : Reader m := fun _ _ _ => throwThe String "missing workflow query reader") :
+    m (Terminal result) := do
   ofExcept (w.preflight request)
-  go w.body
+  let some result ← go request {} w.body | throwThe String "advance outside row scope"
+  return result
 where
-  perform : Task input → m Bool
-    | .someRows q args => step (.someRows q partition (args.eval request ()))
-    | .read q k none => step (.existsRow q ⟨partition, k.read request⟩)
+  perform {i : Shape} (x : Record i) : Task i → m Bool
+    | .someRows q args => do return !(← read q partition (args.eval x ())).isEmpty
+    | .read q k none => step (.existsRow q ⟨partition, k.read x⟩)
     | .read _ _ (some _) => throwThe String "read policy requires an adapter"
-    | .invoke op k expr => step (.call op ⟨partition, k.read request⟩ (expr.eval request ()))
-  go : Body input result → m (Terminal result)
-    | .done value => pure ⟨value, false⟩
-    | .fail value => pure ⟨value, true⟩
-    | .perform task yes no => do if ← perform task then go yes else go no
-    | .choice test yes no => if test.eval request () then go yes else go no
-    | .matchText key pattern yes no => if key.read request == pattern then go yes else go no
+    | .invoke op k expr => step (.call op ⟨partition, k.read x⟩ (expr.eval x ()))
+  -- Only the heterogeneous store erases row types. The linker verifies every
+  -- consumer refers to the exact producer. Reusing a name never re-runs SQL.
+  go {i : Shape} (x : Record i) (bags : Std.TreeMap String (List Json)) :
+      Body i result → m (Option (Terminal result))
+    | .advance => pure none
+    | .done value => pure (some ⟨value, false⟩)
+    | .fail value => pure (some ⟨value, true⟩)
+    | .fetch (row := row) name q args next => do
+      let rows ← read q partition (args.eval x ())
+      go x (bags.insert name (rows.map (encode row))) next
+    | .visit (row := row) name _ empty multiple action next => do
+      let some data := bags[name]? | throwThe String "unbound query result"
+      if data.isEmpty then return some ⟨empty, false⟩
+      if let some many := multiple then
+        if data.length != 1 then return some ⟨many, false⟩
+      let rows ← ofExcept (data.mapM (decode row))
+      for value in rows do
+        ofExcept (checkBody (value, x) action)
+      for value in rows do
+        if let some outcome ← go (value, x) bags action then return some outcome
+      go x bags next
+    | .perform task yes no => do if ← perform x task then go x bags yes else go x bags no
+    | .choice test yes no => if test.eval x () then go x bags yes else go x bags no
+    | .matchText key pattern yes no => if key.read x == pattern then go x bags yes else go x bags no
     | .effect _ => throwThe String "workflow requires a process adapter"
     | .parallel branches _ join yes no => do
       let mut count := 0
       for b in branches.mergeSort (fun a b => a.id ≤ b.id) do
-        if (← b.tasks.allM perform) then count := count + 1
-      if count >= join.mode.threshold branches.length then go yes else go no
+        if (← b.tasks.allM (perform x)) then count := count + 1
+      if count >= join.mode.threshold branches.length then go x bags yes else go x bags no
 
 /-- Keep each workflow's own indices when collecting heterogeneous definitions. -/
 inductive Workflow.Packed where

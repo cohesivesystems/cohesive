@@ -82,11 +82,23 @@ def lowerWorkflowInput (input : Shape) : Except String Json := do
   unless catalog.isEmpty do throw "workflow enum input requires catalog support"
   return toJson layout
 
+/-- The reserved row prefix cannot collide with a legal request field.
+Only direct scalar columns are exposed. Nested collections need their own binding. -/
+def workflowField (p : Path i k) : Option String :=
+  match p with
+  | .down parent child => do
+    guard (k matches .scalar _)
+    guard (parent.directName == some "$row")
+    return "$row." ++ (← child.directName)
+  | _ => p.directName
+
 /-- Check a pure workflow choice using the existing expression encoding.
 The request is the left binding. Arithmetic requires separate safety evidence. -/
 def lowerWorkflowPredicate (p : Expr input .nil flag) : Except String Json := do
   if (Arithmetic.expression p).isSome then throw "workflow arithmetic requires overflow evidence"
-  let (expr, catalog) ← (lowerExpr p).run {}
+  let (expr, catalog) ← (expression (fun path => do
+    let some name := workflowField path | throw "unsupported workflow path"
+    return .str name) p).run {}
   unless catalog.isEmpty do throw "workflow enum predicate requires catalog support"
   return expr
 

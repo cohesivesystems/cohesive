@@ -94,8 +94,27 @@ protocol and process call resolves to the same operation slot.
 | --- | --- |
 | [ServiceQueryBinding and ServiceRuntime](../src/Cohesive.Api.Execution/Services/ServiceQueryBinding.cs) | C# checks the canonical definition reference, authorizes the operation, injects scope and rejects overrides. Lean compares the entire lowered definition before emitting the target. Rust validates the application, derives the query fingerprint from its exact embedded bytes and injects the application partition separately. Per-user authorization is still open. |
 | [ASP.NET query binding](../src/adapters/Cohesive.Adapters.AspNet/Relations/RelationQueryEvaluationApiOperationBinding.cs) | The transport binds the request and propagates cancellation. Rust uses typed JSON arguments and the shared reader deadline. Dropping the read future discards its checkout. Explicit propagation of client disconnects through a process remains unqualified. |
-| [ProcessQuery](../src/Cohesive.Processes/Authoring/ProcessQuery.cs) | The C# contract carries an exact query dependency, consistency and row and byte budgets. Rust takes consistency from the approved deployment and uses host-wide per-invocation limits. The workflow observes nonemptiness only after validating the complete bag. |
+| [ProcessQuery](../src/Cohesive.Processes/Authoring/ProcessQuery.cs) | The C# contract carries an exact query dependency, consistency and row and byte budgets. Rust takes consistency from the approved deployment and uses host-wide per-invocation limits. Both existence tests and typed bindings await the complete validated bag. |
 | [Async process interpreter](../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.Async.cs) | C# retains results by occurrence and checks request equality before reuse. The local Rust profile awaits each occurrence once and rejects recovery profiles requiring a scheduler. Durable execution would need to record the exact observation for replay. |
+
+### Result binding in workflows
+
+- [Service dependencies](../src/Cohesive.Api.Execution/Services/ServiceDependencies.cs)
+  select the exact reader and consistency policy. The [C# dependency tests](../src/Cohesive.Tests/GeneratedProcessDependencyTests.cs)
+  exercise a typed array result and composition with later operations. In
+  Lean the query determines the row type. Both linkers check that the
+  consumer names a preceding binding of the exact declared query.
+- [ProcessReferenceInterpreter](../src/Cohesive.Processes/Execution/ProcessReferenceInterpreter.cs)
+  checks the output contract before advancing a continuation. The
+  [Rust interpreter](src/plan/application/process.rs) uses the existing
+  result decoder before retaining direct scalar fields. A failure aborts
+  the workflow. Empty and multiple results have explicit control flow.
+  The [Lean oracle](../lean/Tests/OrderQueries.lean) checks the number of
+  reads and the commands derived from those rows.
+- The local profile supports sequential traversal with one active row.
+  Repeated passes reuse that invocation's result. Each transition commits
+  independently. Arbitrary nested result projections, durable observations
+  and replay remain open.
 
 ## Remaining differences
 
