@@ -1,3 +1,7 @@
+using Cohesive.Api.Services;
+using Cohesive.Execution;
+using Cohesive.Processes.Authoring;
+using Cohesive.Processes.Execution;
 using System.Collections.Immutable;
 using Cohesive.Model;
 using Cohesive.Model.Serialization;
@@ -55,9 +59,11 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
         ArgumentNullException.ThrowIfNull(plans);
         var selected = plans.ToArray();
         Admit(selected.SelectMany(plan => plan.RepositoryRequirements),
-            selected.SelectMany(plan => plan.QueryDependencies.Queries).ToImmutableArray());
+            selected.SelectMany(plan => plan.QueryDependencies.Queries).ToImmutableArray(),
+            selected.SelectMany(plan => plan.Implementations).Where(item => !item.AtomicRepositories.IsDefault));
     }
-    void Admit(IEnumerable<ValueContract> required, ImmutableArray<ServiceQuerySelection> selections)
+    void Admit(IEnumerable<ValueContract> required, ImmutableArray<ServiceQuerySelection> selections,
+        IEnumerable<ServiceEndpointImplementation>? atomic = null)
     {
         if (!prepared.IsDefault) throw new InvalidOperationException("Storage admission is already complete.");
         List<DocumentValidationDiagnostic> diagnostics = [];
@@ -84,6 +90,16 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
             Error("ambiguousResource", $"Native binding '{binding.GetType().FullName}' is reused by competing models: {Names(owners)}. Share one composition.");
         foreach (var contract in required.Distinct().Where(contract => !repositoryOwners.ContainsKey(contract)))
             Error("repositoryMissing", $"No storage model supplies observation '{contract}'. Candidates: {Names(Enumerable.Range(0, sources.Length))}.");
+
+        foreach (var item in atomic ?? [])
+        {
+            var owners = item.AtomicRepositories.Where(repositoryOwners.ContainsKey)
+                .SelectMany(contract => repositoryOwners[contract]).Distinct().ToArray();
+            if (owners.Length > 1)
+                Error("atomicPlacement", $"Command '{item.Endpoint.Id}' spans stores: {Names(owners)}. One transaction requires one owner.");
+            else if (item.AtomicRepositories.IsEmpty)
+                Error("atomicPlacement", $"Command '{item.Endpoint.Id}' has no repository from which to select its transaction owner.");
+        }
 
         // Resource identity, not binding object identity, owns the history policy.
         var histories = sources.SelectMany((source, index) => source.Storage.Bindings
@@ -188,8 +204,28 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
     static ServiceBindingValidationException Failure(string code, string message) =>
         new(new([new(code, DiagnosticSeverity.Error, message, "/services/storage")]));
 
-    sealed class Persistence(ServiceStorageComposition owner, IServicePersistence[] sources) : IServicePersistence
+    sealed class Persistence(ServiceStorageComposition owner, IServicePersistence[] sources) : IAtomicServicePersistence
     {
+        public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
+            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization)
+        {
+            // Direct callers can supply a different model after offline admission. Verify the entire
+            // dependency set before allowing one native provider to own its transaction.
+            var required = new ServiceDependencies().Process(model).RepositoryRequirements(model.Definition.Definition);
+            int? selected = null;
+            foreach (var contract in required)
+            {
+                if (!owner.repositories.TryGetValue(contract, out var index))
+                    throw Failure("services.storage.repositoryMissing", $"No admitted storage supplies observation '{contract}'.");
+                if (selected.HasValue && selected != index)
+                    throw Failure("services.storage.atomicPlacement", $"Command '{operation.Id}' spans stores.");
+                selected = index;
+            }
+            if (selected is not int target || sources[target] is not IAtomicServicePersistence atomic)
+                throw Failure("services.binding.atomicityUnsupported", $"Command '{operation.Id}' requires one transactional provider.");
+            return atomic.BindAtomic(model, scope, operation, authorization);
+        }
+
         public IEntityRepository Repository(ValueContract observation) => owner.repositories.TryGetValue(observation, out var index)
             ? sources[index].Repository(observation)
             : throw Failure("services.storage.repositoryMissing", $"No admitted storage supplies observation '{observation}'.");

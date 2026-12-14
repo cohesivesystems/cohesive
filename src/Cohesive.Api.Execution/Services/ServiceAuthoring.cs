@@ -173,6 +173,9 @@ public sealed class ServiceBuilder
     /// <summary>Begins one operation; backing behavior and execution policy must be selected before building.</summary>
     public ServiceOperationBuilder Operation(string operationId) => new(this, operationId, null, requirements);
 
+    internal ServiceBuilder ReadSubject(string name, ExecutionDefinitionReference read, ApiAuthorizationRequirement grant) =>
+        Add(new ServiceEntityReadOperation(name, read, requirements.Contains(grant) ? requirements : requirements.Add(grant)));
+
     internal ServiceBuilder Add(ServiceOperation operation) =>
         new(id, revision, provenance, requirements, operations.Add(operation), Dependencies);
 

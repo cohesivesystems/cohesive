@@ -518,6 +518,45 @@ capability-name collisions. Supplying `authorizationPolicyResolver` explicitly r
 Identity acquisition and authentication remain host responsibilities. Custom transport contracts retain the
 explicit `bind`/`project` overloads. No additional encoding or compilation is introduced per request.
 
+### One service for commands and a status read
+
+Use a subject group when several commands select the same route parameter and share a terminal outcome
+contract. Name the service once. Each POST starts its own bounded transaction. The GET uses a point
+read outside the command transactions.
+
+```csharp
+var orders = Service.Define(new("shop/orders"), new("1"), provenance)
+    .Subjects<Admission>(new("orders.write"), TimeSpan.FromSeconds(5),
+        r => r.Accepted(Admission.Accepted).Conflict(Admission.Conflict).NotFound(Admission.Missing))
+    .Post("confirm", "/orders/{id}/confirm", new ConfirmOrder(domain))
+    .Post("release", "/orders/{id}/release", new ReleaseOrder(domain))
+    .Get("status", "/orders/{id}", domain.Orders, new("orders.read"), OrderView.From)
+    .Build();
+Bindings.BindAtomic(new("shop", "local"), access, orders);
+```
+
+The service document carries the exact Process and entity point-read references. The view projection is
+host code. Service-wide requirements apply to all operations. The command grant applies only to POST.
+The GET checks its own grant and the configured tenant and partition before loading a row, then authorizes
+the resource before calling the projection. A missing row returns 404. A denied read returns 403 under the
+fixed-identity host. The host retains control of authentication challenges.
+
+For a single PostgreSQL placement, register the mappings in a `StorageModel` constructor.
+
+```csharp
+Mappings = Storage.Postgres(new("orders"), b =>
+{
+    b.Entity(domain.Orders, mappings.Orders);
+    b.Entity(domain.Stock, mappings.Stock);
+}, "shop");
+```
+
+Expose that model and the API binding as required properties of the same `ApplicationModel`, register the
+`NpgsqlDataSource` keyed by `"orders"`, call `services.AddCohesiveServices(model)`, then
+`await app.MapServicesAsync()`. Each atomic command must have a single transaction owner covering its
+repository dependencies. Other operations can select different stores. A worker can reuse the frozen
+mappings with the same data source. Providers still enforce their own isolation and attachment limits.
+
 ### Register atomic subject commands
 
 Group bodyless `PostSubject` commands with the same outcome enum, authority scope and authorization evaluator.
