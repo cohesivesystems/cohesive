@@ -35,3 +35,25 @@ elab "location%" : term => do
   return mkStrLit s!"{file.fileName.get!}:{pos.line}:{pos.column + 1}"
 
 end Cohesive.Portable
+
+namespace Cohesive.TransitionSyntax
+open Lean Cohesive.Portable
+open scoped Cohesive.ExpressionSyntax
+
+/-- Declare an operation with a closed result, optional command schema and
+optional event shape. The declaration supplies the diagnostic location.
+Guard and body syntax share the ordinary transition elaborator. -/
+scoped syntax "transition" term:max str num "{"
+  (&"command" term:max)? (&"emits" term:max)? &"returns" term:max
+  ("require" cohesiveExpr "else" cohesiveExpr ";"?)* transitionBody "}" : term
+macro_rules
+  | `(transition $root:term $id:str $rev:num {
+        $[command $cmd:term]? $[emits $event:term]? returns $result:term
+        $[require $ps:cohesiveExpr else $rs:cohesiveExpr $[;]?]* $body:transitionBody }) => do
+    let command := cmd.getD (← `(Shape.nil))
+    let event := event.getD (← `(Shape.nil))
+    `(({ id := $id, revision := $rev, source := location%,
+         command := $command, event := $event, outcome := $result,
+         action := transition { $[require $ps else $rs;]* $body } } : Operation $root))
+
+end Cohesive.TransitionSyntax

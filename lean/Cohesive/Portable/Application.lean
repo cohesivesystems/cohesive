@@ -115,11 +115,9 @@ abbrev Binding.Collection : (b : Binding s) → Option b.Get → Type
   | .declared _ _, some get => Portable.Collection get
   | _, _ => Empty
 
-/-- One portable operation over state schema `s` and command schema `c`.
-The current exporter accepts a flat record event with an enum outcome, or text for both.
-A typed declaration can still use features outside the Rust subset. Run `cohesive verify`
-to check lowering, solver obligations and plan admission. -/
-structure SingleOperation (s c : Schema) (event outcome : Contract := text) where
+/-- A transition with the state, seeds and guarantees required for verification.
+Both linked commands and standalone applications use this same model. -/
+structure TransitionModel (s c : Schema) (event outcome : Contract) where
   /-- Select the root schema and how the host locates one mutable row. -/
   entity : Binding s
   /-- Logical name of the transition, independent of the POST route. -/
@@ -130,21 +128,26 @@ structure SingleOperation (s c : Schema) (event outcome : Contract := text) wher
   action : Transition s.shape c.shape event outcome
   /-- State predicate required of seeds and candidates. The empty right binding excludes commands. -/
   invariant : Expr s.shape .nil flag
-  /-- Bind the command to an HTTP route and map its outcomes to response statuses. -/
-  post : Post outcome
   /-- Minimum isolation and recovery guarantees required from the selected adapter. -/
   repository : Repository
   /-- Initial rows for a fresh host. Publishing a compatible revision retains the current rows. -/
   seeds : List entity.Seed
   /-- Defaults and command rules applied before the transition. Schema refinements also apply. -/
   input : InputContract c := {}
+
+/-- Standalone HTTP profile. Linked applications place protocol bindings
+on endpoints instead. -/
+structure SingleOperation (s c : Schema) (event outcome : Contract := text)
+    extends TransitionModel s c event outcome where
+  /-- Bind the command to an HTTP route and map outcomes to response statuses. -/
+  post : Post outcome
   /-- Optional projection over the same root. A read reserves no stock and locks no future write. -/
   get : Option entity.Get := none
   /-- Opt in to server-generated IDs and projected command responses in the read scope. -/
   collection : Option (entity.Collection get) := none
 
 /-- Both schema refinements and the application invariant must hold. -/
-def SingleOperation.safe (app : SingleOperation s c e o) (x : Record s.shape) : Bool :=
+def TransitionModel.safe (app : TransitionModel s c e o) (x : Record s.shape) : Bool :=
   app.invariant.eval x () && (({} : InputContract s).violations x).isEmpty
 
 /-- Search the finite tree of commands from a seed. Return the shortest prefix on
@@ -164,7 +167,7 @@ def SingleOperation.counterexample (app : SingleOperation s c e o) (commands : L
 /-- Produce a differential test case for a typed snapshot and normalized command.
 This runs the transition directly. The caller supplies valid inputs. Rejection retains
 the original row and produces no events. Reference keys describe the resulting row. -/
-def fixture (app : SingleOperation s c e o) (x : Record s.shape) (y : Record c.shape) : Json :=
+def TransitionModel.fixture (app : TransitionModel s c e o) (x : Record s.shape) (y : Record c.shape) : Json :=
   let result := match app.action.decide x y with
     | .error r => (false, x, [], r)
     | .ok a => (true, a.after, a.emissions, a.outcome)
@@ -182,6 +185,9 @@ def fixture (app : SingleOperation s c e o) (x : Record s.shape) (y : Record c.s
         ("partition", .str key.partition), ("id", .str key.id)])
     decision.setObjVal! "references" (Json.mkObj links)
 
+/-- Produce the standalone fixture using the underlying transition and state. -/
+def fixture (app : SingleOperation s c e o) := app.toTransitionModel.fixture
+
 /-- A named transition with its own command, emissions and result. The root
 fixes the state layout. The operation can remain private to workflows. -/
 structure Operation (root : Entity s) where
@@ -191,16 +197,14 @@ structure Operation (root : Entity s) where
   revision : Nat
   /-- Location of the authoring declaration for diagnostics. -/
   source : String
-  /-- Input schema, including field refinements. -/
-  command : Schema
-  /-- Contract shared by every emission of this operation. -/
-  event : Contract := text
-  /-- Type of both guard failures and successful outcomes. -/
-  outcome : Contract := text
-  /-- Pure decision on one snapshot. -/
-  action : Transition s.shape command.shape event outcome
-  /-- Status policy for adapters that report numeric statuses. -/
-  responses : Responses outcome
+  /-- Input schema, empty for a command that takes only an entity key. -/
+  command : Schema := Shape.nil
+  /-- Record shape shared by all emissions. Empty by default. -/
+  event : Shape := .nil
+  /-- Closed domain vocabulary shared by guard failures and successful returns. -/
+  outcome : EnumSchema
+  /-- Pure decision on one snapshot. Neither guards nor results depend on HTTP. -/
+  action : Transition s.shape command.shape (object event) (enumeration outcome)
   /-- Defaults and predicates evaluated before the first guard. -/
   input : InputContract command := {}
 
@@ -299,20 +303,29 @@ inductive Handler where
 instance : CoeOut (IR.PointRead root) Handler := ⟨.query⟩
 instance : Coe Mutation Handler := ⟨.mutation⟩
 
+/-- Only HTTP command routes map cases. Queries, creates and workflows use
+the adapter's fixed response conventions. -/
+abbrev Handler.Responses : Handler → Type
+  | .mutation (.command op) => ClosedResponses op.outcome
+  | _ => Unit
+
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
   /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/
-  | http (name path : String) (handler : Handler)
+  | http (name path : String) (handler : Handler) (responses : handler.Responses)
   /-- Standard input/output method name and the definition to execute. -/
   | jsonLines (method : String) (handler : Handler)
 
 /-- Bind a named HTTP GET. Only a point read can supply the result. -/
 def Endpoint.get (name path : String) (q : IR.PointRead root) : Endpoint :=
-  .http name path (.query q)
+  .http name path (.query q) ()
 
-/-- Bind a named HTTP POST. The mutation determines the request contract. -/
-def Endpoint.post (name path : String) (action : Mutation) : Endpoint :=
-  .http name path (.mutation action)
+/-- Bind a named HTTP POST. A command requires an exhaustive response table
+for its exact enum. Creates and workflows take no extra argument. -/
+def Endpoint.post (name path : String) (action : Mutation)
+    (responses : (Handler.mutation action).Responses := by
+      first | exact () | fail "a command POST requires respond { case => status, ... }") : Endpoint :=
+  .http name path (.mutation action) responses
 
 /-- One revision of a linked application. Entity state is scoped to this
 application. Only explicitly bound operations are externally reachable. -/

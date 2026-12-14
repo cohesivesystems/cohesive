@@ -92,7 +92,7 @@ def check_artifact(directory, original):
         ({"verification": "pending"}, "verification"),
         ({"future": 0}, "unknown field"),
         ({"body": {"async": "x"}}, "unknown variant"),
-        ({"body": {"ret": "unmapped"}}, "missing HTTP mapping"),
+        ({"body": {"ret": "unmapped"}}, "undeclared outcome"),
         ({"guards": [[{"entity": "Absent"}, "blocked"]]}, "unknown field"),
         ({"guards": [[{"lit": 1}, "blocked"]]}, "expected Flag"),
         ({"invariant": {"command": "ExpectedBlockers"}}, "unknown field"),
@@ -263,7 +263,7 @@ def check_entities(directory):
         ({"responses": model["responses"] + [["extra", 200]]}, "one HTTP response per"),
         ({"responses": [["marked", 200], ["marked", 409]]}, "one HTTP response per"),
         ({"responses": [["marked", 204], ["alreadyMarked", 409]]}, "invalid or duplicate response"),
-        ({"body": {"ret": "Marked"}}, "missing HTTP mapping"),
+        ({"body": {"ret": "Marked"}}, "undeclared outcome"),
         (emit({"lit": "legacy"}), "emission does not match"),
         (emit(event[:-1]), "event field count"),
         (emit(event[::-1]), "expected field"),
@@ -375,12 +375,31 @@ def check_application(directory):
     # Mutate only compiler fixtures, with a new digest to reach link checks.
     invalid = directory / "invalid.cohesive"
     endpoints, entities = model["endpoints"], model["entities"]
-    _, _, target = endpoints[2]["http"]
+    name, path, target, statuses = endpoints[2]["http"]
+    assert statuses == [["submitted", 200], ["notDraft", 409]]
+    assert all("responses" not in op and "post" not in op
+               for group in entities for op in group["transitions"])
+    submit = entities[0]["transitions"][0]
+    assert submit["outputs"]["outcome"] == "orders/submission"
+    assert submit["source"].startswith("Store.lean:")
+    assert submit["guards"][0][1] == "notDraft"
+    for table, message in [
+        ([], "one HTTP response per"),
+        (statuses[::-1], "one HTTP response per"),
+        ([["Submitted", 200], ["notDraft", 409]], "one HTTP response per"),
+        ([["submitted", 204], ["notDraft", 409]], "invalid or duplicate response"),
+    ]:
+        write_model(invalid, model | {"endpoints": [{"http": [name, path, target, table]}]})
+        run(RUNTIME, "run", invalid, error=message)
     for edit, message in [
+        ({"entities": [entities[0] | {"transitions": [submit | {"responses": statuses}]}, entities[1]]},
+         "operation override"),
+        ({"endpoints": [{"http": ["read", "/orders/{id}", endpoints[1]["http"][2], statuses]}]},
+         "only commands accept"),
         ({"entities": entities * 2}, "duplicate entity"),
         ({"entities": entities[:1]}, "unresolved target"),
         ({"endpoints": endpoints + [endpoints[-1]]}, "duplicate JSON Lines"),
-        ({"endpoints": endpoints + [{"http": ["other", "/orders/one/submit", model["workflows"][0][0]]}]},
+        ({"endpoints": endpoints + [{"http": ["other", "/orders/one/submit", model["workflows"][0][0], []]}]},
          "ambiguous route"),
         ({"endpoints": [{"jsonLines": ["old", target | {"revision": 999}]}]}, "unresolved target"),
         ({"workflows": [[{"id": "bad", "revision": 1}, {"exists": [target, "id", {"done":"a"}, {"done":"b"}]}]]},
@@ -393,11 +412,36 @@ def check_application(directory):
 
     temp = directory / "Store.lean"
     source = inline_shared(entry)
+    # Both HTTP routes and the line adapter share the exact command. A guard
+    # rejection reports the same case under independent transport policies.
+    alternate = directory / "routes.cohesive"
+    temp.write_text(source.replace('endpoints := [', '''endpoints := [
+    .post "send" "/send/{id}" submit (respond { submitted => 202, notDraft => 422 }),
+    .jsonLines "send" submit,'''))
+    run(CLI, "build", "--browser", temp, alternate)
+    revision = json.loads(alternate.read_bytes())["sha256"]
+    applied = {"applied": True, "outcome": "Submitted"}
+    rejected = {"applied": False, "outcome": "OrderNotDraft"}
+    with serve(directory, RUNTIME, "run", alternate) as (_, _, port):
+        assert call("/orders", "POST")[0] == 201
+        assert call("/send/1", "POST") == (202, applied, revision)
+        assert call("/orders/1/submit", "POST") == (409, rejected, revision)
+        assert call("/orders", "POST")[0] == 201
+        assert call("/orders/2/submit", "POST") == (200, applied, revision)
+        assert call("/send/2", "POST") == (422, rejected, revision)
+    requests = '{"method":"create"}\n' + '{"method":"send","id":"1"}\n' * 2
+    result = subprocess.run([RUNTIME, "stdio", alternate], input=requests, capture_output=True,
+                            text=True, timeout=10, check=True)
+    direct = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [r["status"] for r in direct] == [201, 200, 200]
+    assert [r["body"] for r in direct[1:]] == [applied, rejected]
+
     # Change each definition once. Every use must be pinned by lowering,
     # including nested steps and both protocol projections.
-    updated = source
-    for name in ("store/fulfill", "inventory/reserve"):
-        updated = updated.replace(f'id := "{name}"\n  revision := 1', f'id := "{name}"\n  revision := 9')
+    updated = source.replace('id := "store/fulfill"\n  revision := 1',
+                             'id := "store/fulfill"\n  revision := 9')
+    updated = updated.replace('transition InventoryItem "inventory/reserve" 1',
+                              'transition InventoryItem "inventory/reserve" 9')
     updated = updated.replace('query Order "orders/summary" 1', 'query Order "orders/summary" 9')
     temp.write_text(updated)
     run(CLI, "build", temp, artifact)
@@ -435,7 +479,7 @@ def check_application(directory):
         start = len(log.read_text())
         temp.write_text(source.replace('invariant := .lit true',
                         'invariant := transitionExpr% entity.status == .draft')
-                       .replace('set status := .submitted;', 'set status := .draft;'))
+                       .replace('set status := .submitted', 'set status := .draft'))
         wait_for(proc, log, "retained entity", start)
         assert call("/stock/sku1") == (200, {"sku":"sku1","available":3}, revision)
     print("Lean workflow, HTTP, JSON Lines, cross-root compensation and publication passed")

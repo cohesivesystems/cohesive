@@ -154,7 +154,7 @@ impl Plan {
             ),
             None => (
                 "string".to_owned(),
-                self.responses
+                self.outcomes
                     .keys()
                     .map(|s| quote(s))
                     .collect::<Vec<_>>()
@@ -190,7 +190,7 @@ impl Plan {
                 let mut codes = self
                     .guards
                     .iter()
-                    .map(|(_, id)| quote(&self.responses[id].wire))
+                    .map(|(_, id)| quote(&self.outcomes[id].wire))
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .collect::<Vec<_>>()
@@ -336,7 +336,7 @@ impl super::application::Application {
                         body = "input";
                     }
                     let tokens = p
-                        .responses
+                        .outcomes
                         .values()
                         .map(|r| quote(&r.wire))
                         .collect::<Vec<_>>()

@@ -35,6 +35,22 @@ the existing interpreter and checks layout agreement with the first one.
 | Transition | POST path with `{id}`, JSON command | method, `id` and `body` | `applied` and `outcome` |
 | Workflow | POST literal path, JSON keys | method and `body` containing keys | Terminal `outcome` |
 
+Linked transitions declare their outcome enum independently of HTTP.
+During plan admission the interpreter resolves each case ID to a wire
+token and an index local to the plan. Every HTTP command route supplies
+its own table of case IDs and status codes in enum order. The planner
+checks completeness and rejects statuses that cannot carry a JSON body.
+Two routes can therefore report different statuses for one decision.
+Workflow branches depend on whether the command applied. A completed
+JSON Lines command returns status 200 for either domain decision. Inspect
+`body.applied` and `body.outcome` to distinguish them. Missing rows and
+invalid input still return adapter errors.
+
+Rebuild previously linked artifacts. The `http` tuple now has a fourth
+element containing the response table, empty for non-command routes.
+A transition with an embedded `responses` field fails admission.
+Standalone artifacts retain their existing route and table encoding.
+
 HTTP callers may pin `x-cohesive-revision`. JSON Lines callers may pin
 `revision` and receive a `status`, `body` and `revision` per line. A stale
 pin returns 412 before execution. Requests use the application's fixed

@@ -195,7 +195,7 @@ async fn request(
     // Serialize while the decision still owns its candidate, then move that row
     // into storage before releasing the write lock. Network delivery happens later.
     // A lost HTTP response does not imply rollback. Never await I/O here.
-    let status = StatusCode::from_u16(decision.status()).unwrap();
+    let status = StatusCode::from_u16(plan.statuses[decision.outcome_index()]).unwrap();
     let response = match projection {
         Some(read) if decision.applied => {
             reply(status, read.project(&decision.after), &plan.revision)

@@ -18,3 +18,9 @@ def orderSummary := query Order "orders/summary" 1 {
     status := entity.status
   }
 }
+
+/-- The same outcome vocabulary is used by direct and workflow submissions. -/
+def SubmissionResult := enum "orders/submission" 1 {
+  submitted => "Submitted",
+  notDraft => "OrderNotDraft"
+}

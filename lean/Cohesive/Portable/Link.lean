@@ -46,9 +46,9 @@ private def resolve (symbols : Symbols) (sym : Symbol) : Except String Target :=
     throw s!"conflicting definition for '{ref.id}@{ref.revision}'"
   return declared.target
 
-private def standalone {root : Entity s} (op : Operation root) (refs : List (Reference root))
+private def transitionModel {root : Entity s} (op : Operation root) (refs : List (Reference root))
     (inv : Expr s.shape .nil flag) (seeds : List (Record s.shape)) (repo : Repository) :
-    SingleOperation s op.command op.event op.outcome where
+    TransitionModel s op.command (object op.event) (enumeration op.outcome) where
   entity := .declared root refs
   operation := op.id
   source := op.source
@@ -57,12 +57,11 @@ private def standalone {root : Entity s} (op : Operation root) (refs : List (Ref
   invariant := inv
   seeds := seeds
   repository := repo
-  post := ⟨"", op.responses⟩
 
 private def commandSymbol (op : Operation root) : Except String Symbol := do
   -- Compare only the operation. Its module supplies invariant, seeds and
   -- repository once, and verification runs once per registered transition.
-  let model ← lower (standalone op [] (.lit true) [] .atomicEntity)
+  let model ← (transitionModel op [] (.lit true) [] .atomicEntity).lower
   return ⟨⟨op.id, op.revision⟩, .command (model.setObjVal! "source" .null)⟩
 
 private def querySymbol (q : IR.PointRead root) : Except String Symbol := do
@@ -125,6 +124,14 @@ private def overlaps (p q : String) : Bool :=
   a.length == b.length && (a.zip b).all fun (x, y) =>
     x == y || (x == "{id}" && Get.validPartition y) || (y == "{id}" && Get.validPartition x)
 
+private def statuses : (h : Handler) → h.Responses → Except String Json
+  | .mutation (.command op), table => do
+    for (c, status) in table.entries do
+      if status < 200 || status >= 600 || [204, 205, 304].contains status then
+        throw s!"{op.id}: invalid HTTP status {status} for '{c.id}'"
+    return table.lower
+  | .query _, _ | .mutation (.create _), _ | .mutation (.workflow _), _ => pure (.arr #[])
+
 private def bindings (table : Symbols) (entries : List Endpoint) : Except String (Array Json) := do
   let mut routes : List (String × String × Bool) := []
   let mut methods : List String := []
@@ -137,7 +144,7 @@ private def bindings (table : Symbols) (entries : List Endpoint) : Except String
       methods := method :: methods
       let target ← handlerTarget table handler
       result := result.push (Json.mkObj [("jsonLines", toJson (method, target))])
-    | .http name path handler =>
+    | .http name path handler responses =>
       let (read, keyed) := match handler with
         | .query _ => (true, true)
         | .mutation (.command _) => (false, true)
@@ -149,7 +156,8 @@ private def bindings (table : Symbols) (entries : List Endpoint) : Except String
         throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
       routes := (name, path, read) :: routes
       let target ← handlerTarget table handler
-      result := result.push (Json.mkObj [("http", Json.arr #[.str name, .str path, toJson target])])
+      let codes ← statuses handler responses
+      result := result.push (Json.mkObj [("http", Json.arr #[.str name, .str path, toJson target, codes])])
   return result
 
 private def symbols (app : Application) : Except String (Symbols × Array Json) := do
@@ -175,12 +183,12 @@ private def moduleJson (app : Application) (group : EntityModule) : IO Json := d
   let mut transitions := #[]
   let mut state := Json.null
   for op in group.transitions do
-    -- Reuse the standalone proof obligations. A route is assigned only at linking.
-    let model ← verifiedModel (standalone op group.references group.invariant group.seeds app.repository)
+    -- Verify every command, including those with no public binding.
+    let model ← (transitionModel op group.references group.invariant group.seeds app.repository).verifiedModel
     let shared := ["entity", "domain", "seeds", "invariant", "repository"]
     state := Json.mkObj (shared.map fun k => (k, model.getObjValD k))
     let fields ← IO.ofExcept model.getObj?
-    let body := (shared ++ ["post"]).foldl (fun m k => m.erase k) fields
+    let body := shared.foldl (fun m k => m.erase k) fields
     transitions := transitions.push ((Json.obj body).setObjVal! "revision" (toJson op.revision))
   if transitions.isEmpty then throw (IO.userError s!"{group.root.id}: expected at least one transition")
   let queries ← IO.ofExcept (group.queries.mapM IR.PointRead.lower)

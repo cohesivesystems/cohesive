@@ -24,7 +24,7 @@ mod validation;
 use expressions::{Bindings, Expr};
 use model::{Catalog, EnumSchema, Kind, Shape, Value, catalog, expect};
 pub(crate) use model::{Object, Row};
-use transitions::{Body, Outputs, Response, check_outcome};
+use transitions::{Body, Outcome, Outputs, check_outcome};
 
 type Check<T> = Result<T, String>;
 
@@ -52,7 +52,7 @@ struct Model {
     #[serde(rename = "pointRead")]
     read: Option<reads::Get>,
     collection: Option<collection::Spec>,
-    responses: Vec<(String, u16)>,
+    responses: Option<Vec<(String, u16)>>,
     seeds: Vec<(String, Object)>,
 }
 
@@ -87,7 +87,9 @@ pub struct Plan {
     pub(crate) read: Option<reads::Prepared>,
     pub(crate) collection: Option<collection::Prepared>,
     outputs: Option<Outputs>,
-    responses: BTreeMap<String, Response>,
+    outcomes: BTreeMap<String, Outcome>,
+    // Standalone only. Linked applications store the table on each HTTP route.
+    pub(crate) statuses: Vec<u16>,
     invariant: Expr<usize>,
     guards: Vec<(Expr<usize>, String)>,
     body: Body<usize>,
@@ -231,7 +233,13 @@ impl Model {
         if self.version < 7 && (self.version == 6) != self.outputs.is_some() {
             return Err("typed outputs require v6+ and are mandatory for v6".into());
         }
-        let responses = transitions::responses(self.outputs.as_ref(), self.responses, &enums)?;
+        let outcomes =
+            transitions::outcomes(self.outputs.as_ref(), self.responses.as_deref(), &enums)?;
+        let statuses = match (&self.post, self.responses) {
+            (Some(_), Some(entries)) => transitions::statuses(&outcomes, entries)?,
+            (None, None) => Vec::new(),
+            _ => return Err("HTTP response table must accompany a POST binding".into()),
+        };
         let invariant = Bindings {
             arithmetic: false,
             state: &state,
@@ -248,7 +256,7 @@ impl Model {
         };
         let mut guards = Vec::with_capacity(self.guards.len());
         for (i, (p, r)) in self.guards.into_iter().enumerate() {
-            check_outcome(&r, &responses)?;
+            check_outcome(&r, &outcomes)?;
             guards.push((
                 bindings
                     .checked(p, Kind::Flag)
@@ -256,12 +264,7 @@ impl Model {
                 r,
             ));
         }
-        let body = bindings.body(
-            self.body,
-            &responses,
-            domain.as_ref(),
-            self.outputs.as_ref(),
-        )?;
+        let body = bindings.body(self.body, &outcomes, domain.as_ref(), self.outputs.as_ref())?;
         let mut seeds = BTreeMap::new();
         for (id, obj) in self.seeds {
             if obj.len() != state.0.len() {
@@ -300,7 +303,8 @@ impl Model {
             read,
             collection: None,
             outputs: self.outputs,
-            responses,
+            outcomes,
+            statuses,
             invariant,
             guards,
             body,

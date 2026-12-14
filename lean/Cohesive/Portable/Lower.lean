@@ -68,7 +68,7 @@ private def lowerExpr : Expr s c k → Lower Json
 private def outcome : {k : Contract} → Expr s c k → Lower String
   | .scalar .text, .lit v => pure v
   | .scalar (.enumeration _), .lit v => pure v.id
-  | _, _ => throw "HTTP response mapping requires literal outcomes"
+  | _, _ => throw "portable transitions require literal outcomes"
 
 private def eventFields : {k : Contract} → Expr s c k → Lower (List (String × Json))
   | .object .nil, .lit _ => pure []
@@ -86,13 +86,23 @@ private def lowerBody : Body s c e o → Lower Json
   | .branch p a b => do return node "branch" (.arr #[← lowerExpr p, ← lowerBody a, ← lowerBody b])
   | .ret v => do return node "ret" (.str (← outcome v))
 
-private def outputs : (e o : Contract) → Responses o → Lower (List (String × Json))
-  | .scalar .text, .scalar .text, table => pure [("responses", toJson table)]
-  | .object event, .scalar (.enumeration schema), table => do
+private def outputs : Contract → Contract → Lower (List (String × Json))
+  | .scalar .text, .scalar .text => pure []
+  | .object event, .scalar (.enumeration schema) => do
     let spec := Json.mkObj [("event", toJson (← fields false event)),
       ("outcome", .str (← register schema))]
-    return [("outputs", spec), ("responses", toJson (table.entries.map fun (c, n) => (c.id, n)))]
-  | _, _, _ => throw "expected a record event and closed outcome, or legacy text outputs"
+    return [("outputs", spec)]
+  | _, _ => throw "expected a record event and closed outcome, or legacy text outputs"
+
+/-- Encode stable case IDs in enum order. Wire spellings come from the enum. -/
+def ClosedResponses.lower (table : ClosedResponses schema) : Json :=
+  toJson (table.entries.map fun (c, n) => (c.id, n))
+
+private def responseTable : (o : Contract) → Responses o → Json
+  | .scalar .text, table => toJson table
+  | .scalar (.enumeration _), table => table.lower
+  | .scalar .integer, impossible | .scalar .flag, impossible
+  | .object _, impossible | .collection _, impossible => nomatch impossible
 
 private def lowerRule (rule : InputRule c) : Lower Json := do
   let (name, test) ← match rule.check with
@@ -137,7 +147,7 @@ private def closedOutcome : Contract → Bool
   | .scalar (.enumeration _) => true
   | _ => false
 
-private def needsValidation (app : SingleOperation s c e o) : Bool :=
+private def needsValidation (app : TransitionModel s c e o) : Bool :=
   (Arithmetic.safety app.action).isSome || closedOutcome o || app.entity.partitioned || !s.fields.isEmpty || !c.fields.isEmpty || hasLists c.shape || !app.input.rules.isEmpty || !app.input.defaults.isEmpty
 
 private def lowerSpec (r : Refinement) : Json :=
@@ -257,7 +267,7 @@ private def addCollection (model : Json) (app : SingleOperation s c e o) : (b : 
       ("target", .str root.id), ("targetRevision", toJson root.revision),
       ("initial", encode s.shape op.initial)])
 
-private def application (app : SingleOperation s c e o) : Lower Json := do
+private def application (app : TransitionModel s c e o) : Lower Json := do
   if (Arithmetic.expression app.invariant).isSome then throw "invariant: arithmetic requires a transition"
   if app.entity.partitioned || !s.fields.isEmpty then checkWrites s c app.entity app.action.body
   let state ← match app.entity with
@@ -269,17 +279,15 @@ private def application (app : SingleOperation s c e o) : Lower Json := do
   let repository := match app.repository with
     | .atomicEntity => "atomicEntity"
     | .durableAtomicEntity => "durableAtomicEntity"
-  let result ← outputs e o app.post.responses
+  let result ← outputs e o
   let model := Json.mkObj (result ++ [
     ("version", toJson 1), ("source", .str app.source), ("entity", .str app.entity.id),
     ("operation", .str app.operation), ("repository", .str repository),
     state, ("command", toJson (← fields true c.shape)),
     ("invariant", ← lowerExpr app.invariant), ("guards", toJson guards),
-    ("body", ← lowerBody app.action.body), ("post", .str app.post.path),
+    ("body", ← lowerBody app.action.body),
     ("seeds", toJson ((app.seeds.map app.entity.seed).map fun (id, x) => (id, encode s.shape x)))])
 
-  let model ← addRead model app.entity app.get
-  let model ← addCollection model app app.entity app.get app.collection
   unless needsValidation app do return model
   let model := model.setObjVal! "validation" (Json.mkObj [
     ("defaults", toJson (← app.input.defaults.mapM lowerDefault)),
@@ -298,10 +306,9 @@ def lowerEntityContract (root : Entity s) : Except String Json := do
     pure (← entitySpec root, ← lowerRefinements s Shape.nil) : Lower (Json × Json)).run {}
   return Json.arr #[spec, refinements, enumCatalog catalog]
 
-/-- Derive a model for inspection before verification. Return a diagnostic for
-unsupported terms or conflicting definitions. The selected version describes the
-required transition encoding. Point reads and collection bindings add optional sections. -/
-def lower (app : SingleOperation s c e o) : Except String Json := do
+/-- Lower the executable transition and its state contract independently of
+any transport. This step performs no solver calls. -/
+def TransitionModel.lower (app : TransitionModel s c e o) : Except String Json := do
   let (model, catalog) ← (application app).run {}
   let version := if (Arithmetic.safety app.action).isSome then 7
     else if closedOutcome o then 6
@@ -311,5 +318,15 @@ def lower (app : SingleOperation s c e o) : Except String Json := do
   let model := model.setObjVal! "version" (toJson version)
   if catalog.isEmpty then return model
   return model.setObjVal! "enums" (enumCatalog catalog)
+
+/-- Add the standalone POST, read and collection contracts to the same
+model used for linked applications. Preserve the original standalone format. -/
+def lower (app : SingleOperation s c e o) : Except String Json := do
+  let model ← app.toTransitionModel.lower
+  let model := model.setObjVal! "post" (.str app.post.path)
+  let model := model.setObjVal! "responses" (responseTable o app.post.responses)
+  let (model, _) ← (addRead model app.entity app.get).run {}
+  let (model, _) ← (addCollection model app app.entity app.get app.collection).run {}
+  return model
 
 end Cohesive.Portable
