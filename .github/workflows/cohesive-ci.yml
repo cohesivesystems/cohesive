@@ -5,6 +5,8 @@ on:
     branches:
       - main
       - 'codex/lean-*'
+      - 'codex/portable-query-*'
+      - 'codex/query-*'
   push:
     branches:
       - main
@@ -57,7 +59,8 @@ jobs:
           tar -xzf ../rust/target/cohesive-sdk.tar.gz -C "$sdk"
           cd "$sdk"
           export PATH="$sdk/bin:$PATH"
-          python3 Tests/Queries.py
+          docker pull postgres:16-alpine
+          python3 Tests/Queries.py --postgres
           python3 Tests/Runtime.py
       - uses: actions/setup-node@v4
         with:

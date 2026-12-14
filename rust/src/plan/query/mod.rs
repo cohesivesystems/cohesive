@@ -1,6 +1,11 @@
 //! Read-only execution of catalog queries. Application and query loaders share
 //! the artifact envelope, source selectors, enum catalog and expression engine.
+mod batch;
 mod eval;
+mod placement;
+mod postgres;
+mod requirements;
+pub use placement::PhysicalPlan;
 mod wire;
 
 use super::{
@@ -42,6 +47,7 @@ struct Input {
 /// access, transition execution or remote reads occur during evaluation.
 pub struct QueryPlan {
     revision: String,
+    target: Target,
     source: String,
     enums: Catalog,
     sources: Vec<Source>,
@@ -92,6 +98,7 @@ impl QueryPlan {
         }
         Ok(Self {
             revision,
+            target: spec.query,
             source: spec.source,
             enums,
             sources,
@@ -116,6 +123,11 @@ impl QueryPlan {
     }
 
     fn evaluate(&self, partition: &str, request: &[u8]) -> Check<Json> {
+        let (args, tables) = self.snapshot(partition, request)?;
+        self.output(self.plan.run(&tables, &args))
+    }
+
+    fn snapshot(&self, partition: &str, request: &[u8]) -> Check<(Row, Vec<Vec<Row>>)> {
         if partition.is_empty() {
             return Err("empty query partition".into());
         }
@@ -147,7 +159,11 @@ impl QueryPlan {
         if let Some(id) = input.rows.keys().next() {
             return Err(format!("unknown source '{id}'"));
         }
-        match self.plan.run(&tables, &args) {
+        Ok((args, tables))
+    }
+
+    fn output(&self, result: Result<Vec<Row>, eval::Failure>) -> Check<Json> {
+        match result {
             Ok(rows) => {
                 let output = rows
                     .into_iter()

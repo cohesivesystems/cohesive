@@ -897,6 +897,15 @@ ordered JSON results and structured errors, including cancellation of a
 temporary out-of-range sum, negative floor division, filtered measures,
 cardinality failures and missing join partners.
 
+### Inspect physical placement
+
+[ReservationAvailability](Examples/ReservationAvailability.lean) exports
+the existing reference-based join. Run `cohesive-runtime explain` with the
+[same artifact and different deployments](../rust/PLACEMENT.md) to see
+which operations run in PostgreSQL, where rows move, and which guarantees
+rule out a split. The [placement tests](Tests/Placement.py) check policy,
+scope, budgets and the full ordered result against Lean.
+
 ## DTO mappings and enrichments
 
 A [mapping](Cohesive/Relations/Mapping.lean) is a typed projection with only a source

@@ -18,7 +18,7 @@ pub(super) enum Kind {
     Optional(Box<Shape>),
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EnumSchema {
     pub(super) id: String,

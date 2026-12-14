@@ -131,22 +131,49 @@ fn group(
         .collect()
 }
 
+// Bound repeated scans and candidate pairs across correlated work.
+// Exhaustion rejects the entire request, never a prefix of its rows.
+pub(super) fn charge(left: &mut usize, n: usize) -> Result<()> {
+    *left = left
+        .checked_sub(n)
+        .ok_or_else(|| Failure::Runtime("query work limit exceeded".into()))?;
+    Ok(())
+}
+
 impl Prepared {
     pub(super) fn run(&self, tables: &[Vec<Row>], args: &Row) -> Result<Vec<Row>> {
         let mut budget = super::QueryPlan::WORK_LIMIT;
         self.evaluate(tables, args, &mut budget)
     }
 
-    fn evaluate(&self, tables: &[Vec<Row>], args: &Row, budget: &mut usize) -> Result<Vec<Row>> {
-        use Node::*;
-        // Bound repeated scans and candidate pairs across correlated work.
-        // Exhaustion rejects the entire request, never a prefix of its rows.
-        fn charge(left: &mut usize, n: usize) -> Result<()> {
-            *left = left
-                .checked_sub(n)
-                .ok_or_else(|| Failure::Runtime("query work limit exceeded".into()))?;
-            Ok(())
+    pub(super) fn join_row(&self, x: &Row, ys: &[Row], out: &mut Vec<Row>) -> Result<()> {
+        let Node::LeftJoin(_, _, _, p, required, matched) = self else {
+            unreachable!("prepared join")
+        };
+        let fields = project(required, x, &[])?;
+        let start = out.len();
+        for y in ys {
+            if p.test(x, y)? {
+                let mut row = vec![Value::Object(project(matched, x, y)?)];
+                row.extend_from_slice(&fields);
+                out.push(row);
+            }
         }
+        if start == out.len() {
+            let mut row = vec![Value::Absent];
+            row.extend(fields);
+            out.push(row);
+        }
+        Ok(())
+    }
+
+    pub(super) fn evaluate(
+        &self,
+        tables: &[Vec<Row>],
+        args: &Row,
+        budget: &mut usize,
+    ) -> Result<Vec<Row>> {
+        use Node::*;
         Ok(match self {
             Scan(index) => {
                 charge(budget, tables[*index].len())?;
@@ -169,26 +196,13 @@ impl Prepared {
             Group(input, keys, measures) => {
                 group(&input.evaluate(tables, args, budget)?, keys, measures, args)?
             }
-            LeftJoin(_, left, right, p, required, matched) => {
+            LeftJoin(_, left, right, ..) => {
                 let xs = left.evaluate(tables, args, budget)?;
                 let ys = right.evaluate(tables, args, budget)?;
                 charge(budget, xs.len().saturating_mul(ys.len()))?;
                 let mut out = Vec::new();
                 for x in xs {
-                    let fields = project(required, &x, &[])?;
-                    let start = out.len();
-                    for y in &ys {
-                        if p.test(&x, y)? {
-                            let mut row = vec![Value::Object(project(matched, &x, y)?)];
-                            row.extend_from_slice(&fields);
-                            out.push(row);
-                        }
-                    }
-                    if start == out.len() {
-                        let mut row = vec![Value::Absent];
-                        row.extend(fields);
-                        out.push(row);
-                    }
+                    self.join_row(&x, &ys, &mut out)?;
                 }
                 out
             }

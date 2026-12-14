@@ -43,7 +43,9 @@ def main : IO Unit := do
   suite "fulfillment/order-coverage" orderCoverage matrix
   suite "joined" demandWithStock matrix
   suite "global" skuTotals [("west", fixture, "A", "X", ()), ("east", fixture, "C", "X", ())]
-  suite "historical" availability.plan [("west", withItems, "A", ()), ("east", withItems, "A", ())]
+  suite "historical" availability.plan <|
+    ["west", "east"].flatMap fun part =>
+      ["A", "B", "C"].map fun id => (part, withItems, id, ())
   suite "stats" stats (matrix ++ edge)
   suite "spread" spread edge
   suite "exists" hasDemand matrix

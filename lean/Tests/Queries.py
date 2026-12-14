@@ -1,4 +1,5 @@
 """Run in the unpacked SDK. Only Lean computes the expected query observations."""
+import argparse
 import hashlib
 import json
 import os
@@ -6,6 +7,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+
+import Placement
 
 RUNTIME = shutil.which("cohesive-runtime")
 
@@ -105,6 +108,9 @@ def rejected(path, suites):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--postgres", action="store_true", help="also run SQL in local postgres:16-alpine")
+    options = parser.parse_args()
     run("lake", "build", "Examples.Proofs.Demand", "Examples.Queries")
     output = run("lake", "env", "lean", "--run", "Tests/Queries.lean")
     suites = {}
@@ -117,6 +123,8 @@ def main():
             suites[name] = suite
             compare(path, suite)
         rejected(path, suites)
+        package(path, suites["fulfillment/order-coverage"]["model"])
+        Placement.check(RUNTIME, path, suites, options.postgres)
     print(f"{sum(len(s['cases']) for s in suites.values())} Lean decisions matched "
           f"{len(suites)} Rust query plans. Admission and input checks passed.")
 

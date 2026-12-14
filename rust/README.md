@@ -81,8 +81,11 @@ producer. Source locations refer to the export declaration.
 - One request permits a combined million scoped scan rows, join candidate
   pairs and parent rows entering child bindings. This guards repeated work.
   Input decoding and intermediate rows still materialize in memory. Use
-  bounded local fixtures. The runner provides no byte limit, database
-  placement, HTTP route or browser query binding.
+  bounded local fixtures. The memory runner provides no byte limit, HTTP
+  route or browser query binding.
+
+See [Inspect query placement](PLACEMENT.md) to compare the same artifact
+under memory, PostgreSQL and bounded mixed policies before reading any rows.
 
 ## Linked applications
 
