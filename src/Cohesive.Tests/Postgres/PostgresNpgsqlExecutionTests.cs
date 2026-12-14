@@ -7,6 +7,43 @@ namespace Cohesive.Tests.Postgres;
 public sealed class PostgresNpgsqlExecutionTests
 {
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task OneByteOnTheWireCanExceedTheRemainingUtf8Budget()
+    {
+        var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!)
+        {
+            ClientEncoding = "LATIN1",
+            Encoding = "iso-8859-1"
+        };
+        await using var db = NpgsqlDataSource.Create(options.ConnectionString);
+        await using var cmd = db.CreateCommand("SELECT chr(233)::text, chr(233)::text");
+        await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+        Assert.True(await reader.ReadAsync());
+        var budget = new PostgresNpgsqlResultBudget(3);
+        // Both columns fit the wire-length check. Each decoded é costs two bytes.
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+            await PostgresNpgsqlExecution.ReadRawRowAsync(reader, [Scalar.Text, Scalar.Text], budget, default));
+        Assert.Equal(2, budget.ConsumedBytes);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task BufferedSequentialTextChargesDecodedUtf8AcrossColumnsAndRows()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var cmd = db.CreateCommand("SELECT 'é'::text, '😀'::text FROM generate_series(1, 2)");
+        await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+        var budget = new PostgresNpgsqlResultBudget(11);
+        Assert.True(await reader.ReadAsync());
+        var first = await PostgresNpgsqlExecution.ReadRawRowAsync(reader, [Scalar.Text, Scalar.Text], budget, default);
+        Assert.Equal(new object?[] { "é", "😀" }, first);
+        Assert.Equal(6, budget.ConsumedBytes);
+
+        Assert.True(await reader.ReadAsync());
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+            await PostgresNpgsqlExecution.ReadRawRowAsync(reader, [Scalar.Text, Scalar.Text], budget, default));
+        Assert.Equal(8, budget.ConsumedBytes);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task SequentialTextSpanningProviderBuffersKeepsBoundariesAndTheCumulativeBudget()
     {
         var options = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!)

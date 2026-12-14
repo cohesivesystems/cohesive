@@ -930,11 +930,20 @@ internal static class PostgresRelationQueryScalarCatalog
                     budget.Consume(SqlUtf8.GetByteCount(value, nameof(value)));
                     return value;
                 }
-                // Npgsql 10 opens a reader over buffered text or the column stream
-                // at the current position. Avoid a Task<TextReader> per field.
-                // All payload reads that may need more data remain asynchronous.
+                // At the positioned column GetBytes(null) reads only the length.
+                // Wire size is an admission hint, never the charge for decoded text.
+                var wireBytes = reader.GetBytes(ordinal, 0, null, 0, 0);
                 using (var text = reader.GetTextReader(ordinal))
                 {
+                    // Npgsql 10 returns a StreamReader for unbuffered values. Its
+                    // prepared reader already owns a string and ReadToEnd at offset
+                    // zero returns that instance. Keep all stream I/O asynchronous.
+                    if (text is not StreamReader && wireBytes <= budget.MaximumBytes - budget.ConsumedBytes)
+                    {
+                        var value = text.ReadToEnd();
+                        budget.Consume(SqlUtf8.GetByteCount(value, nameof(value)));
+                        return SqlUtf8.RequireText(value, nameof(value));
+                    }
                     return await PostgresNpgsqlBoundedResult
                         .ReadTextAsync(text, budget, cancellationToken)
                         .ConfigureAwait(false);
