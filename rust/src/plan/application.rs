@@ -1,7 +1,12 @@
 //! Link named operations once. Endpoints and finite workflow edges store indices.
 //! No workflow step dispatches through HTTP or looks up a mutable revision.
 mod process;
-use super::{Artifact, Check, Model, Object, Plan, collection, reads, valid_id, validate_path};
+use super::{
+    Artifact, Check, Model, Object, Plan, RepositoryKind, collection, reads, valid_id,
+    validate_path,
+};
+#[cfg(unix)]
+pub(crate) use process::{Request, Work};
 use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,6 +67,7 @@ pub(crate) struct Application {
     pub(crate) id: String,
     pub(crate) revision: String,
     pub(crate) partition: String,
+    pub(crate) durable: bool,
     // One representative command per root provides the shared contract and seeds.
     pub(crate) roots: Vec<usize>,
     pub(crate) ops: Vec<Operation>,
@@ -107,7 +113,12 @@ impl Linker {
 
 // Reassemble the input of the existing strict transition decoder. State fields
 // have a single owner in the envelope and cannot be overridden by an operation.
-fn command(state: &Object, mut fields: Object, digest: &str) -> Check<(Target, Plan)> {
+fn command(
+    state: &Object,
+    mut fields: Object,
+    digest: &str,
+    repository: RepositoryKind,
+) -> Check<(Target, Plan)> {
     const SHARED: [&str; 5] = ["entity", "domain", "seeds", "invariant", "repository"];
     if state.len() != SHARED.len()
         || !SHARED.iter().all(|k| state.contains_key(*k))
@@ -127,7 +138,7 @@ fn command(state: &Object, mut fields: Object, digest: &str) -> Check<(Target, P
         serde_json::from_value(Json::Object(fields)).map_err(|e| format!("operation: {e}"))?;
     let source = model.source.clone();
     let plan = model
-        .prepare(digest.to_owned())
+        .prepare(digest.to_owned(), repository)
         .map_err(|e| format!("{source}: {e}"))?;
     Ok((
         Target {
@@ -156,6 +167,16 @@ impl Application {
         {
             return Err("application requires a partition, roots or queries, and endpoints".into());
         }
+        // A journal owns the whole application. Never mix volatile and
+        // replayed roots or admit this model to an in-memory serving path.
+        let repository = match spec.entities.first() {
+            Some(m) => {
+                RepositoryKind::deserialize(m.state.get("repository").ok_or("missing repository")?)
+                    .map_err(|e| e.to_string())?
+            }
+            None => RepositoryKind::AtomicEntity,
+        };
+        let durable = repository == RepositoryKind::DurableAtomicEntity;
         let mut linker = Linker::default();
         let mut roots = Vec::new();
         let mut seen = BTreeSet::new();
@@ -166,7 +187,7 @@ impl Application {
                 return Err("entity requires at least one transition".into());
             }
             for fields in module.transitions {
-                let (target, plan) = command(&module.state, fields, &artifact.sha256)?;
+                let (target, plan) = command(&module.state, fields, &artifact.sha256, repository)?;
                 if linker.ops.len() == first {
                     if !seen.insert(plan.entity.clone()) {
                         return Err(format!("duplicate entity '{}'", plan.entity));
@@ -209,7 +230,7 @@ impl Application {
         }
         for (target, body) in spec.workflows {
             let prepared = body
-                .prepare(&linker)
+                .prepare(&linker, durable)
                 .map_err(|e| format!("{}: {e}", target.id))?;
             linker.add(target, 0, Action::Workflow(Box::new(prepared)))?;
         }
@@ -308,7 +329,19 @@ impl Application {
                 }
             }
         }
+        if durable
+            && (!routes.is_empty()
+                || !lines
+                    .values()
+                    .any(|&i| matches!(linker.ops[i].action, Action::Workflow(_)))
+                || lines.values().any(|&i| {
+                    !matches!(linker.ops[i].action, Action::Workflow(_) | Action::Query(_))
+                }))
+        {
+            return Err("journal requires workflow and optional point-read methods only".into());
+        }
         Ok(Self {
+            durable,
             id: spec.application.id,
             revision: artifact.sha256,
             partition: spec.partition,

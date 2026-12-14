@@ -1,6 +1,5 @@
 import Cohesive.Portable
-import Examples.Shared.Picking
-import Examples.Shared.Queries
+import Examples.Shared.Packing
 
 open Cohesive Cohesive.Portable
 open scoped Cohesive.WorkflowSyntax
@@ -47,8 +46,6 @@ def PickingResult := enum "fulfillment/picking-result" 1 {
   empty => "Empty", oversized => "Oversized", unavailable => "Unavailable", assigned => "Assigned"
 }
 
-def PickingRequest := shape { orderId : text, capacity : integer }
-
 /-- Read once. Check every group against the request before starting the
 assignment pass. Each batch admits up to four distinct SKUs. A rejection
 leaves successful assignments in the same batch intact. -/
@@ -63,22 +60,6 @@ def planPicks : Workflow PickingRequest PickingResult :=
     parallel for line in lines limit 4 do
       require call assign(line.sku) { orderId := request.orderId, units := line.units } else .unavailable
     return .assigned
-
-def PackingResult := enum "fulfillment/packing-result" 1 {
-  empty => "Empty", unavailable => "Unavailable", packed => "Packed"
-}
-
-/-- Pack reservations in source order for each SKU. Different slots can
-advance together. A rejected line leaves earlier packing commits in place. -/
-def packOrder : Workflow PickingRequest PackingResult :=
-  workflow "fulfillment/pack-order" 1 fun request => do
-    let lines ← fetch reservations { orderId := request.orderId, minimum := 0 }
-    require nonempty lines else .empty
-    parallel for line in lines partition by line.sku limit 2 do
-      require call packLine(line.sku) {
-        orderId := request.orderId, units := line.quantity, capacity := request.capacity
-      } else .unavailable
-    return .packed
 
 def reads : Application where
   id := "fulfillment/queries"

@@ -30,13 +30,17 @@ impl<D: QueryDriver + Send> Reader for Bound<D> {
 }
 
 #[derive(Default)]
-pub(super) struct Queries(BTreeMap<usize, Box<dyn Reader>>);
+pub(super) struct Queries {
+    readers: BTreeMap<usize, Box<dyn Reader>>,
+    #[cfg(unix)]
+    pub(super) pins: BTreeMap<String, String>,
+}
 
 impl Queries {
     pub(super) fn bind<D: QueryDriver + Send + 'static>(
         app: &Application,
         deployment: &[u8],
-        mut pins: BTreeMap<String, String>,
+        pins: BTreeMap<String, String>,
         driver: D,
         limits: QueryLimits,
     ) -> Result<Self, String> {
@@ -45,11 +49,11 @@ impl Queries {
         for (i, query) in app.queries() {
             let id = query.id();
             let pin = pins
-                .remove(id)
+                .get(id)
                 .ok_or_else(|| format!("{id}: missing physical pin"))?;
             let statement = query
                 .place(Some(deployment))?
-                .admit(&pin, driver.as_ref(), limits)
+                .admit(pin, driver.as_ref(), limits)
                 .map_err(|e| format!("{id}: {e}"))?;
             readers.insert(
                 i,
@@ -60,14 +64,21 @@ impl Queries {
                 }) as Box<dyn Reader>,
             );
         }
-        if !pins.is_empty() || readers.is_empty() {
+        if pins.len() != readers.len() || readers.is_empty() {
             return Err("expected exactly the application's query pins".into());
         }
-        Ok(Self(readers))
+        Ok(Self {
+            readers,
+            #[cfg(unix)]
+            pins,
+        })
     }
 
     pub(super) fn ready(&self, app: &Application) -> Result<(), String> {
-        if app.queries().any(|(i, _)| !self.0.contains_key(&i)) {
+        if app.durable {
+            return Err("durable application requires journal resume".into());
+        }
+        if app.queries().any(|(i, _)| !self.readers.contains_key(&i)) {
             return Err("unbound application queries: supply a deployment, pins and driver".into());
         }
         Ok(())
@@ -79,7 +90,7 @@ impl Queries {
         partition: &str,
         args: &Row,
     ) -> Result<Json, String> {
-        self.0
+        self.readers
             .get(&operation)
             .ok_or("unbound query")?
             .execute(partition, args)

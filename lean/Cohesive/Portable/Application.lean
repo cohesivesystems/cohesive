@@ -509,10 +509,13 @@ def Workflow.keyedBatches (limit : Nat) (keys : Array String) : Except String (A
 
 /-- Execute the finite profile using the canonical branch order as a reference
 schedule. An adapter exception exits the process without taking a rejection edge.
-The reference interpreter rejects durable instructions before executing them. -/
+The reference interpreter rejects durable instructions before executing them.
+`onKeyedBatch` observes the binding and original positions after a keyed
+batch drains, including a domain rejection. It does not run on a fault. -/
 def Workflow.run [Monad m] [MonadExceptOf String m] (w : Workflow input result) (partition : String)
     (request : Record input) (step : Step → m Bool)
-    (read : Reader m := fun _ _ _ => throwThe String "missing workflow query reader") :
+    (read : Reader m := fun _ _ _ => throwThe String "missing workflow query reader")
+    (onKeyedBatch : String → Array Nat → m Unit := fun _ _ => pure ()) :
     m (Terminal result) := do
   ofExcept (w.preflight request)
   let some result ← go request {} w.body | throwThe String "advance outside iteration"
@@ -583,7 +586,9 @@ where
           let items ← batch.mapM fun index => do
             let some value := values[index]? | throwThe String "invalid iteration position"
             pure value
-          if let some exit ← runBatch items then return some exit
+          let outcome ← runBatch items
+          onKeyedBatch name batch
+          if let some exit := outcome then return some exit
       | _ =>
         let width := match policy with | .parallel n => n | _ => 1
         let mut batch := #[]

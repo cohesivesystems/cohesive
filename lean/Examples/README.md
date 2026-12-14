@@ -23,6 +23,9 @@ reuses one read for a capacity check and [slot assignments](Shared/Picking.lean)
 `packOrder` processes individual reservations with
 [`partition by line.sku`](../../rust/DATABASES.md#pack-repeated-skus-in-order)
 so repeated SKUs update their slots in order.
+[DurablePacking](DurablePacking.lean) uses that same
+[workflow](Shared/Packing.lean) with a [restartable journal](../../rust/DURABLE.md).
+Each delivery can run in a fresh Rust process.
 Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
 for a runnable example.
 

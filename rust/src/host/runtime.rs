@@ -25,6 +25,9 @@ use std::{
 };
 use tokio::sync::RwLock as Lease;
 
+#[cfg(unix)]
+mod durable;
+
 struct Live {
     app: Application,
     stores: Vec<Repository>,
@@ -146,6 +149,9 @@ impl Runtime {
                 let queries = next.queries;
                 let next = next.app;
                 let mut live = live.write().await;
+                if live.app.durable {
+                    return Err("journal applications require a pinned revision".into());
+                }
                 if live.app.id != next.id
                     || live.app.partition != next.partition
                     || live.stores.len() != next.roots.len()
@@ -341,10 +347,7 @@ impl Live {
                 let (outcome, failed) = request
                     .run(
                         &self.app,
-                        |op, key, command| match command {
-                            None => Ok(self.lookup(self.app.ops[op].root, key)?.is_some()),
-                            Some(cmd) => Ok(self.commit(op, key, cmd)?.is_some_and(|r| r.0)),
-                        },
+                        |op, key, command| self.apply(op, key, command),
                         |op, args| async move {
                             let mut result = self.read_query(op, &args).await?;
                             let Json::Array(rows) = result["rows"].take() else {
@@ -376,6 +379,13 @@ impl Live {
             return Err((Status::UNPROCESSABLE_ENTITY, body));
         }
         Ok(body)
+    }
+
+    fn apply(&self, op: usize, key: &str, command: Option<&Row>) -> Result<bool, Reply> {
+        match command {
+            None => Ok(self.lookup(self.app.ops[op].root, key)?.is_some()),
+            Some(cmd) => Ok(self.commit(op, key, cmd)?.is_some_and(|r| r.0)),
+        }
     }
 
     // None means the key was absent. A poisoned lock or execution error stops

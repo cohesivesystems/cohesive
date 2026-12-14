@@ -7,6 +7,10 @@ from Runtime import CLI, RUNTIME, post, run, serve, wait_for, write_model
 from pathlib import Path
 
 
+def inline_packing(source):
+    return source.replace("import Examples.Shared.Packing", Path("Examples/Shared/Packing.lean").read_text())
+
+
 def build(directory):
     app = directory / "orders.cohesive"
     run(CLI, "build", "Examples/OrderQueries.lean", app)
@@ -84,7 +88,7 @@ def build(directory):
     conflict = directory / "conflict.cohesive"
     source = Path("Examples/OrderQueries.lean").read_text()
     variant = directory / "Conflict.lean"
-    variant.write_text(source.replace("assign(line.sku)", "assign(request.orderId)")
+    variant.write_text(inline_packing(source).replace("assign(line.sku)", "assign(request.orderId)")
                        .replace("packLine(line.sku)", "packLine(request.orderId)")
                        .replace("limit 4 do", "limit 1 do"))
     run(CLI, "build", variant, conflict)
@@ -283,7 +287,7 @@ def check(application, deployment, env, suites, seed):
             start = len(log.read_text())
             declarations = Path("Examples/Shared/Queries.lean").read_text()
             changed = declarations.replace('"fulfillment/active-demand" 1', '"fulfillment/active-demand" 2')
-            entry.write_text(source.replace("import Examples.Shared.Queries", changed))
+            entry.write_text(inline_packing(source).replace("import Examples.Shared.Queries", changed))
             wait_for(proc, log, "stale physical plan", start)
             assert post(port, "", args, "/orders/coverage") == first
             start = len(log.read_text())

@@ -31,6 +31,15 @@ use transitions::{Body, Outcome, Outputs, check_outcome};
 
 type Check<T> = Result<T, String>;
 
+/// A linked application must provide one consistent repository guarantee
+/// across all entity roots. Standalone hosts only provide volatile state.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RepositoryKind {
+    AtomicEntity,
+    DurableAtomicEntity,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
@@ -42,7 +51,7 @@ struct Model {
     entity: String,
     operation: String,
     source: String,
-    repository: String,
+    repository: RepositoryKind,
     verification: String,
     state: Option<Shape>,
     domain: Option<entities::Domain>,
@@ -98,7 +107,7 @@ pub struct Plan {
     body: Body<usize>,
 }
 
-fn fingerprint(model: &str) -> String {
+pub(crate) fn fingerprint(model: &str) -> String {
     format!("{:x}", Sha256::digest(model.as_bytes()))
 }
 
@@ -148,7 +157,7 @@ impl Plan {
             return Err(format!("{source}: missing POST route"));
         }
         let plan = model
-            .prepare(artifact.sha256)
+            .prepare(artifact.sha256, RepositoryKind::AtomicEntity)
             .map_err(|e| format!("{source}: {e}"))?;
         #[cfg(feature = "host")]
         eprintln!(
@@ -178,14 +187,14 @@ impl<'a> Artifact<'a> {
 impl Model {
     /// Validate every branch and seed, even if the first request cannot reach them.
     /// Publish the plan only after the full catalog and all slot indices agree.
-    fn prepare(self, revision: String) -> Check<Plan> {
+    fn prepare(self, revision: String, repository: RepositoryKind) -> Check<Plan> {
         let enums = catalog(self.version, self.enums)?;
         if self.verification != "z3-unsat" {
             return Err("pending or unsupported verification".into());
         }
-        if self.repository != "atomicEntity" {
+        if self.repository != repository {
             return Err(format!(
-                "memory repository cannot provide {}",
+                "{repository:?} repository cannot provide {:?}",
                 self.repository
             ));
         }

@@ -981,6 +981,15 @@ the application's storage partition unchanged.
   The earliest position wins within each category. Lean runs each batch in
   position order. Rust can overlap independent rows.
 
+To recover the pass after a restart, the
+[durable packing example](Examples/DurablePacking.lean) reuses the same
+workflow body with `recovery := .continueAttempt` and declares
+`repository := .durableAtomicEntity` on the application. The
+[local journal](../rust/DURABLE.md) freezes the ordered bag once and
+records one batch per activation. `Workflow.run` remains a finite
+reference interpreter. Its optional `onKeyedBatch` callback reports each
+drained batch's binding and original positions for differential testing.
+
 Each iteration has its own typed row. Use its direct scalar fields
 alongside the original request for predicates, keys and arguments.
 A loop variable is scoped to its body. A singleton variable is scoped

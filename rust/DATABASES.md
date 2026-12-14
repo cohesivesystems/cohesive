@@ -200,7 +200,7 @@ The SQL data stays unchanged. Restarting clears the local assignments.
 
 ### Pack repeated SKUs in order
 
-The [packing workflow](../lean/Examples/OrderQueries.lean) reads individual
+The [packing workflow](../lean/Examples/Shared/Packing.lean) reads individual
 reservations. The database uses a scoped order lookup, filters out released
 lines and returns the rest in ordinal order. A slot can receive several
 lines for the same SKU.
@@ -236,7 +236,8 @@ curl -fsS http://127.0.0.1:8787/picks/X
 
 Expect `Packed` and `{"orderId":"A","units":4}`. The example demonstrates
 incremental commits. Replaying a successful request can add the same
-quantities again if capacity permits.
+quantities again if capacity permits. For retries across restarts, use
+[durable packing](DURABLE.md) with a stable instance ID.
 
 ### What the host checks
 

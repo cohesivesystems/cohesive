@@ -221,31 +221,43 @@ private def readAndAssign (keys : List String) : Except String String × List St
 -- so the live tests compare committed state as well as terminal outcomes.
 private abbrev Slots := Std.TreeMap String Lean.Json
 
-private def packStep : Workflow.Step → StateT Slots (Except String) Bool
+private structure PackingTrace where
+  slots : Slots
+  batches : Array Lean.Json := #[]
+
+private def packStep : Workflow.Step → StateT PackingTrace (Except String) Bool
   | .call (root := root) op key payload => do
-    let some raw := (← get)[key.id]? | return false
+    let some raw := (← get).slots[key.id]? | return false
     let row ← ofExcept (decode root.schema.shape raw)
     unless root.key row == key do return false
     match op.action.decide row payload with
     | .error _ => return false
     | .ok result =>
-      modify (·.insert key.id (encode root.schema.shape result.after))
+      modify fun t => { t with slots := t.slots.insert key.id (encode root.schema.shape result.after) }
       return true
   | _ => throw "unexpected packing read"
+
+private def slotValues (slots : Slots) : Except String Lean.Json := do
+  let projections ← ["X", "Y"].mapM fun sku => do
+    let row ← (decode PickSlot.schema.shape slots[sku]!)
+    let some summary := pickSummary.eval [row] (PickSlot.key row) | throw "missing pick slot"
+    pure (encode pickSummary.result summary)
+  return Lean.toJson projections
 
 private def tracePacking (id : String) (capacity : Int) : IO Lean.Json := do
   let args := (id, capacity, ())
   let initial : Slots := Std.TreeMap.ofList (picks.seeds.map fun row =>
     ((picks.root.key row).id, encode picks.schema.shape row))
-  let reader : Workflow.Reader (StateT Slots (Except String)) :=
+  let reader : Workflow.Reader (StateT PackingTrace (Except String)) :=
     fun q partition params => ofExcept (observe q partition params)
-  let (result, slots) ← IO.ofExcept ((packOrder.run reads.partition args packStep reader).run initial)
-  let projections ← ["X", "Y"].mapM fun sku => do
-    let row ← IO.ofExcept (decode PickSlot.schema.shape slots[sku]!)
-    let some summary := pickSummary.eval [row] (PickSlot.key row) | throw (IO.userError "missing pick slot")
-    pure (encode pickSummary.result summary)
+  let audit : String → Array Nat → StateT PackingTrace (Except String) Unit := fun _ positions => do
+    let slots ← ofExcept (slotValues (← get).slots)
+    let batch := Lean.Json.mkObj [("positions", Lean.toJson positions), ("slots", slots)]
+    modify fun t => { t with batches := t.batches.push batch }
+  let (result, trace) ← IO.ofExcept ((packOrder.run reads.partition args packStep reader audit).run
+    { slots := initial })
   return Lean.Json.mkObj [("args", encode PickingRequest args), ("outcome", .str result.outcome.wire),
-    ("slots", Lean.toJson projections)]
+    ("batches", Lean.toJson trace.batches), ("slots", ← IO.ofExcept (slotValues trace.slots))]
 
 -- Emit actual Lean workflow observations for the HTTP differential test.
 #eval do

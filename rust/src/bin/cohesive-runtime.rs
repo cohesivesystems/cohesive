@@ -49,6 +49,30 @@ async fn main() -> Result<(), String> {
         return Ok(());
     }
     #[cfg(unix)]
+    if let [cmd, path, dir, instance, files @ ..] = args.as_slice()
+        && cmd == "resume"
+        && files.len() == 2
+    {
+        use std::io::Read;
+        let runtime = database::bind(Runtime::load(&read_file(path)?)?, files)?;
+        let mut input = Vec::new();
+        const LIMIT: u64 = 2 * 1024 * 1024;
+        std::io::stdin()
+            .take(LIMIT + 1)
+            .read_to_end(&mut input)
+            .map_err(|e| e.to_string())?;
+        if input.len() as u64 > LIMIT {
+            return Err("oversize delivery".into());
+        }
+        println!(
+            "{}",
+            runtime
+                .resume(std::path::Path::new(dir), instance, &input)
+                .await?
+        );
+        return Ok(());
+    }
+    #[cfg(unix)]
     if let [cmd, path, dir, instance] = args.as_slice()
         && cmd == "resume"
     {
@@ -68,7 +92,7 @@ async fn main() -> Result<(), String> {
         return Ok(());
     }
     let [command, path, rest @ ..] = args.as_slice() else {
-        return Err("usage: cohesive-runtime run|stdio FILE [DEPLOYMENT PINS], explain-queries FILE DEPLOYMENT, query FILE PARTITION, explain FILE [DEPLOYMENT], simulate|live FILE DEPLOYMENT PIN PARTITION or resume FILE DIR INSTANCE".into());
+        return Err("usage: cohesive-runtime run|stdio FILE [DEPLOYMENT PINS], explain-queries FILE DEPLOYMENT, query FILE PARTITION, explain FILE [DEPLOYMENT], simulate|live FILE DEPLOYMENT PIN PARTITION or resume FILE DIR INSTANCE [DEPLOYMENT PINS]".into());
     };
     if command != "run" && command != "stdio" {
         return Err(format!("unknown command '{command}'"));

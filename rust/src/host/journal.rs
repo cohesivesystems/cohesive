@@ -1,4 +1,5 @@
-//! One file per instance on a trusted local filesystem. Cooperating writers
+//! Schedule instances and linked applications use separate journals on a
+//! trusted local filesystem. Cooperating writers
 //! hold a stable sibling lock across read, validation, replay and replacement.
 //! An adapter receives pending work only after the journal is synchronized.
 use crate::{
@@ -10,7 +11,7 @@ use serde_json::Value as Json;
 use std::{
     fs::{self, File},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -45,31 +46,19 @@ impl Schedule {
         }
         let delivery: Option<Delivery> =
             serde_json::from_slice(input).map_err(|e| e.to_string())?;
-        let path = dir.join(format!("{instance}.journal"));
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(format!("{instance}.lock")))
-            .map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|e| format!("instance lock: {e}"))?;
-        let mut journal = match fs::read(&path) {
-            Ok(bytes) => {
-                let envelope = Artifact::decode(&bytes)?;
-                let j: Journal =
-                    serde_json::from_str(envelope.model.get()).map_err(|e| e.to_string())?;
+        let storage = Storage::lock(dir, instance)?;
+        let mut journal = match storage.read::<Journal>()? {
+            Some(j) => {
                 if j.revision != self.revision || j.instance != instance || j.history.is_empty() {
                     return Err("journal instance or revision mismatch".into());
                 }
                 j
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Journal {
+            None => Journal {
                 revision: self.revision.clone(),
                 instance: instance.into(),
                 history: vec![],
             },
-            Err(e) => return Err(e.to_string()),
         };
         let mut changed = false;
         if let Some(Delivery { revision, record }) = delivery {
@@ -91,26 +80,79 @@ impl Schedule {
         }
         let result = self.replay(instance, &journal.history)?;
         if changed {
-            let body = serde_json::to_string(&journal).map_err(|e| e.to_string())?;
-            let (tmp, mut file) = (0..)
-                .find_map(|n| {
-                    let tmp = dir.join(format!(".{instance}.{}.{n}.tmp", std::process::id()));
-                    match File::create_new(&tmp) {
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                        r => Some(r.map(|file| (tmp, file))),
-                    }
-                })
-                .expect("unbounded temporary names")
-                .map_err(|e| e.to_string())?;
-            file.write_all(package(&body).as_bytes())
-                .and_then(|_| file.sync_all())
-                .and_then(|_| fs::rename(&tmp, &path))
-                .map_err(|e| e.to_string())?;
+            storage.replace(&journal)?;
         }
-        // Retry a directory sync even after an ambiguous prior result.
-        File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| e.to_string())?;
+        storage.sync()?;
         Ok(result)
+    }
+}
+
+// All local journal profiles use a stable lock inode, never the file
+// being replaced. The guard spans replay, publication and directory sync.
+pub(super) struct Storage<'a> {
+    dir: &'a Path,
+    name: &'a str,
+    path: PathBuf,
+    _lock: File,
+}
+
+impl<'a> Storage<'a> {
+    pub(super) fn lock(dir: &'a Path, name: &'a str) -> Result<Self, String> {
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{name}.lock")))
+            .map_err(|e| e.to_string())?;
+        lock.try_lock().map_err(|e| format!("instance lock: {e}"))?;
+        Ok(Self {
+            dir,
+            name,
+            path: dir.join(format!("{name}.journal")),
+            _lock: lock,
+        })
+    }
+
+    pub(super) fn read<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>, String> {
+        match fs::read(&self.path) {
+            Ok(bytes) => {
+                let envelope = Artifact::decode(&bytes)?;
+                serde_json::from_str(envelope.model.get())
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub(super) fn replace(&self, value: &impl Serialize) -> Result<(), String> {
+        let dir = self.dir;
+        let name = self.name;
+        let body = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        let (tmp, mut file) = (0..)
+            .find_map(|n| {
+                let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+                match File::create_new(&tmp) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    r => Some(r.map(|file| (tmp, file))),
+                }
+            })
+            .expect("unbounded temporary names")
+            .map_err(|e| e.to_string())?;
+        file.write_all(package(&body).as_bytes())
+            .and_then(|_| file.sync_all())
+            .and_then(|_| fs::rename(&tmp, &self.path))
+            .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    // Also sync on retries after an ambiguous rename or sync failure.
+    pub(super) fn sync(&self) -> Result<(), String> {
+        File::open(self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| e.to_string())
     }
 }

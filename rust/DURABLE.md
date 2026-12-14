@@ -1,0 +1,120 @@
+# Resume a keyed workflow after a restart
+
+[DurablePacking](../lean/Examples/DurablePacking.lean) uses the same
+[packing loop](../lean/Examples/Shared/Packing.lean) as the HTTP example.
+
+```lean
+def durablePack : Workflow PickingRequest PackingResult :=
+  { packOrder with id := "fulfillment/durable-pack", recovery := .continueAttempt }
+```
+
+The application requires `.durableAtomicEntity`. Its JSON Lines method
+names select the workflow and a point read. Use the Unix journal driver
+below. A volatile host refuses to load these methods for serving.
+
+## Try a restart
+
+Use a native SDK on Unix with its binaries on PATH. From `lean/` or an
+unpacked SDK, run this in Bash. The fixture contains two reservations for X
+and one for Y. The example approves fresh placement pins for a disposable
+database. Review pins independently in a deployment.
+
+```sh
+work=$(mktemp -d)
+app="$work/packing.cohesive"
+binding=Examples/Placement/sqlite.json
+pins="$work/pins.json"
+mkdir "$work/journal"
+cohesive build Examples/DurablePacking.lean "$app"
+cohesive-runtime explain-queries "$app" "$binding" > "$work/plans.json"
+python3 - "$work/plans.json" "$pins" <<'PY'
+import json, sys
+plans = json.load(open(sys.argv[1]))
+assert all(p["location"] == "database" for p in plans.values())
+with open(sys.argv[2], "w") as out:
+    json.dump({k: p["physical"] for k, p in plans.items()}, out)
+PY
+
+unset COHESIVE_POSTGRES_URL
+export COHESIVE_DATABASE_DOMAIN=orders-local
+export COHESIVE_SQLITE_PATH="$work/data.db"
+PYTHONPATH=Tests python3 - <<'PY'
+import os, sqlite3
+from Aggregates import SQLITE_SCHEMA, seed_sqlite
+with sqlite3.connect(os.environ["COHESIVE_SQLITE_PATH"]) as db:
+    db.executescript(SQLITE_SCHEMA)
+    seed_sqlite(db, {"orders": [], "inventory": [], "reservations": [
+        ("r1", "west", "A", "X", 2, False, 0),
+        ("r2", "west", "A", "X", 3, False, 1),
+        ("r3", "west", "A", "Y", 1, False, 2)]})
+PY
+
+resume_packing() {
+  cohesive-runtime resume "$app" "$work/journal" pack-A "$binding" "$pins"
+}
+next_delivery() {
+  python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["next"]))' < "$1"
+}
+echo '{"start":{"method":"packOrder","body":{"orderId":"A","capacity":5}}}' | resume_packing | tee "$work/start"
+```
+
+The reply has `completed: 0` and positions `[0,2]`. The host has persisted
+the ordered rows and validated the entire pass before admitting any writes.
+Each call below starts a new process. Send the returned `next` object
+unchanged. Keep the last delivery until you have a reply.
+
+```sh
+next_delivery "$work/start" | resume_packing | tee "$work/first"
+next_delivery "$work/start" | resume_packing
+echo '{"read":{"method":"pick","id":"X"}}' | resume_packing
+next_delivery "$work/first" | resume_packing
+echo null | resume_packing
+echo '{"read":{"method":"pick","id":"X"}}' | resume_packing
+```
+
+The duplicate delivery still reports one completed batch and position
+`[1]` pending. X holds two units. The next batch finishes with `Packed`
+and X holds five. Try a fresh directory with capacity four to see
+`Unavailable` and two units of X retained.
+
+## Delivery and recovery contract
+
+| Input | Durable effect |
+| --- | --- |
+| `start` | Bind the instance to a method and typed body. Capture one complete result under the approved physical plan. An empty bag takes the authored empty or success exit. |
+| Returned `next` | Commit exactly the indicated batch. A domain rejection retains successful sibling writes and stops later batches. An execution fault publishes no part of this batch. |
+| `null` | Inspect current progress. A terminal reply has an outcome and no next delivery. |
+| `read` | Execute an admitted point projection against the current shared repository. |
+
+Reuse the instance ID after a lost reply. An identical start or a previously
+accepted ticket returns current status. A different body, wrong capture
+or future batch fails. A new ID starts different work and can repeat
+business effects. A failed initial capture leaves no durable observation.
+Retrying it can see newer data. Once captured, the loop never reissues its
+query. Each invocation still validates the deployment and approved pins.
+
+The [Rust interpreter](src/plan/application/process.rs) accepts one fetch
+of scalar rows, an optional nonempty guard, one partitioned parallel loop
+and a terminal exit. The row body may use predicates, local point reads
+and local transitions. The [journal](src/host/runtime/durable.rs) replays
+these pure decisions over private state from the exact application seeds.
+The application digest pins the workflow, entities and partition. Capture
+identity also covers the physical pins, instance, method, arguments and
+ordered rows. Restore rechecks the schedule, exits and final entity digest.
+The durable state is the ordered event history. There is no separate entity
+write that can get ahead of the cursor.
+
+Use a private, trusted directory on a local Unix filesystem with file
+locking, atomic rename and file and directory sync. The journal contains
+plaintext requests and query results. Checksums detect corruption. They
+provide no authentication or protection against replacing a file with an
+older valid history. Cooperating writers share one application lock.
+Concurrent attempts can fail with a lock error. Retry the same delivery.
+Instances share state and can interleave at batch boundaries. The query
+database is read-only and does not hold the workflow's entity state.
+
+This target is for small local runs. Replay and file replacement cost
+grow with the complete history. There is no compaction, background
+dispatcher, cross-host fencing, automatic migration, cancellation or
+external child execution. See the [C# comparison](RELATIONS-PARITY.md#recovering-a-captured-pass)
+and [restart tests](../lean/Tests/DurablePacking.py).

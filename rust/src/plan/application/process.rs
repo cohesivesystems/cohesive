@@ -132,6 +132,12 @@ fn capture(query: &crate::QueryPlan, rows: Vec<Json>) -> Check<Vec<Row>> {
     let fields: Vec<_> = columns(&query.result).collect();
     rows.into_iter()
         .map(|mut row| {
+            if row
+                .as_object()
+                .is_none_or(|o| o.len() != query.result.0.len())
+            {
+                return Err(format!("{}: invalid captured result shape", query.id()));
+            }
             fields
                 .iter()
                 .map(|(name, k)| {
@@ -504,13 +510,15 @@ impl<'a> Compiler<'a> {
 }
 
 impl Process {
-    pub(super) fn prepare(self, linker: &Linker) -> Check<Prepared> {
-        if self.recovery != "ephemeral"
-            || self.finalizer.is_some()
-            || !self.continuations.is_empty()
-        {
+    pub(super) fn prepare(self, linker: &Linker, durable: bool) -> Check<Prepared> {
+        let expected = if durable {
+            "continueAttempt"
+        } else {
+            "ephemeral"
+        };
+        if self.recovery != expected || self.finalizer.is_some() || !self.continuations.is_empty() {
             return Err(format!(
-                "{}: workflow requires a scheduler for recovery, finalizers or continuations",
+                "{}: workflow requires a scheduler for recovery, finalizers or continuations (expected {expected})",
                 self.source
             ));
         }
@@ -533,13 +541,25 @@ impl Process {
         let Compiler {
             steps, can_fail, ..
         } = compiler;
-        Ok(Prepared {
+        let program = Prepared {
             input: self.input,
             outcomes: self.outcomes,
             can_fail,
             steps,
             entry,
-        })
+        };
+        if durable {
+            let partition = program.partition()?;
+            let Action::Catalog(query) =
+                &linker.ops[program.steps[partition.fetch].operation].action
+            else {
+                unreachable!("linked fetch")
+            };
+            if columns(&query.result).count() != query.result.0.len() {
+                return Err("journal requires scalar result columns".into());
+            }
+        }
+        Ok(program)
     }
 }
 
@@ -646,6 +666,23 @@ fn keyed_batches<'a>(
         }
     }
     Ok(batches)
+}
+
+impl Iteration<usize> {
+    fn batches(&self, rows: &[Row]) -> Check<Vec<Vec<usize>>> {
+        let Self::Partitioned { key, limit } = self else {
+            return Err("expected a keyed parallel loop".into());
+        };
+        keyed_batches(
+            rows.iter().map(|row| {
+                let Value::Text(value) = &row[*key] else {
+                    unreachable!("admitted partition column")
+                };
+                value.as_str()
+            }),
+            *limit,
+        )
+    }
 }
 
 // A declared batch is one admission decision. Worker availability only
@@ -796,6 +833,12 @@ impl Prepared {
 }
 
 impl<'a> Request<'a> {
+    fn payload(&self, i: usize) -> Option<&Row> {
+        self.overrides
+            .get(&i)
+            .or(self.program.steps[i].payload.as_ref())
+    }
+
     fn key(&self, slot: usize) -> &str {
         let Value::Text(key) = &self.input[slot] else {
             unreachable!()
@@ -883,11 +926,7 @@ impl<'a> Request<'a> {
         read: &(impl Fn(usize, Row) -> F + Sync),
         invalid: &(impl Fn(String) -> E + Sync),
     ) -> Result<Option<(&'a str, bool)>, E> {
-        let payload = |i: usize| {
-            self.overrides
-                .get(&i)
-                .or(self.program.steps[i].payload.as_ref())
-        };
+        let payload = |i| self.payload(i);
         let local = |i: usize| {
             let step = &self.program.steps[i];
             apply(
@@ -979,14 +1018,8 @@ impl<'a> Request<'a> {
                                     Box::pin(bound.walk(app, apply, read, invalid)).await
                                 }
                             };
-                            let outcome = if let Iteration::Partitioned { key, .. } = policy {
-                                let keys = rows.iter().map(|row| {
-                                    let Value::Text(value) = &row[*key] else {
-                                        unreachable!("admitted partition column")
-                                    };
-                                    value.as_str()
-                                });
-                                let batches = keyed_batches(keys, *limit).map_err(invalid)?;
+                            let outcome = if matches!(policy, Iteration::Partitioned { .. }) {
+                                let batches = policy.batches(rows).map_err(invalid)?;
                                 parallel_rows(
                                     batches.iter().map(Vec::as_slice),
                                     |&i| run(&rows[i]),
@@ -1049,6 +1082,146 @@ impl<'a> Request<'a> {
                 }
             }
         }
+    }
+}
+
+// The journal can reconstruct local decisions from a single recorded
+// observation. Reject any graph that would require another external input
+// during replay. The ordinary compiler still owns typing and row scope.
+struct Partition<'a> {
+    fetch: usize,
+    empty: Option<(&'a str, bool)>,
+    policy: &'a Iteration<usize>,
+    action: &'a Prepared,
+    done: (&'a str, bool),
+}
+
+impl Prepared {
+    fn partition(&self) -> Check<Partition<'_>> {
+        let shape =
+            "journal requires fetch, optional nonempty, partitioned parallel for and terminal exit";
+        fn exit(node: &Node) -> Check<(&str, bool)> {
+            match node {
+                Node::Exit { outcome, failed } => Ok((outcome.as_str(), *failed)),
+                _ => Err("journal requires a terminal exit".into()),
+            }
+        }
+        let Node::Fetch(fetch, rest) = &self.entry else {
+            return Err(shape.into());
+        };
+        let (body, empty) = match rest.as_ref() {
+            Node::Decide(Test::Nonempty(slot), yes, no) if slot == fetch => {
+                (yes.as_ref(), Some(exit(no)?))
+            }
+            other => (other, None),
+        };
+        let Node::ForEach {
+            slot,
+            policy: policy @ Iteration::Partitioned { .. },
+            action,
+            next,
+        } = body
+        else {
+            return Err(shape.into());
+        };
+        if slot != fetch || action.steps.iter().any(|s| s.key.is_none()) {
+            return Err(
+                "journal requires local row actions without additional database calls".into(),
+            );
+        }
+        Ok(Partition {
+            fetch: *fetch,
+            empty,
+            policy,
+            action,
+            done: exit(next)?,
+        })
+    }
+}
+
+/// Replay cursor over one immutable result. Only row positions and terminal
+/// decisions are exposed to the journal. Schedules are always re-derived.
+#[cfg(unix)]
+pub(crate) struct Work<'a> {
+    request: Request<'a>,
+    pass: Partition<'a>,
+    rows: Vec<Row>,
+    batches: Vec<Vec<usize>>,
+    pub(crate) completed: usize,
+    pub(crate) terminal: Option<(&'a str, bool)>,
+}
+
+#[cfg(unix)]
+impl<'a> Request<'a> {
+    pub(crate) fn acquisition(&self) -> Check<(usize, &Row)> {
+        let i = self.program.partition()?.fetch;
+        Ok((
+            self.program.steps[i].operation,
+            self.payload(i).expect("linked query arguments"),
+        ))
+    }
+
+    pub(crate) fn register(self, app: &Application, observation: &[Json]) -> Check<Work<'a>> {
+        let pass = self.program.partition()?;
+        let Action::Catalog(query) = &app.ops[self.program.steps[pass.fetch].operation].action
+        else {
+            unreachable!("linked fetch")
+        };
+        let rows = capture(query, observation.to_vec())?;
+        self.preflight_rows(app, pass.action, &rows, pass.policy)?;
+        let batches = pass.policy.batches(&rows)?;
+        let terminal = rows.is_empty().then_some(pass.empty.unwrap_or(pass.done));
+        Ok(Work {
+            request: self,
+            pass,
+            rows,
+            batches,
+            completed: 0,
+            terminal,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl<'a> Work<'a> {
+    pub(crate) fn next(&self) -> Option<&[usize]> {
+        if self.terminal.is_some() {
+            return None;
+        }
+        self.batches.get(self.completed).map(Vec::as_slice)
+    }
+
+    // Each batch uses the same worker budget, rejection priority and
+    // sequential row interpreter as an ephemeral iteration. No adapter
+    // can acquire new input when folding committed events.
+    pub(crate) async fn advance(
+        &mut self,
+        app: &Application,
+        apply: impl Fn(usize, &str, Option<&Row>) -> Check<bool> + Sync,
+    ) -> Check<()> {
+        let batch = self.next().ok_or("instance already terminal")?;
+        let action = self.pass.action;
+        let run = |&i: &usize| {
+            let mut input = self.request.input.clone();
+            input.extend_from_slice(&self.rows[i]);
+            let apply = &apply;
+            async move {
+                let bound = action.bind_row(app, input)?;
+                bound
+                    .walk(
+                        app,
+                        apply,
+                        &|_, _| std::future::ready(Err("unexpected journal read".to_owned())),
+                        &std::convert::identity,
+                    )
+                    .await
+            }
+        };
+        let exit = parallel_rows([batch], run, true).await?;
+        self.completed += 1;
+        self.terminal =
+            exit.or_else(|| (self.completed == self.batches.len()).then_some(self.pass.done));
+        Ok(())
     }
 }
 

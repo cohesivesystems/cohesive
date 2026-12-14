@@ -216,11 +216,21 @@ A storage fault drains the current batch, reports the first fault in ID
 order and prevents new batches. Authored rejection edges handle only domain
 decisions. A workflow cannot atomically roll back multiple commits.
 
-The local profile rejects scheduled continuations, requested recovery,
+The in-memory profile rejects scheduled continuations, requested recovery,
 cancellation policies beyond waiting for completion, winner projections,
 retry policies and external effects at load time. See the
 [Lean capability summary](../lean/README.md#inspect-process-capabilities).
-There is no durable replay, event delivery or implicit authentication.
+This profile provides no durable replay, event delivery or implicit authentication.
+
+### Durable keyed iteration
+
+[Resume a packing order](DURABLE.md) on Unix with
+`cohesive-runtime resume FILE DIR INSTANCE DEPLOYMENT PINS`.
+This target requires `continueAttempt`, `durableAtomicEntity` and a
+single keyed loop over a captured scalar query. It records one batch per
+activation. All instances in the directory share a local entity repository.
+Use a dedicated directory for each application revision. The host rejects
+HTTP and volatile JSON Lines serving for this profile.
 
 ### Scheduled process journal
 
