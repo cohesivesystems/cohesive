@@ -1,3 +1,4 @@
+using Cohesive.Sdk.Discovery;
 using System.Collections.Immutable;
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
@@ -27,12 +28,12 @@ internal sealed record WorkspaceDiscovery(
         return new([
             Entry(DomainDocumentReaders.RelationKind,
                 "Typed PostgreSQL relations over external tables. ReadTable, composite keys, LeftJoin, missing rows, composed GroupBy, Sum and All.",
-                DevelopmentMcpServer.ExternalPostgresTopic),
+                SdkCatalog.ExternalPostgres),
             Entry(TransitionDefinitionDocuments.Kind.Value,
                 "Transition Assurance for offline execution and generated cases. Simulation for generated inputs."),
             Entry(Cohesive.Execution.InteractionContractDocuments.Kind.Value,
                 "External HTTP requests, typed rejections and keyed recovery. BindIdempotentJson for transport. RequestEffect + DeliverFrom for durable PostgreSQL delivery.",
-                DevelopmentMcpServer.ProviderTopic),
+                SdkCatalog.ProviderRequests),
             Entry(ProcessDefinitionDocuments.Kind.Value,
                 "Typed process composition and durable execution with a configured adapter.")
         ], inventory.Page.Items, inventory.Page.Total, inventory.Page.NextOffset);
@@ -74,10 +75,10 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Inspect(id, expectedSnapshot, pointer, offset, limit, sourceOffset, sourceLimit));
 
     [McpServerTool(Name = "check", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Validate exported documents with host-registered domain validators. Does not build source, prove runtime invariants, link external contracts, or validate target realization. Check changedInputs and domainValidationAvailable.")]
-    public WorkspaceResult<WorkspacePage<JsonElement>> Check(string expectedSnapshot, int offset = 0, int limit = 20, int diagnosticOffset = 0)
+    [Description("Validate one exact exported id or a page of documents with host-registered domain validators. Does not build source, prove runtime invariants, link external contracts, or validate target realization. Check changedInputs and domainValidationAvailable.")]
+    public WorkspaceResult<WorkspacePage<JsonElement>> Check(string expectedSnapshot, int offset = 0, int limit = 20, int diagnosticOffset = 0, string? id = null)
     {
-        var checkedWorkspace = Invoke(() => workspace.Check(expectedSnapshot, offset, limit, diagnosticOffset));
+        var checkedWorkspace = Invoke(() => workspace.Check(expectedSnapshot, id, offset, limit, diagnosticOffset));
         // .NET 10 schema inference cannot serialize default ImmutableArray constructor parameters
         // in DocumentDiagnosticEvidence. Preserve the existing diagnostic wire contract as JSON here;
         // do not introduce a second diagnostic model merely to accommodate transport schema inference.
@@ -95,15 +96,9 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
     [McpServerTool(Name = "learn", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Look up a runnable typed relation for externally owned PostgreSQL tables, ReadTable mappings, joins and grouped sums with topic=external-postgres. For external HTTP providers, idempotent requests and terminal rejections use topic=provider-requests. For durable delivery from persisted entity state use topic=entity-delivery. Omit topic for host guidance. No snapshot required.")]
-    public DevelopmentGuide Learn(string? topic = null) => topic switch
-    {
-        null => guide,
-        DevelopmentMcpServer.ExternalPostgresTopic => DevelopmentMcpServer.ExternalPostgresGuide,
-        DevelopmentMcpServer.DeliveryTopic => DevelopmentMcpServer.DeliveryGuide,
-        DevelopmentMcpServer.ProviderTopic => DevelopmentMcpServer.ProviderGuide,
-        _ => throw new McpException($"Unknown learn topic '{topic}'. Available: {DevelopmentMcpServer.ExternalPostgresTopic}, {DevelopmentMcpServer.ProviderTopic}, {DevelopmentMcpServer.DeliveryTopic}.")
-    };
+    [Description("Discover SDK features with topic=capabilities and an optional query in ordinary words. Use a returned topic for a focused guide. Examples include external-postgres for typed queries, provider-requests for HTTP and entity-delivery for durable work. Omit both for host guidance. No snapshot required.")]
+    public DevelopmentGuide Learn(string? topic = null, string? query = null) =>
+        topic is null && query is null ? guide : Invoke(() => DevelopmentMcpServer.Learn(topic ?? "capabilities", query));
 
     [McpServerTool(Name = "references", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find direct consumers of a definition identity in the expected snapshot. Expected is the authored exact reference; Available null means missing, and IsContentMatch verifies content; IsExactMatch also requires revision equality. Missing revisions are unknown, not stale. Review IncompleteDefinitions; this is not transitive impact or compatibility analysis.")]

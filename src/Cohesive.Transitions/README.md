@@ -1,5 +1,7 @@
 # Cohesive.Transitions
 
+[Machine-bound transitions and retries](machine-replay.md)
+
 ## Instance composition
 
 `DomainModel` offers optional instance authoring over `DomainModelBuilder`: declare entities in the derived constructor and use inherited `Definition`. First access freezes the builder and caches the exact immutable entity catalog; late additions fail. Explicit authoring uses no reflection discovery or virtual construction hook. Optional scoped discovery uses the same POCO shape projection.

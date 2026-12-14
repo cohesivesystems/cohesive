@@ -11,6 +11,10 @@ with a `learnTopic`, call `learn` with that `topic` to open its runnable example
 describes the server's catalog. Check the project's package references and versions before use.
 The index does not establish installation or target support and does not affect snapshot identity.
 
+Use `learn(topic: "capabilities")` for the SDK index or `learn(query: "atomic database transaction")` to find a guide by goal.
+The standalone `cohesive find` and `cohesive learn` commands use the same catalog.
+Pass an exact definition `id` to `check` with the expected snapshot to validate just that subject.
+
 For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
 bind keyed lookup and submit, and recover a typed business rejection. For persistent work in a mapped PostgreSQL
 entity, `learn(topic: "entity-delivery")` shows how to bind receipt transitions and recover a lost reply.

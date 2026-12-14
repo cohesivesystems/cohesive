@@ -1,0 +1,97 @@
+using System.Text;
+using Cohesive.Cli;
+using Cohesive.Sdk.Discovery;
+using Cohesive.Adapters.Mcp.Development;
+using System.Text.Json;
+
+namespace Cohesive.Semantics.Tests;
+
+public sealed class DiscoveryCommandTests
+{
+    static async Task<(int Exit, string Output, string Error)> Run(params string[] args)
+    {
+        using var output = new MemoryStream();
+        using var errors = new StringWriter();
+        var io = new CommandIo(Stream.Null, output, errors);
+        int code = await Sdk.Cli.Program.Create(io).RunAsync(args);
+        return (code, Encoding.UTF8.GetString(output.ToArray()).TrimEnd(), errors.ToString());
+    }
+
+    [Fact]
+    public async Task CliAndMcpProduceIdenticalGuidanceWithoutAnExport()
+    {
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "host guide"));
+        var index = await Run("capabilities");
+        Assert.Equal(0, index.Exit);
+        Assert.Equal(tools.Learn("capabilities").Content, index.Output);
+        Assert.Equal("host guide", tools.Learn().Content);
+        foreach (var topic in SdkCatalog.Topics)
+        {
+            var guide = await Run("learn", topic.Topic);
+            Assert.Equal(0, guide.Exit);
+            Assert.Contains(topic.Package, guide.Output);
+            Assert.Equal(tools.Learn(topic.Topic).Content, guide.Output);
+            if (topic.Source is null) continue;
+            var sample = await Run("example", topic.Topic);
+            Assert.Equal(0, sample.Exit);
+            Assert.Contains(sample.Output, guide.Output);
+            Assert.Contains("using ", sample.Output);
+        }
+    }
+
+    [Theory]
+    [InlineData("durable external HTTP requests", "entity-delivery")]
+    [InlineData("atomic database transaction", "postgres-transactions")]
+    [InlineData("grouping missing rows", "external-postgres")]
+    [InlineData("state machine retry", "machine-replay")]
+    [InlineData("test boundaries offline", "assurance")]
+    public async Task GoalsRankFocusedTopics(string goal, string first)
+    {
+        var result = await Run("find", goal);
+        Assert.Equal(0, result.Exit);
+        Assert.StartsWith(first + " ", result.Output);
+        Assert.Equal(SdkCatalog.Learn("capabilities", goal), result.Output);
+        Assert.InRange(result.Output.Split('\n').Length, 1, 5);
+    }
+
+    [Fact]
+    public async Task InvalidRequestsNeverResolveArbitraryFiles()
+    {
+        Assert.NotEqual(0, (await Run("learn", "../README.md")).Exit);
+        Assert.NotEqual(0, (await Run("example", "machine-replay")).Exit);
+        Assert.NotEqual(0, (await Run("find", new string('x', 181))).Exit);
+        Assert.Contains("No topic matched", (await Run("find", "unrecognizedWord")).Output);
+        Assert.Throws<ArgumentException>(() => SdkCatalog.Learn("machine-replay", "other"));
+    }
+
+    [Fact]
+    public async Task LookupRequiresMatchingLockOrManifest()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var file = Path.Combine(root.FullName, "Cohesive.Semantics.1.0.0.nupkg");
+            using (var zip = System.IO.Compression.ZipFile.Open(file, System.IO.Compression.ZipArchiveMode.Create))
+                System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(zip, typeof(SemanticWorkspace).Assembly.Location,
+                    "lib/net10.0/Cohesive.Semantics.dll");
+            var project = Path.Combine(root.FullName, "packages.lock.json");
+            var manifest = Path.Combine(root.FullName, "dependency-manifest.json");
+            File.WriteAllText(project, """{"dependencies":{"net10":{"Cohesive":{"resolved":"1.0.0","contentHash":"other"}}}}""");
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file)));
+            File.WriteAllText(manifest, JsonSerializer.Serialize(new { packageVersion = "1.0.0",
+                packages = new[] { new { file = Path.GetFileName(file), sha256 = hash } } }));
+            string[] args = ["lookup", "SemanticWorkspace.Describe", "--feed", root.FullName, "--lockfile", project];
+            Assert.NotEqual(0, (await Run(args)).Exit);
+            string[] withManifest = [.. args, "--manifest", manifest];
+            var response = await Run(withManifest);
+            Assert.Equal(0, response.Exit);
+            using var result = JsonDocument.Parse(response.Output);
+            Assert.True(result.RootElement.GetProperty("items")[0].GetProperty("optional").GetBoolean());
+            File.AppendAllText(file, "modified");
+            var rejected = await Run(withManifest);
+            Assert.NotEqual(0, rejected.Exit);
+            Assert.Contains("manifest", rejected.Error);
+        }
+        finally { root.Delete(true); }
+    }
+}

@@ -7,7 +7,7 @@ using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 
-namespace Cohesive.Adapters.Mcp.Development;
+namespace Cohesive.Sdk.Discovery;
 
 internal sealed record SdkMember(string Package, string Version, string Namespace, string Signature, string? Summary, bool Optional);
 internal sealed record SdkSearch(ImmutableArray<SdkMember> Items, int Total, int? NextOffset, int IndexedPackages,
