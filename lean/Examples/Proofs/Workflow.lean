@@ -1,4 +1,6 @@
+import Cohesive.Portable.Schedule
 import Examples.Store
+import Examples.Shared.Shipping
 
 /-!
 # Scheduled process authoring and inspection
@@ -10,53 +12,18 @@ open Cohesive Cohesive.Portable
 open scoped Cohesive.WorkflowSyntax
 namespace Shipping
 
-private def shipment : IR.Process.Ref := ⟨"shipping/request", 1⟩
-private def delivered : IR.Process.Ref := ⟨"shipping/delivered", 1⟩
-private def tracking : IR.Process.Binding := ⟨"tracking", ⟨"shipping/receipt", 1⟩⟩
-private def cleanup : IR.Process.Child where
-  process := ⟨"shipping/cancel", 1⟩
-  contract := ⟨"shipping/cancellation", 1⟩
-  returned := "cancelled"
-  failed := "reconcile"
-
-/-- Wait for delivery and publish the notification independently. A deadline or
-refusal takes an explicit failure edge. Both successful paths must arrive. -/
-def ship := workflow "shipping/ship" 1 {
-  input (shape { order : text, dueAt : integer })
-  returns CheckResult
-
-  effect (.request shipment {} (some tracking) (some { scope := "shipment" }) [
-    { caseId := "accepted", next := { target := "start" } },
-    { caseId := "refused", next := { target := "rejected" } } ])
-  resume start {
-    effect (.fork [
-      { id := "notify", entry := { target := "notifyCarrier" } },
-      { id := "confirm", entry := { target := "awaitDelivery" } }
-    ] ⟨2, 2, 2, 1, []⟩ "complete")
-  }
-  resume notifyCarrier {
-    effect (.emitEvent ⟨"shipping/started", 1⟩ { binding := "tracking" } { target := "complete" })
-  }
-  resume awaitDelivery {
-    effect (.awaitMatch [
-      { id := "delivery", priority := 0,
-        source := .interaction delivered ⟨"notice", delivered⟩ none none,
-        next := { target := "complete" } },
-      { id := "deadline", priority := 1, source := .timer { fields := ["dueAt"] },
-        next := { target := "rejected" } }
-    ] { retentionMs := 86400000 })
-  }
-  resume complete { effect (.join { mode := .all } { target := "confirmed" }) }
-  resume confirmed { return .present }
-  resume rejected { fail .unknown }
-}
-
 /-- Recovery and cancellation belong to the process, independently of HTTP. -/
 def scheduled : Application :=
-  { store with workflows := [.pack { ship with recovery := .continueAttempt, finalizer := some cleanup }],
+  { store with workflows := [durable],
                endpoints := [.jsonLines "order" orderSummary] }
 
 #guard scheduled.processModels.isOk
+#guard (Schedule.compile durable).isOk
+#guard !(Schedule.compile ship).isOk
+#guard !(Schedule.compile {durable with finalizer := none}).isOk
+#guard Schedule.replay [.accept, .delivered, .expired] == none
+#guard Schedule.replay [.accept, .cancel, .published] == none
+#guard Schedule.replay [.accept, .cancel, .cleaned] == some .cancelled
 #guard !(ship.preflight ("1", 100, ())).isOk
 
 private def isolated := workflow "shipping/isolated" 1 {

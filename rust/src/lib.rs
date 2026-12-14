@@ -32,6 +32,8 @@ pub use plan::{Plan, package};
 mod host;
 #[cfg(feature = "host")]
 pub use host::{Host, Runtime};
+#[cfg(feature = "host")]
+pub use plan::schedule::Schedule;
 
 #[cfg(any(test, not(feature = "host")))]
 mod wasm;

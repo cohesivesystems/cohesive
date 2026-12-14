@@ -307,6 +307,82 @@ def check_entities(directory):
     print("8 Lean release decisions, typed contracts, references and partition isolation passed")
 
 
+def check_schedule(directory):
+    import fcntl
+    entry = EXAMPLES / "Scheduled" / "Shipping.lean"
+    path = directory / "shipping.cohesive"
+    run(CLI, "schedule", entry, path)
+    doc = json.loads(path.read_bytes())
+    revision, model = doc["sha256"], doc["model"]
+    fixtures = json.loads(run("lake", "env", "lean", "--run", entry, "fixtures").stdout)
+    start = {"start": {"order": "42", "dueAt": 100}}
+    accept = {"settle": {"case": model["accept"], "receipt": "receipt-42"}}
+    delivered = {"delivered": {"contract": model["signal"], "at": 100}}
+    inputs = {"accept": accept, "refuse": {"settle": {"case": model["refuse"]}},
+              "delivered": delivered, "expired": {"clock": 100}, "published": "published",
+              "cancel": "cancel", "cleaned": {"finalize": model["cleanup"]["returned"]},
+              "reconcile": {"finalize": model["cleanup"]["failed"]}}
+
+    # Every call boots a fresh process without Lean, Z3 or a prior memory image.
+    def resume(instance, key=None, action=None, *, error=None, pin=revision, artifact=path):
+        body = None if key is None else {"revision": pin, "record": {"id": key, "action": action}}
+        p = subprocess.run([RUNTIME, "resume", artifact, directory, instance], text=True,
+                           input=json.dumps(body), capture_output=True, timeout=10,
+                           env=dict(os.environ, PATH=""))
+        if error:
+            assert p.returncode and error in p.stderr, (error, p.stderr)
+        else:
+            assert not p.returncode, p.stderr
+            return json.loads(p.stdout)
+
+    outcomes = set()
+    for index, (events, phases) in enumerate(fixtures):
+        instance = f"trace{index}"
+        state = resume(instance, "begin", start, pin=None)
+        assert state["phase"] == phases[0] and state["pending"][0]["input"] == start["start"]
+        for i, event in enumerate(events, 1):
+            state = resume(instance, event, inputs[event])
+            assert state["phase"] == phases[i] and state["version"] == i + 1
+            assert state == resume(instance)
+            if event == "accept":
+                publish, wait = state["pending"]
+                assert publish["receipt"] == "receipt-42" and wait["dueAt"] == 100
+                assert publish["key"] != wait["key"]
+            if event == "cancel":
+                assert state["pending"][0]["child"] == model["cleanup"]["process"]
+        assert state["pending"] == [] and state["outcome"]
+        outcomes.add(state["outcome"])
+        # Retried IDs return current work without entering a second activation.
+        assert resume(instance, "begin", start, pin=None) == state
+        assert resume(instance, events[-1], inputs[events[-1]]) == state
+    assert outcomes == {"Confirmed", "Refused", "Expired", "cancelled", "reconcile"}
+
+    resume("probe", "begin", {"start": {"order": "42", "dueAt": "bad"}}, error="expected Integer")
+    resume("probe", "begin", start)
+    resume("probe", "settle", accept, pin="stale", error="revision")
+    pending = resume("probe", "settle", accept)
+    journal = directory / "probe.journal"
+    previous = journal.read_bytes()
+    resume("probe", "settle", "cancel", error="conflicting")
+    resume("probe", "early", {"clock": 99}, error="unsupported")
+    resume("probe", "late", {"delivered": delivered["delivered"] | {"at": 101}}, error="late")
+    resume("probe", "bad", {"delivered": {"contract": model["event"], "at": 1}}, error="unsupported")
+    with (directory / "probe.lock").open("r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        resume("probe", "blocked", "published", error="instance lock")
+    assert journal.read_bytes() == previous and resume("probe") == pending
+    journal.write_bytes(previous.replace(b"receipt-42", b"receipt-43"))
+    resume("probe", error="SHA-256")
+    journal.write_bytes(previous)
+    alternate = directory / "alternate.cohesive"
+    write_model(alternate, model | {"deliveryFirst": False})
+    resume("probe", artifact=alternate, error="revision mismatch")
+    model["machine"]["states"][0][1][0][1] = model["machine"]["initial"]
+    write_model(alternate, model)
+    resume("probe", artifact=alternate, error="invalid schedule edges")
+    print(f"{len(fixtures)} Lean schedules matched restart, duplicate, cancellation and deadline checks")
+
+
 def check_application(directory):
     run("lake", "build", "Examples.Store")
     run("lake", "env", "lean", "Tests/References.lean")
@@ -992,5 +1068,7 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
     check_inventory(directory)
     check_order_service(directory)
     check_application(directory)
+    if os.name == "posix":
+        check_schedule(directory)
     check_live(directory, entry, artifact)
     print("portable application checks passed")

@@ -82,6 +82,61 @@ retry policies and external effects at load time. See the
 [Lean capability summary](../lean/README.md#inspect-process-capabilities).
 There is no durable replay, event delivery or implicit authentication.
 
+### Scheduled process journal
+
+On Unix, `cohesive schedule ENTRY FILE.cohesive` and
+`cohesive-runtime resume FILE.cohesive DIR INSTANCE` provide a separate
+execution target for [shipping](../lean/Examples/README.md#resume-a-shipment-across-restarts).
+The [planner](src/plan/schedule.rs) checks the digest, contract identities,
+input shape and finite acyclic activation table. Lean selects the next
+state, terminal token, branch obligations and tie priority during lowering.
+Rust validates supplied observations and follows those edges. A trusted
+producer and adapter must agree on the versioned external contracts.
+
+The driver accepts one JSON value on stdin. Use `null` to inspect an
+existing instance. To advance it, send a `record` with a stable `id` and
+an `action`. After the first start, include the returned top-level
+`revision` alongside `record`. IDs use letters, digits, underscore and
+hyphen. Instance IDs have a 128-byte limit. Keep one directory per
+deployment and one unique instance ID per attempt.
+
+| Action | Accepted observation |
+| --- | --- |
+| `{"start":{...}}` | Complete typed input including an integer deadline |
+| `{"settle":{"case":"...","receipt":"..."}}` | Request settlement with a nonempty opaque receipt on acceptance. Omit the receipt on refusal |
+| `"published"` | Adapter confirms publication of the receipt |
+| `{"delivered":{"contract":{"id":"...","revision":1},"at":99}}` | Matching notification before the deadline or at equality when delivery wins |
+| `{"clock":100}` | Explicit time at or after the deadline |
+| `"cancel"` | Cancel an accepted, unfinished request and request cleanup |
+| `{"finalize":"..."}` | Report the child result under its declared return or failure case |
+
+Time is supplied in milliseconds from one agreed epoch. The adapter must
+order observations, including submitting a winning delivery before a clock
+tick at the same instant. Once committed, the first eligible observation
+settles the wait. Timeout still drains publication. Cancellation transfers
+responsibility to the finalizer. It cannot retract an external publication.
+The journal retains delivery IDs for its entire lifetime. Keep it for at
+least the declared retention period.
+
+The [journal](src/host/journal.rs) requires a private existing directory
+on a local filesystem with advisory locking, atomic rename and directory
+sync. A cooperating writer locks one instance, verifies its history, replays
+from the start and checks the new observation before replacing the file.
+Each successful write synchronizes the file and directory before returning
+pending work. On contention or an uncertain reply, retry the same record.
+Identical duplicates return the latest state. Conflicting reuse fails.
+Treat the journal as sensitive. Its checksum detects corruption and provides
+no authentication. A crash before rename can leave an ignored temporary file.
+
+Use the stable `pending[].key` for idempotent external dispatch. Delivery
+and acknowledgement can be separated by crashes, so downstream systems must
+deduplicate retries. This prototype supplies pending work to a trusted local
+adapter. It has no background dispatcher, automatic clock, distributed lease,
+retention collector or general child-process executor. The HTTP service
+continues to reject scheduled effects.
+
+### Linked application publication
+
 Both adapters use the same dispatch function. Run one per process. The
 HTTP development watcher holds one revision across an entire workflow.
 Compatible publication preserves all roots and counters. A changed root

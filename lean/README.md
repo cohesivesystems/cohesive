@@ -167,15 +167,22 @@ Rebuild previously linked workflow artifacts to get the new process format.
 | Lean authoring and inspection | Receipt and result bindings, request outcomes and compensation scopes, events, signals, scheduled forks and joins, interaction waits, timers, replies and durable cuts |
 | Lean authoring and inspection | Child processes, partition work, cross-activation recurrence, recovery and cancellation finalizers |
 
-[Shipping](Examples/Proofs/Workflow.lean) shows `effect` and `resume` with
+[Shipping](Examples/Shared/Shipping.lean) shows `effect` and `resume` with
 a request, concurrent notification and delivery wait, deadline, join and
 cleanup. After `lake build Examples.Proofs.Workflow`, import that module
 and evaluate `Shipping.scheduled.processModels`. The
 [adapter instructions](Cohesive/Portable/Process.lean) carry explicit
-contract references and binding paths. A scheduler still has to resolve
-external contracts, check binding availability on each path and implement
-durability. The local host rejects the entire application if a workflow
-requires those capabilities. The format covers the node families in
+contract references and binding paths. The HTTP and JSON Lines host rejects an application that requires
+a scheduler.
+
+A separate [schedule compiler](Cohesive/Portable/Schedule.lean) admits
+one bounded profile. A request settles, then publication and a timed
+interaction proceed in parallel with an all-join and a cancellation
+finalizer. It checks receipt use, deadlines, control transfers, scope and
+the supported policy choices. Lean reduces the graph to a finite table
+that Rust can resume using a local journal. The [restart example](Examples/README.md#resume-a-shipment-across-restarts)
+shows how to drive the adapter. External schema resolution, arbitrary
+activation graphs and distributed recovery remain open. The format covers the node families in
 `Cohesive.Processes` with a narrower expression language and a separate
 JSON encoding.
 
