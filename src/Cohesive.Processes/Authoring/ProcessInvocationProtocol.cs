@@ -240,6 +240,8 @@ public sealed class ProcessInvocationProtocol<TInput, TResult>
 public static class ProcessInvocationProtocolAuthoring
 {
     static readonly IClrTypeRefMapper TypeMapper = new DefaultClrTypeRefMapper();
+    internal static ValueContract FailureContract { get; } = new(TypeMapper.Map(typeof(ProcessChildFailure), null));
+    internal static ValueContract LifecycleContract { get; } = new(TypeMapper.Map(typeof(ExecutionTerminalOutcomeKind), null));
 
     /// <summary>Authors the Request/Reply protocol for invoking an exact canonical child Process.</summary>
     /// <typeparam name="TInput">CLR authoring type of the child Process input.</typeparam>
@@ -335,16 +337,14 @@ public static class ProcessInvocationProtocolAuthoring
         var resultSchema = new InteractionValueSchema(
             definition.Result,
             resultSchemaRevision ?? new($"{requestDefinitionId.Value}/result/{requestRevisionId.Value}"));
-        var failureContract = new ValueContract(TypeMapper.Map(typeof(ProcessChildFailure), null));
-        var terminalKindContract = new ValueContract(TypeMapper.Map(typeof(ExecutionTerminalOutcomeKind), null));
         var failureSchema = new InteractionValueSchema(
-            failureContract,
+            FailureContract,
             failureSchemaRevision ?? new($"{requestDefinitionId.Value}/failure/{requestRevisionId.Value}"));
         var cancelledSchema = new InteractionValueSchema(
-            terminalKindContract,
+            LifecycleContract,
             cancelledSchemaRevision ?? new($"{requestDefinitionId.Value}/cancelled/{requestRevisionId.Value}"));
         var terminatedSchema = new InteractionValueSchema(
-            terminalKindContract,
+            LifecycleContract,
             terminatedSchemaRevision ?? new($"{requestDefinitionId.Value}/terminated/{requestRevisionId.Value}"));
         ImmutableArray<RequestTerminalOutcomeDefinition> terminalOutcomes =
         [

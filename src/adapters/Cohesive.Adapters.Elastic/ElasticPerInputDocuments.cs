@@ -37,14 +37,14 @@ public class ElasticPerInputDocuments<TValue, TDocument>(ElasticsearchClient cli
         if (exists.ApiCallDetails.HttpStatusCode != 404) throw Failure(exists.ApiCallDetails.HttpStatusCode, "inspect-index");
         var created = await client.Indices.CreateAsync(name, ct);
         if (!created.IsValidResponse && created.ElasticsearchServerError?.Error.Type != "resource_already_exists_exception")
-            throw Failure(created.ApiCallDetails.HttpStatusCode, "create-index");
+            throw Failure(created.ApiCallDetails.HttpStatusCode, "create-index", created.ElasticsearchServerError?.Error.Type);
     }
 
     /// <inheritdoc />
     public async Task ReplaceAsync(MaterializationGenerationId generation, string input, TValue value, CancellationToken ct)
     {
         var result = await client.IndexAsync(projectDocument(input, value), i => i.Index(Index(generation)).Id(input), ct);
-        if (!result.IsValidResponse) throw Failure(result.ApiCallDetails.HttpStatusCode, "write-page");
+        if (!result.IsValidResponse) throw Failure(result.ApiCallDetails.HttpStatusCode, "write-page", result.ElasticsearchServerError?.Error.Type);
     }
 
     /// <inheritdoc />
@@ -63,10 +63,11 @@ public class ElasticPerInputDocuments<TValue, TDocument>(ElasticsearchClient cli
                 a => a.Remove(r => r.Index(Index(old)).Alias(Id.Value).MustExist(true)),
                 a => a.Add(r => r.Index(Index(next)).Alias(Id.Value))), ct)
             : await client.Indices.UpdateAliasesAsync(u => u.Actions(a => a.Add(r => r.Index(Index(next)).Alias(Id.Value))), ct);
-        if (!result.IsValidResponse || !result.Acknowledged) throw Failure(result.ApiCallDetails.HttpStatusCode, "promote-index");
+        if (!result.IsValidResponse || !result.Acknowledged) throw Failure(result.ApiCallDetails.HttpStatusCode, "promote-index", result.ElasticsearchServerError?.Error.Type);
     }
 
-    static ElasticMaterializationTransportException Failure(int? status, string operation) =>
-        new(status, "elasticsearch.perInputIndex", status is null || ElasticMaterializationRetryPolicy.IsRetryableStatus(status.Value),
+    static ElasticMaterializationTransportException Failure(int? status, string operation, string? errorType = null) =>
+        new(status, "elasticsearch.perInputIndex", errorType == "cluster_block_exception" ||
+            status is null || ElasticMaterializationRetryPolicy.IsRetryableStatus(status.Value),
             $"Elasticsearch did not acknowledge {operation} (status {status?.ToString() ?? "unavailable"}).");
 }

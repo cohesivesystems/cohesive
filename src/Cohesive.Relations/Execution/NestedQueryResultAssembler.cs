@@ -47,7 +47,15 @@ public static class NestedQueryResultAssembler
             }
         }
         for (var index = 0; index < definition.Collections.Length; index++)
-            parent = parent.WithField(definition.Collections[index].Target, ObservationValue.FromArray([.. children[index].Values]));
+        {
+            var collection = definition.Collections[index];
+            IEnumerable<ObservationValue> items = children[index].Values;
+            // The identity map has already deduplicated and ordered children. Stable sorting
+            // keeps ordinal ties even when the projection omits the identity property.
+            if (collection.OrderBy is { } order && children[index].Count > 1)
+                items = items.OrderBy(item => item.GetProperty(order.Segments[0].Segment!).GetInt64());
+            parent = parent.WithField(collection.Target, ObservationValue.FromArray([.. items]));
+        }
         return parent;
     }
 

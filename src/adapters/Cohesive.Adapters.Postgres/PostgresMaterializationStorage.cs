@@ -191,15 +191,24 @@ public sealed class PostgresMaterializationStorage
 
     /// <summary>Bind a hosted catch-up worker to an initialized flat target whose selected field
     /// is the identity of the prepared relation root. The target binding determines the durable generation and worker lease.</summary>
-    public async Task<PostgresRootedRowsWorker<TRow>> BindRowsWorkerAsync<TRow>(NpgsqlDataSource database,
+    public Task<PostgresRootedRowsWorker<TRow>> BindRowsWorkerAsync<TRow>(NpgsqlDataSource database,
         PostgresLogicalReplicationConnectionFactory replication, ReadOnlyMemory<byte> positionKey, string slotGeneration,
         PostgresMaterializedRows<TRow> target, System.Linq.Expressions.Expression<Func<TRow, string>> rootKey,
-        TimeSpan interval, PostgresRowsSchedule? schedule = null, CancellationToken cancellationToken = default)
+        TimeSpan interval, PostgresRowsSchedule? schedule = null, CancellationToken cancellationToken = default) =>
+        BindRowsWorkerAsync(database, database, replication, positionKey, slotGeneration, target, rootKey, interval, schedule, cancellationToken);
+
+    /// <summary>Bind a worker with a separate unpooled, non-enlisting lease source. Both sources are borrowed.</summary>
+    public async Task<PostgresRootedRowsWorker<TRow>> BindRowsWorkerAsync<TRow>(NpgsqlDataSource database,
+        NpgsqlDataSource operatorDataSource, PostgresLogicalReplicationConnectionFactory replication,
+        ReadOnlyMemory<byte> positionKey, string slotGeneration, PostgresMaterializedRows<TRow> target,
+        System.Linq.Expressions.Expression<Func<TRow, string>> rootKey, TimeSpan interval,
+        PostgresRowsSchedule? schedule = null, CancellationToken cancellationToken = default)
     {
+        PostgresSessionLease.RequireUnpooled(operatorDataSource, nameof(operatorDataSource));
         if (interval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(interval));
         var partition = await BindPartitionAsync(database, replication, positionKey, slotGeneration, cancellationToken);
         var digest = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(target.PublicationIdentity));
-        return new(database, this, target, rootKey, partition, System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(digest),
+        return new(database, operatorDataSource, this, target, rootKey, partition, System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(digest),
             Convert.ToHexStringLower(digest), interval, schedule);
     }
 }

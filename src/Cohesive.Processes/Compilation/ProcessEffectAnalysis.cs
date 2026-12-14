@@ -226,7 +226,8 @@ public sealed record ProcessEffectSummary
 /// <summary>Single compiler authority for deriving Process effect and resource evidence.</summary>
 internal static class ProcessEffectAnalyzer
 {
-    internal static ProcessEffectSummary Analyze(CanonicalProcessDefinition definition)
+    internal static ProcessEffectSummary Analyze(CanonicalProcessDefinition definition,
+        ImmutableHashSet<ExecutionDefinitionReference> nonEmittingOperations)
     {
         var effects = ImmutableArray.CreateBuilder<ProcessEffectSite>();
         var resources = ImmutableArray.CreateBuilder<ProcessResourceRequirement>();
@@ -253,6 +254,9 @@ internal static class ProcessEffectAnalyzer
             {
                 AddEffect(node, ProcessEffectKind.DurableWait);
                 AddEffect(node, ProcessEffectKind.ExternalInteraction);
+                if (node is RequestProcessNode { Compensation.Corrects: not null } ||
+                    request.Outcomes.Any(branch => branch.OnCancellation != null))
+                    AddEffect(node, ProcessEffectKind.Compensation);
                 AddResource(node, request.Contract.Definition, ProcessResourceAccessKind.Coordinate);
                 continue;
             }
@@ -260,15 +264,16 @@ internal static class ProcessEffectAnalyzer
             switch (node)
             {
                 case InvokeTransitionProcessNode invocation:
-                    // ProcessOperationResult currently permits canonical emissions and definition links do not yet
-                    // carry a closed effect summary, so host operations must remain conservative for scope analysis.
+                    // The general host contract permits emissions. Only exact target evidence narrows it.
                     AddEffect(node, ProcessEffectKind.AggregateMutation);
-                    AddEffect(node, ProcessEffectKind.ExternalInteraction);
+                    if (!nonEmittingOperations.Contains(invocation.Transition))
+                        AddEffect(node, ProcessEffectKind.ExternalInteraction);
                     AddResource(node, invocation.Transition, ProcessResourceAccessKind.Mutate);
                     break;
                 case EvaluateRelationProcessNode evaluation:
                     AddEffect(node, ProcessEffectKind.Observation);
-                    AddEffect(node, ProcessEffectKind.ExternalInteraction);
+                    if (!nonEmittingOperations.Contains(evaluation.Relation))
+                        AddEffect(node, ProcessEffectKind.ExternalInteraction);
                     AddResource(node, evaluation.Relation, ProcessResourceAccessKind.Observe);
                     break;
                 case EmitEventProcessNode emission:

@@ -179,7 +179,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         var childKey = AddSlot(source, key);
         var child = new NestedQueryChildBuilder<TResult, TChild>(this, author.ResultShape<TChild>(), childKey);
         configure(child);
-        collections.Add(new(path, childKey, child.Complete()));
+        collections.Add(new(path, childKey, child.Complete()) { OrderBy = child.OrderField });
         return this;
     }
 
@@ -236,7 +236,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
     /// <summary>Declares one parameter-free rooted relation, retaining the same portable nested-result mappings.</summary>
     /// <param name="id">Stable relation identity; its name defaults to this identity.</param>
     /// <returns>A typed relation from which keyed live reads and materialization hydration can be derived.</returns>
-    /// <exception cref="ArgumentException">The key is not a direct root field or the declaration contains parameters.</exception>
+    /// <exception cref="ArgumentException">The key is not a direct root field, differs from the inferred page identity, or the declaration contains parameters.</exception>
     /// <exception cref="InvalidOperationException">This builder is complete.</exception>
     public RootedRelation<TResult> BuildRelation(RelationId id)
     {
@@ -254,8 +254,17 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         if (!compilation.IsSuccessful)
             throw new ArgumentException(string.Join("; ", compilation.Diagnostics.Select(diagnostic =>
                 $"{diagnostic.Code} at {diagnostic.Location}: {diagnostic.Message}")), nameof(id));
+        // Check the shared identity convention without requiring in-memory placement for keyed reads.
+        var plan = compilation.Plan!;
+        var rootShape = plan.InputContract.Sources.Single(s => s.Role == RelationQuerySourceInputRole.RelationRoot).Shape;
+        var graphSnapshot = plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == rootShape.GraphId).Graph;
+        var projection = (ProjectQueryNode)definition.Body.Nodes.Single(n => n.Id == definition.Output.Node);
+        if (RelationQueryInMemorySources.DefaultStringIdentity(graphSnapshot.GetShape(rootShape)) is { } pageIdentity
+            && (RootedRelation<TResult>.RootKey(definition, projection) is not FieldExpr key
+                || key.Path != FieldPath.FromField(pageIdentity)))
+            throw new ArgumentException($"The root projection must use the page identity '{pageIdentity}'.", nameof(id));
         built = true;
-        return new(compilation, author.SnapshotSourceTypes(compilation.Plan!));
+        return new(compilation, author.SnapshotSourceTypes(plan));
     }
 
     /// <summary>Build a flat, parameter-free projection with a single declared root key.
@@ -351,6 +360,22 @@ public sealed class NestedQueryChildBuilder<TResult, TChild> where TResult : cla
     }
     internal NestedQueryChildBuilder(NestedQueryResultBuilder<TResult> owner, ClrAuthoringShape<TChild> shape, FieldPath identity)
     { this.owner = owner; this.shape = shape; this.identity = identity; }
+
+    internal FieldPath? OrderField { get; private set; }
+
+    /// <summary>Sort by a mapped Int32 field ascending, breaking ties by ordinal child identity.</summary>
+    public NestedQueryChildBuilder<TResult, TChild> OrderBy(Expression<Func<TChild, int>> key) => SetOrder(key);
+
+    /// <summary>Sort by a mapped Int64 field ascending, breaking ties by ordinal child identity.</summary>
+    public NestedQueryChildBuilder<TResult, TChild> OrderBy(Expression<Func<TChild, long>> key) => SetOrder(key);
+
+    NestedQueryChildBuilder<TResult, TChild> SetOrder<TKey>(Expression<Func<TChild, TKey>> key)
+    {
+        if (completed || OrderField is not null)
+            throw new InvalidOperationException("Specify child order once during collection configuration.");
+        OrderField = NestedQueryResultBuilder<TResult>.Target(shape, key);
+        return this;
+    }
 
     /// <summary>Maps the collection's selected identity without repeating its expression or projection slot.</summary>
     /// <param name="target">Direct string child property receiving the collection identity.</param>

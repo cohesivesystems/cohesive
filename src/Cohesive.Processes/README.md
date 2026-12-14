@@ -3,6 +3,11 @@
 `Cohesive.Processes` describes typed workflows that coordinate Relations, Transitions, requests, events, signals,
 waits, parallel work, recurrence, and terminal outcomes without binding the workflow to one runtime.
 
+[Atomic process scopes](../../docs/decisions/atomic-process-scopes.md) let a finite process declare
+its required isolation with `metadata.RequireAtomicity(ProcessIsolation.Serializable)`. The PostgreSQL
+binding executes mapped transitions and point reads in one transaction. A bodyless subject command
+can use `ServiceMutation.ForSubject` to generate the process.
+
 [Declarative machine reactions](Machines/README.md) select committed entity movements and lower typed
 target-command projections into ordinary Processes. The tender example demonstrates receipt-backed
 completion, target guard rejection and exact-operation recovery.
@@ -130,6 +135,325 @@ ambient service survives into the persisted definition.
 - Fork/Join, child Processes, bounded partitions, and bounded recurrence.
 - Cancellation finalization, compensation requirements, retries, and recovery policy.
 - Static validation, capability realization, simulation, reference execution, and durable-runtime interpretation.
+
+## Compensate committed requests
+
+Declare a scope inside an existing `ProcessModel.Execute`. In this shipping example the warehouse
+reserves inventory and the bank authorizes payment before the carrier books a shipment.
+
+```csharp
+var scope = process.Scope("shipping", bindings, ShippingOutcome.InterventionRequired)
+    .CompensateOnFailure();
+
+var reservation = await scope.Effect(reserve, order, compensate: release,
+    onRefused: ShippingOutcome.Rejected, id: new("reserve"));
+if (reservation == "short")
+    return process.Fail(ShippingOutcome.OutOfStock);
+
+var authorization = await scope.Effect(authorize, order, compensate: revoke,
+    onRefused: ShippingOutcome.Compensated, id: new("authorize"));
+if (order == "withdraw")
+{
+    await scope.Compensate();
+    return ShippingOutcome.Withdrew;
+}
+
+await scope.Effect(book, order, onRefused: ShippingOutcome.Compensated, id: new("book"));
+await scope.Complete();
+
+await process.EmitEvent(booked, reservation);
+return ShippingOutcome.Completed;
+```
+
+| Trigger | Recovery and outcome |
+|---|---|
+| Reservation refused | Fails with `Rejected` without releasing anything |
+| Short reservation | Releases inventory and fails with `OutOfStock` |
+| Withdrawal after authorization | Revokes payment, releases inventory and returns `Withdrew` |
+| Booking refused | Revokes payment, releases inventory and fails with `Compensated` |
+| Booking succeeds | Closes the scope, emits the booking event and returns `Completed` |
+| A later step fails after completion | Leaves the booking and its earlier commitments intact |
+| Correction refused | Fails with `InterventionRequired` before releasing earlier dependencies |
+| Ambiguous effect or correction | Waits for reconciliation or escalation before proceeding |
+
+A definitive refusal of a scoped request unwinds all earlier commitments still owned by the scope and its ancestors.
+`CompensateOnFailure()` extends recovery to authored failures and termination.
+At the root, use `await scope.Compensate()` immediately before a return to request recovery explicitly.
+An explicit request followed by `return process.Fail(...)` unwinds once.
+The application owns the result type and the outcome names.
+
+Give each provider protocol one result attesting commitment and typed failures that guarantee
+no commitment. The correction takes the entire committed receipt, including every key it needs.
+Supply a durable binding catalog built with `BindDurably` and use the same bindings for execution.
+Providers must honor the declared idempotency keys, reconciliation lookup and retention window.
+A timeout or lost response cannot establish refusal.
+
+The generator emits ordinary Process request nodes. Each exit gets a reverse path through
+the receipts available at that point. With N paired effects, the refusal paths alone generate
+N × (N − 1) / 2 corrective requests. A final booking refusal adds N more. The generator warns
+with `COHPC008` above 128 corrective request nodes across all exits. This counts the static
+graph, independent of how many requests run for one order. Use
+[compensation inspection](#inspect-compensation) to distinguish confirmed recovery from intervention.
+A worker restart resumes the durable attempt. A crash alone does not trigger compensation.
+
+Use one root scope in the Process body with `ProcessRecoveryPolicy.ContinueAttempt`.
+Register effects on the straight-line path. Branches can request recovery or return early.
+Only confirmed receipts participate in compensation. By default the scope runs
+from its declaration to process exit. To continue with independent work, call
+`await scope.Complete()` once in the root body. Completion ends recovery ownership on the
+success path. Receipt values stay readable and the process can now emit events, send replies
+or run transitions. A later failure cannot trigger the completed scope's corrections.
+Reusing the scope or completing it conditionally produces a compiler error.
+
+Completion is a control-flow boundary. It adds no database commit, durable checkpoint or
+atomic publication guarantee. Use the ordinary event delivery and recovery policies for
+downstream work.
+
+Inside the scope, the generator rejects plain `process.Effect` calls, child invocations,
+entity transitions, event emission, signal sends and replies. A transition receipt alone
+does not specify a correction. Put independent work outside the scope or express reversible
+work as a scoped request with its own correction. Reads and durable cuts can still occur
+between effects.
+
+An unpaired final effect must lead directly to a successful return or `scope.Complete()`.
+Atomic database scopes cannot include these effects.
+Corrections are observable operations and provide no global isolation.
+See the [executable shipping fixture](../Cohesive.Tests/ExecutionKernel/ProcessCompensationScopeTests.cs).
+
+### Reverse independent effects together
+
+Once stock is reserved, the bank can authorize payment while the carrier holds a slot.
+Booking needs both. Declare that dependency by putting the independent requests in one
+group between the reservation and booking.
+
+```csharp
+var shipping = process.Scope("shipping", bindings, "review")
+    .CompensateOnFailure()
+    .CompensateOnCancellation("cancelled");
+var stock = await shipping.Effect(reserve, order, release, "unavailable");
+await shipping.Parallel([
+    shipping.Branch("payment", authorize, stock, revoke),
+    shipping.Branch("carrier", hold, stock, drop)
+], "declined", id: new("checkout"));
+var label = await shipping.Effect(book, order, unbook, "no carrier");
+await shipping.Complete();
+return "shipped";
+```
+
+| What happens | Recovery |
+|---|---|
+| Payment refused, carrier reply lost | Reconcile the hold. Drop the slot only if confirmed, then release stock. |
+| Both refuse | Release stock without issuing either group correction. |
+| Booking refused | Revoke payment and drop the slot in parallel. Release stock after both confirm. |
+| One reversal refused | Wait for its sibling. Stop at `review` and retain stock. |
+| A result stays ambiguous | Keep the original operation for reconciliation or intervention. Never infer refusal from a timeout. |
+
+Use at least two uniquely named inline branches. Each takes its own typed request and
+correction. The group owns the receipts and exposes no individual return values.
+Receipt and acknowledgement contracts must require non-null results. The group ID and
+branch names participate in durable identity. Keep them stable across replay.
+
+A fully committed group reverses as one dependency level. A partially committed group
+checks its members in reverse ordinal name order, skipping refusals and stopping at the
+first refused correction. The local `RunRequestsAsync` driver admits sibling requests
+and dispatches one at a time. The Durable Task worker can execute both concurrently.
+Groups support nested ownership and explicit failure recovery. No isolation or global
+rollback is implied.
+
+With `CompensateOnCancellation` the checkout waits for every durably emitted request.
+If cancellation arrives after payment was emitted but before the carrier request was
+emitted, the carrier never receives a request. A confirmed payment still needs revoking.
+If both requests were emitted, the group waits for both outcomes before reversing any
+receipts. A lost reply keeps the shipment in `Cancelling` pending reconciliation.
+
+Cancellation during reversal finishes the outstanding corrections exactly once in
+the plan, including siblings still waiting to be emitted. Providers still need durable
+deduplication or reconciliation. Stock stays reserved until all required corrections
+confirm. A refused correction ends in `CancellationFailed` with the intervention result.
+
+See the [parallel shipping tests](../Cohesive.Tests/ExecutionKernel/ParallelCompensationTests.cs)
+for nested ownership, replay, native restart and scheduler overlap.
+
+### Replace an authorization while keeping inventory reserved
+
+Open a child when a process may need to undo just the most recent group of effects.
+Here the warehouse keeps the stock reservation while the bank reverses the first authorization.
+
+```csharp
+var shipping = process.Scope("shipping", bindings, ShippingOutcome.InterventionRequired)
+    .CompensateOnFailure();
+var stock = await shipping.Effect(reserve, order, release, ShippingOutcome.Rejected);
+
+var provisional = shipping.Nested("provisional");
+var initial = await provisional.Effect(authorize, order, revoke, ShippingOutcome.Compensated);
+await provisional.Compensate();
+
+var payment = shipping.Nested("replacement");
+var replacement = await payment.Effect(authorize, order, revoke, ShippingOutcome.Compensated);
+await payment.Complete();
+
+await shipping.Effect(book, order, onRefused: ShippingOutcome.Compensated);
+return ShippingOutcome.Completed;
+```
+
+- `provisional.Compensate()` reverses only the child's receipts, newest first. The parent
+  resumes after confirmed reversal. A lost response requires reconciliation. A refused
+  reversal stops for intervention before another authorization can start.
+- `payment.Complete()` transfers its receipts to the immediate parent. If booking fails
+  definitively, shipping revokes the replacement and releases inventory. It never revokes
+  the provisional authorization twice.
+- A refusal inside a child unwinds the whole active chain. With `CompensateOnFailure()`,
+  an authored failure inside a child does the same.
+
+Use unique constant child names and open and close children in the straight-line body.
+Only the innermost scope can issue effects. Each child inherits the root bindings, failure
+policy and intervention outcome. Give each child effect a correction and close the child
+before returning success. Only completion of the root ends recovery ownership.
+
+### Cancel a shipment with confirmed receipts
+
+Use `CompensateOnCancellation` on the root scope to handle an accepted cooperative
+`CancelProcessCommand`. Choose a result that identifies cancellation separately from
+ordinary failure and intervention.
+
+```csharp
+var shipping = process.Scope("shipping", bindings, "review")
+    .CompensateOnFailure()
+    .CompensateOnCancellation("cancelled");
+var stock = await shipping.Effect(reserve, order, release, "unavailable");
+var payment = shipping.Nested("payment");
+var authorization = await payment.Effect(authorize, order, revoke, "declined");
+await payment.Complete();
+var booking = await shipping.Effect(book, order, unbook, "no carrier");
+await shipping.Complete();
+return "shipped";
+```
+
+A durably emitted request is already an obligation. Cancellation can still dispatch
+or reconcile that request, even if the provider has yet to see it. The worker settles
+the exact occurrence and starts no subsequent forward step. If the customer cancels
+while authorization is pending, the outcome determines which receipts can be reversed.
+
+| Evidence | What happens |
+|---|---|
+| Bank confirms authorization | Revoke the payment, then release stock |
+| Bank definitively refuses authorization | Release only stock |
+| Reply lost | Reconcile using the original identity. Keep control in `Cancelling` until resolved or escalated for intervention |
+| Cancellation arrives during a reversal | Settle that reversal once, then continue with earlier receipts |
+| Reversal refused | Stop at `CancellationFailed` with the intervention result |
+| All corrections confirmed | Finish as `Cancelled` with the declared cancellation result |
+
+Before the first emission or after root completion, cancellation has no scoped receipts
+to reverse. A timer or ordinary request after `Complete()` therefore cancels immediately.
+While settling a scoped request, retrying the same cancellation keeps the existing wait.
+A different cancellation command is rejected.
+
+Stopping a worker or cancelling a .NET call leaves durable recovery to the
+next worker. Neither action requests business cancellation.
+
+Every effect in a cancellable scope needs a correction, including booking. Keep reads,
+timers and other waits outside it. Nested scopes and `scope.Parallel` groups are
+supported. This excludes arbitrary forks, partitioned work, child invocations and a separate
+`process.OnCancellation` finalizer. The [shipping tests](../Cohesive.Tests/ExecutionKernel/ProcessCancellationCompensationTests.cs)
+exercise cancellation, concurrent replies, reconciliation and restart.
+
+### Inspect compensation
+
+After a booking refusal, an operator needs to know whether payment was revoked
+and whether stock is still reserved. Inspect the exact compiled revision.
+
+```csharp
+var report = plan.InspectCompensation(decision.State);  // Reference interpreter
+var restored = checkpoint.InspectCompensation(plan);   // Native durable store
+var scheduled = result.InspectCompensation(plan);       // Durable Task result
+```
+
+For a retained scheduler execution, use the physical instance ID. A failed root
+orchestration can still have a durable terminal handoff containing all its receipts.
+
+```csharp
+var repository = new DurableTaskProcessExecutionRepository(client);
+var (state, evidence) = await repository.GetCompensationAsync(context, instanceId, plan);
+if (evidence is { HasScopedRequests: true })
+{
+    foreach (var effect in evidence.Effects)
+        Console.WriteLine($"{effect.Forward.Node.Value} {effect.Forward.Status} {effect.Status}");
+}
+```
+
+The scheduler read distinguishes `NotFound`, `InProgress`, `TerminalArtifactUnavailable`
+and `Available`. Only the last supplies evidence. A live reference decision or native
+checkpoint can be inspected between requests. `HasScopedRequests` is false for
+unannotated definitions, including older revisions. An empty effect list alone
+cannot establish that a prior execution did no work.
+
+| Observation | Meaning |
+|---|---|
+| `Forward.Status == Confirmed` | The exact request consumed a successful reply. |
+| `Status == Eligible` | A confirmed receipt has a reachable correction. Dependencies and guards still apply. |
+| `Status == Compensating` | The process has issued a correction and awaits a definitive answer. |
+| `Status == Compensated` | The correction consumed its own confirmation. |
+| `Unresolved` on a request or correction | Evidence remains inconclusive. Consult the durable operation status and reconciliation count. |
+| `RequiresIntervention` | A correction was refused or the supplied ledger records escalation. |
+
+`CorrectionContract` identifies the planned protocol. `Correction` is present only
+after issuance. `Trigger` identifies refusal, authored failure, explicit reversal
+or cancellation at issuance. A later cancellation preserves the original trigger
+of a correction already in flight. `NestedScope` identifies the declaring child
+even after it transfers ownership. Rows are sorted by forward node ID, independent
+of provider reply order.
+
+A shipment can end `Failed` with every confirmed effect compensated. A successful
+replacement can include a reversed provisional payment. Check `Terminal`,
+`Cancellation` and each receipt independently. The report contains identities
+and outcomes only. It omits payloads, payment details and terminal values.
+
+See the [inspection tests](../Cohesive.Tests/ExecutionKernel/ProcessCompensationInspectionTests.cs)
+for the same checkout assertions across all three runtimes.
+The [fulfillment recovery guide](../../docs/quality/fulfillment-recovery.md) covers
+carrier refusal, withdrawal, lost reversal replies and worker takeover.
+
+### Inspect nested recovery
+
+The plan builder records the current receipt boundary when each child opens. Completing
+a child leaves its receipts with the parent. Compensating the child detaches only those
+receipts and builds ordinary corrective requests. Neither `Nested()` nor `Complete()`
+adds a node or a durable checkpoint, so the trace shows requests and their outcomes
+without separate scope-open or scope-close events.
+
+Treat the name passed to `Nested` as a stable identifier. Explicit child reversal puts
+that name in the request node IDs, for example `/nested/provisional/compensate/`.
+Renaming that child changes the identity of its reversal work. Keep the original
+definition available for in-flight attempts and deploy a rename as a new revision.
+A child that only completes has no separate reversal path.
+
+## Wait for owned children on cancellation
+
+For a batch such as carrier checks, use `ForEachPartition` with `AwaitAll` and `Propagate`.
+Register an exact `OnCancellation` Process on the parent to **wait for child closure**
+before acknowledging withdrawal. Without that finalizer, ordinary propagated cancellation
+can finish on the parent while children are still closing.
+
+The native adapter can take the compiled parent to bind the typed child protocols.
+
+```csharp
+var plans = new ProcessChildPlanCatalog([checkPlan, withdrawalPlan]);
+var adapter = new ProcessChildDurableOperationAdapter(childRuntime, plans, parentPlan);
+```
+
+Register the adapter and both durable Request bindings on the parent runtime.
+The compiled parent replaces the previous list of request references. If different
+child protocols run in separate stores, pass `request: check.Request` to restrict an
+adapter to one declared protocol. Both runtimes verify the deployed child and terminal
+schemas during registration. The token and wait identity are checked at dispatch.
+
+Resume `RunRequestsAsync` with the original start receipt. A cycle can consume every
+ready closure together. A child still awaiting a provider can require additional
+dispatch or reconciliation cycles. Inspect the parent control mode and child closures
+before reporting cancellation. Provider reconciliation remains separate.
+
+See the [owned child decision](../../docs/decisions/owned-child-processes.md) and
+[executable carrier checks](../Cohesive.Tests/ExecutionKernel/OwnedChildScopeTests.cs).
 
 ## Identity and durability
 

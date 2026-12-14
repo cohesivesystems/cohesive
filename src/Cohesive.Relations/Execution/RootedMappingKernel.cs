@@ -35,6 +35,7 @@ sealed class RootedMappingKernel<TResult> where TResult : class
     readonly Write[] parentFields;
     readonly Write[] childFields;
     readonly string collection;
+    readonly int orderSlot;
     readonly bool[] allowNull;
     readonly ShapeGraph graph;
     readonly Shape shape;
@@ -43,7 +44,7 @@ sealed class RootedMappingKernel<TResult> where TResult : class
     readonly record struct StagedRow(ObservationValue[] Fields, ObservationValue[][] Items);
 
     RootedMappingKernel(Edge[] forwards, Edge inverse, Filter? filter, Read identity, Read childIdentity,
-        Write[] parentFields, Write[] childFields, string collection, bool[] allowNull, ShapeGraph graph, Shape shape)
+        Write[] parentFields, Write[] childFields, string collection, bool[] allowNull, ShapeGraph graph, Shape shape, int orderSlot)
     {
         this.forwards = forwards;
         this.inverse = inverse;
@@ -53,6 +54,7 @@ sealed class RootedMappingKernel<TResult> where TResult : class
         this.parentFields = parentFields;
         this.childFields = childFields;
         this.collection = collection;
+        this.orderSlot = orderSlot;
         this.allowNull = allowNull;
         this.graph = graph;
         this.shape = shape;
@@ -172,18 +174,22 @@ sealed class RootedMappingKernel<TResult> where TResult : class
                     && expected.Value?.IsSatisfiedByConstant(ObservationValue.Null) == true);
         }
         var graph = plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == assembly.Shape.GraphId).Graph;
+        var orderSlot = -1;
+        if (group.OrderBy is { } order)
+        {
+            if (!order.TryGetDirectFieldName(out var name)) return null;
+            orderSlot = Array.FindIndex(children, field => field.Target == name);
+            if (orderSlot < 0) return null;
+        }
         return new([.. edges.SkipLast(1)], edges[^1], filter, identity, childIdentity, parents, children,
-            collection, nullable, graph, graph.GetShape(assembly.Shape.ShapeId));
+            collection, nullable, graph, graph.GetShape(assembly.Shape.ShapeId), orderSlot);
     }
 
     internal bool TryMap(List<(string Id, Observation Value)> roots, RelationQueryInMemorySources sources,
-        int limit, CancellationToken token, Func<ObservationValue, TResult> materialize, string? childOrderField, out TResult[] values)
+        int limit, CancellationToken token, Func<ObservationValue, TResult> materialize, out TResult[] values)
     {
         values = [];
-        var orderSlot = -1;
-        if (childOrderField is not null)
-            orderSlot = Array.FindIndex(childFields, field => field.Target == childOrderField);
-        if (childOrderField is not null && (orderSlot < 0 || typed is null)) return false;
+        if (orderSlot >= 0 && typed is null) return false;
         token.ThrowIfCancellationRequested();
         var children = sources.BoundChildren(inverse.Contract.Input.Id);
         // Bound all potentially acquired occurrences, including one positive read allowance per stage.

@@ -715,6 +715,12 @@ and authority from the declaration, admits an attached target, and returns
 are implicit in binding. Host/client ownership and target-specific configuration
 remain at their existing native boundaries.
 
+Settlement succeeds when PostgreSQL confirms a flush position at or beyond the requested LSN. The adapter waits up to `PostgresLogicalReplicationSourcePolicy.SettlementDrainTimeout` (default two seconds) for cleanup. A pending read keeps its iterator and session until it finishes. A slow close preserves confirmed progress, caller cancellation and the original classification of any failure.
+
+When PostgreSQL still reports the slot active, or starting replication races with another reader (SQLSTATE `55006`), the adapter reports `SlotBusy`. Binding and source operations recheck availability using `MaximumReconnectAttempts` and `ReconnectDelay`. An active slot prevents a second stream from opening. An incompatible or missing slot still fails with `SlotUnavailable`.
+
+Startup requires a successful initial pass. After startup, if the source exhausts its retries on a busy slot, the rows worker releases its lease and waits one second before polling again. Consecutive busy passes double that delay up to 30 seconds. A successful pass resets it. Check `pg_replication_slots.active_pid` if contention persists. The adapter does not terminate another backend.
+
 The source's `Reads.PartitionScope.CanonicalValue` also determines the physical
 placement subject; there is no independent Partition option to drift. Database
 identity and checkpoint authority are likewise supplied once by the declaration.
@@ -833,10 +839,13 @@ continue through the ordinary state/history write path even when their field val
 
 Declare the flat row fields and their owning root with `RowsByRoot<TRow>().From(...).Key(...).Field(...).BuildRows(...)`.
 The mapped root identity is shared by typed reads, affected-root discovery and keyed publication. A second impact relation is unnecessary.
+The rows worker can use a pooled data source for ordinary reads and checkpoints. Pass a separately configured `PostgresAsyncRowsOptions.OperatorDataSource` with `Pooling=false` and `Enlist=false` for its lease. The operator source must reach the same database and effective role. Keep it alive through worker shutdown. If the registration already uses an unpooled, non-enlisting source, the worker can use it directly. `PostgresSessionLease.AcquireAsync` enforces the same settings.
+
 For a PostgreSQL partition, select asynchronous maintenance explicitly:
 
 ```csharp
-var rows = persistence.MaterializeAsyncRows(projection, "order_availability", partition);
+var rows = persistence.MaterializeAsyncRows(projection, "order_availability", partition,
+    new() { OperatorDataSource = operators });
 await rows.InitializeAsync();
 var worker = await rows.BindWorkerAsync(replicationConnectionFactory, positionKey);
 services.AddHostedService(_ => worker);
@@ -869,6 +878,25 @@ fields. Its shape overload accepts an imported CLR mapping. Declare the identity
 Native `Prepare(query)` selects the demanded inputs and fields for each direct row-array query,
 uses the existing placement and compilation diagnostics, and caches preparation by request.
 Read table declarations do not create tables or verify their contents.
+
+For a group of existing tables, configure local defaults in one callback.
+
+```csharp
+storage.ReadTables(tables =>
+{
+    tables.UseOrdinalTextEquality();
+    tables.Table<SiteMeter>().Identity(m => m.MeterId).Column(m => m.MeterId, column: "code");
+    tables.Table<SiteRule>().Identity(r => new { r.Site, r.MeterId });
+}, schema: "telemetry");
+```
+
+Table names default to snake_case CLR names, here `site_meter` and `site_rule`. Pass
+`Table<SiteRule>("limits", schema: "shared")` for a physical override. The group defaults to
+`public`. Ordinal text equality opts top-level string fields into C collation for equality only.
+Individual text settings override the group. Other groups and entity mappings are unaffected.
+For both scalar and composite keys, declare `Identity` and per-field `Column` in either order.
+A scalar key cannot have conflicting explicit names or options. Composite key defaults admit
+individual component overrides. Repeated column declarations fail at setup.
 
 Grouped `Where(g => g.All(row => predicate))` accepts a scalar key or a constructor key and
 projects `g.Key` or its members with `Select`. A group exists only when it contains input rows.
@@ -915,3 +943,34 @@ Build checks scalar encodings, complete coverage and collisions including the ve
 collations, foreign keys, checks and schema initialization in the storage declaration. No migration is inferred.
 Declare `TransitionReceipts` there, then share `registration.ForServices(await bindings.PrepareReceiptsAsync(database))`
 across typed repository lookups. The registration retains the host's explicit authority.
+
+### Publish a per-input index on request
+
+By default the hosted worker finishes the first generation before startup returns. For a service
+that can keep answering from its source, configure the same worker before hosting it.
+
+```csharp
+var index = new PostgresPerInputIndex<Page[]>(database, binding)
+    .Watch<Stock>(stockTable)
+    .PublishOnDemand(error => error is ElasticMaterializationTransportException { Retryable: true }
+                              or NpgsqlException { IsTransient: true });
+services.AddHostedService(_ => index);
+// In the publication endpoint
+await index.RequestPublicationAsync(ct);
+```
+
+Startup installs transactional capture and pins the mode in the definition. Use a fresh target
+namespace when changing modes. Before a request, Active is zero and Building is null. The request
+commits the intent to build generation 1 without scanning inputs or contacting the target. On
+repeated requests the same generation remains scheduled or active. BeginAsync is for later rebuilds.
+
+The hosted loop retries classified failures at a fixed interval (one second by default). The
+predicate can log the exception. Other errors propagate, as do failures from manual RunOnceAsync.
+After a restart the worker reattaches to pending or active work. A failed preparation can repeat the
+key scan. A lost replacement acknowledgment can repeat a complete document write and increment
+its physical version. This is at-least-once delivery.
+
+Serve from the source until StatusAsync reports a nonzero Active. Applications that support reads
+during source outages should retain the active routing decision or read the published alias directly.
+A fixed parent is still required for WatchThrough. A changing assignment table needs its own
+invalidation strategy.

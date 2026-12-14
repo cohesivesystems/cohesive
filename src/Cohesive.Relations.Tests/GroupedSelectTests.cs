@@ -1,5 +1,6 @@
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Serialization;
+using Cohesive.Relations.IR;
 
 namespace Cohesive.Relations.Tests;
 
@@ -42,6 +43,84 @@ public sealed class GroupedSelectTests
         var nested = expected.EvaluateInMemory(default, s => s.Bind(rows), 10);
         Assert.Equal(values.OrderBy(r => r.Sku), nested
             .Select(r => new { Sku = r.Key.Item, r.Units, r.Key.Order, r.Cost }).OrderBy(r => r.Sku));
+    }
+
+    sealed record Counted(string Id, int Batch, int Count);
+    sealed record BatchKey(int Batch);
+
+    [Fact]
+    public void SumOnlyPredicateUsesTheDeclaredWidthAndProjectsTheKey()
+    {
+        var query = RelationQuery.Expression().Source<Counted>().GroupBy(x => x.Batch)
+            .Where(g => g.Sum(x => checked((long)x.Count)) > int.MaxValue)
+            .Select(g => new BatchKey(g.Key))
+            .BuildArrayQuery(new("passes"), new("Passes"));
+        Counted[] values = [new("A", 2, int.MaxValue), new("B", 2, 1), new("C", 1, int.MaxValue)];
+        Assert.Equal([new BatchKey(2)], query.EvaluateInMemory(default, s => s.Bind(values), 10));
+        Assert.Empty(query.EvaluateInMemory(default, s => s.Bind(Array.Empty<Counted>()), 10));
+    }
+
+    [Fact]
+    public void FilterAndProjectionShareOneAggregatePerDistinctSelector()
+    {
+        var query = RelationQuery.Expression().Source<Counted>()
+            .GroupBy(x => new { x.Batch })
+            .Where(g => g.Sum(x => (long)x.Count) > int.MaxValue && g.All(x => x.Count > 0))
+            .Select(group => new { group.Key.Batch, Units = group.Sum(row => (long)row.Count),
+                Positive = group.All(row => row.Count > 0) })
+            .BuildArrayQuery(new("shared"), new("Shared"));
+        var aggregate = Assert.Single(query.CompilationRequest.DefinitionDocument.Definition.Body.Nodes.OfType<AggregateQueryNode>());
+        Assert.Equal(2, aggregate.Aggregates.Length);
+        Counted[] values = [new("A", 2, int.MaxValue), new("B", 2, 1), new("C", 1, int.MaxValue)];
+        Assert.Equal(new { Batch = 2, Units = 2147483648L, Positive = true },
+            Assert.Single(query.EvaluateInMemory(default, s => s.Bind(values), 10)));
+    }
+
+    [Fact]
+    public void ProjectAllAfterSumCanReturnFalse()
+    {
+        var query = RelationQuery.Expression().Source<Counted>().GroupBy(x => x.Batch)
+            .Where(g => g.Sum(x => x.Count) > 0)
+            .Select(g => new { Batch = g.Key, Positive = g.All(x => x.Count > 0) })
+            .BuildArrayQuery(new("positive"), new("Positive"));
+        Counted[] values = [new("A", 2, 2), new("B", 2, -1), new("C", 1, 0)];
+        Assert.Equal(new { Batch = 2, Positive = false },
+            Assert.Single(query.EvaluateInMemory(default, s => s.Bind(values), 10)));
+    }
+
+    [Fact]
+    public void IndependentProjectionsDoNotShareNewSelectors()
+    {
+        var groups = RelationQuery.Expression().Source<Line>().GroupBy(l => l.Order)
+            .Where(g => g.All(l => l.Quantity > 0));
+        var units = groups.Select(g => new Total(g.Key, g.Sum(l => l.Quantity)));
+        var cost = groups.Select(g => new Total(g.Key, g.Sum(l => l.Quantity * l.Price)));
+        Line[] rows = [new("1", "A", "X", 2m, 3m), new("2", "B", "Y", 0m, 5m)];
+        Assert.Equal([new Total("A", 2m)], units.BuildArrayQuery(new("units"), new("Units"))
+            .EvaluateInMemory(default, s => s.Bind(rows), 10));
+        Assert.Equal([new Total("A", 6m)], cost.BuildArrayQuery(new("cost"), new("Cost"))
+            .EvaluateInMemory(default, s => s.Bind(rows), 10));
+    }
+
+    [Fact]
+    public void ConflictingSelectorsAndUnsupportedAggregatesFailDuringAuthoring()
+    {
+        var groups = RelationQuery.Expression().Source<Counted>().GroupBy(x => x.Batch)
+            .Where(g => g.Sum(x => x.Count) > 0 && g.All(x => x.Count > 0));
+        Assert.Throws<ArgumentException>(() => groups.Select(g => new { g.Key, Other = g.Sum(x => x.Batch) }));
+        Assert.Throws<ArgumentException>(() => groups.Select(g => new { g.Key, Wide = g.Sum(x => (long)x.Count) }));
+        Assert.Throws<ArgumentException>(() => groups.Select(g => new { g.Key, Other = g.All(x => x.Count > 1) }));
+        Assert.Throws<ArgumentException>(() => groups.Select(g => new { g.Key, Size = g.Count() }));
+    }
+
+    [Fact]
+    public void GroupedPredicatesRejectUnsupportedTermsAtSetup()
+    {
+        var groups = RelationQuery.Expression().Source<Counted>().GroupBy(x => x.Batch);
+        Assert.Throws<ArgumentException>(() => groups.Where(g => g.Sum(x => (double)x.Count) > 1));
+        Assert.Throws<ArgumentException>(() => groups.Where(g => g.Sum(x => x.Count) > g.Sum(x => x.Batch)));
+        Assert.Throws<ArgumentException>(() => groups.Where(g => g.All(x => x.Count > 0))
+            .Select(g => new BatchKey(g.First().Batch)));
     }
 
     [Fact]

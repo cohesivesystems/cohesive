@@ -383,6 +383,64 @@ Its `BindAsync` borrows host-registered resources and validates required metadat
 not reference API or infrastructure packages. Each provider remains responsible for its native configuration
 and guarantees; composition never upgrades independent sources to a shared snapshot.
 
+### Rooted synchronization plans
+
+`Materialization.Synchronize` compiles the change inputs for a single-root paged
+view. Pass the same `RootedRelation<Route>` used for hydration and a provider
+`MaterializationSourceDescriptor` per feed. The example assumes three descriptors
+obtained from the corresponding sources. The PostgreSQL logical replication
+adapter exposes one as `source.Descriptor`. The facility descriptor in the
+[contract tests](../Cohesive.Tests/RootedSynchronizationTests.cs) is synthetic.
+
+```csharp
+var result = Materialization.Synchronize(new("load-search"), routes)
+    .From<Load>(new("loads"), loads, maximumItems: 32, maximumBytes: 1_000_000)
+    .From<Stop>(new("stops"), stops, maximumItems: 32, maximumBytes: 1_000_000)
+    .From<Facility>(new("facilities"), facilities, maximumItems: 16, maximumBytes: 1_000_000)
+    .Compile();
+
+if (result.Artifact is { } plan)
+    Console.WriteLine(System.Text.Encoding.UTF8.GetString(plan.CanonicalBytes()));
+else
+    foreach (var diagnostic in result.Diagnostics)
+        Console.WriteLine($"{diagnostic.Code} at {diagnostic.Location} {diagnostic.Message}");
+```
+
+The relation supplies the route for each image. A load uses its own identity.
+An inverse stop traversal uses `LoadId` on both images so moving a stop from A
+to B refreshes both loads. A facility uses its identity to find roots through
+the persisted traversal input, including lookups that were missing at backfill.
+When the root shape has a default string identity, `BuildRelation` rejects a
+different projection key. Both `From<T>` and `ChangeKeys<T>` require one input
+per shape across all roles. This excludes a load with a parent-load traversal
+as well as separate pickup and drop facility traversals. A typed change could
+affect both roles. Selecting just one would skip refreshes. A role-specific
+read can still select the parent traversal. Unknown or duplicate bindings fail
+during authoring. Missing feeds and insufficient provider guarantees produce
+diagnostics and no partial plan.
+
+Each source must prove bounded, at-least-once complete mutation delivery with
+before images and baseline catch-up. A provider may support a current resumable
+cut without exposing the start of its retained history. The selected evidence
+preserves that distinction and transaction limits. A settlement decision is
+included only when the source advertises the `ExplicitSettlement` guarantee.
+For transaction-aligned feeds a whole transaction can exceed a
+page target within the provider's hard limits.
+
+The plan references the exact compiled relation revision. Its fingerprint covers
+the canonical input order, routes, feed and source identities, domains, bounds
+and selected evidence. For a fixed profile ID, raising a selected provider limit
+changes the plan fingerprint even if the requested budget stays the same.
+Unselected evidence is excluded. The fingerprint identifies the exact proof
+used to compile the plan. A changed proof calls for revalidation and does
+not by itself invalidate stored positions. Checkpoint compatibility still
+depends on source continuity and dependency routes.
+
+Treat the JSON as a derived artifact. Recompile from source to change it. Compilation performs no I/O and cannot verify a live feed's
+image schema or retention window. Checkpointing, subscription and deployment
+validation still belong to the [Load Search example](../../eng/examples/load-search)
+pending the runtime work in [#698](https://github.com/cohesivesystems/cohesive/issues/698).
+
 ### Partitioned materialization composition
 
 `MaterializationPartitionedRebuildCompiler` binds a canonical materialization and

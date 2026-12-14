@@ -13,7 +13,7 @@ namespace Cohesive.Relations.Authoring;
 /// <typeparam name="TResult">CLR projection of the declared nested result shape.</typeparam>
 /// <remarks>The retained relation is the shared definition. Keyed queries add only invocation selection;
 /// neither path owns a second set of joins, filters or field mappings.</remarks>
-public sealed class RootedRelation<TResult> where TResult : class
+public sealed partial class RootedRelation<TResult> where TResult : class
 {
     readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
     readonly Lazy<Func<ObservationValue, TResult?>> materializer = new(ObservationMaterializer.PrepareJsonValue<TResult>);
@@ -23,6 +23,7 @@ public sealed class RootedRelation<TResult> where TResult : class
         Definition = compilation.Request;
         Plan = compilation.Plan!;
         this.sourceTypes = sourceTypes;
+        changeAdmission = new(() => new RelationQueryInMemorySources(Plan, sourceTypes, 2));
     }
 
     /// <summary>Validated plan retained from nested result authoring.</summary>
@@ -70,35 +71,31 @@ public sealed class RootedRelation<TResult> where TResult : class
         IEnumerable<TRoot> roots, Action<RelationQueryInMemorySources> configure,
         int maximumRows = (int)RelationQueryEvaluator.DefaultMaximumRootRows,
         CancellationToken cancellationToken = default) where TRoot : notnull =>
-        MapCore(roots, configure, false, null, maximumRows, cancellationToken);
+        MapCore(roots, configure, false, maximumRows, cancellationToken);
 
-    /// <summary>Maps represented roots in supplied order, optionally ordering their child DTOs.</summary>
+    /// <summary>Maps roots in supplied order. Each collection follows its declared ordering.</summary>
     /// <typeparam name="TRoot">CLR type of the supplied roots.</typeparam>
     /// <param name="roots">Finite roots with distinct string identities, enumerated once.</param>
     /// <param name="configure">Binds the acquired collections and gap policy.</param>
-    /// <param name="integerChildOrderField">Optional wire name of a non-nullable signed integer field in the sole
-    /// child collection. Items sort ascending by its numeric value, then by ordinal child identity.
-    /// Omitting it preserves canonical child order.</param>
     /// <param name="maximumRows">Positive admission and execution bound.</param>
     /// <param name="cancellationToken">Cancels admission or mapping.</param>
     /// <returns>Ordered DTOs on success and canonical detailed evidence for the same frozen inputs.</returns>
-    /// <exception cref="ArgumentException">The order field, inputs or bindings violate their contracts.</exception>
+    /// <exception cref="ArgumentException">Inputs or bindings violate their contracts.</exception>
     /// <exception cref="ArgumentNullException">Roots or configuration are null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The bound is not positive.</exception>
     /// <exception cref="InvalidOperationException">Placement or mapped values violate the relation contract.</exception>
     /// <exception cref="OperationCanceledException">Cancellation was requested.</exception>
     public ValueTask<RootedMappingResult<TResult>> MapInInputOrderAsync<TRoot>(
-        IEnumerable<TRoot> roots, Action<RelationQueryInMemorySources> configure, string? integerChildOrderField = null,
+        IEnumerable<TRoot> roots, Action<RelationQueryInMemorySources> configure,
         int maximumRows = (int)RelationQueryEvaluator.DefaultMaximumRootRows,
         CancellationToken cancellationToken = default) where TRoot : notnull =>
-        MapCore(roots, configure, true, integerChildOrderField, maximumRows, cancellationToken);
+        MapCore(roots, configure, true, maximumRows, cancellationToken);
 
     async ValueTask<RootedMappingResult<TResult>> MapCore<TRoot>(
         IEnumerable<TRoot> roots, Action<RelationQueryInMemorySources> configure, bool inputOrder,
-        string? integerChildOrderField, int maximumRows, CancellationToken cancellationToken) where TRoot : notnull
+        int maximumRows, CancellationToken cancellationToken) where TRoot : notnull
     {
         ArgumentNullException.ThrowIfNull(roots);
-        if (integerChildOrderField is not null) ValidateChildOrderField(integerChildOrderField);
         var (sources, evaluator) = Bind(configure, maximumRows, cancellationToken, prepareScalarReaders: true);
         var id = new RelationQueryEvaluationId(Guid.NewGuid().ToString("N"));
         var identityField = evaluator.RequireRootIdentityField(Definition, nameof(configure));
@@ -131,34 +128,15 @@ public sealed class RootedRelation<TResult> where TResult : class
             && !RelationQueryTelemetryRuntime.IsInterpretationEnabled
             && !RelationQueryTelemetryRuntime.IsDtoMappingEnabled
             && RootedMappingKernel<TResult>.For(Plan) is { } kernel
-            && kernel.TryMap(snapshot, sources, maximumRows, cancellationToken, ToDto, integerChildOrderField, out var rows))
+            && kernel.TryMap(snapshot, sources, maximumRows, cancellationToken, ToDto, out var rows))
         {
             return new(rows, id, () => Evaluate(CancellationToken.None));
         }
 
         var outcome = await Evaluate(cancellationToken).ConfigureAwait(false);
         return new(outcome.IsSuccessful
-            ? MaterializeCore(outcome, cancellationToken, inputOrder ? snapshot : null, integerChildOrderField)
+            ? MaterializeCore(outcome, cancellationToken, inputOrder ? snapshot : null)
             : [], outcome);
-    }
-
-    void ValidateChildOrderField(string integerChildOrderField)
-    {
-        var assembly = ((RelationDefinition)Plan.Definition).Assembly!;
-        if (assembly.Collections is [var collection])
-        {
-            var graph = Plan.Provenance.ShapeDocuments.Single(document => document.Graph.Id == assembly.Shape.GraphId).Graph;
-            var parent = graph.GetShape(assembly.Shape.ShapeId);
-            var field = parent.GetField(collection.Target.Segments[0].Segment!);
-            var element = field.Type is ArrayTypeRef array ? array.ElementType : field.Type;
-            if (element is NamedTypeRef named && graph.GetType(named.TypeId) is TypeDefinition.Structural child
-                && child.Fields.Any(member => member.Name.Value == integerChildOrderField
-                    && member.Cardinality == FieldCardinality.Single && member.Nullability == FieldNullability.NonNullable
-                    && member.Type is ScalarTypeRef { Kind: ScalarTypeKind.Int32 or ScalarTypeKind.Int64 }))
-                return;
-        }
-        throw new ArgumentException("Child ordering requires a non-nullable signed integer field in the sole child collection.",
-            nameof(integerChildOrderField));
     }
 
     (RelationQueryInMemorySources, RelationQueryInMemorySources.BoundEvaluator) Bind(
@@ -182,10 +160,10 @@ public sealed class RootedRelation<TResult> where TResult : class
     /// <exception cref="InvalidOperationException">Evaluation failed or assembled values violate the result contract.</exception>
     /// <exception cref="OperationCanceledException">Cancellation was requested.</exception>
     public TResult[] Materialize(RelationQueryEvaluationOutcome outcome, CancellationToken cancellationToken = default) =>
-        MaterializeCore(outcome, cancellationToken, null, null);
+        MaterializeCore(outcome, cancellationToken, null);
 
     TResult[] MaterializeCore(RelationQueryEvaluationOutcome outcome, CancellationToken cancellationToken,
-        List<(string Id, Observation Value)>? inputOrder, string? childOrderField)
+        List<(string Id, Observation Value)>? inputOrder)
     {
         ArgumentNullException.ThrowIfNull(outcome);
         if (!ReferenceEquals(Definition, outcome.Evaluation.Compilation))
@@ -213,18 +191,7 @@ public sealed class RootedRelation<TResult> where TResult : class
             cancellationToken.ThrowIfCancellationRequested();
             if (!ObservationValidator.TryValidateAgainstShape(rows[i].Value, shape, out _, graph))
                 throw new InvalidOperationException("Nested result violates the relation's declared output shape.");
-            var value = rows[i].Value;
-            if (childOrderField is not null)
-            {
-                var collection = assembly.Collections[0].Target;
-                value.TryGetField(collection, out var items);
-                // Canonical assembly has already deduplicated and sorted by ordinal child identity.
-                // Stable numeric ordering retains that tie breaker even when identity is not projected.
-                if (items.Array.Length > 1)
-                    value = value.WithField(collection, ObservationValue.FromArray([.. items.Array.OrderBy(item =>
-                        item.GetProperty(childOrderField).GetInt64())]));
-            }
-            results[i] = ToDto(value);
+            results[i] = ToDto(rows[i].Value);
         }
         return results;
     }
@@ -235,6 +202,9 @@ public sealed class RootedRelation<TResult> where TResult : class
     /// <summary>Canonical parameter-free relation, shape snapshots and relationships used for hydration.</summary>
     public RelationQueryCompilationRequest Definition { get; }
 
+    internal static Expr RootKey(RelationDefinition relation, ProjectQueryNode projection) =>
+        projection.Assignments.Single(assignment => assignment.Target == relation.Assembly!.Identity).Value;
+
     /// <summary>Derives a keyed live read without changing the relation's joins, filters or result assembly.</summary>
     /// <param name="id">Stable identity of the derived query.</param>
     /// <returns>A query returning null for an absent or filtered root.</returns>
@@ -244,7 +214,7 @@ public sealed class RootedRelation<TResult> where TResult : class
         var relation = (RelationDefinition)Definition.DefinitionDocument.Definition;
         var assembly = relation.Assembly!;
         var projection = (ProjectQueryNode)relation.Body.Nodes.Single(node => node.Id == relation.Output.Node);
-        var key = projection.Assignments.Single(assignment => assignment.Target == assembly.Identity).Value;
+        var key = RootKey(relation, projection);
         // BuildRelation admits the complete immutable request, including root key shape and graph structure.
         var source = relation.Body.Nodes.OfType<SourceQueryNode>().Single(node => node.Binding == relation.RootBinding);
         QueryNodeId scanId = new(id.Value + "/root-source");

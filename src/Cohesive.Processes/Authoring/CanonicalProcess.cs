@@ -129,6 +129,18 @@ public sealed record ProcessAuthoringMetadata
     /// <summary>Explicit recovery behavior after a recoverable interruption.</summary>
     public ProcessRecoveryPolicy RecoveryPolicy { get; }
 
+    /// <summary>Optional atomicity requirement lowered into the canonical definition.</summary>
+    public ProcessIsolation? AtomicIsolation { get; private init; }
+
+    /// <summary>Require one transaction across the complete finite Process, including its reads.</summary>
+    public ProcessAuthoringMetadata RequireAtomicity(ProcessIsolation isolation = ProcessIsolation.ReadCommitted)
+    {
+        if (!Enum.IsDefined(isolation)) throw new ArgumentOutOfRangeException(nameof(isolation));
+        if (AtomicIsolation is { } existing && existing != isolation)
+            throw new InvalidOperationException($"The Process already requires {existing} isolation.");
+        return this with { AtomicIsolation = isolation };
+    }
+
     /// <summary>Producer and root-source attribution.</summary>
     public ExecutionProvenance Provenance { get; }
 
@@ -173,7 +185,7 @@ public sealed record ProcessAuthoringMetadata
             RecoveryPolicy,
             Provenance,
             DisplayName,
-            Description);
+            Description) { AtomicIsolation = AtomicIsolation };
     }
 }
 

@@ -3,6 +3,9 @@
 Author typed source through the domain's authoring API. Lowering produces canonical domain documents;
 these documents are derived artifacts and must not be edited. Inspect source references to locate the owner.
 
+For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
+bind keyed lookup and submit, and recover a typed business rejection. Check that Cohesive.Integrations is available.
+
 Use `workspace` to discover exported scope and retain its snapshotId. Use `resolve` to find identities and
 `inspect` to retrieve document subtrees and sourceMappings with optional portable line locations. Missing
 locations must not be guessed from descriptions. Use `references` to discover direct consumers before editing;

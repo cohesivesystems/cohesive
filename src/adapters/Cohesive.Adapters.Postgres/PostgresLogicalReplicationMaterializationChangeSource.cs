@@ -19,7 +19,7 @@ namespace Cohesive.Adapters.Postgres;
 /// and then invoke <see cref="SettleAsync"/> explicitly. The dedicated slot, publication, database incarnation,
 /// physical plan, placement, and operator-owned slot generation are authenticated into every durable position.
 /// </remarks>
-public sealed class PostgresLogicalReplicationMaterializationChangeSource :
+public sealed partial class PostgresLogicalReplicationMaterializationChangeSource :
     IMaterializationRetainedChangeSource,
     IMaterializationSettlingSource
 {
@@ -49,8 +49,7 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
     readonly MaterializationAuthenticatedValueCodec positionCodec;
     readonly DeploymentAffinity affinity;
     readonly SemaphoreSlim operationGate = new(initialCount: 1, maxCount: 1);
-    readonly object settlementGate = new();
-    readonly Dictionary<MaterializationSettlementId, SettlementRecord> settlements = [];
+    readonly SettlementCache settlements;
 
     PostgresLogicalReplicationMaterializationChangeSource(
         PostgresMaterializationSource baseline,
@@ -71,6 +70,7 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
         this.runtimeBinding = runtimeBinding;
         this.binding = binding;
         this.policy = policy;
+        settlements = new(policy.MaximumCachedSettlements);
         this.protocol = protocol;
         this.observer = observer;
         this.table = table;
@@ -165,7 +165,7 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
             reader,
             placement,
             positionAuthenticationKey.Span).Scope;
-        var protocol = new PostgresNpgsqlLogicalReplicationProtocol(runtimeBinding, binding, table);
+        var protocol = new PostgresNpgsqlLogicalReplicationProtocol(runtimeBinding, binding, table, policy);
         return CreatePublicAsync(
             reader,
             placement,
@@ -291,15 +291,17 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
                 exception);
         }
 
-        var deployment = await protocol.InspectAsync(cancellationToken).ConfigureAwait(false);
-        RequireDeployment(
-            deployment,
-            expectedAffinity: null,
-            reader,
-            placement,
-            runtimeBinding,
-            binding,
-            table);
+        // Binding precedes the source's operation retry loop. Give a previous
+        // backend the same bounded window to release its slot during startup.
+        PostgresLogicalReplicationDeployment deployment;
+        for (var retry = 0; ; retry++)
+        {
+            deployment = await protocol.InspectAsync(cancellationToken).ConfigureAwait(false);
+            RequireDeployment(deployment, expectedAffinity: null, reader, placement,
+                runtimeBinding, binding, table, allowActiveSlot: retry < effectivePolicy.MaximumReconnectAttempts);
+            if (!deployment.IsActive) break;
+            await Task.Delay(effectivePolicy.ReconnectDelay, cancellationToken).ConfigureAwait(false);
+        }
         return new(
             baseline,
             reader,
@@ -466,7 +468,16 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
         context.CancellationToken.ThrowIfCancellationRequested();
         var startedAtUtc = context.UtcNow.ToUniversalTime();
 
-        lock (settlementGate)
+        // With bounded local history the ID itself must bind the checkpoint and position,
+        // even after eviction. PostgreSQL remains authoritative for confirmed progress.
+        if (policy.MaximumCachedSettlements.HasValue && request.Id != CreateSettlementId(request.Checkpoint, request.Position))
+            return SettlementRejected(
+                MaterializationSourceSettlementDisposition.IdentityConflict,
+                MaterializationSourceDiagnosticCodes.SettlementIdentityConflict,
+                "Bounded settlement history requires a deterministic checkpoint and position identity.",
+                request, expected: "CreateSettlementId(checkpoint, position)", observed: "different settlement identity");
+
+        lock (settlements)
         {
             if (settlements.TryGetValue(request.Id, out var prior))
             {
@@ -512,7 +523,7 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
         await operationGate.WaitAsync(context.CancellationToken).ConfigureAwait(false);
         try
         {
-            lock (settlementGate)
+            lock (settlements)
             {
                 if (settlements.TryGetValue(request.Id, out var raced))
                 {
@@ -597,7 +608,7 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
             var disposition = feedback.Disposition == PostgresLogicalReplicationFeedbackDisposition.Confirmed
                 ? MaterializationSourceSettlementDisposition.Acknowledged
                 : MaterializationSourceSettlementDisposition.Replayed;
-            lock (settlementGate)
+            lock (settlements)
             {
                 if (settlements.TryGetValue(request.Id, out var raced))
                 {
@@ -1764,7 +1775,6 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
             || !deployment.IsLogicalSlot
             || deployment.IsTemporarySlot
             || deployment.IsTwoPhaseSlot
-            || !allowActiveSlot && deployment.IsActive
             || !allowUnhealthyWal && deployment.InvalidationReason is not null)
         {
             throw ProtocolFailure(
@@ -1818,6 +1828,10 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
                 PostgresLogicalReplicationFailureKind.ReplicaIdentityMismatch,
                 "replica-identity-columns-mismatch");
         }
+
+        if (!allowActiveSlot && deployment.IsActive)
+            throw new PostgresLogicalReplicationProtocolException(
+                PostgresLogicalReplicationFailureKind.SlotBusy, isTransient: true, EvidencePrefix + "/slot/active");
 
         void AddRequiredColumn(
             string columnName,
@@ -2133,6 +2147,26 @@ public sealed class PostgresLogicalReplicationMaterializationChangeSource :
                 deployment.PublicationName,
                 deployment.SlotName,
                 slotGeneration);
+    }
+
+    // Callers hold the cache lock across lookup and receipt publication.
+    sealed class SettlementCache(int? capacity)
+    {
+        readonly Dictionary<MaterializationSettlementId, SettlementRecord> entries = [];
+        readonly Queue<MaterializationSettlementId> order = new();
+
+        internal bool TryGetValue(MaterializationSettlementId id,
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out SettlementRecord? record) =>
+            entries.TryGetValue(id, out record);
+
+        internal void Add(MaterializationSettlementId id, SettlementRecord record)
+        {
+            entries.Add(id, record);
+            if (capacity is not int limit) return;
+            order.Enqueue(id);
+            if (order.Count > limit)
+                entries.Remove(order.Dequeue());
+        }
     }
 
     sealed record SettlementRecord(
