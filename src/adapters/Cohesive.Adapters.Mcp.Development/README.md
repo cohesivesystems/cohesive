@@ -5,10 +5,10 @@ authoring source. It uses the official `ModelContextProtocol.Core` SDK (pinned t
 [`Cohesive.Semantics`](../../Cohesive.Semantics/README.md) workspace. It adds no runtime application access or source mutation tools.
 
 Call `learn` with the topic from a workspace entry to open the corresponding guide.
-Some guides also include runnable code.
+The provider and external table guides also include runnable code.
 
 The `workspace` result begins with a compact `authoringCapabilities` index. Each entry names
-a semantic kind, counts all exported subjects of that kind across pages, and summarizes SDK
+a semantic kind and counts all exported subjects of that kind across pages. Consider the provider and table
 authoring options. A zero count means there are no such subjects in this export. For an entry
 with a `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
 describes the server's catalog. Check the project's package references and versions before use.
