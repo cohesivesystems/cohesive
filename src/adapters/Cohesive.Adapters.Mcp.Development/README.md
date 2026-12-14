@@ -12,7 +12,9 @@ describes the server's catalog. Check the project's package references and versi
 The index does not establish installation or target support and does not affect snapshot identity.
 
 For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
-bind keyed lookup and submit, and recover a typed business rejection. Check that Cohesive.Integrations is available.
+bind keyed lookup and submit, and recover a typed business rejection. For persistent work in a mapped PostgreSQL
+entity, `learn(topic: "entity-delivery")` shows how to bind receipt transitions and recover a lost reply.
+An `optional: true` lookup hit requires adding the indicated package at the listed version and restoring.
 
 Use `lookup(symbol: "PostgresPersistenceBindings.ReadTables")` to check a method against
 the SDK version in this export. A type name also lists its public members. Exact names are
@@ -26,18 +28,25 @@ up `ReadTable` can surface `ReadTables` when installed. These are naming hints, 
 representative overload per method. They do not count toward the page limit or total.
 Look up a suggested method by its qualified name to see its overloads.
 
-Only top-level public types in declared Cohesive packages with matching NuGet locks and
-`lib/net10.0/<package>.dll` are indexed. An empty page says nothing about unindexed packages.
+Run the [studio example](../../../eng/examples/entity-delivery/Program.cs) with
+`STUDIO_DB` set to a disposable PostgreSQL database and `dotnet run --project eng/examples/entity-delivery`.
+It creates and drops a unique table and simulates the provider in memory.
+
+Lookup indexes top-level public types from `lib/net10.0/<package>.dll`. Locked packages rank first.
+To include optional libraries, also export the release's root `dependency-manifest.json` with
+`packageVersion` and `packages` entries containing `file` and `sha256`. All Cohesive locks must
+match that version. Only exported packages matching the manifest hash qualify. A manifest entry
+cannot override a NuGet lock. An empty result says nothing about unindexed packages.
 Declare `packages.lock.json` and the corresponding local `.nupkg` files as export inputs.
 The server verifies export and NuGet hashes, uses Roslyn metadata without executing assemblies,
 and neither downloads packages nor reads the global NuGet cache. Application edits still appear
-in `changedInputs`. Lookup describes the exported locked SDK even while source or project files
+in `changedInputs`. Lookup describes the exported SDK even while source or project files
 are dirty. Restore and re-export to inspect a changed dependency set. A changed or missing
-declared lock or Cohesive package blocks lookup even on a cache hit. An explicit
+declared lock, release manifest or Cohesive package blocks lookup even on a cache hit. An explicit
 `expectedSnapshot` still pins the whole export.
 
 Conflicting locks for the same package require separate exports. The package index is keyed
-by producer version and declared lock and Cohesive package digests, with a 64 MiB decoded asset limit and a 16 MiB per-asset limit.
+by producer version and declared lock, manifest and Cohesive package digests, with a 64 MiB decoded asset limit and a 16 MiB per-asset limit.
 
 For a real application workflow with client configuration and an isolated source-change exercise, see
 [Orders development onboarding](../../../eng/examples/aspire-first/Development/README.md).

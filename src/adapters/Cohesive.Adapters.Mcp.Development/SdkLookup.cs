@@ -9,7 +9,7 @@ using Microsoft.CodeAnalysis.CSharp;
 
 namespace Cohesive.Adapters.Mcp.Development;
 
-internal sealed record SdkMember(string Package, string Version, string Namespace, string Signature, string? Summary);
+internal sealed record SdkMember(string Package, string Version, string Namespace, string Signature, string? Summary, bool Optional);
 internal sealed record SdkSearch(ImmutableArray<SdkMember> Items, int Total, int? NextOffset, int IndexedPackages,
     ImmutableArray<SdkMember> Related);
 
@@ -20,7 +20,19 @@ internal sealed class SdkLookup
     internal const int MaxSymbolLength = 180;
     const int MaxRelated = 3;
 
-    sealed record Pin(string Id, string Version, string Hash);
+    sealed record Pin(string Id, string Version, string Hash, bool Optional = false)
+    {
+        public void Verify(byte[] package)
+        {
+            if (Optional)
+            {
+                if (!Convert.ToHexString(SHA256.HashData(package)).Equals(Hash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"Package content does not match the manifest for {Id} {Version}.");
+            }
+            else if (Convert.ToBase64String(SHA512.HashData(package)) != Hash)
+                throw new InvalidOperationException($"Package content does not match the lock for {Id} {Version}.");
+        }
+    }
     sealed record Library(Pin Pin, PortableExecutableReference Metadata, byte[]? Docs);
     sealed record Catalog(string Revision, CSharpCompilation Compilation, List<Library> Libraries);
     Catalog? current;
@@ -35,7 +47,7 @@ internal sealed class SdkLookup
     internal static bool IsPackageInput(string path)
     {
         var file = Path.GetFileName(path);
-        return file == "packages.lock.json" ||
+        return path == Manifest || file == "packages.lock.json" ||
             (file.StartsWith("Cohesive.", StringComparison.OrdinalIgnoreCase)
              && file.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase));
     }
@@ -57,7 +69,8 @@ internal sealed class SdkLookup
         var owner = split < 0 ? null : symbol[..split];
         var name = symbol[(split + 1)..];
         var matches = Search(current, owner, name)
-            .OrderBy(m => m.Member switch { INamedTypeSymbol => 0, IMethodSymbol => 1, _ => 2 })
+            .OrderBy(m => m.Library.Pin.Optional)
+            .ThenBy(m => m.Member switch { INamedTypeSymbol => 0, IMethodSymbol => 1, _ => 2 })
             .ToArray();
         var page = matches.Skip(offset).Take(limit).ToArray();
         return new([.. page.Select(Describe)], matches.Length,
@@ -69,7 +82,7 @@ internal sealed class SdkLookup
     {
         var (library, member) = match;
         return new(library.Pin.Id, library.Pin.Version, member.ContainingNamespace.ToDisplayString(),
-            member.ToDisplayString(Signature), Summary(library.Docs, member.GetDocumentationCommentId()));
+            member.ToDisplayString(Signature), Summary(library.Docs, member.GetDocumentationCommentId()), library.Pin.Optional);
     }
 
     // Suggest sibling methods only for exact method hits. Whole-type pages already list their members.
@@ -127,6 +140,38 @@ internal sealed class SdkLookup
             foreach (var type in PublicTypes(child)) yield return type;
     }
 
+    const string Manifest = "dependency-manifest.json";
+
+    // Only the exported release inventory can supplement NuGet locks. A package
+    // name in the manifest never becomes a path to open on the host.
+    static void AddOptionalPackages(Dictionary<string, Pin> pins, string[] files, Func<string, byte[]> open)
+    {
+        if (!files.Contains(Manifest) || pins.Count == 0) return;
+        using var json = JsonDocument.Parse(open(Manifest));
+        var root = json.RootElement;
+        if (!root.TryGetProperty("packageVersion", out var release) ||
+            !root.TryGetProperty("packages", out var entries)) return;
+        var version = release.GetString();
+        if (string.IsNullOrWhiteSpace(version) || !pins.Values.All(p => p.Version == version)) return;
+
+        var declared = files.Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal);
+        var suffix = $".{version}.nupkg";
+        foreach (var entry in entries.EnumerateArray())
+        {
+            var file = entry.GetProperty("file").GetString();
+            if (file is null || !file.StartsWith("Cohesive.", StringComparison.Ordinal) ||
+                !file.EndsWith(suffix, StringComparison.Ordinal) || !declared.Contains(file)) continue;
+            var id = file[..^suffix.Length];
+            if (pins.TryGetValue(id, out var existing))
+            {
+                if (existing.Optional) throw new InvalidDataException($"Duplicate optional package {id}.");
+                continue; // Never replace a NuGet content hash.
+            }
+            var digest = entry.GetProperty("sha256").GetString();
+            pins.Add(id, new(id, version, digest ?? throw new InvalidDataException($"Missing hash for {id}."), Optional: true));
+        }
+    }
+
     static Catalog Build(string revision, IEnumerable<string> paths, Func<string, byte[]> open)
     {
         var files = paths.Order(StringComparer.Ordinal).ToArray();
@@ -144,6 +189,7 @@ internal sealed class SdkLookup
                     throw new InvalidOperationException($"Conflicting locks for {pin.Id}. Export a single SDK version.");
             }
         }
+        AddOptionalPackages(pins, files, open);
         var libraries = new List<Library>();
         long remaining = 64 * 1024 * 1024;
         foreach (var pin in pins.Values.OrderBy(p => p.Id, StringComparer.Ordinal))
@@ -154,8 +200,7 @@ internal sealed class SdkLookup
             if (libraries.Count >= 64)
                 throw new InvalidDataException("Too many SDK assemblies for lookup.");
             var package = open(file);
-            if (Convert.ToBase64String(SHA512.HashData(package)) != pin.Hash)
-                throw new InvalidOperationException($"Package content does not match the lock for {pin.Id} {pin.Version}.");
+            pin.Verify(package);
             using var zip = new ZipArchive(new MemoryStream(package, writable: false));
             var asset = "lib/net10.0/" + pin.Id;
             if (zip.GetEntry(asset + ".dll") is not { } dll) continue;

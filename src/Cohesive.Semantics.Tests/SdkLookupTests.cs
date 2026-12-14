@@ -34,6 +34,57 @@ public sealed class SdkLookupTests : IDisposable
 
     DevelopmentTools Tools() => new(new SemanticWorkspace(root, Bundle), new("example", "guide"));
 
+    const string Manifest = "dependency-manifest.json";
+
+    void ExportWithInventory(bool locked = false, bool badHash = false, bool duplicate = false,
+        bool omitPackage = false, bool omitManifest = false, string version = "1.0.0")
+    {
+        var path = Export("1.0.0");
+        if (!locked)
+            File.WriteAllText(Path.Combine(root, Lock),
+                """{"dependencies":{"net10":{"Cohesive":{"resolved":"1.0.0","contentHash":"other"}}}}""");
+        var file = Path.GetFileName(path);
+        var sha256 = badHash ? "bad" : Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+        var packages = Enumerable.Repeat(new { file, sha256 }, duplicate ? 2 : 1);
+        File.WriteAllText(Path.Combine(root, Manifest), JsonSerializer.Serialize(new { packageVersion = version, packages }));
+        var inputs = new List<string> { Lock };
+        if (!omitPackage) inputs.Add(file);
+        if (!omitManifest) inputs.Add(Manifest);
+        SemanticWorkspaceExport.Write(root, Bundle, inputs, "tests", _ => []);
+    }
+
+    [Fact]
+    public void OptionalLibraryRequiresMatchingExportEvenOnCacheHit()
+    {
+        ExportWithInventory();
+        var tools = Tools();
+        var item = Assert.Single(tools.Lookup("SemanticWorkspace.Describe").Result.Items);
+        Assert.True(item.Optional);
+        Assert.Equal("Cohesive.Semantics", item.Package);
+        File.WriteAllText(Path.Combine(root, Manifest), "{}");
+        Assert.Throws<McpException>(() => tools.Lookup("Describe"));
+    }
+
+    [Fact]
+    public void LockedPackageRetainsNuGetHashAndStatus()
+    {
+        ExportWithInventory(locked: true, badHash: true);
+        Assert.False(Assert.Single(Tools().Lookup("SemanticWorkspace.Describe").Result.Items).Optional);
+    }
+
+    [Theory]
+    [InlineData(true, false, false, false, "1.0.0")]
+    [InlineData(false, true, false, false, "1.0.0")]
+    [InlineData(false, false, true, false, "1.0.0")]
+    [InlineData(false, false, false, true, "1.0.0")]
+    [InlineData(false, false, false, false, "2.0.0")]
+    public void CannotIndexUnverifiedLibrary(bool badHash, bool duplicate, bool omitPackage, bool omitManifest, string version)
+    {
+        ExportWithInventory(false, badHash, duplicate, omitPackage, omitManifest, version);
+        var error = Assert.Throws<McpException>(() => Tools().Lookup("Describe"));
+        Assert.Contains(badHash ? "does not match" : duplicate ? "Duplicate optional" : "Export packages.lock", error.Message);
+    }
+
     [Fact]
     public void UsesLockedMetadataAndReplacesCachedIndexOnRefresh()
     {
@@ -42,6 +93,7 @@ public sealed class SdkLookupTests : IDisposable
         var page = tools.Lookup("SemanticWorkspace.Describe");
         var item = Assert.Single(page.Result.Items);
         Assert.Equal("1.0.0", item.Version);
+        Assert.False(item.Optional);
         Assert.Contains("Describe(int offset = 0", item.Signature);
         Assert.Contains("current exported subjects", item.Summary);
         Assert.Empty(tools.Lookup("SemanticWorkspace.NotInThisVersion").Result.Items);

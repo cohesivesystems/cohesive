@@ -31,7 +31,7 @@ internal sealed record WorkspaceDiscovery(
             Entry(TransitionDefinitionDocuments.Kind.Value,
                 "Transition Assurance for offline execution and generated cases. Simulation for generated inputs."),
             Entry(Cohesive.Execution.InteractionContractDocuments.Kind.Value,
-                "External HTTP integrations: IntegrationModel, BindIdempotentJson, keyed recovery and typed rejections.",
+                "External HTTP requests, typed rejections and keyed recovery. BindIdempotentJson for transport. RequestEffect + DeliverFrom for durable PostgreSQL delivery.",
                 DevelopmentMcpServer.ProviderTopic),
             Entry(ProcessDefinitionDocuments.Kind.Value,
                 "Typed process composition and durable execution with a configured adapter.")
@@ -54,7 +54,7 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
     readonly SdkLookup lookup = new();
 
     [McpServerTool(Name = "lookup", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Look up public C# signatures and summaries in the workspace's locked Cohesive packages. Use a type, method, or Type.Method (e.g. PostgresPersistenceBindings.ReadTables, Identity, GroupBy). Returns package versions and related methods. Follow nextOffset to page. No application code executes.")]
+    [Description("Look up public C# signatures and summaries in locked and manifest-verified optional Cohesive packages. Add a package reference before using optional hits. Use a type, method, or Type.Method (e.g. PostgresPersistenceBindings.ReadTables, Identity, GroupBy). Returns package versions and related methods. Follow nextOffset to page. No application code executes.")]
     public WorkspaceResult<SdkSearch> Lookup(
         [StringLength(SdkLookup.MaxSymbolLength, MinimumLength = 1)] string symbol,
         string? expectedSnapshot = null,
@@ -95,13 +95,14 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
     [McpServerTool(Name = "learn", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Look up a runnable typed relation for externally owned PostgreSQL tables, ReadTable mappings, joins and grouped sums with topic=external-postgres. For external HTTP providers, idempotent requests and terminal rejections use topic=provider-requests. Omit topic for host guidance. No snapshot required.")]
+    [Description("Look up a runnable typed relation for externally owned PostgreSQL tables, ReadTable mappings, joins and grouped sums with topic=external-postgres. For external HTTP providers, idempotent requests and terminal rejections use topic=provider-requests. For durable delivery from persisted entity state use topic=entity-delivery. Omit topic for host guidance. No snapshot required.")]
     public DevelopmentGuide Learn(string? topic = null) => topic switch
     {
         null => guide,
         DevelopmentMcpServer.ExternalPostgresTopic => DevelopmentMcpServer.ExternalPostgresGuide,
+        DevelopmentMcpServer.DeliveryTopic => DevelopmentMcpServer.DeliveryGuide,
         DevelopmentMcpServer.ProviderTopic => DevelopmentMcpServer.ProviderGuide,
-        _ => throw new McpException($"Unknown learn topic '{topic}'. Available: {DevelopmentMcpServer.ExternalPostgresTopic}, {DevelopmentMcpServer.ProviderTopic}.")
+        _ => throw new McpException($"Unknown learn topic '{topic}'. Available: {DevelopmentMcpServer.ExternalPostgresTopic}, {DevelopmentMcpServer.ProviderTopic}, {DevelopmentMcpServer.DeliveryTopic}.")
     };
 
     [McpServerTool(Name = "references", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
