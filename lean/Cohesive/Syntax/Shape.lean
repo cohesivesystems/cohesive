@@ -4,7 +4,8 @@ import Cohesive.Model.Validation
 namespace Cohesive
 open Lean
 
-private def checkNames (names : Array (TSyntax `ident)) : MacroM Unit := do
+/-- Report duplicate labels at the second declaration in a schema, shape or selection. -/
+def Schema.checkFieldNames (names : Array (TSyntax `ident)) : MacroM Unit := do
   let mut seen : List String := []
   for name in names do
     let key := name.getId.toString
@@ -16,7 +17,7 @@ namespace Schema
 scoped syntax "schema" "{" (ident " : " term),* "}" : term
 macro_rules
   | `(schema { $[$names:ident : $types:term],* }) => do
-    checkNames names
+    Schema.checkFieldNames names
     let mut result ← `(Schema.mk Shape.nil [])
     for (name, ty) in (names.zip types).reverse do
       result ← `(Schema.cons $(quote name.getId.toString) $ty $result)
@@ -29,7 +30,7 @@ syntax "shape" "{" (ident " : " term),* "}" : term
 macro_rules
   | `(shape { $[$names:ident : $types:term],* }) => do
     let mut result ← `(Shape.nil)
-    checkNames names
+    Schema.checkFieldNames names
     for (name, ty) in (names.zip types).reverse do
       result ← `(Shape.field $(quote name.getId.toString) $ty $result)
     return result

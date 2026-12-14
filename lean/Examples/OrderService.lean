@@ -4,16 +4,13 @@ import Examples.Shared.Order
 open Cohesive Cohesive.Portable
 open scoped Cohesive.ExpressionSyntax Cohesive.TransitionSyntax
 
-/-- Local scope comes from the application. Neither URL nor body selects it. -/
+/-- Bind the shared summary to one local partition. Neither URL nor body
+selects the partition. The Store application binds the same query through
+its endpoint catalog. -/
 def orderRead : Get Order where
   partition := "local"
   path := "/orders/{id}"
-  query := {
-    id := "orders/summary"
-    revision := 1
-    result := shape { id : text, status : enumeration OrderStatus }
-    project := .cons (path% id) (.cons (path% status) .nil)
-  }
+  query := orderSummary
 
 /-- The host supplies the ID at commit time. -/
 def draftOrder : IR.Create Order where
@@ -22,10 +19,13 @@ def draftOrder : IR.Create Order where
   initial := ("", orderRead.partition, OrderStatus.member "draft", ())
 
 def Submission := enum "orders/submission" 1 {
-  submitted => "Submitted", notDraft => "OrderNotDraft"
+  submitted => "Submitted",
+  notDraft => "OrderNotDraft"
 }
 
-/-- Direct submit touches only the order. Reserving stock is a separate workflow. -/
+/-- Direct submit touches only the order. Reserving stock is a separate workflow.
+On success the collection returns the same projection as GET. A repeated submit
+reports the rejection case without changing the order. -/
 def orderService : SingleOperation Order.schema Shape.nil
     (object (shape { id : text })) (enumeration Submission) where
   entity := .declared Order

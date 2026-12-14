@@ -1,5 +1,6 @@
 import Cohesive.Syntax.Entity
 import Cohesive.Syntax.Shape
+import Cohesive.Syntax.Query
 import Cohesive.Syntax.Transition
 import Cohesive.Portable.Link
 

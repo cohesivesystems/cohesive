@@ -396,8 +396,9 @@ def check_application(directory):
     # Change each definition once. Every use must be pinned by lowering,
     # including nested steps and both protocol projections.
     updated = source
-    for name in ("store/fulfill", "orders/summary", "inventory/reserve"):
+    for name in ("store/fulfill", "inventory/reserve"):
         updated = updated.replace(f'id := "{name}"\n  revision := 1', f'id := "{name}"\n  revision := 9')
+    updated = updated.replace('query Order "orders/summary" 1', 'query Order "orders/summary" 9')
     temp.write_text(updated)
     run(CLI, "build", temp, artifact)
     linked = json.loads(artifact.read_bytes())["model"]
@@ -633,8 +634,8 @@ def check_inventory(directory):
     alternate = directory / "East.lean"
     alternate.write_text(source.replace('partition := "west"', 'partition := "east"')
                          .replace('"/inventory/{id}"', '"/count/{id}"')
-                         .replace("shape { sku : text, available : integer }",
-                                  "shape { sku : text, units : integer }"))
+                         .replace("select { sku := entity.sku, available := entity.available }",
+                                  "select { sku := entity.sku, units := entity.available }"))
     run(CLI, "build", alternate, bad)
     with serve(directory, RUNTIME, "run", bad) as (_, _, port):
         revision = json.loads(bad.read_bytes())["sha256"]

@@ -141,11 +141,29 @@ Run `lake build Examples.Fulfillment` followed by
 
 ## Read a projected row
 
-[Inventory](Examples/Inventory.lean) stores `sku`, `partition` and `available`.
-Its [point query](Cohesive/Portable/IR.lean) selects just `sku` and `available`.
-The result shape names the visible fields. Each source path must have the type
-of its corresponding result field. A projection can rename a field without
-changing the underlying entity.
+[Store](Examples/Store.lean) and [OrderService](Examples/OrderService.lean)
+use the same [order summary](Examples/Shared/Order.lean). Declare the
+visible fields once with `query` and `select`.
+
+```lean
+def orderSummary := query Order "orders/summary" 1 {
+  select {
+    id := entity.id
+    status := entity.status
+  }
+}
+```
+
+The [query syntax](Cohesive/Syntax/Query.lean) builds an
+[`IR.PointRead Order`](Cohesive/Portable/IR.lean). Lean infers the result
+`shape { id : text, status : enumeration OrderStatus }` from the selected
+paths. The left side names the output, so `state := entity.status` renames
+the field while retaining its enum. Use one selection per line or separate
+selections with commas. Output order follows declaration order. A point
+read accepts direct entity fields only. Use a relation for computed columns.
+
+[Inventory](Examples/Inventory.lean) selects `sku` and `available` and
+keeps the partition out of its response.
 
 Run `lake build Examples.Inventory` from `lean/`, then try this in a Lean file.
 
@@ -159,7 +177,7 @@ import Examples.Inventory
 The first evaluation returns `some ("sku1", 5, ())` and the second returns
 `none`. Both use the `west` partition from the [GET binding](Cohesive/Portable/Application.lean).
 The east row has the same local ID. To change the read scope, edit the binding.
-To change what a caller can see, edit the query's result shape and projection together.
+To change what a caller can see, edit the query’s `select` block.
 
 The [Rust endpoint](../rust/README.md#checked-stock-adjustments) evaluates the
 projection on current state. A read of five units followed by a request for two

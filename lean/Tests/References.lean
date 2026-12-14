@@ -3,6 +3,35 @@ import Examples.Store
 open Cohesive Cohesive.Portable
 open scoped Cohesive.ExpressionSyntax
 
+-- The macro resolves to exactly the original IR, including the enum schema.
+example : orderSummary = ({
+    id := "orders/summary"
+    revision := 1
+    result := shape { id : text, status : enumeration OrderStatus }
+    project := .cons (path% id) (.cons (path% status) .nil)
+  } : IR.PointRead Order) := rfl
+
+private def renamed := query Order "orders/renamed" 2 {
+  select { state := entity.status, key := entity.id }
+}
+
+example : renamed.result = shape { state : enumeration OrderStatus, key : text } := rfl
+example : renamed.eval [draft.initial] (Order.key draft.initial) =
+    some (OrderStatus.member "draft", "", ()) := rfl
+
+example : True := by
+  fail_if_success
+    let _ := query Order "bad" 1 { select { id := entity.missing } }
+  fail_if_success
+    let _ := query Order "bad" 1 { select { id := cmd.id } }
+  fail_if_success
+    let _ := query Order "bad" 1 { select { id := entity.status.id } }
+  fail_if_success
+    let _ := query Order "bad" 1 { select { id := entity.id, id := entity.status } }
+  fail_if_success
+    let _ := query Order "bad" 0 { select { id := entity.id } }
+  trivial
+
 -- Reject invalid kinds, untyped targets, unrelated result enums and key paths
 -- at elaboration time, before the linker has a catalog to examine.
 example (_next : Workflow.Body FulfillmentRequest FulfillmentResult) : True := by
