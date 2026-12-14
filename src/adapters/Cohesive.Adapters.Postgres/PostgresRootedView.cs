@@ -221,7 +221,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     // Prefix the input by its PostgreSQL character count. Neither input IDs nor
     // lookups need a reserved separator. Use exactly this encoding on all paths.
-    const string DependencyToken = "length(input_id)::text || ':' || input_id || lookup";
+    static string DependencyToken(string input = "input_id", string lookup = "lookup") =>
+        $"length({input})::text || ':' || {input} || {lookup}";
 
     async Task InstallGroupedDependencies(CancellationToken ct)
     {
@@ -231,7 +232,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             set local row_security = off;
             lock table {store}.cohesive_root_dependencies in access exclusive mode;
             create temporary table grouped_root_keys on commit drop as
-                select scope, root, array_agg({DependencyToken} order by input_id collate "C", lookup collate "C") as keys
+                select scope, root, array_agg({DependencyToken()} order by input_id collate "C", lookup collate "C") as keys
                 from {store}.cohesive_root_dependencies group by scope, root;
             truncate {store}.cohesive_root_dependencies;
             drop index {store}.cohesive_root_dependencies_by_root;
@@ -603,26 +604,41 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         }
     }
 
-    async Task<long> Refresh(Guid generation, string input, string[] keys, WriteMode mode, CancellationToken ct)
+    string ReversePageSql(int keyCount)
     {
-        long count = 0;
-        var cursor = "";
+        // One row per (scope, root) already guarantees uniqueness. Expose the key
+        // to the planner so it can use array statistics and stop at the page limit.
+        if (GroupDependenciesByRoot && keyCount == 1)
+            return $"""
+                select root from {store}.cohesive_root_dependencies
+                where scope=$1 and root > $2 and keys @> array[{DependencyToken("$5", "$4[1]")}]
+                order by root limit $3
+                """;
+
         var requests = GroupDependenciesByRoot
             ? "(select $5::text as input_id, lookup from unnest($4::text[]) u(lookup)) k"
             : "unnest($4::text[]) k(lookup)";
         var predicate = GroupDependenciesByRoot
-            ? $"keys @> array[{DependencyToken}]"
+            ? $"keys @> array[{DependencyToken()}]"
             : "input_id=$5 and lookup=k.lookup";
-        while (true)
-        {
-            List<string> ids = [];
-            await using (var page = Command($"""
+        return $"""
                 select distinct d.root from {requests}
                 cross join lateral (
                     select root from {store}.cohesive_root_dependencies
                     where scope=$1 and {predicate} and root > $2 order by root limit $3
                 ) d order by d.root limit $3
-                """, generation, cursor, pageSize, keys, input))
+                """;
+    }
+
+    async Task<long> Refresh(Guid generation, string input, string[] keys, WriteMode mode, CancellationToken ct)
+    {
+        long count = 0;
+        var cursor = "";
+        var query = ReversePageSql(keys.Length);
+        while (true)
+        {
+            List<string> ids = [];
+            await using (var page = Command(query, generation, cursor, pageSize, keys, input))
             await using (var reader = await page.ExecuteReaderAsync(ct))
             {
                 while (await reader.ReadAsync(ct))
@@ -706,7 +722,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         Add(GroupDependenciesByRoot ? $"""
             with packed as (
                 select root collate "C" as root,
-                    array_agg({DependencyToken} order by input_id collate "C", lookup collate "C") as keys
+                    array_agg({DependencyToken()} order by input_id collate "C", lookup collate "C") as keys
                 from unnest($2::text[], $3::text[], $4::text[]) d(input_id, lookup, root)
                 group by root collate "C"
             )

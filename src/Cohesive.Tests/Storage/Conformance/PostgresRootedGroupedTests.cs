@@ -91,6 +91,14 @@ public sealed partial class PostgresRepositoryConformanceTests
                 select count(*) from {schema}.cohesive_root_documents where body->>'Left'='Changed'
                 """, sql);
             Assert.Equal(512L, await count.ExecuteScalarAsync());
+
+            // A key change must still refresh both sets, including the previously missing target.
+            await Execute($"insert into {schema}.pairs values ('z','new',null)");
+            Assert.Equal(1, await view.ApplyAsync<PairRow>(null, new("z", "new", null)));
+            await Execute($"update {schema}.lefts set id='new'");
+            Assert.Equal(513, await view.ApplyAsync<LeftRow>(new("é:x", "Changed"), new("new", "Changed")));
+            Assert.Null((await view.GetAsync("a"))!.Left);
+            Assert.Equal("Changed", (await view.GetAsync("z"))!.Left);
         }
         finally
         {
