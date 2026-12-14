@@ -37,6 +37,34 @@ app.MapEntityApiDefinition(api.Build(), new EntityApiEndpointOptions
         Results.Ok(ToResource(snapshot)))));
 ```
 
+## Request operation context
+
+By default, `AddRequestOperationContext()` registers `IHttpContextAccessor` and
+resolves the operation from the active HTTP request. If all consumers resolve
+`OperationContext` through request services, the host can avoid registering
+ambient HTTP access.
+
+```csharp
+builder.Services.AddRequestOperationContext(registerHttpContextAccessor: false);
+// Configure identity resolution and authorization as usual.
+var app = builder.Build();
+app.UseRequestOperationContext();
+app.UseAuthorization();
+```
+
+For example, a typed order endpoint can inject `OperationContext` directly.
+The middleware still creates a fresh context, applies all enrichers, and
+pushes the enriched context for asynchronous work. The scoped service returns
+the request context even inside a nested operation. Resolve it after the
+middleware runs and use a separate service scope per request. Independent
+scopes cannot resolve the request's context in this mode. Outside the request
+use explicit operation inputs.
+
+Passing `false` leaves other registrations intact. If another component
+requires `IHttpContextAccessor`, keep the default or register the accessor
+explicitly. Do not share a request scope, principal or operation context
+between requests.
+
 ## Generic semantic API projection
 
 The root `Cohesive.Adapters.AspNet` namespace owns the direct Minimal API interpretation of `ApiDefinition` and

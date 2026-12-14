@@ -54,16 +54,19 @@ public sealed class FixedRequestIdentityTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Requests_share_only_fixed_metadata_and_preserve_enrichment_order(bool chain)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Requests_share_only_fixed_metadata_and_preserve_enrichment_order(bool chain, bool registerAccessor)
     {
         var identity = new IdentityContext(new PrincipalRef("local", PrincipalKind.User));
-        var services = new ServiceCollection().AddLogging().AddRequestOperationContext();
+        var services = new ServiceCollection().AddLogging().AddRequestOperationContext(registerAccessor);
         if (chain) services.AddSingleton<IHttpOperationContextEnricher>(new RequestTag());
         services.AddFixedRequestIdentity(identity);
         await using var provider = services.BuildServiceProvider();
-        var accessor = provider.GetRequiredService<IHttpContextAccessor>();
+        var accessor = provider.GetService<IHttpContextAccessor>();
+        Assert.Equal(registerAccessor, accessor is not null);
         var ambient = provider.GetRequiredService<IOperationContextAccessor>();
         var app = new ApplicationBuilder(provider);
         app.UseRequestOperationContext();
@@ -74,6 +77,7 @@ public sealed class FixedRequestIdentityTests
             await Task.Yield();
             Assert.Same(context, ambient.Current);
             Assert.Same(http.User, context.Principal);
+            Assert.Equal(System.Diagnostics.Activity.Current?.Context, context.TraceContext);
             Assert.Equal(http.RequestAborted, context.CancellationToken);
             Assert.Same(identity, context.GetIdentityContextOrDefault());
             if (chain) Assert.Equal(http.TraceIdentifier, context.Items["tag"]);
@@ -87,6 +91,7 @@ public sealed class FixedRequestIdentityTests
 
         async Task<OperationContext> Invoke(string id)
         {
+            using var activity = new System.Diagnostics.Activity(id).Start();
             using var cancellation = new CancellationTokenSource();
             await using var scope = provider.CreateAsyncScope();
             var http = new DefaultHttpContext
@@ -95,7 +100,7 @@ public sealed class FixedRequestIdentityTests
                 TraceIdentifier = id,
                 RequestAborted = cancellation.Token
             };
-            accessor.HttpContext = http;
+            if (accessor is not null) accessor.HttpContext = http;
             try
             {
                 await pipeline(http);
@@ -104,9 +109,49 @@ public sealed class FixedRequestIdentityTests
             }
             finally
             {
-                accessor.HttpContext = null;
+                if (accessor is not null) accessor.HttpContext = null;
             }
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Scope_binding_is_independent_of_nested_operations_and_unrelated_scopes(bool addAccessor)
+    {
+        var services = new ServiceCollection().AddLogging();
+        if (addAccessor) services.AddHttpContextAccessor();
+        services.AddRequestOperationContext(registerHttpContextAccessor: false);
+        await using var provider = services.BuildServiceProvider(validateScopes: true);
+        Assert.Equal(addAccessor, provider.GetService<IHttpContextAccessor>() is not null);
+        var ambient = provider.GetRequiredService<IOperationContextAccessor>();
+        var factory = provider.GetRequiredService<IOperationContextScopeFactory>();
+        var app = new ApplicationBuilder(provider);
+        app.UseRequestOperationContext();
+        app.Run(async http =>
+        {
+            var request = Assert.IsType<OperationContext>(ambient.Current);
+            var nested = OperationContext.Create();
+            using (factory.Push(nested))
+            {
+                await Task.Yield();
+                Assert.Same(nested, ambient.Current);
+                // The first scoped resolution occurs inside another operation.
+                Assert.Same(request, http.RequestServices.GetRequiredService<OperationContext>());
+                using var independent = provider.CreateScope();
+                Assert.Throws<InvalidOperationException>(() => independent.ServiceProvider.GetRequiredService<OperationContext>());
+            }
+            Assert.Same(request, ambient.Current);
+            throw new InvalidDataException();
+        });
+        var pipeline = app.Build();
+        using var scope = provider.CreateScope();
+        var http = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+        Assert.Throws<InvalidOperationException>(() => http.RequestServices.GetRequiredService<OperationContext>());
+        await Assert.ThrowsAsync<InvalidDataException>(() => pipeline(http));
+        Assert.Null(ambient.Current);
+        var reused = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => pipeline(reused));
     }
 
     sealed class RequestTag : IHttpOperationContextEnricher
