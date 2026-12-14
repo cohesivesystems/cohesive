@@ -989,6 +989,24 @@ the declared null placement.
 
 ### Local transactions across mapped entities
 
+An atomic Process bound with `BindAtomic` can create a mapped entity inside the same
+transaction as its point reads and updates. Declare creation once on the transition
+with `CreatesFrom`. For example, after checking that a locked source row exists:
+
+```csharp
+var created = await process.Transition(Create, input, process.RequireValue(source.Entity));
+var confirmed = await process.Transition(Confirm, input);
+```
+
+The adapter validates the candidate identity and partition and authorizes the proposed
+version-zero snapshot before inserting it. Its concurrency token is default until persistence.
+Later operations see the insert and a later failure rolls it back. An existing subject or
+a competing insert fails the operation with `processes.atomic.conflict` under Read Committed.
+Higher isolation can also produce serialization failures. To accept matching replays,
+lock a stable parent first and check for an existing child in the Process. The insert
+never replaces an existing row or infers replay from a duplicate key. Only state-only
+mappings without history, receipt or outbox attachments are supported.
+
 Prepare state-only transitions once using `storage.PrepareTransition(entity, transition)`.
 Inside `storage.InTransactionAsync(async tx => ...)`, call
 `prepared.ApplyAsync(tx, context, partition, id, input, invocation)`.
