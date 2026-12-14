@@ -26,9 +26,9 @@ and inputs `west`, `A`, `5`, both engines return
 ```
 
 The two active lines contribute 2 and 3. The released line contributes
-nothing. SKU Y has one unit and misses the threshold. The CLI compiles SQL.
-The [test harness](../lean/Tests/Aggregates.py) supplies database connections,
-physical rows and typed arguments. Live Rust drivers remain separate work.
+nothing. SKU Y has one unit and misses the threshold. The [SQL harness](../lean/Tests/Aggregates.py)
+checks the generated statements directly. The [native drivers](DATABASES.md)
+execute the same plans with typed parameters and validate the results.
 
 ## Join and correlate in one statement
 

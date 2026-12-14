@@ -76,6 +76,13 @@ leases protect cooperating operator writes. A single query obtains a
 statement snapshot without taking a lease. Callers needing a shared
 transaction across multiple queries require a separate ownership contract.
 
+The [SQLx integration](DATABASES.md) uses a lazy pool for each registered
+domain. PostgreSQL checks the read-only session and sets a statement timeout.
+SQLite limits lock waits and checks a cancellation token in its VM progress
+handler. Both stream through one typed binding and result path. Only fully
+drained statements return their connection to the pool. The [driver tests](../lean/Tests/Live.py)
+compare both engines with Lean and force a timeout on each.
+
 ## Remaining differences
 
 - **Composition.** The C# adapter finds a unique maximal closed projection
@@ -89,7 +96,7 @@ transaction across multiple queries require a separate ownership contract.
   A live Cosmos reader must establish its own encoding, identity and
   completeness guarantees.
 - **Runtime qualification.** The Rust CLI trusts supplied storage evidence.
-  Registration against actual metadata, connection affinity, cancellation,
+  Registration against actual metadata, connection affinity across registries,
   keyset paging, continuation integrity and provider telemetry remain open.
   The work guard and simulated payload counters do not measure provider
   memory, wire bytes or billed reads. The current SQL recipe requires

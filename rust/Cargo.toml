@@ -7,6 +7,7 @@ publish = false
 [features]
 default = ["host"]
 host = ["dep:axum", "dep:tokio"]
+databases = ["host", "dep:sqlx", "dep:futures-util"]
 
 [[bin]]
 name = "cohesive"
@@ -22,3 +23,5 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 axum = { optional = true, version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { optional = true, version = "1", features = ["macros", "rt-multi-thread", "time"] }
+sqlx = { optional = true, version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite-bundled", "json"] }
+futures-util = { optional = true, version = "0.3", default-features = false, features = ["std"] }

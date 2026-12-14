@@ -29,7 +29,8 @@ the CLI prints the report and exits unsuccessfully. Check
 `PhysicalPlan::available()` before using the report. A successful decision
 means the supplied evidence meets a compiler recipe. Operators remain
 responsible for validating those claims against the actual storage system.
-The CLI does not open provider connections.
+`explain` and `simulate` work offline. Use [`live`](DATABASES.md) for a
+pinned single-statement read against PostgreSQL or SQLite.
 
 The [C# reconciliation](RELATIONS-PARITY.md) maps each supported behavior
 to a reference implementation and tracks provider-specific gaps. Placement

@@ -48,19 +48,21 @@ jobs:
             Cohesive/Transitions/Transition.lean Cohesive/Syntax/{Entity,Query,Shape,Transition,Workflow,Expression}.lean; do
             lean -Dlinter.missingDocs=true -DwarningAsError=true "$module"
           done
-          RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --manifest-path ../rust/Cargo.toml --locked --lib --no-deps
+          RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --manifest-path ../rust/Cargo.toml --locked --features databases --lib --no-deps
       - name: Check portable applications against the Rust HTTP runtime
         run: |
           cargo fmt --check --manifest-path ../rust/Cargo.toml
           cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets --features databases -- -D warnings
           cargo test --locked --manifest-path ../rust/Cargo.toml
+          cargo test --locked --manifest-path ../rust/Cargo.toml --features databases
           bash ../rust/package.sh
           sdk=$(mktemp -d)
           tar -xzf ../rust/target/cohesive-sdk.tar.gz -C "$sdk"
           cd "$sdk"
           export PATH="$sdk/bin:$PATH"
           docker pull postgres:16-alpine
-          python3 Tests/Queries.py --postgres
+          python3 Tests/Queries.py --postgres --live
           python3 Tests/Runtime.py
       - uses: actions/setup-node@v4
         with:

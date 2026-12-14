@@ -904,7 +904,9 @@ Compare [PostgreSQL and SQLite plans](../rust/AGGREGATES.md) for the same
 artifact, including how each engine preserves exact sums and floor averages.
 [Queries](Examples/Queries.lean) exports the complete order coverage query.
 Both SQL profiles can group demand, join inventory and collect each order’s
-lines in one statement.
+lines in one statement. The [live query walkthrough](../rust/DATABASES.md)
+runs that artifact from the SDK against a temporary SQLite file and
+describes how to bind the PostgreSQL deployment.
 
 [ReservationAvailability](Examples/ReservationAvailability.lean) exports
 the existing reference-based join. Run `cohesive-runtime explain` with the

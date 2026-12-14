@@ -111,6 +111,7 @@ def rejected(path, suites):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--postgres", action="store_true", help="also run SQL in local postgres:16-alpine")
+    parser.add_argument("--live", action="store_true", help="also test native SQLx drivers")
     options = parser.parse_args()
     run("lake", "build", "Examples.Proofs.Demand", "Examples.Queries")
     output = run("lake", "env", "lean", "--run", "Tests/Queries.lean")
@@ -126,6 +127,9 @@ def main():
         rejected(path, suites)
         Aggregates.check(RUNTIME, path, suites, package, options.postgres)
         Placement.check(RUNTIME, path, suites, package, options.postgres)
+        if options.live:
+            import Live
+            Live.check(RUNTIME, path, suites, package, options.postgres)
     print(f"{sum(len(s['cases']) for s in suites.values())} Lean decisions matched "
           f"{len(suites)} Rust query plans. Admission and input checks passed.")
 

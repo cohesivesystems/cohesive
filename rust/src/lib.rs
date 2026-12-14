@@ -35,6 +35,8 @@ pub use plan::{
 mod host;
 #[cfg(feature = "host")]
 pub use host::{Host, Runtime};
+#[cfg(feature = "databases")]
+pub use plan::query::live::SqlxDriver;
 #[cfg(feature = "host")]
 pub use plan::query::live::{
     LiveQuery, QueryCommand, QueryDialect, QueryDriver, QueryLimits, QueryParameter,

@@ -91,6 +91,11 @@ SQLite, including grouped joins, correlated children and failure ordering.
 
 ### Native execution boundary
 
+The packaged SDK can [run order coverage against SQLite or PostgreSQL](DATABASES.md)
+using `cohesive-runtime live`. Build with `--features databases` to enable
+`SqlxDriver` in a custom host. Both drivers use the planner's statement,
+typed parameters and result layout.
+
 A native host can supply a [`QueryDriver`](src/plan/query/live/mod.rs) for
 one database domain. Bind the admitted physical plan to the approved pin
 once and reuse the reader across invocations. For example, given a

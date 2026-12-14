@@ -2,6 +2,10 @@
 //! from the admitted physical plan for the lifetime of a prepared reader.
 use super::*;
 use std::time::Duration;
+#[cfg(feature = "databases")]
+mod driver;
+#[cfg(feature = "databases")]
+pub use driver::SqlxDriver;
 mod result;
 #[cfg(test)]
 mod tests;

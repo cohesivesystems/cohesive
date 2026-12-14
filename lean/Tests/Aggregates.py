@@ -35,6 +35,41 @@ def compare(name, case, actual):
         name, case, actual)
 
 
+SQLITE_SCHEMA = '''
+CREATE TABLE reservations (id TEXT, partition TEXT, orderId TEXT, sku TEXT COLLATE NOCASE,
+    quantity INTEGER, released INTEGER, __ordinal INTEGER NOT NULL, "false" INTEGER DEFAULT 1);
+CREATE INDEX scoped_order ON reservations (partition, orderId);
+CREATE TABLE inventory (sku TEXT, partition TEXT, available INTEGER, __ordinal INTEGER);
+CREATE INDEX scoped_inventory ON inventory (partition, sku);
+CREATE TABLE orders (id TEXT, partition TEXT, status TEXT, __ordinal INTEGER);
+CREATE INDEX scoped_parent ON orders (partition, id);
+'''
+POSTGRES_SCHEMA = '''CREATE TABLE reservations (id text, partition text, "orderId" text, sku text,
+quantity bigint, released boolean, __ordinal bigint NOT NULL);
+CREATE INDEX ON reservations (partition COLLATE "C", "orderId" COLLATE "C");
+CREATE TABLE inventory (sku text, partition text, available bigint, __ordinal bigint);
+CREATE INDEX ON inventory (partition COLLATE "C", sku COLLATE "C");
+CREATE TABLE orders (id text, partition text, status text, __ordinal bigint);
+CREATE INDEX ON orders (partition COLLATE "C", id COLLATE "C");'''
+
+
+def seed_sqlite(db, fixture):
+    for table in fixture:
+        db.execute(f"DELETE FROM {table}")
+    for table in ("inventory", "orders"):
+        db.executemany(f"INSERT INTO {table} VALUES (?,?,?,?)", fixture[table])
+    # An unrelated column named "false" must not shadow flag literals.
+    db.executemany("INSERT INTO reservations (id, partition, orderId, sku, quantity, "
+                   "released, __ordinal) VALUES (?,?,?,?,?,?,?)", fixture["reservations"])
+
+
+def seed_postgres(fixture):
+    for table, records in fixture.items():
+        yield f"DELETE FROM {table};"
+        for row in records:
+            yield f"INSERT INTO {table} VALUES (" + ",".join(map(literal, row)) + ");"
+
+
 def check(runtime, path, suites, package, postgres):
     config = path.with_suffix(".json")
     pg = json.loads((EXAMPLES / "postgres.json").read_text())
@@ -160,25 +195,10 @@ def check(runtime, path, suites, package, postgres):
         batches.append((name + "Probe", [case | {"expected": {"error": {"workLimit": cap}}}], *stages))
 
     with sqlite3.connect(":memory:") as db:
-        db.executescript('''
-            CREATE TABLE reservations (id TEXT, partition TEXT, orderId TEXT, sku TEXT COLLATE NOCASE,
-                quantity INTEGER, released INTEGER, __ordinal INTEGER NOT NULL, "false" INTEGER DEFAULT 1);
-            CREATE INDEX scoped_order ON reservations (partition, orderId);
-            CREATE TABLE inventory (sku TEXT, partition TEXT, available INTEGER, __ordinal INTEGER);
-            CREATE INDEX scoped_inventory ON inventory (partition, sku);
-            CREATE TABLE orders (id TEXT, partition TEXT, status TEXT, __ordinal INTEGER);
-            CREATE INDEX scoped_parent ON orders (partition, id);
-        ''')
+        db.executescript(SQLITE_SCHEMA)
         for name, cases, _, stage in batches:
             for case in cases:
-                fixture = tables(case)
-                for table in fixture:
-                    db.execute(f"DELETE FROM {table}")
-                for table in ("inventory", "orders"):
-                    db.executemany(f"INSERT INTO {table} VALUES (?,?,?,?)", fixture[table])
-                # An unrelated column named "false" must not shadow flag literals.
-                db.executemany("INSERT INTO reservations (id, partition, orderId, sku, quantity, "
-                               "released, __ordinal) VALUES (?,?,?,?,?,?,?)", fixture["reservations"])
+                seed_sqlite(db, tables(case))
                 rows = db.execute(stage["statement"], values(case, stage)).fetchall()
                 assert len(rows) == 1
                 compare(name, case, json.loads(rows[0][0]))
@@ -193,13 +213,7 @@ def check(runtime, path, suites, package, postgres):
 def check_postgres(batches):
     # Use an exact prepared template for every plan. Only synthetic fixture
     # data is interpolated into this isolated test database's setup commands.
-    sql = ['''CREATE TABLE reservations (id text, partition text, "orderId" text, sku text,
-             quantity bigint, released boolean, __ordinal bigint NOT NULL);
-             CREATE INDEX ON reservations (partition COLLATE "C", "orderId" COLLATE "C");
-             CREATE TABLE inventory (sku text, partition text, available bigint, __ordinal bigint);
-             CREATE INDEX ON inventory (partition COLLATE "C", sku COLLATE "C");
-             CREATE TABLE orders (id text, partition text, status text, __ordinal bigint);
-             CREATE INDEX ON orders (partition COLLATE "C", id COLLATE "C");''']
+    sql = [POSTGRES_SCHEMA]
     expected = []
     previous = None
     for i, (name, cases, stage, _) in enumerate(batches):
@@ -207,10 +221,7 @@ def check_postgres(batches):
         for case in cases:
             fixture = tables(case)
             if fixture != previous:
-                for table, records in fixture.items():
-                    sql.append(f"DELETE FROM {table};")
-                    for row in records:
-                        sql.append(f"INSERT INTO {table} VALUES (" + ",".join(map(literal, row)) + ");")
+                sql.extend(seed_postgres(fixture))
                 previous = fixture
             args = ",".join(map(literal, values(case, stage)))
             sql.append(f"EXECUTE q{i}({args});")
