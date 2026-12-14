@@ -43,6 +43,7 @@ internal readonly struct PostgresArrayCell
 
     internal static PostgresArrayCell FromInt32(int value) => new(Int32Tag, value);
     internal static PostgresArrayCell FromInt64(long value) => new(Int64Tag, value);
+    internal static PostgresArrayCell FromText(string text) => new(text, 0);
     internal static PostgresArrayCell FromObject(object? value) => value switch
     {
         int i => FromInt32(i),
@@ -175,6 +176,10 @@ internal sealed class PostgresArrayProjection<TResult>
 
         internal int Count { get; private set; }
         internal PostgresArrayCell[] this[int index] => rows[index];
+
+        // NextRow includes the row being filled. Never look at retained slots
+        // from a previous invocation, even when this page is shorter.
+        internal PostgresArrayCell[]? PreviousRow => Count > 1 ? rows[Count - 2] : null;
 
         internal PostgresArrayCell[] NextRow()
         {
