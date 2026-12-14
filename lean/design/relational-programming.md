@@ -23,35 +23,43 @@ Preserve the public behavior of the [reference queries](../../eng/examples/aspir
 
 For example, order A has active reservations of two and three units for SKU X and a released reservation of seven. Order B has four active units for X. Availability for A retains the three reservation identities. Active demand for A returns **five units across two reservations**. Removing inventory X from the fixture must leave the demand unchanged and produce absent availability. An inventory lookup can deduplicate keys for transport, but it must restore every matching input occurrence.
 
-## Current boundaries
+## Implementation status
 
-- [Lean queries](../Cohesive/Relations/Relation.lean) evaluate scans, projections, filters and joins over a single snapshot shape. The reference evaluator preserves duplicates and visits the left input first. [Enrichments](../Cohesive/Relations/MultiEnrichment.lean) already describe independent lookups and collected fields.
-- The [portable query syntax](../Cohesive/Syntax/Query.lean) builds a [point read](../Cohesive/Portable/IR.lean) against an exact entity key. Rust serves this read. The [workflow interpreter](../Cohesive/Portable/Application.lean) currently consumes an existence result.
-- [Lean Datalog](../Cohesive/Relations/Datalog.lean) already defines positive recursion over one head schema, a least fixed point and a bounded evaluator. Its [reachability example](../Examples/Proofs/Datalog.lean) relates the rules to an independent inductive definition.
+This document records the design and its acceptance criteria. The linked PRs
+show which parts have executable examples. The [roadmap](../ROADMAP.md)
+tracks what the checked-out SDK supports.
 
-The following syntax, physical plans and tooling are proposals. The existing [C# execution model](../../src/Cohesive.Relations/docs/EXECUTION_AND_ADAPTERS.md) supplies comparison cases. Each Rust adapter needs its own conformance evidence.
+| Area | Implementation | Still open |
+| --- | --- | --- |
+| Logical queries | [Typed catalog](https://github.com/cohesivesystems/cohesive/pull/766), [grouping and correlation](https://github.com/cohesivesystems/cohesive/pull/770), [left joins](https://github.com/cohesivesystems/cohesive/pull/772) and [Rust snapshot execution](https://github.com/cohesivesystems/cohesive/pull/774) | Additional aggregate semantics, paging and general set operations |
+| Placement | [Physical plans](https://github.com/cohesivesystems/cohesive/pull/775), [aggregate pushdown over joins and subqueries](https://github.com/cohesivesystems/cohesive/pull/780) and [live PostgreSQL and SQLite reads](https://github.com/cohesivesystems/cohesive/pull/782) | Live mixed-provider execution, metadata qualification and Cosmos |
+| Applications | [Pinned HTTP reads](https://github.com/cohesivesystems/cohesive/pull/784), [typed result bindings](https://github.com/cohesivesystems/cohesive/pull/786) and [suspended partition children](https://github.com/cohesivesystems/cohesive/pull/809) | The database supplies query results. The local journal owns workflow writes. Database-backed recovery and remote workers need separate evidence. |
+| Datalog | [Lean reference semantics](../Cohesive/Relations/Datalog.lean) and a [reachability proof](../Examples/Proofs/Datalog.lean) | Predicate catalogs, stratification and portable execution |
+
+Use the [C# execution model](../../src/Cohesive.Relations/docs/EXECUTION_AND_ADAPTERS.md)
+for comparison. Each Rust adapter needs its own conformance evidence.
 
 ## Author one logical query
 
 A relation describes a reusable computation over supplied facts. A named query adds typed invocation parameters, versioned identity, source dependencies and a result contract. Follow the [language ownership rules](../../docs/architecture/language-family.md#relations). Keep storage bindings, credentials and adapter policies in application composition.
 
 ```lean
--- Proposed Lean syntax. The host supplies the authorized partition.
-def activeDemand : Query OrderKey (Many DemandRow) :=
-  query "orders/active-demand" 1 fun key => do
-    from r in Reservation
-    where r.orderId == key.orderId
-    where !r.released
-    groupBy { orderId := r.orderId, sku := r.sku } into g
-    select {
-      orderId := g.key.orderId
-      sku := g.key.sku
-      units := sum(g.quantity)
-      reservations := count(g)
-    }
+def activeDemand := relation sources fun p : DemandFilter => {
+  from r of activeLines
+  groupBy { orderId := r.orderId, sku := r.sku } into g
+  aggregate {
+    orderId := g.orderId, sku := g.sku,
+    units := sum(r.quantity), reservations := count()
+  }
+  having d => p.minimum <= d.units
+}
 ```
 
-Here `OrderKey` is a request schema and `DemandRow` is the output shape. The proposed signature describes an invocation. The existing `Query db result` describes a computation over a supplied snapshot. Keep the logical plan usable on its own so one query can serve as a source for another.
+The [fulfillment example](https://github.com/cohesivesystems/cohesive/blob/3f2b04152571045d7000c3ead7e186572ce48a8d/lean/Examples/Demand.lean)
+defines `activeLines` to select unreleased reservations for one order.
+`DemandFilter` supplies the order ID and threshold. The host supplies
+partition scope. A [catalog declaration](https://github.com/cohesivesystems/cohesive/blob/3f2b04152571045d7000c3ead7e186572ce48a8d/lean/Examples/Shared/Queries.lean)
+assigns the reusable computation an operation ID and revision.
 
 Use the same projection machinery for named queries, derived tables and nested results. Keep direct point reads available. A planner may specialize a general query to a key read only when the complete scoped key, uniqueness, projection, absence behavior and authorization agree.
 
@@ -82,7 +90,7 @@ Lean defines the observations to preserve. Rust links the artifact to actual sou
 
 ### The same availability query in two deployments
 
-Use the [existing placement comparison](../../eng/examples/aspire-first/README.md#what-changes-with-placement) as the acceptance test. Run the standalone service without an Aspire dependency.
+The mixed placement below is a target for conformance testing. Only the single-database path has live Rust drivers. Use the [existing placement comparison](../../eng/examples/aspire-first/README.md#what-changes-with-placement) as the acceptance test. Run the standalone service without an Aspire dependency.
 
 | Stage | One PostgreSQL database | PostgreSQL orders and reservations, Cosmos inventory |
 | --- | --- | --- |
@@ -95,7 +103,10 @@ For a frozen fixture, compare both outputs with Lean. Under concurrent updates t
 
 ### Show the developer the decision
 
-A proposed `cohesive explain` command and the editor should consume the same structured plan. For example, a mixed deployment could report the following illustrative limits.
+Run `cohesive-runtime explain FILE DEPLOYMENT` for a standalone query or
+`cohesive-runtime explain-queries FILE DEPLOYMENT` for a linked application.
+An editor could project the same structured plans. The following mixed
+placement illustrates a proposed display and limits for a future live adapter.
 
 ```text
 fulfillment/reservation-availability    mixed    independent sources
