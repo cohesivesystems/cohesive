@@ -5,7 +5,7 @@ use crate::{
     Plan,
     plan::{
         Artifact, Row,
-        application::{Action, Application, Flow},
+        application::{Action, Application},
         valid_id,
     },
 };
@@ -269,39 +269,20 @@ impl Live {
                 });
                 Ok((status, json!({"applied":applied,"outcome":outcome})))
             }
-            Action::Workflow(keys, flow) => {
+            Action::Workflow(program) => {
                 let Some(Json::Object(args)) = body else {
-                    return Err(bad("expected workflow keys"));
+                    return Err(bad("expected workflow input"));
                 };
-                // Validate even keys used only on a failure edge before committing any step.
-                if args.len() != keys.len()
-                    || keys
-                        .iter()
-                        .any(|k| !args.get(k).and_then(Json::as_str).is_some_and(valid_id))
-                {
-                    return Err(bad("invalid workflow keys"));
+                let request = program.bind(&self.app, args).map_err(|e| bad(&e))?;
+                let (outcome, failed) = request.run(|op, key, command| match command {
+                    None => Ok(self.lookup(self.app.ops[op].root, key)?.is_some()),
+                    Some(cmd) => Ok(self.commit(op, key, cmd)?.is_some_and(|r| r.0)),
+                })?;
+                let mut body = json!({"outcome":outcome});
+                if failed {
+                    body["failed"] = Json::Bool(true);
                 }
-                let key = |k: &str| args[k].as_str().expect("checked key");
-                let mut step = flow;
-                loop {
-                    step = match step {
-                        Flow::Done(outcome) => return Ok((Status::OK, json!({"outcome":outcome}))),
-                        Flow::Exists(q, k, yes, no) => {
-                            if self.lookup(self.app.ops[*q].root, key(k))?.is_some() {
-                                yes
-                            } else {
-                                no
-                            }
-                        }
-                        Flow::Invoke(op, k, cmd, yes, no) => {
-                            if self.commit(*op, key(k), cmd)?.is_some_and(|r| r.0) {
-                                yes
-                            } else {
-                                no
-                            }
-                        }
-                    };
-                }
+                Ok((Status::OK, body))
             }
         }
     }

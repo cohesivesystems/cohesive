@@ -82,13 +82,13 @@ example (_next : Workflow.Body FulfillmentRequest FulfillmentResult) : True := b
     let _ := Endpoint.jsonLines "run" ("store/fulfill", 1)
   fail_if_success
     let _ : Workflow.Body FulfillmentRequest FulfillmentResult :=
-      .existsRow submit (path% order) _next _next
+      .perform (.read submit (path% order) none) _next _next
   fail_if_success
     let _ : Workflow.Body FulfillmentRequest FulfillmentResult :=
-      .call reserve (path% sku) () _next _next
+      .perform (.invoke reserve (path% sku) (.lit ())) _next _next
   fail_if_success
     let _ : Workflow.Body FulfillmentRequest FulfillmentResult :=
-      .call submit (path% missing) () _next _next
+      .perform (.invoke submit (path% missing) (.lit ())) _next _next
   fail_if_success
     let _ : Workflow.Body FulfillmentRequest FulfillmentResult :=
       .done (CheckResult.member "unknown")
@@ -141,7 +141,7 @@ private def impostor : Operation Order :=
 
 private def other : Workflow CheckRequest CheckResult :=
   { check with
-    body := .existsRow stockSummary (path% sku)
+    body := .perform (.read stockSummary (path% sku) none)
       (.done (CheckResult.member "unknown")) (.done (CheckResult.member "present")) }
 
 #guard diagnostic { store with endpoints := [.jsonLines "check" other] } ==
@@ -149,13 +149,100 @@ private def other : Workflow CheckRequest CheckResult :=
 
 private def unused : Workflow FulfillmentRequest CheckResult :=
   { id := check.id, revision := check.revision
-    body := .existsRow stockSummary (path% sku)
+    body := .perform (.read stockSummary (path% sku) none)
       (.done (CheckResult.member "present")) (.done (CheckResult.member "unknown")) }
 
 private def incomplete : Workflow CheckRequest CheckResult :=
   { check with
-    body := .existsRow stockSummary (path% sku)
+    body := .perform (.read stockSummary (path% sku) none)
       (.done (CheckResult.member "present")) (.done (CheckResult.member "present")) }
 
 #guard (diagnostic { store with workflows := [unused] }).contains "workflow inputs"
 #guard (diagnostic { store with workflows := [incomplete] }).contains "workflow result"
+
+open scoped Cohesive.WorkflowSyntax
+
+example : True := by
+  fail_if_success
+    let _ := workflow "bad" 1 {
+      input CheckRequest returns CheckResult
+      call reserve(input.sku) { wrong := 2 } else return .unknown
+      return .present
+    }
+  fail_if_success
+    let _ := workflow "bad" 1 {
+      input CheckRequest returns CheckResult
+      call reserve(input.sku) { quantity := input.sku } else return .unknown
+      return .present
+    }
+  fail_if_success
+    let _ := workflow "bad" 1 {
+      input CheckRequest returns CheckResult
+      parallel all limit 2 {
+        a := { exists stockSummary(input.sku) }
+        a := { exists stockSummary(input.sku) }
+      } else return .unknown return .present
+    }
+  fail_if_success
+    let _ := workflow "bad" 1 {
+      input CheckRequest returns CheckResult
+      parallel required 3 limit 2 {
+        a := { exists stockSummary(input.sku) }
+        b := { exists stockSummary(input.sku) }
+      } else return .unknown return .present
+    }
+  fail_if_success
+    let _ := workflow "bad" 1 { input CheckRequest returns CheckResult fail .missing }
+  trivial
+
+-- Begin shared runtime probes
+private def batch := workflow "store/batch" 1 {
+  input (shape { first : text, second : text, units : integer })
+  returns CheckResult
+  if input.units <= 4 then {
+    parallel required 2 limit 2 {
+      a := { call reserve(input.first) { quantity := input.units } }
+      b := { exists stockSummary(input.second)
+             call reserve(input.second) { quantity := 1 } }
+    } else { fail .unknown }
+    return .present
+  } else {
+    match input.second with "skip" => { return .present } else { return .unknown }
+  }
+}
+
+private def eitherRow := workflow "store/either" 1 {
+  input FulfillmentRequest returns CheckResult
+  parallel any limit 1 {
+    stock := { exists stockSummary(input.sku) }
+    order := { exists orderSummary(input.order) }
+  } else return .unknown
+  return .present
+}
+
+-- End shared runtime probes
+#guard (batch.preflight ("sku1", "sku1", 1, ())).isOk == false
+#guard (batch.preflight ("sku1", "sku2", 0, ())).isOk == false
+#guard (batch.preflight ("sku1", "sku2", 2, ())).isOk
+#guard (diagnostic { store with workflows := [check, fulfill, ready, batch] }) == ""
+
+-- The interpreter chooses the same outcome independently of branch order.
+private def observed (w : Workflow FulfillmentRequest CheckResult) : Option String :=
+  (w.run (m := Except String) "local" ("1", "sku1", ()) fun
+    | .existsRow q _ => pure (q.id == stockSummary.id)
+    | .call .. => throw "unexpected command").toOption.map (·.outcome.wire)
+
+#guard observed ready == some "Unknown"
+#guard observed eitherRow == some "Present"
+
+private def delayed := workflow "store/delayed" 1 {
+  input (shape { sku : text, dueAt : integer })
+  returns CheckResult
+  effect (.timer { fields := ["dueAt"] } { target := "retry" })
+  resume retry { require exists stockSummary(input.sku) else .unknown return .present }
+}
+
+#guard ({ store with workflows := [check, fulfill, ready, delayed] } : Application).processModels.isOk
+#guard !(delayed.preflight ("sku1", 1, ())).isOk
+#guard (diagnostic { store with workflows := [Workflow.Packed.pack { delayed with continuations := [] }] }).contains
+  "unknown continuation"

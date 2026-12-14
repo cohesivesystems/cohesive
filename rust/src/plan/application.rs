@@ -1,8 +1,7 @@
 //! Link named operations once. Endpoints and finite workflow edges store indices.
 //! No workflow step dispatches through HTTP or looks up a mutable revision.
-use super::{
-    Artifact, Check, Model, Object, Plan, Row, collection, reads, valid_id, validate_path,
-};
+mod process;
+use super::{Artifact, Check, Model, Object, Plan, collection, reads, valid_id, validate_path};
 use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +19,7 @@ struct Spec {
     application: Target,
     partition: String,
     entities: Vec<Module>,
-    workflows: Vec<(Target, Flow<Target, Json>)>,
+    workflows: Vec<(Target, process::Process)>,
     endpoints: Vec<Endpoint>,
 }
 
@@ -40,20 +39,11 @@ enum Endpoint {
     JsonLines(String, Target),
 }
 
-/// Both branches are linked and validated even if a particular seed cannot reach one.
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Flow<T, C> {
-    Done(String),
-    Exists(T, String, Box<Self>, Box<Self>),
-    Invoke(T, String, C, Box<Self>, Box<Self>),
-}
-
 pub(crate) enum Action {
     Command(Box<Plan>),
     Query(reads::Prepared),
     Create(collection::Prepared),
-    Workflow(BTreeSet<String>, Flow<usize, Row>),
+    Workflow(Box<process::Prepared>),
 }
 
 pub(crate) struct Operation {
@@ -116,45 +106,6 @@ impl Linker {
             .filter(|(r, _)| *r == target.revision)
             .map(|(_, i)| *i)
             .ok_or_else(|| format!("unresolved target '{}@{}'", target.id, target.revision))
-    }
-
-    fn flow(&self, f: Flow<Target, Json>, keys: &mut BTreeSet<String>) -> Check<Flow<usize, Row>> {
-        use Flow::*;
-        let mut branch = |f: Box<_>| self.flow(*f, keys).map(Box::new);
-        Ok(match f {
-            Done(result) if !result.is_empty() => Done(result),
-            Done(_) => return Err("empty workflow outcome".into()),
-            Exists(q, key, yes, no) => {
-                let i = self.resolve(q)?;
-                if !matches!(self.ops[i].action, Action::Query(_)) || !valid_id(&key) {
-                    return Err("invalid existence step".into());
-                }
-                let (yes, no) = (branch(yes)?, branch(no)?);
-                keys.insert(key.clone());
-                Exists(i, key, yes, no)
-            }
-            Invoke(op, key, cmd, yes, no) => {
-                let i = self.resolve(op)?;
-                let Action::Command(plan) = &self.ops[i].action else {
-                    return Err("workflow requires a transition".into());
-                };
-                if !valid_id(&key) {
-                    return Err("invalid workflow key".into());
-                }
-                if cmd
-                    .as_object()
-                    .is_none_or(|obj| obj.keys().any(|field| plan.command.resolve(field).is_err()))
-                {
-                    return Err(format!("{}: invalid workflow fields", plan.operation));
-                }
-                let row = plan
-                    .command_row(cmd)
-                    .map_err(|e| format!("{}: {}", plan.operation, e.first()))?;
-                let (yes, no) = (branch(yes)?, branch(no)?);
-                keys.insert(key.clone());
-                Invoke(i, key, row, yes, no)
-            }
-        })
     }
 
     fn command(&self, i: usize) -> &Plan {
@@ -261,9 +212,10 @@ impl Application {
             }
         }
         for (target, body) in spec.workflows {
-            let mut keys = BTreeSet::new();
-            let flow = linker.flow(body, &mut keys)?;
-            linker.add(target, 0, Action::Workflow(keys, flow))?;
+            let prepared = body
+                .prepare(&linker)
+                .map_err(|e| format!("{}: {e}", target.id))?;
+            linker.add(target, 0, Action::Workflow(Box::new(prepared)))?;
         }
         // A referenced entity in one root can also be independently hosted.
         // Identity must mean the same contract in every component.

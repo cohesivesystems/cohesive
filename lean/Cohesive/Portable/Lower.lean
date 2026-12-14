@@ -65,6 +65,20 @@ private def lowerExpr : Expr s c k → Lower Json
   | .sub a b => do return node "sub" (.arr #[← lowerExpr a, ← lowerExpr b])
   | .cons .. | .snapshot | .get .. | .put .. => throw "v1 excludes object expressions"
 
+/-- Typed request fields admitted by the local process interpreter. -/
+def lowerWorkflowInput (input : Shape) : Except String Json := do
+  let (layout, catalog) ← (fields false input).run {}
+  unless catalog.isEmpty do throw "workflow enum input requires catalog support"
+  return toJson layout
+
+/-- Check a pure workflow choice using the existing expression encoding.
+The request is the left binding. Arithmetic requires separate safety evidence. -/
+def lowerWorkflowPredicate (p : Expr input .nil flag) : Except String Json := do
+  if (Arithmetic.expression p).isSome then throw "workflow arithmetic requires overflow evidence"
+  let (expr, catalog) ← (lowerExpr p).run {}
+  unless catalog.isEmpty do throw "workflow enum predicate requires catalog support"
+  return expr
+
 private def outcome : {k : Contract} → Expr s c k → Lower String
   | .scalar .text, .lit v => pure v
   | .scalar (.enumeration _), .lit v => pure v.id

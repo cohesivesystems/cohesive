@@ -297,19 +297,7 @@ fn fields(
 #[cfg(feature = "host")]
 impl super::application::Application {
     pub(crate) fn typescript(&self) -> Check<String> {
-        use super::application::{Action, Flow};
-        use std::collections::BTreeSet;
-        fn results(f: &Flow<usize, super::Row>, values: &mut BTreeSet<String>) {
-            match f {
-                Flow::Done(token) => {
-                    values.insert(quote(token));
-                }
-                Flow::Exists(_, _, yes, no) | Flow::Invoke(_, _, _, yes, no) => {
-                    results(yes, values);
-                    results(no, values);
-                }
-            }
-        }
+        use super::application::Action;
         if self.routes.is_empty() {
             return Err("no HTTP endpoints".into());
         }
@@ -351,20 +339,23 @@ impl super::application::Application {
                     format!("{{ {} }}", fields(&q.result, None, &[], Some(&p.enums)))
                 }
                 Action::Create(_) => "{ readonly id: string }".into(),
-                Action::Workflow(keys, f) => {
-                    let params = keys
-                        .iter()
-                        .map(|k| format!("readonly {}: string", quote(k)))
-                        .collect::<Vec<_>>()
-                        .join("; ");
+                Action::Workflow(program) => {
+                    check_numbers(&program.input, &[], None, "workflow")?;
+                    let params = fields(&program.input, None, &[], None);
                     args.push_str(&format!(", input: {{ {params} }}"));
                     body = "input";
-                    let mut tokens = BTreeSet::new();
-                    results(f, &mut tokens);
-                    format!(
-                        "{{ readonly outcome: {} }}",
-                        tokens.into_iter().collect::<Vec<_>>().join(" | ")
-                    )
+                    let tokens = program
+                        .outcomes
+                        .iter()
+                        .map(|s| quote(s))
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    let failure = if program.can_fail {
+                        "; readonly failed?: true"
+                    } else {
+                        ""
+                    };
+                    format!("{{ readonly outcome: {tokens}{failure} }}")
                 }
             };
             out.push_str(&format!("  [{}]: (origin: string{args}, signal?: AbortSignal) => callEndpoint<{ty}>(origin, revision, {}, {}, idChars, {id}, {body}, signal),\n",
