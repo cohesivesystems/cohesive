@@ -1,4 +1,6 @@
 import Cohesive.Syntax.Expression
+import Cohesive.Syntax.Shape
+import Cohesive.Relations.Catalog
 import Cohesive.Relations.Datalog
 import Cohesive.Relations.MultiEnrichment
 
@@ -19,14 +21,14 @@ scoped syntax "lookup" "from" ident "on" cohesiveExpr "expect" "many"
 -- Report a misplaced label before it prevents inference of the input bindings.
 -- For an inferred intermediate shape, the name instead determines the output.
 scoped elab "projectField% " id:ident "(" v:term ")" "(" tail:term ")" : term <= expected => do
-  let key := id.getId.toString
+  let key := Schema.label id
   let ty ← whnf (← instantiateMVars expected)
   if ty.isAppOfArity ``Projection 2 then
-    let shape ← whnf ty.appArg!
-    if shape.isAppOfArity ``Shape.field 3 then
-      if let .lit (.strVal name) ← whnf shape.getAppArgs[0]! then
+    let output ← whnf ty.appArg!
+    if output.isAppOfArity ``Shape.field 3 then
+      if let .lit (.strVal name) ← whnf output.getAppArgs[0]! then
         unless name == key do throwErrorAt id "expected projection '{name}', got '{key}'"
-    if shape.isAppOf ``Shape.nil then throwErrorAt id "unexpected projection '{key}'"
+    if output.isAppOf ``Shape.nil then throwErrorAt id "unexpected projection '{key}'"
   elabTermEnsuringType (← `(Projection.cons (name := $(quote key)) $v $tail)) expected
 
 private def buildFields (fields : TSyntax `projectionFields)
@@ -34,24 +36,24 @@ private def buildFields (fields : TSyntax `projectionFields)
   let `(projectionFields| { $[$names:ident := $values:cohesiveExpr],* }) := fields
     | Macro.throwUnsupported
   let mut result ← `(Projection.nil)
-  let mut seen : List String := []
+  Schema.checkFieldNames names "projection"
   for (name, value) in (names.zip values).reverse do
-    let key := name.getId.toString
-    if seen.contains key then Macro.throwErrorAt name s!"duplicate projection '{key}'"
-    seen := key :: seen
     let v ← lower ⟨name⟩ ⟨value⟩
     result ← `(projectField% $(⟨name⟩) ($v) ($result))
   return result
 
-private partial def projectValue (left : String) (right : Option String)
+private partial def projectWith (lower : TSyntax `cohesiveExpr → MacroM Term)
     (value : TSyntax `cohesiveExpr) : MacroM Term := do
   match value with
   | `(cohesiveExpr| $nested:projectionFields) =>
-    `(Project.record $(← buildFields nested (fun _ => projectValue left right)))
+    `(Project.record $(← buildFields nested (fun _ => projectWith lower)))
   | `(cohesiveExpr| collect $_:projectionFields)
   | `(cohesiveExpr| collect from $_:ident on $_:cohesiveExpr select $_:projectionFields) =>
     Macro.throwErrorAt value "collect requires a top-level enrichment field"
-  | _ => ExpressionSyntax.lower left right value
+  | _ => lower value
+
+private def projectValue (left : String) (right : Option String) :=
+  projectWith (ExpressionSyntax.lower left right)
 
 private def projectFields (left : String) (right : Option String)
     (fields : TSyntax `projectionFields) : MacroM Term :=
@@ -128,6 +130,33 @@ scoped macro "enrichment" "{" "select" fs:projectionFields "}" : term =>
       let item ← projectFields "source" (some "lookup") items
       `(EnrichmentField.gather (path% $rel) $p $item)
     | _ => `(EnrichmentField.value $(← projectValue "source" none value))
+
+/-- Declare heterogeneous sources once. Names and revisions come from the entities. -/
+scoped macro "catalog" "[" roots:term,* "]" : term =>
+  `(Catalog.mk [ $[⟨_, $roots⟩],* ] (by decide))
+
+-- Resolve only the aliases in scope at this projection. A right-hand field
+-- cannot occur in the required half, even if both rows share the same shape.
+private def joinFields (left : Ident) (right : Option Ident)
+    (fs : TSyntax `projectionFields) : MacroM Term :=
+  let resolve := fun (id : Ident) => withRef id do
+    let (receiver, p) ← ExpressionSyntax.splitField id "expected alias.field"
+    if receiver.getId == left.getId then `(Expr.left (path% $p))
+    else if some receiver.getId == right.map (·.getId) then `(Expr.right (path% $p))
+    else Macro.throwErrorAt id s!"row '{Schema.label receiver}' is not in scope"
+  buildFields fs fun _ => projectWith (ExpressionSyntax.lowerWith resolve)
+
+/-- Both references belong to the driving entity. The first fixes the input
+key type and the second fixes the joined source, including its partition. -/
+scoped macro "relation" db:term:max "{"
+    "from" l:ident "in" root:term:max &"whereKey" byKey:term:max
+    &"leftJoin" r:ident &"via" link:term:max
+    "select" required:projectionFields &"optional" matched:projectionFields "}" : term => do
+  if l.getId == r.getId then Macro.throwErrorAt r "duplicate row binding"
+  let a ← joinFields l none required
+  let b ← joinFields l (some r) matched
+  `(({ restrictBy := $byKey, link := $link, required := _, matched := _,
+       project := $a, projectMatch := $b } : Catalog.LeftJoin $db $root))
 
 declare_syntax_cat relationBody
 scoped syntax "scan" : relationBody

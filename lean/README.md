@@ -659,6 +659,64 @@ retains emissions. Rejection takes the else branch with the prior entity.
 Every path must return. These macros cover the existing finite `Process` and
 positive `Query` constructors, with no change to their execution semantics.
 
+## Query a typed entity catalog
+
+[Availability](Examples/Availability.lean) uses two references already declared on
+[Reservation](Examples/Fulfillment.lean). The catalog supplies the exact entity
+definitions. Lean resolves their positions at elaboration time and rejects
+a missing definition, a stale revision or two entries with the same entity ID.
+
+```lean
+import Examples.Fulfillment
+import Cohesive.Syntax.Relation
+open Cohesive
+open scoped Cohesive.RelationSyntax
+
+def sources := catalog [Reservation, InventoryItem, Order]
+
+def availability := relation sources {
+  from r in Reservation whereKey reservationOrder
+  leftJoin item via reservationItem
+  select { reservationId := r.id, sku := r.sku, quantity := r.quantity, released := r.released }
+  optional { available := item.available }
+}
+```
+
+`whereKey` takes the target of `reservationOrder` as the parameter type, so
+the caller must supply an `EntityKey Order`. Both comparisons include the
+partition. The filter reads the reference on each reservation. It makes no
+existence check against the order collection. This example covers the inventory
+join within fulfillment. The full service view also needs the initial order
+lookup and traversal for orders with no reservations.
+
+`select` sees only the reservation. `optional` can use both aliases and returns
+one optional record per pair. The [reference evaluator](Cohesive/Relations/Catalog.lean)
+keeps every matching occurrence in left then right input order. A miss contributes
+one row with `none`. This operation lives outside the monotone algebra for Datalog
+because adding a match replaces that absent result.
+
+Run this separate snippet after `lake build Examples.Availability`. Each collection
+in the snapshot follows catalog order. The point read uses the same `orderSummary`
+as the service.
+
+```lean
+import Examples.Availability
+open Cohesive Fulfillment
+
+def snapshot : sources.Snapshot :=
+  ⟨([sample "west"], [("sku1", "west", 0, ())],
+    [("o1", "west", OrderStatus.member "draft", ())], ())⟩
+
+def key : EntityKey Order := ⟨"west", "o1"⟩
+#eval sources.read orderSummary snapshot key
+#eval availability.eval snapshot key
+```
+
+The second result contains `some (0, ())`. Replace the inventory list with
+`[]` to see `none` while keeping the reservation. The [checks](Examples/Proofs/Availability.lean)
+also exercise releases, repeated keys and partition isolation. This nested-loop
+join runs in Lean only. Portable export, Rust execution and placement are pending.
+
 ## DTO mappings and enrichments
 
 A [mapping](Cohesive/Relations/Mapping.lean) is a typed projection with only a source

@@ -1,7 +1,12 @@
 # Lean examples
 
-Each top-level Lean file here is an independent application. From the Lean
-project directory, put the SDK binaries and Z3 on PATH, then run one example.
+For the standalone applications below, put the SDK binaries and Z3 on PATH
+and run one example from the Lean project directory.
+
+For a Lean-only query over the fulfillment entities, build
+[Availability](Availability.lean) with `lake build Examples.Proofs.Availability`.
+Try the [catalog example](../README.md#query-a-typed-entity-catalog) to inspect
+a projected order and reservation availability on the same snapshot.
 
 | Example | Run | What to inspect |
 | --- | --- | --- |
