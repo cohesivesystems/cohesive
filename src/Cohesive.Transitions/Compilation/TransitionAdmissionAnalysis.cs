@@ -15,10 +15,11 @@ public static class TransitionAdmissionAnalysis
     [Flags]
     enum Reads { None = 0, State = 1, Input = 2 }
 
-    /// <summary>Split only conjunctions. Input-only terms stay in the full transition.</summary>
+    /// <summary>Split conjunctions. Input checks and comparisons of observation and input fields
+    /// remain obligations of the full transition, never predicates on an unreceived result.</summary>
     /// <param name="definition">Canonical transition to inspect.</param>
     /// <returns>Necessary conditions in source order. These never authorize a transition or create an obligation.</returns>
-    /// <exception cref="NotSupportedException">A predicate mixes state and input inseparably or has unknown roots.</exception>
+    /// <exception cref="NotSupportedException">Unknown roots or mixed expressions other than direct comparisons.</exception>
     public static ImmutableArray<TransitionStateCondition> StateConditions(this TransitionDefinition definition)
     {
         ArgumentNullException.ThrowIfNull(definition);
@@ -38,7 +39,19 @@ public static class TransitionAdmissionAnalysis
             var reads = Dependencies(id, term);
             if (reads == Reads.Input) return;
             if (reads.HasFlag(Reads.Input))
-                throw new NotSupportedException($"Admission '{id}' combines state and input. Separate independent requirements with AND.");
+            {
+                // Only defer a comparison whose operands are individual fields. A mixed OR or
+                // conditional could hide an independent state gate that must precede dispatch.
+                if (term is BinaryExpr
+                    {
+                        Operator: BinaryOperator.Eq or BinaryOperator.Ne or BinaryOperator.Lt or
+                                  BinaryOperator.Le or BinaryOperator.Gt or BinaryOperator.Ge,
+                        Left: FieldExpr or ParameterExpr,
+                        Right: FieldExpr or ParameterExpr
+                    })
+                    return;
+                throw new NotSupportedException($"Admission '{id}' combines state and input. Use a direct comparison or separate independent requirements with AND.");
+            }
             result.Add(new(id, term));
         }
     }
