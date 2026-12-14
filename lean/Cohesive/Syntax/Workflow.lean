@@ -1,4 +1,4 @@
-import Cohesive.Portable.Application
+import Cohesive.Portable.Script
 import Cohesive.Syntax.Expression
 import Cohesive.Syntax.Shape
 
@@ -121,5 +121,50 @@ macro_rules
     let handlers ← blocks.mapM body
     `(({ id := $id, revision := $revision, source := location%, body := $(← body entry),
          continuations := [$[($labels, $handlers)],*] } : Workflow $request $result))
+
+open Lean.Parser.Term
+/-- Suspend until a direct integer field in the workflow input. -/
+scoped syntax:lead "sleepUntil" ident : term
+/-- A local task may follow a scheduled continuation. -/
+scoped syntax:lead "require" workflowTask "else" "." ident : term
+/-- Bind the receipt in the surrounding Lean `do` block. -/
+scoped syntax:lead "request" term:max "else" "fail" "." ident : term
+/-- Forward an in-scope receipt to an event contract. -/
+scoped syntax:lead "emit" term:max term:max : term
+/-- Wait for a typed signal or fail at a deadline read from the request. -/
+scoped syntax:lead "await" term:max &"until" ident &"retainMs" num "else" "fail" "." ident : term
+/-- Named scheduled branches, each an ordinary Lean program returning Unit. -/
+scoped syntax:lead "parallel" &"all" "{" (ident ":=" term),+ "}" : term
+macro_rules
+  | `(sleepUntil $due:ident) => do
+    `(Workflow.Script.sleepUntil $(← key due))
+  | `(require $action:workflowTask else .$outcome:ident) => do
+    `(Workflow.Script.requireTask $(← task action) $(← terminal outcome))
+  | `(request $spec:term else fail .$outcome:ident) => do
+    `(Workflow.Script.issue $spec $(← terminal outcome))
+  | `(emit $event:term $receipt:term) =>
+    `(Workflow.Script.publish $event $receipt)
+  | `(await $signal:term until $due:ident retainMs $ms:num else fail .$outcome:ident) => do
+    if ms.getNat == 0 then Macro.throwErrorAt ms "expected positive retention in milliseconds"
+    `(Workflow.Script.waitFor $signal $(← key due) $ms $(← terminal outcome))
+  | `(parallel all { $[$names:ident := $actions:term],* }) => do
+    Schema.checkFieldNames names
+    if names.size < 2 then Macro.throwError "parallel requires at least two named branches"
+    let ids := names.map fun name => quote name.getId.toString
+    `(Workflow.Script.parallelAll [$[($ids, $actions)],*])
+
+/-- Use Lean's monadic elaborator for scheduled workflows. Expand only the
+workflow's final enum shorthand, leaving nested Lean terms alone. -/
+scoped syntax "workflow" str num "{" &"input" term:max &"returns" term:max "do" doSeq "}" : term
+macro_rules
+  | `(workflow $id:str $revision:num { input $req:term returns $result:term do $seq:doSeq }) => do
+    let mut items := #[]
+    for elem in Parser.Term.getDoElems seq do
+      let item ← match elem with
+        | `(doElem| return .$name:ident) => `(doElem| return $(← terminal name))
+        | _ => pure elem
+      items := items.push (← `(doSeqItem| $item:doElem))
+    `((Workflow.Script.workflowOf $id $revision location% (do $items:doSeqItem*) :
+      Workflow $req $result))
 
 end Cohesive.WorkflowSyntax

@@ -26,6 +26,94 @@ def scheduled : Application :=
 #guard Schedule.replay [.accept, .cancel, .cleaned] == some .cancelled
 #guard !(ship.preflight ("1", 100, ())).isOk
 
+
+-- The receipt is a symbolic Lean value. Passing it through a helper and
+-- changing the order of sibling branches must preserve the canonical graph.
+private def notifyShipment (value : Workflow.Receipt shipment.receipt) :
+    Workflow.Script i r Unit := do
+  emit started value
+
+private def reordered := workflow "shipping/ship" 1 {
+  input (shape { order : text, dueAt : integer })
+  returns Result
+  do
+    let carrierReceipt ← request shipment else fail .refused
+    parallel all {
+      confirm := await delivered until input.dueAt retainMs 86400000 else fail .expired,
+      notify := notifyShipment carrierReceipt
+    }
+    return .confirmed
+}
+
+-- Ignore the declaration location, which intentionally participates in
+-- artifact identity. All labels and binding paths must agree exactly.
+private def equivalent : Bool :=
+  let w := {durable with body := reordered.body, continuations := reordered.continuations}
+  let app := {scheduled with workflows := [w]}
+  match scheduled.processModels, app.processModels with
+  | .ok a, .ok b => a == b
+  | _, _ => false
+
+#guard equivalent
+
+-- Several statements in a branch produce one chain ending at the shared
+-- join. This larger graph is inspectable even outside the executable profile.
+private def extended := workflow "shipping/extended" 1 {
+  input (shape { order : text, dueAt : integer })
+  returns Result
+  do
+    let token ← request shipment else fail .refused
+    parallel all {
+      notify := do
+        Workflow.Script.checkpoint
+        emit started token,
+      confirm := await delivered until input.dueAt retainMs 1000 else fail .expired
+    }
+    return .confirmed
+}
+
+#guard extended.checkStandalone.isOk
+#guard !(Schedule.compile {durable with
+    body := extended.body, continuations := extended.continuations}).isOk
+
+example : True := by
+  fail_if_success
+    let _ := workflow "bad" 1 {
+      input CheckRequest returns Result
+      do
+        emit started "tracking"
+        return .confirmed
+    }
+  fail_if_success
+    let _ := workflow "bad" 1 {
+      input CheckRequest returns Result
+      do
+        await delivered until input.sku retainMs 1000 else fail .expired
+        return .confirmed
+    }
+  fail_if_success
+    let _ := workflow "bad" 1 {
+      input CheckRequest returns Result
+      do
+        let _ ← request shipment else fail .missing
+        return .confirmed
+    }
+  fail_if_success
+    let _ := workflow "bad" 1 {
+      input CheckRequest returns Result
+      do
+        parallel all { a := Workflow.Script.checkpoint, a := Workflow.Script.checkpoint }
+        return .confirmed
+    }
+  fail_if_success
+    let _ := workflow "bad" 1 {
+      input CheckRequest returns Result
+      do
+        IO.println "no host IO"
+        return .confirmed
+    }
+  trivial
+
 private def isolated := workflow "shipping/isolated" 1 {
   input CheckRequest returns CheckResult
   require exists stockSummary(input.sku) else .unknown
@@ -51,6 +139,7 @@ private def rejectedByLinker (w : Workflow.Packed) (reason : String) : Bool :=
 -- Check the adapter instruction payloads and continuation cardinalities
 -- independently of the shipping graph. No adapter runs during elaboration.
 private def instructions : List (IR.Process.Effect × Nat) :=
+  let tracking : IR.Process.Binding := ⟨"tracking", shipment.receipt⟩
   let next : IR.Process.Continuation := { target := "next" }
   let key : IR.Process.ValuePath := { fields := ["order"] }
   [ (.invokeTransition ⟨submit.id, submit.revision⟩ key {} next (some tracking), 1),
@@ -64,7 +153,7 @@ private def instructions : List (IR.Process.Effect × Nat) :=
         items := {}, partition := tracking, progress := key, child := cleanup,
         payload := {}, limits := ⟨100, 10, 4, 1, []⟩, failure := .awaitAll } next next, 2),
     (.repeatAcrossActivation {
-        continueWhen := {}, progress := key, progressContract := shipment,
+        continueWhen := {}, progress := key, progressContract := shipment.contract,
         maxOccurrences := 8, maxUnchanged := 2 } next next next next, 4),
     (.cancellationFinalizer cleanup, 0) ]
 

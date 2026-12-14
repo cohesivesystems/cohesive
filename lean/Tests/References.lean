@@ -235,11 +235,23 @@ private def observed (w : Workflow FulfillmentRequest CheckResult) : Option Stri
 #guard observed ready == some "Unknown"
 #guard observed eitherRow == some "Present"
 
+-- Pure task sequencing lowers to the same body as the structured workflow.
+private def monadicCheck := workflow "store/check" 1 {
+  input CheckRequest returns CheckResult
+  do
+    require exists stockSummary(input.sku) else .unknown
+    return .present
+}
+example : monadicCheck.body = check.body := rfl
+example : monadicCheck.continuations = [] := rfl
+
 private def delayed := workflow "store/delayed" 1 {
   input (shape { sku : text, dueAt : integer })
   returns CheckResult
-  effect (.timer { fields := ["dueAt"] } { target := "retry" })
-  resume retry { require exists stockSummary(input.sku) else .unknown return .present }
+  do
+    sleepUntil input.dueAt
+    require exists stockSummary(input.sku) else .unknown
+    return .present
 }
 
 #guard ({ store with workflows := [check, fulfill, ready, delayed] } : Application).processModels.isOk

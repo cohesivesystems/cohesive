@@ -542,8 +542,10 @@ def check_application(directory):
     temp.write_text(source.replace("def store : Application", """
 def pending := workflow "store/pending" 1 {
   input CheckRequest returns CheckResult
-  effect (.durableCut { target := "lookup" })
-  resume lookup { require exists stockSummary(input.sku) else .unknown return .present }
+  do
+    Workflow.Script.checkpoint
+    require exists stockSummary(input.sku) else .unknown
+    return .present
 }
 def store : Application""").replace("[check, fulfill, ready]", "[check, fulfill, ready, pending]"))
     run(CLI, "build", temp, alternate, error="requires a scheduler")

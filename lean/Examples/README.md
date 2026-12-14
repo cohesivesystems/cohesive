@@ -91,7 +91,9 @@ adjustment for testing and does not implement the full benchmark API.
 ## Resume a shipment across restarts
 
 The [shipping workflow](Shared/Shipping.lean) requests a shipment, then
-publishes a receipt and waits for a delivery notice in parallel. The
+publishes a receipt and waits for a delivery notice in parallel. Its
+[Lean `do` block](../README.md#compose-scheduled-effects-with-lean-do) binds
+the receipt and lets the compiler derive the continuation graph. The
 [entry point](Scheduled/Shipping.lean) compiles the schedule or exports
 reference traces. From the SDK root on Unix, run the following commands.
 Each invocation starts a fresh Rust process. The shell plays the external
