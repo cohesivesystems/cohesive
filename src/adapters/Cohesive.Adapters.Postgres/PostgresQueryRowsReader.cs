@@ -252,15 +252,16 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             throw new ArgumentOutOfRangeException(nameof(concurrency), "Concurrency exceeds the connection pool size.");
     }
 
-    internal ValueTask<NpgsqlConnection> OpenReadConnectionAsync(CancellationToken token)
+    internal async ValueTask<NpgsqlCommand> OpenReadCommandAsync(PostgresSingletonProjection? singleton, CancellationToken token)
     {
         CheckExecution(token);
-        return runtime.DataSource.OpenConnectionAsync(token);
+        var connection = await runtime.DataSource.OpenConnectionAsync(token).ConfigureAwait(false);
+        return new(singleton?.Sql ?? commandText, connection);
     }
 
     internal async Task<PostgresWebJson?> ReadJsonAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
         PostgresNestedProjection<TResult>.JsonPlan writer, TInput input, CancellationToken token,
-        PostgresFactoredProjection? factor, PostgresSingletonProjection? singleton = null, NpgsqlConnection? session = null)
+        PostgresFactoredProjection? factor, PostgresSingletonProjection? singleton = null, NpgsqlCommand? session = null)
     {
         var command = CreateCommand(reader.Definition, input, token, singleton?.ParameterCount);
         var stream = writer.Begin();

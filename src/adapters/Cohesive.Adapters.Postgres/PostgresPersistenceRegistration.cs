@@ -311,20 +311,20 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
         ArgumentOutOfRangeException.ThrowIfNegative(maxQueuedReads);
         rows.ValidateReadConcurrency(concurrency);
         var (writer, singleton) = PrepareKeyed(omitRepeatedFields, inferPresence, InlineByDefault(omitRepeatedFields, inferPresence));
-        var connections = new Stack<NpgsqlConnection>();
+        var commands = new Stack<NpgsqlCommand>();
         try
         {
-            while (connections.Count < concurrency)
+            while (commands.Count < concurrency)
             {
-                var connection = await rows.OpenReadConnectionAsync(cancellationToken).ConfigureAwait(false);
-                connections.Push(connection);
+                var command = await rows.OpenReadCommandAsync(singleton, cancellationToken).ConfigureAwait(false);
+                commands.Push(command);
             }
-            return new(connections, (connection, input, token) =>
-                rows.ReadJsonAsync(this, writer, input, token, null, singleton, connection), maxQueuedReads);
+            return new(commands, (command, input, token) =>
+                rows.ReadJsonAsync(this, writer, input, token, null, singleton, command), maxQueuedReads);
         }
         catch
         {
-            await PostgresWebJsonSession<TInput>.ReleaseAsync(connections).ConfigureAwait(false);
+            await PostgresWebJsonSession<TInput>.ReleaseAsync(commands).ConfigureAwait(false);
             throw;
         }
     }

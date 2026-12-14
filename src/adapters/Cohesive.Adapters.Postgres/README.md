@@ -344,8 +344,15 @@ foreach (var id in ids)
 }
 ```
 
-A session takes one pool slot until disposal. Each call still owns its command
-and reads a fresh statement snapshot. Session state persists between calls.
+A session takes one pool slot until disposal. Each slot keeps one command and
+its typed positional parameters for the prepared SQL. A read owns the slot
+exclusively, validates and binds every value, and reads a fresh statement
+snapshot. After reader disposal the session clears the values before handing
+the slot to another caller, including on failure or cancellation. The session
+retains the command metadata until disposal. Server state persists between
+calls. A server error on the execution that first auto-prepares a statement
+can leave Npgsql 10.0.3 unable to read the next result on that connection.
+This also occurs with a new command per call. Do not retry on that session.
 Finish each read before another read or disposal. Dispose the session on
 provider failure. For concurrent requests or unrelated callers, use the
 ordinary pooled delegate. It continues to lease per invocation.

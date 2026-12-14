@@ -5,25 +5,25 @@ namespace Cohesive.Adapters.Postgres;
 /// <summary>Bounded keyed JSON reads on connections leased from the reader's own pool.</summary>
 /// <typeparam name="TInput">The prepared query input type.</typeparam>
 /// <remarks>Use within one trust boundary and dispose promptly. Each call owns one
-/// connection until its command and reader finish. Server session state persists
+/// command and its connection until its reader finishes. Server session state persists
 /// across uses of that connection. No result or statement snapshot is shared.
-/// If the transport fails, finish pending reads and dispose the session before
+/// If the provider fails, finish pending reads and dispose the session before
 /// opening a replacement. Failed statements are never replayed.</remarks>
 public sealed class PostgresWebJsonSession<TInput> : IAsyncDisposable
 {
-    readonly Stack<NpgsqlConnection> available;
+    readonly Stack<NpgsqlCommand> available;
     readonly long admissionLimit;
     readonly SemaphoreSlim? slots;
     long admitted;
-    readonly Func<NpgsqlConnection, TInput, CancellationToken, Task<PostgresWebJson?>> read;
+    readonly Func<NpgsqlCommand, TInput, CancellationToken, Task<PostgresWebJson?>> read;
     Task? disposal;
 
-    internal PostgresWebJsonSession(Stack<NpgsqlConnection> connections,
-        Func<NpgsqlConnection, TInput, CancellationToken, Task<PostgresWebJson?>> read, int maxQueuedReads = 0)
+    internal PostgresWebJsonSession(Stack<NpgsqlCommand> commands,
+        Func<NpgsqlCommand, TInput, CancellationToken, Task<PostgresWebJson?>> read, int maxQueuedReads = 0)
     {
-        available = connections;
-        admissionLimit = (long)connections.Count + maxQueuedReads;
-        if (maxQueuedReads > 0) slots = new(connections.Count, connections.Count);
+        available = commands;
+        admissionLimit = (long)commands.Count + maxQueuedReads;
+        if (maxQueuedReads > 0) slots = new(commands.Count, commands.Count);
         this.read = read;
     }
 
@@ -35,34 +35,42 @@ public sealed class PostgresWebJsonSession<TInput> : IAsyncDisposable
     /// <exception cref="InvalidOperationException">The session admission limit is reached.</exception>
     public async Task<PostgresWebJson?> ReadAsync(TInput input, CancellationToken cancellationToken = default)
     {
-        NpgsqlConnection? connection = null;
+        NpgsqlCommand? command = null;
         // Count waiters as owners so disposal cannot race handoff or cancellation.
         lock (available)
         {
             ObjectDisposedException.ThrowIf(disposal is not null, this);
             if (admitted >= admissionLimit) throw new InvalidOperationException("The session admission limit is reached.");
             admitted++;
-            if (slots is null) connection = available.Pop();
+            if (slots is null) command = available.Pop();
         }
 
         try
         {
-            if (connection is null)
+            if (command is null)
             {
                 var permits = slots ?? throw new InvalidOperationException("Missing session admission counter.");
                 await permits.WaitAsync(cancellationToken).ConfigureAwait(false);
-                lock (available) connection = available.Pop();
+                lock (available) command = available.Pop();
             }
-            return await read(connection, input, cancellationToken).ConfigureAwait(false);
+            return await read(command, input, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
+            // The reader is closed. Drop every input before making the slot
+            // visible, including after a failed or cancelled statement.
+            if (command is not null)
+            {
+                for (var i = 0; i < command.Parameters.Count; i++)
+                    command.Parameters[i].Value = null;
+            }
+
             lock (available)
             {
-                // A cancelled waiter never took a connection or a permit.
-                if (connection is not null)
+                // A cancelled waiter never took a command or a permit.
+                if (command is not null)
                 {
-                    available.Push(connection);
+                    available.Push(command);
                     slots?.Release();
                 }
                 admitted--;
@@ -70,7 +78,7 @@ public sealed class PostgresWebJsonSession<TInput> : IAsyncDisposable
         }
     }
 
-    /// <summary>Return every connection to the pool. Finish all reads before disposing.</summary>
+    /// <summary>Dispose every command and return its connection to the pool. Finish all reads before disposing.</summary>
     /// <exception cref="InvalidOperationException">A read is still in flight.</exception>
     public ValueTask DisposeAsync()
     {
@@ -83,6 +91,10 @@ public sealed class PostgresWebJsonSession<TInput> : IAsyncDisposable
         }
     }
 
-    internal static Task ReleaseAsync(IEnumerable<NpgsqlConnection> connections) =>
-        Task.WhenAll(connections.Select(async connection => await connection.DisposeAsync().ConfigureAwait(false)));
+    internal static Task ReleaseAsync(IEnumerable<NpgsqlCommand> commands) =>
+        Task.WhenAll(commands.Select(async command =>
+        {
+            await using var connection = command.Connection;
+            await command.DisposeAsync().ConfigureAwait(false);
+        }));
 }

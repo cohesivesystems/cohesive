@@ -100,7 +100,7 @@ internal static class PostgresNpgsqlExecution
         BindParameters(command.Parameters, parameters, resultTypes, permitTemporalValues);
 
     internal static void BindParameters(NpgsqlParameterCollection destination, ImmutableArray<PostgresNpgsqlParameter> parameters,
-        ImmutableArray<PostgresRelationQueryScalarType> resultTypes, bool permitTemporalValues)
+        ImmutableArray<PostgresRelationQueryScalarType> resultTypes, bool permitTemporalValues, bool rebind = false)
     {
         var temporalMetadata = resultTypes.Any(IsTemporal);
         var temporalValues = temporalMetadata;
@@ -113,18 +113,24 @@ internal static class PostgresNpgsqlExecution
         if (temporalValues && !permitTemporalValues)
             throw new NotSupportedException("This command does not admit temporal values.");
         if (temporalValues || (temporalMetadata && permitTemporalValues)) RequireExactTemporalSwitch();
-        foreach (var parameter in parameters)
+        if (rebind && destination.Count != parameters.Length)
+            throw new InvalidOperationException("The session parameter count changed.");
+        for (var i = 0; i < parameters.Length; i++)
         {
+            var parameter = parameters[i];
             if (parameter.ScalarType is null && (parameter.Value is not DBNull || parameter.IsArray))
                 throw new ArgumentException("An untyped PostgreSQL parameter must be a scalar SQL null.", nameof(parameters));
-            destination.Add(new NpgsqlParameter
-            {
-                NpgsqlDbType = parameter.ScalarType is { } type
-                    ? PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(type, parameter.IsArray)
-                    : NpgsqlDbType.Unknown,
-                Value = parameter.Value
-            });
+            var type = parameter.ScalarType is { } scalar
+                ? PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(scalar, parameter.IsArray)
+                : NpgsqlDbType.Unknown;
+            if (!rebind)
+                destination.Add(new NpgsqlParameter { NpgsqlDbType = type, Value = parameter.Value });
+            else if (destination[i].NpgsqlDbType != type)
+                throw new InvalidOperationException("The session parameter type changed.");
         }
+        if (rebind)
+            for (var i = 0; i < parameters.Length; i++)
+                destination[i].Value = parameters[i].Value;
     }
 
     static async ValueTask<ImmutableArray<T>> ExecuteCommandRowsAsync<T>(
@@ -147,14 +153,16 @@ internal static class PostgresNpgsqlExecution
     internal static async ValueTask ProjectAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,
         PostgresNpgsqlCommand command, Action<object?[]> accept, CancellationToken token,
         Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, bool>? tryBuffered = null,
-        PostgresSingletonProjection? singleton = null, NpgsqlConnection? session = null)
+        PostgresSingletonProjection? singleton = null, NpgsqlCommand? session = null)
     {
         // Use the same physical projection and header checks on either connection.
         var sql = singleton?.Sql ?? command.Text;
         if (transaction is not null && session is not null)
             throw new ArgumentException("A read session cannot borrow a transaction.", nameof(session));
-        await using var native = transaction is not null ? TransactionCommand(transaction)
-            : session is not null ? new NpgsqlCommand(sql, session) : source.CreateCommand(sql);
+        if (session is not null && session.CommandText != sql)
+            throw new InvalidOperationException("The session command belongs to a different projection.");
+        var native = session ?? (transaction is null ? source.CreateCommand(sql) : TransactionCommand(transaction));
+        await using var owned = session is null ? native : null;
         var values = new object?[command.ResultTypes.Length];
         var seenParent = false;
         var physicalWidth = values.Length - (singleton?.PresenceSources.Length ?? 0);
@@ -228,7 +236,10 @@ internal static class PostgresNpgsqlExecution
                 "A PostgreSQL command result byte bound must be positive.");
         }
         if (sourceCommand.MaximumRows is <= 0) throw new ArgumentOutOfRangeException(nameof(sourceCommand));
-        BindParameters(command, sourceCommand.Parameters, sourceCommand.ResultTypes, sourceCommand.PermitTemporalValues);
+        // Only session commands survive a projection. Always validate the
+        // complete parameter shape before refreshing their positional values.
+        BindParameters(command.Parameters, sourceCommand.Parameters, sourceCommand.ResultTypes,
+            sourceCommand.PermitTemporalValues, rebind: command.Parameters.Count != 0);
 
         await using var reader = await command
             .ExecuteReaderAsync(behavior, cancellationToken)

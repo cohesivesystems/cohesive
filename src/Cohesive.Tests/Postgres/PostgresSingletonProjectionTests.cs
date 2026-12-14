@@ -29,11 +29,68 @@ public sealed class PostgresSingletonProjectionTests
         }
     }
 
+    static NpgsqlCommand TestCommand() => new("SELECT 1", new NpgsqlConnection());
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Leased_command_rebinds_each_input_and_drops_values_before_handoff()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(
+            Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING"))
+            { MaxAutoPrepare = 4, AutoPrepareMinUsages = 2 };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        const string sql = "SELECT $1::text, 12 / $2::integer";
+        var command = new NpgsqlCommand(sql, await db.OpenConnectionAsync());
+        var rows = new List<(string?, int)>();
+        using var stop = new CancellationTokenSource();
+        await using var session = new PostgresWebJsonSession<string?>(new([command]), async (slot, input, token) =>
+        {
+            Assert.Same(command, slot);
+            var source = new PostgresNpgsqlCommand(sql, [
+                new((object?)input ?? DBNull.Value, PostgresRelationQueryScalarType.Text, false),
+                new(input?.Length ?? 1, PostgresRelationQueryScalarType.Int32, false)],
+                [PostgresRelationQueryScalarType.Text, PostgresRelationQueryScalarType.Int32], long.MaxValue, 1);
+            await PostgresNpgsqlExecution.ProjectAsync(db, null, source, row =>
+            {
+                if (input == "cancel")
+                {
+                    stop.Cancel();
+                    token.ThrowIfCancellationRequested();
+                }
+                rows.Add(((string?)row[0], (int)row[1]!));
+            }, token, session: slot);
+            return null;
+        });
+
+        await session.ReadAsync("ab");
+        var key = command.Parameters[0];
+        var divisor = command.Parameters[1];
+        Assert.Null(key.Value);
+        Assert.Null(divisor.Value);
+        // Qualify recovery on an already prepared statement. A failure on
+        // the auto-prepare boundary itself is a provider limitation (README).
+        await session.ReadAsync(null);
+        Assert.True(command.IsPrepared);
+        var error = await Assert.ThrowsAsync<PostgresException>(() => session.ReadAsync(""));
+        Assert.Equal(PostgresErrorCodes.DivisionByZero, error.SqlState);
+        Assert.Null(key.Value);
+        Assert.Null(divisor.Value);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.ReadAsync("cancel", stop.Token));
+        Assert.Null(key.Value);
+        Assert.Null(divisor.Value);
+        await session.ReadAsync("last");
+        Assert.Equal([("ab", 6), (null, 12), ("last", 3)], rows);
+        Assert.Equal(2, command.Parameters.Count);
+        Assert.Same(key, command.Parameters[0]);
+        Assert.Same(divisor, command.Parameters[1]);
+        Assert.Null(key.Value);
+        Assert.Null(divisor.Value);
+    }
+
     [Fact]
     public async Task Read_session_rejects_overlap_and_returns_ownership_after_a_read()
     {
         var gate = new TaskCompletionSource<PostgresWebJson?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var session = new PostgresWebJsonSession<string>(new([new NpgsqlConnection()]), (_, _, _) => gate.Task);
+        var session = new PostgresWebJsonSession<string>(new([TestCommand()]), (_, _, _) => gate.Task);
         var pending = session.ReadAsync("first");
         await Assert.ThrowsAsync<InvalidOperationException>(() => session.ReadAsync("second"));
         await Assert.ThrowsAsync<InvalidOperationException>(() => session.DisposeAsync().AsTask());
@@ -48,12 +105,12 @@ public sealed class PostgresSingletonProjectionTests
     [Fact]
     public async Task Parallel_session_owns_each_slot_until_its_caller_finishes()
     {
-        var entered = new List<NpgsqlConnection>();
+        var entered = new List<NpgsqlCommand>();
         var gate = new TaskCompletionSource<PostgresWebJson?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var session = new PostgresWebJsonSession<string>(new([new NpgsqlConnection(), new NpgsqlConnection()]),
-            (connection, _, token) =>
+        var session = new PostgresWebJsonSession<string>(new([TestCommand(), TestCommand()]),
+            (command, _, token) =>
             {
-                entered.Add(connection);
+                entered.Add(command);
                 return gate.Task.WaitAsync(token);
             });
         using var stop = new CancellationTokenSource();
@@ -77,7 +134,7 @@ public sealed class PostgresSingletonProjectionTests
     {
         var release = new TaskCompletionSource<PostgresWebJson?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var entered = new List<string>();
-        var session = new PostgresWebJsonSession<string>(new([new NpgsqlConnection()]), (_, input, _) =>
+        var session = new PostgresWebJsonSession<string>(new([TestCommand()]), (_, input, _) =>
         {
             entered.Add(input);
             return input == "first" ? release.Task : Task.FromResult<PostgresWebJson?>(null);
