@@ -260,7 +260,8 @@ Rebuild previously linked workflow artifacts to get the new process format.
 | --- | --- |
 | Lean reference and native host | Point existence, typed catalog results, applied/rejected commands, choices, text matches, bounded fork/join, return and fail |
 | Lean authoring and inspection | Receipt and result bindings, request outcomes and compensation scopes, events, signals, scheduled forks and joins, interaction waits, timers, replies and durable cuts |
-| Lean authoring and inspection | Child processes, partition work, cross-activation recurrence, recovery and cancellation finalizers |
+| Unix journal for partitioned loops | Local child workflows, durable cuts, timers, payload-free signals with deadlines and exact registration retries |
+| Lean authoring and inspection | General child processes, partition work, cross-activation recurrence, recovery and cancellation finalizers |
 
 To inspect generated continuations, run `lake build Examples.Proofs.Workflow`,
 import that module
@@ -992,6 +993,14 @@ as the sole statement of a partitioned loop. Register both workflows with
 `.continueAttempt`. Lean checks the input projection, return case and exact
 registered child definition. The [child walkthrough](../rust/DURABLE.md#execute-a-child-per-reservation)
 shows how a sibling can finish and survive a restart before the batch joins.
+
+Inside the child, use `checkpoint` to commit an activation, `sleepUntil`
+with an integer input field, or `await scanned until item.dueAt retainMs
+86400000 else fail .expired`. The script derives the continuation labels.
+See [confirmReservation](Examples/DurablePacking.lean) and the
+[restart driver](../rust/DURABLE.md#suspend-a-child-until-a-scan).
+`IR.Process.Effect.resumeWait` selects a continuation from an explicit
+observation in Lean. The native journal owns persistence and retries.
 
 `Workflow.run` remains a finite
 reference interpreter. Its optional `onKeyedBatch` callback reports each

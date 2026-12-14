@@ -160,7 +160,7 @@ pub(super) fn expect(actual: Kind, expected: Kind) -> Check<()> {
 
 #[derive(Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Target {
+pub(crate) struct Target {
     pub(super) id: String,
     pub(super) revision: u64,
 }

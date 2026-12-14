@@ -1,13 +1,14 @@
 //! Event-sourced local repository for finite, keyed passes. A registration
-//! freezes the only external observation. Dispatch and resolution are
-//! separate events in application order, even across instances. The entity projection is
-//! private and disposable until the journal has been atomically replaced.
+//! freezes the query. Each resume records the observation for one wait.
+//! Dispatch and activation are separate events in application order, even
+//! across instances. Entity writes and waits become visible together when
+//! the journal has been atomically replaced.
 use super::*;
 use crate::{
     host::journal::Storage,
     plan::{
         Object,
-        application::{ChildRequest, Request as Bound, Work},
+        application::{ChildRequest, ChildStep, Observation, Request as Bound, Wait, Work},
         fingerprint,
     },
 };
@@ -37,9 +38,21 @@ struct Ticket {
 enum Delivery {
     Start(Start),
     Advance(Ticket),
-    Execute { ticket: Ticket, position: usize },
+    Execute {
+        ticket: Ticket,
+        position: usize,
+    },
     Drain(Ticket),
-    Read { method: String, id: String },
+    Resume {
+        ticket: Ticket,
+        position: usize,
+        registration: String,
+        observation: Observation,
+    },
+    Read {
+        method: String,
+        id: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -59,9 +72,13 @@ enum Event {
     Resolved {
         instance: String,
         ticket: Ticket,
-        // None selects all remaining children of this exact dispatch.
+        // None selects only unstarted children of this dispatch.
         position: Option<usize>,
         replies: Vec<(usize, String, bool)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        waits: Vec<(usize, Wait<i64>)>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resume: Option<(String, Observation)>,
         result: Option<(String, bool)>,
     },
     Committed {
@@ -89,12 +106,23 @@ struct Instance<'a> {
     // Keep only the current (or most recently joined) batch for inspection.
     // Earlier exact requests and replies remain in the ordered journal.
     batch: Option<Children>,
+    // Keep prior dispositions across joins. Reusing a registration with a
+    // different observation or occurrence is never an idempotent retry.
+    consumed: BTreeMap<String, (usize, usize, Observation)>,
 }
 
 struct Children {
     ticket: Ticket,
     requests: Vec<ChildRequest>,
-    results: Vec<Option<(String, bool)>>,
+    results: Vec<Option<ChildStep>>,
+    // Derived solely from accepted observations, including across cuts.
+    observed_at: Vec<Option<i64>>,
+}
+
+// The capture pins the application and parent, the position pins the child.
+// Acyclic continuation graphs cannot revisit a wait within one occurrence.
+fn registration(ticket: &Ticket, position: usize, wait: &Wait<i64>) -> String {
+    fingerprint(&serde_json::to_string(&(ticket, position, wait)).expect("serializable child wait"))
 }
 
 impl Instance<'_> {
@@ -120,27 +148,47 @@ impl Instance<'_> {
                 reply["failed"] = json!(true);
             }
         } else {
-            reply["next"] = if self.active() {
-                json!({"drain":self.ticket()})
-            } else {
-                json!({"advance":self.ticket()})
-            };
+            if !self.active() {
+                reply["next"] = json!({"advance":self.ticket()});
+            }
             reply["positions"] = json!(self.work.next());
         }
         if let Some(batch) = &self.batch {
             let mut children = Vec::with_capacity(batch.requests.len());
             for (request, result) in batch.requests.iter().zip(&batch.results) {
                 let mut child = json!({"request": request, "ticket": batch.ticket});
-                if let Some((outcome, failed)) = result {
-                    child["result"] = json!({"outcome": outcome, "failed": failed});
-                } else {
-                    child["next"] = json!({"execute": {
-                        "ticket": batch.ticket, "position": request.position
-                    }});
+                match result {
+                    Some(ChildStep::Returned(outcome, failed)) => {
+                        child["result"] = json!({"outcome": outcome, "failed": failed});
+                    }
+                    Some(ChildStep::Waiting(wait)) => {
+                        let id = registration(&batch.ticket, request.position, wait);
+                        child["wait"] = json!(wait);
+                        let mut target = json!({"ticket": batch.ticket, "position": request.position,
+                            "registration": id});
+                        if matches!(wait, Wait::Checkpoint { .. }) {
+                            target["observation"] = json!(Observation::Continue);
+                            child["next"] = json!({"resume": target});
+                            if reply.get("next").is_none() {
+                                reply["next"] = child["next"].clone();
+                            }
+                        } else {
+                            child["resume"] = target;
+                        }
+                    }
+                    None => {
+                        child["next"] = json!({"execute": {
+                            "ticket": batch.ticket, "position": request.position
+                        }});
+                        reply["next"] = json!({"drain":batch.ticket});
+                    }
                 }
                 children.push(child);
             }
             reply["children"] = Json::Array(children);
+            if self.active() && reply.get("next").is_none() {
+                reply["waiting"] = json!(true);
+            }
         }
         reply
     }
@@ -153,6 +201,7 @@ impl Instance<'_> {
         instance: &str,
         ticket: &Ticket,
         position: Option<usize>,
+        resume: Option<(String, Observation)>,
     ) -> Result<Option<Event>, String> {
         let members = self
             .work
@@ -164,7 +213,18 @@ impl Instance<'_> {
         {
             return Err("invalid child ticket".into());
         }
-        if ticket.batch < self.work.completed {
+        if let Some((id, observation)) = &resume {
+            let i = position.ok_or("missing child position")?;
+            if let Some((batch, pos, prior)) = self.consumed.get(id) {
+                if *batch == ticket.batch && *pos == i && prior == observation {
+                    return Ok(None);
+                }
+                return Err("conflicting child observation".into());
+            }
+            if ticket.batch < self.work.completed {
+                return Err("stale child registration".into());
+            }
+        } else if ticket.batch < self.work.completed {
             return Ok(None);
         }
         if !self.active() {
@@ -172,34 +232,60 @@ impl Instance<'_> {
         }
         let batch = self.batch.as_mut().expect("active dispatch");
         let mut selected = Vec::new();
-        for (&i, result) in members.iter().zip(&batch.results) {
-            if result.is_none() && position.is_none_or(|p| p == i) {
-                selected.push(i);
+        let mut continuation = None;
+        if let Some((id, observation)) = &resume {
+            let i = position.ok_or("missing child position")?;
+            let slot = members.binary_search(&i).expect("validated position");
+            let Some(ChildStep::Waiting(wait)) = &batch.results[slot] else {
+                return Err("child is not waiting".into());
+            };
+            if *id != registration(ticket, i, wait) {
+                return Err("invalid child registration".into());
+            }
+            continuation = Some(wait.resume(observation)?);
+            if let Some(at) = observation.at() {
+                if batch.observed_at[slot].is_some_and(|previous| at < previous) {
+                    return Err("child observation precedes previous activation".into());
+                }
+                batch.observed_at[slot] = Some(at);
+            }
+            selected.push(i);
+            self.consumed
+                .insert(id.clone(), (ticket.batch, i, observation.clone()));
+        } else {
+            for (&i, result) in members.iter().zip(&batch.results) {
+                if result.is_none() && position.is_none_or(|p| p == i) {
+                    selected.push(i);
+                }
             }
         }
         if selected.is_empty() {
             return Ok(None);
         }
-        let decisions = self
-            .work
-            .execute_children(&live.app, &selected, |op, key, cmd| {
-                live.apply(op, key, cmd)
-                    .map_err(|(_, message)| message.to_string())
-            })?;
-        let mut replies = Vec::with_capacity(selected.len());
-        for (i, (outcome, failed)) in selected.into_iter().zip(decisions) {
+        let decisions =
+            self.work
+                .execute_children(&live.app, &selected, continuation, |op, key, cmd| {
+                    live.apply(op, key, cmd)
+                        .map_err(|(_, message)| message.to_string())
+                })?;
+        let mut replies = Vec::new();
+        let mut waits = Vec::new();
+        for (i, decision) in selected.into_iter().zip(decisions) {
             let slot = members.binary_search(&i).expect("selected position");
-            batch.results[slot] = Some((outcome.clone(), failed));
-            replies.push((i, outcome, failed));
+            match &decision {
+                ChildStep::Returned(outcome, failed) => replies.push((i, outcome.clone(), *failed)),
+                ChildStep::Waiting(wait) => waits.push((i, wait.clone())),
+            }
+            batch.results[slot] = Some(decision);
         }
-        if batch.results.iter().all(Option::is_some) {
-            self.work.join_children(&batch.results)?;
-        }
+        self.work.join_children(&batch.results)?;
         Ok(Some(Event::Resolved {
             instance: instance.into(),
             ticket: ticket.clone(),
             position,
             replies,
+            waits,
+            resume,
             result: self.work.terminal.map(|(s, f)| (s.to_owned(), f)),
         }))
     }
@@ -213,6 +299,7 @@ impl Instance<'_> {
             self.batch = Some(Children {
                 ticket: self.ticket(),
                 results: vec![None; requests.len()],
+                observed_at: vec![None; requests.len()],
                 requests: requests.clone(),
             });
             return Ok(Event::Dispatched {
@@ -297,6 +384,7 @@ impl Live {
         Ok(Instance {
             request: request.clone(),
             batch: None,
+            consumed: BTreeMap::new(),
             capture,
             work,
         })
@@ -329,12 +417,17 @@ impl Live {
                     instance,
                     ticket,
                     position,
+                    resume,
                     ..
                 } => {
                     let state = states
                         .get_mut(instance)
                         .ok_or("unregistered journal instance")?;
-                    if state.resolve(self, instance, ticket, *position)?.as_ref() != Some(event) {
+                    if state
+                        .resolve(self, instance, ticket, *position, resume.clone())?
+                        .as_ref()
+                        != Some(event)
+                    {
                         return Err("inconsistent child reply".into());
                     }
                 }
@@ -361,7 +454,9 @@ impl Runtime {
     /// Accept one durable workflow delivery on a private Unix filesystem.
     /// Use a fresh, query-bound runtime per call. Pass JSON null for status,
     /// a start envelope to capture work, a returned ticket to advance a batch,
-    /// execute one child or drain pending siblings, or a point read to inspect the shared entity projection.
+    /// execute or resume one child, drain unstarted siblings, or a point read
+    /// to inspect the shared entity projection. A waiting child accepts only
+    /// observations for its exact registration.
     /// Exact retries return current status. All instances in a directory
     /// share one revision, repository, lock and commit order.
     ///
@@ -434,14 +529,22 @@ impl Runtime {
                     history.events.push(state.commit(&live, instance).await?);
                 }
             }
-            Some(action @ (Delivery::Execute { .. } | Delivery::Drain(_))) => {
-                let (ticket, position) = match action {
-                    Delivery::Execute { ticket, position } => (ticket, Some(position)),
-                    Delivery::Drain(ticket) => (ticket, None),
+            Some(
+                action @ (Delivery::Execute { .. } | Delivery::Drain(_) | Delivery::Resume { .. }),
+            ) => {
+                let (ticket, position, resume) = match action {
+                    Delivery::Execute { ticket, position } => (ticket, Some(position), None),
+                    Delivery::Drain(ticket) => (ticket, None, None),
+                    Delivery::Resume {
+                        ticket,
+                        position,
+                        registration,
+                        observation,
+                    } => (ticket, Some(position), Some((registration, observation))),
                     _ => unreachable!(),
                 };
                 let state = states.get_mut(instance).ok_or("unknown instance")?;
-                if let Some(event) = state.resolve(&live, instance, &ticket, position)? {
+                if let Some(event) = state.resolve(&live, instance, &ticket, position, resume)? {
                     history.events.push(event);
                 }
             }

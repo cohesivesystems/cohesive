@@ -116,14 +116,89 @@ dispatch the second X at position 1. The final drain returns `Packed`, and
 the read shows five units. To automate the whole pass, follow the parent's
 `next` until it disappears. Use each child's `next` for finer control.
 
+## Suspend a child until a scan
+
+In [confirmReservation](../lean/Examples/DurablePacking.lean) each reservation
+updates its slot, commits a checkpoint, waits for the scan window to open,
+then needs a warehouse scan by its deadline.
+
+```lean
+checkpoint
+sleepUntil item.opensAt
+await scanned until item.dueAt retainMs 86400000 else fail .expired
+return .confirmed
+```
+
+Continue from the setup above. This small driver starts a fresh process
+for every delivery. It simulates a clock at 10 ms and a scan at 20 ms.
+The signal contract and registration come from the waiting child.
+
+```sh
+mkdir "$work/scans"
+python3 - "$app" "$work/scans" "$binding" "$pins" <<'PY'
+import json, subprocess, sys
+app, journal, binding, pins = sys.argv[1:]
+def send(message):
+    command = ["cohesive-runtime", "resume", app, journal, "pack-C", binding, pins]
+    return json.loads(subprocess.check_output(command, input=json.dumps(message), text=True))
+
+state = send({"start": {"method": "confirmPacking", "body": {
+    "orderId": "A", "capacity": 5, "opensAt": 10, "dueAt": 20}}})
+while "outcome" not in state:
+    if "next" in state:
+        state = send(state["next"])
+        continue
+    assert state["waiting"]
+    child = next(c for c in state["children"] if "resume" in c)
+    if "timer" in child["wait"]:
+        observation = {"clock": 10}
+    else:
+        signal = child["wait"]["signal"]
+        observation = {"delivered": {"contract": signal["contract"], "at": 20}}
+    message = {"resume": {**child["resume"], "observation": observation}}
+    state = send(message)
+    assert send(message) == state
+assert state["outcome"] == "Packed"
+print(json.dumps(send({"read": {"method": "pick", "id": "X"}})))
+PY
+```
+
+The final read reports five units of X. The driver can stop at any point.
+Send `null` to recover current status. A parent with `waiting: true` has
+no automatic `next`. Supply an observation for a child with a `resume`
+object. A checkpoint already has a complete `next` message. Waiting
+children hold their admission until they finish. Their siblings can
+advance independently, and the next batch waits for the entire join.
+
+| Observation | Accepted by the active registration |
+| --- | --- |
+| `"continue"` | A checkpoint after its preceding decisions are durable. |
+| `{"clock": t}` | A timer or signal deadline when `t` is at or past the due time. |
+| `{"delivered": {"contract": ref, "at": t}}` | A signal matching the exact ID and revision, at or before the deadline. |
+
+The trusted driver supplies absolute milliseconds and orders observations.
+Time cannot move backwards within a child. Each message offers one
+observation. The first eligible message commits the choice. Deliver a
+scan before a clock reading at the same deadline to honor signal priority.
+If the clock wins, the child fails with `Expired`. The parent drains its
+admitted siblings, returns `Unavailable` and retains the packed units.
+Releasing them would require an explicit compensating transition.
+
+The registration binds a wait to the exact capture, batch and occurrence.
+Retry the same message after uncertainty. Changing an accepted observation
+is a conflict. An invalid or early delivery leaves the wait open. The
+journal keeps all accepted registrations for its lifetime, covering the
+requested retention interval. It has no early signal inbox or background timer.
+
 ## Delivery and recovery contract
 
 | Input | Durable effect |
 | --- | --- |
 | `start` | Bind the instance to a method and typed body. Capture one complete result under the approved physical plan. An empty bag takes the authored empty or success exit. |
 | `advance` | Commit an inline batch or persist every child request in the next batch before executing any of them. |
-| `execute` | Run one pending child identified by the batch ticket and original row position. Commit its local decisions and terminal reply together. |
-| `drain` | Run all outstanding siblings within the local worker budget. Publish their decisions and replies together. |
+| `execute` | Run one pending child identified by the batch ticket and original row position. Commit its local decisions with a wait or terminal reply. |
+| `drain` | Run all unstarted siblings within the local worker budget. Already waiting or terminal children stay unchanged. |
+| `resume` | Validate the child's registration and observation. Run the authored continuation until the next wait or exit. |
 | `null` | Inspect current progress. A terminal reply has an outcome and no next delivery. |
 | `read` | Execute an admitted point projection against the current shared repository. |
 
@@ -144,7 +219,8 @@ The [Rust interpreter](src/plan/application/process.rs) accepts one fetch
 of scalar rows, an optional nonempty guard, one partitioned parallel loop
 and a terminal exit. The row body may use predicates, local point reads
 and local transitions. Alternatively, its sole statement can invoke one
-finite child with exactly those local capabilities. Register the child
+child with local tasks and [supported waits](src/plan/application/process/waits.rs).
+All continuations must be reachable and acyclic. Register the child
 in `workflows` with `.continueAttempt` and no endpoint. The host checks
 all projected inputs and actual child entity keys before admitting work.
 The [journal](src/host/runtime/durable.rs) replays
@@ -152,19 +228,18 @@ these pure decisions over private state from the exact application seeds.
 The application digest pins the workflow, entities and partition. Capture
 identity also covers the physical pins, instance, method, arguments and
 ordered rows. Restore rechecks the schedule, projected child
-requests, exact replies, exits and final entity digest.
+requests, waits, observations, exact replies, exits and final entity digest.
 The durable state is the ordered event history. There is no separate entity
 write that can get ahead of the cursor.
 
 Use a private, trusted directory on a local Unix filesystem with file
 locking, atomic rename and file and directory sync. The journal contains
-plaintext requests and query results. Checksums detect corruption. They
+plaintext requests, observations and query results. Checksums detect corruption. They
 provide no authentication or protection against replacing a file with an
 older valid history. Cooperating writers share one application lock.
 Concurrent attempts can fail with a lock error. Retry the same delivery.
 Instances share state and can interleave between deliveries, including
-between two child commits. The query
-database is read-only and does not hold the workflow's entity state.
+between two child commits. The query database is read-only and does not hold the workflow's entity state.
 
 This target is for small local runs. Replay and file replacement cost
 grow with the complete history. There is no compaction, background

@@ -337,11 +337,13 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
   | forEach {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
       (policy : Workflow.Iteration (Path row text)) (action : Body (Workflow.Focus input row) result)
       (next : Body input result) : Body input result
-  /-- Invoke one exact finite child per keyed occurrence. Keep its body
+  /-- Invoke one exact child per keyed occurrence. Keep its body
   for reference execution and link-time equivalence, then emit only the
   target, input projection and typed terminal mapping. -/
   | invokeProcess {params : Shape} {out : EnumSchema} (target : IR.Process.Ref)
-      (entry : Body params out) (args : Expr input .nil (object params))
+      (entry : Body params out) (labels : List String)
+      (block : Fin labels.length → Body params out)
+      (args : Expr input .nil (object params))
       (accepted : Case out) (rejected : Case result) (next : Body input result) : Body input result
   /-- Complete one iteration. Legal only in a row action. -/
   | advance : Body input result
@@ -460,7 +462,8 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
   | .forEach _ _ policy _ next => do
     discard policy.lower
     checkBody request inParallelRow next
-  | .invokeProcess _ entry args _ _ next => do
+  | .invokeProcess _ entry blocks _ args _ _ next => do
+    unless blocks.isEmpty do throw "suspended child requires a scheduler"
     unless inParallelRow && (next matches .advance) do throw "expected a single partition child"
     checkBody (args.eval request ()) true entry
   | .one .. => pure [] -- The continuation is checked once its singleton is known.
@@ -608,7 +611,7 @@ where
             batch := #[]
         if let some exit ← runBatch batch then return some exit
       go x bags next
-    | .invokeProcess _ entry args accepted rejected next => do
+    | .invokeProcess _ entry _ _ args accepted rejected next => do
       let some child ← go (args.eval x ()) {} entry | throwThe String "child did not terminate"
       if child.failed || child.outcome.wire != accepted.wire then return some ⟨rejected, false⟩
       go x bags next

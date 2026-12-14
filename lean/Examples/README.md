@@ -28,6 +28,8 @@ so repeated SKUs update their slots in order.
 Compare `packOrder` (one commit per batch) with
 [`packByChild`](../../rust/DURABLE.md#execute-a-child-per-reservation)
 (one typed child per reservation). Each delivery can run in a fresh Rust process.
+[`confirmPacking`](../../rust/DURABLE.md#suspend-a-child-until-a-scan)
+adds a checkpoint, a timer and a scan deadline to each child.
 Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
 for a runnable example.
 

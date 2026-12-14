@@ -121,16 +121,18 @@ def requireTrue (test : Expr i .nil flag) (otherwise : Case r) : Script i r Unit
     let (_, yes) ← k () (label ++ "_next")
     return (label, .choice test yes (.done otherwise))⟩
 
-/-- Require a particular returned case of a finite, resumable child.
+/-- Require a particular returned case of a resumable child.
 An authored failure or another case takes the parent's rejection exit.
-Suspension and finalizers require a different execution adapter. -/
+The child owns its continuation labels. Cancellation finalizers still require
+an adapter with cancellation support. -/
 def requireChild (child : Workflow params out) (args : Expr i .nil (object params))
     (accepted : Case out) (rejected : Case r)
-    (_ : (child.recovery == .continueAttempt && child.finalizer.isNone &&
-      child.continuations.isEmpty) = true := by decide) : Script i r Unit :=
+    (_ : (child.recovery == .continueAttempt && child.finalizer.isNone) = true := by decide) : Script i r Unit :=
   ⟨fun k label => do
     let (_, next) ← k () (label ++ "_next")
-    return (label, .invokeProcess ⟨child.id, child.revision⟩ child.body args accepted rejected next)⟩
+    let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
+    return (label, .invokeProcess ⟨child.id, child.revision⟩ child.body
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) args accepted rejected next)⟩
 
 /-- Issue a request. Only acceptance supplies a receipt to the next statement. -/
 def issue (spec : Request) (refusal : Case r) : Script i r (Receipt spec.receipt) :=

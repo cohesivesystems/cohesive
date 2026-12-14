@@ -1,5 +1,6 @@
 //! Prepare structured workflows once. All branches, including compensation,
 //! are admitted before execution. A task references one immutable catalog slot.
+mod waits;
 use super::{Action, Application, Linker, Target};
 use crate::plan::{
     Bindings, Catalog, Check, Expr, Kind, Object, Row, Shape, Value, expect, valid_id,
@@ -8,6 +9,7 @@ use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
+pub(crate) use waits::{Observation, Wait};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +94,18 @@ enum Iteration<K> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 enum Flow {
+    DurableCut {
+        resume: waits::Edge,
+    },
+    Timer {
+        #[serde(rename = "dueAt")]
+        due: waits::Path,
+        next: waits::Edge,
+    },
+    AwaitMatch {
+        clauses: Box<[waits::Clause; 2]>,
+        policy: waits::Policy,
+    },
     Fetch(String, Target, BTreeMap<String, Arg>, Box<Self>),
     Nonempty(String, String, Box<Self>),
     One(String, String, String, Box<Self>),
@@ -162,6 +176,7 @@ enum Test {
 }
 
 enum Node {
+    Wait(Box<Wait<usize>>),
     // Sole action of a keyed row. The step carries the compiled input
     // projection, while the journal controls dispatch and joining.
     Child {
@@ -199,6 +214,7 @@ pub(crate) struct Prepared {
     pub(in crate::plan) can_fail: bool,
     steps: Vec<Step>,
     entry: Node,
+    blocks: BTreeMap<String, Node>,
 }
 
 // Only a loop body can advance. The singleton continuation must terminate.
@@ -206,6 +222,7 @@ pub(crate) struct Prepared {
 enum Scope {
     Request,
     Coordinator,
+    DurableChild,
     ChildRow,
     Iteration,
     ParallelRow,
@@ -398,6 +415,7 @@ impl<'a> Compiler<'a> {
         self.outcomes.extend(child.outcomes.iter().cloned());
         self.can_fail |= child.can_fail;
         Ok(Box::new(Prepared {
+            blocks: BTreeMap::new(),
             steps: child.steps,
             outcomes: child.outcomes.into_iter().collect(),
             can_fail: child.can_fail,
@@ -409,6 +427,20 @@ impl<'a> Compiler<'a> {
     fn flow(&mut self, flow: Flow) -> Check<Node> {
         let failed = matches!(flow, Flow::Fail(_));
         let (test, yes, no) = match flow {
+            wait @ (Flow::DurableCut { .. } | Flow::Timer { .. } | Flow::AwaitMatch { .. }) => {
+                if self.scope != Scope::DurableChild {
+                    return Err("wait requires a durable child".into());
+                }
+                let plan = match wait {
+                    Flow::DurableCut { resume } => Wait::checkpoint(resume),
+                    Flow::Timer { due, next } => Wait::timer(self.input, due, next)?,
+                    Flow::AwaitMatch { clauses, policy } => {
+                        Wait::signal(self.input, *clauses, policy)?
+                    }
+                    _ => unreachable!(),
+                };
+                return Ok(Node::Wait(Box::new(plan)));
+            }
             Flow::Advance => {
                 if !matches!(self.scope, Scope::Iteration | Scope::ParallelRow) {
                     return Err("advance outside iteration".into());
@@ -487,8 +519,8 @@ impl<'a> Compiler<'a> {
                 let Action::Workflow(child) = &self.linker.ops[operation].action else {
                     return Err("expected a child workflow".into());
                 };
-                if !child.finite_child() || !child.outcomes.contains(&accepted) {
-                    return Err("expected a finite child and declared return case".into());
+                if matches!(child.entry, Node::Fetch(..)) || !child.outcomes.contains(&accepted) {
+                    return Err("expected a local child and declared return case".into());
                 }
                 let mut copies = Vec::new();
                 let payload =
@@ -566,7 +598,12 @@ impl Process {
         } else {
             "ephemeral"
         };
-        if self.recovery != expected || self.finalizer.is_some() || !self.continuations.is_empty() {
+        let coordinator = durable && self.coordinator();
+        let child = durable && !coordinator;
+        if self.recovery != expected
+            || self.finalizer.is_some()
+            || (!child && !self.continuations.is_empty())
+        {
             return Err(format!(
                 "{}: workflow requires a scheduler for recovery, finalizers or continuations (expected {expected})",
                 self.source
@@ -576,19 +613,32 @@ impl Process {
         if self.input.0.iter().any(|(name, _)| !valid_id(name)) {
             return Err("invalid workflow field".into());
         }
-        let coordinator = durable && self.coordinator();
-        let flow = serde_json::from_value(self.entry)
-            .map_err(|e| format!("{}: unsupported or invalid process node: {e}", self.source))?;
+        let decode = |block| {
+            serde_json::from_value(block)
+                .map_err(|e| format!("{}: unsupported or invalid process node: {e}", self.source))
+        };
         let mut compiler = Compiler::new(
             linker,
             &self.input,
             if coordinator {
                 Scope::Coordinator
+            } else if child {
+                Scope::DurableChild
             } else {
                 Scope::Request
             },
         );
-        let entry = compiler.flow(flow)?;
+        let entry = compiler.flow(decode(self.entry)?)?;
+        let mut blocks = BTreeMap::new();
+        for (label, body) in self.continuations {
+            if !valid_id(&label)
+                || blocks
+                    .insert(label, compiler.flow(decode(body)?)?)
+                    .is_some()
+            {
+                return Err("invalid or duplicate child continuation".into());
+            }
+        }
         if self.outcomes.len() != compiler.outcomes.len()
             || self
                 .outcomes
@@ -606,9 +656,10 @@ impl Process {
             can_fail,
             steps,
             entry,
+            blocks,
         };
-        if durable && !coordinator && !program.finite_child() {
-            return Err("expected a finite local child workflow".into());
+        if child {
+            program.check_child()?;
         }
         if coordinator {
             let partition = program.partition()?;
@@ -894,6 +945,12 @@ impl Prepared {
     }
 }
 
+// Row actions may advance. A wait can escape only from a journal-owned child.
+enum Stop<'a> {
+    Finished(Option<(&'a str, bool)>),
+    Waiting(&'a Wait<usize>),
+}
+
 impl<'a> Request<'a> {
     fn payload(&self, i: usize) -> Option<&Row> {
         self.overrides
@@ -914,7 +971,11 @@ impl<'a> Request<'a> {
             Node::Fetch(_, next) | Node::ForEach { next, .. } => {
                 return self.check_groups(app, next);
             }
-            Node::One { .. } | Node::Advance | Node::Exit { .. } | Node::Child { .. } => {
+            Node::Wait(_)
+            | Node::One { .. }
+            | Node::Advance
+            | Node::Exit { .. }
+            | Node::Child { .. } => {
                 return Ok(());
             }
         };
@@ -990,6 +1051,23 @@ impl<'a> Request<'a> {
         read: &(impl Fn(usize, Row) -> F + Sync),
         invalid: &(impl Fn(String) -> E + Sync),
     ) -> Result<Option<(&'a str, bool)>, E> {
+        match self
+            .walk_from(&self.program.entry, app, apply, read, invalid)
+            .await?
+        {
+            Stop::Finished(result) => Ok(result),
+            Stop::Waiting(_) => Err(invalid("wait requires child activation".into())),
+        }
+    }
+
+    async fn walk_from<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
+        &self,
+        mut node: &'a Node,
+        app: &Application,
+        apply: &(impl Fn(usize, &str, Option<&Row>) -> Result<bool, E> + Sync),
+        read: &(impl Fn(usize, Row) -> F + Sync),
+        invalid: &(impl Fn(String) -> E + Sync),
+    ) -> Result<Stop<'a>, E> {
         let payload = |i| self.payload(i);
         let local = |i: usize| {
             let step = &self.program.steps[i];
@@ -1013,11 +1091,13 @@ impl<'a> Request<'a> {
             }
         };
         let mut bags = BTreeMap::new();
-        let mut node = &self.program.entry;
         loop {
             match node {
-                Node::Exit { outcome, failed } => return Ok(Some((outcome, *failed))),
-                Node::Advance => return Ok(None),
+                Node::Exit { outcome, failed } => {
+                    return Ok(Stop::Finished(Some((outcome, *failed))));
+                }
+                Node::Wait(wait) => return Ok(Stop::Waiting(wait)),
+                Node::Advance => return Ok(Stop::Finished(None)),
                 Node::Child { .. } => {
                     return Err(invalid("child requires journal dispatch".into()));
                 }
@@ -1038,14 +1118,16 @@ impl<'a> Request<'a> {
                     rest,
                 } => {
                     let row = match bags[slot].as_slice() {
-                        [] => return Ok(Some((empty, false))),
+                        [] => return Ok(Stop::Finished(Some((empty, false)))),
                         [row] => row,
-                        _ => return Ok(Some((multiple, false))),
+                        _ => return Ok(Stop::Finished(Some((multiple, false)))),
                     };
                     let mut input = self.input.clone();
                     input.extend_from_slice(row);
                     let bound = rest.bind_row(app, input).map_err(invalid)?;
-                    return Box::pin(bound.walk(app, apply, read, invalid)).await;
+                    return Box::pin(bound.walk(app, apply, read, invalid))
+                        .await
+                        .map(Stop::Finished);
                 }
                 Node::ForEach {
                     slot,
@@ -1069,7 +1151,7 @@ impl<'a> Request<'a> {
                                 if let Some(exit) =
                                     Box::pin(bound.walk(app, apply, read, invalid)).await?
                                 {
-                                    return Ok(Some(exit));
+                                    return Ok(Stop::Finished(Some(exit)));
                                 }
                                 input = bound.input;
                                 input.truncate(self.input.len());
@@ -1097,7 +1179,7 @@ impl<'a> Request<'a> {
                                 parallel_rows(rows.chunks(limit.get() as usize), run, local).await?
                             };
                             if let Some(exit) = outcome {
-                                return Ok(Some(exit));
+                                return Ok(Stop::Finished(Some(exit)));
                             }
                         }
                     }
@@ -1152,9 +1234,9 @@ impl<'a> Request<'a> {
     }
 }
 
-// The journal can reconstruct local decisions from a single recorded
-// observation. Reject any graph that would require another external input
-// during replay. The ordinary compiler still owns typing and row scope.
+// One frozen query defines the schedule. Each child activation consumes
+// only local state and its recorded observation. The ordinary compiler
+// still owns typing and row scope.
 pub(super) struct Partition<'a> {
     fetch: usize,
     empty: Option<(&'a str, bool)>,
@@ -1164,21 +1246,6 @@ pub(super) struct Partition<'a> {
 }
 
 impl Prepared {
-    // Every path terminates locally. No new reads from external adapters,
-    // nested dispatch or suspension can occur during replay.
-    fn finite_child(&self) -> bool {
-        fn local(node: &Node) -> bool {
-            match node {
-                Node::Exit { .. } => true,
-                Node::Decide(Test::Task(_) | Test::Predicate(_), yes, no) => {
-                    local(yes) && local(no)
-                }
-                _ => false,
-            }
-        }
-        self.steps.iter().all(|s| s.key.is_some()) && local(&self.entry)
-    }
-
     pub(super) fn partition(&self) -> Check<Partition<'_>> {
         let shape =
             "journal requires fetch, optional nonempty, partitioned parallel for and terminal exit";
@@ -1233,6 +1300,14 @@ pub(crate) struct ChildRequest {
     pub(crate) position: usize,
     target: Target,
     input: Json,
+}
+
+/// A single activation either publishes a wait or finishes the occurrence.
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) enum ChildStep {
+    Returned(String, bool),
+    Waiting(Wait<i64>),
 }
 
 /// Replay cursor over one immutable result. Only row positions and terminal
@@ -1352,19 +1427,39 @@ impl<'a> Work<'a> {
         &self,
         app: &Application,
         positions: &[usize],
+        continuation: Option<&str>,
         apply: impl Fn(usize, &str, Option<&Row>) -> Check<bool> + Sync,
-    ) -> Check<Vec<(String, bool)>> {
+    ) -> Check<Vec<ChildStep>> {
+        if continuation.is_some() && positions.len() != 1 {
+            return Err("expected one resumed child".into());
+        }
         let run = |&i: &usize| {
-            let (outcome, failed) = self.children[i]
-                .run(
+            let child = &self.children[i];
+            let start = match continuation {
+                Some(label) => child
+                    .program
+                    .blocks
+                    .get(label)
+                    .ok_or("unknown child continuation")?,
+                None => &child.program.entry,
+            };
+            let stop = child
+                .walk_from(
+                    start,
                     app,
                     &apply,
-                    |_, _| std::future::ready(Err("unexpected child read".to_owned())),
-                    std::convert::identity,
+                    &|_, _| std::future::ready(Err("unexpected child read".to_owned())),
+                    &std::convert::identity,
                 )
                 .now_or_never()
-                .expect("finite local child")?;
-            Ok::<_, String>((outcome.to_owned(), failed))
+                .expect("local child polled external input")?;
+            match stop {
+                Stop::Finished(Some((outcome, failed))) => {
+                    Ok(ChildStep::Returned(outcome.to_owned(), failed))
+                }
+                Stop::Waiting(wait) => Ok(ChildStep::Waiting(wait.bind(&child.input))),
+                Stop::Finished(None) => Err("child cannot advance a row".to_owned()),
+            }
         };
         let mut results = Vec::with_capacity(positions.len());
         for chunk in positions.chunks(EXTRA_WORKERS + 1) {
@@ -1375,22 +1470,24 @@ impl<'a> Work<'a> {
         Ok(results)
     }
 
-    pub(crate) fn join_children(&mut self, results: &[Option<(String, bool)>]) -> Check<()> {
+    pub(crate) fn join_children(&mut self, results: &[Option<ChildStep>]) -> Check<()> {
         let Node::Child {
             accepted, rejected, ..
         } = &self.pass.action.entry
         else {
             return Err("expected child loop".into());
         };
-        if results.len() != self.next().ok_or("terminal parent")?.len()
-            || results.iter().any(Option::is_none)
-        {
-            return Err("incomplete child batch".into());
+        if results.len() != self.next().ok_or("terminal parent")?.len() {
+            return Err("incorrect child count".into());
         }
-        let refused = results
-            .iter()
-            .flatten()
-            .any(|(outcome, failed)| *failed || outcome != accepted);
+        let mut refused = false;
+        for result in results {
+            let Some(ChildStep::Returned(outcome, failed)) = result else {
+                // Pending and waiting children both retain their admission.
+                return Ok(());
+            };
+            refused |= *failed || outcome != accepted;
+        }
         self.finish_batch(refused.then_some((rejected, false)));
         Ok(())
     }

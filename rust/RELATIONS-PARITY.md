@@ -158,17 +158,32 @@ The Rust [local child profile](DURABLE.md#execute-a-child-per-reservation)
 uses one journal for the parent, child and entity projection. The capture
 fingerprint, batch and original position identify an occurrence. Each
 dispatch records the exact versioned target and projected payload before
-any child executes. A child terminates within one local delivery. The
-same commit records its writes, outcome, failure flag and any parent
-exit. Retrying a completed position returns current status. Restore
-recomputes local decisions over private state and verifies requests,
-replies and the resulting projection before accepting more work.
+any child executes. The same commit records its writes and either a wait
+or a terminal reply, including any parent exit. Retrying a completed
+position returns current status. Restore recomputes local decisions over
+private state and verifies the projection before accepting more work.
 
-This boundary permits atomic publication without a separate worker
-receipt store. It excludes suspension within a child, external effects,
-nested dispatch, cancellation and independent worker recovery. Supporting
-those requires a durable operation protocol with reply origin checks
-and reconciliation across stores.
+### Resuming partition children
+
+In C#, `SelectActivationCause` distinguishes fresh work, targeted inbox
+inputs, ready continuations, durable cuts and due timers. The interpreter's
+`ResumeExistingWaits` checks each registration. `ResumePartitionRequest`
+matches an outstanding emission, contract and child origin before consuming
+a terminal reply. An active child wait leaves the parent's request pending.
+
+The [local Rust profile](DURABLE.md#suspend-a-child-until-a-scan) binds
+each wait to its parent capture, position, batch and exact continuation
+in an acyclic graph. Only a checkpoint, an eligible clock reading or the
+registered signal can select an authored edge. Waiting children retain
+capacity. A repeated execute or drain cannot cross a wait. The driver
+submits one observation at a time and orders equal-time events. The
+[Lean reference cases](../lean/Tests/ChildWait.lean) exercise clocks and
+signals at both boundaries.
+
+One trusted journal permits atomic publication without a separate worker
+receipt store. There is no general inbox, outgoing request dispatch, nested
+child, cancellation or recovery of an independent worker. Those require
+reply origin checks and reconciliation across stores.
 
 ## Remaining differences
 

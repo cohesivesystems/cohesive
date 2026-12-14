@@ -134,6 +134,8 @@ macro_rules
 
 /-- Suspend until a direct integer field in the workflow input. -/
 scoped syntax:lead "sleepUntil" ident : term
+/-- End this activation and persist the next statement. -/
+scoped syntax:lead "checkpoint" : term
 /-- Capture a complete query result in a lexical workflow binding. -/
 scoped syntax:lead "fetch" ident projectionFields : term
 /-- Explicit guard on an already fetched result. -/
@@ -202,6 +204,7 @@ macro_rules
     `(Workflow.Rows.requireNonempty $rows $(← terminal empty))
   | `(require $test:cohesiveExpr else .$outcome:ident) => do
     `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
+  | `(checkpoint) => `(Workflow.Script.checkpoint)
   | `(sleepUntil $due:ident) => do
     `(Workflow.Script.sleepUntil $(← key due))
   | `(require child $child:ident $args:projectionFields returns .$accepted:ident else .$no:ident) => do

@@ -178,14 +178,18 @@ private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input resul
       | _, _ => .parallelRow
     let body ← flow symbols {context} action
     return Json.mkObj [("forEach", .arr #[.str name, toJson policy, body, ← flow symbols scope next])]
-  | .invokeProcess (params := params) (out := out) ref entry args accepted rejected next => do
+  | .invokeProcess (params := params) (out := out) ref entry labels block args accepted rejected next => do
     unless scope.context == .partitionChild && (next matches .advance) do
       throw "require child must be the only statement in a partitioned parallel for"
     -- Compare the full referenced definition after all workflow declarations
     -- have been collected. Its private fields never enter the parent's scope.
     let (child, uses) ← ofExcept ((flow symbols {} entry).run {})
     unless uses.children.isEmpty do throw "nested child workflows are unsupported"
-    let model ← ofExcept (workflowJson params out child .null #[] .continueAttempt none)
+    let continuations ← (List.finRange labels.length).mapM fun i => do
+      let (body, usage) ← ofExcept ((flow symbols {} (block i)).run {})
+      unless usage.children.isEmpty do throw "nested child workflows are unsupported"
+      pure (toJson (labels[i], body))
+    let model ← ofExcept (workflowJson params out child .null continuations.toArray .continueAttempt none)
     let expected : Symbol := ⟨ref, .workflow params.names out model⟩
     modify fun s => {s with children := expected :: s.children, outcomes := rejected.wire :: s.outcomes}
     return Json.mkObj [("invokeProcess", .arr #[toJson ref, Json.mkObj (← arguments args),

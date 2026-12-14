@@ -228,7 +228,9 @@ This profile provides no durable replay, event delivery or implicit authenticati
 `cohesive-runtime resume FILE DIR INSTANCE DEPLOYMENT PINS`.
 This target requires `continueAttempt`, `durableAtomicEntity` and a
 single keyed loop over a captured scalar query. An activation can commit an inline
-batch, persist child requests, run one child or drain pending siblings.
+batch, persist child requests, start children or resume a registered wait.
+A [suspended child](DURABLE.md#suspend-a-child-until-a-scan) retains its slot
+until the caller supplies the required activation, clock reading or signal.
 See [durable children](DURABLE.md#execute-a-child-per-reservation) for
 the delivery protocol. All instances in the directory share a local entity repository.
 Use a dedicated directory for each application revision. The host rejects
