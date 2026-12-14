@@ -384,6 +384,10 @@ public sealed partial class PostgresLogicalReplicationMaterializationChangeSourc
             Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))));
     }
 
+    MaterializationSettlementId IMaterializationSettlingSource.GetSettlementId(
+        MaterializationCheckpointId checkpoint, MaterializationSourcePosition position) =>
+        CreateSettlementId(checkpoint, position);
+
     /// <summary>Polls attributable slot lag, retention, inactivity, and loss state for this exact source scope.</summary>
     /// <param name="context">Operation context carrying time, attribution, and cancellation.</param>
     /// <param name="scope">Exact logical-replication source scope to inspect.</param>

@@ -44,7 +44,7 @@ public sealed class RootedViewOperatorMismatchException : InvalidOperationExcept
 
 /// <summary>PostgreSQL document index for one rooted relation over a table with a unique nonempty text key.
 /// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
-public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class where TDocument : class
+public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : class where TDocument : class
 {
     enum WriteMode { Scan, Replay, Atomic }
 
@@ -193,6 +193,13 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         }
         else if (version is not 3)
             throw new InvalidOperationException($"Unsupported rooted view schema version {version}.");
+        await using var checkpoints = Command($"""
+            create table if not exists {store}.cohesive_root_checkpoints (
+                name text not null, feed text not null, dependencies text not null,
+                domain text not null, revision text not null, checkpoint_id text not null,
+                checkpoint text not null, primary key(name, feed))
+            """);
+        await checkpoints.ExecuteNonQueryAsync(ct);
         await transaction.CommitAsync(ct);
     }
 
@@ -398,6 +405,13 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             edge = relation.Plan.InputContract.Traversals.Single(t => t.Input.Id == input);
         }
         await Gate(ct);
+        return await ApplyKeysAsync(edge, keys, owner => relation.LookupKeys(before, after, owner), ct);
+    }
+
+    // Both callers hold the writer gate for the full transaction.
+    async Task<long> ApplyKeysAsync(RelationQueryTraversalInputContract? edge, string[] keys,
+        Func<FieldPath?, string[]> replayKeys, CancellationToken ct)
+    {
         await using var current = Command($"""
             select live.id, live.revision, build.id, build.lookup_routes is not null,
                    build.lookup_routes ->> $2::text
@@ -431,7 +445,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (building is Guid target && candidateRoute != null)
         {
             var pendingKeys = edge != null && candidateRoute != LookupRoute.From(edge)
-                ? relation.LookupKeys(before, after, candidateRoute.Owner)
+                ? replayKeys(candidateRoute.Owner)
                 : keys;
             await using var log = Command($"""
                 insert into {store}.cohesive_root_pending(scope, route, lookup)

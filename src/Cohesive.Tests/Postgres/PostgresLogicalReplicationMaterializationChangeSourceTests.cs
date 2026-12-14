@@ -331,19 +331,153 @@ public sealed partial class PostgresRelationQuerySourceReaderTests
     public async Task LogicalReplication_RootedPlanRetainsTransactionAndSettlementEvidence()
     {
         await using var fixture = await CreateLogicalFixtureAsync(PostgresLogicalReplicationReplicaIdentityKind.Full);
-        var branch = RelationQuery.Expression().Rooted<CanonicalItem>(item => item.Id);
-        var relation = branch.Project<CanonicalRow>().Identity(row => row.Id)
-            .Field(row => row.Name, branch.Root, item => item.Name).BuildRelation(new("items"));
-        var result = Materialization.Synchronize(new("items"), relation)
-            .From<CanonicalItem>(new("items-feed"), fixture.Source.Descriptor, maximumItems: 5, maximumBytes: 4096)
-            .Compile();
-        var input = Assert.Single(Assert.IsType<RootedSynchronizationPlan>(result.Artifact).Inputs);
+        var input = Assert.Single(RootedPlan(fixture.Source.Descriptor).Inputs);
         Assert.Equal(FieldPath.FromField("id"), input.Route.Key);
         Assert.Equal(fixture.Source.Descriptor.Source, input.Source);
         var delivery = input.Decisions.Single(d => d.Requirement.Capability == MaterializationCapabilityKind.SourceChangeDelivery);
         Assert.Contains(MaterializationGuaranteeKind.TransactionAlignedDelivery, delivery.Evidence!.Guarantees);
         Assert.Contains(MaterializationGuaranteeKind.RetainedHistoryStart, delivery.Evidence.Guarantees);
         Assert.Contains(input.Decisions, d => d.Requirement.Capability == MaterializationCapabilityKind.SourceSettlement);
+    }
+
+    static RootedSynchronizationPlan RootedPlan(MaterializationSourceDescriptor descriptor)
+    {
+        var branch = RelationQuery.Expression().Rooted<CanonicalItem>(item => item.Id);
+        var relation = branch.Project<CanonicalRow>().Identity(row => row.Id)
+            .Field(row => row.Name, branch.Root, item => item.Name).BuildRelation(new("items"));
+        var result = Materialization.Synchronize(new("items"), relation)
+            .From<CanonicalItem>(new("items-feed"), descriptor, maximumItems: 5, maximumBytes: 4096)
+            .Compile();
+        return Assert.IsType<RootedSynchronizationPlan>(result.Artifact);
+    }
+
+    static RootedSubscription Subscribe(LogicalFixture fixture, RecordingTarget target)
+    {
+        var plan = RootedPlan(fixture.Source.Descriptor);
+        return new(plan, new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>
+        {
+            [plan.Inputs.Single().Feed] = new(fixture.Source.Scope.Input, fixture.Source.Scope, fixture.Source)
+        }, target);
+    }
+
+    sealed class DeliveryOnly(IMaterializationPullChangeSource inner) : IMaterializationPullChangeSource
+    {
+        public MaterializationQuerySourceDescriptor Descriptor { get; } = new(inner.Descriptor.RelationReader,
+            new(new("current"), MaterializationEndpointRole.Source, inner.Descriptor.Source.Value,
+            [new(new("changes"), MaterializationCapabilityKind.SourceChangeDelivery, CapabilityRealizationKind.Native,
+                [MaterializationGuaranteeKind.BaselinePlusCatchUp, MaterializationGuaranteeKind.AtLeastOnceDelivery,
+                 MaterializationGuaranteeKind.CompleteMutationDelivery, MaterializationGuaranteeKind.BeforeImage],
+                [new(MaterializationLimitKind.ChangeItems, 5), new(MaterializationLimitKind.ReadBytes, 4096)], ["test"])]));
+
+        public ValueTask<MaterializationSourcePage> ReadPageAsync(OperationContext context,
+            MaterializationSourcePageRequest request) => inner.ReadPageAsync(context, request);
+
+        public ValueTask<MaterializationSourcePosition> CaptureCurrentPositionAsync(OperationContext context,
+            MaterializationSourceScope scope) => inner.CaptureCurrentPositionAsync(context, scope);
+
+        public ValueTask<MaterializationChangePage> ReadChangesAsync(OperationContext context,
+            MaterializationChangeReadRequest request) => inner.ReadChangesAsync(context, request);
+    }
+
+    [Fact]
+    public async Task LogicalReplication_RootedCurrentCutRequiresNoSettlement()
+    {
+        await using var fixture = await CreateLogicalFixtureAsync(PostgresLogicalReplicationReplicaIdentityKind.Full);
+        var source = new DeliveryOnly(fixture.Source);
+        var scope = fixture.Source.Scope;
+        var plan = RootedPlan(source.Descriptor);
+        var bindings = new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>
+        {
+            [plan.Inputs.Single().Feed] = new(scope.Input, scope, source)
+        };
+        var target = new RecordingTarget();
+        Assert.Throws<ArgumentException>(() => new RootedSubscription(RootedPlan(fixture.Source.Descriptor), bindings, target));
+        var subscription = new RootedSubscription(plan, bindings, target);
+        await subscription.ProvisionAsync();
+        Assert.Null(target.Saved!.Settlement);
+        fixture.Protocol.Batch = new([], new(200), ReachedUpperBoundary: true);
+        Assert.Equal(0, await subscription.PollAsync());
+        Assert.Equal(new PostgresLogicalReplicationWalPosition(100), fixture.Protocol.Deployment.ConfirmedFlushPosition);
+    }
+
+    sealed class RecordingTarget : IRootedCheckpointTarget
+    {
+        internal RootedCheckpoint? Saved;
+        internal int Applied;
+
+        public Task<RootedCheckpoint?> ReadAsync(RootedSynchronizationInput input, CancellationToken ct) =>
+            Task.FromResult(Saved);
+
+        public Task<long> CommitAsync(RootedSynchronizationInput input, RootedCheckpoint? expected,
+            RootedCheckpoint next, ImmutableArray<MaterializationChangeDelivery> changes, CancellationToken ct)
+        {
+            Assert.Equal(expected, Saved);
+            Saved = next;
+            Applied += changes.Length;
+            if (!changes.IsEmpty) throw new IOException("Lost commit response.");
+            return Task.FromResult(0L);
+        }
+    }
+
+    [Fact]
+    public async Task LogicalReplication_RootedRestartSettlesCommittedPageWithoutReapplying()
+    {
+        await using var fixture = await CreateLogicalFixtureAsync(PostgresLogicalReplicationReplicaIdentityKind.Full);
+        var target = new RecordingTarget();
+        var subscription = Subscribe(fixture, target);
+        await subscription.ProvisionAsync();
+        var start = target.Saved;
+        await subscription.ProvisionAsync();
+        Assert.Same(start, target.Saved);
+        fixture.Protocol.Batch = new([
+            Transaction(transactionId: 31, endPosition: 200, new PostgresLogicalReplicationMutation(
+                Ordinal: 0, Kind: PostgresLogicalReplicationMutationKind.Insert,
+                ReplicaIdentity: PostgresLogicalReplicationReplicaIdentityKind.Full, OldRow: null,
+                NewRow: Row(Value("load_id", "item-a"), Value("load_name", "Alpha"))))
+        ], new(200), ReachedUpperBoundary: true);
+        await Assert.ThrowsAsync<IOException>(() => subscription.PollAsync());
+        Assert.Equal(1, target.Applied);
+        Assert.Equal(new PostgresLogicalReplicationWalPosition(100), fixture.Protocol.Deployment.ConfirmedFlushPosition);
+        var read = Assert.Single(fixture.Protocol.Reads);
+        Assert.Equal(5, read.PreferredMaximumMutations);
+        Assert.Equal(4096, read.PreferredMaximumBytes);
+
+        fixture.Protocol.Batch = new([], new(200), ReachedUpperBoundary: true);
+        Assert.Equal(0, await Subscribe(fixture, target).PollAsync());
+        Assert.Equal(new PostgresLogicalReplicationWalPosition(200), fixture.Protocol.Deployment.ConfirmedFlushPosition);
+        Assert.Equal(1, target.Applied);
+    }
+
+    [Fact]
+    public async Task LogicalReplication_RootedLostHistoryCannotResetProgress()
+    {
+        await using var fixture = await CreateLogicalFixtureAsync(PostgresLogicalReplicationReplicaIdentityKind.Full);
+        var target = new RecordingTarget();
+        var subscription = Subscribe(fixture, target);
+        await subscription.ProvisionAsync();
+        var start = target.Saved;
+        fixture.Protocol.Deployment = fixture.Protocol.Deployment with
+        {
+            RestartPosition = new(120), ConfirmedFlushPosition = new(120)
+        };
+        var error = await Assert.ThrowsAsync<PostgresLogicalReplicationException>(() => subscription.PollAsync());
+        Assert.Equal(PostgresLogicalReplicationFailureKind.PositionUnavailable, error.FailureKind);
+        Assert.Same(start, target.Saved);
+        Assert.Empty(fixture.Protocol.Reads);
+    }
+
+    [Fact]
+    public async Task LogicalReplication_RootedRejectsMissingFeedAndChangedSettlementBeforeReading()
+    {
+        await using var fixture = await CreateLogicalFixtureAsync(PostgresLogicalReplicationReplicaIdentityKind.Full);
+        var target = new RecordingTarget();
+        Assert.Throws<ArgumentException>(() => new RootedSubscription(RootedPlan(fixture.Source.Descriptor),
+            new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>(), target));
+        var subscription = Subscribe(fixture, target);
+        await subscription.ProvisionAsync();
+        target.Saved = target.Saved! with { Settlement = null };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => subscription.PollAsync());
+        Assert.Empty(fixture.Protocol.Reads);
     }
 
     [Fact]
