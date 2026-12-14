@@ -1,6 +1,7 @@
 using Cohesive.Adapters.AspNet;
 using Cohesive.Identity;
 using Cohesive.Adapters.AspNet.Identity;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -50,6 +51,71 @@ public sealed class FixedRequestIdentityTests
             .EnrichAsync(new DefaultHttpContext(), context);
         Assert.Same(identity, actual.GetIdentityContextOrDefault());
         Assert.Equal(context.CancellationToken, actual.CancellationToken);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Requests_share_only_fixed_metadata_and_preserve_enrichment_order(bool chain)
+    {
+        var identity = new IdentityContext(new PrincipalRef("local", PrincipalKind.User));
+        var services = new ServiceCollection().AddLogging().AddRequestOperationContext();
+        if (chain) services.AddSingleton<IHttpOperationContextEnricher>(new RequestTag());
+        services.AddFixedRequestIdentity(identity);
+        await using var provider = services.BuildServiceProvider();
+        var accessor = provider.GetRequiredService<IHttpContextAccessor>();
+        var ambient = provider.GetRequiredService<IOperationContextAccessor>();
+        var app = new ApplicationBuilder(provider);
+        app.UseRequestOperationContext();
+        app.UseRequestOperationContext();
+        app.Run(async http =>
+        {
+            var context = http.RequestServices.GetRequiredService<OperationContext>();
+            await Task.Yield();
+            Assert.Same(context, ambient.Current);
+            Assert.Same(http.User, context.Principal);
+            Assert.Equal(http.RequestAborted, context.CancellationToken);
+            Assert.Same(identity, context.GetIdentityContextOrDefault());
+            if (chain) Assert.Equal(http.TraceIdentifier, context.Items["tag"]);
+        });
+        var pipeline = app.Build();
+        var pair = await Task.WhenAll(Invoke("one"), Invoke("two"));
+        Assert.NotSame(pair[0], pair[1]);
+        Assert.NotSame(pair[0].Principal, pair[1].Principal);
+        Assert.NotEqual(pair[0].CancellationToken, pair[1].CancellationToken);
+        if (!chain) Assert.Same(pair[0].Items, pair[1].Items);
+
+        async Task<OperationContext> Invoke(string id)
+        {
+            using var cancellation = new CancellationTokenSource();
+            await using var scope = provider.CreateAsyncScope();
+            var http = new DefaultHttpContext
+            {
+                RequestServices = scope.ServiceProvider,
+                TraceIdentifier = id,
+                RequestAborted = cancellation.Token
+            };
+            accessor.HttpContext = http;
+            try
+            {
+                await pipeline(http);
+                Assert.Null(ambient.Current);
+                return http.RequestServices.GetRequiredService<OperationContext>();
+            }
+            finally
+            {
+                accessor.HttpContext = null;
+            }
+        }
+    }
+
+    sealed class RequestTag : IHttpOperationContextEnricher
+    {
+        public ValueTask<OperationContext> EnrichAsync(HttpContext http, OperationContext context)
+        {
+            Assert.Null(context.GetIdentityContextOrDefault());
+            return ValueTask.FromResult(context.WithItem("tag", http.TraceIdentifier));
+        }
     }
 
     [Fact]

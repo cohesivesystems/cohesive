@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Diagnostics;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -16,7 +17,7 @@ namespace Cohesive.Adapters.AspNet;
 /// </remarks>
 public static class OperationContextApplicationBuilderExtensions
 {
-    static readonly object RequestOperationContextKey = new();
+    sealed record RequestContext(OperationContext Value);
 
     /// <summary>Attaches one explicitly supplied identity to every request in this host.</summary>
     /// <param name="services">Host-owned service collection.</param>
@@ -47,6 +48,10 @@ public static class OperationContextApplicationBuilderExtensions
 
     sealed class FixedIdentityEnricher(Cohesive.Identity.IdentityContext identity) : IHttpOperationContextEnricher
     {
+        // Only the fixed host identity is shareable. Never cache a request context.
+        internal ImmutableDictionary<string, object?> Items { get; } =
+            ImmutableDictionary<string, object?>.Empty.Add(Cohesive.Identity.OperationContextIdentityExtensions.IdentityContextItemKey, identity);
+
         public ValueTask<OperationContext> EnrichAsync(HttpContext httpContext, OperationContext context) =>
             ValueTask.FromResult(Cohesive.Identity.OperationContextIdentityExtensions.WithIdentityContext(context, identity));
     }
@@ -69,8 +74,8 @@ public static class OperationContextApplicationBuilderExtensions
         services.TryAddScoped(static sp =>
         {
             var httpContext = sp.GetRequiredService<IHttpContextAccessor>().HttpContext ?? throw new InvalidOperationException("OperationContext is only available during an active HTTP request.");
-            if (httpContext.Items.TryGetValue(RequestOperationContextKey, out var existing) && existing is OperationContext operationContext)
-                return operationContext;
+            if (httpContext.Features.Get<RequestContext>() is { } request)
+                return request.Value;
 
             throw new InvalidOperationException($"{nameof(OperationContext)} has not been initialized for this request. Ensure {nameof(UseRequestOperationContext)} is registered before endpoints that resolve {nameof(OperationContext)}.");
         });
@@ -97,13 +102,22 @@ public static class OperationContextApplicationBuilderExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(httpContext);
-        var context = services.GetRequiredService<IOperationContextFactory>().Create(
+        var factory = services.GetRequiredService<IOperationContextFactory>();
+        var enrichers = services.GetServices<IHttpOperationContextEnricher>();
+        // The default factory starts with empty items. A sole fixed identity can
+        // seed them directly. Custom factories and enricher chains keep their
+        // original item comparers, ordering and per-request enrichment.
+        if (factory is AmbientOperationContextAccessor &&
+            enrichers is IHttpOperationContextEnricher[] and [FixedIdentityEnricher fixedIdentity])
+            return factory.Create(httpContext.User, Activity.Current?.Context, fixedIdentity.Items, httpContext.RequestAborted);
+
+        var context = factory.Create(
             principal: httpContext.User,
             traceContext: Activity.Current?.Context,
             cancellationToken: httpContext.RequestAborted
             );
 
-        foreach (var enricher in services.GetServices<IHttpOperationContextEnricher>())
+        foreach (var enricher in enrichers)
             context = await enricher.EnrichAsync(httpContext, context).ConfigureAwait(false);
 
         return context;
@@ -113,12 +127,13 @@ public static class OperationContextApplicationBuilderExtensions
     {
         public async Task InvokeAsync(HttpContext httpContext, IOperationContextScopeFactory scopeFactory)
         {
-            var operationContext = httpContext.Items.TryGetValue(RequestOperationContextKey, out var existing)
-                                   && existing is OperationContext existingOperationContext
-                ? existingOperationContext
-                : await CreateOperationContextAsync(httpContext.RequestServices, httpContext).ConfigureAwait(false);
-            httpContext.Items[RequestOperationContextKey] = operationContext;
-            using var scope = scopeFactory.Push(operationContext);
+            var request = httpContext.Features.Get<RequestContext>();
+            if (request is null)
+            {
+                request = new(await CreateOperationContextAsync(httpContext.RequestServices, httpContext).ConfigureAwait(false));
+                httpContext.Features.Set(request);
+            }
+            using var scope = scopeFactory.Push(request.Value);
             await next(httpContext).ConfigureAwait(false);
         }
     }
