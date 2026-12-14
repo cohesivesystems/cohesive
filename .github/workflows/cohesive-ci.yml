@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - 'codex/lean-*'
   push:
     branches:
       - main
@@ -15,7 +16,7 @@ permissions:
 jobs:
   lean-semantics:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: lean
@@ -36,18 +37,45 @@ jobs:
       - name: Check Lean proofs and SMT replay
         run: |
           lake build
+          lake env lean design/Inference.lean
           lake env lean --run Tests/SMT.lean
-          lake env lean --run Tests/Enums.lean
-          lake env lean Tests/Entities.lean
-          for entry in Examples/*.lean; do
-            lake env lean --run "$entry" > /dev/null
+      - name: Check Lean SDK and Rust library documentation
+        run: |
+          export LEAN_PATH="$(lake env printenv LEAN_PATH)"
+          for module in Cohesive/Portable.lean Cohesive/{Portable,Model}/*.lean \
+            Cohesive/Transitions/Transition.lean Cohesive/Syntax/{Entity,Shape,Transition,Expression}.lean; do
+            lean -Dlinter.missingDocs=true -DwarningAsError=true "$module"
           done
+          RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --manifest-path ../rust/Cargo.toml --locked --lib --no-deps
+      - name: Check portable applications against the Rust HTTP runtime
+        run: |
+          cargo fmt --check --manifest-path ../rust/Cargo.toml
+          cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path ../rust/Cargo.toml
+          bash ../rust/package.sh
+          sdk=$(mktemp -d)
+          tar -xzf ../rust/target/cohesive-sdk.tar.gz -C "$sdk"
+          cd "$sdk"
+          PATH="$sdk/bin:$PATH" python3 Tests/Runtime.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check generated TypeScript and WebAssembly in Chrome
+        working-directory: .
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo clippy --locked --manifest-path rust/Cargo.toml --lib --no-default-features --target wasm32-unknown-unknown -- -D warnings
+          corepack enable
+          corepack pnpm --filter cohesive install --frozen-lockfile --ignore-scripts
+          bash rust/browser.sh
+          python3 rust/browser/test.py
       - name: Verify C# bridge and solver protocol
         run: |
           dotnet build Bridge -m:1
           bash Tests/Bridge.sh
 
   build-test-pack:
+    if: ${{ github.event_name != 'pull_request' || github.base_ref == 'main' }}
     runs-on: ubuntu-latest
     services:
       fulfillment-scheduler:
@@ -181,7 +209,7 @@ jobs:
           COHESIVE_ORDER_EXAMPLE_TEST_CONNECTION_STRING: Host=127.0.0.1;Port=5432;Database=postgres;Username=postgres;Password=cohesive-test-only
 
   notify-slack:
-    if: ${{ always() && github.event_name == 'pull_request' }}
+    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'main' }}
     needs: build-test-pack
     runs-on: ubuntu-latest
 

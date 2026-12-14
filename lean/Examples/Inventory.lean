@@ -2,7 +2,7 @@ import Cohesive.Portable
 import Examples.Shared.InventoryItem
 
 open Cohesive Cohesive.Portable
-open scoped Cohesive.TransitionSyntax Cohesive.Schema
+open scoped Cohesive.TransitionSyntax Cohesive.Schema Cohesive.ExpressionSyntax
 
 -- Aspire-first uses signed 32-bit stock quantities. Positivity is a business guard.
 abbrev maxStock := Int32.maxValue.toInt
@@ -24,6 +24,17 @@ def AdjustStock := schema { change : enumeration StockChange, quantity : StockQu
 def StockChanged := shape {
   partition : text, sku : text, change : enumeration StockChange, quantity : integer
 }
+
+def availableStock : IR.PointRead InventoryItem where
+  id := "inventory/available"
+  revision := 1
+  result := shape { sku : text, available : integer }
+  project := .cons (path% sku) (.cons (path% available) .nil)
+
+def inventoryRead : Get InventoryItem where
+  query := availableStock
+  partition := "west"
+  path := "/inventory/{id}"
 
 def inventory : Application InventoryItem.schema AdjustStock
     (object StockChanged) (enumeration StockOutcome) where
@@ -47,15 +58,23 @@ def inventory : Application InventoryItem.schema AdjustStock
   post := ⟨"/partitions/{partition}/inventory/{id}/adjust",
     respond { reserved => 200, released => 200, invalidQuantity => 422,
               insufficientStock => 409, capacityExceeded => 409 }⟩
+  get := some inventoryRead
   repository := .atomicEntity
   seeds := [("sku1", "west", 5, ()), ("sku1", "east", maxStock, ())]
 
 def reserve := StockChange.member "reserve"
 def release := StockChange.member "release"
 
+private def observed (rows : List (Record InventoryItem.schema.shape)) (id : String) : Lean.Json :=
+  Lean.toJson ((inventoryRead.eval rows id).map (encode inventoryRead.query.result))
+
 /-- Replay an ordered command trace, retaining the previous snapshot on rejection. -/
 def main (args : List String) : IO Unit := do
-  if args == ["fixtures"] then
+  if args == ["reads"] then
+    for id in ["sku1", "missing"] do
+      IO.println (observed inventory.seeds id).compress
+  else if args == ["fixtures"] then
+    let mut rows := inventory.seeds
     for seed in inventory.seeds do
       let mut row := seed
       for (change, qty) in [(reserve, 2), (release, 2), (reserve, 6), (reserve, 0),
@@ -63,7 +82,10 @@ def main (args : List String) : IO Unit := do
           (reserve, maxStock), (reserve, 5), (reserve, 1), (release, maxStock),
           (release, 1), (reserve, maxStock), (release, 5)] do
         let cmd : Record AdjustStock.shape := (change, qty, ())
-        IO.println (fixture inventory row cmd).compress
-        if let .ok result := inventory.action.decide row cmd then row := result.after
+        let decision := fixture inventory row cmd
+        if let .ok result := inventory.action.decide row cmd then
+          rows := rows.map fun r => if InventoryItem.key r == InventoryItem.key row then result.after else r
+          row := result.after
+        IO.println (decision.setObjVal! "read" (observed rows (InventoryItem.key row).id)).compress
   else
     exportVerified inventory

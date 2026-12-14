@@ -25,6 +25,8 @@ private def all : Check s c → Check s c → Check s c
   | none, v | v, none => v
   | some a, some b => some (.both a b)
 
+-- An unreachable expression cannot overflow at runtime. Guard each obligation with
+-- the same branch condition the interpreter evaluates, including short-circuit AND.
 private def selected (p : Expr s c flag) : Check s c → Check s c → Check s c
   | none, none => none
   | yes, no => some (.choose p (yes.getD (.lit true)) (no.getD (.lit true)))
