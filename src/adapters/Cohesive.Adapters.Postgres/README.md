@@ -910,6 +910,10 @@ projects `g.Key` or its members with `Select`. A group exists only when it conta
 A global `Aggregate` with `All` returns true on empty input. PostgreSQL uses BOOL_AND on a
 required Boolean and supplies true when the aggregate input is empty. Ordering and tie-breakers
 lower into one order node. A positive `Take` uses the existing stable paging requirements.
+For required non-null keys independent of outer joins, the compiler emits PostgreSQL’s
+default B-tree order (`ASC NULLS LAST` or `DESC NULLS FIRST`). This lets an ordinary index
+satisfy a page limit directly. Nullable keys and keyset continuation comparisons retain
+the declared null placement.
 
 ### Local transactions across mapped entities
 

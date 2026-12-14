@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Cohesive.Adapters.Postgres;
+using Cohesive.Model;
 using Cohesive.Model.Serialization;
 using Cohesive.Relations.Compilation;
 using Cohesive.Relations.Explain;
@@ -1167,6 +1168,86 @@ public sealed class PostgresRelationQueryCompilerTests
         Assert.Contains("COUNT(", artifact.Statement.Text, StringComparison.Ordinal);
         Assert.DoesNotContain("COUNT(*)", artifact.Statement.Text, StringComparison.Ordinal);
         Assert.Contains("\"quoted_amount\"", artifact.Statement.Text, StringComparison.Ordinal);
+    }
+
+    sealed record PageItem(int Id, int? Rank);
+
+    // The rank column is present on every row, including rows with SQL NULL.
+    sealed class PageColumns : IClrShapeMetadataProvider
+    {
+        public ClrShapeMetadata GetMetadata(ClrShapeMetadataContext context) =>
+            context.Property?.Name == nameof(PageItem.Rank)
+                ? new() { Presence = FieldPresence.Required, Nullability = FieldNullability.Nullable }
+                : ClrShapeMetadata.Empty;
+    }
+
+    static PostgresPersistenceBindings PageBindings(ClrAuthoringContext clr, string schema) =>
+        PostgresPersistenceBindings.Define(new("pages"), b => b.ReadTable(clr.Shape<PageItem>(), "items", table => table
+            .Identity(x => x.Id, new(ordering: PostgresRelationQueryOrderingCapability.Exact |
+                PostgresRelationQueryOrderingCapability.StableUnique))
+            .Column(x => x.Rank, new(ordering: PostgresRelationQueryOrderingCapability.Exact)), schema));
+
+    [Fact]
+    public void PhysicalPageOrderUsesTheIndexDirectionOnlyForNonNullKeys()
+    {
+        var clr = new ClrAuthoringContext(new("pages", "1", [new PageColumns()]));
+        var source = RelationQuery.Expression(clr).Source<PageItem>();
+        var ascending = source.OrderBy(x => x.Id).Take(8).BuildArrayQuery(new("asc"), new("Asc"));
+        var descending = source.OrderByDescending(x => x.Id).Take(8).BuildArrayQuery(new("desc"), new("Desc"));
+        var bindings = PageBindings(clr, "public");
+        var forward = bindings.Prepare(ascending).Statement.Text;
+        var backward = bindings.Prepare(descending).Statement.Text;
+        Assert.Contains("ASC NULLS LAST", forward);
+        Assert.DoesNotContain("ASC NULLS FIRST", forward);
+        Assert.Contains("DESC NULLS FIRST", backward);
+        Assert.DoesNotContain("DESC NULLS LAST", backward);
+    }
+
+    [NativePostgresFact]
+    public async Task NullablePageKeyKeepsDeclaredOrderBeforeTheUniqueTieBreaker()
+    {
+        await using var db = Npgsql.NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "page_" + Guid.NewGuid().ToString("N");
+        await using var setup = db.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.items (id integer PRIMARY KEY, rank integer);
+            INSERT INTO {schema}.items VALUES (4,NULL),(1,1),(3,NULL),(2,1);
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var clr = new ClrAuthoringContext(new("pages", "1", [new PageColumns()]));
+            var rows = RelationQuery.Expression(clr).Source<PageItem>();
+            var ascending = rows.OrderBy(x => x.Rank).ThenBy(x => x.Id).Take(3).BuildArrayQuery(new("asc"), new("Asc"));
+            var descending = rows.OrderByDescending(x => x.Rank).ThenByDescending(x => x.Id).Take(3)
+                .BuildArrayQuery(new("desc"), new("Desc"));
+            var store = PageBindings(clr, schema).Bind(db, "pages");
+            Assert.Equal([3, 4, 1], (await store.Query(ascending, 3, 1024).ReadAsync()).Select(r => r.Id));
+            Assert.Equal([2, 1, 4], (await store.Query(descending, 3, 1024).ReadAsync()).Select(r => r.Id));
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [Fact]
+    public void KeysetBoundaryRetainsLogicalNullOrderEvenWhenPhysicalSortIsIdentical()
+    {
+        var first = Sql(QueryNullPlacement.First);
+        var last = Sql(QueryNullPlacement.Last);
+        Assert.Contains("ASC NULLS LAST", first);
+        Assert.DoesNotContain("ASC NULLS FIRST", first);
+        Assert.Contains("ASC NULLS LAST", last);
+        Assert.NotEqual(first, last);
+
+        static string Sql(QueryNullPlacement placement)
+        {
+            var fixture = CreateTextSearchKeysetFixture(placement);
+            var result = Compile(fixture.Plan, fixture.Realization, fixture.Placement.Placement, fixture.Storage);
+            return Assert.Single(result.Artifacts).Statement.Text;
+        }
     }
 
     [Fact]
@@ -2349,7 +2430,7 @@ public sealed class PostgresRelationQueryCompilerTests
         return new(plan, realization, placement, storage);
     }
 
-    static RowsAndAggregatesFixture CreateTextSearchKeysetFixture()
+    static RowsAndAggregatesFixture CreateTextSearchKeysetFixture(QueryNullPlacement nulls = QueryNullPlacement.Last)
     {
         var author = RelationQuery.Expression();
         var loadShape = author.Clr.Shape<TextLoad>();
@@ -2375,7 +2456,7 @@ public sealed class PostgresRelationQueryCompilerTests
         var ordered = author.Order(
             projected.Node,
             (TextLoadRow row) => row.Id,
-            projected.Binding);
+            projected.Binding, nullPlacement: nulls);
         var paged = author.Page(
             ordered,
             new KeysetPageDefinition(limit: 10, after: [Expr.Param(cursor.Id.Value)]));

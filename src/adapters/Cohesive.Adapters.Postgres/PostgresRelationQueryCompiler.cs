@@ -1506,18 +1506,19 @@ public sealed partial class PostgresRelationQueryCompiler
                 var direction = definition.Direction == QuerySortDirection.Ascending
                     ? SqlSortDirection.Ascending
                     : SqlSortDirection.Descending;
-                var nulls = definition.NullPlacement == QueryNullPlacement.First
+                var boundaryNulls = definition.NullPlacement == QueryNullPlacement.First
                     ? SqlNullPlacement.First
                     : SqlNullPlacement.Last;
-                // A non-null key has no observable null placement. PostgreSQL's default
-                // B-tree ordering is ASC NULLS LAST / DESC NULLS FIRST.
-                if (ranked is not null && IsRequiredNonNull(compiled.Contract) && compiled.PresenceDependencies.IsDefaultOrEmpty)
-                    nulls = direction == SqlSortDirection.Ascending ? SqlNullPlacement.Last : SqlNullPlacement.First;
+                // Only the physical sort may ignore null placement on a proven
+                // non-null key. A keyset continuation can itself be null.
+                var sortNulls = boundaryNulls;
+                if (IsRequiredNonNull(compiled.Contract) && compiled.PresenceDependencies.IsDefaultOrEmpty)
+                    sortNulls = direction == SqlSortDirection.Ascending ? SqlNullPlacement.Last : SqlNullPlacement.First;
                 // The immediate Page orders by these same projected keys. Sorting here
                 // too can make PostgreSQL cost the entire candidate set before the limit.
                 if (ranked is null)
-                    builder.OrderBy(compiled.Expression, direction, nulls);
-                orderings.Add(new(keyAlias, direction, nulls, compiled));
+                    builder.OrderBy(compiled.Expression, direction, sortNulls);
+                orderings.Add(new(keyAlias, direction, sortNulls, boundaryNulls, compiled));
             }
             RequireStableOrdering(orderings, order.Id);
             decisions.Add(Decision(PostgresRelationQueryLoweringDecisionKind.Ordering,
@@ -1548,7 +1549,7 @@ public sealed partial class PostgresRelationQueryCompiler
             PassThrough(builder, input, environment);
             foreach (var ordering in input.Orderings)
             {
-                builder.OrderBy(SqlExpression.Column(alias, ordering.Alias), ordering.Direction, ordering.NullPlacement);
+                builder.OrderBy(SqlExpression.Column(alias, ordering.Alias), ordering.Direction, ordering.SortNulls);
             }
             switch (page.Page)
             {
@@ -1601,7 +1602,7 @@ public sealed partial class PostgresRelationQueryCompiler
                             RuntimeTextBinding: ordering.Expression.RuntimeTextBinding,
                             ConstantText: ordering.Expression.ConstantText);
                         (key, continuation) = PrepareComparison(key, continuation, page.Id, ordering: true);
-                        terms.Add(new(key.Expression, continuation.Expression, ordering.Direction, ordering.NullPlacement));
+                        terms.Add(new(key.Expression, continuation.Expression, ordering.Direction, ordering.BoundaryNulls));
                     }
                     builder.Where(SqlExpression.KeysetAfter(terms.MoveToImmutable()));
                     builder.Limit(keyset.Limit);
@@ -3415,7 +3416,7 @@ public sealed partial class PostgresRelationQueryCompiler
             foreach (var ordering in scope.Orderings)
             {
                 builder.OrderBy(SqlExpression.Column(sourceAlias, ordering.Alias),
-                    ordering.Direction, ordering.NullPlacement);
+                    ordering.Direction, ordering.SortNulls);
             }
         }
 
@@ -3916,7 +3917,8 @@ public sealed partial class PostgresRelationQueryCompiler
     readonly record struct ScopedOrder(
         string Alias,
         SqlSortDirection Direction,
-        SqlNullPlacement NullPlacement,
+        SqlNullPlacement SortNulls,
+        SqlNullPlacement BoundaryNulls,
         CompiledExpression Expression);
 
     sealed class Scope(
