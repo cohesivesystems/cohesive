@@ -15,6 +15,10 @@ use crate::{
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 
+mod checkpoint;
+use checkpoint::Checkpoint;
+
+// Capture and wait identities stay on v1 even after a physical upgrade.
 const FORMAT: &str = "keyed-batches-v1";
 
 #[derive(Serialize, Deserialize, PartialEq, Clone)]
@@ -36,6 +40,7 @@ struct Ticket {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 enum Delivery {
+    Compact,
     Start(Start),
     Advance(Ticket),
     Execute {
@@ -56,14 +61,18 @@ enum Delivery {
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    instance: String,
+    request: Start,
+    rows: Vec<Json>,
+    capture: String,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 enum Event {
-    Registered {
-        instance: String,
-        request: Start,
-        rows: Vec<Json>,
-        capture: String,
-    },
+    Registered(Registration),
     Dispatched {
         instance: String,
         ticket: Ticket,
@@ -96,6 +105,8 @@ struct History {
     projection: String,
     revision: String,
     pins: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<Checkpoint>,
     events: Vec<Event>,
 }
 
@@ -104,7 +115,7 @@ struct Instance<'a> {
     capture: String,
     work: Work<'a>,
     // Keep only the current (or most recently joined) batch for inspection.
-    // Earlier exact requests and replies remain in the ordered journal.
+    // Compacted history retains retry evidence for earlier batches.
     batch: Option<Children>,
 }
 
@@ -121,6 +132,33 @@ struct Children {
     requests: Vec<ChildRequest>,
     results: Vec<Option<ChildStep>>,
     activations: Vec<Activation>,
+}
+
+impl Children {
+    fn new(ticket: Ticket, requests: Vec<ChildRequest>) -> Self {
+        Self {
+            ticket,
+            results: vec![None; requests.len()],
+            activations: vec![Activation::default(); requests.len()],
+            requests,
+        }
+    }
+
+    // Both fresh execution and checkpoint restore derive the registration
+    // from the same admitted wait. Untimed checkpoints preserve prior time.
+    fn record(&mut self, slot: usize, step: ChildStep, at: Option<i64>) {
+        let activation = &mut self.activations[slot];
+        activation.observed_at = at.or(activation.observed_at);
+        activation.registration = match &step {
+            ChildStep::Waiting(wait) => Some(registration(
+                &self.ticket,
+                self.requests[slot].position,
+                wait,
+            )),
+            ChildStep::Returned(..) => None,
+        };
+        self.results[slot] = Some(step);
+    }
 }
 
 // The capture pins the application and parent, the position pins the child.
@@ -305,24 +343,17 @@ impl Instance<'_> {
             let slot = members.binary_search(&i).expect("selected position");
             // Never advance the clock or retire a registration before all
             // selected continuations have executed successfully.
-            let activation = &mut batch.activations[slot];
-            if let Some(at) = resume
-                .as_ref()
-                .and_then(|(_, observation)| observation.at())
-            {
-                activation.observed_at = Some(at);
+            match &decision {
+                ChildStep::Returned(outcome, failed) => replies.push((i, outcome.clone(), *failed)),
+                ChildStep::Waiting(wait) => waits.push((i, wait.clone())),
             }
-            activation.registration = match &decision {
-                ChildStep::Returned(outcome, failed) => {
-                    replies.push((i, outcome.clone(), *failed));
-                    None
-                }
-                ChildStep::Waiting(wait) => {
-                    waits.push((i, wait.clone()));
-                    Some(registration(ticket, i, wait))
-                }
-            };
-            batch.results[slot] = Some(decision);
+            batch.record(
+                slot,
+                decision,
+                resume
+                    .as_ref()
+                    .and_then(|(_, observation)| observation.at()),
+            );
         }
         self.work.join_children(&batch.results)?;
         Ok(Some(Event::Resolved {
@@ -342,12 +373,7 @@ impl Instance<'_> {
         }
         let ticket = self.ticket();
         if let Some(requests) = self.work.dispatch()? {
-            self.batch = Some(Children {
-                ticket: self.ticket(),
-                results: vec![None; requests.len()],
-                activations: vec![Activation::default(); requests.len()],
-                requests: requests.clone(),
-            });
+            self.batch = Some(Children::new(ticket.clone(), requests.clone()));
             return Ok(Event::Dispatched {
                 instance: instance.into(),
                 ticket,
@@ -435,32 +461,36 @@ impl Live {
         })
     }
 
+    fn reopen<'a>(&'a self, saved: &Registration) -> Result<Instance<'a>, String> {
+        let bound = self.bind_start(&saved.instance, &saved.request)?;
+        let state = self.register(&saved.instance, &saved.request, bound, &saved.rows)?;
+        if saved.capture != state.capture {
+            return Err("invalid journal registration".into());
+        }
+        Ok(state)
+    }
+
     async fn restore(
         &self,
         history: &History,
         owner: &str,
         delivery: &mut Option<Delivery>,
     ) -> Result<BTreeMap<String, Instance<'_>>, String> {
-        if history.format != FORMAT {
+        if history.format != history.expected_format() {
             return Err("unsupported journal format".into());
         }
         if history.revision != self.app.revision || history.pins != self.queries.pins {
             return Err("journal revision or physical pins changed".into());
         }
-        let mut states = BTreeMap::new();
+        let mut states = history.restore_checkpoint(self, owner, delivery)?;
         for event in &history.events {
             match event {
-                Event::Registered {
-                    instance,
-                    request,
-                    rows,
-                    capture,
-                } => {
-                    let bound = self.bind_start(instance, request)?;
-                    let state = self.register(instance, request, bound, rows)?;
-                    if *capture != state.capture || states.insert(instance.clone(), state).is_some()
+                Event::Registered(saved) => {
+                    if states
+                        .insert(saved.instance.clone(), self.reopen(saved)?)
+                        .is_some()
                     {
-                        return Err("invalid journal registration".into());
+                        return Err("duplicate journal registration".into());
                     }
                 }
                 Event::Resolved {
@@ -502,7 +532,7 @@ impl Live {
                 }
             }
         }
-        if !history.events.is_empty() && history.projection != self.projection_digest()? {
+        if !states.is_empty() && history.projection != self.projection_digest()? {
             return Err("journal entity projection mismatch".into());
         }
         Ok(states)
@@ -516,6 +546,10 @@ impl Runtime {
     /// execute or resume one child, drain unstarted siblings, or a point read
     /// to inspect the shared entity projection. A waiting child accepts only
     /// observations for its exact registration.
+    ///
+    /// Pass the JSON string `"compact"` to checkpoint all instances and
+    /// enable periodic compaction for this directory. This upgrades the file
+    /// format and discards covered events. Older hosts cannot read it.
     /// Exact retries return current status. All instances in a directory
     /// share one revision, repository, lock and commit order.
     ///
@@ -540,17 +574,21 @@ impl Runtime {
             serde_json::from_slice(input).map_err(|e| e.to_string())?;
         let storage = Storage::lock(dir, "application")?;
         let mut history = match storage.read::<History>()? {
-            Some(stored) if stored.events.is_empty() => return Err("empty journal".into()),
+            Some(stored) if stored.checkpoint.is_none() && stored.events.is_empty() => {
+                return Err("empty journal".into());
+            }
             Some(stored) => stored,
             None => History {
                 format: FORMAT.to_owned(),
                 projection: String::new(),
                 revision: live.app.revision.clone(),
                 pins: live.queries.pins.clone(),
+                checkpoint: None,
                 events: vec![],
             },
         };
         let mut states = live.restore(&history, instance, &mut delivery).await?;
+        let compact = matches!(delivery, Some(Delivery::Compact));
         let count = history.events.len();
         let mut projection = None;
         match delivery {
@@ -570,12 +608,12 @@ impl Runtime {
                         return Err("missing observation".into());
                     };
                     let state = live.register(instance, &request, bound, &rows)?;
-                    history.events.push(Event::Registered {
+                    history.events.push(Event::Registered(Registration {
                         instance: instance.into(),
                         request,
                         rows,
                         capture: state.capture.clone(),
-                    });
+                    }));
                     states.insert(instance.to_owned(), state);
                 }
             }
@@ -618,15 +656,26 @@ impl Runtime {
                     .map_err(|(_, body)| body.to_string())?;
                 projection = Some(body);
             }
-            None => {}
+            Some(Delivery::Compact) | None => {}
         }
         let state = states.get(instance).ok_or("unknown instance")?;
-        if history.events.len() != count {
+        let appended = history.events.len() != count;
+        if appended || (compact && count > 0) {
             history.projection = live.projection_digest()?;
+            if compact || history.checkpoint_due() {
+                history.compact(&live, &states)?;
+            }
             storage.replace(&history)?;
         }
         storage.sync()?;
         let mut reply = state.status(instance, &live.app.revision);
+        if compact {
+            reply["compaction"] = history
+                .checkpoint
+                .as_ref()
+                .ok_or("missing checkpoint")?
+                .report();
+        }
         if let Some(value) = projection {
             reply["read"] = value;
         }

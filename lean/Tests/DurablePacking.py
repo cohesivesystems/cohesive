@@ -121,8 +121,12 @@ def check(bundle, deployment, env, suites, seed, cases):
             assert status["completed"] == prior["completed"] + 1
             assert [slot(k, folder=folder) for k in ("X", "Y")] == batch["slots"]
         assert status["outcome"] == expected["outcome"] and "next" not in status
-        if not expected["batches"]:
-            assert [slot(k, folder=folder) for k in ("X", "Y")] == expected["slots"]
+        # The same Lean cases cover empty captures, declined and successful
+        # exits through both checkpoint cursor variants.
+        report = send("compact", folder=folder)
+        assert report.pop("compaction")["covered"] > 0 and report == status
+        assert send(folder=folder) == status
+        assert [slot(k, folder=folder) for k in ("X", "Y")] == expected["slots"]
 
     for i, case in enumerate(cases):
         for method in ("packOrder", "packByChild"):
@@ -144,6 +148,7 @@ def check(bundle, deployment, env, suites, seed, cases):
     with (root / "application.lock").open("r+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         send(first["next"], error="instance lock")
+        send("compact", error="instance lock")
     send({"advance": first["next"]["advance"] | {"batch": 1}}, error="invalid batch ticket")
     send(start(6), error="conflicting instance request")
     assert journal.read_bytes() == original
@@ -258,6 +263,9 @@ def check(bundle, deployment, env, suites, seed, cases):
     deliver(b["children"][0]["next"], error="invalid child ticket")
     a = deliver(a["children"][1]["next"])
     b = deliver(b["children"][0]["next"], instance="other")
+    deliver("compact")
+    assert deliver() == a and deliver(instance="other") == b
+    assert [slot(k, folder=folder)["units"] for k in ("X", "Y")] == [2, 1]
     assert deliver(a["next"])["outcome"] == "Unavailable"
     assert deliver(b["next"], instance="other")["positions"] == [1]
     assert [slot(k, folder=folder)["units"] for k in ("X", "Y")] == [2, 2]
@@ -274,12 +282,20 @@ def check(bundle, deployment, env, suites, seed, cases):
     assert second["completed"] == 1 and second["positions"] == [1]
     assert [slot(k)["units"] for k in ("X", "Y")] == [2, 1]
     assert send(other["next"], instance="other")["outcome"] == "Unavailable"
+    # Preserve an in-progress inline batch with a second, terminal instance.
+    inline = root / "inline"
+    inline.mkdir()
+    (inline / journal.name).write_bytes(journal.read_bytes())
+    send("compact", folder=inline)
+    assert send(first["next"], folder=inline) == second
+    assert send(instance="other", folder=inline)["outcome"] == "Unavailable"
     prior = journal.read_bytes()
     assert send(first["next"]) == send() == second
     assert journal.read_bytes() == prior
 
     final = send(second["next"])
     assert final["outcome"] == "Packed" and final["completed"] == 2 and "next" not in final
+    assert send(second["next"], folder=inline, COHESIVE_QUERY_MAX_ROWS="1") == final
     assert send(second["next"]) == send(start()) == final
     assert slot("X") == {"orderId": "A", "units": 5}
     assert send(instance="other")["outcome"] == "Unavailable"
@@ -303,6 +319,11 @@ def check(bundle, deployment, env, suites, seed, cases):
         send(error=message)
     journal.write_bytes(good)
     assert send() == final
+    send("compact")
+    assert send(first["next"], COHESIVE_QUERY_MAX_ROWS="1") == final
+    assert send(instance="other")["outcome"] == "Unavailable"
+    send(start(6), error="conflicting instance request")
+    check_periodic(root, send, fixture, seed, interrupt)
     print(f"{deployment.stem} matched {len(observations)} Lean wait decisions and child restart checks.")
     print(f"{deployment.stem} inline and child packing each matched {len(cases)} Lean runs. "
           "Restart, retries, interleaving, locks and corrupt history passed.")
@@ -394,6 +415,8 @@ def check_waits(root, send, slot, observations, interrupt):
         joined = deliver(scan(ready["children"][0], at=12))
         assert joined["completed"] == 1 and deliver(decision) == joined
         if expire:
+            deliver("compact")
+            assert deliver(decision) == joined
             assert joined["outcome"] == "Unavailable" and slot("X", folder=folder)["units"] == 2
             continue
 
@@ -433,6 +456,56 @@ def check_waits(root, send, slot, observations, interrupt):
         journal.write_bytes(good)
         assert deliver() == closed
 
+        # Fork a real v1 history. Compact with X at a cut and Y awaiting a
+        # scan, then use the identical deliveries as the full replay branch.
+        folder = root / "compacted"
+        folder.mkdir()
+        journal = folder / "application.journal"
+        journal.write_bytes(saved)
+        interrupt("compact", folder)
+        assert journal.read_bytes() == saved and deliver() == observed
+        report = deliver("compact")
+        assert report["compaction"]["receipts"] == 2
+        deliver("compact", instance="missing", error="unknown instance")
+        compacted = journal.read_bytes()
+        assert deliver("compact") == report and journal.read_bytes() == compacted
+        assert deliver(resume(timer, {"clock": 10})) == observed
+        deliver(resume(timer, {"clock": 11}), error="conflicting child observation")
+        deliver(scan(signal, at=9), error="does not match")
+        assert deliver(decision) == partial
+        assert deliver(partial["next"]) == blocked
+        suffix = journal.read_bytes()
+        for change, error in [
+            (lambda h: h["checkpoint"]["receipts"].clear(), "invalid journal checkpoint"),
+            (lambda h: h["checkpoint"]["changes"][0]["state"].update(units=4),
+             "invalid journal checkpoint"),
+            (lambda h: h["checkpoint"]["instances"].clear(), "invalid journal checkpoint"),
+            (lambda h: h.update(format="keyed-batches-v1"), "unsupported journal format"),
+            (lambda h: h.update(pins={}), "revision or physical pins"),
+            (lambda h: h["events"][-1]["resolved"].update(waits=[]), "inconsistent child reply"),
+        ]:
+            history = json.loads(suffix)["model"]
+            change(history)
+            write_model(journal, history)
+            # A retry in the compacted prefix cannot hide an invalid suffix.
+            deliver(y["next"], error=error)
+            deliver("compact", error=error)
+        journal.write_bytes(suffix)
+        assert deliver(resume(blocked["children"][0], {"clock": 11})) == ready
+        assert deliver(scan(ready["children"][0], at=12)) == joined
+        deliver("compact")
+        assert deliver(decision) == joined
+        assert deliver(joined["next"]) == second
+        assert deliver(second["next"]) == cut
+        assert deliver(cut["next"]) == again
+        assert deliver(resume(again["children"][0], {"clock": 10})) == final
+        assert deliver(scan(final["children"][0])) == closed
+        deliver("compact")
+        assert journal.stat().st_size < len(good)
+        assert deliver(decision) == closed
+        deliver(scan(signal, at=19), error="conflicting child observation")
+        assert [slot(k, folder=folder)["units"] for k in ("X", "Y")] == [5, 1]
+
     # Interrupt publication after a scan has selected its continuation.
     # The original registration and its unmodified slot must survive together.
     path = root.parent / "after-scan.cohesive"
@@ -464,3 +537,53 @@ def check_waits(root, send, slot, observations, interrupt):
     joined = send(scan(later["children"][1]), **options)
     assert joined["outcome"] == "Unavailable" and "failed" not in joined
     assert [slot(k, **options)["units"] for k in ("X", "Y")] == [0, 1]
+
+
+def check_periodic(root, send, fixture, seed, interrupt):
+    """An interrupted automatic checkpoint leaves the last acknowledged tail readable."""
+    folder = root / "periodic"
+    journal = folder / "application.journal"
+    count = 14
+    seed(fixture | {"reservations": [
+        (f"r{i}", "west", "A", "X", 1, False, i) for i in range(count)]})
+
+    def deliver(message=None, **options):
+        return send(message, folder=folder, **options)
+
+    state = deliver({"start": {"method": "confirmPacking", "body": {
+        "orderId": "A", "capacity": count, "opensAt": 10, "dueAt": 20}}})
+    report = deliver("compact")["compaction"]
+    interval = report["interval"]
+    accepted = 1
+    first = None
+    while "outcome" not in state:
+        if "next" in state:
+            message = state["next"]
+        else:
+            child = state["children"][0]
+            if "timer" in child["wait"]:
+                observation = {"clock": 10}
+            else:
+                signal = child["wait"]["signal"]
+                observation = {"delivered": {"contract": signal["contract"], "at": 20}}
+            message = {"resume": child["resume"] | {"observation": observation}}
+            if first is None:
+                first = message
+        if accepted == interval:
+            before = journal.read_bytes()
+            interrupt(message, folder)
+            assert journal.read_bytes() == before and deliver() == state
+        state = deliver(message)
+        accepted += 1
+        model = json.loads(journal.read_bytes())["model"]
+        tail = len(model["events"])
+        assert tail == (accepted - 1) % interval
+        assert model["checkpoint"]["covered"] + tail == accepted
+    assert state["outcome"] == "Packed" and state["completed"] == count
+    assert accepted > interval * 2
+    assert deliver(first) == state
+    deliver({"resume": first["resume"] | {"observation": {"clock": 11}}},
+            error="conflicting child observation")
+    report = deliver("compact")["compaction"]
+    assert report["covered"] == accepted and report["receipts"] == count * 3
+    assert deliver(first) == state

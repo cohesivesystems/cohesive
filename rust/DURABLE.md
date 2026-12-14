@@ -193,6 +193,53 @@ deadline for a child or its siblings. Only an explicit clock observation
 can trigger the timeout. Without one, the parent can wait indefinitely.
 The driver has no early signal inbox or background timer.
 
+## Compact the application journal
+
+By default the host keeps every event in `keyed-batches-v1`. Use the JSON
+string `"compact"` with an existing instance to opt the **whole directory**
+into `keyed-batches-v2`. All instances share one entity projection. A
+checkpoint for one instance alone could lose another instance's writes.
+
+After the scan walkthrough, try this in the same shell.
+
+```sh
+echo '"compact"' | cohesive-runtime resume "$app" "$work/scans" pack-C "$binding" "$pins"
+echo null | cohesive-runtime resume "$app" "$work/scans" pack-C "$binding" "$pins"
+```
+
+The first reply includes the usual status and a `compaction` object. Its
+`covered` field counts all events folded into the checkpoint, `receipts`
+counts accepted resumes, and `interval` reports the automatic checkpoint
+interval. The second reply shows the same status without the report.
+Repeating the command with an empty tail leaves the file unchanged.
+
+**This is a one-way format upgrade.** Older hosts reject the upgraded
+file. Archive the original journal separately if you need historical
+event-by-event verification. The compacted prefix becomes the trusted
+recovery point. It can no longer reconstruct every intermediate write.
+
+The [checkpoint](src/host/runtime/durable/checkpoint.rs) retains frozen
+query rows, original requests, changed entity rows, instance progress,
+the last dispatch's child decisions and observation times. It also keeps
+each consumed registration with a digest of its instance, ticket, position
+and observation. A changed observation still conflicts after compaction.
+The host derives schedules and child requests from the pinned application,
+checks stored rows and child stops against their contracts, reconstructs
+wait registrations, repeats the last join and replays the remaining events.
+A damaged checkpoint or invalid tail fails recovery before any delivery.
+
+After opt-in, every 32 new events the host folds the tail into another
+checkpoint. Each published file has at most 31 events left to replay.
+The triggering delivery and checkpoint share the same synced temporary
+file and atomic rename. Allow disk space for both files until replacement.
+If publication fails, retry the same delivery. A retry after a lost reply
+checks the retained receipt and validates the entire remaining tail.
+
+This limits interpreter replay. The file still grows with captured rows,
+instances and receipts. Startup reads and verifies the whole file and
+rebuilds the schedules. Each write still replaces the whole file.
+The separate scheduled-process journal is unchanged.
+
 ## Delivery and recovery contract
 
 | Input | Durable effect |
@@ -202,6 +249,7 @@ The driver has no early signal inbox or background timer.
 | `execute` | Run one pending child identified by the batch ticket and original row position. Commit its local decisions with a wait or terminal reply. |
 | `drain` | Run all unstarted siblings within the local worker budget. Already waiting or terminal children stay unchanged. |
 | `resume` | Validate the child's registration and observation. Run the authored continuation until the next wait or exit. |
+| `"compact"` | Checkpoint every instance and enable periodic compaction. |
 | `null` | Inspect current progress. A terminal reply has an outcome and no next delivery. |
 | `read` | Execute an admitted point projection against the current shared repository. |
 
@@ -233,16 +281,16 @@ All continuations must be reachable and acyclic. Register the child
 in `workflows` with `.continueAttempt` and no endpoint. The host checks
 all projected inputs and actual child entity keys before admitting work.
 The [journal](src/host/runtime/durable.rs) replays
-these pure decisions over private state from the exact application seeds.
+the event tail from the last checkpoint or the exact application seeds.
 The application digest pins the workflow, entities and partition. Capture
 identity also covers the physical pins, instance, method, arguments and
 ordered rows. Restore rechecks the schedule, projected child
 requests, waits, observations, exact replies, exits and final entity digest.
-The durable state is the ordered event history. There is no separate entity
+The snapshot and ordered tail share one file. There is no separate entity
 write that can get ahead of the cursor.
 
-Replay checks the incoming registration against accepted observations
-in the same pass. Each instance keeps activation data for only the current
+Recovery checks the checkpoint receipt index and the accepted
+observations in the tail. Each instance keeps activation data for only the current
 or most recently joined batch. A batch number alone cannot distinguish
 an exact retry from a conflicting observation. The journal retains both
 the registration and its evidence. The `keyed-batches-v1` identifier is
@@ -258,8 +306,7 @@ Concurrent attempts can fail with a lock error. Retry the same delivery.
 Instances share state and can interleave between deliveries, including
 between two child commits. The query database is read-only and does not hold the workflow's entity state.
 
-This target is for small local runs. Replay and file replacement cost
-grow with the complete history. There is no compaction, background
+This target is for small local runs. There is no background
 dispatcher, cross-host fencing, automatic migration, cancellation or
 remote child execution. See the [C# comparison](RELATIONS-PARITY.md#recovering-a-captured-pass)
 and [restart tests](../lean/Tests/DurablePacking.py).

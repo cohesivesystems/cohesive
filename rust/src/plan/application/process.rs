@@ -1310,7 +1310,8 @@ pub(crate) struct ChildRequest {
 
 /// A single activation either publishes a wait or finishes the occurrence.
 #[cfg(unix)]
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum ChildStep {
     Returned(String, bool),
     Waiting(Wait<i64>),
@@ -1390,8 +1391,71 @@ impl<'a> Request<'a> {
     }
 }
 
+// An activation stops at an authored wait or exit. Continuations are
+// checked separately at link time, so this search only descends decisions.
+#[cfg(unix)]
+impl Node {
+    fn stop(&self, matches: &impl Fn(&Self) -> bool) -> Option<&Self> {
+        match self {
+            Self::Decide(_, yes, no) => yes.stop(matches).or_else(|| no.stop(matches)),
+            _ => matches(self).then_some(self),
+        }
+    }
+}
+
 #[cfg(unix)]
 impl<'a> Work<'a> {
+    // Restore only the progress that cannot be derived from the frozen bag.
+    // A child coordinator instead recomputes its last join from child replies.
+    pub(crate) fn restore_inline(
+        &mut self,
+        completed: usize,
+        exit: Option<(&str, bool)>,
+    ) -> Check<()> {
+        if !self.children.is_empty() || completed == 0 || completed > self.batches.len() {
+            return Err("invalid inline checkpoint position".into());
+        }
+        self.completed = completed;
+        self.terminal = match exit {
+            None if completed < self.batches.len() => None,
+            Some(value) if completed == self.batches.len() && value == self.pass.done => {
+                Some(self.pass.done)
+            }
+            Some(value) => {
+                let found = self.pass.action.entry.stop(&|node| {
+                    matches!(node, Node::Exit { outcome, failed } if (outcome.as_str(), *failed) == value)
+                });
+                let Some(Node::Exit { outcome, failed }) = found else {
+                    return Err("invalid inline checkpoint outcome".into());
+                };
+                Some((outcome.as_str(), *failed))
+            }
+            None => return Err("missing inline checkpoint outcome".into()),
+        };
+        Ok(())
+    }
+
+    // Never let a stored successor select an arbitrary continuation. Compare
+    // bound deadlines, labels and contracts against the exact child program.
+    pub(crate) fn admits_step(&self, position: usize, step: &ChildStep) -> bool {
+        let child = &self.children[position];
+        std::iter::once(&child.program.entry)
+            .chain(child.program.blocks.values())
+            .any(|block| {
+                block
+                    .stop(&|node| match (node, step) {
+                        (Node::Exit { outcome, failed }, ChildStep::Returned(name, flag)) => {
+                            outcome == name && failed == flag
+                        }
+                        (Node::Wait(wait), ChildStep::Waiting(saved)) => {
+                            wait.bind(&child.input) == *saved
+                        }
+                        _ => false,
+                    })
+                    .is_some()
+            })
+    }
+
     pub(crate) fn next(&self) -> Option<&[usize]> {
         if self.terminal.is_some() {
             return None;

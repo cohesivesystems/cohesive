@@ -1001,6 +1001,8 @@ See [confirmReservation](Examples/DurablePacking.lean) and the
 [restart driver](../rust/DURABLE.md#suspend-a-child-until-a-scan).
 `IR.Process.Effect.resumeWait` selects a continuation from an explicit
 observation in Lean. The native journal owns persistence and retries.
+[Journal compaction](../rust/DURABLE.md#compact-the-application-journal)
+is a host operation. It preserves active waits and requires no workflow change.
 
 `Workflow.run` remains a finite
 reference interpreter. Its optional `onKeyedBatch` callback reports each

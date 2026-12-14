@@ -119,7 +119,9 @@ with Lean and interrupt publication before and after suspension.
 The query database is read-only. Local entity writes, pending waits and
 replies share a private Unix journal. A trusted caller supplies observations.
 An expired scan retains the slot update and a waiting child retains its
-admission. Full replay and file replacement limit this adapter to small runs.
+admission. [Opt-in checkpoints](../rust/DURABLE.md#compact-the-application-journal)
+bound event replay. Retained receipts, query rows and whole-file replacement
+still limit this adapter to small runs.
 
 For standalone fulfillment, the next recovery milestone is a database
 transaction covering the guarded write and a durable receipt. Test ambiguous

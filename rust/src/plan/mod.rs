@@ -393,9 +393,25 @@ impl Plan {
         Ok((before, decision))
     }
 
-    #[cfg(any(test, not(feature = "host")))]
+    #[cfg(any(test, unix, not(feature = "host")))]
     pub(crate) fn snapshot(&self, obj: Object) -> Check<Row> {
         self.state.read(obj, &self.enums)
+    }
+
+    // A restored transition may change state fields but never move a row
+    // to another seed address. Reuse seed identity and live safety checks.
+    #[cfg(all(unix, feature = "host"))]
+    pub(crate) fn checkpoint_row(&self, key: &(String, String), obj: Object) -> Check<Row> {
+        let row = self.snapshot(obj)?;
+        if let Some(domain) = &self.domain
+            && domain.seed_partition(&row, &key.1)? != key.0
+        {
+            return Err("checkpoint partition mismatch".into());
+        }
+        if !self.safe_fields(&row) {
+            return Err("unsafe checkpoint row".into());
+        }
+        Ok(row)
     }
 
     #[cfg(feature = "host")]

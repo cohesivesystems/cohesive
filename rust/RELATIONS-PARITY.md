@@ -190,6 +190,31 @@ receipt store. There is no general inbox, outgoing request dispatch, nested
 child, cancellation or recovery of an independent worker. Those require
 reply origin checks and reconciliation across stores.
 
+### Journal compaction
+
+The C# [process store document](../src/Cohesive.Storage/Processes/ProcessDurableStoreDocument.cs)
+pairs a checkpoint with mutation and commit receipts. The
+[compatibility validator](../src/Cohesive.Storage/Processes/ProcessCheckpointCompatibilityValidator.cs)
+checks schema, compilation policy, definition and continuation before use.
+The [runtime](../src/Cohesive.Storage/Processes/ProcessDurableRuntime.cs)
+checks prior activations before rejecting stale work.
+
+The [assurance file host](../eng/examples/assurance/FileCaptureHost.cs)
+provides a separate precedent for periodic compaction. It publishes a
+checkpoint with receipts before deleting covered files and validates the
+remaining tail at startup. Its [crash tests](../src/Cohesive.Adapters.OpenTelemetry.Tests/CaptureHostTests.cs)
+exercise interrupted publication and old-position redelivery.
+
+The Rust [keyed journal](DURABLE.md#compact-the-application-journal)
+uses the same 32-event interval after explicit opt-in. It keeps one file
+under an application lock, so the entire checkpoint and suffix replace
+the previous generation together. There is no separate cleanup phase.
+Physical pins and artifact revision bind each capture. Retry digests suffice
+because this protocol returns current status on redelivery. It cannot
+reproduce historical response bodies or support fenced independent workers.
+Unlike the assurance example, this local profile has no byte or delivery
+quota. A failed automatic checkpoint fails publication of that delivery.
+
 ## Remaining differences
 
 - **Composition.** The C# adapter finds a unique maximal closed projection

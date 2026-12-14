@@ -233,7 +233,10 @@ A [suspended child](DURABLE.md#suspend-a-child-until-a-scan) retains its slot
 until the caller supplies the required activation, clock reading or signal.
 See [durable children](DURABLE.md#execute-a-child-per-reservation) for
 the delivery protocol. All instances in the directory share a local entity repository.
-Use a dedicated directory for each application revision. The host rejects
+Use a dedicated directory for each application revision. Sending
+[`"compact"`](DURABLE.md#compact-the-application-journal) upgrades that directory
+to periodic checkpoints and preserves pending waits and retry evidence.
+The host rejects
 HTTP and volatile JSON Lines serving for this profile.
 
 ### Scheduled process journal
