@@ -3,6 +3,18 @@ namespace Cohesive.Tests.Prelude;
 public sealed class OperationContextTests
 {
     [Fact]
+    public void Anonymous_principal_is_created_only_when_observed()
+    {
+        var snapshot = new OperationContext.AnonymousPrincipal();
+        var context = new OperationContext(TimeProvider.System, snapshot, null,
+            System.Collections.Immutable.ImmutableDictionary<string, object?>.Empty, default);
+        var copy = context.WithCancellationToken();
+        Assert.False(snapshot.IsCreated);
+        Assert.Same(copy.Principal, context.Principal);
+        Assert.True(snapshot.IsCreated);
+    }
+
+    [Fact]
     public void AmbientAccessor_Push_RestoresPriorContext()
     {
         using var services = new ServiceCollection()

@@ -79,6 +79,10 @@ public sealed class AmbientOperationContextAccessor(
         CancellationToken cancellationToken = default
         ) => OperationContext.Create(timeProvider: timeProvider, principal: principal, traceContext: traceContext, items: items, cancellationToken: cancellationToken);
 
+    internal OperationContext CreateAnonymous(OperationContext.AnonymousPrincipal principal,
+        ActivityContext? traceContext, ImmutableDictionary<string, object?> items, CancellationToken cancellationToken) =>
+        new(timeProvider, principal, traceContext, items, cancellationToken);
+
     /// <inheritdoc />
     public IDisposable Push(OperationContext context)
     {

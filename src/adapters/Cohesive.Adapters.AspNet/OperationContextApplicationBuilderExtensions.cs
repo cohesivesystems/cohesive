@@ -1,5 +1,7 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Security.Claims;
+using Microsoft.AspNetCore.Http.Features.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -137,6 +139,24 @@ public static class OperationContextApplicationBuilderExtensions
         return app.UseMiddleware<RequestOperationContextMiddleware>();
     }
 
+    // Only install this feature when DefaultHttpContext would synthesize its
+    // anonymous user. A later sign-in replaces User without changing the snapshot.
+    sealed class AnonymousFeature(OperationContext.AnonymousPrincipal snapshot) : IHttpAuthenticationFeature
+    {
+        ClaimsPrincipal? replacement;
+        OperationContext.AnonymousPrincipal? initial = snapshot;
+
+        public ClaimsPrincipal? User
+        {
+            get => initial?.Value ?? replacement;
+            set
+            {
+                replacement = value;
+                initial = null;
+            }
+        }
+    }
+
     static async ValueTask<OperationContext> CreateOperationContextAsync(IServiceProvider services, HttpContext httpContext)
     {
         ArgumentNullException.ThrowIfNull(services);
@@ -146,9 +166,18 @@ public static class OperationContextApplicationBuilderExtensions
         // The default factory starts with empty items. A sole fixed identity can
         // seed them directly. Custom factories and enricher chains keep their
         // original item comparers, ordering and per-request enrichment.
-        if (factory is AmbientOperationContextAccessor &&
+        if (factory is AmbientOperationContextAccessor ambient &&
             enrichers is IHttpOperationContextEnricher[] and [FixedIdentityEnricher fixedIdentity])
+        {
+            if (httpContext is DefaultHttpContext && httpContext.Features.Get<IHttpAuthenticationFeature>() is null)
+            {
+                var snapshot = new OperationContext.AnonymousPrincipal();
+                httpContext.Features.Set<IHttpAuthenticationFeature>(new AnonymousFeature(snapshot));
+                return ambient.CreateAnonymous(snapshot, Activity.Current?.Context, fixedIdentity.Items, httpContext.RequestAborted);
+            }
+
             return factory.Create(httpContext.User, Activity.Current?.Context, fixedIdentity.Items, httpContext.RequestAborted);
+        }
 
         var context = factory.Create(
             principal: httpContext.User,

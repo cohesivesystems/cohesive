@@ -1,7 +1,9 @@
 using Cohesive.Adapters.AspNet;
 using Cohesive.Identity;
 using Cohesive.Adapters.AspNet.Identity;
+using System.Security.Claims;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http.Features.Authentication;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -152,6 +154,68 @@ public sealed class FixedRequestIdentityTests
         Assert.Null(ambient.Current);
         var reused = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
         await Assert.ThrowsAsync<InvalidOperationException>(() => pipeline(reused));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Anonymous_snapshot_is_shared_across_copies_and_survives_later_sign_in(bool replaceFirst)
+    {
+        var services = new ServiceCollection().AddLogging().AddRequestOperationContext(registerHttpContextAccessor: false);
+        services.AddFixedRequestIdentity(new IdentityContext(new PrincipalRef("local", PrincipalKind.User)));
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var app = new ApplicationBuilder(provider);
+        var signedIn = new ClaimsPrincipal(new ClaimsIdentity("test"));
+        app.UseRequestOperationContext();
+        app.Run(async http =>
+        {
+            var operation = http.RequestServices.GetRequiredService<OperationContext>();
+            var copy = operation.WithItem("key", "value");
+            if (replaceFirst) http.User = signedIn;
+            var principals = await ReadConcurrently(copy);
+            Assert.All(principals, principal => Assert.Same(operation.Principal, principal));
+            Assert.False(Assert.Single(operation.Principal.Identities).IsAuthenticated);
+            if (!replaceFirst)
+            {
+                Assert.Same(http.User, operation.Principal);
+                http.User = signedIn;
+            }
+            Assert.Same(signedIn, http.User);
+            Assert.NotSame(signedIn, operation.Principal);
+            var eager = operation.WithPrincipal(operation.Principal);
+            Assert.Equal(operation, eager);
+            Assert.Equal(eager.GetHashCode(), operation.GetHashCode());
+            Assert.NotEqual(operation, operation with { Principal = signedIn });
+            Assert.Same(signedIn, operation.WithPrincipal(signedIn).Principal);
+            Assert.Same(operation.Principal, copy.Principal);
+        });
+        await app.Build()(new DefaultHttpContext { RequestServices = scope.ServiceProvider });
+    }
+
+    static Task<ClaimsPrincipal[]> ReadConcurrently(OperationContext context) =>
+        Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => context.Principal)));
+
+    [Fact]
+    public async Task Existing_authentication_features_remain_authoritative()
+    {
+        var services = new ServiceCollection().AddLogging().AddRequestOperationContext(registerHttpContextAccessor: false);
+        services.AddFixedRequestIdentity(new IdentityContext(new PrincipalRef("local", PrincipalKind.User)));
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var original = new ClaimsPrincipal(new ClaimsIdentity("signed-in"));
+        var http = new DefaultHttpContext { RequestServices = scope.ServiceProvider, User = original };
+        var feature = http.Features.Get<IHttpAuthenticationFeature>();
+        var app = new ApplicationBuilder(provider);
+        app.UseRequestOperationContext();
+        app.Run(ctx =>
+        {
+            Assert.Same(feature, ctx.Features.Get<IHttpAuthenticationFeature>());
+            ctx.User = new ClaimsPrincipal();
+            Assert.Same(original, ctx.RequestServices.GetRequiredService<OperationContext>().Principal);
+            return Task.CompletedTask;
+        });
+        await app.Build()(http);
     }
 
     sealed class RequestTag : IHttpOperationContextEnricher
