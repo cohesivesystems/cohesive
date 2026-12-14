@@ -1,0 +1,85 @@
+//! Link a point query to an exact root and compile its disclosure list once.
+use super::{Catalog, Check, Shape, entities, valid_id, validate_path};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Query {
+    id: String,
+    revision: u64,
+    target: String,
+    target_revision: u64,
+    columns: Vec<(String, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Get {
+    query: Query,
+    partition: String,
+    path: String,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct Prepared {
+    pub(crate) partition: String,
+    pub(crate) path: String,
+    pub(super) result: Shape,
+    slots: Vec<usize>,
+}
+
+impl Get {
+    pub(super) fn prepare(
+        self,
+        root: &str,
+        domain: Option<&entities::Prepared>,
+        state: &Shape,
+        enums: &Catalog,
+    ) -> Check<Prepared> {
+        let q = self.query;
+        if q.id.is_empty() || !(1..=(1 << 53) - 1).contains(&q.revision) || q.columns.is_empty() {
+            return Err("point read requires an identity, revision and columns".into());
+        }
+        if q.target != root || domain.is_none_or(|d| !d.domain.contains(root, q.target_revision)) {
+            return Err(format!(
+                "{}: unresolved root '{}@{}'",
+                q.id, q.target, q.target_revision
+            ));
+        }
+        if !valid_id(&self.partition) {
+            return Err(format!("{}: invalid GET partition", q.id));
+        }
+        validate_path("GET", &self.path, false)?;
+        let mut result = Shape(Vec::with_capacity(q.columns.len()));
+        let mut slots = Vec::with_capacity(q.columns.len());
+        for (name, source) in q.columns {
+            let (index, kind) = state
+                .resolve(&source)
+                .map_err(|e| format!("{}: {e}", q.id))?;
+            result.0.push((name, kind));
+            slots.push(index);
+        }
+        result.validate(enums, false)?;
+        Ok(Prepared {
+            partition: self.partition,
+            path: self.path,
+            result,
+            slots,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Prepared {
+    pub(crate) fn project<'a>(
+        &'a self,
+        row: &'a super::Row,
+    ) -> std::collections::BTreeMap<&'a str, &'a super::Value> {
+        self.result
+            .0
+            .iter()
+            .zip(&self.slots)
+            .map(|((name, _), slot)| (name.as_str(), &row[*slot]))
+            .collect()
+    }
+}

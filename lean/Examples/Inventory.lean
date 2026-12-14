@@ -2,7 +2,7 @@ import Cohesive.Portable
 import Examples.Shared.InventoryItem
 
 open Cohesive Cohesive.Portable
-open scoped Cohesive.TransitionSyntax Cohesive.Schema
+open scoped Cohesive.TransitionSyntax Cohesive.Schema Cohesive.ExpressionSyntax
 
 -- Aspire-first uses signed 32-bit stock quantities. Positivity is a business guard.
 abbrev maxStock := Int32.maxValue.toInt
@@ -24,6 +24,12 @@ def AdjustStock := schema { change : enumeration StockChange, quantity : StockQu
 def StockChanged := shape {
   partition : text, sku : text, change : enumeration StockChange, quantity : integer
 }
+
+def availableStock : IR.PointRead InventoryItem where
+  id := "inventory/available"
+  revision := 1
+  result := shape { sku : text, available : integer }
+  project := .cons (path% sku) (.cons (path% available) .nil)
 
 def inventory : Application InventoryItem.schema AdjustStock
     (object StockChanged) (enumeration StockOutcome) where
@@ -47,6 +53,7 @@ def inventory : Application InventoryItem.schema AdjustStock
   post := ⟨"/partitions/{partition}/inventory/{id}/adjust",
     respond { reserved => 200, released => 200, invalidQuantity => 422,
               insufficientStock => 409, capacityExceeded => 409 }⟩
+  get := some ⟨availableStock, "west", "/inventory/{id}"⟩
   repository := .atomicEntity
   seeds := [("sku1", "west", 5, ()), ("sku1", "east", maxStock, ())]
 
@@ -55,7 +62,11 @@ def release := StockChange.member "release"
 
 /-- Replay an ordered command trace, retaining the previous snapshot on rejection. -/
 def main (args : List String) : IO Unit := do
-  if args == ["fixtures"] then
+  if args == ["reads"] then
+    for id in ["sku1", "missing"] do
+      let result := availableStock.eval inventory.seeds ⟨"west", id⟩
+      IO.println (Lean.toJson (result.map (encode availableStock.result))).compress
+  else if args == ["fixtures"] then
     for seed in inventory.seeds do
       let mut row := seed
       for (change, qty) in [(reserve, 2), (release, 2), (reserve, 6), (reserve, 0),

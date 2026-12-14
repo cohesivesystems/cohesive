@@ -1,4 +1,4 @@
-import Cohesive.Model.Entity
+import Cohesive.Portable.IR
 import Cohesive.Model.Json
 import Cohesive.Transitions.Transition
 
@@ -47,6 +47,16 @@ def Binding.seed : (b : Binding s) → b.Seed → String × Record s.shape
   | .external _, pair => pair
   | .declared e _, row => ((e.key row).id, row)
 
+/-- A local HTTP binding supplies the partition. Only the ID comes from the URL. -/
+structure Get (root : Entity s) where
+  query : IR.PointRead root
+  partition : String
+  path : String
+
+abbrev Binding.Get : Binding s → Type
+  | .external _ => Empty
+  | .declared root _ => Portable.Get root
+
 /-- A state property cannot depend on the current command. -/
 structure Application (s c : Schema) (event outcome : Contract := text) where
   entity : Binding s
@@ -58,6 +68,7 @@ structure Application (s c : Schema) (event outcome : Contract := text) where
   repository : Repository
   seeds : List entity.Seed
   input : InputContract c := {}
+  get : Option entity.Get := none
 
 /-- Both schema refinements and the application invariant must hold. -/
 def Application.safe (app : Application s c e o) (x : Record s.shape) : Bool :=

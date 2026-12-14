@@ -302,10 +302,33 @@ def check_inventory(directory):
     status = {"Reserved": 200, "Released": 200, "InvalidQuantity": 422,
               "InsufficientStock": 409, "CapacityExceeded": 409}
     assert {case["outcome"] for case in cases} == set(status)
+    present, absent = map(json.loads, run("lake", "env", "lean", "--run", entry, "reads").stdout.splitlines())
+    assert present == {"sku": "sku1", "available": 5} and absent is None
+    revision = json.loads(original)["sha256"]
+
+    def get(url="/inventory/sku1", expected=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", url, headers={"x-cohesive-revision": revision if expected is None else expected})
+            r = conn.getresponse()
+            assert r.getheader("x-cohesive-revision") == revision
+            if r.status == 200:
+                assert r.getheader("cache-control") == "no-store"
+            return r.status, json.loads(r.read())
+        finally:
+            conn.close()
+
     def adjust(partition, cmd):
         return post(port, "sku1", cmd, model["post"].replace("{partition}", partition))
 
     with serve(directory, RUNTIME, "run", path) as (_, _, port):
+        assert get() == (200, present)
+        assert get("/inventory/missing")[0] == 404
+        assert get("/inventory/sku1?partition=east") == (200, present)
+        assert get("/inventory/east/sku1")[0] == 404
+        assert get(expected="stale")[0] == 412
+        assert post(port, "sku1", {}, "/inventory/{id}")[0] == 405
+        west = present
         for qty in [2**31, -2**31 - 1, 2**63]:
             code, result, _ = adjust("west", {"change": "Release", "quantity": qty})
             assert code == 422 and result["errors"][0]["path"] == "/quantity"
@@ -313,18 +336,49 @@ def check_inventory(directory):
             before, cmd = case.pop("before"), case.pop("command")
             code, actual, _ = adjust(before["partition"], cmd)
             assert code == status[case["outcome"]] and actual == case, (case, actual)
+            if before["partition"] == "west":
+                west = {k: case["after"][k] for k in present}
+            assert get() == (200, west)
             assert 0 <= actual["after"]["available"] < 2**31
             if not actual["applied"]:
                 assert actual["after"] == before and not actual["emissions"]
-        # West finishes at five. Only two concurrent reservations of two can succeed.
+        # The west partition finishes at five. Only two concurrent reservations of two can succeed.
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             results = list(pool.map(lambda _: adjust("west", {"change": "Reserve", "quantity": 2}), range(8)))
         assert sorted(r[1]["after"]["available"] for r in results if r[0] == 200) == [1, 3]
         assert sum(r[0] == 409 for r in results) == 6
+        assert get() == (200, {"sku": "sku1", "available": 1})
+
+    read = model["pointRead"]
+    query = read["query"]
+    bad = directory / "read.cohesive"
+    for patch, error in [
+        ({"partition": ""}, "invalid GET partition"),
+        ({"path": "/{partition}/{id}"}, "unsupported GET path"),
+        ({"path": "/a/../{id}"}, "unsupported GET path"),
+        ({"query": query | {"targetRevision": 99}}, "unresolved root"),
+        ({"query": query | {"target": "another"}}, "unresolved root"),
+        ({"query": query | {"columns": []}}, "requires an identity"),
+        ({"query": query | {"columns": [["sku", "missing"]]}}, "unknown field"),
+        ({"query": query | {"columns": [["a", "sku"], ["a", "available"]]}}, "duplicate field"),
+    ]:
+        write_model(bad, model | {"pointRead": read | patch})
+        run(RUNTIME, "run", bad, error=error)
+
+    # Rebind the same root, rename a projected field and change the route in Lean only.
+    source = entry.read_text()
+    alternate = directory / "East.lean"
+    alternate.write_text(source.replace('"west", "/inventory/{id}"', '"east", "/count/{id}"')
+                         .replace("shape { sku : text, available : integer }",
+                                  "shape { sku : text, units : integer }"))
+    run(CLI, "build", alternate, bad)
+    with serve(directory, RUNTIME, "run", bad) as (_, _, port):
+        revision = json.loads(bad.read_bytes())["sha256"]
+        assert get()[0] == 404
+        assert get("/count/sku1") == (200, {"sku": "sku1", "units": 2**31 - 1})
 
     # An unsafe edit produces a replayed witness and cannot replace the deployed artifact.
     temp = directory / "UnsafeInventory.lean"
-    source = entry.read_text()
     temp.write_text("".join(line for line in source.splitlines(True) if "else .insufficientStock;" not in line))
     failure = run(CLI, "build", temp, path, error="invariant counterexample").stderr
     witness = json.loads(failure.split("invariant counterexample ")[1].splitlines()[0])
@@ -360,7 +414,7 @@ def check_inventory(directory):
             assert code == 500 and name + " overflow" in result["error"]
             code, result, _ = adjust("west", {"change": "Reserve", "quantity": 2})
             assert code == 200 and result["after"]["available"] == 3
-    print("28 inventory decisions, compensation, concurrency and overflow checks passed")
+    print("Projected inventory reads, 28 decisions, compensation, concurrency and overflow checks passed")
 
 
 def check_validation(directory):

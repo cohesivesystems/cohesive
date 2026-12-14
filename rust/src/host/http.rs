@@ -37,6 +37,7 @@ fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> Response {
         [
             ("content-type", "application/json"),
             ("x-cohesive-revision", revision),
+            ("cache-control", "no-store"),
         ],
         serde_json::to_vec(&body).expect("scalar response"),
     )
@@ -83,6 +84,22 @@ async fn request(
             StatusCode::PRECONDITION_FAILED,
             "application revision changed",
         );
+    }
+    if let Some(read) = &plan.read
+        && let Some((_, id)) = key(&read.path, uri.path())
+    {
+        if method == Method::GET {
+            let Some(entry) = live.rows.get(&(read.partition.clone(), id)) else {
+                return error(StatusCode::NOT_FOUND, "unknown entity");
+            };
+            let Ok(row) = entry.lock() else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "repository unavailable");
+            };
+            return reply(StatusCode::OK, read.project(&row), &plan.revision);
+        }
+        if key(&plan.route, uri.path()).is_none() {
+            return error(StatusCode::METHOD_NOT_ALLOWED, "expected GET");
+        }
     }
     let Some(id) = key(&plan.route, uri.path()) else {
         return error(StatusCode::NOT_FOUND, "unknown route");

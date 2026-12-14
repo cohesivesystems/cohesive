@@ -160,6 +160,23 @@ Start `cohesive dev Examples/Inventory.lean` and send the
 The inventory host exposes one POST at `/partitions/{partition}/inventory/{id}/adjust`.
 The `change` field selects the branch on a single locked row.
 
+`GET /inventory/sku1` reads the same row in the fixed `west` partition.
+Expect `{"sku":"sku1","available":5}` initially and three after reserving two.
+A missing valid ID returns 404. Query parameters cannot choose the partition.
+The read is advisory. The reserve guard always checks current stock again.
+This example exposes adjustment across partitions for testing. It has no IAM.
+
+[PointRead](../lean/Cohesive/Portable/IR.lean) associates a result shape with
+typed source paths. The optional `pointRead` section of an entity artifact
+binds that query to a GET path and partition. The [planner](src/plan/reads.rs)
+checks the exact root revision and resolves the selected columns to slots.
+Older strict decoders reject the extra section. Artifacts without a read keep
+their original encoding. The current codec is handwritten pending #714.
+
+For applications with a read, the generated TypeScript module exports
+`read(origin, id, signal?)`. It returns the projected row or `undefined` for
+a missing entity. A stale revision throws. No Wasm initialization is required.
+
 | Condition | HTTP | Result |
 | --- | --- | --- |
 | Missing or malformed input, including a quantity outside signed 32-bit bounds | 422 | Validation issues |
@@ -308,7 +325,7 @@ const committed = await app.invoke(location.origin, "ready", command);
 ```
 
 The static preview only runs locally. To use `invoke` in a browser, route the
-declared POST path to the native host on the same origin and forward the
+declared POST and optional GET paths to the native host on the same origin and forward the
 `x-cohesive-revision` header both ways. The host checks a supplied revision
 under its publication lease before evaluation and returns 412 on mismatch.
 The revision identifies rules. Row versions are separate. The server always reads

@@ -71,6 +71,29 @@ function exact(_key: string, value: unknown): unknown {
   return value;
 }
 
+const valid = (s: string) => typeof s === "string" && /^[a-zA-Z0-9_-]+$/.test(s);
+
+async function pinned(response: Response, revision: string) {
+  if (response.headers.get("x-cohesive-revision") !== revision) {
+    throw new Error("Server revision mismatch. Refresh the application before retrying.");
+  }
+  return JSON.parse(await response.text(), exact);
+}
+
+/** Read a current projection in the server-bound partition without loading Wasm. */
+export function bindRead<Result>(revision: string, path: string) {
+  return async (origin: string, id: string, signal?: AbortSignal): Promise<Result | undefined> => {
+    if (!valid(id)) throw new Error("Invalid entity ID");
+    const response = await fetch(new URL(origin).origin + path.replace("{id}", id), {
+      signal, redirect: "error", cache: "no-store", headers: { "x-cohesive-revision": revision },
+    });
+    const result = await pinned(response, revision);
+    if (response.status === 404 && result.error === "unknown entity") return undefined;
+    if (!response.ok) throw new Error(result.error ?? "Point read failed");
+    return result;
+  };
+}
+
 /** Bind generated application types to one exact model revision. */
 export function bind<State, Command, Outcome extends string,
   Key extends string | PartitionKey = string, References = never, Event = string>(binding: Binding) {
@@ -113,7 +136,6 @@ export function bind<State, Command, Outcome extends string,
 
   /** The server re-evaluates the command against its own row under the pinned revision. */
   async function invoke(origin: string, key: Key, command: Command, signal?: AbortSignal): Promise<Result> {
-    const valid = (s: string) => typeof s === "string" && /^[a-zA-Z0-9_-]+$/.test(s);
     const id = typeof key === "string" ? key : key?.id;
     if (!valid(id)) throw new Error("Invalid entity ID");
     let path = post.replace("{id}", id);
@@ -129,10 +151,7 @@ export function bind<State, Command, Outcome extends string,
       headers: { "content-type": "application/json", "x-cohesive-revision": revision },
       body: JSON.stringify(command, exact),
     });
-    if (response.headers.get("x-cohesive-revision") !== revision) {
-      throw new Error("Server revision mismatch. Refresh the application before retrying.");
-    }
-    const result = JSON.parse(await response.text(), exact);
+    const result = await pinned(response, revision);
     // Domain rejections (including 409 and 422) are ordinary typed decisions.
     if ("errors" in result) throw new ValidationError(result);
     if ("error" in result) throw new Error(result.error);

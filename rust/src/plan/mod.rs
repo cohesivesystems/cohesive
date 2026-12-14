@@ -9,6 +9,7 @@ use std::time::Instant;
 mod entities;
 mod expressions;
 mod model;
+mod reads;
 mod transitions;
 #[cfg(not(target_arch = "wasm32"))]
 mod typescript;
@@ -42,6 +43,8 @@ struct Model {
     guards: Vec<(Expr<String>, String)>,
     body: Body<String>,
     post: String,
+    #[serde(rename = "pointRead")]
+    read: Option<reads::Get>,
     responses: Vec<(String, u16)>,
     seeds: Vec<(String, Object)>,
 }
@@ -71,6 +74,7 @@ pub struct Plan {
     domain: Option<entities::Prepared>,
     pub(crate) seeds: BTreeMap<(String, String), Row>,
     pub(crate) route: String,
+    pub(crate) read: Option<reads::Prepared>,
     outputs: Option<Outputs>,
     responses: BTreeMap<String, Response>,
     invariant: Expr<usize>,
@@ -168,24 +172,11 @@ impl Model {
             .validation
             .map(|v| v.prepare(&self.command, &enums, &refinements))
             .transpose()?;
-        let (prefix, suffix) = self.post.split_once("/{id}").ok_or("POST requires /{id}")?;
-        let (prefix, middle) = if domain.is_some() {
-            prefix
-                .split_once("/{partition}")
-                .ok_or("partitioned POST requires /{partition} before /{id}")?
-        } else {
-            (prefix, "")
-        };
-        if !self.post.starts_with('/')
-            || (!suffix.is_empty() && !suffix.starts_with('/'))
-            || (!middle.is_empty() && !middle.starts_with('/'))
-            || ![prefix, middle, suffix].iter().all(|s| {
-                s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
-            })
-        {
-            return Err(format!("unsupported POST path {}", self.post));
-        }
+        validate_path("POST", &self.post, domain.is_some())?;
+        let read = self
+            .read
+            .map(|g| g.prepare(&self.entity, domain.as_ref(), &state, &enums))
+            .transpose()?;
         if self.version < 7 && (self.version == 6) != self.outputs.is_some() {
             return Err("typed outputs require v6+ and are mandatory for v6".into());
         }
@@ -254,6 +245,7 @@ impl Model {
             command: self.command,
             seeds,
             route: self.post,
+            read,
             outputs: self.outputs,
             responses,
             invariant,
@@ -261,6 +253,31 @@ impl Model {
             body,
         })
     }
+}
+
+fn validate_path(method: &str, path: &str, partitioned: bool) -> Check<()> {
+    let (prefix, suffix) = path
+        .split_once("/{id}")
+        .ok_or_else(|| format!("{method} requires /{{id}}"))?;
+    let (prefix, middle) = if partitioned {
+        prefix
+            .split_once("/{partition}")
+            .ok_or("partitioned POST requires /{partition} before /{id}")?
+    } else {
+        (prefix, "")
+    };
+    if !path.starts_with('/')
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+        || (!suffix.is_empty() && !suffix.starts_with('/'))
+        || (!middle.is_empty() && !middle.starts_with('/'))
+        || ![prefix, middle, suffix].iter().all(|s| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+        })
+    {
+        return Err(format!("unsupported {method} path {}", path));
+    }
+    Ok(())
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {

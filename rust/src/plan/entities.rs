@@ -61,6 +61,12 @@ impl Domain {
             .flat_map(|entity| entity.fields.0.iter().map(|(_, k)| k))
     }
 
+    pub(super) fn contains(&self, id: &str, revision: u64) -> bool {
+        self.entities
+            .iter()
+            .any(|e| e.id == id && e.revision == revision)
+    }
+
     pub(super) fn prepare(self, root: &str, enums: &Catalog) -> Check<(Shape, Prepared)> {
         let mut catalog = BTreeMap::new();
         let mut previous = "";

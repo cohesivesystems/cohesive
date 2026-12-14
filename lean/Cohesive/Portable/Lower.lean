@@ -207,6 +207,21 @@ private def domain (root : Entity s) (refs : List (Reference root)) : Lower Json
   return Json.mkObj [("entities", toJson (entities.toList.map Prod.snd)),
     ("references", toJson (links.toList.map Prod.snd))]
 
+private def columns : {t : Shape} → Projection (Path s) t → Lower (List (String × String))
+  | .nil, .nil => pure []
+  | .field name _ _, .cons p ps => do return (name, ← field p) :: (← columns ps)
+
+private def addRead (model : Json) : (b : Binding s) → Option b.Get → Lower Json
+  | _, none => pure model
+  | .external _, some impossible => nomatch impossible
+  | .declared root _, some get => do
+    let q := get.query
+    let query := Json.mkObj [("id", .str q.id), ("revision", toJson q.revision),
+      ("target", .str root.id), ("targetRevision", toJson root.revision),
+      ("columns", toJson (← columns q.project))]
+    return model.setObjVal! "pointRead" (Json.mkObj [
+      ("query", query), ("partition", .str get.partition), ("path", .str get.path)])
+
 private def application (app : Application s c e o) : Lower Json := do
   if (Arithmetic.expression app.invariant).isSome then throw "invariant: arithmetic requires a transition"
   if app.entity.partitioned || !s.fields.isEmpty then checkWrites s c app.entity app.action.body
@@ -228,6 +243,7 @@ private def application (app : Application s c e o) : Lower Json := do
     ("body", ← lowerBody app.action.body), ("post", .str app.post.path),
     ("seeds", toJson ((app.seeds.map app.entity.seed).map fun (id, x) => (id, encode s.shape x)))])
 
+  let model ← addRead model app.entity app.get
   unless needsValidation app do return model
   let model := model.setObjVal! "validation" (Json.mkObj [
     ("defaults", toJson (← app.input.defaults.mapM lowerDefault)),
