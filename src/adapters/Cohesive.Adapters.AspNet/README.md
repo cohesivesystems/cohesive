@@ -522,7 +522,8 @@ explicit `bind`/`project` overloads. No additional encoding or compilation is in
 
 Use a subject group when several commands select the same route parameter and share a terminal outcome
 contract. Name the service once. Each POST starts its own bounded transaction. The GET uses a point
-read outside the command transactions.
+read outside the command transactions. Each `Post` or `Get` returns a new builder. Keep the returned
+value or chain the calls. Two branches can reuse a common prefix without sharing later additions.
 
 ```csharp
 var orders = Service.Define(new("shop/orders"), new("1"), provenance)
@@ -538,8 +539,9 @@ Bindings.BindAtomic(new("shop", "local"), access, orders);
 The service document carries the exact Process and entity point-read references. The view projection is
 host code. Service-wide requirements apply to all operations. The command grant applies only to POST.
 The GET checks its own grant and the configured tenant and partition before loading a row, then authorizes
-the resource before calling the projection. A missing row returns 404. A denied read returns 403 under the
-fixed-identity host. The host retains control of authentication challenges.
+the resource before calling the projection. Under the fixed-identity host, a denied grant or scope returns
+403 before the lookup. A missing row and an inaccessible row both return an empty 404. The host retains
+control of authentication challenges.
 
 For a single PostgreSQL placement, register the mappings in a `StorageModel` constructor.
 

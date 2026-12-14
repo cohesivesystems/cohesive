@@ -91,14 +91,14 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
         foreach (var contract in required.Distinct().Where(contract => !repositoryOwners.ContainsKey(contract)))
             Error("repositoryMissing", $"No storage model supplies observation '{contract}'. Candidates: {Names(Enumerable.Range(0, sources.Length))}.");
 
+        var placements = repositoryOwners.Where(pair => pair.Value.Count == 1)
+            .ToDictionary(pair => pair.Key, pair => pair.Value[0]);
         foreach (var item in atomic ?? [])
         {
-            var owners = item.AtomicRepositories.Where(repositoryOwners.ContainsKey)
-                .SelectMany(contract => repositoryOwners[contract]).Distinct().ToArray();
-            if (owners.Length > 1)
-                Error("atomicPlacement", $"Command '{item.Endpoint.Id}' spans stores: {Names(owners)}. One transaction requires one owner.");
-            else if (item.AtomicRepositories.IsEmpty)
-                Error("atomicPlacement", $"Command '{item.Endpoint.Id}' has no repository from which to select its transaction owner.");
+            // Missing and ambiguous repositories already have precise diagnostics above.
+            if (!item.AtomicRepositories.All(placements.ContainsKey)) continue;
+            try { SelectAtomicOwner(item.Service?.Operation.Id ?? item.Endpoint.Id.Value, item.AtomicRepositories, placements); }
+            catch (ServiceBindingValidationException error) { diagnostics.AddRange(error.Validation.Diagnostics); }
         }
 
         // Resource identity, not binding object identity, owns the history policy.
@@ -179,7 +179,7 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
             [.. explainedQueries.OrderBy(query => query.Query.DefinitionId.Value, StringComparer.Ordinal)],
             [.. repositoryOwners.OrderBy(pair => pair.Key.ToString(), StringComparer.Ordinal)
                 .Select(pair => new ServiceRepositoryPlacement(pair.Key, sources[pair.Value[0]].Name))]);
-        foreach (var (contract, owners) in repositoryOwners) repositories.Add(contract, owners[0]);
+        foreach (var entry in placements) repositories.Add(entry.Key, entry.Value);
         foreach (var entry in queryOwners) queries.Add(entry.Key, entry.Value);
         prepared = preparations;
         explanation = completedExplanation;
@@ -204,6 +204,21 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
     static ServiceBindingValidationException Failure(string code, string message) =>
         new(new([new(code, DiagnosticSeverity.Error, message, "/services/storage")]));
 
+    int SelectAtomicOwner(string operation, ImmutableArray<ValueContract> required,
+        IReadOnlyDictionary<ValueContract, int> placements)
+    {
+        if (required.IsEmpty)
+            throw Failure("services.storage.atomicPlacement",
+                $"Command '{operation}' has no repository from which to select its transaction owner.");
+        var owners = required.Select(contract => placements.TryGetValue(contract, out var index) ? index
+            : throw Failure("services.storage.repositoryMissing", $"No admitted storage supplies observation '{contract}'."))
+            .Distinct().ToArray();
+        if (owners.Length != 1)
+            throw Failure("services.storage.atomicPlacement",
+                $"Command '{operation}' spans stores: {string.Join(", ", owners.Select(index => sources[index].Name))}. One transaction requires one owner.");
+        return owners[0];
+    }
+
     sealed class Persistence(ServiceStorageComposition owner, IServicePersistence[] sources) : IAtomicServicePersistence
     {
         public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
@@ -212,16 +227,8 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
             // Direct callers can supply a different model after offline admission. Verify the entire
             // dependency set before allowing one native provider to own its transaction.
             var required = new ServiceDependencies().Process(model).RepositoryRequirements(model.Definition.Definition);
-            int? selected = null;
-            foreach (var contract in required)
-            {
-                if (!owner.repositories.TryGetValue(contract, out var index))
-                    throw Failure("services.storage.repositoryMissing", $"No admitted storage supplies observation '{contract}'.");
-                if (selected.HasValue && selected != index)
-                    throw Failure("services.storage.atomicPlacement", $"Command '{operation.Id}' spans stores.");
-                selected = index;
-            }
-            if (selected is not int target || sources[target] is not IAtomicServicePersistence atomic)
+            var target = owner.SelectAtomicOwner(operation.Id, required, owner.repositories);
+            if (sources[target] is not IAtomicServicePersistence atomic)
                 throw Failure("services.binding.atomicityUnsupported", $"Command '{operation.Id}' requires one transactional provider.");
             return atomic.BindAtomic(model, scope, operation, authorization);
         }

@@ -160,8 +160,11 @@ public sealed class ServiceImplementationPlan
     public void ImplementRead(ApiDefinition definition, ServiceSubjectRead read)
     {
         ArgumentNullException.ThrowIfNull(read);
-        ImplementCore(definition, read.Endpoint, read.Operation.Query, read.Observation, new(read.Declaration, read.Operation));
-        RequireRepositories([read.Observation]);
+        Contribute(definition, () =>
+        {
+            RequireRepositories([read.Observation]);
+            ImplementCore(definition, read.Endpoint, read.Operation.Query, read.Observation, new(read.Declaration, read.Operation));
+        });
     }
 
     void ImplementServiceOperation(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionDocument service, string operationId,

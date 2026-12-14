@@ -10,14 +10,15 @@ using Cohesive.Transitions.Authoring;
 namespace Cohesive.Api.Execution.Services;
 
 /// <summary>Authors an atomic command family and separately authorized entity reads on a fresh service.</summary>
+/// <remarks>Post and Get return new builders. A shared prefix can be extended and built independently.</remarks>
 public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
 {
-    ServiceBuilder service;
+    readonly ServiceBuilder service;
     readonly ApiAuthorizationRequirement write;
     readonly TimeSpan timeout;
-    readonly Dictionary<T, ApiResultKind> rules;
-    readonly List<Func<ExecutionDefinitionDocument, ServiceSubjectApi<T>>> commands = [];
-    readonly List<Func<ExecutionDefinitionDocument, ServiceSubjectRead>> reads = [];
+    readonly ImmutableDictionary<T, ApiResultKind> rules;
+    readonly ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectApi<T>>> commands = [];
+    readonly ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectRead>> reads = [];
 
     internal ServiceSubjectBuilder(ServiceBuilder service, ApiAuthorizationRequirement write,
         TimeSpan timeout, Action<SubjectOutcomes<T>> respond)
@@ -28,7 +29,19 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         ArgumentNullException.ThrowIfNull(respond);
         var outcomes = new SubjectOutcomes<T>();
         respond(outcomes);
-        rules = new(outcomes.Rules);
+        rules = outcomes.Rules.ToImmutableDictionary();
+    }
+
+    ServiceSubjectBuilder(ServiceSubjectBuilder<T> previous, ServiceBuilder service,
+        ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectApi<T>>> commands,
+        ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectRead>> reads)
+    {
+        this.service = service;
+        write = previous.write;
+        timeout = previous.timeout;
+        rules = previous.rules;
+        this.commands = commands;
+        this.reads = reads;
     }
 
     /// <summary>Use a required route subject as the input to one independent command transaction.</summary>
@@ -36,10 +49,10 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
     {
         ArgumentNullException.ThrowIfNull(process);
         var http = new HttpBinding("POST", route, [new(subject, HttpParameterSource.Route, typeof(string))], body: null);
-        service = service.Operation(id).Require(write).Run(process.Definition).ExecuteEphemerally(timeout);
-        commands.Add(document => new(document, id, process,
-            ServiceApiProjection.ProjectSubjectResponses(document, id, process.Definition, http, rules)));
-        return this;
+        var next = service.Operation(id).Require(write).Run(process.Definition).ExecuteEphemerally(timeout);
+        var outcomes = rules;
+        return new(this, next, commands.Add(document => new(document, id, process,
+            ServiceApiProjection.ProjectSubjectResponses(document, id, process.Definition, http, outcomes))), reads);
     }
 
     /// <summary>Read by route subject. The projection only receives a resource after authorization.</summary>
@@ -52,18 +65,17 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         var query = entity.PointRead();
         var http = new HttpBinding("GET", route, [new(subject, HttpParameterSource.Route, typeof(string))], body: null);
         var materializer = ObservationMaterializer.For<TEntity>(entity.Definition.StateShape).Compile();
-        service = service.ReadSubject(id, query.Reference, read);
-        reads.Add(document => new(document, id, http, ValueContract.FromShape(entity.Definition.Shape), typeof(TView),
-            snapshot => project(materializer.Materialize(snapshot.Entity.Observation))));
-        return this;
+        var next = service.ReadSubject(id, query.Reference, read);
+        return new(this, next, commands, reads.Add(document => new(document, id, http, ValueContract.FromShape(entity.Definition.Shape), typeof(TView),
+            snapshot => project(materializer.Materialize(snapshot.Entity.Observation)))));
     }
 
     /// <summary>Freeze all routes against one immutable service revision.</summary>
     public ServiceSubjectGroup<T> Build()
     {
-        if (commands.Count == 0) throw new ArgumentException("Declare at least one subject command.");
+        if (commands.IsEmpty) throw new ArgumentException("Declare at least one subject command.");
         var declaration = service.Build();
-        if (declaration.GetDefinition<ServiceDefinition>().Operations.Length != commands.Count + reads.Count)
+        if (declaration.GetDefinition<ServiceDefinition>().Operations.Length != commands.Length + reads.Length)
             throw new ArgumentException("Start the subject group before adding individual service operations.");
         return new(declaration, [.. commands.Select(create => create(declaration))], [.. reads.Select(create => create(declaration))]);
     }
@@ -139,6 +151,7 @@ sealed class SubjectReadBinding(ServiceSubjectRead read, IEntityRepository repos
 public sealed partial class ServiceRuntime
 {
     /// <summary>Authorize the operation, load only the admitted partition, then authorize the row before projection.</summary>
+    /// <remarks>Grant and scope denials return Forbidden. Missing and inaccessible resources both return NotFound.</remarks>
     public async Task<(ApiResultKind Kind, object? Value)> ReadSubjectAsync(OperationContext context, string operationId, string subject)
     {
         ArgumentNullException.ThrowIfNull(context);
@@ -153,8 +166,9 @@ public sealed partial class ServiceRuntime
         var snapshot = await binding.Repository.TryGet(context, subject, options).ConfigureAwait(false);
         if (snapshot is null) return (ApiResultKind.NotFound, null);
         ValidateTransitionSnapshot(binding.Repository, snapshot, subject, options.PartitionKey);
+        // An admitted caller must not learn whether an inaccessible subject exists.
         if (!await authorization.AuthorizeResourceAsync(context, linked.Operation, snapshot).ConfigureAwait(false))
-            return (ApiResultKind.Forbidden, null);
+            return (ApiResultKind.NotFound, null);
         return (ApiResultKind.Success, binding.Read.Project(snapshot) ?? throw new InvalidOperationException("The read projection returned null."));
     }
 }

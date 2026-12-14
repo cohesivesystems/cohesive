@@ -12,6 +12,7 @@ using Cohesive.Api.Services;
 using Cohesive.Execution;
 using Cohesive.Identity;
 using Cohesive.Processes.Authoring;
+using Cohesive.Processes.IR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Authorization.Policy;
 using Microsoft.AspNetCore.Builder;
@@ -99,6 +100,61 @@ public sealed class ServiceSubjectRegistrationTests
     }
 
     [Fact]
+    public void SharedPrefixKeepsCommandAndReadBranchesIndependent()
+    {
+        var prefix = Group();
+        var read = prefix.Get("status", "/orders/{id}", AtomicOrder.Orders, new("read"), o => o.Reserved);
+        var write = prefix.Post("retry", "/orders/{id}/retry", new AdmitOrder());
+        var withRead = read.Build();
+        Assert.Equal(2, withRead.Commands.Length);
+        Assert.Equal("status", Assert.Single(withRead.Reads).Operation.Id);
+        var withWrite = write.Build();
+        Assert.Equal(new[] { "confirm", "create", "retry" }, withWrite.Commands.Select(c => c.OperationId));
+        Assert.Empty(withWrite.Reads);
+        Assert.Equal(Group().Build().Declaration.Reference, prefix.Build().Declaration.Reference);
+    }
+
+    [Fact]
+    public void StandaloneReadRollsBackForeignContributionAndCanBeRegisteredFirst()
+    {
+        var group = Group().Get("status", "/orders/{id}", AtomicOrder.Orders, new("read"), o => o.Reserved).Build();
+        var read = Assert.Single(group.Reads);
+        var plan = new ServiceImplementationPlan();
+        var foreign = new ApiDefinition(new[] { group.Commands[0].Responses.Endpoint });
+        Assert.Throws<ServiceBindingValidationException>(() => plan.ImplementRead(foreign, read));
+        plan.ImplementRead(new ApiDefinition(new[] { read.Endpoint }), read);
+        Assert.Same(read.Endpoint.Operation, Assert.Single(plan.Definition.Endpoints).Operation);
+        Assert.Equal(read.Observation, Assert.Single(plan.RepositoryRequirements));
+    }
+
+    sealed class NoStore : ProcessModel<string, Admission>
+    {
+        protected override ProcessAuthoringMetadata Metadata =>
+            new ProcessAuthoringMetadata(new("shop/no-store"), new("1"), new("return"),
+                ProcessRecoveryPolicy.ContinueAttempt, AtomicOrder.Source).RequireAtomicity();
+        protected override Process<string, Admission> CreateDefinition() =>
+            ProcessAuthoring.Create<string, Admission>(Metadata, p => p.Return(new("return"), p.Constant(Admission.Accepted)));
+        protected override ProcessTask<Admission> Execute(ProcessContext process, string input) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task RepositoryFreeCommandHasTheSamePlacementDiagnosticAtAdmissionAndBinding()
+    {
+        var command = Command("empty", new NoStore(), "write");
+        var storage = new ServiceStorageComposition(Array.Empty<IServiceStorageComposition>());
+        var api = new OrderApi(command);
+        var offline = Assert.Throws<ServiceBindingValidationException>(() => storage.Validate([api.Plan]));
+        Assert.Equal("services.storage.atomicPlacement", Assert.Single(offline.Validation.Diagnostics).Code);
+
+        // Direct binding can introduce a command that was absent from the validated plans.
+        storage.Validate([]);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var persistence = await storage.BindAsync(services);
+        var runtime = Assert.Throws<ServiceBindingValidationException>(() => command.BindAtomic(persistence, Scope, Access));
+        Assert.Equal(Assert.Single(offline.Validation.Diagnostics), Assert.Single(runtime.Validation.Diagnostics));
+    }
+
+    [Fact]
     public void AtomicDependenciesCannotSpanStoresEvenWhenBothRepositoriesExist()
     {
         var orders = PostgresPersistenceBindings.Define(new("shop"), b => b.Entity(AtomicOrder.Orders,
@@ -149,19 +205,21 @@ public sealed class ServiceSubjectRegistrationTests
                 var deny = new DenyRead(logical, physical);
                 var runtime = group.BindAtomic(storage.Mappings.Bind(db, "shop").ForServices(), Scope, deny);
                 var result = await runtime.ReadSubjectAsync(OperationContext.Create(), "status", "ready");
-                Assert.Equal(ApiResultKind.Forbidden, result.Kind);
+                Assert.Equal(checks == 1 ? ApiResultKind.NotFound : ApiResultKind.Forbidden, result.Kind);
                 Assert.Null(result.Value);
                 Assert.Equal(checks, deny.ResourceChecks);
                 Assert.Equal(0, projections);
             }
-            foreach (var grant in new[] { "write", "read" })
+            var denied = new DenyRead("local", "local");
+            foreach (var (grant, access) in new (string Grant, IServiceInvocationAuthorization Access)[]
+                     { ("write", Access), ("read", denied), ("read", Access) })
             {
                 var builder = WebApplication.CreateSlimBuilder();
                 builder.Services.AddRequestOperationContext();
                 builder.Services.AddFixedRequestIdentity(Identity(grant));
                 builder.Services.AddKeyedSingleton("shop", db);
                 builder.Services.AddCohesiveServices(ModelActivator.Create<ShopApplication>(services => services
-                    .AddSingleton(new ShopApi(group)).AddSingleton(storage)));
+                    .AddSingleton(new ShopApi(group, access)).AddSingleton(storage)));
                 await using var app = builder.Build();
                 app.UseRequestOperationContext();
                 app.UseAuthorization();
@@ -169,6 +227,18 @@ public sealed class ServiceSubjectRegistrationTests
                 app.Urls.Add("http://127.0.0.1:0");
                 await app.StartAsync();
                 using var http = new HttpClient { BaseAddress = new(app.Urls.Single()) };
+                if (access == denied)
+                {
+                    foreach (var subject in new[] { "ready", "missing" })
+                    {
+                        using var hidden = await http.GetAsync("/orders/" + subject);
+                        Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+                        Assert.Empty(await hidden.Content.ReadAsByteArrayAsync());
+                    }
+                    Assert.Equal(1, denied.ResourceChecks);
+                    Assert.Equal(0, projections);
+                    continue;
+                }
                 using var command = await http.PostAsync("/orders/ready/confirm", null);
                 Assert.Equal(grant == "write" ? HttpStatusCode.Accepted : HttpStatusCode.Forbidden, command.StatusCode);
                 using var status = await http.GetAsync("/orders/ready");
