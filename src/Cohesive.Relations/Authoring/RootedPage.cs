@@ -148,7 +148,7 @@ public sealed partial class RootedRelation<TResult>
             var id = RelationQueryEvaluationBuilder.RequireRootIdentity(key, identity);
             if (!identities.Add(id))
                 throw new ArgumentException("Duplicate root identity.", nameof(roots));
-            rootRows.Add(new(id, row.Value, [id]));
+            rootRows.Add(new(id, row.Value, new(id)));
         }
 
         var inputs = new Dictionary<ValueBindingId, List<PageRow>> { [contract.Sources[0].Binding] = rootRows };
@@ -185,11 +185,11 @@ public sealed partial class RootedRelation<TResult>
             }
         }
 
-        (RelationQueryTraversalInputContract Edge, RootedPageSources.Lookup Lookup, Dictionary<string, HashSet<string>> Requests)
+        (RelationQueryTraversalInputContract Edge, RootedPageSources.Lookup Lookup, Dictionary<string, PageOwners> Requests)
             Prepare(RelationQueryTraversalInputContract edge)
         {
             // Retain the owners of each request even when the provider returns no matching row.
-            var requests = new Dictionary<string, HashSet<string>>();
+            var requests = new Dictionary<string, PageOwners>();
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
             foreach (var parent in inputs[edge.From])
             {
@@ -197,22 +197,32 @@ public sealed partial class RootedRelation<TResult>
                 var key = inverse ? parent.Id : Reference(parent.Value, edge);
                 if (key is null)
                     continue;
-                if (!requests.TryGetValue(key, out var rootsForKey))
-                    requests.Add(key, rootsForKey = []);
-                foreach (var root in parent.Roots)
-                {
-                    if (!rootsForKey.Add(root))
-                        continue;
-                    dependencies.Add(new(root, edge.Input.Id, key));
-                    if (dependencies.Count > limits.Dependencies)
-                        throw new InvalidOperationException("Page dependency limit exceeded.");
-                }
+                Request(key, parent.Roots.First);
+                if (parent.Roots.Others is { } others)
+                    foreach (var root in others)
+                        Request(key, root);
+            }
+
+            void Request(string key, string root)
+            {
+                // The dependency set already deduplicates repeated visits, including
+                // those to a missing target. Most requests have just one owner.
+                if (!dependencies.Add(new(root, edge.Input.Id, key)))
+                    return;
+                if (dependencies.Count > limits.Dependencies)
+                    throw new InvalidOperationException("Page dependency limit exceeded.");
+                if (!requests.TryGetValue(key, out var owners))
+                    requests.Add(key, new(root));
+                else if (owners.Others is { } others)
+                    others.Add(root);
+                else
+                    requests[key] = new(owners.First, [root]);
             }
 
             return (edge, new(types[edge.ResultShape], requests.Keys.Order(StringComparer.Ordinal).ToArray()), requests);
         }
 
-        void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, HashSet<string>> requests)
+        void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, PageOwners> requests)
         {
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
             var children = new List<PageRow>();
@@ -227,7 +237,8 @@ public sealed partial class RootedRelation<TResult>
             inputs.Add(edge.Result, children);
         }
 
-        var evaluator = sources.Build(Definition);
+        // Validate source coverage and placement even when projection bypasses the interpreter.
+        var prepared = sources.PrepareEvaluation(Definition);
         // Reuse the admitted page on fallback. Neither provider reads nor dependencies are replayed.
         if (!NeedsEvaluationTelemetry && independent.Value?.TryProject(inputs, limits.ExecutionRows, cancellationToken) is { } projected)
         {
@@ -242,6 +253,7 @@ public sealed partial class RootedRelation<TResult>
 
         // Only canonical evaluation needs portable, sorted evidence. Reuse validated
         // observations so fallback never re-enumerates roots or reads CLR members again.
+        var evaluator = prepared.Bind();
         var supplied = rootRows.Select(r => new RelationQuerySuppliedRoot(r.Id, rootShape.QualifiedId, r.Value.Fields!));
         var evaluation = new RelationQueryEvaluationBuilder(Definition, new(Guid.NewGuid().ToString("N")))
             .Supply(supplied).Build();
@@ -252,7 +264,13 @@ public sealed partial class RootedRelation<TResult>
         return new(Materialize(outcome, cancellationToken), dependencies, identities);
     }
 
-    sealed record PageRow(string Id, ObservationValue Value, HashSet<string> Roots);
+    readonly record struct PageOwners(string First, List<string>? Others = null)
+    {
+        public string Single() => Others is null ? First
+            : throw new InvalidOperationException("A direct child must belong to exactly one root.");
+    }
+
+    sealed record PageRow(string Id, ObservationValue Value, PageOwners Roots);
 
     static string? Reference(ObservationValue value, RelationQueryTraversalInputContract edge)
     {

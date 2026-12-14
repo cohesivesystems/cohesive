@@ -101,6 +101,28 @@ public sealed class IndependentCollectionPageTests
     }
 
     [Fact]
+    public async Task SiblingReferenceFallsBackWithoutReacquiringThePage()
+    {
+        var reads = 0;
+        Task<T[]> Read<T>(T row)
+        {
+            reads++;
+            return Task.FromResult<T[]>([row]);
+        }
+
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Read(new Visit("v", "a", 1, "p")))
+            .Bind<Place>((_, _) => Read(new Place("p", "Dock")))
+            .Bind<Note>((_, _) => Read(new Note("n", "a", "Note")));
+        var page = await Plan(crossBranch: true).ReadPageAsync<Root>([new("a")], sources, new(1, 1, 3));
+        var document = Assert.Single(page.Rows);
+        Assert.Equal("v", Assert.Single(document.Notes).Name);
+        Assert.Equal("Dock", Assert.Single(document.Visits).Name);
+        Assert.Equal(3, reads);
+        Assert.Equal(3, page.Dependencies.Count);
+    }
+
+    [Fact]
     public async Task ConflictingChildKeysFailAndSharedLookupsCountPerOccurrence()
     {
         Root[] roots = [new("a")];

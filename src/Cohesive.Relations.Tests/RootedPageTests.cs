@@ -71,6 +71,28 @@ public sealed class RootedPageTests
     }
 
     [Fact]
+    public async Task RepeatedVisitsAndSharedMissingTargetsCountOncePerRoot()
+    {
+        var routes = Routes();
+        Load[] roots = [new("a"), new("b"), new("c")];
+        var sources = new RootedPageSources()
+            .Bind<Stop>((_, _) => Task.FromResult<Stop[]>([
+                new("1", "a", "missing"), new("2", "a", "missing"), new("3", "b", "missing"),
+                new("4", "c", "missing"), new("5", "b", "missing")]))
+            .Bind<Facility>((keys, _) =>
+            {
+                Assert.Equal(["missing"], keys);
+                return Task.FromResult<Facility[]>([]);
+            });
+        var page = await routes.ReadPageAsync(roots, sources, new(3, 5, 6));
+        Assert.Equal(6, page.Dependencies.Count);
+        Assert.Equal(["a", "b", "c"], page.Dependencies.Where(d => d.Key == "missing").Select(d => d.Root).Order());
+        Assert.Equal([2, 2, 1], page.Rows.Select(row => row.Stops.Count));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            routes.ReadPageAsync(roots, sources, new(3, 5, 5)));
+    }
+
+    [Fact]
     public async Task PageLimitsFailClosedAndEmptyBranchesSkipReaders()
     {
         var routes = Routes();

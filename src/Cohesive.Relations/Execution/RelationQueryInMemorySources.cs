@@ -380,7 +380,9 @@ public sealed class RelationQueryInMemorySources
                     new RelationQueryCapabilityEvidence(input.Id, RelationQueryCapabilityEvidenceState.Available))]);
     }
 
-    internal BoundEvaluator Build(RelationQueryCompilationRequest request)
+    internal BoundEvaluator Build(RelationQueryCompilationRequest request) => PrepareEvaluation(request).Bind();
+
+    internal PreparedEvaluation PrepareEvaluation(RelationQueryCompilationRequest request)
     {
         if (sources.Count != plan.InputContract.Sources.Length + plan.InputContract.Traversals.Length - 1)
             throw new InvalidOperationException("Bind each acquired source before creating the evaluator.");
@@ -394,6 +396,18 @@ public sealed class RelationQueryInMemorySources
         var prepared = explicitPlacement
             ? Prepare(request)
             : DefaultPlacements.GetValue(request, static _ => new()).Get(request, this);
+        return new(this, request, field, prepared);
+    }
+
+    internal readonly struct PreparedEvaluation(RelationQueryInMemorySources sources,
+        RelationQueryCompilationRequest request, string field, RelationQueryEvaluator.InMemoryPlan plan)
+    {
+        internal BoundEvaluator Bind() => sources.BindEvaluator(request, field, plan);
+    }
+
+    BoundEvaluator BindEvaluator(RelationQueryCompilationRequest request, string field,
+        RelationQueryEvaluator.InMemoryPlan prepared)
+    {
         var placed = prepared.Placement;
         var readers = placed.Bindings.Where(binding => sources.ContainsKey(binding.Input))
             .Select(binding =>
