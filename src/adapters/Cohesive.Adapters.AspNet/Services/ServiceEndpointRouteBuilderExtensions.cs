@@ -402,7 +402,7 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         return new HttpBinding("POST", route, [new(subjectParameter, HttpParameterSource.Route, typeof(string))], body: null);
     }
 
-    static void ValidateSubjectRoute(string route, string subjectParameter)
+    internal static void ValidateSubjectRoute(string route, string subjectParameter)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(subjectParameter);
         var parameter = Microsoft.AspNetCore.Routing.Patterns.RoutePatternFactory.Parse(route).GetParameter(subjectParameter);

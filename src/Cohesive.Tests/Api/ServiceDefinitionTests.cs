@@ -37,6 +37,33 @@ public sealed class ServiceDefinitionTests
         Assert.Equal(new[] { transition.Transition, query.Query, process.Process }, actual.GetDefinitionDependencies());
     }
 
+    [Fact]
+    public void EntityReadWireKindPreservesCanonicalOrderDependenciesAndIdentity()
+    {
+        var status = new ServiceEntityReadOperation("status", Reference("notes/by-id"), [new("read"), new("browse")]);
+        var preview = new ServiceEntityReadOperation("preview", status.Query, [new("preview")]);
+        static ExecutionDefinitionDocument Document(params ServiceOperation[] operations) =>
+            ServiceDefinitionDocuments.Create(new("notes"), new("v1"), new([.. operations]),
+                new(new("tests"), new("tests/services"), DocumentOrigin.Generated));
+
+        var document = Document(status, preview);
+        var wire = ExecutionDefinitionJsonSerializer.Serialize(document);
+        Assert.Contains("\"entityRead\"", wire);
+        Assert.True(ExecutionDefinitionJsonSerializer.TryDeserialize(wire, out var restored).IsValid);
+        Assert.True(ServiceDefinitionDocuments.ValidateAndProject(restored!, out var definition).IsValid);
+        Assert.Equal(new ServiceOperation[] { preview, status }, definition!.Operations);
+        Assert.Equal(status.Query, Assert.Single(definition.GetDefinitionDependencies()));
+        Assert.Equal(document.Metadata.Fingerprint, restored!.Metadata.Fingerprint);
+
+        var reordered = Document(preview, new ServiceEntityReadOperation("status", status.Query, [new("browse"), new("read")]));
+        Assert.Equal(document.Metadata.Fingerprint, reordered.Metadata.Fingerprint);
+        Assert.Equal(wire, ExecutionDefinitionJsonSerializer.Serialize(reordered));
+        var differentRead = new ServiceEntityReadOperation("status", Reference("notes/other"), status.AuthorizationRequirements);
+        var differentGrant = new ServiceEntityReadOperation("status", status.Query, [new("admin")]);
+        Assert.NotEqual(document.Metadata.Fingerprint, Document(preview, differentRead).Metadata.Fingerprint);
+        Assert.NotEqual(document.Metadata.Fingerprint, Document(preview, differentGrant).Metadata.Fingerprint);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
