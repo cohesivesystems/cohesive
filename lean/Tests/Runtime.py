@@ -308,6 +308,8 @@ def check_entities(directory):
 
 
 def check_application(directory):
+    run("lake", "build", "Examples.Store")
+    run("lake", "env", "lean", "Tests/References.lean")
     entry = EXAMPLES / "Store.lean"
     artifact = directory / "store.cohesive"
     run(CLI, "build", "--browser", entry, artifact)
@@ -391,11 +393,31 @@ def check_application(directory):
 
     temp = directory / "Store.lean"
     source = inline_shared(entry)
-    temp.write_text(source.replace('stockSummary.target', '⟨stockSummary.id, 9⟩'))
+    # Change each definition once. Every use must be pinned by lowering,
+    # including nested steps and both protocol projections.
+    updated = source
+    for name in ("store/fulfill", "orders/summary", "inventory/reserve"):
+        updated = updated.replace(f'id := "{name}"\n  revision := 1', f'id := "{name}"\n  revision := 9')
+    temp.write_text(updated)
+    run(CLI, "build", temp, artifact)
+    linked = json.loads(artifact.read_bytes())["model"]
+    workflow, body = linked["workflows"][1]
+    query, _, present, _ = body["exists"]
+    command = present["invoke"][0]
+    assert workflow == {"id": "store/fulfill", "revision": 9}
+    assert query == {"id": "orders/summary", "revision": 9}
+    assert command == {"id": "inventory/reserve", "revision": 9}
+    http_targets = {e["http"][0]: e["http"][2] for e in linked["endpoints"] if "http" in e}
+    stdio = dict(e["jsonLines"] for e in linked["endpoints"] if "jsonLines" in e)
+    assert http_targets["fulfill"] == stdio["fulfill"] == workflow
+    assert http_targets["order"] == stdio["order"] == query
+    assert http_targets["reserve"] == command
+
+    temp.write_text(source.replace('transitions := [submit]', 'transitions := [{ submit with revision := 9 }]'))
     run(CLI, "verify", temp, error="stale target")
     temp.write_text(source.replace('"/check"', '"/orders/one/submit"'))
     run(CLI, "verify", temp, error="ambiguous route")
-    temp.write_text(source.replace('.call reserve "sku" (2, ())', '.call reserve "sku" (0, ())'))
+    temp.write_text(source.replace('.call reserve (path% sku) (2, ())', '.call reserve (path% sku) (0, ())'))
     run(CLI, "verify", temp, error="invalid workflow command")
     temp.write_text(source)
     with serve(directory, CLI, "dev", temp) as (proc, log, port):

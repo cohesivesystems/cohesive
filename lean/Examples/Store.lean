@@ -87,17 +87,37 @@ def stock : EntityModule where
   transitions := [reserve, release]
   queries := [stockSummary]
 
-def check : Target := ⟨"store/check", 1⟩
-def fulfill : Target := ⟨"store/fulfill", 1⟩
+def CheckRequest := shape { sku : text }
+def CheckResult := enum "store/check-result" 1 { present => "Present", unknown => "Unknown" }
+
+def check : Workflow CheckRequest CheckResult where
+  id := "store/check"
+  revision := 1
+  body := .existsRow stockSummary (path% sku)
+    (.done (CheckResult.member "present"))
+    (.done (CheckResult.member "unknown"))
+
+def FulfillmentRequest := shape { order : text, sku : text }
+def FulfillmentResult := enum "store/fulfillment-result" 1 {
+  submitted => "Submitted",
+  released => "Released",
+  releaseFailed => "ReleaseFailed",
+  unavailable => "Unavailable",
+  unknownOrder => "UnknownOrder"
+}
 
 /-- Independent commits. A failed submit requires an explicit release. -/
-def fulfillTwo : Workflow :=
-  .existsRow orderSummary.target "order"
-    (.call reserve "sku" (2, ())
-      (.call submit "order" () (.done "Submitted")
-        (.call release "sku" (2, ()) (.done "Released") (.done "ReleaseFailed")))
-      (.done "Unavailable"))
-    (.done "UnknownOrder")
+def fulfill : Workflow FulfillmentRequest FulfillmentResult where
+  id := "store/fulfill"
+  revision := 1
+  body := .existsRow orderSummary (path% order)
+    (.call reserve (path% sku) (2, ())
+      (.call submit (path% order) () (.done (FulfillmentResult.member "submitted"))
+        (.call release (path% sku) (2, ())
+          (.done (FulfillmentResult.member "released"))
+          (.done (FulfillmentResult.member "releaseFailed"))))
+      (.done (FulfillmentResult.member "unavailable")))
+    (.done (FulfillmentResult.member "unknownOrder"))
 
 def store : Application where
   id := "example/store"
@@ -105,48 +125,48 @@ def store : Application where
   partition := "local"
   repository := .atomicEntity
   entities := [orders, stock]
-  workflows := [(check, .existsRow stockSummary.target "sku" (.done "Present") (.done "Unknown")),
-                (fulfill, fulfillTwo)]
+  workflows := [check, fulfill]
   endpoints := [
-    .http "createOrder" "/orders" draft.target,
-    .http "order" "/orders/{id}" orderSummary.target,
-    .http "submit" "/orders/{id}/submit" submit.target,
-    .http "inventory" "/inventory/{id}" stockSummary.target,
-    .http "reserve" "/inventory/{id}/reserve" reserve.target,
-    .http "check" "/check" check,
-    .http "fulfill" "/fulfill" fulfill,
-    .jsonLines "create" draft.target, .jsonLines "order" orderSummary.target,
-    .jsonLines "stock" stockSummary.target, .jsonLines "fulfill" fulfill ]
+    .post "createOrder" "/orders" draft,
+    .get "order" "/orders/{id}" orderSummary,
+    .post "submit" "/orders/{id}/submit" submit,
+    .get "inventory" "/inventory/{id}" stockSummary,
+    .post "reserve" "/inventory/{id}/reserve" reserve,
+    .post "check" "/check" check,
+    .post "fulfill" "/fulfill" fulfill,
+    .jsonLines "create" draft, .jsonLines "order" orderSummary,
+    .jsonLines "stock" stockSummary, .jsonLines "fulfill" fulfill ]
 
--- A finite test adapter for one order and SKU. Exercise the declared workflow
--- against Lean decisions and compare the resulting views with both Rust adapters.
-private abbrev Rows := Record Order.schema.shape × Record InventoryItem.schema.shape
+-- A finite test adapter with one row per entity. Only storage erases the
+-- schema. Both key lookup and the actual decision use the supplied definition.
+private abbrev Rows := Std.TreeMap String Lean.Json
 
-private def effect (target : Target) (_ : String) (input : Option Lean.Json) :
-    StateT Rows (Except String) Bool := do
-  let (order, item) ← get
-  if target == orderSummary.target then return true
-  if target == submit.target then
-    match submit.action.decide order () with
+private def effect : Workflow.Step → StateT Rows (Except String) Bool
+  | .existsRow (root := root) q key => do
+    let some raw := (← get)[root.id]? | return false
+    let row ← ofExcept (decode root.schema.shape raw)
+    return (q.eval [row] key).isSome
+  | .call (root := root) op key cmd => do
+    let some raw := (← get)[root.id]? | return false
+    let row ← ofExcept (decode root.schema.shape raw)
+    unless root.key row == key do return false
+    match op.action.decide row cmd with
     | .error _ => return false
-    | .ok result => modify (fun _ => (result.after, item)); return true
-  unless target == reserve.target || target == release.target do throw "unknown transition"
-  let some raw := input | throw "missing command"
-  let cmd ← ofExcept (decodeCommand ({} : InputContract Adjust) raw)
-  let decision := if target == reserve.target then reserve.action.decide item cmd
-    else release.action.decide item cmd
-  match decision with
-  | .error _ => return false
-  | .ok result => modify (fun _ => (order, result.after)); return true
+    | .ok result =>
+      modify (·.insert root.id (encode root.schema.shape result.after))
+      return true
 
 def main (args : List String) : IO Unit := do
   if args != ["fixtures"] then return ← store.exportVerified
   let some order := draft.eval [] "1" | throw (IO.userError "expected order")
   let some item := stock.seeds.head? | throw (IO.userError "expected stock")
-  let mut rows : Rows := (order, item)
+  let mut rows : Rows := Std.TreeMap.ofList [
+    (Order.id, encode Order.schema.shape order),
+    (InventoryItem.id, encode InventoryItem.schema.shape item)]
   for _ in [:2] do
-    let (result, after) ← IO.ofExcept ((fulfillTwo.run effect).run rows)
+    let (result, after) ← IO.ofExcept ((fulfill.run store.partition ("1", "sku1", ()) effect).run rows)
     rows := after
-    let read := stockSummary.eval [after.2] (InventoryItem.key after.2)
-    IO.println (Lean.Json.mkObj [("outcome", .str result),
+    let current ← IO.ofExcept (decode InventoryItem.schema.shape rows[InventoryItem.id]!)
+    let read := stockSummary.eval [current] (InventoryItem.key current)
+    IO.println (Lean.Json.mkObj [("outcome", .str result.wire),
       ("inventory", Lean.toJson (read.map (encode stockSummary.result)))]).compress
