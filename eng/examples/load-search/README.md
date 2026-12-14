@@ -94,7 +94,7 @@ A backfill reads each root page in one ordered query. The cursor comes from the 
 * Relations uses the compiled traversal to request distinct keys and keep root ownership even for missing facilities and empty collections. It uses facility identity for a facility change, and both owner keys for a stop move.
 * [The PostgreSQL adapter](../../../src/adapters/Cohesive.Adapters.Postgres/PostgresRootedView.cs) owns root pagination, ordered reverse lookups, authoritative rereads and transactional replacement of JSON documents, dependency rows and backfill progress. A filtered root retains a null body and its dependencies. A deleted root loses both.
 
-A page write batches document changes, dependency changes and any scan checkpoint on the existing transaction. Missing roots cascade through the document foreign key. Surviving roots retain unchanged dependency rows. PostgreSQL compares the requested and stored keys for the page and writes only additions and removals. For tracing, observe both individual Npgsql commands and batches. A batch may contain several SQL statements.
+A page write batches document changes, dependency changes and any scan checkpoint on the existing transaction. The first scan of a newly allocated generation inserts documents and dependencies directly. A resumed generation may already contain replayed rows beyond its cursor, even when the cursor is empty. Resume, replay and live refresh therefore compare stored keys with requested keys, retain unchanged dependencies and delete missing documents with their dependent rows. For tracing, observe both individual Npgsql commands and batches. A batch may contain several SQL statements.
 
 ## Publication and recovery
 
