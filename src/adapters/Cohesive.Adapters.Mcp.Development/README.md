@@ -10,7 +10,7 @@ The provider and external table guides also include runnable code.
 The `workspace` result begins with a compact `authoringCapabilities` index. Each entry names
 a semantic kind and counts all exported subjects of that kind across pages. Consider the provider and table
 authoring options. A zero count means there are no such subjects in this export. For an entry
-with a `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
+with a non-null `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
 describes the server's catalog. Check the project's package references and versions before use.
 The index does not establish installation or target support and does not affect snapshot identity.
 
@@ -31,7 +31,7 @@ An `optional: true` lookup hit requires adding the indicated package at the list
 Use `lookup(symbol: "PostgresPersistenceBindings.ReadTables")` to check a method against
 the SDK version in this export. A type name also lists its public members. Exact names are
 case-sensitive. Use 1–180 characters, an offset starting at zero and a limit of 1–10
-(default 6). Follow `nextOffset` for more exact matches. Pages include package versions,
+(default 6). Follow `nextOffset` for more exact matches. The last page returns `nextOffset: null`. Pages include package versions,
 namespaces and available XML summaries.
 
 For exact method hits, `related` lists up to three public methods on the same declaring type.
