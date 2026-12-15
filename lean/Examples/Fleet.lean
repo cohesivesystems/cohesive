@@ -41,12 +41,13 @@ def fleet : Command driverRoot ActivateDriver where
     }
   }
 
-def drivers : EntityModule where
-  «schema» := Driver
-  root := driverRoot
+def drivers := entityModule driverRoot {
   invariant := safe
-  seeds := [("ready", (false, 0, "pending", ())), ("blocked", (false, 1, "pending", ()))]
+  seeds := [
+    ("ready", row{ Active := false, RemainingBlockers := 0, Label := "pending" }),
+    ("blocked", row{ Active := false, RemainingBlockers := 1, Label := "pending" })]
   transitions := [fleet]
+}
 
 def fleetApp : Application where
   id := "examples/fleet"

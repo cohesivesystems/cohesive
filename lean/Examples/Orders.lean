@@ -26,12 +26,11 @@ def submitOrder : Command orderRoot Submit where
     return "submitted"
   }
 
-def orders : EntityModule where
-  schema := Order
-  root := orderRoot
+def orders := entityModule orderRoot {
   invariant := .lit true
-  seeds := [("example", (OrderStatus.member "draft", ()))]
+  seeds := [("example", row{ status := OrderStatus.member "draft" })]
   transitions := [submitOrder]
+}
 
 def submitOrderApp : Application where
   id := "examples/orders"

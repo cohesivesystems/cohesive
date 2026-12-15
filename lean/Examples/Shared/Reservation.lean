@@ -19,7 +19,7 @@ def reservationOrder := Reservation.references (path% orderId) Order
 def reservationItem := Reservation.references (path% sku) InventoryItem
 
 def sample (partition : String) : Record Reservation.schema.shape :=
-  ("r1", partition, "o1", "sku1", 2, false, ())
+  row{ id := "r1", partition := partition, orderId := "o1", sku := "sku1", quantity := 2, released := false }
 
 example : (reservationOrder.key (sample "west") : EntityKey Order) = ⟨"west", "o1"⟩ := rfl
 example : (reservationItem.key (sample "east") : EntityKey InventoryItem) = ⟨"east", "sku1"⟩ := rfl

@@ -44,12 +44,13 @@ def stock : Command stockRoot SetLimits where
     return "ok"
   }
 
-def limitsModule : EntityModule where
-  «schema» := Stock
-  root := stockRoot
+def limitsModule := entityModule stockRoot {
   invariant := transitionExpr% entity.low <= entity.high
-  seeds := [("ready", (1, 10, "", false, ())), ("locked", (1, 10, "", true, ()))]
+  seeds := [
+    ("ready", row{ low := 1, high := 10, note := "", locked := false }),
+    ("locked", row{ low := 1, high := 10, note := "", locked := true })]
   transitions := [stock]
+}
 
 def stockApp : Application where
   id := "examples/stock"

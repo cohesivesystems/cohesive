@@ -31,12 +31,11 @@ def markReleased : Transition Reservation MarkReleased ReleaseResult Reservation
     return .marked
   }
 
-def reservations : EntityModule where
-  schema := Reservation.schema
-  root := .declared Reservation [reservationOrder, reservationItem]
-  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= expr(.lit Int32.maxValue.toInt)
+def reservations := entityModule Reservation references [reservationOrder, reservationItem] {
+  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= lit(Int32.maxValue.toInt)
   seeds := [sample "west", sample "east"]
   transitions := [markReleased]
+}
 
 def markReleasedApp : Application where
   id := "examples/fulfillment"

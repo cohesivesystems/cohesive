@@ -17,6 +17,48 @@ def Schema.checkFieldNames (names : Array (TSyntax `ident)) (kind := "field") : 
     if seen.contains key then Macro.throwErrorAt name s!"duplicate {kind} '{key}'"
     seen := key :: seen
 
+open Lean.Elab Lean.Elab.Term Lean.Meta in
+/-- Match an input record by name and return its terms in schema order.
+Query arguments and literal rows share this rule. Output projections retain
+their authored order because they define their own output shapes. -/
+def Schema.orderFields (shape : Lean.Expr) (names : Array Ident) (values : Array Term)
+    (kind : String) : TermElabM (Array (Ident × Term)) := do
+  let mut cursor := shape
+  let mut remaining := names.zip values
+  let mut ordered := #[]
+  while true do
+    let node ← whnf cursor
+    if node.isAppOf ``Shape.nil then break
+    unless node.isAppOfArity ``Shape.field 3 do throwError "expected a concrete shape"
+    let #[label, _, tail] := node.getAppArgs | unreachable!
+    let .lit (.strVal key) ← whnf label | throwError "expected a named field"
+    let some i := remaining.findIdx? (fun (n, _) => Schema.label n == key)
+      | throwError "missing {kind} '{key}'"
+    ordered := ordered.push remaining[i]!
+    remaining := remaining.eraseIdxIfInBounds i
+    cursor := tail
+  if let some (n, _) := remaining[0]? then
+    throwErrorAt n "unexpected {kind} '{Schema.label n}'"
+  return ordered
+
+/-- Construct a typed record in any field order. Names disappear at elaboration,
+leaving the same nested pairs as a positional `Record` in proofs and execution.
+The opening brace is part of the token so `row` remains a valid binder. -/
+scoped syntax (name := namedRow) "row{" (ident ":=" term),* "}" : term
+
+open Lean.Elab Lean.Elab.Term Lean.Meta in
+@[term_elab namedRow] private def elabRow : TermElab := fun stx expected? => do
+  let `(row{ $[$names:ident := $values:term],* }) := stx | throwUnsupportedSyntax
+  liftMacroM <| Schema.checkFieldNames names "row field"
+  let some expected := expected? | throwError "expected a Cohesive record"
+  let some ty ← whnfUntil (← instantiateMVars expected) ``Record
+    | throwError "expected a Cohesive record"
+  let ordered ← Schema.orderFields ty.appArg! names values "row field"
+  let mut result ← `(())
+  for (_, value) in ordered.reverse do
+    result ← `(($value, $result))
+  elabTermEnsuringType result expected
+
 namespace Schema
 /-- Declare a schema with any mix of ordinary contracts and named refinements. -/
 scoped syntax "schema" "{" (ident " : " term),* "}" : term

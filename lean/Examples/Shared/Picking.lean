@@ -53,12 +53,13 @@ def pickSummary := query PickSlot "fulfillment/pick-summary" 1 {
   select { orderId := entity.orderId, units := entity.units }
 }
 
-def picks : EntityModule where
-  schema := PickSlot.schema
-  root := PickSlot
-  invariant := transitionExpr% 0 <= entity.units && entity.units <= expr(.lit Int32.maxValue.toInt)
-  seeds := [("X", "west", "", 0, ()), ("Y", "west", "", 0, ())]
+def picks := entityModule PickSlot {
+  invariant := transitionExpr% 0 <= entity.units && entity.units <= lit(Int32.maxValue.toInt)
+  seeds := [
+    row{ sku := "X", partition := "west", orderId := "", units := 0 },
+    row{ sku := "Y", partition := "west", orderId := "", units := 0 }]
   transitions := [assign, packLine]
   queries := [pickSummary]
+}
 
 end Fulfillment
