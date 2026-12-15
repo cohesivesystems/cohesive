@@ -127,6 +127,68 @@ enum Flow {
     },
 }
 
+// Traverse only executable call sites. A record literal, predicate or
+// external signal contract that resembles a target is never a local call.
+pub(in crate::plan) fn dependencies(
+    body: &Json,
+) -> Check<BTreeSet<(crate::plan::references::DefinitionKind, Target)>> {
+    use crate::plan::references::DefinitionKind as Kind;
+    fn task(t: Task) -> (Kind, Target) {
+        match t {
+            Task::SomeRows(q, _) => (Kind::Query, q),
+            Task::EvaluateRelation(q, ..) => (Kind::Read, q),
+            Task::InvokeTransition(op, ..) => (Kind::Transition, op),
+        }
+    }
+    fn visit(flow: Flow, calls: &mut BTreeSet<(Kind, Target)>) {
+        let (yes, no) = match flow {
+            Flow::Fetch(_, query, _, next) => {
+                calls.insert((Kind::Query, query));
+                return visit(*next, calls);
+            }
+            Flow::InvokeProcess(child, ..) => {
+                calls.insert((Kind::Workflow, child));
+                return;
+            }
+            Flow::Nonempty(_, _, next) | Flow::One(_, _, _, next) => return visit(*next, calls),
+            Flow::Perform(action, yes, no) => {
+                calls.insert(task(action));
+                (yes, no)
+            }
+            Flow::Choice(_, yes, no)
+            | Flow::Match(_, _, yes, no)
+            | Flow::ForEach(_, _, yes, no) => (yes, no),
+            Flow::Fork { branches, join, .. } => {
+                for branch in branches {
+                    calls.extend(branch.tasks.into_iter().map(task));
+                }
+                let Join { yes, no, .. } = *join;
+                visit(yes, calls);
+                return visit(no, calls);
+            }
+            Flow::DurableCut { .. }
+            | Flow::Timer { .. }
+            | Flow::AwaitMatch { .. }
+            | Flow::Advance
+            | Flow::Return(_)
+            | Flow::Fail(_) => return,
+        };
+        visit(*yes, calls);
+        visit(*no, calls);
+    }
+    let mut calls = BTreeSet::new();
+    let blocks = body["continuations"]
+        .as_array()
+        .ok_or("expected workflow continuations")?;
+    for value in std::iter::once(&body["entry"]).chain(blocks.iter().map(|b| &b[1])) {
+        visit(
+            Flow::deserialize(value).map_err(|e| format!("workflow dependency: {e}"))?,
+            &mut calls,
+        );
+    }
+    Ok(calls)
+}
+
 struct Step {
     operation: usize,
     // Only local point reads and transitions address an entity key.

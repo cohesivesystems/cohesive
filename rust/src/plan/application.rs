@@ -8,6 +8,8 @@ use super::{
 };
 #[cfg(feature = "databases")]
 pub(crate) use process::StepExecutor;
+#[cfg(feature = "host")]
+pub(super) use process::dependencies as workflow_dependencies;
 #[cfg(all(unix, feature = "host"))]
 pub(crate) use process::{ChildRequest, ChildStep, Observation, Request, Wait, Work};
 use serde::Deserialize;

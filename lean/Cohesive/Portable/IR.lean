@@ -10,7 +10,7 @@ structure Ref where
   id : String
   /-- Positive, exact revision. -/
   revision : Nat
-  deriving Lean.ToJson, BEq
+  deriving Lean.ToJson, Lean.FromJson, BEq
 
 /-- A versioned semantic payload and its diagnostic provenance. The linker
 compares the target and payload independently of the source location.

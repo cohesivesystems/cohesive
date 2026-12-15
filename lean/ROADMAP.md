@@ -83,9 +83,10 @@ and scored evaluation remain open under #725.
    creation, lookup and direct submit to the same order declaration. This
    profile supports one initializer and one bodyless transition.
    [Store](Examples/Store.lean) now links separate operations, projections
-   and workflows across two roots. Rust checks the framed application
-   manifest at admission. Next, give each definition its own semantic
-   fingerprint independent of public exposure and generate Rust codecs.
+   and workflows across two roots. Rust verifies the [definition index](design/Encoding.md#definition-index-1)
+   and application manifest during admission. Lean generates the reference
+   codecs. Extend generation to the remaining payload contracts as their
+   encoding profiles stabilize.
 2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
    Store validates a caller-supplied quantity and reuses it for compensation.
    Benchmark adds dynamic typed inputs and reservation creation. Resolve the order and existing reservation,

@@ -15,6 +15,7 @@ pub(crate) mod frame;
 mod model;
 pub(crate) mod query;
 mod reads;
+mod references;
 #[cfg(feature = "host")]
 pub(crate) mod schedule;
 mod transitions;

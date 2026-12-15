@@ -89,7 +89,8 @@ admitted plan serving. Retain old readers for persisted revisions and journals.
 
 The first profile covers a whole linked application. The root includes its
 public routes, exact operation targets, referenced schemas and private
-dependencies. Individual definitions do not yet have independent fingerprints.
+dependencies. New framed builds also carry an independently verifiable
+[definition index](#definition-index-1).
 The C# [execution fingerprinter](../../src/Cohesive/Execution/ExecutionDefinitionFingerprinter.cs)
 and [normalization tests](../../src/Cohesive.Tests/ExecutionKernel/ExecutionDefinitionNormalizationTests.cs)
 informed the separation of normalized semantic content from evidence and source.
@@ -128,14 +129,15 @@ frame payload has three required members.
 complete frame is limited to 8 MiB. LF is one byte. There is no final LF.
 
 ```text
-COHESIVE/1 json <decimal payload byte count> LF
+COHESIVE/1 json <decimal payload byte count> definitions/1 LF
 <compact manifest> LF
 <UTF-8 JSON payload>
 ```
 
 The count uses shortest unsigned decimal. The manifest is the compact JSON
 serialization in fixed key order `language`, `root` (id then revision),
-`requires`, `semanticSha256`, `payloadSha256`. The language is `application/1`.
+`requires`, `semanticSha256`, `payloadSha256`, then `definitions`. Original frames omit
+both the ` definitions/1` suffix and the last member. The language is `application/1`.
 The reader reconstructs the expected header and compares every byte. It
 rejects unsupported profiles, extra or missing requirements, duplicate JSON
 keys, floating point, oversized integers, invalid result contracts and digest
@@ -160,6 +162,78 @@ preserves semantic identity. The legacy revision remains SHA-256 of the
 original model bytes. Rebuild clients and provision distinct pins when
 switching profiles. Neither a digest nor a producer assertion authenticates
 the artifact. Keep trusted deployment pins outside the frame.
+
+## Definition index 1
+
+Use `cohesive inspect store.cohesive` to retrieve the checked
+`manifest.definitions`. Each entry has a `reference` and a set of direct
+`dependencies`. Each reference includes a namespace (`kind`), an exact
+`target` (`id`, `revision`) and a `fingerprint`. The same string can name
+a result enum and a workflow, as in `fulfillment/review`. Operation IDs
+still share one dispatch namespace. Sort the index and each dependency set
+by ascending UTF-8 kind tag and ID. The linked profile admits one revision
+per identity. Repeated identical contracts coalesce.
+
+A fingerprint is SHA-256 of the ASCII domain `cohesive/definition/1/c14n/1`,
+one zero byte and the canonical object `{kind, target, body, dependencies}`.
+Use the same canonicalization and metadata exclusions as the application.
+The body retains call order and multiplicity even when two sites share an
+edge. Every dependency commits to its own dependencies, so a leaf edit
+changes the fingerprints of all callers. The application retains its
+existing semantic hash over the complete payload. Adding the derived index
+changes only the exact frame pin.
+
+| Definition | Body and direct dependencies |
+| --- | --- |
+| Enum or refinement | Exact schema, including ordered cases or validation diagnostics |
+| Entity | Row layout, selectors and state refinement bindings, with enum and refinement pins |
+| Transition | Command and subject, with the invariant, row reference mappings, entity contracts and local enum and refinement closure |
+| Read or initializer | Projection and owner, or initial row and subject with its referenced entities |
+| Query | Normalized logical document with its ordered snapshots, entity contracts and enums |
+| Workflow | Input, outcomes, activation bodies, continuations and policies, with result enum, refinements and every local call |
+
+An entity pin identifies a row contract. A reference to that row never
+imports the target module's operations. Self references and mutually linked
+rows therefore introduce no recursive hashing. Unversioned external subjects
+remain embedded in their commands. The subject excludes seeds, repository
+selection and protocol bindings. Those belong to the application. Labels,
+timers and external wait contracts remain local workflow content. The current
+runtime permits one level of durable child calls. Recursive local calls
+require a future grouped fingerprint profile.
+
+The native and Wasm readers rederive the index before admission. A missing
+pin, incorrect identity or revision, changed digest, reordered list or
+noncanonical header fails the load. The generated decoder supplies detailed
+edge diagnostics on a mismatch. Keep deployment pins external. An older
+reader cannot execute an indexed frame. The new reader accepts original
+frames and legacy JSON without assigning them an index.
+
+The C# [exact catalog](../../src/Cohesive/Execution/ExecutionDefinitionDocumentCatalog.cs)
+distinguishes identity, revision and fingerprint failures. The portable
+profile adds a kind tag and uses positive numeric revisions. It records
+direct dependencies for the executable local profile, without importing
+the full [C# workspace](../../src/Cohesive.Semantics/README.md) or claiming
+API compatibility from digest equality.
+
+### Reference codec generation
+
+[Lean declarations](../Cohesive/Portable/Definitions.lean) own the contract.
+[The generator](../Codegen/ReferenceCodecs.lean) reads the elaborated records
+and nullary variants, projecting `Ref` to the runtime's existing `Target`.
+Only strings, natural numbers fitting `u64`, lists and the named contracts
+are supported. The ordinary linker enforces tighter operation revision
+bounds. Unsupported fields fail generation. Runtime interpretation, hashing
+and the older payload codecs remain handwritten.
+
+Run from `lean/` to regenerate the checked-in Rust source. CI compares the
+formatted output and [round-trips](../Tests/DefinitionPins.lean) real pins
+through Lean. Cargo builds use the committed file without invoking Lean.
+
+```sh
+lake build Cohesive.Portable
+lake env lean --run Codegen/ReferenceCodecs.lean > ../rust/src/plan/references.rs
+rustfmt --edition 2024 ../rust/src/plan/references.rs
+```
 
 ## Codec rollout and acceptance
 

@@ -32,10 +32,12 @@ def inspect(path):
 def check(path):
     frame = path.read_bytes()
     prefix, header, raw = frame.split(b"\n", 2)
-    assert prefix == f"COHESIVE/1 json {len(raw)}".encode()
+    assert prefix == f"COHESIVE/1 json {len(raw)} definitions/1".encode()
     payload = json.loads(raw)
     manifest = json.loads(header)
+    assert manifest["definitions"]
     assert manifest == {
+        "definitions": manifest["definitions"],
         "language": "application/1",
         "root": payload["model"]["application"],
         "requires": payload["requires"],
@@ -49,7 +51,7 @@ def check(path):
 
 
 def reissue(path, manifest, payload):
-    # Compiler fixture. Recompute both hashes so that the forged input
+    # Original frame 1 without an index. Recompute both hashes so the forged input
     # reaches the verifier and linker rather than failing the integrity check.
     raw = encode(payload)
     # The wire header has a fixed field order. Inspection output is a JSON map.
@@ -78,6 +80,7 @@ def test(directory):
     run(CLI, "build", "--framed", source, path)
     moved, _ = check(path)
     assert moved["revision"] != first["revision"]
+    assert moved["manifest"]["definitions"] == first["manifest"]["definitions"]
     assert moved["manifest"]["semanticSha256"] == first["manifest"]["semanticSha256"]
     source.write_text(SOURCE.replace("action := transition {",
         'action := transition {\n    require cmd.ExpectedBlockers <= 0 else "stale";'))

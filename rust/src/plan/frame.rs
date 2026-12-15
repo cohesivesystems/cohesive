@@ -1,7 +1,9 @@
 //! Application frames only. Standalone queries, schedules and journal records
 //! retain their existing envelopes. Preserve the original model bytes so an
 //! embedded query and its standalone export still share a placement pin.
+mod definitions;
 mod strict;
+use super::references::DefinitionPin;
 #[cfg(all(test, feature = "host"))]
 mod tests;
 
@@ -14,6 +16,7 @@ use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+const INDEX: &str = " definitions/1";
 const MAGIC: &str = "COHESIVE/1 json";
 const LIMIT: usize = 8 * 1024 * 1024;
 /// Language profile selected by the compiler driver at verified export.
@@ -36,6 +39,8 @@ pub(super) struct Manifest {
     requires: Vec<String>,
     semantic_sha256: String,
     payload_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    definitions: Option<Vec<DefinitionPin>>,
 }
 
 pub(super) struct Decoded<'a> {
@@ -147,7 +152,21 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
 
 // Canonical JSON is a versioned hashing language, independent of the frame
 // codec. String keys sort by UTF-8 bytes. Integers never pass through f64.
-fn describe(payload: &str) -> Check<(Manifest, &RawValue, Catalog)> {
+fn semantic_hash(domain: &[u8], mut value: Value) -> Check<String> {
+    value.sort_all_objects();
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update(serde_json::to_vec(&value).map_err(|e| e.to_string())?);
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+#[derive(Clone, Copy)]
+enum Profile {
+    Original,
+    Indexed,
+}
+
+fn describe(payload: &str, profile: Profile) -> Check<(Manifest, &RawValue, Catalog)> {
     if !payload.starts_with('{') || !payload.ends_with('}') {
         return Err("expected a single payload object without surrounding whitespace".into());
     }
@@ -166,17 +185,18 @@ fn describe(payload: &str) -> Check<(Manifest, &RawValue, Catalog)> {
             "application capability mismatch, expected {tags:?}"
         ));
     }
+    let definitions = match profile {
+        Profile::Original => None,
+        Profile::Indexed => Some(definitions::derive(&tree, &results)?),
+    };
     let mut semantic = json!({"requires":requires, "results":results});
     semantic["model"] = tree;
-    semantic.sort_all_objects();
-    let mut hash = Sha256::new();
-    hash.update(b"cohesive/application/1/c14n/1\0");
-    hash.update(serde_json::to_vec(&semantic).map_err(|e| e.to_string())?);
     let manifest = Manifest {
         language: APPLICATION_PROFILE,
         root,
         requires,
-        semantic_sha256: format!("{:x}", hash.finalize()),
+        semantic_sha256: semantic_hash(b"cohesive/application/1/c14n/1\0", semantic)?,
+        definitions,
         payload_sha256: fingerprint(payload),
     };
     let mut schemas: Vec<_> = results.into_iter().map(|(_, schema)| schema).collect();
@@ -190,7 +210,12 @@ fn describe(payload: &str) -> Check<(Manifest, &RawValue, Catalog)> {
 
 fn header(manifest: &Manifest, size: usize) -> Check<String> {
     let metadata = serde_json::to_string(manifest).map_err(|e| e.to_string())?;
-    Ok(format!("{MAGIC} {size}\n{metadata}\n"))
+    let suffix = if manifest.definitions.is_some() {
+        INDEX
+    } else {
+        ""
+    };
+    Ok(format!("{MAGIC} {size}{suffix}\n{metadata}\n"))
 }
 
 /// Frame a verified Lean application payload. This computes identities, not
@@ -202,7 +227,7 @@ pub fn package_application(payload: &str) -> Check<String> {
     if payload.len() > LIMIT {
         return Err("application frame too large".into());
     }
-    let (manifest, _, _) = describe(payload)?;
+    let (manifest, _, _) = describe(payload, Profile::Indexed)?;
     let mut frame = header(&manifest, payload.len())?;
     if frame.len() + payload.len() > LIMIT {
         return Err("application frame too large".into());
@@ -225,14 +250,24 @@ pub(super) fn decode(bytes: &[u8]) -> Check<Decoded<'_>> {
     }
     let frame = std::str::from_utf8(bytes).map_err(|_| "invalid frame encoding")?;
     let (prefix, rest) = frame.split_once('\n').ok_or("truncated frame")?;
-    let (_, payload) = rest.split_once('\n').ok_or("truncated manifest")?;
+    let (metadata, payload) = rest.split_once('\n').ok_or("truncated manifest")?;
+    let (prefix, profile) = match prefix.strip_suffix(INDEX) {
+        Some(base) => (base, Profile::Indexed),
+        None => (prefix, Profile::Original),
+    };
     if prefix != format!("{MAGIC} {}", payload.len()) {
         return Err("unsupported frame version, codec or payload size".into());
     }
-    let (manifest, model, results) = describe(payload)?;
+    let (manifest, model, results) = describe(payload, profile)?;
     // The header has exactly one encoding. Equality also excludes duplicate
     // keys, forged roots, changed feature lists and unknown language profiles.
     if !frame.starts_with(&header(&manifest, payload.len())?) {
+        // Keep the success path to one canonical comparison. On failure,
+        // explain which exact edge drifted using the generated decoder.
+        if let Some(pins) = &manifest.definitions {
+            definitions::diagnose(metadata, pins)
+                .map_err(|e| format!("definition SHA-256 check: {e}"))?;
+        }
         return Err("application manifest or SHA-256 fingerprint mismatch".into());
     }
     Ok(Decoded {

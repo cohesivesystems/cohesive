@@ -9,18 +9,21 @@ fn sample() -> Value {
             "endpoints":[{"http":[]}],
             "queries":[],
             "entities":[{
-                "state":{"repository":"atomicEntity","seeds":[["id",{"source":i64::MIN}]]},
+                "state":{"entity":"Sample","repository":"atomicEntity","seeds":[["id",{"source":i64::MIN}]]},
                 "queries":[],"creates":[],
-                "transitions":[{"source":"file:1","verification":"z3-unsat","guards":[1,2]}]
+                "transitions":[{"operation":"run","revision":1,"source":"file:1","verification":"z3-unsat","guards":[1,2]}]
             }],
-            "workflows":[[{"id":"ship","revision":1},{"source":"file:2","outcomes":["ok"]}]]
+            "workflows":[[{"id":"ship","revision":1},{"source":"file:2","outcomes":["ok"],"entry":{"return":"ok"},"continuations":[]}]]
         },
         "results":[[{"id":"ship","revision":1},{"id":"status","revision":1,"cases":[["Accepted","ok"]]}]]
     })
 }
 
 fn semantic(payload: &Value) -> String {
-    describe(&payload.to_string()).unwrap().0.semantic_sha256
+    describe(&payload.to_string(), Profile::Indexed)
+        .unwrap()
+        .0
+        .semantic_sha256
 }
 
 #[test]

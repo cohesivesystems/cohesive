@@ -48,6 +48,10 @@ jobs:
         run: |
           lake build
           lake env lean design/Inference.lean
+          generated=$(mktemp --suffix=.rs)
+          lake env lean --run Codegen/ReferenceCodecs.lean > "$generated"
+          rustfmt --edition 2024 "$generated"
+          diff -u ../rust/src/plan/references.rs "$generated"
           lake env lean --run Tests/SMT.lean
       - name: Check Lean SDK and Rust library documentation
         run: |
@@ -75,6 +79,7 @@ jobs:
           docker pull postgres:16-alpine
           python3 Tests/Queries.py --postgres --live
           python3 Tests/Frame.py
+          python3 Tests/Definitions.py
           python3 Tests/Runtime.py
       - uses: actions/setup-node@v4
         with:

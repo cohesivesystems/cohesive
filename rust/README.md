@@ -336,6 +336,22 @@ compare builds across source moves. Existing unframed artifacts retain their
 old pins and report a null manifest. Keep using the matching original
 artifact when resuming an existing journal.
 
+New framed builds include `manifest.definitions`. To inspect the direct
+dependencies of Store's fulfillment workflow, build Store with `--framed`
+and run
+
+```sh
+cohesive inspect store.cohesive | jq '.manifest.definitions[]
+  | select(.reference.kind == "workflow" and .reference.target.id == "store/fulfill")'
+```
+
+The workflow depends on the order summary, reservation, submit and
+compensation operations, the result enum and quantity refinement. Editing
+the submit guard changes the submit and fulfillment fingerprints. Moving
+a route changes only application identity. The [codec generator](../lean/Codegen/ReferenceCodecs.lean)
+owns the Rust reference records. Existing payload decoders still admit
+the earlier application profiles.
+
 The browser packager calls `cohesive preview-data` only for a fully exposed
 decision application. It writes revision-pinned `preview.json` for the
 sample form with seeds, an optional initializer, fields and enum choices.

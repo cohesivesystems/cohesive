@@ -4,6 +4,7 @@ import Cohesive.Syntax.Query
 import Cohesive.Syntax.Transition
 import Cohesive.Syntax.Workflow
 import Cohesive.Portable.ApplicationJson
+import Cohesive.Portable.Definitions
 
 /-!
 # Authoring an application for the portable runtime

@@ -147,6 +147,14 @@ Use `.get` for point queries and `.post` for creates, commands and workflows.
 Lean checks the kind of definition at the call site. Changing the revision
 on the definition updates all references during lowering.
 
+Build with `cohesive build --framed Examples/Store.lean store.cohesive`
+and run `cohesive inspect store.cohesive` to see [the exact references](design/Encoding.md#definition-index-1)
+in `manifest.definitions`. Each dependency records the kind, target ID,
+revision and semantic fingerprint. For example, the private release step is
+a direct dependency of `store/fulfill`, even though only the failure path
+calls it. These pins are derived during publication. Keep authoring calls
+with the typed Lean values.
+
 After `lake build Examples.Store`, try this alternate binding.
 It exposes just the summary through two adapters. The other definitions
 remain internal and still undergo verification.

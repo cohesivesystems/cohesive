@@ -158,12 +158,7 @@ pub(super) fn expect(actual: Kind, expected: Kind) -> Check<()> {
     }
 }
 
-#[derive(Clone, Deserialize, serde::Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Target {
-    pub(super) id: String,
-    pub(super) revision: u64,
-}
+pub(crate) use super::references::Target;
 
 pub(super) fn check_target(target: &Target) -> Check<()> {
     if target.id.is_empty() || !(1..(1 << 53)).contains(&target.revision) {
