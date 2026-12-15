@@ -268,7 +268,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             {
                 using var buffer = projection.BeginBuffer();
                 await PostgresNpgsqlExecution.ProjectNestedAsync<TResult>(runtime.DataSource, transaction, invocation,
-                    buffer, token, session ?? pooled).ConfigureAwait(false);
+                    buffer, token, session ?? pooled, runtime.UsesUtf8 && transaction is null).ConfigureAwait(false);
                 if (buffer.TryProject(token, out var value, out var rejection)) return value;
                 return reader.AssembleFallback(buffer.Snapshot(), rejection);
             }

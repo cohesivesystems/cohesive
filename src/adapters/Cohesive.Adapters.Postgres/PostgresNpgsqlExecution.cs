@@ -224,31 +224,17 @@ internal static class PostgresNpgsqlExecution
 
     internal static ValueTask ProjectNestedAsync<TResult>(NpgsqlDataSource source, NpgsqlTransaction? transaction,
         PostgresNpgsqlInvocation invocation, PostgresNestedProjection<TResult>.Buffer rows, CancellationToken token,
-        NpgsqlCommand? reusable)
+        NpgsqlCommand? reusable, bool utf8Text = false)
     {
         var types = invocation.Command.ResultTypes;
         return ConsumeProjectionAsync(source, transaction, invocation, token, null, reusable,
             wholeRow: false, types.Length, Decode);
 
-        async ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
+        ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
         {
-            var cells = rows.NextRow(types.Length);
-            for (var i = 0; i < cells.Length; i++)
-            {
-                if (await reader.IsDBNullAsync(i, cancellation).ConfigureAwait(false))
-                    cells[i] = default;
-                else if (types[i] is PostgresRelationQueryScalarType.Int32 or PostgresRelationQueryScalarType.Int64)
-                    cells[i] = await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i, types[i],
-                        budget, cancellation, buffered: false, scalarBytes: rows.IntegerBytes).ConfigureAwait(false);
-                else
-                {
-                    // Only integers use the wire decoder here. Avoid looking up the
-                    // PostgreSQL type of every text field and presence witness.
-                    var value = await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, i, types[i],
-                        budget, cancellation).ConfigureAwait(false);
-                    cells[i] = PostgresArrayCell.FromObject(value);
-                }
-            }
+            var row = rows.NextRow(types.Length);
+            var decoder = new RowDecoder(types, false, rows.ScalarBytes, utf8Text, rows.Modes, rows.PreviousRow);
+            return decoder.ReadAsync(reader, budget, cancellation, row);
         }
     }
 
@@ -263,10 +249,23 @@ internal static class PostgresNpgsqlExecution
 
         ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
         {
-            cancellation.ThrowIfCancellationRequested();
             var row = page.NextRow();
             if (row.Length != command.ResultTypes.Length)
                 throw new InvalidOperationException("The native row width differs from its compiled projection.");
+            var decoder = new RowDecoder(command.ResultTypes, buffered, page.ScalarBytes, utf8Text, page.Modes, page.PreviousRow);
+            return decoder.ReadAsync(reader, budget, cancellation, row);
+        }
+    }
+
+    // A decoder borrows one exclusively leased workspace. The preceding row is
+    // eligible for text reuse only after reading and charging the current field.
+    readonly struct RowDecoder(ImmutableArray<PostgresRelationQueryScalarType> types, bool buffered,
+        byte[] scalarBytes, bool utf8Text, PostgresArrayReadMode[] modes, PostgresArrayCell[]? previousRow)
+    {
+        internal ValueTask ReadAsync(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken cancellation, PostgresArrayCell[] row)
+        {
+            cancellation.ThrowIfCancellationRequested();
             // Most rows are already resident. Only suspend once a header or payload
             // actually needs I/O, then resume at that exact ordinal.
             for (var i = 0; i < row.Length; i++)
@@ -308,7 +307,7 @@ internal static class PostgresNpgsqlExecution
         ValueTask<PostgresArrayCell> ReadValue(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
             CancellationToken cancellation, int i) =>
             PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i,
-                command.ResultTypes[i], budget, cancellation, buffered, page.ScalarBytes, utf8Text, page.Modes, page.PreviousRow);
+                types[i], budget, cancellation, buffered, scalarBytes, utf8Text, modes, previousRow);
     }
 
     internal static ValueTask ProjectAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,

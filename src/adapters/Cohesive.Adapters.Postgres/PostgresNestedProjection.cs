@@ -238,8 +238,11 @@ internal sealed partial class PostgresNestedProjection<TResult>
 
     internal sealed class Buffer(PostgresNestedProjection<TResult> owner) : IDisposable
     {
-        // Shared by sequential integer reads within this invocation only.
-        internal byte[] IntegerBytes { get; } = new byte[sizeof(long)];
+        // Sequential fields share scratch storage within this invocation only.
+        // The first non-null field determines each physical mode for this result.
+        internal byte[] ScalarBytes { get; } = new byte[128];
+        internal PostgresArrayReadMode[] Modes { get; private set; } = [];
+        internal PostgresArrayCell[]? PreviousRow => count > 1 ? rows[count - 2].Cells : null;
         readonly List<ProjectionRow> rows = [];
         readonly ReadOnlyMemory<ProjectionRow>[] children = new ReadOnlyMemory<ProjectionRow>[owner.collections.Length];
         ProjectionRow[] ordered = [];
@@ -248,6 +251,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
         internal PostgresArrayCell[] NextRow(int width)
         {
             // Include the current row in cleanup even on partial decode.
+            if (rows.Count == 0) Modes = new PostgresArrayReadMode[width];
             if (count == rows.Count) rows.Add(new(width));
             var values = rows[count++].Cells!;
             if (values.Length != width)
@@ -272,7 +276,8 @@ internal sealed partial class PostgresNestedProjection<TResult>
 
         public void Dispose()
         {
-            Array.Clear(IntegerBytes);
+            Array.Clear(ScalarBytes);
+            Array.Clear(Modes);
             Array.Clear(children);
             Array.Clear(ordered);
             for (var i = 0; i < count; i++)
@@ -280,7 +285,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
             count = 0;
             var cells = rows.Count == 0 ? 0 : (long)rows.Count * rows[0].Cells!.Length;
             // Both a cell and a row view occupy two slots.
-            if (2L * (cells + rows.Capacity + ordered.Length + children.Length) <= PostgresNpgsqlExecution.MaximumRetainedSlots)
+            if (2L * (cells + rows.Capacity + ordered.Length + children.Length) + Modes.Length <= PostgresNpgsqlExecution.MaximumRetainedSlots)
                 Interlocked.CompareExchange(ref owner.spare, this, null);
         }
     }

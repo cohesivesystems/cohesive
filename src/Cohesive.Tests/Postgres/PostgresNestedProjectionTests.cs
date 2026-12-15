@@ -256,16 +256,19 @@ public sealed class PostgresNestedProjectionTests
         var buffer = plan.BeginBuffer();
         using var overlapping = plan.BeginBuffer();
         Assert.NotSame(buffer, overlapping);
-        Assert.NotSame(buffer.IntegerBytes, overlapping.IntegerBytes);
-        Array.Fill(buffer.IntegerBytes, (byte)0xff);
+        Assert.NotSame(buffer.ScalarBytes, overlapping.ScalarBytes);
+        Array.Fill(buffer.ScalarBytes, (byte)0xff);
         var first = buffer.NextRow(6);
+        Assert.NotSame(buffer.Modes, overlapping.Modes);
+        Array.Fill(buffer.Modes, PostgresArrayReadMode.Utf8);
         Fill(first, [7, "a", "one", "open", true, true]);
         Assert.True(buffer.TryProject(default, out var result, out _));
         buffer.Dispose();
         Assert.All(first, cell => Assert.Null(cell.Snapshot()));
         var reused = plan.BeginBuffer();
         Assert.Same(buffer, reused);
-        Assert.All(reused.IntegerBytes, value => Assert.Equal((byte)0, value));
+        Assert.All(reused.Modes, mode => Assert.Equal(PostgresArrayReadMode.Unknown, mode));
+        Assert.All(reused.ScalarBytes, value => Assert.Equal((byte)0, value));
         Assert.True(reused.TryProject(default, out var empty, out _));
         Assert.Null(empty);
         Assert.Same(first, reused.NextRow(6));
@@ -412,6 +415,39 @@ public sealed class PostgresNestedProjectionTests
         Assert.False(late.TryFinish(default, out _));
         Assert.Equal(4, late.FallbackRows[1][0]);
         Assert.Throws<InvalidOperationException>(() => query.AssembleResult([.. late.FallbackRows.Select(Observe)]));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Nested_reader_resumes_after_large_fields_and_charges_each_ordinal_once()
+    {
+        await using var db = Npgsql.NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var plan = Prepare(Query(), Names)!;
+        // Cross several provider buffers, then read a null, a typed integer and a
+        // second row. The final Boolean must fit exactly after the UTF-8 payloads.
+        const int size = 32769;
+        const long bytes = size * 2L + 2 * (sizeof(int) + sizeof(bool)) + 3 + 2 * 5;
+        var command = new PostgresNpgsqlCommand($"""
+            SELECT payload, missing, quantity, 'order'::text, present FROM (VALUES
+                (1, repeat('é', {size}), NULL::text, 37, true),
+                (2, '終', NULL::text, -1, false)
+            ) v(n, payload, missing, quantity, present) ORDER BY n
+            """, [], [Scalar.Text, Scalar.Text, Scalar.Int32, Scalar.Text, Scalar.Boolean], bytes, 2);
+
+        async Task<ImmutableArray<Row>> Read(long limit)
+        {
+            using var buffer = plan.BeginBuffer();
+            await PostgresNpgsqlExecution.ProjectNestedAsync<Detail?>(db, null,
+                new(command with { MaximumResultBytes = limit }), buffer, default, null, utf8Text: true);
+            return buffer.Snapshot().Rows;
+        }
+
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => Read(size * 2L - 1));
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => Read(bytes - 1));
+        var rows = await Read(bytes);
+        Assert.Equal(2, rows.Length);
+        Assert.Same(rows[0][3], rows[1][3]);
+        Assert.Equal(new object?[] { new string('é', size), null, 37, "order", true }, rows[0].ToArray());
+        Assert.Equal(new object?[] { "終", null, -1, "order", false }, rows[1].ToArray());
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
