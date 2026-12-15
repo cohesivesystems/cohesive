@@ -5,111 +5,19 @@
 //! the journal has been atomically replaced.
 use super::*;
 use crate::{
-    host::journal::Storage,
+    host::journal::{Storage, decode_delivery},
     plan::{
-        Object,
-        application::{ChildRequest, ChildStep, Observation, Request as Bound, Wait, Work},
+        application::{Request as Bound, Work},
         fingerprint,
+        journal::{
+            Checkpoint, ChildRequest, ChildStep, Delivery, Event, FORMAT, History, Registration,
+            Reply, Resolution, Start, Ticket, Wait, WaitObservation as Observation,
+        },
     },
 };
-use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 
 mod checkpoint;
-use checkpoint::Checkpoint;
-
-// Capture and wait identities stay on v1 even after a physical upgrade.
-const FORMAT: &str = "keyed-batches-v1";
-
-#[derive(Serialize, Deserialize, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
-struct Start {
-    method: String,
-    body: Object,
-}
-
-// Include observation identity as well as position so a ticket cannot
-// advance a different instance or a different capture of the same request.
-#[derive(Serialize, Deserialize, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
-struct Ticket {
-    capture: String,
-    batch: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-enum Delivery {
-    Compact,
-    Start(Start),
-    Advance(Ticket),
-    Execute {
-        ticket: Ticket,
-        position: usize,
-    },
-    Drain(Ticket),
-    Resume {
-        ticket: Ticket,
-        position: usize,
-        registration: String,
-        observation: Observation,
-    },
-    Read {
-        method: String,
-        id: String,
-    },
-}
-
-#[derive(Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Registration {
-    instance: String,
-    request: Start,
-    rows: Vec<Json>,
-    capture: String,
-}
-
-#[derive(Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-enum Event {
-    Registered(Registration),
-    Dispatched {
-        instance: String,
-        ticket: Ticket,
-        requests: Vec<ChildRequest>,
-    },
-    Resolved {
-        instance: String,
-        ticket: Ticket,
-        // None selects only unstarted children of this dispatch.
-        position: Option<usize>,
-        replies: Vec<(usize, String, bool)>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        waits: Vec<(usize, Wait<i64>)>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        resume: Option<(String, Observation)>,
-        result: Option<(String, bool)>,
-    },
-    Committed {
-        instance: String,
-        ticket: Ticket,
-        positions: Vec<usize>,
-        result: Option<(String, bool)>,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct History {
-    format: String,
-    projection: String,
-    revision: String,
-    pins: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    checkpoint: Option<Checkpoint>,
-    events: Vec<Event>,
-}
-
 struct Instance<'a> {
     request: Start,
     capture: String,
@@ -175,13 +83,13 @@ impl Event {
     // must still pass normal replay, which rejects a consumed registration.
     fn is_retry(&self, owner: &str, delivery: &Delivery) -> Result<bool, String> {
         let (
-            Self::Resolved {
+            Self::Resolved(Resolution {
                 instance,
                 ticket,
                 position: Some(slot),
                 resume: Some((id, accepted)),
                 ..
-            },
+            }),
             Delivery::Resume {
                 ticket: incoming,
                 position,
@@ -344,7 +252,9 @@ impl Instance<'_> {
             // Never advance the clock or retire a registration before all
             // selected continuations have executed successfully.
             match &decision {
-                ChildStep::Returned(outcome, failed) => replies.push((i, outcome.clone(), *failed)),
+                ChildStep::Returned(outcome, failed) => {
+                    replies.push(Reply(i, outcome.clone(), *failed))
+                }
                 ChildStep::Waiting(wait) => waits.push((i, wait.clone())),
             }
             batch.record(
@@ -356,15 +266,15 @@ impl Instance<'_> {
             );
         }
         self.work.join_children(&batch.results)?;
-        Ok(Some(Event::Resolved {
+        Ok(Some(Event::Resolved(Resolution {
             instance: instance.into(),
             ticket: ticket.clone(),
             position,
             replies,
-            waits,
+            waits: (!waits.is_empty()).then_some(waits),
             resume,
             result: self.work.terminal.map(|(s, f)| (s.to_owned(), f)),
-        }))
+        })))
     }
 
     async fn commit(&mut self, live: &Live, instance: &str) -> Result<Event, String> {
@@ -493,13 +403,13 @@ impl Live {
                         return Err("duplicate journal registration".into());
                     }
                 }
-                Event::Resolved {
+                Event::Resolved(Resolution {
                     instance,
                     ticket,
                     position,
                     resume,
                     ..
-                } => {
+                }) => {
                     let state = states
                         .get_mut(instance)
                         .ok_or("unregistered journal instance")?;
@@ -567,8 +477,7 @@ impl Runtime {
         if !valid_id(instance) || instance.len() > 128 {
             return Err("invalid instance ID".into());
         }
-        let mut delivery: Option<Delivery> =
-            serde_json::from_slice(input).map_err(|e| e.to_string())?;
+        let mut delivery = decode_delivery::<Delivery>(input)?;
         let storage = Storage::lock(dir, "application")?;
         let mut history = match storage.read::<History>()? {
             Some(stored) if stored.checkpoint.is_none() && stored.events.is_empty() => {
@@ -690,15 +599,15 @@ mod tests {
             capture: "capture".into(),
             batch: 1,
         };
-        let event = Event::Resolved {
+        let event = Event::Resolved(Resolution {
             instance: "a".into(),
             ticket: ticket.clone(),
             position: Some(2),
             resume: Some(("id".into(), Observation::Clock(10))),
-            waits: vec![],
+            waits: None,
             replies: vec![],
             result: None,
-        };
+        });
         let resume = |batch, position, id: &str, at| Delivery::Resume {
             ticket: Ticket {
                 batch,

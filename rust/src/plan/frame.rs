@@ -2,12 +2,12 @@
 //! retain their existing envelopes. Preserve the original model bytes so an
 //! embedded query and its standalone export still share a placement pin.
 mod definitions;
-mod strict;
 pub use super::codec::APPLICATION_PROFILE;
 use super::codec::{
     ApplicationPayload, Capability, Endpoint, FRAME_FORMAT, FRAME_LIMIT, FRAME_MAGIC, INDEX_SUFFIX,
     Manifest, Repository,
 };
+use super::strict;
 #[cfg(all(test, feature = "host"))]
 mod tests;
 

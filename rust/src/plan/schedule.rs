@@ -2,12 +2,13 @@
 //! The adapter owns observation decoding and pending effect envelopes. Only the
 //! artifact selects successor states and terminal results.
 use super::{
-    Artifact, Catalog, Check, Kind, Object,
-    application::{Target, check_target},
+    Artifact, Catalog, Check, Kind,
+    application::check_target,
     codec::process::{Observation, Ownership, Spec, Table},
-    expect, valid_id,
+    expect,
+    journal::{Action, Record},
+    valid_id,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeSet;
 
@@ -114,33 +115,6 @@ impl Schedule {
             spec: p,
         })
     }
-}
-
-/// One delivery identity belongs to one instance. Reusing it with a different
-/// payload is an error. The journal stores inputs, never derived phase labels.
-#[derive(Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Record {
-    pub(crate) id: String,
-    action: Action,
-}
-
-#[derive(Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-enum Action {
-    Start(Object),
-    Settle {
-        case: String,
-        receipt: Option<String>,
-    },
-    Published,
-    Delivered {
-        contract: Target,
-        at: i64,
-    },
-    Clock(i64),
-    Cancel,
-    Finalize(String),
 }
 
 impl Schedule {

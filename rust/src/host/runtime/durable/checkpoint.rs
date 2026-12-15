@@ -4,44 +4,10 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-const COMPACTED: &str = "keyed-batches-v2";
+use crate::plan::journal::{COMPACTED, Change, Cursor};
+use serde::Serialize;
 // Physical policy of this opt-in local format, independent of batch width.
 const INTERVAL: usize = 32;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Checkpoint {
-    covered: u64,
-    instances: Vec<(Registration, Cursor)>,
-    changes: Vec<Change>,
-    // Sorted by registration. One digest binds the accepted delivery to
-    // its exact occurrence without retaining the historical event payload.
-    receipts: Vec<(String, String)>,
-    digest: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Change {
-    root: usize,
-    key: (String, String),
-    state: Object,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-enum Cursor {
-    Initial,
-    Inline {
-        completed: usize,
-        exit: Option<(String, bool)>,
-    },
-    // The last dispatch is retained even after joining for status and retries.
-    Children {
-        batch: usize,
-        steps: Vec<(Option<ChildStep>, Option<i64>)>,
-    },
-}
 
 fn digest(value: impl Serialize) -> Result<String, String> {
     let mut hash = Sha256::new();
@@ -190,13 +156,13 @@ impl History {
         for event in self.events.drain(..) {
             match event {
                 Event::Registered(saved) => cp.instances.push((saved, Cursor::Initial)),
-                Event::Resolved {
+                Event::Resolved(Resolution {
                     instance,
                     ticket,
                     position: Some(i),
                     resume: Some((id, observation)),
                     ..
-                } => {
+                }) => {
                     cp.receipts
                         .push((id, receipt_digest(&instance, &ticket, i, &observation)?));
                 }

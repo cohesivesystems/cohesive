@@ -1091,3 +1091,273 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) machine: Table,
     }
 }
+
+#[cfg(feature = "host")]
+pub(crate) mod journal {
+    use super::Target;
+    use crate::plan::Object;
+    use serde::{Deserialize, Serialize};
+    #[cfg(unix)]
+    pub(crate) const FORMAT: &str = "keyed-batches-v1";
+    #[cfg(unix)]
+    pub(crate) const COMPACTED: &str = "keyed-batches-v2";
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Action {
+        #[serde(rename = "cancel")]
+        Cancel,
+        #[serde(rename = "clock")]
+        Clock(i64),
+        #[serde(rename = "delivered")]
+        Delivered { contract: Target, at: i64 },
+        #[serde(rename = "finalize")]
+        Finalize(String),
+        #[serde(rename = "published")]
+        Published,
+        #[serde(rename = "settle")]
+        Settle {
+            case: String,
+            receipt: Option<String>,
+        },
+        #[serde(rename = "start")]
+        Start(Object),
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Record {
+        pub(crate) id: String,
+        pub(crate) action: Action,
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ScheduleDelivery {
+        pub(crate) revision: Option<String>,
+        pub(crate) record: Record,
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ScheduleJournal {
+        pub(crate) revision: String,
+        pub(crate) instance: String,
+        pub(crate) history: Vec<Record>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Wait<F> {
+        #[serde(rename = "checkpoint")]
+        Checkpoint { next: String },
+        #[serde(rename = "signal")]
+        Signal {
+            contract: Target,
+            #[serde(rename = "dueAt")]
+            due_at: F,
+            #[serde(rename = "retentionMs")]
+            retention_ms: u64,
+            received: String,
+            expired: String,
+        },
+        #[serde(rename = "timer")]
+        Timer {
+            #[serde(rename = "dueAt")]
+            due_at: F,
+            next: String,
+        },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum WaitObservation {
+        #[serde(rename = "clock")]
+        Clock(i64),
+        #[serde(rename = "continue")]
+        Continue,
+        #[serde(rename = "delivered")]
+        Delivered { contract: Target, at: i64 },
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Start {
+        pub(crate) method: String,
+        pub(crate) body: Object,
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Ticket {
+        pub(crate) capture: String,
+        pub(crate) batch: usize,
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Delivery {
+        #[serde(rename = "advance")]
+        Advance(Ticket),
+        #[serde(rename = "compact")]
+        Compact,
+        #[serde(rename = "drain")]
+        Drain(Ticket),
+        #[serde(rename = "execute")]
+        Execute { ticket: Ticket, position: usize },
+        #[serde(rename = "read")]
+        Read { method: String, id: String },
+        #[serde(rename = "resume")]
+        Resume {
+            ticket: Ticket,
+            position: usize,
+            registration: String,
+            observation: WaitObservation,
+        },
+        #[serde(rename = "start")]
+        Start(Start),
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Registration {
+        pub(crate) instance: String,
+        pub(crate) request: Start,
+        pub(crate) rows: Vec<serde_json::Value>,
+        pub(crate) capture: String,
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ChildRequest {
+        pub(crate) position: usize,
+        pub(crate) target: Target,
+        pub(crate) input: serde_json::Value,
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum ChildStep {
+        #[serde(rename = "returned")]
+        Returned(String, bool),
+        #[serde(rename = "waiting")]
+        Waiting(Wait<i64>),
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) struct Reply(pub(crate) usize, pub(crate) String, pub(crate) bool);
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Resolution {
+        pub(crate) instance: String,
+        pub(crate) ticket: Ticket,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub(crate) position: Option<usize>,
+        pub(crate) replies: Vec<Reply>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) waits: Option<Vec<(usize, Wait<i64>)>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) resume: Option<(String, WaitObservation)>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub(crate) result: Option<(String, bool)>,
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Event {
+        #[serde(rename = "committed")]
+        Committed {
+            instance: String,
+            ticket: Ticket,
+            positions: Vec<usize>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            result: Option<(String, bool)>,
+        },
+        #[serde(rename = "dispatched")]
+        Dispatched {
+            instance: String,
+            ticket: Ticket,
+            requests: Vec<ChildRequest>,
+        },
+        #[serde(rename = "registered")]
+        Registered(Registration),
+        #[serde(rename = "resolved")]
+        Resolved(Resolution),
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Cursor {
+        #[serde(rename = "children")]
+        Children {
+            batch: usize,
+            steps: Vec<(Option<ChildStep>, Option<i64>)>,
+        },
+        #[serde(rename = "initial")]
+        Initial,
+        #[serde(rename = "inline")]
+        Inline {
+            completed: usize,
+            #[serde(deserialize_with = "Option::deserialize")]
+            exit: Option<(String, bool)>,
+        },
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Change {
+        pub(crate) root: usize,
+        pub(crate) key: (String, String),
+        pub(crate) state: Object,
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Checkpoint {
+        pub(crate) covered: u64,
+        pub(crate) instances: Vec<(Registration, Cursor)>,
+        pub(crate) changes: Vec<Change>,
+        pub(crate) receipts: Vec<(String, String)>,
+        pub(crate) digest: String,
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct History {
+        pub(crate) format: String,
+        pub(crate) projection: String,
+        pub(crate) revision: String,
+        pub(crate) pins: std::collections::BTreeMap<String, String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) checkpoint: Option<Checkpoint>,
+        pub(crate) events: Vec<Event>,
+    }
+}

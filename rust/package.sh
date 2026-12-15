@@ -24,5 +24,5 @@ mkdir -p "$out/sdk/bin"
 cp "$out/release/cohesive" "$out/release/cohesive-runtime" "$out/sdk/bin/"
 tar -czf "$out/cohesive-sdk.tar.gz" \
   -C "$out/sdk" bin/cohesive bin/cohesive-runtime \
-  -C "$PWD/lean" lean-toolchain lakefile.toml lake-manifest.json Cohesive Cohesive.lean Bridge/Main.lean Examples Examples.lean Tests/Entities.lean Tests/Enums.lean Tests/References.lean Tests/SMT.lean Tests/Runtime.py Tests/Frame.py Tests/FrameCodecs.lean Tests/Definitions.py Tests/DefinitionPins.lean Tests/Queries.lean Tests/Queries.py Tests/Placement.py Tests/Aggregates.py Tests/Live.py Tests/ApplicationQueries.py Tests/DurablePacking.py Tests/ChildWait.lean Tests/OrderQueries.lean
+  -C "$PWD/lean" lean-toolchain lakefile.toml lake-manifest.json Cohesive Cohesive.lean Bridge/Main.lean Examples Examples.lean Tests/Entities.lean Tests/Enums.lean Tests/References.lean Tests/SMT.lean Tests/Runtime.py Tests/Frame.py Tests/FrameCodecs.lean Tests/JournalCodecs.lean Tests/Definitions.py Tests/DefinitionPins.lean Tests/Queries.lean Tests/Queries.py Tests/Placement.py Tests/Aggregates.py Tests/Live.py Tests/ApplicationQueries.py Tests/DurablePacking.py Tests/ChildWait.lean Tests/OrderQueries.lean
 echo "Created $out/cohesive-{sdk,service,fulfillment}.tar.gz"

@@ -470,11 +470,15 @@ def Effect.edges (instruction : Effect) : Except String (List Continuation) := d
 milliseconds supplied by the adapter. No observation names a continuation. -/
 inductive WaitObservation where
   /-- A new activation after a committed cut. -/
-  | activate
-  /-- The adapter observed time advancing. -/
-  | clock (atMs : Int)
-  /-- A payload-free signal arrived under an exact contract. -/
-  | delivered (contract : Ref) (atMs : Int)
+  | «continue»
+  /-- The adapter observed time advancing, in milliseconds. -/
+  | clock : Int → WaitObservation
+  /-- A payload-free signal arrived under an exact contract at the given millisecond. -/
+  | delivered (contract : Ref) («at» : Int)
+  deriving Lean.ToJson, Lean.FromJson
+
+/-- A committed checkpoint resumes on activation. The persisted token is `continue`. -/
+@[match_pattern] abbrev WaitObservation.activate := WaitObservation.«continue»
 
 /-- Reference decision for an admitted cut, timer or signal/deadline pair.
 The adapter checks registration and deduplicates deliveries before calling.

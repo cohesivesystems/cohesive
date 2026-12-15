@@ -411,6 +411,8 @@ def check_schedule(directory):
         assert resume(instance, "begin", start, pin=None) == state
         assert resume(instance, events[-1], inputs[events[-1]]) == state
     assert outcomes == {"Confirmed", "Refused", "Expired", "cancelled", "reconcile"}
+    journals = [directory / f"trace{i}.journal" for i in range(len(fixtures))]
+    run("lake", "env", "lean", "--run", "Tests/JournalCodecs.lean", *journals)
 
     resume("probe", "begin", {"start": {"order": "42", "dueAt": "bad"}}, error="expected Integer")
     resume("probe", "begin", start)

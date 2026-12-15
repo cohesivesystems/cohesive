@@ -1,4 +1,4 @@
-//! Cross-language vectors from the Lean schema, transition, process, query and application fixtures.
+//! Cross-language vectors from the portable Lean declarations and interpreter.
 //! CI checks the fixture against Lean. Cargo tests need only the checked-in bytes.
 use super::{codec::*, model::enum_catalog};
 use serde::{Serialize, de::DeserializeOwned};
@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 #[cfg(feature = "host")]
 mod application;
+#[cfg(all(feature = "host", unix))]
+mod journal;
 #[cfg(feature = "host")]
 mod process;
 mod query;

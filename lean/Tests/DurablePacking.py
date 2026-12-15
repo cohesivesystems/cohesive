@@ -349,6 +349,7 @@ def check(bundle, deployment, env, suites, seed, cases):
     assert send(first["next"], COHESIVE_QUERY_MAX_ROWS="1") == final
     assert send(instance="other")["outcome"] == "Unavailable"
     send(start(6), error="conflicting instance request")
+    run("lake", "env", "lean", "--run", "Tests/JournalCodecs.lean", journal)
     check_periodic(root, send, fixture, seed, interrupt)
     print(f"{deployment.stem} matched {len(observations)} Lean wait decisions and child restart checks.")
     print(f"{deployment.stem} inline and child packing each matched {len(cases)} Lean runs. "
@@ -501,6 +502,10 @@ def check_waits(root, send, slot, observations, interrupt):
         assert deliver(decision) == partial
         assert deliver(partial["next"]) == blocked
         suffix = journal.read_bytes()
+        # Resolve the actual v1 and v2 bodies through the Lean types. The
+        # compacted journal retains a live wait and a non-empty replay tail.
+        run("lake", "env", "lean", "--run", "Tests/JournalCodecs.lean",
+            root / "confirmed" / journal.name, journal)
         for change, error in [
             (lambda h: h["checkpoint"]["receipts"].clear(), "invalid journal checkpoint"),
             (lambda h: h["checkpoint"]["changes"][0]["state"].update(units=4),
@@ -509,6 +514,9 @@ def check_waits(root, send, slot, observations, interrupt):
             (lambda h: h.update(format="keyed-batches-v1"), "unsupported journal format"),
             (lambda h: h.update(pins={}), "revision or physical pins"),
             (lambda h: h["events"][-1]["resolved"].update(waits=[]), "inconsistent child reply"),
+            (lambda h: h["checkpoint"].update(invented=True), "unknown field"),
+            (lambda h: h["events"][-1]["resolved"].pop("result"), "missing field"),
+            (lambda h: h["events"][-1]["resolved"].update(resume=None), "invalid type"),
         ]:
             history = json.loads(suffix)["model"]
             change(history)

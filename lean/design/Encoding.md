@@ -239,6 +239,7 @@ running Lean.
 | [Artifact frames](../Cohesive/Portable/FrameWire.lean) and [requirements](../Cohesive/Portable/Requirements.lean) | Digest envelope, manifest, profile constants and capability tokens | Header boundaries, canonical bytes, derived requirements, hashes and pin diagnostics |
 | [Application envelopes](../Cohesive/Portable/ApplicationWire.lean) | Modules, endpoints, status pairs, application catalog and framed payload | Target resolution, ordered response coverage, route collisions, capability and fingerprint checks |
 | [Workflow layout](../Cohesive/Portable/WorkflowWire.lean) | `Process<Flow>`, tasks, operands, branches and joins | Lexical bindings, exact dependencies, outcomes, continuation reachability and limits |
+| [Durable journals](../Cohesive/Portable/JournalWire.lean) | Schedule records, keyed deliveries and events, bound waits, checkpoint cursors and journal profiles | Storage locks, canonical byte comparison, receipt digests, replay and compaction |
 | Process policies, effects and [schedule](../Cohesive/Portable/Schedule.lean) | Typed clauses, effects, observations and schedule specification | Adapter support, wait arbitration, replay and cleanup |
 
 The [schema projection](../Cohesive/Portable/SchemaWire.lean) flattens the
@@ -385,8 +386,8 @@ The generated `Effect` covers all 15 process effects. Only `durableCut`,
 [Child admission](../../rust/src/plan/application/process/waits.rs) further
 restricts these forms. For example, a guarded signal can be represented
 but cannot run locally. The [Shipping scheduler](../../rust/src/plan/schedule.rs)
-consumes a separate schedule specification. Runtime receipts, checkpoints
-and replay logic remain owned by Rust.
+consumes a separate schedule specification. The [journal projection](#durable-journals-and-replay)
+describes the records that survive a restart.
 
 Priority conventions differ. [C# clauses](../../src/Cohesive.Processes/IR/ProcessAwaitClauses.cs)
 favor larger values. Lean child waits require unsigned 64-bit priorities
@@ -394,7 +395,54 @@ with delivery strictly below the deadline. An eligible delivery at the
 deadline wins. The codec preserves the numbers and does not translate
 between scheduler conventions.
 
+#### Durable journals and replay
+
+[JournalWire](../Cohesive/Portable/JournalWire.lean) defines two local
+contracts. A schedule journal records a pinned instance and the sequence of
+accepted observations. The schedule table determines phases and outstanding
+effects. A keyed application history spans multiple instances. It retains
+the initial query rows, exact plan pins and ordered events. A checkpoint
+can replace a verified prefix, preserving changed rows, child progress and
+retry receipts. Both contracts use the existing digest envelope.
+
+A delivery proposes an action. A recorded event includes the consequences
+that replay must reproduce. For example, a child resume carries a ticket,
+position, wait registration and [observation](../Cohesive/Portable/Process.lean).
+It cannot provide a successor label. The runtime resolves the observation
+against the bound wait, reruns the authored branch and compares the complete
+resolution, including child failures and any parent exit. A changed scan
+time can conflict even when both times lead to the same outcome.
+
+The wire profiles retain the following distinctions.
+
+- The `keyed-batches-v1` identity domain survives the physical upgrade to
+  `keyed-batches-v2`. A v2 journal has a checkpoint and a replay tail.
+- `position` and `result` must be present in a resolution. JSON null
+  selects all unstarted children or denotes a pending parent respectively.
+  `waits` and `resume` are omitted when absent. Each reply is a flat
+  triple of original row position, outcome and failure flag.
+- Query rows and child payloads are open until checked against the pinned
+  definitions. Positions fit the native host's index width. Wait times
+  are signed 64-bit milliseconds. A bound deadline replaces the planner's
+  input slot before serialization.
+
+The [Unix reader](../../rust/src/host/journal.rs) verifies the digest and
+streams the typed encoding against the stored model bytes. This adds a
+linear pass without a second journal-sized output buffer. A re-sealed
+record with duplicate keys, changed field order or extra whitespace fails
+before replay. External deliveries allow ordinary formatting and reject
+duplicate keys. The writer preserves the original Rust field order used by
+capture hashes, child registrations and checkpoint seals. Lean's JSON
+projection checks structure and is unsuitable for computing these byte pins.
+
 #### C# contracts and differences
+
+- The C# [checkpoint serializer](../../src/Cohesive.Storage/Processes/ProcessDurableCheckpointJsonSerializer.cs)
+  checks canonical representation. Its [compatibility validator](../../src/Cohesive.Storage/Processes/ProcessCheckpointCompatibilityValidator.cs)
+  and [operation replay host](../../src/Cohesive.Storage/Processes/ProcessOperationReplayHost.cs)
+  separately check the pinned plan and occurrence evidence. Rust uses this
+  separation for local journals. C# checkpoint v8, distributed worker leases
+  and the PostgreSQL receipt table are separate storage contracts.
 
 - C# [application endpoint documents](../../src/Cohesive.Application/ApplicationEndpointDocument.cs)
   support inspection. The [API contract](../../src/Cohesive.Api/ApiContractDocument.cs)
@@ -446,11 +494,12 @@ lake env lean Tests/TransitionCodecs.lean > ../rust/src/plan/transition_vectors.
 lake env lean Tests/ProcessCodecs.lean > ../rust/src/plan/process_vectors.json
 lake env lean Tests/QueryCodecs.lean > ../rust/src/plan/query_vectors.json
 lake env lean Tests/ApplicationCodecs.lean > ../rust/src/plan/application_vectors.json
+lake env lean --run Tests/JournalCodecs.lean > ../rust/src/plan/journal_vectors.json
 cargo test --manifest-path ../rust/Cargo.toml --locked codec_tests
 cargo test --manifest-path ../rust/Cargo.toml --locked plan::frame
 ```
 
-CI regenerates the Rust source and all five fixtures and checks for drift.
+CI regenerates the Rust source and all six fixtures and checks for drift.
 The [schema fixture](../Tests/SchemaCodecs.lean) covers integer limits, a
 Unicode token, nested query output, selectors and a renamed read column.
 The [transition fixture](../Tests/TransitionCodecs.lean) verifies two models
@@ -468,6 +517,11 @@ The [application fixture](../Tests/ApplicationCodecs.lean) verifies that
 both publication profiles contain the same model. [Rust application tests](../../rust/src/plan/codec_tests/application.rs)
 check dispatch, status order, state ownership, verification, exact nested
 query bytes and framed loading.
+The [journal fixtures](../Tests/JournalCodecs.lean) exercise schedule actions,
+both application profiles and all child waits. [Rust tests](../../rust/src/plan/codec_tests/journal.rs)
+read the Lean examples. The [schedule](../Tests/Runtime.py) and
+[durable packing](../Tests/DurablePacking.py) suites also read actual
+Rust journal models back through the Lean declarations.
 The packaged [frame suite](../Tests/Frame.py) checks unframed, original and
 indexed artifacts with [Lean's reader](../Tests/FrameCodecs.lean), including
 a non-ASCII payload. [Rust frame tests](../../rust/src/plan/frame/tests.rs)

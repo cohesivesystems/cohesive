@@ -297,6 +297,24 @@ the registration and its evidence. The `keyed-batches-v1` identifier is
 SHA-256 over the compact JSON tuple of ticket, position and bound wait.
 The field order and wire names are part of that format.
 
+### Inspecting journal records
+
+[Lean](../lean/Cohesive/Portable/JournalWire.lean) defines the persisted
+records and the smaller set of inputs accepted from a driver. For example,
+a resume supplies only the ticket, child position, registration and observation.
+The Rust interpreter computes the reply, next wait and parent outcome.
+[The encoding contract](../lean/design/Encoding.md#durable-journals-and-replay)
+specifies omitted fields, explicit nulls and the original positional tuples.
+
+The reader verifies the checksum and compares the stored model with the
+generated writer byte for byte before replay. This requires one additional
+linear pass over a journal, including its checkpoint. Existing writer
+output remains usable. Keep the original file intact. Pretty-print a copy
+for inspection, since even a re-sealed model with changed field order or
+whitespace fails admission.
+
+### Filesystem requirements
+
 Use a private, trusted directory on a local Unix filesystem with file
 locking, atomic rename and file and directory sync. The journal contains
 plaintext requests, observations and query results. Checksums detect corruption. They

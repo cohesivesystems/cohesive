@@ -1281,7 +1281,13 @@ with an integer input field, or `await scanned until item.dueAt retainMs
 See [confirmReservation](Examples/DurablePacking.lean) and the
 [restart driver](../rust/DURABLE.md#suspend-a-child-until-a-scan).
 `IR.Process.Effect.resumeWait` selects a continuation from an explicit
-observation in Lean. The native journal owns persistence and retries.
+observation in Lean. The same observation type drives the
+[generated journal codecs](design/Encoding.md#durable-journals-and-replay).
+For example, `.activate` is encoded as `"continue"`. Rust checks retries
+against accepted observations in the replay tail or their sealed receipts.
+In low-level Lean code, `.activate` is a pattern alias for the `continue`
+constructor. Use positional time arguments such as `.clock 10` or
+`.delivered scanned 20` when constructing observations.
 [Journal compaction](../rust/DURABLE.md#compact-the-application-journal)
 is a host operation. It preserves active waits and requires no workflow change.
 

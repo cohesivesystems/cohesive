@@ -4,9 +4,15 @@
 //! An adapter receives pending work only after the journal is synchronized.
 use crate::{
     Schedule,
-    plan::{Artifact, package_raw, schedule::Record, valid_id},
+    plan::{
+        Artifact,
+        journal::{ScheduleDelivery, ScheduleJournal},
+        package_raw,
+        strict::Exact,
+        valid_id,
+    },
 };
-use serde::{Deserialize, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 use std::{
     fs::{self, File},
@@ -14,19 +20,42 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Journal {
-    revision: String,
-    instance: String,
-    history: Vec<Record>,
+// Deliveries allow ordinary JSON formatting. Reject duplicate properties
+// before an open input map can silently retain only the last occurrence.
+pub(super) fn decode_delivery<T: DeserializeOwned>(input: &[u8]) -> Result<Option<T>, String> {
+    let Exact(value) = serde_json::from_slice(input).map_err(|e| e.to_string())?;
+    serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Delivery {
-    revision: Option<String>,
-    record: Record,
+// A stored model must have exactly the encoding the typed writer produces.
+// Compare as it serializes to avoid allocating another journal-sized buffer.
+struct Expected<'a>(&'a [u8]);
+
+impl Write for Expected<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.strip_prefix(bytes).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "noncanonical journal record",
+            )
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn restore<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, String> {
+    let model = Artifact::verified_model(bytes)?;
+    let value: T = serde_json::from_str(model).map_err(|e| format!("journal: {e}"))?;
+    let mut expected = Expected(model.as_bytes());
+    serde_json::to_writer(&mut expected, &value).map_err(|e| e.to_string())?;
+    if !expected.0.is_empty() {
+        return Err("noncanonical journal record".into());
+    }
+    Ok(value)
 }
 
 impl Schedule {
@@ -44,24 +73,23 @@ impl Schedule {
         if !valid_id(instance) || instance.len() > 128 {
             return Err("invalid instance ID".into());
         }
-        let delivery: Option<Delivery> =
-            serde_json::from_slice(input).map_err(|e| e.to_string())?;
+        let delivery = decode_delivery::<ScheduleDelivery>(input)?;
         let storage = Storage::lock(dir, instance)?;
-        let mut journal = match storage.read::<Journal>()? {
+        let mut journal = match storage.read::<ScheduleJournal>()? {
             Some(j) => {
                 if j.revision != self.revision || j.instance != instance || j.history.is_empty() {
                     return Err("journal instance or revision mismatch".into());
                 }
                 j
             }
-            None => Journal {
+            None => ScheduleJournal {
                 revision: self.revision.clone(),
                 instance: instance.into(),
                 history: vec![],
             },
         };
         let mut changed = false;
-        if let Some(Delivery { revision, record }) = delivery {
+        if let Some(ScheduleDelivery { revision, record }) = delivery {
             match journal.history.iter().position(|r| r.id == record.id) {
                 Some(i) if journal.history[i] != record => {
                     return Err("conflicting observation ID".into());
@@ -114,11 +142,9 @@ impl<'a> Storage<'a> {
         })
     }
 
-    pub(super) fn read<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>, String> {
+    pub(super) fn read<T: DeserializeOwned + Serialize>(&self) -> Result<Option<T>, String> {
         match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_str(Artifact::verified_model(&bytes)?)
-                .map(Some)
-                .map_err(|e| e.to_string()),
+            Ok(bytes) => restore(&bytes).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.to_string()),
         }
@@ -152,5 +178,32 @@ impl<'a> Storage<'a> {
         File::open(self.dir)
             .and_then(|d| d.sync_all())
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::journal::Delivery;
+
+    #[test]
+    fn duplicate_domain_properties_are_rejected_on_delivery_and_recovery() {
+        let offered = br#"{"start":{"method":"pack","body":{"sku":"X","\u0073ku":"Y"}}}"#;
+        let error = decode_delivery::<Delivery>(offered).unwrap_err();
+        assert!(error.contains("duplicate property"), "{error}");
+        let stored = r#"{"revision":"r","instance":"x","history":[{"id":"i","action":{"start":{"sku":"Y"}}}]}"#;
+        let bytes = crate::package(stored).unwrap();
+        let decoded: ScheduleJournal = restore(bytes.as_bytes()).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), stored);
+        // Reseal both edits. The typed writer would silently discard the
+        // first value or the extra whitespace if we accepted these bytes.
+        for changed in [
+            stored.replace(r#""sku":"Y""#, r#""sku":"X","\u0073ku":"Y""#),
+            stored.replacen('{', "{ ", 1),
+        ] {
+            let bytes = crate::package(&changed).unwrap();
+            let error = restore::<ScheduleJournal>(bytes.as_bytes()).unwrap_err();
+            assert!(error.contains("noncanonical journal"), "{error}");
+        }
     }
 }

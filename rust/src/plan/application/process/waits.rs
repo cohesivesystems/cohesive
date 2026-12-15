@@ -1,9 +1,9 @@
 //! The local adapter admits only waits it can settle from explicit observations.
 //! Labels come from the linked artifact. Input slots become absolute times
 //! when a child suspends, so replay never consults a clock or a signal source.
-use super::{Check, Kind, Node, Prepared, Row, Shape, Target, Test, Value, expect};
+use super::{Check, Kind, Node, Prepared, Row, Shape, Test, Value, expect};
 use crate::plan::application::check_target;
-use serde::{Deserialize, Serialize};
+use crate::plan::journal::{Wait, WaitObservation as Observation};
 use std::collections::BTreeSet;
 
 use crate::plan::codec::process::{
@@ -31,31 +31,8 @@ fn deadline(input: &Shape, path: ValuePath) -> Check<usize> {
     Ok(slot)
 }
 
-/// D is an input slot during planning and a recorded millisecond instant
-/// during execution. Persisted edges are validated by replay before use.
-#[derive(Serialize, Deserialize, PartialEq, Clone)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub(crate) enum Wait<D> {
-    Checkpoint {
-        next: String,
-    },
-    Timer {
-        due_at: D,
-        next: String,
-    },
-    Signal {
-        contract: Target,
-        due_at: D,
-        retention_ms: u64,
-        received: String,
-        expired: String,
-    },
-}
-
+// A deadline is a slot while preparing the process. Each activation
+// binds it to the exact millisecond instant retained by the journal.
 impl Wait<usize> {
     pub(super) fn checkpoint(edge: Continuation) -> Check<Self> {
         Ok(Self::Checkpoint {
@@ -138,15 +115,6 @@ impl Wait<usize> {
             },
         }
     }
-}
-
-/// Evidence from the trusted driver. It cannot supply a successor or a result.
-#[derive(Serialize, Deserialize, PartialEq, Clone)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum Observation {
-    Continue,
-    Clock(i64),
-    Delivered { contract: Target, at: i64 },
 }
 
 impl Observation {
@@ -250,6 +218,7 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::application::Target;
 
     #[test]
     fn only_continue_crosses_a_checkpoint_and_only_a_due_clock_crosses_a_timer() {

@@ -89,7 +89,9 @@ and scored evaluation remain open under #725.
    expressions, validation, transition bodies, relational query operators,
    native workflow and process contracts, application catalogs, operation
    envelopes, endpoints, framed payloads, digest wrappers, capability tokens
-   and manifests. Rust recomputes application demands and checks each query's
+   and manifests. [Journal contracts](Cohesive/Portable/JournalWire.lean)
+   also generate the schedule and keyed replay records, including checkpoints.
+   Rust recomputes application demands and checks each query's
    scope and result layout before choosing a physical plan.
 2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
    Store validates a caller-supplied quantity and reuses it for compensation.

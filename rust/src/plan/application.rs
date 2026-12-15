@@ -12,7 +12,7 @@ pub(crate) use process::StepExecutor;
 #[cfg(feature = "host")]
 pub(super) use process::dependencies as workflow_dependencies;
 #[cfg(all(unix, feature = "host"))]
-pub(crate) use process::{ChildRequest, ChildStep, Observation, Request, Wait, Work};
+pub(crate) use process::{Request, Work};
 #[cfg(feature = "host")]
 use serde_json::Value as Json;
 use serde_json::value::RawValue;

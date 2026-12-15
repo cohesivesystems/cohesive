@@ -5,6 +5,7 @@ import Cohesive.Syntax.Transition
 import Cohesive.Syntax.Workflow
 import Cohesive.Portable.ApplicationJson
 import Cohesive.Portable.Definitions
+import Cohesive.Portable.JournalWire
 
 /-!
 # Authoring an application for the portable runtime

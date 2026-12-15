@@ -2,6 +2,9 @@
 //! are admitted before execution. A task references one immutable catalog slot.
 mod waits;
 use super::{Action, Application, Linker, Target};
+use crate::plan::journal::Wait;
+#[cfg(unix)]
+use crate::plan::journal::{ChildRequest, ChildStep};
 use crate::plan::{
     Bindings, Catalog, Check, Expr, Failure, Kind, Object, Row, Shape, Value, expect, valid_id,
     validation,
@@ -10,7 +13,6 @@ use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
-pub(crate) use waits::{Observation, Wait};
 
 use crate::plan::codec::process::{
     Arbitration, Arg, Branch, Flow, Iteration, Join, JoinFailure, JoinMode, JoinPolicy, Recovery,
@@ -1359,26 +1361,6 @@ impl Prepared {
             done: exit(next)?,
         })
     }
-}
-
-// The operation, position, and typed payload are re-derived on restore.
-// A worker can select a registered request but cannot supply its inputs.
-#[cfg(unix)]
-#[derive(serde::Serialize, Deserialize, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ChildRequest {
-    pub(crate) position: usize,
-    target: Target,
-    input: Json,
-}
-
-/// A single activation either publishes a wait or finishes the occurrence.
-#[cfg(unix)]
-#[derive(Clone, serde::Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum ChildStep {
-    Returned(String, bool),
-    Waiting(Wait<i64>),
 }
 
 /// Replay cursor over one immutable result. Only row positions and terminal

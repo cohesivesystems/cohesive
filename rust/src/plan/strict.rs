@@ -1,10 +1,10 @@
-//! Decode the semantic tree without collapsing duplicate keys or rounding
+//! Decode model and delivery trees without collapsing duplicate keys or rounding
 //! numbers through f64. Serde's normal recursion limit still applies.
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
 
-pub(super) struct Exact(pub(super) Value);
+pub(crate) struct Exact(pub(crate) Value);
 
 impl<'de> Deserialize<'de> for Exact {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {

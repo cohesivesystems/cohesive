@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 pub(crate) mod application;
 mod codec;
+#[cfg(feature = "host")]
+pub(crate) use codec::journal;
 #[cfg(test)]
 mod codec_tests;
 mod collection;
@@ -19,6 +21,7 @@ pub(crate) mod query;
 mod reads;
 #[cfg(feature = "host")]
 pub(crate) mod schedule;
+pub(crate) mod strict;
 mod transitions;
 mod typescript;
 mod validation;
