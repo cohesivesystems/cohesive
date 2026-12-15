@@ -80,6 +80,40 @@ public sealed class PostgresNpgsqlExecutionTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task CachedWireModesReadOnlyTheCurrentLengthAndKeepIntegerFallback()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        await using var cmd = db.CreateCommand("""
+            SELECT value, n::int4, (n::bigint << 40)
+            FROM (VALUES (1, 'abcd'), (2, ''), (3, 'π'), (4, 'abcde')) AS v(n, value)
+            ORDER BY n
+            """);
+        await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess);
+        var modes = new PostgresArrayReadMode[3];
+        // Enough for int4, too small for int8. Reuse stale bytes after shorter text.
+        var bytes = new byte[sizeof(int)];
+        var budget = new PostgresNpgsqlResultBudget(4 * (sizeof(int) + sizeof(long)) + 11);
+        var n = 0;
+        foreach (var text in new[] { "abcd", "", "π", "abcde" })
+        {
+            Assert.True(await reader.ReadAsync());
+            n++;
+            Assert.Equal(text, (await Read(0, Scalar.Text)).Reference);
+            Assert.Equal(n, (await Read(1, Scalar.Int32)).Int32);
+            Assert.Equal((long)n << 40, (await Read(2, Scalar.Int64)).Int64);
+        }
+        Assert.False(await reader.ReadAsync());
+        Assert.Equal(budget.MaximumBytes, budget.ConsumedBytes);
+
+        async ValueTask<PostgresArrayCell> Read(int ordinal, Scalar type)
+        {
+            Assert.False(await reader.IsDBNullAsync(ordinal));
+            return await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, ordinal, type,
+                budget, default, buffered: false, bytes, utf8Text: true, modes);
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task PositionedIntegersReuseScratchWithoutConsumingAdjacentFields()
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
