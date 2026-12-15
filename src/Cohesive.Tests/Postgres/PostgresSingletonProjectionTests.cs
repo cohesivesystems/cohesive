@@ -472,8 +472,9 @@ public sealed class PostgresSingletonProjectionTests
     public void Requires_a_complete_key_and_direct_root_assignments(string variant, bool admitted)
     {
         var domain = new DomainModelBuilder();
-        var parents = domain.Entity<Parent>("singleton/parent");
-        var children = domain.Entity<Child>("singleton/child");
+        // Exercise distinct qualified shapes with the same local name and key path.
+        var parents = domain.Entity<Parent>("parents/entry");
+        var children = domain.Entity<Child>("children/entry");
         var reference = children.References(c => c.ParentId, parents);
         var bindings = PostgresPersistenceBindings.Define(new("db"), b =>
         {
@@ -505,6 +506,15 @@ public sealed class PostgresSingletonProjectionTests
         });
 
         var artifact = bindings.Prepare(query.CompilationRequest);
+        if (variant == "key")
+        {
+            var sql = artifact.Statement.Text;
+            Assert.Contains("AS \"entry__Id\"", sql);
+            Assert.Contains("AS \"entry__Id__", sql);
+            Assert.DoesNotContain("shape_entity_parents_entry", sql);
+            Assert.Contains("AS \"__presence__shape_entity_children_entry\"", sql);
+            Assert.Equal(sql, bindings.Prepare(query.CompilationRequest).Statement.Text);
+        }
         if (variant is "key" or "schema" or "reverse")
         {
             // Only the schema-backed lookup can rely on the column for both the

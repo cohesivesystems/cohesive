@@ -1093,7 +1093,7 @@ public sealed partial class PostgresRelationQueryCompiler
             foreach (var field in fields)
             {
                 var valueContract = RequireValueContract(field.Input);
-                var alias = BoundValueAlias(field.Input.Binding, field.Input.Field.Shape, field.Input.Field.Path);
+                var alias = ValueAlias(field.Input.Field.Shape, field.Input.Field.Path);
                 ScopedValue value;
                 if (table is null)
                 {
@@ -1176,8 +1176,8 @@ public sealed partial class PostgresRelationQueryCompiler
                 right = EnsureOuterPresenceMarkers(right, traversal.Id);
             }
 
-            var leftAlias = RelationAlias($"{ShapeAlias(contract.FromShape)}_rows");
-            var rightAlias = RelationAlias($"{ShapeAlias(contract.ResultShape)}_rows");
+            var leftAlias = RelationAlias($"{LocalShapeAlias(contract.FromShape)}_rows");
+            var rightAlias = RelationAlias($"{LocalShapeAlias(contract.ResultShape)}_rows");
             var leftEnvironment = CreateEnvironment(left, leftAlias);
             var rightEnvironment = CreateEnvironment(right, rightAlias);
 
@@ -1226,7 +1226,7 @@ public sealed partial class PostgresRelationQueryCompiler
                 var physical = ResolveField(table, field.Input.Id, contract.Input.Traversal);
                 var valueContract = RequireValueContract(field.Input);
                 ValidatePhysicalValue(valueContract, physical, contract.Input.Traversal, field.Input.Id);
-                var alias = BoundValueAlias(field.Input.Binding, field.Input.Field.Shape, field.Input.Field.Path);
+                var alias = ValueAlias(field.Input.Field.Shape, field.Input.Field.Path);
                 builder.Select(SqlExpression.Column(tableAlias, physical.ColumnName), alias);
                 values.Add(new(field.Input.Binding, field.Input.Field.Path), new(
                     alias,
@@ -1263,7 +1263,7 @@ public sealed partial class PostgresRelationQueryCompiler
         Scope CompileProject(RelationQueryExecutionNode execution, ProjectQueryNode project)
         {
             var input = CompileUnaryInput(execution);
-            var alias = RelationAlias($"{ShapeAlias(project.ResultShape)}_input");
+            var alias = RelationAlias($"{LocalShapeAlias(project.ResultShape)}_input");
             var environment = CreateEnvironment(input, alias);
             var builder = new SqlSelectBuilder(input.Query, alias);
             Dictionary<FieldKey, ScopedValue> values = [];
@@ -1275,7 +1275,7 @@ public sealed partial class PostgresRelationQueryCompiler
                     assignment.ValueSite,
                     environment,
                     requireNonNull: false);
-                var resultAlias = BoundValueAlias(project.ResultBinding, project.ResultShape, assignment.Definition.Target);
+                var resultAlias = ValueAlias(project.ResultShape, assignment.Definition.Target);
                 builder.Select(compiled.Expression, resultAlias);
                 values.Add(new(project.ResultBinding, assignment.Definition.Target), compiled.ToScoped(resultAlias,
                     assignment.Definition.Id));
@@ -1439,7 +1439,7 @@ public sealed partial class PostgresRelationQueryCompiler
             if (ExactContributors) throw Fail(PostgresRelationQueryCompilationDiagnosticCodes.ResultObservabilityUnsupported,
                 "Aggregation requires contributor-set aggregation, which this native target does not yet realize.", aggregate.Id);
             var input = CompileUnaryInput(execution);
-            var alias = RelationAlias($"{ShapeAlias(aggregate.ResultShape)}_input");
+            var alias = RelationAlias($"{LocalShapeAlias(aggregate.ResultShape)}_input");
             var environment = CreateEnvironment(input, alias);
             var builder = new SqlSelectBuilder(input.Query, alias);
             Dictionary<FieldKey, ScopedValue> values = [];
@@ -1658,7 +1658,7 @@ public sealed partial class PostgresRelationQueryCompiler
 
         TerminalResult CompileTerminal(Scope scope)
         {
-            var alias = RelationAlias($"{ShapeAlias(branch.Shape)}_result");
+            var alias = RelationAlias($"{LocalShapeAlias(branch.Shape)}_result");
             var environment = CreateEnvironment(scope, alias);
             var builder = new SqlSelectBuilder(scope.Query, alias);
             var resultFields = ImmutableArray.CreateBuilder<PostgresRelationQueryResultFieldBinding>();
@@ -3308,7 +3308,7 @@ public sealed partial class PostgresRelationQueryCompiler
                 var key = new FieldKey(binding, identity.SemanticPath);
                 var alias = values.TryGetValue(key, out var selectedIdentity)
                     ? selectedIdentity.Alias
-                    : BoundValueAlias(binding, table.Shape, identity.SemanticPath);
+                    : ValueAlias(table.Shape, identity.SemanticPath);
                 if (selectedIdentity.Alias is null)
                 {
                     builder.Select(SqlExpression.Column(tableAlias, identity.ColumnName), alias);
@@ -3325,7 +3325,7 @@ public sealed partial class PostgresRelationQueryCompiler
                 var key = new FieldKey(binding, reference.SemanticPath);
                 var alias = values.TryGetValue(key, out var selectedReference)
                     ? selectedReference.Alias
-                    : BoundValueAlias(binding, table.Shape, reference.SemanticPath);
+                    : ValueAlias(table.Shape, reference.SemanticPath);
                 if (selectedReference.Alias is null)
                 {
                     builder.Select(SqlExpression.Column(tableAlias, reference.ColumnName), alias);
@@ -3683,16 +3683,13 @@ public sealed partial class PostgresRelationQueryCompiler
 
         string RelationAlias(string hint) => relationAliases.Allocate(hint, hint, fallback: "rows");
 
-        string BoundValueAlias(ValueBindingId binding, QualifiedShapeId shape, FieldPath path) =>
-            ValueAlias(BindingAlias(binding), ValueAlias(shape, path));
-
         string ValueAlias(QualifiedShapeId shape, FieldPath path)
         {
             var graph = shape.GraphId.Value;
             var semanticShape = shape.ShapeId.Value;
             var semanticPath = PathKey(path);
             return valueAliases.Allocate(
-                $"{ShapeAlias(shape)}__{PathAlias(path)}",
+                $"{LocalShapeAlias(shape)}__{PathAlias(path)}",
                 $"{graph.Length}:{graph}|{semanticShape.Length}:{semanticShape}|{semanticPath.Length}:{semanticPath}",
                 fallback: "value");
         }
@@ -3722,6 +3719,15 @@ public sealed partial class PostgresRelationQueryCompiler
 
         string BindingAlias(ValueBindingId binding) =>
             bindingAliases.GetValueOrDefault(binding, "binding");
+
+        // Intermediate names recur at every SQL scope. Keep the local label once,
+        // and let the allocator distinguish collisions using the full shape and path.
+        static string LocalShapeAlias(QualifiedShapeId shape)
+        {
+            var name = ShapeAlias(shape);
+            var separator = name.LastIndexOfAny(['.', '/']);
+            return separator >= 0 && separator + 1 < name.Length ? name[(separator + 1)..] : name;
+        }
 
         static string ShapeAlias(QualifiedShapeId shape)
         {

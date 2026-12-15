@@ -734,7 +734,10 @@ sealed class LoadSearchDto
 Compiler-generated aliases are deterministic readability aids derived from semantic shape names, bindings, field
 paths, and operation roles. Final result aliases retain canonical output paths (`customerName`), while intermediate
 values preserve their context (`Customer__name`) and derived rowsets describe their role (`LoadSearchDto_result`).
-Punctuation is normalized safely. Repeated names receive stable suffixes, and names longer than PostgreSQL's standard
+Intermediate columns use the local shape name once. For example, `sales/order` yields `order__Id`.
+The full shape and path still distinguish competing names. Result bindings and hidden presence aliases retain
+their original names. Recompiling can change SQL text and the artifact fingerprint. Persisted statements
+keep their original SQL. Punctuation is normalized safely. Repeated names receive stable suffixes, and names longer than PostgreSQL's standard
 63-byte identifier limit are shortened at a Unicode scalar boundary with a semantic digest. Alias text is derived
 artifact metadata rather than a semantic identifier; reconstruction continues to use the explicit result bindings in
 the persisted artifact.
