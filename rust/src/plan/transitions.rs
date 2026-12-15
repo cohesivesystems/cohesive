@@ -1,4 +1,5 @@
 //! Admission, ordered execution over a snapshot, and candidate decisions.
+use super::codec::Status;
 use super::{Bindings, Catalog, Check, Kind, Plan, Row, Value};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -60,13 +61,13 @@ pub(super) fn outcomes(
 // Validate the entire contract, including cases unreachable in this revision.
 pub(super) fn statuses(
     outcomes: &BTreeMap<String, Outcome>,
-    entries: Vec<(String, u16)>,
+    entries: Vec<Status>,
 ) -> Check<Vec<u16>> {
     if entries.len() != outcomes.len() {
         return Err("expected one HTTP response per outcome case in declaration order".into());
     }
     let mut codes = Vec::with_capacity(entries.len());
-    for (index, (id, code)) in entries.into_iter().enumerate() {
+    for (index, Status(id, code)) in entries.into_iter().enumerate() {
         if outcomes.get(&id).map(|o| o.index) != Some(index) {
             return Err(format!(
                 "expected one HTTP response per outcome case in declaration order, got '{id}' at {index}"

@@ -3,8 +3,9 @@
 #[cfg(feature = "host")]
 mod process;
 use super::{
-    Artifact, Check, Model, Object, Plan, RepositoryKind, collection, reads, valid_id,
-    validate_path,
+    Artifact, Check, Plan, Repository,
+    codec::{ApplicationSpec, Endpoint},
+    collection, reads, valid_id, validate_path,
 };
 #[cfg(feature = "databases")]
 pub(crate) use process::StepExecutor;
@@ -12,44 +13,22 @@ pub(crate) use process::StepExecutor;
 pub(super) use process::dependencies as workflow_dependencies;
 #[cfg(all(unix, feature = "host"))]
 pub(crate) use process::{ChildRequest, ChildStep, Observation, Request, Wait, Work};
-use serde::Deserialize;
+#[cfg(feature = "host")]
 use serde_json::Value as Json;
+use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "host")]
 use std::sync::Arc;
 
 pub(super) use super::model::{Target, check_target};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Spec {
-    application: Target,
-    partition: String,
-    entities: Vec<Module>,
-    #[serde(default)]
-    queries: Vec<Box<serde_json::value::RawValue>>,
-    #[cfg(feature = "host")]
-    workflows: Vec<(Target, Box<serde_json::value::RawValue>)>,
-    #[cfg(not(feature = "host"))]
-    workflows: Vec<serde::de::IgnoredAny>,
-    endpoints: Vec<Endpoint>,
-}
+// Borrow nested documents for the lifetime of admission. Query placement
+// pins use the exact bytes, and process diagnostics need the target first.
+// Wasm checks catalog presence before interpreting either native-only body.
+type Spec<'a> = ApplicationSpec<&'a RawValue, &'a RawValue>;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Module {
-    state: Object,
-    transitions: Vec<Object>,
-    queries: Vec<reads::Query>,
-    creates: Vec<(Target, Object)>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Endpoint {
-    Http(String, String, Target, Vec<(String, u16)>),
-    Decision(String, String, Target, Vec<(String, u16)>, Option<Target>),
-    JsonLines(String, Target),
+fn catalog(model: &RawValue) -> Check<Spec<'_>> {
+    serde_json::from_str(model.get()).map_err(|e| format!("application: {e}"))
 }
 
 pub(crate) enum Action {
@@ -137,46 +116,6 @@ impl Linker {
     }
 }
 
-// Reassemble the input of the existing strict transition decoder. State fields
-// have a single owner in the envelope and cannot be overridden by an operation.
-fn command(
-    state: &Object,
-    mut fields: Object,
-    repository: RepositoryKind,
-) -> Check<(Target, Plan)> {
-    let layout = if state.contains_key("domain") {
-        "domain"
-    } else {
-        "state"
-    };
-    let shared = ["entity", layout, "seeds", "invariant", "repository"];
-    if state.len() != shared.len()
-        || !shared.iter().all(|k| state.contains_key(*k))
-        || state.keys().any(|k| fields.contains_key(k))
-        || ["state", "domain"].iter().any(|k| fields.contains_key(*k))
-    {
-        return Err("invalid shared state or operation override".into());
-    }
-    let revision = fields
-        .remove("revision")
-        .and_then(|v| v.as_u64())
-        .ok_or("missing operation revision")?;
-    fields.extend(state.clone());
-    let model: Model =
-        serde_json::from_value(Json::Object(fields)).map_err(|e| format!("operation: {e}"))?;
-    let source = model.source.clone();
-    let plan = model
-        .prepare(repository)
-        .map_err(|e| format!("{source}: {e}"))?;
-    Ok((
-        Target {
-            id: plan.operation.clone(),
-            revision,
-        },
-        plan,
-    ))
-}
-
 fn overlaps(a: &str, b: &str) -> bool {
     let key = |s: &str| matches!(s, "{id}" | "{partition}");
     a.split('/').count() == b.split('/').count()
@@ -225,40 +164,40 @@ impl Application {
         app.typescript()?;
         // The sample starts on the first authored row. The live repository
         // indexes rows by address, which loses declaration order.
-        let model: Json = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
-        let module = &model["entities"][0];
-        let command = &module["transitions"][0];
+        let model = catalog(raw)?;
+        let module = model.entities.first().ok_or("missing preview root")?;
+        let command = module
+            .transitions
+            .first()
+            .ok_or("missing preview command")?;
         Ok(serde_json::json!({
             "revision": app.revision,
-            "seeds": module["state"]["seeds"],
-            "initial": module["creates"][0][1],
-            "fields": command["command"],
-            "enums": command["enums"]
+            "seeds": module.state.seeds,
+            "initial": module.creates.first().map(|(_, initial)| initial),
+            "fields": command.command,
+            "enums": command.enums
         }))
     }
 
     fn admit(artifact: Artifact<'_>, results: super::Catalog) -> Check<Self> {
-        let spec: Spec =
-            serde_json::from_str(artifact.model.get()).map_err(|e| format!("application: {e}"))?;
+        let spec = catalog(artifact.model)?;
         check_target(&spec.application)?;
+        let queries = spec.queries.unwrap_or_default();
         if !valid_id(&spec.partition)
-            || (spec.entities.is_empty() && spec.queries.is_empty())
+            || (spec.entities.is_empty() && queries.is_empty())
             || spec.endpoints.is_empty()
         {
             return Err("application requires a partition, roots or queries, and endpoints".into());
         }
         // A journal owns the whole application. Never mix volatile and
         // replayed roots or admit this model to an in-memory serving path.
-        let repository = match spec.entities.first() {
-            Some(m) => {
-                RepositoryKind::deserialize(m.state.get("repository").ok_or("missing repository")?)
-                    .map_err(|e| e.to_string())?
-            }
-            None => RepositoryKind::AtomicEntity,
-        };
-        let durable = repository == RepositoryKind::DurableAtomicEntity;
+        let repository = spec
+            .entities
+            .first()
+            .map_or(Repository::AtomicEntity, |m| m.state.repository);
+        let durable = repository == Repository::DurableAtomicEntity;
         #[cfg(not(feature = "host"))]
-        if durable || !spec.queries.is_empty() || !spec.workflows.is_empty() {
+        if durable || !queries.is_empty() || !spec.workflows.is_empty() {
             return Err("workflows, journals and catalog queries require a native host".into());
         }
         let mut linker = Linker::default();
@@ -270,8 +209,18 @@ impl Application {
             if module.transitions.is_empty() {
                 return Err("entity requires at least one transition".into());
             }
-            for fields in module.transitions {
-                let (target, plan) = command(&module.state, fields, repository)?;
+            // Each plan owns its state. repeat_n moves the last copy, so
+            // a single-command module needs no shared-state clone.
+            let states = std::iter::repeat_n(module.state, module.transitions.len());
+            for (command, shared) in module.transitions.into_iter().zip(states) {
+                let target = Target {
+                    id: command.operation.clone(),
+                    revision: command.revision,
+                };
+                let source = command.source.clone();
+                let plan = command
+                    .prepare(shared, repository)
+                    .map_err(|e| format!("{source}: {e}"))?;
                 if linker.ops.len() == first {
                     if !seen.insert(plan.entity.clone()) {
                         return Err(format!("duplicate entity '{}'", plan.entity));
@@ -302,7 +251,7 @@ impl Application {
         }
         #[cfg(feature = "host")]
         {
-            for model in spec.queries {
+            for model in queries {
                 let query = super::query::QueryPlan::embedded(model.get())?;
                 linker.add(query.target.clone(), 0, Action::Catalog(Arc::new(query)))?;
             }

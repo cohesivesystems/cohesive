@@ -31,6 +31,12 @@ private def labelModel : TransitionModel LabelState LabelInput text text where
     return "ok"
   }
 
+-- Give the test command a catalog revision without merging its fields
+-- into shared state. Production applications supply the linked revision.
+private def command (app : TransitionModel s c e o) (revision : Nat) : IO Json := do
+  let (state, verified) ← app.verifiedParts
+  return toJson (state, Wire.OperationSpec.mk verified revision)
+
 private def vectors : IO Unit := do
   let model := { items.model inventory inventoryApp.repository with source := "Examples/Inventory.lean" }
   let stock := [(reserve, 2), (release, 2), (reserve, 6), (reserve, 0)].map fun (change, qty) =>
@@ -40,7 +46,7 @@ private def vectors : IO Unit := do
     let cmd ← IO.ofExcept (decodeCommand labelModel.input input)
     return (labelModel.fixture ("old", ()) cmd).setObjVal! "command" input
   IO.println (Json.mkObj [
-    ("inventory", ← model.verifiedModel), ("stock", toJson stock),
-    ("label", ← labelModel.verifiedModel), ("labels", toJson labels)]).compress
+    ("inventory", ← command model inventory.revision), ("stock", toJson stock),
+    ("label", ← command labelModel 1), ("labels", toJson labels)]).compress
 
 #eval vectors

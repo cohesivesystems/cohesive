@@ -56,40 +56,29 @@ def lowerWorkflowRefinements (input : IR.SchemaDefinition) : Except String (Opti
 /-- Project a checked point read into the current transport. -/
 def IR.PointRead.lower {root : Cohesive.Entity s} (q : IR.PointRead root) : Except String Json := do
   let (d, _) ← q.definition.run {}
-  Wire.readDefinition d
-
--- Shared by standalone and application projections. The catalog initially
--- includes dependencies of the state, invariant and command literals.
-private def commandFields (source operation : String) (definition : IR.Transition.Definition)
-    (requiresArithmetic : Bool) : Lower (List (String × Json)) := do
-  let version ← wireVersion definition requiresArithmetic
-  let fields := [("source", Json.str source), ("operation", .str operation)] ++
-    (← Wire.transition definition version)
-  if definition.observation.fields.isEmpty && definition.input.fields.isEmpty then return fields
-  let constraints ← ofExcept (Wire.refinements definition.observation definition.input)
-  return ("refinements", toJson constraints) :: fields
-
-/-- The semantic ID of each case and its external token are both required. -/
-def Wire.enumSchema (e : EnumSchema) : Json :=
-  Json.mkObj [("id", .str e.id), ("revision", toJson e.revision), ("cases", toJson e.cases)]
+  return toJson (← Wire.readDefinition d)
 
 /-- Emit registered enums in stable ID order. -/
 def Wire.enumCatalog (catalog : Catalog) : Json :=
-  toJson (catalog.toList.map fun (_, e) => enumSchema e)
+  toJson (catalog.toList.map Prod.snd)
 
 /-- Project an operation in its exact enum closure. Proof evidence belongs
 to publication and is never implied by encoding a definition. -/
 def Wire.operation (source id : String) (definition : IR.Transition.Definition)
     (requiresArithmetic : Bool) (catalog : Std.TreeMap String EnumSchema) :
-    Except String (List (String × Json)) := do
-  let (fields, enums) ← (commandFields source id definition requiresArithmetic).run catalog
-  if enums.isEmpty then return fields
-  return ("enums", enumCatalog enums) :: fields
+    Except String CommandFields := do
+  let build : Lower CommandFields := do
+    let version ← wireVersion definition requiresArithmetic
+    let constraints ← if definition.observation.fields.isEmpty && definition.input.fields.isEmpty then
+        pure none
+      else some <$> ofExcept (Wire.refinements definition.observation definition.input)
+    Wire.transition source id definition version constraints
+  return (← build.run catalog).1
 
 /-- Project shared entity members and one operation for the existing
 application format. Only this boundary selects the legacy wire version. -/
 def TransitionModel.lowerParts (app : TransitionModel s c e o) :
-    Except String (List (String × Json) × List (String × Json)) := do
+    Except String (SharedState × CommandFields) := do
   let (entity, enums) ← (IR.entityState app.entity app.invariant app.seeds).run {}
   let (definition, catalog) ← (IR.Transition.lower app.entity app.input app.action).run enums
   let (shared, _) ← (Wire.entityState entity app.repository).run catalog
@@ -100,6 +89,6 @@ def TransitionModel.lowerParts (app : TransitionModel s c e o) :
 Use `Command.lower` for a typed command independent of deployment. -/
 def TransitionModel.lower (app : TransitionModel s c e o) : Except String Json := do
   let (state, operation) ← app.lowerParts
-  return Json.mkObj (state ++ operation)
+  return (toJson state).mergeObj (toJson operation)
 
 end Cohesive.Portable

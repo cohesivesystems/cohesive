@@ -32,7 +32,8 @@ private def projected (ok conflict : Nat) : Endpoint :=
 
 -- One path can serve distinct methods. The line-oriented method has its
 -- own namespace and exposes the same command without an HTTP status table.
-private def protocols := routes [
+/-- Expose the same operation under independent protocol and reply contracts. -/
+def protocols := routes [
   .get "order" "/orders/{id}" orderSummary,
   projected 200 409,
   .jsonLines "submit" submit,
@@ -59,8 +60,8 @@ private def inspectProtocols : Except String Bool := do
 
 #guard inspectProtocols.toOption == some true
 
--- Catalog reads use a POST body even when there is no local entity module.
-private def queryOnly : Application :=
+/-- Catalog reads use a POST body even when there is no local entity module. -/
+def queryOnly : Application :=
   { store with
     entities := [], workflows := [], queries := [Fulfillment.coverage]
     endpoints := [.query "coverage" "/coverage" Fulfillment.coverage] }

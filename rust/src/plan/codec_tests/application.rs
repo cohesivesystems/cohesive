@@ -1,0 +1,171 @@
+//! Exercise the same application through both publication profiles. The
+//! digest belongs to the original model bytes, even for nested queries.
+use super::round_trip;
+use crate::plan::{
+    application::{Application, Projection},
+    codec::{
+        ApplicationPayload, ApplicationSpec, Endpoint, OperationSpec, QuerySpec,
+        process::{Flow, Process},
+    },
+    fingerprint, frame, package,
+};
+use serde_json::{Value, json, value::RawValue};
+use std::collections::BTreeMap;
+
+type Catalog = ApplicationSpec<QuerySpec, Process<Flow>>;
+
+fn payload(name: &str) -> String {
+    let mut fixtures: BTreeMap<String, String> =
+        serde_json::from_str(include_str!("../application_vectors.json")).unwrap();
+    fixtures.remove(name).unwrap()
+}
+
+fn model(name: &str) -> Value {
+    serde_json::from_str::<Value>(&payload(name)).unwrap()["model"].take()
+}
+
+#[test]
+fn verified_catalog_round_trips_and_loads_in_both_profiles() {
+    for name in ["store", "protocols", "queryOnly"] {
+        let raw = payload(name);
+        let value = serde_json::from_str(&raw).unwrap();
+        let _: ApplicationPayload<Catalog> = round_trip(&value);
+        let borrowed: ApplicationPayload<&RawValue> = serde_json::from_str(&raw).unwrap();
+        let legacy = package(borrowed.model.get());
+        let framed = frame::package_application(&raw).unwrap();
+        let a = Application::load(legacy.as_bytes()).unwrap();
+        let b = Application::load(framed.as_bytes()).unwrap();
+        assert_eq!(a.revision, fingerprint(borrowed.model.get()));
+        assert_eq!(b.revision, fingerprint(&framed));
+        assert_eq!(a.lines, b.lines);
+        assert_eq!(a.routes.len(), b.routes.len());
+        assert_eq!(a.ops.len(), b.ops.len());
+    }
+}
+
+#[test]
+fn same_command_has_independent_protocol_bindings() {
+    let raw = model("protocols");
+    let app = Application::load(package(&raw.to_string()).as_bytes()).unwrap();
+    let submit = app.lines["submit"];
+    let [read, projected, direct, full] = app.routes.as_slice() else {
+        panic!("expected four routes")
+    };
+    assert!(read.get && !projected.get);
+    assert_eq!(read.path, projected.path);
+    assert_eq!(projected.operation, submit);
+    assert_eq!(direct.operation, submit);
+    assert_eq!(full.operation, submit);
+    assert!(projected.projection == Projection::Row(read.operation));
+    assert!(direct.projection == Projection::Standard);
+    assert!(full.projection == Projection::Decision);
+    assert_eq!(projected.statuses, [200, 409]);
+    assert_eq!(direct.statuses, [202, 422]);
+    assert_eq!(full.statuses, [201, 403]);
+}
+
+#[test]
+fn embedded_query_retains_original_bytes() {
+    let mut raw = model("queryOnly");
+    let query = raw["queries"][0].take();
+    let pretty = serde_json::to_string_pretty(&query).unwrap();
+    let compact = query.to_string();
+    raw["queries"][0] = query;
+    let changed = raw.to_string().replacen(&compact, &pretty, 1);
+    let app = Application::load(package(&changed).as_bytes()).unwrap();
+    let (_, plan) = app.queries().next().unwrap();
+    assert_eq!(plan.revision(), fingerprint(&pretty));
+    assert_ne!(plan.revision(), fingerprint(&compact));
+}
+
+#[test]
+fn reject_operation_overrides_missing_evidence_and_malformed_routes() {
+    let original = model("protocols");
+    let command = &original["entities"][0]["transitions"][0];
+    for key in [
+        "entity",
+        "domain",
+        "state",
+        "invariant",
+        "repository",
+        "seeds",
+    ] {
+        let mut bad = command.clone();
+        bad[key] = json!([]);
+        assert!(
+            serde_json::from_value::<OperationSpec>(bad).is_err(),
+            "{key}"
+        );
+    }
+    for key in ["revision", "verification"] {
+        let mut bad = original.clone();
+        bad["entities"][0]["transitions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(key)
+            .unwrap();
+        assert!(serde_json::from_value::<Catalog>(bad).is_err(), "{key}");
+    }
+    let target = json!({"id": "op", "revision": 1});
+    for bad in [
+        json!({"decision": ["apply", "/apply/{id}", target, []]}),
+        json!({"http": ["read", "/read", target, [["ok", 65536]]]}),
+        json!({"jsonLines": ["method", target, []]}),
+        json!({"unknown": ["method", target]}),
+    ] {
+        assert!(serde_json::from_value::<Endpoint>(bad).is_err());
+    }
+    let duplicate = command.to_string().replacen(
+        "\"verification\":",
+        "\"verification\":\"pending\",\"verification\":",
+        1,
+    );
+    let err = serde_json::from_str::<OperationSpec>(&duplicate).unwrap_err();
+    assert!(err.to_string().contains("duplicate field"), "{err}");
+}
+
+#[test]
+fn decoded_operations_still_require_semantic_admission() {
+    let original = model("protocols");
+    for (path, replacement, reason) in [
+        (
+            "/entities/0/transitions/0/verification",
+            json!("pending"),
+            "unsupported verification",
+        ),
+        (
+            "/endpoints/2/jsonLines/1/revision",
+            json!(99),
+            "unresolved target",
+        ),
+        (
+            "/endpoints/1/decision/3/0/1",
+            json!(204),
+            "invalid or duplicate response",
+        ),
+        (
+            "/endpoints/1/decision/3/0/0",
+            json!("notDraft"),
+            "declaration order",
+        ),
+        (
+            "/entities/1/state/repository",
+            json!("durableAtomicEntity"),
+            "cannot provide",
+        ),
+    ] {
+        let mut bad = original.clone();
+        *bad.pointer_mut(path).unwrap() = replacement;
+        let _: Catalog = round_trip(&bad);
+        let err = Application::load(package(&bad.to_string()).as_bytes())
+            .err()
+            .expect("invalid application");
+        assert!(err.contains(reason), "{path}: {err}");
+    }
+    let mut legacy = original;
+    legacy.as_object_mut().unwrap().remove("queries").unwrap();
+    let _: Catalog = round_trip(&legacy);
+    Application::load(package(&legacy.to_string()).as_bytes()).unwrap();
+    legacy["queries"] = Value::Null;
+    assert!(serde_json::from_value::<Catalog>(legacy).is_err());
+}

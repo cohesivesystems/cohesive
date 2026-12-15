@@ -3,7 +3,7 @@
 //! embedded query and its standalone export still share a placement pin.
 mod definitions;
 mod strict;
-use super::codec::DefinitionPin;
+use super::codec::{ApplicationPayload, DefinitionPin};
 #[cfg(all(test, feature = "host"))]
 mod tests;
 
@@ -21,15 +21,6 @@ const MAGIC: &str = "COHESIVE/1 json";
 const LIMIT: usize = 8 * 1024 * 1024;
 /// Language profile selected by the compiler driver at verified export.
 pub const APPLICATION_PROFILE: &str = "application/1";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Payload<'a> {
-    requires: Vec<String>,
-    results: Vec<(Target, EnumSchema)>,
-    #[serde(borrow)]
-    model: &'a RawValue,
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,11 +161,12 @@ fn describe(payload: &str, profile: Profile) -> Check<(Manifest, &RawValue, Cata
     if !payload.starts_with('{') || !payload.ends_with('}') {
         return Err("expected a single payload object without surrounding whitespace".into());
     }
-    let Payload {
+    let ApplicationPayload {
         model,
         results,
         requires,
-    } = serde_json::from_str(payload).map_err(|e| format!("application payload: {e}"))?;
+    }: ApplicationPayload<&RawValue> =
+        serde_json::from_str(payload).map_err(|e| format!("application payload: {e}"))?;
     let strict::Exact(mut tree) =
         serde_json::from_str(model.get()).map_err(|e| format!("model: {e}"))?;
     let root =

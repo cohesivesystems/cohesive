@@ -1,14 +1,13 @@
 import Cohesive.Portable.TransitionLower
-import Cohesive.Portable.TransitionWire
+import Cohesive.Portable.OperationWire
 
 /-!
-# Transition and expression JSON projection
+# Transition and expression wire projection
 
 Translate the indexed semantic IR to positional wire types after linking.
 Query paths and workflow predicates use the same expression projection.
 -/
 namespace Cohesive.Portable
-open Lean (Json toJson)
 
 namespace Wire
 /-- Shared catalog used while projecting an entity, command or query. -/
@@ -59,25 +58,24 @@ private def rule (r : IR.Transition.Rule) : Rule String :=
 private def defaultValue (d : IR.Transition.Default) : Substitution :=
   ⟨d.name, d.trigger, ⟨d.kind, d.value⟩⟩
 
-/-- Encode the observation-only constraint shared by every operation on a root. -/
-def invariant (p : IR.Expression String .flag) : Json :=
-  toJson (expression Expr.entity p)
-
-/-- Project the operation-owned fields for the selected legacy version.
-Versions 3 and later always include validation, even without explicit rules.
-The application adds identity, verification and shared entity metadata. -/
-def transition (d : IR.Transition.Definition) (version : Nat) : Lower (List (String × Json)) := do
-  let outputs ← (match d.outputs with
-    | .text => pure ("textOutcomes", toJson d.outcomeIds)
-    | .closed event result => do
-      let spec : Outputs := ⟨← fields false event, result.id⟩
-      pure ("outputs", toJson spec) : Lower (String × Json))
-  let guards := d.guards.map fun (p, r) => (term p, r.id)
-  let members := [("version", toJson version), outputs, ("command", toJson (← fields true d.input.shape)),
-    ("guards", toJson guards), ("body", toJson (body d.body))]
-  if version < 3 then return members
-  let checks : Validation := ⟨d.defaults.map defaultValue, d.rules.map rule⟩
-  return ("validation", toJson checks) :: members
+/-- Project a command after choosing its cumulative profile. Finish collecting
+enum dependencies before emitting the catalog, including literal-only uses. -/
+def transition (source id : String) (d : IR.Transition.Definition) (version : Nat)
+    (constraints : Option Refinements) : Lower CommandFields := do
+  let outputs ← match d.outputs with
+    | .text => pure none
+    | .closed event result => do pure (some (Outputs.mk (← fields false event) result.id))
+  let command ← fields true d.input.shape
+  let enums := (← get).toList.map Prod.snd
+  return {
+    operation := id, source, version, command
+    enums? := if enums.isEmpty then none else some enums
+    validation? := if version < 3 then none else some ⟨d.defaults.map defaultValue, d.rules.map rule⟩
+    refinements? := constraints
+    outputs? := outputs
+    textOutcomes? := if outputs.isSome then none else some d.outcomeIds
+    guards := d.guards.map fun (p, r) => (term p, r.id)
+    body := body d.body }
 
 end Wire
 end Cohesive.Portable

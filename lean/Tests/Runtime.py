@@ -296,12 +296,22 @@ def check_entities(directory):
     def links(*items):
         return {"domain": domain | {"references": items}}
     bad = directory / "broken.cohesive"
+    # A shared layout must have exactly one owner. An override on the
+    # command fails decoding, while conflicting shared layouts fail admission.
+    ambiguous = copy.deepcopy(model)
+    decision_parts(ambiguous)[0]["state"] = root["fields"]
+    write_model(bad, ambiguous)
+    run(RUNTIME, "run", bad, error="invalid shared state")
+    without_outputs = copy.deepcopy(model)
+    del decision_parts(without_outputs)[1]["outputs"]
+    write_model(bad, without_outputs)
+    run(RUNTIME, "run", bad, error="typed outputs require v6")
     event, ret = op["body"]["set"][2]["emit"]
     def emit(fields):
         return {"body": {"emit": [fields, ret]}}
     for patch, diagnostic in [
         ({"version": 5}, "typed outputs require v6"),
-        ({"outputs": None}, "typed outputs require v6"),
+        ({"outputs": None}, "invalid type: null"),
         ({"outputs": spec | {"outcome": "missing"}}, "unknown outcome enum"),
         ({"outputs": spec | {"event": spec["event"] * 2}}, "duplicate field"),
         ({"responses": route[3][:1]}, "one HTTP response per"),
@@ -316,7 +326,7 @@ def check_entities(directory):
         (emit(event[:-1] + [["reason", {"case": ["orders/status", "cancelled"]}]]),
          "event.reason: expected Enum"),
         ({"version": 4}, "state for v1-v4"),
-        ({"state": root["fields"]}, "invalid shared state"),
+        ({"state": root["fields"]}, "unknown field `state`"),
         ({"post": "/reservations/{id}"}, "partitioned POST requires"),
         ({"seeds": state["seeds"] * 2}, "duplicate or unsafe seed"),
         ({"seeds": [["other", state["seeds"][0][1]]]}, "invalid entity key"),
@@ -1056,6 +1066,10 @@ def check_validation(directory):
     write_decision(bad, model, {"version": 2, "enums": []})
     run(RUNTIME, "run", bad, error="incompatible enum catalog")
     write_decision(bad, model, {"validation": None})
+    run(RUNTIME, "run", bad, error="invalid type: null")
+    without_validation = copy.deepcopy(model)
+    del decision_parts(without_validation)[1]["validation"]
+    write_model(bad, without_validation)
     run(RUNTIME, "run", bad, error="validation requires")
     entry = directory / "Stock.lean"
     source = STOCK.read_text()

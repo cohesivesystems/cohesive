@@ -72,7 +72,7 @@ private def tree : Node a r → Lower (Wire.Relational.Node (List String) Ref)
 
 /-- Encode the pinned model. Retain dependencies used only by literals,
 which cannot be recovered by scanning the input and result shapes. -/
-def Document.toJsonModel (doc : Document) : Except String Json := do
+def Document.toWire (doc : Document) : Except String Wire.Relational.QuerySpec := do
   let d := doc.definition
   let build : Lower Wire.Relational.QuerySpec := do
     let entities ← d.sources.mapM Wire.entitySpec
@@ -82,7 +82,11 @@ def Document.toJsonModel (doc : Document) : Except String Json := do
     return {
       query := doc.target, source := doc.source, requires := requirements,
       enums := (← get).toList.map Prod.snd, entities, params, result, plan }
-  return toJson (← build.run d.enums).1
+  return (← build.run d.enums).1
+
+/-- Serialize the same projection used by the application envelope. -/
+def Document.toJsonModel (doc : Document) : Except String Json := do
+  return toJson (← doc.toWire)
 
 end Cohesive.Portable.IR.Query
 

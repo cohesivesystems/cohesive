@@ -63,8 +63,6 @@ inductive Node (F S : Type) where
   | bind : String → Node F S → Node F S → Layout → List (String × Expr F) → Mode → Node F S
   deriving Lean.ToJson
 
-local instance : Lean.ToJson EnumSchema := ⟨enumSchema⟩
-
 /-- Identical payload for standalone and embedded queries. The receiver must
 infer the output independently before it can trust the result declaration. -/
 structure QuerySpec where

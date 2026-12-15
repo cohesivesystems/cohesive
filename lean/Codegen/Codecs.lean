@@ -1,5 +1,6 @@
 import Lean
 import Cohesive.Portable.Definitions
+import Cohesive.Portable.ApplicationWire
 import Cohesive.Portable.QueryWire
 import Cohesive.Portable.WorkflowWire
 import Cohesive.Portable.Schedule
@@ -23,7 +24,8 @@ private def names : List Name :=
    ``Wire.Domain, ``Wire.Read, ``Wire.Expr, ``Wire.Outputs, ``Wire.Emission,
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
    ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
-   ``Wire.Relational.QuerySpec]
+   ``Wire.Relational.QuerySpec, ``Repository, ``Wire.SharedState, ``Wire.OperationSpec,
+   ``Application.Status, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
 
 -- The native process reader shares the policy catalog with standalone
 -- schedules. The browser profile still excludes workflows entirely.
@@ -44,8 +46,8 @@ private def rustName (n : Name) : String :=
   else if n == ``Wire.Layout then "Shape"
   else n.getString!
 
--- The first parameter binds fields, the second binds scan sources. Both
--- change representation at admission without duplicating the logical tree.
+-- Two type parameters suffice for both the query tree (field and source)
+-- and application catalog (embedded query and workflow body).
 private def parameters := #["F", "S"]
 
 private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM String := do
@@ -60,7 +62,9 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isConstOf ``Int then return "i64"
   -- Value only deserializes the three scalar cases. Row-only variants are skipped.
   if e.isConstOf ``Wire.Literal then return "super::model::Value"
-  if e.isAppOfArity ``List 1 then return "Vec<" ++ (← rustType e.appArg! params) ++ ">"
+  if e.isConstOf ``Wire.RowValue then return "super::model::Object"
+  if e.isAppOfArity ``List 1 || e.isAppOfArity ``Array 1 then
+    return "Vec<" ++ (← rustType e.appArg! params) ++ ">"
   if e.isAppOfArity ``Prod 2 then
     return "(" ++ (← rustType e.appFn!.appArg! params) ++ ", " ++ (← rustType e.appArg! params) ++ ")"
   if let .const n _ := e.getAppFn then
@@ -75,12 +79,17 @@ private def derives (n : Name) : String :=
     if n == ``DefinitionKind || n == ``Schedule.Observation then "Clone, Copy, PartialOrd, Ord, "
     else if [``Ref, ``DefinitionRef, ``DefinitionPin].contains n then "Clone, PartialOrd, Ord, "
     else if n == ``Wire.Refinements || n == ``Wire.Validation then "Default, "
-    else if n == ``Wire.Kind || n == ``Wire.Layout then "Clone, "
+    else if n == ``Repository then "Clone, Copy, "
+    else if [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
+        ``Wire.Entity, ``Wire.Reference, ``Wire.Expr].contains n then "Clone, "
     else ""
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
 
 private def snake (key : String) : String :=
   String.ofList <| key.toList.flatMap fun c => if c.isUpper then ['_', c.toLower] else [c]
+
+-- These structures use positional arrays on the wire, with proof fields erased.
+private def positional (n : Name) := n == ``Wire.Substitution || n == ``Application.Status
 
 -- Lean encodes fields ending in ? by omission. All other Option fields
 -- normally use explicit null. Preserve the required keys on wait edges.
@@ -95,17 +104,26 @@ private def member (owner : Name) (name : Name) (ty : String) (vis : String) : S
   if name.getString!.endsWith "?" then
     attrs := attrs ++ "#[serde(default, skip_serializing_if = \"Option::is_none\", " ++
       "deserialize_with = \"crate::plan::model::present\")]\n"
-  let label := if owner == ``Wire.Substitution then "" else ident ++ ": "
+  let label := if positional owner then "" else ident ++ ": "
   return attrs ++ vis ++ label ++ ty ++ ","
 
 private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Array String) := do
   let mut lines := #[]
-  for field in getStructureFields env info.name do
-    let proj ← getConstInfo (info.name ++ field)
+  -- Match the flattened field order of Lean's derived ToJson. Resolve
+  -- inherited projections on their declaring record, before Serde decoding.
+  for field in getStructureFieldsFlattened env info.name (includeSubobjectFields := false) do
+    let some owner := findField? env info.name field | throwError "unknown field {info.name}.{field}"
+    let proj ← getConstInfo (owner ++ field)
+    if owner != info.name && (info.numParams != 0 || (← getConstInfoInduct owner).numParams != 0) then
+      throwError "unsupported parameterized parent {owner} for {info.name}"
     -- Stop after the type parameters and the record. A function-valued
     -- field must reach rustType intact and be rejected.
     let some ty ← forallBoundedTelescope proj.type (some (info.numParams + 1)) (fun xs type => do
       if ← isProp type then return none
+      if owner == ``Wire.CommandFields && field == `version && type.isConstOf ``Nat then
+        return some "u32"
+      if owner == ``Application.Status && field == `code && type.isConstOf ``Nat then
+        return some "u16"
       -- General effects have signed priorities. Keep the entire u64
       -- priority interval previously accepted for durable child waits.
       if info.name == ``Process.Clause && field == `priority && type.isConstOf ``Int then
@@ -185,9 +203,15 @@ private def declaration (n : Name) : MetaM String := do
     "<" ++ String.intercalate ", " (parameters.take info.numParams).toList ++ ">")
   if isStructure env n then
     let fields := String.intercalate "\n" (← recordFields env info).toList
-    if n == ``Wire.Substitution then
+    if positional n then
       return derives n ++ "pub(crate) struct " ++ name ++ "(\n" ++ fields ++ "\n);\n"
-    return derives n ++ "#[serde(deny_unknown_fields)]\npub(crate) struct " ++ name ++ " {\n" ++
+    -- Specify bounds on generic records explicitly. Serde cannot infer
+    -- Deserialize through 'present' and otherwise requires Default on the
+    -- query type even though only the optional catalog defaults to None.
+    let bounds := (parameters.take info.numParams).toList.map fun p => p ++ ": Deserialize<'de>"
+    let attr := if bounds.isEmpty then "" else
+      "#[serde(bound(deserialize = \"" ++ String.intercalate ", " bounds ++ "\"))]\n"
+    return derives n ++ attr ++ "#[serde(deny_unknown_fields)]\npub(crate) struct " ++ name ++ " {\n" ++
       fields ++ "\n}\n"
   -- Preserve declaration order for untagged alternatives. Ord on definition
   -- kinds instead follows the stable wire tags.

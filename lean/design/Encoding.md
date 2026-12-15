@@ -235,6 +235,8 @@ running Lean.
 | Wire outputs, emission and body | Ordered event columns or text, branches and continuations | Key immutability, event layout and declared outcomes on every path |
 | Wire validation and [semantic triggers](../Cohesive/Portable/TransitionIR.lean) | Positional defaults, predicates, length and count | Trigger uniqueness, field type, enum token, bounds and rule identity |
 | [Relational layout](../Cohesive/Portable/QueryWire.lean) | `QuerySpec`, `Node<F, S>`, `Measure<F>` and `Mode` | Exact scans, binding scope, ordered arguments, inferred output and capability profile |
+| [Operation envelopes](../Cohesive/Portable/OperationWire.lean) | `SharedState`, `Repository` and `OperationSpec` | One layout per root, repository agreement, command version, verification and seeds |
+| [Application envelopes](../Cohesive/Portable/ApplicationWire.lean) | Modules, endpoints, status pairs, application catalog and framed payload | Target resolution, ordered response coverage, route collisions, capability and fingerprint checks |
 | [Workflow layout](../Cohesive/Portable/WorkflowWire.lean) | `Process<Flow>`, tasks, operands, branches and joins | Lexical bindings, exact dependencies, outcomes, continuation reachability and limits |
 | Process policies, effects and [schedule](../Cohesive/Portable/Schedule.lean) | Typed clauses, effects, observations and schedule specification | Adapter support, wait arbitration, replay and cleanup |
 
@@ -246,9 +248,40 @@ types. Rust [checks the catalog](../../rust/src/plan/model.rs) again at
 admission. Generated records deny unknown properties. The `object` and
 `optional` variants serialize inferred query results, but a declared input
 cannot deserialize either variant. The query reader infers the result shape
-and compares it with the submitted result. The outer application and operation
-envelopes, runtime rows, admission checks and evaluators still use
-handwritten Rust.
+and compares it with the submitted result. Rust owns the outer
+digest wrapper, frame header, definition index construction, runtime rows,
+admission checks and evaluators.
+
+#### Application and operation projection
+
+[Publication](../Cohesive/Portable/ApplicationJson.lean) builds one
+`SharedState` per module. It owns the repository requirement, row layout
+or domain, invariant and ordered seeds. An operation cannot supply those
+members. Rust checks the command and state together without combining
+JSON objects. Each prepared plan owns its copy of the state contract.
+
+In Lean, `CommandFields` supports inspection before verification.
+`VerifiedOperation` adds the producer assertion after solver checks.
+`OperationSpec` adds the exact revision. Lean's derived encoder and the
+Rust generator flatten the same inherited fields. Rust requires both
+members and checks the marker independently. The current generator
+supports inheritance only between records without type parameters.
+
+The [protocol example](../Examples/Proofs/PortableApplication.lean) exposes
+`orders/submit@1` through JSON Lines and three HTTP bindings. Each HTTP
+binding owns an ordered table of outcome IDs and status codes. A
+`decision` tuple always includes its fifth slot. JSON null requests the
+full decision and an exact point read requests a projection.
+Named fields ending in `?` in Lean use omission. For example, unrefined
+commands omit `refinements`. An explicit null there fails decoding.
+
+`ApplicationSpec` is parameterized by the embedded query and workflow
+representations. Lean supplies typed documents. Rust borrows their original
+JSON slices during admission. This preserves the query byte digest and
+allows workflow errors to include the target. Wasm rejects nonempty native
+catalogs before interpreting the bodies. Similarly, the frame reader
+instantiates `ApplicationPayload` with a borrowed model. The exact bytes
+are available for hashing without serializing the decoded data again.
 
 #### Expression and transition projection
 
@@ -333,6 +366,11 @@ between scheduler conventions.
 
 #### C# contracts and differences
 
+- C# [application endpoint documents](../../src/Cohesive.Application/ApplicationEndpointDocument.cs)
+  support inspection. The [API contract](../../src/Cohesive.Api/ApiContractDocument.cs)
+  separates operation identity from optional HTTP bindings. Lean preserves
+  this separation for the supported protocols. Rust checks operation targets,
+  projection ownership and response order independently of decoding.
 - C# [canonical ordering](../../src/Cohesive.Relations/Serialization/RelationCanonicalJsonArrayOrderings.cs)
   sorts set-like collections such as nodes and groupings by ID. Lean's
   ordered columns determine row slots. Reordering them can change both
@@ -377,10 +415,11 @@ lake env lean --run Tests/SchemaCodecs.lean > ../rust/src/plan/codec_vectors.jso
 lake env lean Tests/TransitionCodecs.lean > ../rust/src/plan/transition_vectors.json
 lake env lean Tests/ProcessCodecs.lean > ../rust/src/plan/process_vectors.json
 lake env lean Tests/QueryCodecs.lean > ../rust/src/plan/query_vectors.json
+lake env lean Tests/ApplicationCodecs.lean > ../rust/src/plan/application_vectors.json
 cargo test --manifest-path ../rust/Cargo.toml --locked codec_tests
 ```
 
-CI regenerates the Rust source and all four fixtures and checks for drift.
+CI regenerates the Rust source and all five fixtures and checks for drift.
 The [schema fixture](../Tests/SchemaCodecs.lean) covers integer limits, a
 Unicode token, nested query output, selectors and a renamed read column.
 The [transition fixture](../Tests/TransitionCodecs.lean) verifies two models
@@ -394,6 +433,10 @@ The [query fixture](../Tests/QueryCodecs.lean) covers the six operators,
 ten measure forms and three observations. [Rust query tests](../../rust/src/plan/codec_tests/query.rs)
 re-encode and execute the plans against Lean rows and distinguish malformed
 payloads from well-formed trees that violate binding rules.
+The [application fixture](../Tests/ApplicationCodecs.lean) verifies that
+both publication profiles contain the same model. [Rust application tests](../../rust/src/plan/codec_tests/application.rs)
+check dispatch, status order, state ownership, verification, exact nested
+query bytes and framed loading.
 The [pin test](../Tests/DefinitionPins.lean) checks
 the reverse direction with Rust-produced references.
 

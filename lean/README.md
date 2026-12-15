@@ -208,6 +208,14 @@ whether it requires arithmetic checks. Shared enum IDs must agree across
 commands and catalog queries. A catalog-only application may omit entity
 modules. Each hosted module currently requires at least one transition.
 
+The [application layout](Cohesive/Portable/ApplicationWire.lean) and
+[operation layout](Cohesive/Portable/OperationWire.lean) supply both Lean
+export and [Rust codec generation](design/Encoding.md#application-and-operation-projection).
+For low-level inspection, `TransitionModel.lowerParts` returns a typed
+shared state and command. `verifiedParts` runs the solver and returns the
+state and a verified operation. The linked application supplies the
+revision. The JSON inspection methods retain their existing shape.
+
 HTTP routes keep literal, ID and partition segments distinct. Only a full
 decision on a declared entity takes the partition from the URL. The route
 method follows the operation kind. A point read uses GET and all other HTTP

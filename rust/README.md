@@ -11,7 +11,7 @@ adds a custom HTTP adapter and PostgreSQL process-step receipts.
 | Module | Responsibility |
 | --- | --- |
 | [plan](src/plan/mod.rs) | Decode the envelope, check its digest and prepare one immutable revision |
-| [codec](src/plan/codec.rs) | Generated Serde types for references, schemas, entity catalogs, reads, expressions, validation, transition programs, logical queries and host-only workflows and schedules |
+| [codec](src/plan/codec.rs) | Generated Serde types for applications, modules, endpoints, operations, schemas, expressions, queries and host-only workflows and schedules |
 | [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
 | [entities](src/plan/entities.rs) and [reads](src/plan/reads.rs) | Resolve partitioned identities, link references and prepare the projected GET result |
 | [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
@@ -147,6 +147,13 @@ definitions and prepares workflow command templates. Each root
 uses one in-memory index shared by all its operations. The current compiler
 needs at least one transition per root. It prepares each transition with
 the existing interpreter and checks layout agreement with the first one.
+
+The [generated application codecs](../lean/design/Encoding.md#application-and-operation-projection)
+decode shared state separately from each verified operation. The command
+cannot override the root layout, seeds or repository. Omit absent optional
+command members such as `refinements`. Supplying JSON null for those
+members is rejected. The last slot of a decision endpoint is required
+and can be null to request the full decision.
 
 | Target | HTTP | JSON Lines request | Successful body |
 | --- | --- | --- | --- |
@@ -360,8 +367,8 @@ The workflow depends on the order summary, reservation, submit and
 compensation operations, the result enum and quantity refinement. Editing
 the submit guard changes the submit and fulfillment fingerprints. Moving
 a route changes only application identity. The [codec generator](../lean/Codegen/Codecs.lean)
-projects reference, schema, transition, query, workflow and process
-declarations into Rust. See the
+projects the Lean contracts into Rust, including the application payload
+read by the framing driver. See the
 [regeneration and verification steps](../lean/design/Encoding.md#regenerate-and-verify)
 when extending the contracts.
 
@@ -868,6 +875,9 @@ concurrent activation and exercises reload failures in a disposable directory.
 expression trees, logical queries and transition programs on both native
 and Wasm targets. The [query tests](src/plan/codec_tests/query.rs) execute
 re-encoded plans and compare them with Lean's ordered results.
+The [application tests](src/plan/codec_tests/application.rs) check legacy
+and framed publication, exact query pins and independent HTTP and JSON
+Lines bindings on the same command.
 The [process tests](src/plan/codec_tests/process.rs) check host-only workflow
 and schedule contracts against Lean fixtures.
 [Admission](src/plan/mod.rs) still links and validates the model in Rust.

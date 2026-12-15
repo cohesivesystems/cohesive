@@ -9,7 +9,6 @@ pub(crate) use super::codec::{EnumSchema, Kind, Shape, Target};
 
 /// Lean fields ending in `?` use omission for absence. When present, the
 /// member must decode as the payload itself, so explicit null is invalid.
-#[cfg(feature = "host")]
 pub(super) fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     decoder: D,
 ) -> Result<Option<T>, D::Error> {

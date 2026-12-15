@@ -1,9 +1,11 @@
-//! Cross-language vectors from the Lean schema, transition, process and query fixtures.
+//! Cross-language vectors from the Lean schema, transition, process, query and application fixtures.
 //! CI checks the fixture against Lean. Cargo tests need only the checked-in bytes.
 use super::{codec::*, model::enum_catalog};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+#[cfg(feature = "host")]
+mod application;
 #[cfg(feature = "host")]
 mod process;
 mod query;
@@ -99,18 +101,9 @@ fn transitions() -> Value {
 #[test]
 fn generated_programs_match_lean_decisions() {
     let data = transitions();
-    let _: Outputs = round_trip(&data["inventory"]["outputs"]);
     for (name, cases) in [("inventory", "stock"), ("label", "labels")] {
-        let model = &data[name];
-        let _: Expr<String> = round_trip(&model["invariant"]);
-        let _: Vec<(Expr<String>, String)> = round_trip(&model["guards"]);
-        let _: Body<String> = round_trip(&model["body"]);
-        let _: Validation = round_trip(&model["validation"]);
-
-        let decoded: super::Model = serde_json::from_value(model.clone()).unwrap();
-        let plan = decoded
-            .prepare(super::RepositoryKind::AtomicEntity)
-            .unwrap();
+        let (state, command): (SharedState, OperationSpec) = round_trip(&data[name]);
+        let plan = command.prepare(state, Repository::AtomicEntity).unwrap();
         let decisions = data[cases].as_array().unwrap();
         assert!(!decisions.is_empty());
         for case in decisions {
@@ -161,25 +154,25 @@ fn reject_unknown_tags_bad_arities_and_runtime_only_values() {
 #[test]
 fn admission_checks_even_unselected_branches_and_boundaries() {
     fn rejects(raw: &Value, reason: &str) {
-        let model: super::Model = serde_json::from_value(raw.clone()).unwrap();
-        let error = model
-            .prepare(super::RepositoryKind::AtomicEntity)
+        let (state, command): (SharedState, OperationSpec) = round_trip(raw);
+        let error = command
+            .prepare(state, Repository::AtomicEntity)
             .err()
             .unwrap();
         assert!(error.contains(reason), "{error}");
     }
     let data = transitions();
     let mut label = data["label"].clone();
-    label["body"] = json!({"branch":[{"lit":true},{"ret":"ok"},{"ret":"other"}]});
+    label[1]["body"] = json!({"branch":[{"lit":true},{"ret":"ok"},{"ret":"other"}]});
     rejects(&label, "undeclared outcome");
-    label["body"]["branch"][2] =
+    label[1]["body"]["branch"][2] =
         json!({"set":["label",{"add":[{"lit":1},{"lit":2}]},{"ret":"ok"}]});
     rejects(&label, "arithmetic requires");
     let mut inventory = data["inventory"].clone();
-    inventory["body"]["emit"][1]["branch"][0]["eq"][1]["case"][1] = json!("Reserve");
+    inventory[1]["body"]["emit"][1]["branch"][0]["eq"][1]["case"][1] = json!("Reserve");
     rejects(&inventory, "unknown case");
     let mut inventory = data["inventory"].clone();
-    inventory["body"]["emit"][0]
+    inventory[1]["body"]["emit"][0]
         .as_array_mut()
         .unwrap()
         .swap(0, 1);

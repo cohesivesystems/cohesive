@@ -1,0 +1,67 @@
+import Cohesive.Portable.ApplicationIR
+import Cohesive.Portable.OperationWire
+
+/-!
+# Portable application envelopes
+
+Linking resolves the operation kind and exact revision. The existing
+transport sends a reference and retains HTTP presentation on the binding.
+Nested documents are parameters so a reader can preserve their original
+bytes until the appropriate interpreter admits them.
+-/
+namespace Cohesive.Portable.Wire
+
+local instance : Lean.ToJson IR.Application.Status := ⟨fun s => Lean.toJson (s.outcome, s.code)⟩
+
+/-- A command or read can be exposed by several bindings. Positional
+operands keep the original wire tags, order and required decision slot. -/
+inductive Endpoint where
+  /-- Route name, path, target and ordered command responses. -/
+  | http : String → String → IR.Ref → List IR.Application.Status → Endpoint
+  /-- The final operand is null for a full decision or an exact point read. -/
+  | decision : String → String → IR.Ref → List IR.Application.Status → Option IR.Ref → Endpoint
+  /-- Line-oriented method with no HTTP response policy. -/
+  | jsonLines : String → IR.Ref → Endpoint
+  deriving Lean.ToJson
+
+/-- A single state owner with its operations in declaration order. -/
+structure ModuleSpec where
+  /-- Command-independent row contract. -/
+  state : SharedState
+  /-- Verified commands, including private workflow steps. -/
+  transitions : Array OperationSpec
+  /-- Point projections over this root. -/
+  queries : List Read
+  /-- Exact creation targets and initial rows. -/
+  creates : List (IR.Ref × RowValue)
+  deriving Lean.ToJson
+
+/-- The shared logical catalog. Q is the query document and W is the body
+of a process. Only explicit endpoints make operations public. -/
+structure ApplicationSpec (Q W : Type) where
+  /-- Exact application identity. -/
+  application : IR.Ref
+  /-- Trusted invocation partition. -/
+  partition : String
+  /-- Root contracts and operations. -/
+  entities : Array ModuleSpec
+  /-- Legacy applications may omit the entire query catalog. -/
+  queries? : Option (Array Q)
+  /-- Workflow targets and their bodies. -/
+  workflows : Array (IR.Ref × W)
+  /-- Public bindings in declaration order. -/
+  endpoints : Array Endpoint
+  deriving Lean.ToJson
+
+/-- Verified publication input to the framing driver. M is the application
+catalog. The driver fingerprints the exact bytes supplied by the producer. -/
+structure ApplicationPayload (M : Type) where
+  /-- Ordered capabilities of the linked application. -/
+  «requires» : List String
+  /-- Full workflow result enums, including IDs and wire tokens. -/
+  results : Array (IR.Ref × EnumSchema)
+  /-- Same definition as the original unframed profile. -/
+  model : M
+  deriving Lean.ToJson
+
+end Cohesive.Portable.Wire

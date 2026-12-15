@@ -40,19 +40,19 @@ def TransitionModel.verifyObligations (app : TransitionModel s c e o) : IO Unit 
   | .unsat => pure ()
 
 /-- Current producer assertion, emitted only after the source obligations succeed. -/
-def Wire.verification : String × Json := ("verification", .str "z3-unsat")
+def Wire.verification : String := "z3-unsat"
 
 /-- Lower and verify once. Keep the shared state separate and attach solver
 evidence exclusively to the operation whose source was checked. -/
 def TransitionModel.verifiedParts (app : TransitionModel s c e o) :
-    IO (List (String × Json) × List (String × Json)) := do
+    IO (Wire.SharedState × Wire.VerifiedOperation) := do
   let (state, operation) ← IO.ofExcept (app.lowerParts.mapError fun e => s!"{app.source}: {e}")
   app.verifyObligations
-  return (state, Wire.verification :: operation)
+  return (state, ⟨operation, Wire.verification⟩)
 
 /-- Verify a linked operation without supplying a route or response table. -/
 def TransitionModel.verifiedModel (app : TransitionModel s c e o) : IO Json := do
   let (state, operation) ← app.verifiedParts
-  return Json.mkObj (state ++ operation)
+  return (toJson state).mergeObj (toJson operation)
 
 end Cohesive.Portable

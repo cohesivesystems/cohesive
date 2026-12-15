@@ -50,7 +50,7 @@ private def flow : Flow result → Json
 
 /-- Project a linked process for the Rust application reader. Field and case
 order are semantic. Plain inputs omit the optional refinement extension. -/
-def Document.toJsonPair (doc : Document) : Except String Json := do
+def Document.toWire (doc : Document) : Except String (Ref × Wire.Program.Process Json) := do
   let d := doc.definition
   let body : Wire.Program.Process Json := {
     source := doc.source
@@ -61,6 +61,10 @@ def Document.toJsonPair (doc : Document) : Except String Json := do
     continuations := d.continuations.map fun (label, block) => (label, flow block)
     recovery := d.recovery
     finalizer := d.finalizer.map Effect.cancellationFinalizer }
-  return toJson (doc.target, body)
+  return (doc.target, body)
+
+/-- Inspect the same target and body as the published application. -/
+def Document.toJsonPair (doc : Document) : Except String Json := do
+  return toJson (← doc.toWire)
 
 end Cohesive.Portable.IR.Process

@@ -1,6 +1,6 @@
 //! Admission boundary shared by native execution and Wasm.
 //!
-//! `Artifact` borrows the model bytes for hashing. `Model` decodes names and
+//! `Artifact` borrows the model bytes for hashing. Generated codecs decode names and
 //! wire contracts. Only `Plan` reaches the evaluators. Keep errors tied to the
 //! source declaration and resolve names before executing user commands.
 use serde::Deserialize;
@@ -24,46 +24,13 @@ mod transitions;
 mod typescript;
 mod validation;
 
+use codec::{OperationSpec, Repository, SharedState};
 use expressions::{Bindings, Expr};
-use model::{Catalog, EnumSchema, Kind, Shape, Value, catalog, expect};
+use model::{Catalog, Kind, Shape, Value, catalog, expect};
 pub(crate) use model::{Object, Row};
 use transitions::{Body, Outcome, Outputs, check_outcome};
 
 type Check<T> = Result<T, String>;
-
-/// A linked application must provide one consistent repository guarantee
-/// across all entity roots. In-memory hosts only provide volatile state.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum RepositoryKind {
-    AtomicEntity,
-    DurableAtomicEntity,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Model {
-    version: u32,
-    validation: Option<validation::Contract>,
-    refinements: Option<validation::Refinements>,
-    #[serde(default)]
-    enums: Vec<EnumSchema>,
-    entity: String,
-    operation: String,
-    source: String,
-    repository: RepositoryKind,
-    verification: String,
-    state: Option<Shape>,
-    domain: Option<entities::Domain>,
-    command: Shape,
-    outputs: Option<Outputs>,
-    #[serde(rename = "textOutcomes")]
-    text_outcomes: Option<Vec<String>>,
-    invariant: Expr<String>,
-    guards: Vec<(Expr<String>, String)>,
-    body: Body<String>,
-    seeds: Vec<(String, Object)>,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,27 +90,27 @@ impl<'a> Artifact<'a> {
     }
 }
 
-impl Model {
+impl OperationSpec {
     /// Validate every branch and seed, even if the first request cannot reach them.
     /// Publish the plan only after the full catalog and all slot indices agree.
-    fn prepare(self, repository: RepositoryKind) -> Check<Plan> {
-        let enums = catalog(self.version, self.enums)?;
+    fn prepare(self, shared: SharedState, repository: Repository) -> Check<Plan> {
+        let enums = catalog(self.version, self.enums.unwrap_or_default())?;
         if self.verification != "z3-unsat" {
             return Err("pending or unsupported verification".into());
         }
-        if self.repository != repository {
+        if shared.repository != repository {
             return Err(format!(
                 "{repository:?} repository cannot provide {:?}",
-                self.repository
+                shared.repository
             ));
         }
-        if self.entity.is_empty() || self.operation.is_empty() || self.source.is_empty() {
+        if shared.entity.is_empty() || self.operation.is_empty() || self.source.is_empty() {
             return Err("missing identity or source".into());
         }
 
-        let (state, domain) = match (self.version, self.state, self.domain) {
+        let (state, domain) = match (self.version, shared.state, shared.domain) {
             (5..=7, None, Some(domain)) => {
-                let (state, domain) = domain.prepare(&self.entity, &enums)?;
+                let (state, domain) = domain.prepare(&shared.entity, &enums)?;
                 (state, Some(domain))
             }
             (1..=4 | 6..=7, Some(state), None) => {
@@ -152,7 +119,7 @@ impl Model {
             }
             _ => {
                 return Err(
-                    "expected state for v1-v4, domain for v5 or exactly one for v6+".into(),
+                    "invalid shared state: expected state for v1-v4, domain for v5 or exactly one for v6+".into(),
                 );
             }
         };
@@ -185,7 +152,7 @@ impl Model {
             enums: &enums,
             command: &Shape(vec![]),
         }
-        .checked(self.invariant, Kind::Flag)
+        .checked(shared.invariant, Kind::Flag)
         .map_err(|e| format!("invariant: {e}"))?;
         let bindings = Bindings {
             arithmetic: self.version >= 7,
@@ -205,7 +172,7 @@ impl Model {
         }
         let body = bindings.body(self.body, &outcomes, domain.as_ref(), self.outputs.as_ref())?;
         let mut seeds = BTreeMap::new();
-        for (id, obj) in self.seeds {
+        for (id, obj) in shared.seeds {
             if obj.len() != state.0.len() {
                 return Err(format!("seed '{id}' must match the state shape"));
             }
@@ -230,7 +197,7 @@ impl Model {
             validation,
             refinements,
             state_rules,
-            entity: self.entity,
+            entity: shared.entity,
             source: self.source,
             operation: self.operation,
             state,

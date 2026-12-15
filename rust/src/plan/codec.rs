@@ -99,7 +99,7 @@ pub(crate) struct Refinements {
     pub(in crate::plan) command: Vec<(String, String)>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Entity {
     pub(in crate::plan) id: String,
@@ -109,7 +109,7 @@ pub(crate) struct Entity {
     pub(in crate::plan) partition: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reference {
     pub(in crate::plan) field: String,
@@ -117,7 +117,7 @@ pub(crate) struct Reference {
     pub(in crate::plan) revision: u64,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Domain {
     pub(in crate::plan) entities: Vec<Entity>,
@@ -135,7 +135,7 @@ pub(crate) struct Read {
     pub(in crate::plan) columns: Vec<(String, String)>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Expr<F> {
     #[serde(rename = "add")]
     Add(Box<Self>, Box<Self>),
@@ -213,6 +213,7 @@ pub(crate) enum Test<F> {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(bound(deserialize = "F: Deserialize<'de>"))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Rule<F> {
     pub(in crate::plan) field: F,
@@ -303,6 +304,127 @@ pub(crate) struct QuerySpec {
     pub(in crate::plan) params: Shape,
     pub(in crate::plan) result: serde_json::Value,
     pub(in crate::plan) plan: Node<Vec<String>, Target>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Repository {
+    #[serde(rename = "atomicEntity")]
+    AtomicEntity,
+    #[serde(rename = "durableAtomicEntity")]
+    DurableAtomicEntity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SharedState {
+    pub(in crate::plan) entity: String,
+    pub(in crate::plan) repository: Repository,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) state: Option<Shape>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) domain: Option<Domain>,
+    pub(in crate::plan) invariant: Expr<String>,
+    pub(in crate::plan) seeds: Vec<(String, super::model::Object)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OperationSpec {
+    pub(in crate::plan) operation: String,
+    pub(in crate::plan) source: String,
+    pub(in crate::plan) version: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) enums: Option<Vec<EnumSchema>>,
+    pub(in crate::plan) command: Shape,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) validation: Option<Validation>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) refinements: Option<Refinements>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) outputs: Option<Outputs>,
+    #[serde(rename = "textOutcomes")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) text_outcomes: Option<Vec<String>>,
+    pub(in crate::plan) guards: Vec<(Expr<String>, String)>,
+    pub(in crate::plan) body: Body<String>,
+    pub(in crate::plan) verification: String,
+    pub(in crate::plan) revision: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct Status(pub(in crate::plan) String, pub(in crate::plan) u16);
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Endpoint {
+    #[serde(rename = "decision")]
+    Decision(String, String, Target, Vec<Status>, Option<Target>),
+    #[serde(rename = "http")]
+    Http(String, String, Target, Vec<Status>),
+    #[serde(rename = "jsonLines")]
+    JsonLines(String, Target),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModuleSpec {
+    pub(in crate::plan) state: SharedState,
+    pub(in crate::plan) transitions: Vec<OperationSpec>,
+    pub(in crate::plan) queries: Vec<Read>,
+    pub(in crate::plan) creates: Vec<(Target, super::model::Object)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(bound(deserialize = "F: Deserialize<'de>, S: Deserialize<'de>"))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApplicationSpec<F, S> {
+    pub(in crate::plan) application: Target,
+    pub(in crate::plan) partition: String,
+    pub(in crate::plan) entities: Vec<ModuleSpec>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) queries: Option<Vec<F>>,
+    pub(in crate::plan) workflows: Vec<(Target, S)>,
+    pub(in crate::plan) endpoints: Vec<Endpoint>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(bound(deserialize = "F: Deserialize<'de>"))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApplicationPayload<F> {
+    pub(in crate::plan) requires: Vec<String>,
+    pub(in crate::plan) results: Vec<(Target, EnumSchema)>,
+    pub(in crate::plan) model: F,
 }
 
 #[cfg(feature = "host")]
@@ -747,6 +869,7 @@ pub(in crate::plan) mod process {
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Join<F> {
         pub(in crate::plan) policy: JoinPolicy,
@@ -811,6 +934,7 @@ pub(in crate::plan) mod process {
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Process<F> {
         pub(in crate::plan) source: String,

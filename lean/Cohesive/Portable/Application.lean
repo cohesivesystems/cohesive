@@ -15,6 +15,7 @@ inductive Repository where
   | atomicEntity
   /-- Require recovery across restart. The in-memory host rejects this requirement. -/
   | durableAtomicEntity
+  deriving Lean.ToJson
 
 /-- One HTTP code per case in declaration order. A change in case IDs or order invalidates stale tables. -/
 structure ClosedResponses (e : EnumSchema) where
