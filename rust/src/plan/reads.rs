@@ -1,16 +1,6 @@
 //! Link a point query to an exact root and compile its disclosure list once.
+pub(super) use super::codec::Read as Query;
 use super::{Catalog, Check, Shape, entities};
-use serde::Deserialize;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Query {
-    pub(super) id: String,
-    pub(super) revision: u64,
-    target: String,
-    target_revision: u64,
-    columns: Vec<(String, String)>,
-}
 
 /// Output field names and types in projection order. Each native slot indexes
 /// the source row at the matching output position, including renamed fields.

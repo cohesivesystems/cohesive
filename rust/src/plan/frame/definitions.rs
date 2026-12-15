@@ -3,7 +3,7 @@
 //! commits to the resolved meaning of each target, once per dependency.
 //! Row references point to contracts, never to another module's commands.
 use super::{Check, EnumSchema, Target, Value, json, semantic_hash};
-use crate::plan::references::{DefinitionKind as Kind, DefinitionPin, DefinitionRef};
+use crate::plan::codec::{DefinitionKind as Kind, DefinitionPin, DefinitionRef};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Edges = BTreeSet<DefinitionRef>;

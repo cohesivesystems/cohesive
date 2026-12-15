@@ -1,4 +1,5 @@
 import Cohesive.Portable.TransitionLower
+import Cohesive.Portable.SchemaWire
 
 /-!
 # Transition and expression JSON projection
@@ -15,17 +16,6 @@ namespace Wire
 abbrev Lower := IR.Lower
 
 private def node (tag : String) (arg : Json) := Json.mkObj [(tag, arg)]
-
-/-- Encode a scalar contract, registering its exact enum when needed. -/
-def scalarKind : Scalar → Lower Json
-  | .flag => pure (Json.str "flag")
-  | .integer => pure (Json.str "integer")
-  | .text => pure (Json.str "text")
-  | .enumeration e => do pure (node "enum" (.str (← IR.registerEnum e)))
-
-/-- Ordered field layout for entity, argument and command boundaries. -/
-def fields (allowLists : Bool) (s : Shape) : Lower (List (String × Json)) :=
-  IR.layout scalarKind (fun items => node "collection" (toJson items)) allowLists s
 
 /-- Both query and transition readers use the same historical tags for
 their lexical roots. Keep the selector itself intact until this point. -/

@@ -8,6 +8,9 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 pub(crate) mod application;
+mod codec;
+#[cfg(test)]
+mod codec_tests;
 mod collection;
 mod entities;
 mod expressions;
@@ -15,7 +18,6 @@ pub(crate) mod frame;
 mod model;
 pub(crate) mod query;
 mod reads;
-mod references;
 #[cfg(feature = "host")]
 pub(crate) mod schedule;
 mod transitions;

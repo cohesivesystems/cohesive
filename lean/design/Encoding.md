@@ -215,25 +215,68 @@ direct dependencies for the executable local profile, without importing
 the full [C# workspace](../../src/Cohesive.Semantics/README.md) or claiming
 API compatibility from digest equality.
 
-### Reference codec generation
+### Generated Rust codecs
 
-[Lean declarations](../Cohesive/Portable/Definitions.lean) own the contract.
-[The generator](../Codegen/ReferenceCodecs.lean) reads the elaborated records
-and nullary variants, projecting `Ref` to the runtime's existing `Target`.
-Only strings, natural numbers fitting `u64`, lists and the named contracts
-are supported. The ordinary linker enforces tighter operation revision
-bounds. Unsupported fields fail generation. Runtime interpretation, hashing
-and the older payload codecs remain handwritten.
+[Codecs.lean](../Codegen/Codecs.lean) reads the elaborated Lean declarations.
+The generated [Rust module](../../rust/src/plan/codec.rs) uses Serde to read
+and write the same contracts on the host and in Wasm. Cargo uses the
+checked-in module without running Lean.
 
-Run from `lean/` to regenerate the checked-in Rust source. CI compares the
-formatted output and [round-trips](../Tests/DefinitionPins.lean) real pins
-through Lean. Cargo builds use the committed file without invoking Lean.
+| Lean authority | Rust projection | Checks after decoding |
+| --- | --- | --- |
+| [Definition references](../Cohesive/Portable/Definitions.lean) and `IR.Ref` | Definition kind, pin, reference and `Target` | Exact identity, revision and fingerprint |
+| [Wire layout](../Cohesive/Portable/SchemaWire.lean) | Transparent `Shape` of ordered field pairs, boxed nested shapes | Unique fields, resolved enums, permitted collection placement |
+| [EnumSchema](../Cohesive/Model/Enum.lean) | Ordered ID/token pairs and a `u64` revision | Positive revision, nonempty unique IDs and tokens |
+| [Refinement and Bounds](../Cohesive/Model/Validation.lean) plus wire bindings | Inclusive `i64` ranges and `u32` UTF-16 lengths | Ordered bounds, field type, catalog membership and binding order |
+| Wire entity, reference, domain and read | Declared rows and exact selectors, reference edges and projected columns | Key types, distinct identity and partition, target revisions and projection slots |
+
+The [schema projection](../Cohesive/Portable/SchemaWire.lean) flattens the
+recursive field list and changes a full enum to a catalog ID. The linked
+Lean model retains the proofs and typed paths. The generator omits fields
+and constructor arguments of type `Prop`. It rejects unsupported data
+types. Rust [checks the catalog](../../rust/src/plan/model.rs) again at
+admission. Generated records deny unknown properties. The `object` and
+`optional` variants serialize inferred query results, but a declared input
+cannot deserialize either variant. The query reader infers the result shape
+and compares it with the submitted result. Runtime rows, expression and
+workflow nodes, validation rules, evaluators and physical query plans still
+use handwritten Rust.
+
+#### C# contracts and differences
+
+- The C# [wire equivalence tests](../../src/Cohesive.Tests/Model/EnumWireSemanticsTests.cs)
+  distinguish matching serialized tokens from definition identity. Lean and
+  Rust preserve case IDs, tokens and their order. Admission requires exact
+  enum definitions. It never substitutes another enum based on token equality.
+- [Shape constraints](../../src/Cohesive/Model/ShapeConstraints.cs) use
+  inclusive bounds and count text in UTF-16 units. The portable refinement
+  profile supports two-sided integer ranges and text lengths. One-sided
+  decimal ranges and general array constraints require separate support.
+- C# [entity state construction](../../src/Cohesive.Tests/Model/EntityDefinitionCreateStateTests.cs)
+  treats presence and nullability separately. The portable row profile
+  requires complete fields. Defaults distinguish missing and explicit null
+  at command admission. Optional joined rows do not imply nullable inputs.
+  Entity links carry a target revision and reuse the owner's partition.
+  The scope of this profile is narrower than a complete C# shape graph.
+
+#### Regenerate and verify
+
+From `lean/`, run
 
 ```sh
 lake build Cohesive.Portable
-lake env lean --run Codegen/ReferenceCodecs.lean > ../rust/src/plan/references.rs
-rustfmt --edition 2024 ../rust/src/plan/references.rs
+lake env lean --run Codegen/Codecs.lean > ../rust/src/plan/codec.rs
+rustfmt --edition 2024 ../rust/src/plan/codec.rs
+lake env lean --run Tests/SchemaCodecs.lean > ../rust/src/plan/codec_vectors.json
+cargo test --manifest-path ../rust/Cargo.toml --locked codec_tests
 ```
+
+CI compares both generated files against a fresh export. The
+[Lean fixture](../Tests/SchemaCodecs.lean) covers integer limits, a Unicode
+token, nested query output, selectors and a renamed read column.
+[Rust tests](../../rust/src/plan/codec_tests.rs) round-trip that fixture and
+exercise invalid inputs. The [pin test](../Tests/DefinitionPins.lean) checks
+the reverse direction with Rust-produced references.
 
 ## Codec rollout and acceptance
 

@@ -1,32 +1,9 @@
 //! A domain catalog binds one operation to one root and its same-partition references.
 use super::{Catalog, Check, Kind, Row, Shape, Value, valid_id};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Entity {
-    pub(super) id: String,
-    pub(super) revision: u64,
-    pub(super) fields: Shape,
-    identity: String,
-    partition: String,
-}
-
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Reference {
-    field: String,
-    target: String,
-    revision: u64,
-}
-
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Domain {
-    pub(super) entities: Vec<Entity>,
-    references: Vec<Reference>,
-}
+pub(super) use super::codec::{Domain, Entity};
 
 #[derive(PartialEq)]
 pub(super) struct Prepared {

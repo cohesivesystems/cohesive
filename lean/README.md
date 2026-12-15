@@ -507,6 +507,12 @@ its key policy. Commands, reads and initializers share this contract. The
 linker rejects conflicting contracts under one ID even when a second use
 comes from a reference or a catalog query.
 
+The [wire projection](Cohesive/Portable/SchemaWire.lean) supplies the same
+field order, case identities and reference revisions to JSON export and
+[Rust codec generation](design/Encoding.md#generated-rust-codecs). Edit
+the Lean declarations to change the contract. The Rust reader rechecks
+the structural and semantic constraints before a host can use it.
+
 A seed has a complete key. Local IDs may repeat across partitions. A creation
 template leaves its identity vacant and fixes the application partition.
 Lean checks both kinds of rows against the invariant, field refinements and

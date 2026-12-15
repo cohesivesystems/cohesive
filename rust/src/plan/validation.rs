@@ -36,32 +36,10 @@ pub(super) struct Contract {
     rules: Vec<Rule<String>>,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Bounds {
-    Range(i64, i64),
-    Length(u32, u32),
-}
+pub(super) use super::codec::{Bounds, Refinement, Refinements};
 
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Refinement {
-    pub(super) id: String,
-    pub(super) revision: u64,
-    code: String,
-    message: String,
-    pub(super) bounds: Bounds,
-}
-
-/// Bindings are ordered by field position. The sorted catalog is part of the revision.
-#[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Refinements {
-    pub(super) schemas: Vec<Refinement>,
-    pub(super) state: Vec<(String, String)>,
-    pub(super) command: Vec<(String, String)>,
-}
-
+// The generated representation preserves declaration order. Check catalog
+// identity and binding order before selecting field slots for execution.
 impl Refinements {
     pub(super) fn validate(&self) -> Check<()> {
         let mut previous = "";

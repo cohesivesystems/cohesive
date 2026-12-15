@@ -3,28 +3,9 @@ use super::Check;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Kind {
-    Flag,
-    Integer,
-    Text,
-    Enum(String),
-    Collection(Box<Shape>),
-    // Inferred query outputs only. Never admit these in transition shapes.
-    #[serde(skip_deserializing)]
-    Object(Box<Shape>),
-    #[serde(skip_deserializing)]
-    Optional(Box<Shape>),
-}
-
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct EnumSchema {
-    pub(super) id: String,
-    pub(super) revision: u64,
-    pub(super) cases: Vec<(String, String)>,
-}
+// The generated codec owns field order and variant tags. Admission and
+// execution still resolve names and enforce the portable profile here.
+pub(crate) use super::codec::{EnumSchema, Kind, Shape, Target};
 
 impl EnumSchema {
     pub(super) fn wire(&self, key: &str) -> Check<&str> {
@@ -105,9 +86,7 @@ impl Value {
 pub(crate) type Object = serde_json::Map<String, serde_json::Value>;
 /// Positional values owned by one shape. Never carry slot numbers across revisions.
 pub(crate) type Row = Vec<Value>;
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(transparent)]
-pub(crate) struct Shape(pub(super) Vec<(String, Kind)>);
+
 impl Shape {
     pub(super) fn validate(&self, enums: &Catalog, allow_lists: bool) -> Check<()> {
         for (i, (name, kind)) in self.0.iter().enumerate() {
@@ -157,8 +136,6 @@ pub(super) fn expect(actual: Kind, expected: Kind) -> Check<()> {
         Err(format!("expected {expected:?}, got {actual:?}"))
     }
 }
-
-pub(crate) use super::references::Target;
 
 pub(super) fn check_target(target: &Target) -> Check<()> {
     if target.id.is_empty() || !(1..(1 << 53)).contains(&target.revision) {

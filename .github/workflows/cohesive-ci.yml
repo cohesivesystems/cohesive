@@ -49,9 +49,11 @@ jobs:
           lake build
           lake env lean design/Inference.lean
           generated=$(mktemp --suffix=.rs)
-          lake env lean --run Codegen/ReferenceCodecs.lean > "$generated"
+          lake env lean --run Codegen/Codecs.lean > "$generated"
           rustfmt --edition 2024 "$generated"
-          diff -u ../rust/src/plan/references.rs "$generated"
+          diff -u ../rust/src/plan/codec.rs "$generated"
+          lake env lean --run Tests/SchemaCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/codec_vectors.json "$generated"
           lake env lean --run Tests/SMT.lean
       - name: Check Lean SDK and Rust library documentation
         run: |

@@ -11,6 +11,7 @@ adds a custom HTTP adapter and PostgreSQL process-step receipts.
 | Module | Responsibility |
 | --- | --- |
 | [plan](src/plan/mod.rs) | Decode the envelope, check its digest and prepare one immutable revision |
+| [codec](src/plan/codec.rs) | Generated Serde types for exact references, shapes, enums, refinements, entity catalogs and reads |
 | [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
 | [entities](src/plan/entities.rs) and [reads](src/plan/reads.rs) | Resolve partitioned identities, link references and prepare the projected GET result |
 | [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
@@ -348,9 +349,10 @@ cohesive inspect store.cohesive | jq '.manifest.definitions[]
 The workflow depends on the order summary, reservation, submit and
 compensation operations, the result enum and quantity refinement. Editing
 the submit guard changes the submit and fulfillment fingerprints. Moving
-a route changes only application identity. The [codec generator](../lean/Codegen/ReferenceCodecs.lean)
-owns the Rust reference records. Existing payload decoders still admit
-the earlier application profiles.
+a route changes only application identity. The [codec generator](../lean/Codegen/Codecs.lean)
+projects reference and schema declarations into Rust. See the
+[regeneration and verification steps](../lean/design/Encoding.md#regenerate-and-verify)
+when extending the contracts.
 
 The browser packager calls `cohesive preview-data` only for a fully exposed
 decision application. It writes revision-pinned `preview.json` for the
@@ -604,7 +606,8 @@ This example exposes adjustment across partitions for testing. It has no IAM.
 typed source paths. Each entity module registers its queries once. A GET
 endpoint binds the exact query revision and uses the application's partition.
 The [planner](src/plan/reads.rs) checks the root revision and resolves
-columns to slots. The current codec is handwritten pending #714.
+columns to slots. Lean generates the point read codec, including the exact
+owner revision and ordered output aliases.
 
 For applications with a read, the generated TypeScript client exposes
 `app.read(origin, id, signal?)`. It returns the projected row or `undefined` for
@@ -850,8 +853,10 @@ failed checks stop publication. A satisfying model is replayed through Lean's
 Run `python3 Tests/Runtime.py` from `lean/` with the release binaries on PATH.
 The suite compares Lean decisions to HTTP, tests malformed artifacts, checks
 concurrent activation and exercises reload failures in a disposable directory.
-[Rust wire decoding](src/plan/mod.rs) is handwritten. Conformance examples provide
-evidence for this subset, with no formal equivalence claim.
+[Generated codecs](src/plan/codec.rs) decode schema records and references.
+[Admission](src/plan/mod.rs) still links and validates the model in Rust.
+These conformance examples provide evidence for the tested subset without
+establishing formal equivalence.
 
 Historical measurements before the catalog migration used macOS arm64,
 release binaries, a 1,072-byte sample,

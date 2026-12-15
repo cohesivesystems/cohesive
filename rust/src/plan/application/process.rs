@@ -131,8 +131,8 @@ enum Flow {
 // external signal contract that resembles a target is never a local call.
 pub(in crate::plan) fn dependencies(
     body: &Json,
-) -> Check<BTreeSet<(crate::plan::references::DefinitionKind, Target)>> {
-    use crate::plan::references::DefinitionKind as Kind;
+) -> Check<BTreeSet<(crate::plan::codec::DefinitionKind, Target)>> {
+    use crate::plan::codec::DefinitionKind as Kind;
     fn task(t: Task) -> (Kind, Target) {
         match t {
             Task::SomeRows(q, _) => (Kind::Query, q),

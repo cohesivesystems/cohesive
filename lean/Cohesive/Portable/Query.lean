@@ -48,14 +48,14 @@ private def observation : Catalog.Observe s k → String
 
 -- Nested output types are derived again at admission. They are never legal
 -- selectors for unchecked scalar equality or direct optional dereference.
-private def resultFields : Shape → Lower (List (String × Json))
+private def resultFields : Shape → Lower Wire.Layout
   | .nil => pure []
   | .field name k rest => do
     let kind ← match k with
       | .scalar kind => Wire.scalarKind kind
-      | .object child => do pure (Json.mkObj [("object", toJson (← resultFields child))])
-      | .collection child => do pure (Json.mkObj [("collection", toJson (← resultFields child))])
-      | .optional child => do pure (Json.mkObj [("optional", toJson (← resultFields child))])
+      | .object child => do pure (Wire.Kind.object (← resultFields child))
+      | .collection child => do pure (Wire.Kind.collection (← resultFields child))
+      | .optional child => do pure (Wire.Kind.optional (← resultFields child))
     return (name, kind) :: (← resultFields rest)
 
 private def tree : Node a r → Lower Json

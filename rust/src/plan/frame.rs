@@ -3,7 +3,7 @@
 //! embedded query and its standalone export still share a placement pin.
 mod definitions;
 mod strict;
-use super::references::DefinitionPin;
+use super::codec::DefinitionPin;
 #[cfg(all(test, feature = "host"))]
 mod tests;
 

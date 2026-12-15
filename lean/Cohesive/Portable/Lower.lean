@@ -55,7 +55,7 @@ def lowerWorkflowRefinements (input : IR.SchemaDefinition) : Except String (List
   return [("refinements", refs)]
 
 /-- Project a checked point read into the current transport. -/
-def IR.PointRead.lower {root : Entity s} (q : IR.PointRead root) : Except String Json := do
+def IR.PointRead.lower {root : Cohesive.Entity s} (q : IR.PointRead root) : Except String Json := do
   let (d, _) ← q.definition.run {}
   Wire.readDefinition d
 
