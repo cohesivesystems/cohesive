@@ -75,6 +75,7 @@ public sealed class ProcessesContractProjectionTests
         Assert.Contains("nodes: ProcessNode[];", text, StringComparison.Ordinal);
         Assert.Contains("export type ProcessNode =", text, StringComparison.Ordinal);
         Assert.Contains("readonly $node: 'invokeTransition';", text, StringComparison.Ordinal);
+        Assert.Contains("returnRejection?: boolean;", text, StringComparison.Ordinal);
         Assert.Contains("readonly $node: 'cancellationFinalizer';", text, StringComparison.Ordinal);
         Assert.Contains("readonly $node: 'return';", text, StringComparison.Ordinal);
         Assert.Contains("export type ProcessAwaitClause =", text, StringComparison.Ordinal);
