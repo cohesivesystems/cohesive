@@ -1015,7 +1015,8 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 "Query" => AwaitKind.Query,
                 "Read" => AwaitKind.Read,
                 "PointRead" => AwaitKind.PointRead,
-                "Transition" or "TryTransition" => AwaitKind.Transition,
+                "Transition" => AwaitKind.Transition,
+                "TryTransition" => AwaitKind.TryTransition,
                 "TransitionWithReceipt" => AwaitKind.TransitionWithReceipt,
                 "Effect" => AwaitKind.Effect,
                 _ => AwaitKind.Unsupported
@@ -4012,7 +4013,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                         return StatementFailure(step.Syntax, "use scope.Effect inside a compensation scope so request refusals unwind committed effects");
                     case RequestFlow { Kind: RequestAuthoringKind.ChildProcess }:
                         return StatementFailure(step.Syntax, "child Process invocations inside a compensation scope have no scoped recovery policy");
-                    case AwaitFlow { Kind: AwaitKind.Transition or AwaitKind.TransitionWithReceipt }:
+                    case AwaitFlow { Kind: AwaitKind.Transition or AwaitKind.TryTransition or AwaitKind.TransitionWithReceipt }:
                     case ActionFlow { Kind: ActionKind.Transition or ActionKind.EmitEvent or ActionKind.SendSignal or ActionKind.Reply }:
                         return StatementFailure(step.Syntax,
                             "the scope cannot compensate transitions, events, signals or replies. Move this operation outside the scope or use a scoped request with a correction");
@@ -5483,6 +5484,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 case AwaitKind.PointRead:
                     return TryEmitRelation(awaited, successor);
                 case AwaitKind.Transition:
+                case AwaitKind.TryTransition:
                 case AwaitKind.TransitionWithReceipt:
                     return TryEmitTransition(awaited, successor);
                 case AwaitKind.Compensable:
@@ -5591,7 +5593,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             var withReceipt = awaited.Kind == AwaitKind.TransitionWithReceipt;
             var invocationMethod = withReceipt ? "InvokeTransitionWithReceipt" : "InvokeTransition";
             var receiptArgument = withReceipt ? $"receipt: {awaited.OutputVariable}_receipt, "
-                : awaited.Invocation.TargetMethod.Name == "TryTransition" ? "returnRejection: true, " : string.Empty;
+                : awaited.Kind == AwaitKind.TryTransition ? "returnRejection: true, " : string.Empty;
             builderStatements.Add(
                 $"__builder.{invocationMethod}(id: {awaited.Identity.Variable}, transition: {transitionReference}, subject: {subjectValue}, input: {inputValue}, continuation: __builder.Continuation(edge: __builder.Edge(owner: {awaited.Identity.Variable}, role: {nextRole}, target: {successor}, {SourceArguments(awaited.Source, method.Name)}), output: {awaited.OutputVariable}, {SourceArguments(awaited.Source, method.Name)}), {receiptArgument}{SourceArguments(awaited.Source, method.Name)});");
             return true;
@@ -7189,7 +7191,8 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
         Effect = 4,
         TransitionWithReceipt = 5,
         PointRead = 6,
-        Compensable = 7
+        Compensable = 7,
+        TryTransition = 8
     }
 
     enum RequestAuthoringKind

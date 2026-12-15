@@ -7,6 +7,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Cohesive.Model;
+using Cohesive.Relations.Execution;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -414,7 +415,7 @@ internal static class PostgresNpgsqlExecution
 }
 
 /// <summary>The complete PostgreSQL result would exceed the configured row bound.</summary>
-public sealed class PostgresNpgsqlResultRowLimitExceededException : InvalidOperationException
+public sealed class PostgresNpgsqlResultRowLimitExceededException : RelationQueryResultLimitExceededException
 {
     internal PostgresNpgsqlResultRowLimitExceededException(int maximumRows)
         : base("Native query exceeded its complete-result row bound.") => MaximumRows = maximumRows;
@@ -424,7 +425,7 @@ public sealed class PostgresNpgsqlResultRowLimitExceededException : InvalidOpera
 }
 
 /// <summary>The complete PostgreSQL result would exceed the decoded byte budget.</summary>
-public sealed class PostgresNpgsqlResultByteLimitExceededException : InvalidOperationException
+public sealed class PostgresNpgsqlResultByteLimitExceededException : RelationQueryResultLimitExceededException
 {
     internal PostgresNpgsqlResultByteLimitExceededException(long maximumBytes)
         : base($"The PostgreSQL provider result exceeds its physical {maximumBytes.ToString(CultureInfo.InvariantCulture)}-byte retention bound.")

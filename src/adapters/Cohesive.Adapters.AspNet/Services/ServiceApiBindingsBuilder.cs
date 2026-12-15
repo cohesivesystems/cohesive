@@ -25,6 +25,17 @@ public sealed class ServiceApiBindingsBuilder
 {
     /// <summary>Portable admission and query evidence; can be inspected without persistence.</summary>
     public ServiceImplementationPlan Plan { get; } = new();
+
+    static IResult ReadResponse((ApiResultKind Kind, object? Value) result) => result.Kind switch
+    {
+        ApiResultKind.Success => Results.Ok(result.Value),
+        ApiResultKind.NotFound => Results.NotFound(),
+        ApiResultKind.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+        ApiResultKind.DomainError when result.Value is ApiProblem problem =>
+            Results.Json(problem, statusCode: ApiHttpResultConventions.DefaultStatusCode(result.Kind, typeof(ApiProblem))),
+        _ => throw new InvalidOperationException("Unexpected service read outcome.")
+    };
+
     internal bool RequiresDurableProvider { get; private set; }
     internal void RequireDurableProvider() => RequiresDurableProvider = true;
     readonly object buildGate = new();
@@ -116,7 +127,7 @@ public sealed class ServiceApiBindingsBuilder
         });
     }
 
-    /// <summary>Register one service with independent atomic commands and authorized point reads.</summary>
+    /// <summary>Register one service with independent atomic commands and authorized point and collection reads.</summary>
     public ServiceApiBindingsBuilder BindAtomic<T>(InteractionAuthorityScope scope,
         IServiceInvocationAuthorization authorization, ServiceSubjectGroup<T> group) where T : struct, Enum
     {
@@ -173,8 +184,7 @@ public sealed class ServiceApiBindingsBuilder
                         routes.MapApiEndpoint(collection.Endpoint, async (OperationContext context) =>
                         {
                             var result = await runtime.ReadCollectionAsync(context, collection.Operation.Id).ConfigureAwait(false);
-                            return result.Kind == ApiResultKind.Success ? Results.Ok(result.Value)
-                                : Results.StatusCode(StatusCodes.Status403Forbidden);
+                            return ReadResponse(result);
                         }, authorizationPolicyResolver: policies[collection.Endpoint]).WithMetadata(group.Declaration, collection.Operation);
                     }
                     foreach (var read in group.Reads)
@@ -185,13 +195,7 @@ public sealed class ServiceApiBindingsBuilder
                             var subject = http.Request.RouteValues[parameter]?.ToString();
                             if (string.IsNullOrWhiteSpace(subject)) return Results.NotFound();
                             var result = await runtime.ReadSubjectAsync(context, read.Operation.Id, subject).ConfigureAwait(false);
-                            return result.Kind switch
-                            {
-                                ApiResultKind.Success => Results.Ok(result.Value),
-                                ApiResultKind.NotFound => Results.NotFound(),
-                                ApiResultKind.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
-                                _ => throw new InvalidOperationException("Unexpected service read outcome.")
-                            };
+                            return ReadResponse(result);
                         }, authorizationPolicyResolver: policies[read.Endpoint]).WithMetadata(group.Declaration, read.Operation);
                     }
                 }, []);

@@ -304,8 +304,9 @@ public sealed class ProcessContext
         ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result") where TEntity : notnull =>
         throw SyntaxOnly();
 
-    /// <summary>In an atomic Process, return the declared outcome even on admission or domain rejection.</summary>
-    /// <remarks>Earlier writes may commit on terminal success. Missing subjects, conflicts and faults still abort.</remarks>
+    /// <summary>In an atomic Process, return the declared outcome for a non-writing admission or domain rejection.</summary>
+    /// <remarks>Earlier writes may commit on terminal success. A rejection requiring a commit, a missing subject,
+    /// a conflict or a fault still aborts the transaction.</remarks>
     /// <typeparam name="TEntity">CLR entity authoring type whose shape owns the Transition.</typeparam>
     /// <typeparam name="TInput">CLR type of the Transition invocation input.</typeparam>
     /// <typeparam name="TOutcome">CLR type of the Transition outcome.</typeparam>
@@ -327,8 +328,9 @@ public sealed class ProcessContext
         where TEntity : notnull =>
         throw SyntaxOnly();
 
-    /// <summary>In an atomic Process, return the no-input transition outcome even on rejection.</summary>
-    /// <remarks>Earlier writes may commit on terminal success. Missing subjects, conflicts and faults still abort.</remarks>
+    /// <summary>In an atomic Process, return the no-input transition outcome for a non-writing rejection.</summary>
+    /// <remarks>Earlier writes may commit on terminal success. A rejection requiring a commit, a missing subject,
+    /// a conflict or a fault still aborts the transaction.</remarks>
     /// <typeparam name="TEntity">Observed entity type.</typeparam>
     /// <typeparam name="TOutcome">Transition outcome type.</typeparam>
     /// <param name="transition">Exact no-input transition declaration.</param>

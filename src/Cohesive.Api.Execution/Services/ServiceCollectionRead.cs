@@ -19,7 +19,8 @@ public abstract class ServiceCollectionRead
             id: new(ServiceApiProjection.OperationIdentity(declaration.Reference, id)),
             authorizationRequirements: Operation.AuthorizationRequirements,
             results: [new(ApiResultKind.Success, response, isPrimary: true),
-                new(ApiResultKind.Forbidden, typeof(void))]).WithHttp(new("GET", route, [], null)));
+                new(ApiResultKind.Forbidden, typeof(void)),
+                new(ApiResultKind.DomainError, typeof(ApiProblem))]).WithHttp(new("GET", route, [], null)));
     }
 
     /// <summary>Common service revision.</summary>
@@ -127,6 +128,8 @@ public sealed partial class ServiceRuntime
     }
 
     /// <summary>Read the complete typed array for the admitted tenant. No request parameters can supply the scope.</summary>
+    /// <remarks>Denied access returns Forbidden. Complete-result overflow returns DomainError with an
+    /// <see cref="ApiProblem"/> and no rows. Other provider failures and cancellation propagate.</remarks>
     public async Task<(ApiResultKind Kind, object? Value)> ReadCollectionAsync(OperationContext context, string operationId)
     {
         ArgumentNullException.ThrowIfNull(context);
@@ -135,6 +138,14 @@ public sealed partial class ServiceRuntime
             throw new ArgumentException("Expected a collection operation.", nameof(operationId));
         var scope = await AdmitReadAsync(context, linked.Operation, binding.Tenant).ConfigureAwait(false);
         if (scope is null) return (ApiResultKind.Forbidden, null);
-        return (ApiResultKind.Success, await binding.ReadAsync(scope.Id, context.CancellationToken).ConfigureAwait(false));
+        try
+        {
+            return (ApiResultKind.Success, await binding.ReadAsync(scope.Id, context.CancellationToken).ConfigureAwait(false));
+        }
+        catch (RelationQueryResultLimitExceededException)
+        {
+            return (ApiResultKind.DomainError, new ApiProblem(ApiProblemCodes.QueryResultLimitExceeded,
+                "The complete collection exceeds the configured result limit."));
+        }
     }
 }

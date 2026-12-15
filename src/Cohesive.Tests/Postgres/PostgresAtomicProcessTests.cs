@@ -130,6 +130,20 @@ public sealed class PostgresAtomicProcessTests
     }
 
     [Fact]
+    public void TryTransitionCannotReturnARejectionThatRequiresCommit()
+    {
+        // Local PostgreSQL setup already rejects emitting plans. Exercise the defensive projection
+        // with the interpreter's actual decision for a rejected transition retaining an emission.
+        var decision = ExecutionKernel.TransitionReferenceInterpreterTests.RejectionWithEmission();
+        Assert.True(decision.GuaranteeDemands.CommitRequired);
+        var attempted = PostgresPersistenceRegistration.ProjectAtomicTransition(decision, false, true, "attempt");
+        Assert.Equal("processes.atomic.rejectionRequiresCommit", attempted.Failure?.Code);
+        Assert.Contains("requires a commit", attempted.Failure!.Message);
+        var strict = PostgresPersistenceRegistration.ProjectAtomicTransition(decision, false, false, "strict");
+        Assert.Equal("processes.atomic.transitionRejected", strict.Failure?.Code);
+    }
+
+    [Fact]
     public void RejectionPolicyIsPerInvocationAndRequiresAtomicity()
     {
         var plan = RejectionPlan();

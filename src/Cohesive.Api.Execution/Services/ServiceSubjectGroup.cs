@@ -91,14 +91,11 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
             snapshot => project(materializer.Materialize(snapshot.Entity.Observation)))));
     }
 
-    /// <summary>Expose a collection with all query settings explicit.</summary>
-    public ServiceSubjectBuilder<T> GetMany<TRow>(string id, string route, RelationQuery<string, TRow[]> query,
-        ApiAuthorizationRequirement read, ExecutionRevisionId revision, int maximumRows, long maximumBytes) =>
-        GetMany(id, route, query, read, (ExecutionRevisionId?)revision, maximumRows, maximumBytes);
-
     /// <summary>Expose a scoped, single-source row projection. Only the admitted logical scope supplies query input.</summary>
     /// <remarks>The predicate must require equality between the ownership field and the parameter. The identity
-    /// grant covers the entire scope. Custom per-resource policies require a different realization.
+    /// grant covers the entire scope. The authorization policy is supplied at endpoint registration or
+    /// runtime binding, where per-resource policies and unverifiable ownership are rejected.
+    /// A complete result exceeding either limit returns a domain error (HTTP 422) without partial rows.
     /// Omitted revision and budgets independently inherit the service defaults for this operation.</remarks>
     public ServiceSubjectBuilder<T> GetMany<TRow>(string id, string route, RelationQuery<string, TRow[]> query,
         ApiAuthorizationRequirement read, ExecutionRevisionId? revision = null, int? maximumRows = null, long? maximumBytes = null)

@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Http.Json;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Relations.Authoring;
+using Cohesive.Relations.Execution;
+using Cohesive.Processes.Execution;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Application;
 using Cohesive.Storage;
@@ -98,14 +100,11 @@ public sealed class ServiceSubjectRegistrationTests
         var inherited = prefix.GetMany("reserved", "/reserved", query, new("read")).Build();
         var revised = prefix.GetMany("reserved", "/reserved", query, new("read"), revision: new("9"), maximumRows: 1).Build();
         var smaller = prefix.GetMany("reserved", "/reserved", query, new("read"), maximumBytes: 100).Build();
-        var large = Group(service.WithQueryDefaults(limits: ServiceQueryLimits.Maximum))
-            .GetMany("reserved", "/reserved", query, new("read")).Build();
 
         Check(original, "7", 10_000, 16 * 1024 * 1024);
         Check(inherited, "8", 25, 4096);
         Check(revised, "9", 1, 4096);
         Check(smaller, "8", 25, 100);
-        Check(large, "7", int.MaxValue - 1, long.MaxValue);
         Check(Collection(query), "1", 10, 4096);
         Assert.Equal(inherited.Declaration.Reference, smaller.Declaration.Reference);
         Assert.NotEqual(inherited.Declaration.Reference, revised.Declaration.Reference);
@@ -137,19 +136,93 @@ public sealed class ServiceSubjectRegistrationTests
     }
 
     [Fact]
+    public void RepeatedCollectionRequiresOneSelectionForTheSameQuery()
+    {
+        var query = new Lists().Reserved;
+        var first = Group().GetMany("reserved", "/reserved", query, new("read"), new("1"), 10, 4096);
+        ShopApi Second(string revision, int rows, long bytes) => new(first
+            .GetMany("also", "/also", query, new("read"), new(revision), rows, bytes).Build());
+        Assert.Single(Second("1", 10, 4096).Plan.QueryDependencies.Queries);
+        foreach (var (revision, rows, bytes) in new[] { ("2", 10, 4096), ("1", 11, 4096), ("1", 10, 4097) })
+        {
+            var error = Assert.Throws<ServiceBindingValidationException>(() => Second(revision, rows, bytes));
+            Assert.Contains(error.Validation.Diagnostics, d => d.Code == "services.api.querySelectionMismatch");
+        }
+    }
+
+    sealed class WeakReader<TInput, TResult>(RelationQuery<TInput, TResult> query) : IRelationQueryReader<TInput, TResult>
+    {
+        public RelationQueryConsistency Consistency => RelationQueryConsistency.Eventual;
+        public RelationQuery<TInput, TResult> Definition => query;
+        public Task<TResult> ReadAsync(TInput input, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("A weak reader must never execute.");
+    }
+
+    sealed class WeakReadStorage(IAtomicServicePersistence storage) : IAtomicServicePersistence
+    {
+        public IEntityRepository Repository(ValueContract observation) => storage.Repository(observation);
+        public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
+            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization) =>
+            storage.BindAtomic(model, scope, operation, authorization);
+        public IRelationQueryReader<TInput, TResult> Query<TInput, TResult>(RelationQuery<TInput, TResult> query,
+            int maximumRows, long maximumBytes, RelationQueryConsistency consistency)
+        {
+            Assert.Equal(RelationQueryConsistency.SingleSnapshot, consistency);
+            return new WeakReader<TInput, TResult>(query);
+        }
+    }
+
+    [Fact]
+    public void CollectionRejectsWeakerConsistencyAtBindingBeforeOpeningStorage()
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var persistence = new ShopStorage("orders").Mappings.Bind(db, "shop").ForServices();
+        var weak = new WeakReadStorage((IAtomicServicePersistence)persistence);
+        var error = Assert.Throws<ServiceBindingValidationException>(() =>
+            Collection(new Lists().Reserved).BindAtomic(weak, Scope, Access));
+        Assert.Contains(error.Validation.Diagnostics, d => d.Code == ServiceBindingDiagnosticCodes.QueryPlacementUnsupported);
+    }
+
+    [Fact]
     public void InvalidQuerySelectionsFailAtDeclaration()
     {
         var query = new Lists().Reserved;
         var service = Service.Define(new("shop/orders"), new("7"), AtomicOrder.Source);
         Assert.Throws<ArgumentException>(() => service.WithQueryDefaults(revision: default(ExecutionRevisionId)));
         Assert.Throws<ArgumentException>(() => Group(service).GetMany("r", "/r", query, new("read"), revision: default(ExecutionRevisionId)));
-        foreach (var rows in new[] { -1, 0, int.MaxValue })
+        foreach (var rows in new[] { -1, 0 })
         {
             Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceQueryLimits(rows, 128));
             Assert.Throws<ArgumentOutOfRangeException>(() => Group().GetMany("r", "/r", query, new("read"), maximumRows: rows));
         }
         Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceQueryLimits(1, 0));
         Assert.Throws<ArgumentOutOfRangeException>(() => Group().GetMany("r", "/r", query, new("read"), maximumBytes: -1));
+    }
+
+    static async Task<WebApplication> HostCollection(NpgsqlDataSource db, ShopStorage storage,
+        ServiceSubjectGroup<Admission> group, string grant)
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddRequestOperationContext();
+        builder.Services.AddFixedRequestIdentity(Identity(grant));
+        builder.Services.AddKeyedSingleton("shop", db);
+        builder.Services.AddCohesiveServices(ModelActivator.Create<ShopApplication>(services => services
+            .AddSingleton(new ShopApi(group)).AddSingleton(storage)));
+        var app = builder.Build();
+        try
+        {
+            app.UseRequestOperationContext();
+            app.UseAuthorization();
+            await app.MapServicesAsync();
+            app.Urls.Add("http://127.0.0.1:0");
+            await app.StartAsync();
+            return app;
+        }
+        catch
+        {
+            await app.DisposeAsync();
+            throw;
+        }
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
@@ -163,14 +236,25 @@ public sealed class ServiceSubjectRegistrationTests
             .WithQueryDefaults(limits: new(1, 4096));
         var context = OperationContext.Create().WithIdentityContext(Identity("read"));
 
-        async Task<OrderRow[]> Read(int? rows = null, long? bytes = null)
-        {
-            var group = Group(service).GetMany("reserved", "/reserved", query, new("read"),
+        ServiceSubjectGroup<Admission> Select(int? rows = null, long? bytes = null) =>
+            Group(service).GetMany("reserved", "/reserved", query, new("read"),
                 maximumRows: rows, maximumBytes: bytes).Build();
+
+        async Task AssertOverflow(ServiceSubjectGroup<Admission> group)
+        {
+            var resultType = Assert.Single(group.Collections).Endpoint.Operation.Results.Single(r => r.Kind == ApiResultKind.DomainError);
+            Assert.Equal(typeof(ApiProblem), resultType.BodyType);
+            Assert.Equal(422, resultType.Http!.StatusCode);
             var runtime = group.BindAtomic(storage.Mappings.Bind(db, "shop").ForServices(), Scope, Access);
             var result = await runtime.ReadCollectionAsync(context, "reserved");
-            Assert.Equal(ApiResultKind.Success, result.Kind);
-            return Assert.IsType<OrderRow[]>(result.Value);
+            Assert.Equal(ApiResultKind.DomainError, result.Kind);
+            var problem = Assert.IsType<ApiProblem>(result.Value);
+            Assert.Equal("services.query.resultLimitExceeded", problem.Code);
+            await using var app = await HostCollection(db, storage, group, "read");
+            using var http = new HttpClient { BaseAddress = new(app.Urls.Single()) };
+            using var response = await http.GetAsync("/reserved");
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+            Assert.Equal(problem, await response.Content.ReadFromJsonAsync<ApiProblem>());
         }
 
         try
@@ -180,9 +264,12 @@ public sealed class ServiceSubjectRegistrationTests
                 INSERT INTO {orders} VALUES ('first','local',true,0),('second','local',true,0);
                 """);
             await setup.ExecuteNonQueryAsync();
-            await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() => Read());
-            Assert.Equal(2, (await Read(rows: 2)).Length);
-            await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => Read(rows: 2, bytes: 1));
+            await AssertOverflow(Select());
+            await AssertOverflow(Select(rows: 2, bytes: 1));
+            var exact = Select(rows: 2).BindAtomic(storage.Mappings.Bind(db, "shop").ForServices(), Scope, Access);
+            var result = await exact.ReadCollectionAsync(context, "reserved");
+            Assert.Equal(ApiResultKind.Success, result.Kind);
+            Assert.Equal(2, Assert.IsType<OrderRow[]>(result.Value).Length);
         }
         finally
         {
@@ -230,18 +317,7 @@ public sealed class ServiceSubjectRegistrationTests
             }
             foreach (var grant in new[] { "write", "read" })
             {
-                var builder = WebApplication.CreateSlimBuilder();
-                builder.Services.AddRequestOperationContext();
-                builder.Services.AddFixedRequestIdentity(Identity(grant));
-                builder.Services.AddKeyedSingleton("shop", db);
-                builder.Services.AddCohesiveServices(ModelActivator.Create<ShopApplication>(services => services
-                    .AddSingleton(new ShopApi(group)).AddSingleton(storage)));
-                await using var app = builder.Build();
-                app.UseRequestOperationContext();
-                app.UseAuthorization();
-                await app.MapServicesAsync();
-                app.Urls.Add("http://127.0.0.1:0");
-                await app.StartAsync();
+                await using var app = await HostCollection(db, storage, group, grant);
                 using var http = new HttpClient { BaseAddress = new(app.Urls.Single()) };
                 using var response = await http.GetAsync("/reserved?owner=elsewhere");
                 if (grant == "write")

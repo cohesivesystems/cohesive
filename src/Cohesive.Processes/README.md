@@ -25,8 +25,10 @@ return Admission.Confirmed;
 ```
 
 The result is the transition's own outcome. Give refusals distinct values if the caller needs to tell
-them apart. Admission and domain rejection can continue without writing the rejected change. If the
-Process completes successfully, earlier changes commit. A missing subject, create conflict, denied
+them apart. Only a rejection with no commit requirement can continue. A rejection that retains an
+emission requires a commit. PostgreSQL local bindings already reject emitting plans during setup.
+If a commit-requiring rejection reaches the atomic decision handler, it aborts with
+`processes.atomic.rejectionRequiresCommit`. On successful completion earlier changes commit. A missing subject, create conflict, denied
 resource or storage fault still aborts. Check existence separately when absence has business meaning.
 The invocation's `returnRejection` flag participates in the Process fingerprint. It requires an atomic
 root, no commit receipt on that invocation and a target supporting `typedTransitionRejection` (PostgreSQL).
