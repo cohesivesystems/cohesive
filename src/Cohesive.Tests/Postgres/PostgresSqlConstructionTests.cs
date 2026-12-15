@@ -72,6 +72,38 @@ public sealed class PostgresSqlConstructionTests
     }
 
     [Fact]
+    public void Only_a_mandatory_ordinal_comparison_can_supply_the_leading_field()
+    {
+        var key = SqlExpression.Column("o", "id");
+        var tenant = SqlExpression.Column("o", "tenant");
+        var parameter = SqlExpression.RuntimeParameter("order");
+        var left = SqlExpression.Collate(key, "C");
+        var right = SqlExpression.Collate(parameter, "C");
+        var match = SqlExpression.Binary(SqlBinaryOperator.Equal, left, right);
+        var prefilter = SqlExpression.Binary(SqlBinaryOperator.Equal, key, parameter);
+        SqlSelectQuery Lookup(SqlExpression filter) =>
+            new SqlSelectBuilder(new SqlQualifiedTable("orders"), "o")
+                .Select(key, "key").Select(tenant, "partition").Where(filter).BuildQuery();
+        var query = Lookup(SqlExpression.Binary(SqlBinaryOperator.And, prefilter, match));
+        var reduced = query.WithoutBoundLeadingText("order", new("C"));
+        Assert.NotNull(reduced);
+        var template = reduced.ToCommandTemplate(PostgresSqlDialect.Instance);
+        Assert.DoesNotContain("AS \"key\"", template.Text);
+        Assert.Contains("AS \"partition\"", template.Text);
+        Assert.True(template.Parameters.SequenceEqual(query.ToCommandTemplate(PostgresSqlDialect.Instance).Parameters));
+        Assert.Null(query.WithoutBoundLeadingText("other", new("C")));
+        Assert.Null(query.WithoutBoundLeadingText("order", new("default")));
+        foreach (var filter in new[]
+        {
+            prefilter,
+            SqlExpression.Binary(SqlBinaryOperator.Or, match, prefilter),
+            SqlExpression.Binary(SqlBinaryOperator.IsNotDistinctFrom, left, right),
+            SqlExpression.Binary(SqlBinaryOperator.Equal, SqlExpression.Collate(tenant, "C"), right)
+        })
+            Assert.Null(Lookup(filter).WithoutBoundLeadingText("order", new("C")));
+    }
+
+    [Fact]
     public void Folding_keeps_the_original_join_without_a_strict_right_key()
     {
         var parent = SqlExpression.Column("p", "id");

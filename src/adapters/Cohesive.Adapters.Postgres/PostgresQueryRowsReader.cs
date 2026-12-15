@@ -30,6 +30,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     readonly ImmutableArray<PostgresRelationQueryScalarType> resultTypes;
     readonly string commandText;
     readonly PostgresNpgsqlCommand? scalarTemplate;
+    readonly PostgresNpgsqlCommand? reducedTemplate;
     readonly int[][] presenceOrdinals;
     readonly PostgresNpgsqlCommandExecutor executeCommand;
     readonly bool nativeExecution;
@@ -106,22 +107,44 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             : [.. presenceTypes, .. contributorTypes, .. scalarTypes];
         commandText = PrepareCommandText(artifact, maximumRows);
         scalarTemplate = PrepareScalarTemplate();
+        reducedTemplate = PrepareReducedTemplate();
     }
 
     internal static string PrepareCommandText(PostgresRelationQueryCompiledArtifact artifact, int maximumRows, bool omitPresence = false)
     {
         // Paging already has its own final LIMIT and ORDER BY.
         if (artifact.Paging is not null) return artifact.Statement.Text;
+        // The validated reader bound is fixed for the entire lifetime of this SQL.
+        // Expose it to generic plans and retain the extra row for overflow detection.
+        var limit = checked(maximumRows + 1).ToString(CultureInfo.InvariantCulture);
+        // The compiler emits lookup fields followed by all presence markers,
+        // exactly the unmodified reader order. Rehydrated artifacts have no
+        // lookup tree, so they still select the declared aliases explicitly.
+        if (!omitPresence && artifact.LookupQuery is not null)
+            return $"{artifact.Statement.Text} LIMIT {limit}";
+
         var fields = artifact.ResultFields.Select(field => field.Alias);
         var presence = omitPresence ? [] : artifact.PresenceBindings.Select(binding => binding.Alias);
         var aliases = artifact.Contributors.IsEmpty ? fields.Concat(presence)
             : presence.Concat(artifact.Contributors.Select(binding => binding.Alias)).Concat(fields);
         using var quote = new NpgsqlCommandBuilder();
         var projection = string.Join(", ", aliases.Select(alias => "bounded_result." + quote.QuoteIdentifier(alias)));
-        // The validated reader bound is fixed for the entire lifetime of this SQL.
-        // Expose it to generic plans and retain the extra row for overflow detection.
-        var limit = checked(maximumRows + 1).ToString(CultureInfo.InvariantCulture);
         return $"SELECT {projection} FROM ({artifact.Statement.Text}) AS bounded_result LIMIT {limit}";
+    }
+
+    // Only a strict C-collated comparison proves the returned text is the
+    // caller's validated input. The plain index prefilter alone is insufficient.
+    PostgresNpgsqlCommand? PrepareReducedTemplate()
+    {
+        if (scalarTemplate is null || !runtime.UsesUtf8 || artifact.LookupQuery is not { } lookup
+            || resultTypes is not [PostgresRelationQueryScalarType.Text, ..]
+            || artifact.Parameters is not [{ Encoding: PostgresRelationQueryValueEncoding.Text } input]
+            || artifact.Statement.Parameters[input.Position - 1].Binding is not { } binding
+            || lookup.FoldResultProjections().FoldLookupJoins()
+                .WithoutBoundLeadingText(binding, new("C")) is not { } reduced) return null;
+        var template = reduced.ToCommandTemplate(PostgresSqlDialect.Instance);
+        if (!artifact.Statement.Parameters.SequenceEqual(template.Parameters)) return null;
+        return scalarTemplate with { Text = FormattableString.Invariant($"{template.Text} LIMIT {checked(maximumRows + 1)}") };
     }
 
     // The artifact already proved a one-to-one correspondence between runtime
@@ -242,11 +265,21 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         // Only data-source commands can return to this reader. A session owns its
         // connector and a transaction owns its command context. Overlap never waits
         // for the spare or borrows another invocation's parameters.
-        var pooled = nativeExecution && session is null && transaction is null
-            ? Interlocked.Exchange(ref idleCommand, null) ?? runtime.DataSource.CreateCommand(commandText)
+        var independent = nativeExecution && session is null && transaction is null;
+        string? restored = null;
+        if (independent && projection is not null && reducedTemplate is not null
+            && ReferenceEquals(invocation.Command, scalarTemplate) && invocation.Argument.Value is string text)
+        {
+            restored = text;
+            invocation = new(reducedTemplate, invocation.Argument);
+        }
+        var pooled = independent
+            ? Interlocked.Exchange(ref idleCommand, null) ?? runtime.DataSource.CreateCommand(invocation.Command.Text)
             : null;
         try
         {
+            if (pooled is not null && pooled.CommandText != invocation.Command.Text)
+                pooled.CommandText = invocation.Command.Text;
             if (reader.ArrayProjection is { } array)
             {
                 using var page = array.Begin();
@@ -268,7 +301,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             {
                 using var buffer = projection.BeginBuffer();
                 await PostgresNpgsqlExecution.ProjectNestedAsync<TResult>(runtime.DataSource, transaction, invocation,
-                    buffer, token, session ?? pooled, runtime.UsesUtf8 && transaction is null).ConfigureAwait(false);
+                    buffer, token, session ?? pooled, runtime.UsesUtf8 && transaction is null, restored).ConfigureAwait(false);
                 if (buffer.TryProject(token, out var value, out var rejection)) return value;
                 return reader.AssembleFallback(buffer.Snapshot(), rejection);
             }
@@ -291,7 +324,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             {
                 PostgresNpgsqlExecution.ClearInputs(pooled);
                 // Detach auto-preparation state before execution on another connector.
-                pooled.CommandText = commandText;
+                pooled.CommandText = invocation.Command.Text;
                 if (Interlocked.CompareExchange(ref idleCommand, pooled, null) is not null)
                     pooled.Dispose();
             }

@@ -40,6 +40,22 @@ public abstract partial record SqlExpression
         }
     }
 
+    // Look only through conjunctions. An alternative under OR, a null-safe
+    // comparison or a different collation does not constrain every output row.
+    internal bool RequiresTextParameter(ColumnExpression field, string binding, SqlIdentifier collation)
+    {
+        if (this is BinaryExpression { Operator: SqlBinaryOperator.And } both)
+            return both.Left.RequiresTextParameter(field, binding, collation)
+                || both.Right.RequiresTextParameter(field, binding, collation);
+        if (this is not BinaryExpression { Operator: SqlBinaryOperator.Equal,
+                Left: CollateExpression left, Right: CollateExpression right }
+            || left.Collation != collation || right.Collation != collation) return false;
+        return Matches(left.Operand, right.Operand) || Matches(right.Operand, left.Operand);
+
+        bool Matches(SqlExpression column, SqlExpression value) =>
+            column == field && value is RuntimeParameterExpression parameter && parameter.Binding == binding;
+    }
+
     // Only direct columns and the compiler's constant outer-presence markers
     // may cross projection boundaries. An absent expression denotes a marker.
     internal bool IsPresenceConstant => this is PresenceExpression
@@ -60,6 +76,23 @@ public abstract partial record SqlExpression
 
 public sealed partial class SqlSelectQuery
 {
+    /// <summary>Omit a leading field fixed to the named input by a strict collated equality.</summary>
+    /// <remarks>The caller must guarantee exact text equality for this collation and restore
+    /// the bound input for every admitted row. No filter or bind slot is removed.</remarks>
+    /// <param name="binding">Runtime parameter name in the SQL tree.</param>
+    /// <param name="collation">Required collation on both operands.</param>
+    /// <returns>The reduced projection or null when the equality cannot be proven.</returns>
+    public SqlSelectQuery? WithoutBoundLeadingText(string binding, SqlIdentifier collation)
+    {
+        if (!IsPlainSelect || selections.Length < 2 || from is not SqlTableFromItem table
+            || joins.Any(join => join.Kind is not (SqlJoinKind.Inner or SqlJoinKind.Left))
+            || selections[0].Expression is not SqlExpression.ColumnExpression first
+            || first.SourceAlias != table.Alias
+            || !predicates.Any(filter => filter.RequiresTextParameter(first, binding, collation)))
+            return null;
+        return new(from, selections.RemoveAt(0), joins, predicates, groupings, orderings, distinct, limit, offset, forUpdate);
+    }
+
     /// <summary>Flattens a left-deep lookup whose trailing presence markers the caller can reconstruct.</summary>
     /// <param name="width">Number of leading data columns to keep. Remaining columns must be true markers.</param>
     /// <returns>A lookup with data aliases c0, c1, …, or null for an unsupported shape or width.</returns>
