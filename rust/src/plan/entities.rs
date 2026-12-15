@@ -1,32 +1,9 @@
 //! A domain catalog binds one operation to one root and its same-partition references.
+use super::runtime::Address;
 use super::{Catalog, Check, Kind, Row, Shape, Value, valid_id};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Entity {
-    pub(super) id: String,
-    revision: u64,
-    fields: Shape,
-    identity: String,
-    partition: String,
-}
-
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Reference {
-    field: String,
-    target: String,
-    revision: u64,
-}
-
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Domain {
-    pub(super) entities: Vec<Entity>,
-    references: Vec<Reference>,
-}
+pub(super) use super::codec::{Domain, Entity};
 
 #[derive(PartialEq)]
 pub(super) struct Prepared {
@@ -34,14 +11,6 @@ pub(super) struct Prepared {
     identity: usize,
     partition: usize,
     links: Vec<usize>,
-}
-
-#[derive(Serialize)]
-pub(super) struct Address<'a> {
-    entity: &'a str,
-    revision: u64,
-    partition: &'a str,
-    id: &'a str,
 }
 
 fn selector(shape: &Shape, field: &str) -> Check<usize> {
@@ -52,9 +21,21 @@ fn selector(shape: &Shape, field: &str) -> Check<usize> {
     Ok(index)
 }
 
+impl Entity {
+    pub(super) fn selectors(&self, enums: &Catalog) -> Check<(usize, usize)> {
+        self.fields.validate(enums, false)?;
+        let identity = selector(&self.fields, &self.identity)?;
+        let partition = selector(&self.fields, &self.partition)?;
+        if identity == partition {
+            return Err(format!("{}: identity and partition must differ", self.id));
+        }
+
+        Ok((identity, partition))
+    }
+}
+
 impl Domain {
     /// Include referenced shapes when checking whether retained rows are compatible.
-    #[cfg(feature = "host")]
     pub(super) fn kinds(&self) -> impl Iterator<Item = &Kind> {
         self.entities
             .iter()
@@ -83,12 +64,7 @@ impl Domain {
                 ));
             }
             previous = &entity.id;
-            entity.fields.validate(enums, false)?;
-            let identity = selector(&entity.fields, &entity.identity)?;
-            let partition = selector(&entity.fields, &entity.partition)?;
-            if identity == partition {
-                return Err(format!("{}: identity and partition must differ", entity.id));
-            }
+            let (identity, partition) = entity.selectors(enums)?;
             catalog.insert(entity.id.as_str(), (entity, identity, partition));
         }
         let &(entity, identity, partition) = catalog
@@ -141,13 +117,17 @@ fn text(row: &Row, slot: usize) -> &str {
 }
 
 impl Prepared {
+    #[cfg(feature = "databases")]
+    pub(super) fn key<'a>(&self, row: &'a Row) -> (&'a str, &'a str) {
+        (text(row, self.partition), text(row, self.identity))
+    }
     pub(super) fn is_key(&self, slot: usize) -> bool {
         slot == self.identity || slot == self.partition
     }
-    pub(super) fn valid(&self, row: &Row) -> bool {
-        valid_id(text(row, self.identity))
+    pub(super) fn valid(&self, row: &Row, key: fn(&str) -> bool) -> bool {
+        key(text(row, self.identity))
             && valid_id(text(row, self.partition))
-            && self.links.iter().all(|&slot| valid_id(text(row, slot)))
+            && self.links.iter().all(|&slot| key(text(row, slot)))
     }
     /// Only the identity may be vacant. Other references still need valid local IDs.
     pub(super) fn initializer_slot(&self, row: &Row, partition: &str) -> Check<usize> {
@@ -163,14 +143,14 @@ impl Prepared {
         Ok(self.identity)
     }
     pub(super) fn seed_partition(&self, row: &Row, id: &str) -> Check<String> {
-        if !self.valid(row) || text(row, self.identity) != id {
+        if !self.valid(row, valid_id) || text(row, self.identity) != id {
             return Err(format!("seed '{id}': invalid entity key or reference"));
         }
         Ok(text(row, self.partition).to_owned())
     }
     /// Project same-partition addresses from the decision's resulting row.
     /// Consumers must still establish whether each target exists.
-    pub(super) fn addresses<'a>(&'a self, row: &'a Row) -> BTreeMap<&'a str, Address<'a>> {
+    pub(super) fn addresses<'a>(&'a self, row: &'a Row) -> BTreeMap<&'a str, Address<&'a str>> {
         let partition = text(row, self.partition);
         self.domain
             .references
@@ -180,7 +160,7 @@ impl Prepared {
                 (
                     link.field.as_str(),
                     Address {
-                        entity: &link.target,
+                        entity: link.target.as_str(),
                         revision: link.revision,
                         partition,
                         id: text(row, index),

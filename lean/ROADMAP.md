@@ -8,22 +8,27 @@ references, a typed release command, a record event and a closed result.
 The [standalone fulfillment plan](#standalone-fulfillment) tracks reference
 application parity and benchmark participation.
 
+The [encoding plan](design/Encoding.md) separates semantic identity, artifact bytes
+and prepared plans. JSON remains the default. Use `cohesive build --framed`
+for verified application requirements and a semantic SHA-256 fingerprint.
+Deterministic CBOR is the first compact codec to evaluate.
+
 ## Where a feature goes
 
 | Area | Lean authority | Rust support today |
 | --- | --- | --- |
 | Contracts and values | [Model](Cohesive/Model) holds shapes, paths, expressions, enums, refinements and codecs | [Model](../rust/src/plan/model.rs) and [validation](../rust/src/plan/validation.rs) support flat state, scalar command fields and one level of command arrays |
 | Authoring | [Syntax](Cohesive/Syntax) resolves names and builds typed terms | The runtime consumes the derived artifact |
-| Entities | [Entity](Cohesive/Model/Entity.lean) defines typed identity and partition selectors and same-partition references | [Entity preparation](../rust/src/plan/entities.rs) resolves a root and its targets and projects typed keys |
-| Decisions | [Transitions](Cohesive/Transitions) defines guards, snapshot reads, writes, emissions and weakest preconditions | [Transitions](../rust/src/plan/transitions.rs) executes verified operations with typed record emissions and closed outcomes or legacy text outputs |
-| Queries | [Relations](Cohesive/Relations) defines projections, joins, enrichments and Datalog | Typed root point reads with field projection. General relational queries remain Lean-only |
-| Workflows | [Processes](Cohesive/Processes) interprets finite control flow over one entity and an immutable relation snapshot | Finite linked workflows can test a point query or invoke commands across roots. General process execution remains open |
+| Entities | [Entity IR](Cohesive/Portable/EntityIR.lean) binds exact identity, direct references, invariants, typed seeds, point reads and initializers to [checked schemas](Cohesive/Portable/SchemaIR.lean) | [Entity preparation](../rust/src/plan/entities.rs) resolves a root and its targets and projects typed keys |
+| Decisions | [Transitions](Cohesive/Transitions) defines the reference semantics and weakest preconditions. [Portable definitions](Cohesive/Portable/TransitionIR.lean) preserve guards, snapshot reads, writes and emissions through linking | [Transitions](../rust/src/plan/transitions.rs) executes verified operations with typed record emissions and closed outcomes or legacy text outputs |
+| Queries | [Relations](Cohesive/Relations) defines reference behavior. [Query IR](Cohesive/Portable/QueryIR.lean) retains scoped arguments, ordered projections, joins, groups and child observations | Typed root point reads and [standalone catalog queries](../rust/README.md#run-a-catalog-query) over supplied in-memory snapshots. [Physical planning](../rust/PLACEMENT.md) covers scoped PostgreSQL and SQLite lookups, [joined and correlated aggregate pushdown](../rust/AGGREGATES.md) and bounded mixed joins. [Native SQLx drivers](../rust/DATABASES.md) execute single-statement reads. Live mixed joins and Datalog execution remain open |
+| Workflows | [Workflow.run](Cohesive/Portable/Application.lean) interprets finite linked workflows. [Effect.resumeWait](Cohesive/Portable/Process.lean) selects an edge for an explicit observation | Hosts can [bind and traverse catalog results](../rust/DATABASES.md#use-query-rows-in-a-workflow) and invoke commands across roots. The [Unix journal](../rust/DURABLE.md) resumes keyed batches and acyclic child workflows |
 | Assurance | [Verification](Cohesive/Verification) contains solver translation and compatibility analysis | Rust checks the declared evidence marker, model digest, typed plan and runtime invariants. It trusts the build producer |
-| Transport and adapters | [Application](Cohesive/Portable/Application.lean) links entities, operations, workflows and protocol bindings | [Host](../rust/src/host) dispatches HTTP and JSON Lines with in-memory atomic single-key updates |
+| Transport and adapters | [Application IR](Cohesive/Portable/ApplicationIR.lean) links entities, operations, workflows and protocol bindings before [publication](Cohesive/Portable/ApplicationJson.lean) | [Host](../rust/src/host) dispatches HTTP and JSON Lines with in-memory atomic single-key updates |
 
 Keep the Lean definition executable as a reference. Add syntax only after
-the semantic operation is clear. Extend [lowering](Cohesive/Portable/Lower.lean)
-with a versioned encoding and explicit unsupported cases. Keep publication
+the semantic operation is clear. Lower into typed portable definitions with explicit unsupported cases.
+Project them at the [application encoding boundary](Cohesive/Portable/ApplicationJson.lean). Keep publication
 checks in [export](Cohesive/Portable/Export.lean). Resolve IDs and capabilities
 once during [plan preparation](../rust/src/plan/mod.rs). Model-specific Rust,
 TypeScript or HTTP handlers would create an additional source of behavior.
@@ -47,13 +52,23 @@ stays outside the application build.
 | Target | Required demonstration |
 | --- | --- |
 | [Reference application #715](https://github.com/cohesivesystems/cohesive/issues/715) | Create a draft, reserve two of five, submit and create exactly one reservation. Show three available through both views. Recover after a lost reply and restart without double effects. Exercise cancellation, rejection, compensation and replay. |
-| [Benchmark readiness #725](https://github.com/cohesivesystems/cohesive/issues/725) | Run the [G0 HTTP contract](https://github.com/cohesivesystems/cohesive-evals/blob/01505080a2682039895958aa35f03a92282dc43b/cross-layer/order-fulfillment/conditions/cohesive/CONTRACT.md) against a clean standalone service. Supply an isolated application that an agent can change using a frozen SDK. Preserve earlier behavior and data as tasks evolve. |
+| [Benchmark readiness #725](https://github.com/cohesivesystems/cohesive/issues/725) | Run the [G0 HTTP contract](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/CONTRACT.md) against a clean standalone service. Supply an isolated application that an agent can change using a frozen SDK. Preserve earlier behavior and data as tasks evolve. |
 
 Keep admission policy explicit. The reference application persists admission.
 G0 retains admissions and results for one host lifetime, with a single bounded
 worker and durable mutation receipts. Both must distinguish a rejected domain
 decision from a physical failure. A disconnected client cannot cancel accepted
 work. A process spans independent commits.
+
+### G0 development baseline
+
+[Benchmark](Examples/Benchmark.lean) now supplies the workflow, dynamic stock
+commands, reservation creation and live query. [Native Lean theorems](Examples/Proofs/Benchmark.lean)
+check stock preservation and compensation. The [standalone adapter and reproduction guide](../rust/examples/fulfillment/)
+cover PostgreSQL 17, atomic step receipts, a host-local queue and all eight
+HTTP routes. The public suite currently exercises a handwritten transport
+mapping over compiled methods. Generated routes, a frozen participant SDK
+and scored evaluation remain open under #725.
 
 ### Delivery order
 
@@ -68,12 +83,29 @@ work. A process spans independent commits.
    creation, lookup and direct submit to the same order declaration. This
    profile supports one initializer and one bodyless transition.
    [Store](Examples/Store.lean) now links separate operations, projections
-   and workflows across two roots. Next, separate
-   semantic fingerprints from route, source and artifact identities, generate
-   Rust codecs and check required capabilities before admission.
+   and workflows across two roots. Rust verifies the [definition index](design/Encoding.md#definition-index-1)
+   and application manifest during admission. Lean generates [Rust codecs](design/Encoding.md#generated-rust-codecs)
+   for references, schemas, enums, refinements, entity catalogs, point reads,
+   expressions, validation, transition bodies, relational query operators,
+   native workflow and process contracts, application catalogs, operation
+   envelopes, endpoints, framed payloads, digest wrappers, capability tokens
+   and manifests. [Journal contracts](Cohesive/Portable/JournalWire.lean)
+   also generate the schedule and keyed replay records, including checkpoints.
+   [Query deployment contracts](Cohesive/Portable/PlacementWire.lean)
+   generate placement policies, source bindings, physical evidence and
+   the approved query pins shared with durable recovery.
+   [Runtime envelopes](Cohesive/Portable/RuntimeWire.lean) cover JSON Lines,
+   HTTP response bodies, Wasm preview, validation and query results.
+   [Diagnostics](Cohesive/Portable/DiagnosticWire.lean) define shared
+   invocation codes and statuses, structural input codes and ordered issues.
+   Placement rejections carry typed codes and logical occurrence paths.
+   [Status replies](Cohesive/Portable/RuntimeStatus.lean) reuse the journal's
+   typed deliveries and waits.
+   Rust recomputes application demands and checks each query's
+   scope and result layout before choosing a physical plan.
 2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
-   Store exercises a fixed two-unit command and explicit compensation.
-   Extend the workflow with dynamic typed inputs and reservation creation. Resolve the order and existing reservation,
+   Store validates a caller-supplied quantity and reuses it for compensation.
+   Benchmark adds dynamic typed inputs and reservation creation. Resolve the order and existing reservation,
    read stock, guard reserve against current availability, submit, then create
    the reservation keyed by the order. Follow an explicit release edge on
    submission rejection. Compare Lean and Rust traces including the ordering
@@ -105,6 +137,29 @@ generate expected results. Extend [native tests](Tests/Runtime.py) and
 [browser tests](../rust/browser/test.mjs) where supported. Include invalid
 artifacts and unsupported capabilities. Demonstrate deterministic regeneration
 and explain any deliberate change to the wire version or fingerprint.
+
+## What the packing example establishes
+
+[OrderQueries](Examples/OrderQueries.lean) serves pinned reads and uses typed
+results in volatile workflows. [DurablePacking](Examples/DurablePacking.lean)
+captures the ordered reservation rows once. The parent admits one occurrence
+per SKU in each bounded batch. A child can commit a slot update, suspend at a
+checkpoint, wait for a timer and accept a scan by a deadline. The
+[restart tests](Tests/DurablePacking.py) compare both database providers
+with Lean and interrupt publication before and after suspension.
+
+The query database is read-only. Local entity writes, pending waits and
+replies share a private Unix journal. A trusted caller supplies observations.
+An expired scan retains the slot update and a waiting child retains its
+admission. [Opt-in checkpoints](../rust/DURABLE.md#compact-the-application-journal)
+bound event replay. Retained receipts, query rows and whole-file replacement
+still limit this adapter to small runs.
+
+For standalone fulfillment, the next recovery milestone is a database
+transaction covering the guarded write and a durable receipt. Test ambiguous
+commits, retries and explicit release before claiming benchmark parity.
+Independent workers, cancellation, a persistent inbox and live mixed-provider
+execution each need their own conformance tests.
 
 ## Separate C# bridge pilot
 

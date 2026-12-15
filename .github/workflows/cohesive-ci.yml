@@ -5,6 +5,16 @@ on:
     branches:
       - main
       - 'codex/lean-*'
+      - 'codex/portable-query-*'
+      - 'codex/query-*'
+      # PR filters match the base branch. Cover the application and workflow
+      # stack without scheduling this job on unrelated adapter stacks.
+      - 'codex/application-queries-*'
+      - 'codex/workflow-*'
+      - 'codex/parallel-iteration-*'
+      - 'codex/keyed-iteration-*'
+      - 'codex/durable-iteration-*'
+      - 'codex/partition-*'
   push:
     branches:
       - main
@@ -38,6 +48,28 @@ jobs:
         run: |
           lake build
           lake env lean design/Inference.lean
+          generated=$(mktemp --suffix=.rs)
+          lake env lean --run Codegen/Codecs.lean > "$generated"
+          rustfmt --edition 2024 "$generated"
+          diff -u ../rust/src/plan/codec.rs "$generated"
+          lake env lean --run Codegen/Codecs.lean --typescript > "$generated"
+          sed '/^\/\/ End generated diagnostics$/q' ../rust/browser/runtime.ts | diff -u "$generated" -
+          lake env lean --run Tests/SchemaCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/codec_vectors.json "$generated"
+          lake env lean Tests/TransitionCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/transition_vectors.json "$generated"
+          lake env lean Tests/ProcessCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/process_vectors.json "$generated"
+          lake env lean Tests/QueryCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/query_vectors.json "$generated"
+          lake env lean Tests/ApplicationCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/application_vectors.json "$generated"
+          lake env lean --run Tests/JournalCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/journal_vectors.json "$generated"
+          lake env lean --run Tests/PlacementCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/placement_vectors.json "$generated"
+          lake env lean --run Tests/RuntimeCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/runtime_vectors.json "$generated"
           lake env lean --run Tests/SMT.lean
       - name: Check Lean SDK and Rust library documentation
         run: |
@@ -46,17 +78,27 @@ jobs:
             Cohesive/Transitions/Transition.lean Cohesive/Syntax/{Entity,Query,Shape,Transition,Workflow,Expression}.lean; do
             lean -Dlinter.missingDocs=true -DwarningAsError=true "$module"
           done
-          RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --manifest-path ../rust/Cargo.toml --locked --lib --no-deps
+          RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --manifest-path ../rust/Cargo.toml --locked --features databases --lib --no-deps
       - name: Check portable applications against the Rust HTTP runtime
         run: |
           cargo fmt --check --manifest-path ../rust/Cargo.toml
           cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path ../rust/Cargo.toml --all-targets --features databases -- -D warnings
           cargo test --locked --manifest-path ../rust/Cargo.toml
+          cargo test --locked --manifest-path ../rust/Cargo.toml --features databases
+          cargo test --locked --manifest-path ../rust/Cargo.toml --features databases --example fulfillment
           bash ../rust/package.sh
+          docker pull postgres:17-alpine
+          python3 ../rust/examples/fulfillment/check.py
           sdk=$(mktemp -d)
           tar -xzf ../rust/target/cohesive-sdk.tar.gz -C "$sdk"
           cd "$sdk"
-          PATH="$sdk/bin:$PATH" python3 Tests/Runtime.py
+          export PATH="$sdk/bin:$PATH"
+          docker pull postgres:16-alpine
+          python3 Tests/Queries.py --postgres --live
+          python3 Tests/Frame.py
+          python3 Tests/Definitions.py
+          python3 Tests/Runtime.py
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -67,7 +109,8 @@ jobs:
           cargo clippy --locked --manifest-path rust/Cargo.toml --lib --no-default-features --target wasm32-unknown-unknown -- -D warnings
           corepack enable
           corepack pnpm --filter cohesive install --frozen-lockfile --ignore-scripts
-          bash rust/browser.sh
+          (cd lean && ../rust/target/release/cohesive build --framed --browser Examples/Fleet.lean ../rust/target/preview.cohesive)
+          bash rust/browser.sh rust/target/preview.cohesive
           python3 rust/browser/test.py
       - name: Verify C# bridge and solver protocol
         run: |

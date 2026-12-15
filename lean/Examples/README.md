@@ -1,7 +1,42 @@
 # Lean examples
 
-Each top-level Lean file here is an independent application. From the Lean
-project directory, put the SDK binaries and Z3 on PATH, then run one example.
+Put the SDK binaries and Z3 on PATH and run one example from the Lean
+project directory. [Fleet](Fleet.lean) is the smallest externally keyed
+`Application`. [Fulfillment](Fulfillment.lean) shows a declared entity with
+references. [Store](Store.lean) composes multiple modules and workflows.
+[Benchmark](Benchmark.lean) adds dynamic quantities, compensation and live
+reservation views for the [standalone G0 service](../../rust/examples/fulfillment/).
+[Its proofs](Proofs/Benchmark.lean) use ordinary Lean theorems over those decisions.
+
+For a typed query over the fulfillment entities, build
+[Availability](Availability.lean) with `lake build Examples.Proofs.Availability`.
+Try the [catalog example](../README.md#query-a-typed-entity-catalog) to inspect
+a projected order and reservation availability on the same snapshot.
+[Demand](Demand.lean) adds named parameters, grouping and correlated queries.
+[Stock coverage](../README.md#join-grouped-demand-to-stock) then joins those
+groups to inventory and preserves missing items.
+Follow the [worked example](../README.md#group-rows-and-correlate-subqueries)
+or build its checks with `lake build Examples.Proofs.Demand`.
+[ActiveDemand](ActiveDemand.lean) exports the grouped query for [PostgreSQL and SQLite](../../rust/AGGREGATES.md).
+[ReservationAvailability](ReservationAvailability.lean) demonstrates [SQL and mixed placement](../../rust/PLACEMENT.md).
+[Queries](Queries.lean) exports order coverage for the [Rust query runner](../../rust/README.md#run-a-catalog-query).
+
+[OrderQueries](OrderQueries.lean) serves order coverage and active demand
+on HTTP and calls the same queries from sequential and parallel workflow
+guards. `review` handles empty, single and multiple groups. `planPicks`
+reuses one read for a capacity check and [slot assignments](Shared/Picking.lean).
+`packOrder` processes individual reservations with
+[`partition by line.sku`](../../rust/DATABASES.md#pack-repeated-skus-in-order)
+so repeated SKUs update their slots in order.
+[DurablePacking](DurablePacking.lean) uses that same
+[workflow](Shared/Packing.lean) with a [restartable journal](../../rust/DURABLE.md).
+Compare `packOrder` (one commit per batch) with
+[`packByChild`](../../rust/DURABLE.md#execute-a-child-per-reservation)
+(one typed child per reservation). Each delivery can run in a fresh Rust process.
+[`confirmPacking`](../../rust/DURABLE.md#suspend-a-child-until-a-scan)
+adds a checkpoint, a timer and a scan deadline to each child.
+Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
+for a runnable example.
 
 | Example | Run | What to inspect |
 | --- | --- | --- |
@@ -50,7 +85,9 @@ the order and inventory keys without modifying those entities.
 ## Run one catalog through two protocols
 
 [Store](Store.lean) declares `fulfill : Workflow FulfillmentRequest FulfillmentResult`.
-Its `else do` block releases stock when submission is rejected. Compile
+Its `quantity : Units` field supplies the amount for reservation and for
+release in the `else do` block. Zero gives a 422 `quantity.positive` error
+before the order lookup. Six against five available gives `Unavailable`. Compile
 once, then run the JSON Lines adapter from the SDK directory.
 
 ```sh
@@ -58,8 +95,8 @@ cohesive build --browser Examples/Store.lean store.cohesive
 cohesive-runtime stdio store.cohesive <<'EOF'
 {"method":"create"}
 {"method":"ready","body":{"order":"1","sku":"sku1"}}
-{"method":"fulfill","body":{"order":"1","sku":"sku1"}}
-{"method":"fulfill","body":{"order":"1","sku":"sku1"}}
+{"method":"fulfill","body":{"order":"1","sku":"sku1","quantity":2}}
+{"method":"fulfill","body":{"order":"1","sku":"sku1","quantity":2}}
 {"method":"stock","id":"sku1"}
 EOF
 ```
@@ -79,7 +116,7 @@ In another terminal try the same workflow and both point reads.
 base=http://127.0.0.1:8787
 curl -i -X POST "$base/orders"
 curl -i -H 'Content-Type: application/json' -d '{"order":"1","sku":"sku1"}' "$base/ready"
-curl -i -H 'Content-Type: application/json' -d '{"order":"1","sku":"sku1"}' "$base/fulfill"
+curl -i -H 'Content-Type: application/json' -d '{"order":"1","sku":"sku1","quantity":2}' "$base/fulfill"
 curl -i "$base/orders/1"
 curl -i "$base/inventory/sku1"
 ```
@@ -178,7 +215,7 @@ Try reserving six in `west` or releasing one in `east`, which starts at
 capacity. Both requests return 409 without changing the row. See the
 [proofs](Proofs/Inventory.lean) and run
 `lake env lean --run Examples/Inventory.lean fixtures` for the full traces.
-This standalone operation uses a typed
+This command uses a typed
 `change` field to select reserve or release. It does not check reservation
 ownership or prevent duplicate releases.
 
@@ -191,7 +228,8 @@ the Rust interpreter currently accepts.
 
 ## Adding an application
 
-Put a standalone `.lean` entry in this directory and keep proof-only modules
+Define an `Application` and call `app.exportVerified` in `main`.
+Put its `.lean` entry in this directory and keep proof-only modules
 under `Proofs/`. Put shared declarations under `Shared/`, such as
 [OrderStatus](Shared/OrderStatus.lean). The CLI builds imported modules
 at startup. Restart the watcher after editing shared files. The package script builds each top-level entry using its

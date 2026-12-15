@@ -1,11 +1,11 @@
-import { app as store } from "./store.js";
+import { app as store, workflowInputs, revision as storeRevision } from "./store.js";
 import { app as service } from "./orderservice.js";
 import { app as inventory } from "./inventory.js";
 import { app as reservations } from "./fulfillment.js";
 import { app } from "./application.js";
 import { app as orders } from "./orders.js";
 import { app as stock } from "./stock.js";
-import { bind, ValidationError } from "./runtime.js";
+import { bind, RuntimeProblem, ValidationError } from "./runtime.js";
 
 function check(condition, message) {
   if (!condition) throw new Error(message);
@@ -87,9 +87,23 @@ async function run() {
   check((await store.ready(location.origin, args)).outcome === "Present", "parallel reads");
   check((await store.ready(location.origin, {...args, sku:"missing"})).outcome === "Unknown", "failed join");
   check((await store.order(location.origin, orderId)).status === "Draft", "linked read");
-  check((await store.fulfill(location.origin, args)).outcome === "Submitted", "workflow");
-  check((await store.fulfill(location.origin, args)).outcome === "Released", "compensation");
-  check((await store.inventory(location.origin, args.sku)).available === 3, "shared row");
+  const units = workflowInputs.fulfill.quantity;
+  check(units.id === "store/units" && units.revision === 1 &&
+    canonical(units.bounds.range) === canonical([1, 2147483647]), "workflow refinement");
+  const scenarios = await (await fetch("store.json")).json();
+  check(scenarios.length === 5, "missing workflow fixtures");
+  for (const {quantity, outcome, error, inventory} of scenarios) {
+    try {
+      const result = await store.fulfill(location.origin, {...args, quantity});
+      check(!error && result.outcome === outcome, "workflow outcome");
+    } catch (e) {
+      if (!error || !(e instanceof ValidationError)) throw e;
+      const issue = e.issues.errors[0];
+      check(issue.path === "/quantity" && issue.code === units.code &&
+        issue.message === units.message && error === issue.code + ": " + issue.message, "workflow diagnostic");
+    }
+    check(canonical(await store.inventory(location.origin, args.sku)) === canonical(inventory), "workflow stock");
+  }
   check(!(await store.submit(location.origin, orderId)).applied, "linked rejection");
   await rejects(() => store.reserve(location.origin, args.sku, {quantity:0}), /quantity/);
   await rejects(() => store.order(location.origin, "../bad"), /Invalid entity ID/);
@@ -141,7 +155,7 @@ async function run() {
   for (const call of [() => limits.preview(snapshot,invalid), () => stock.invoke(location.origin,"ready",invalid)]) {
     try { await call(); throw new Error("invalid decision accepted"); }
     catch (e) {
-      check(e instanceof ValidationError && JSON.stringify(e.issues.errors) === JSON.stringify(errors.errors),
+      check(e instanceof ValidationError && canonical(e.issues.errors) === canonical(errors.errors),
             "native and browser diagnostics diverged: " + e);
     }
   }
@@ -157,11 +171,49 @@ async function run() {
   check(runtime.preview({ ...before, Label: label }, command).emissions[0] === label, "memory growth");
   check(runtime.preview(before, command).outcome === "ok", "preview mutated state");
 
-  await rejects(() => stale.invoke(location.origin, "ready", command), /revision mismatch/);
+  const changed = await stale.invoke(location.origin, "ready", command).then(() => null, e => e);
+  check(changed instanceof RuntimeProblem && changed.code === "revisionMismatch" &&
+    changed.status === 412, "revision problem lost before classification");
   const unknown = bind({ ...app, revision: "1".repeat(64) });
   await rejects(() => unknown.invoke(location.origin, "ready", command), /HTTP 502/);
   const network = globalThis.fetch;
   try {
+    for (const body of [{code: "unknownEntity", error: "missing"}, {applied:false, outcome:"old"}]) {
+      globalThis.fetch = async () => new Response(JSON.stringify(body), {
+        status: 412, headers: {"x-cohesive-revision": "different"},
+      });
+      await rejects(() => service.invoke(location.origin, "missing"), /revision mismatch/);
+    }
+    // Same status, different classifications. Text is deliberately misleading.
+    for (const [client, call] of [[inventory, () => inventory.read(location.origin, "unknown")],
+                                  [service, () => service.invoke(location.origin, "missing")]]) {
+      const respond = (status, body) => async () => new Response(JSON.stringify(body), {
+        status, headers: {"x-cohesive-revision": client.revision},
+      });
+      globalThis.fetch = respond(404, {code: "unknownEntity", error: "introuvable"});
+      check(await call() === undefined, "translated entity diagnostic");
+      globalThis.fetch = respond(404, {code: "unknownRoute", error: "unknown entity"});
+      const issue = await call().then(() => null, error => error);
+      check(issue instanceof RuntimeProblem && issue.code === "unknownRoute" && issue.status === 404,
+        "route problem mistaken for a missing entity or business rejection");
+      globalThis.fetch = respond(200, {code: "external", error: "a row"});
+      check((await call()).code === "external", "projection mistaken for a problem");
+    }
+    globalThis.fetch = async () => new Response(JSON.stringify({code: "unknownEntity"}), {
+      status: 404, headers: {"x-cohesive-revision": service.revision},
+    });
+    check((await service.invoke(location.origin, "missing")).code === "unknownEntity",
+      "authored rejection must not be treated as an invocation problem");
+    globalThis.fetch = async () => new Response(JSON.stringify({error: {empty: "min"}}), {
+      status: 422, headers: {"x-cohesive-revision": storeRevision},
+    });
+    const failure = await store.ready(location.origin, args).then(() => null, error => error);
+    check(failure?.cause?.empty === "min", "lost the named query failure");
+    globalThis.fetch = async () => new Response(JSON.stringify({error: {overflow: "units"}}), {
+      status: 422, headers: {"x-cohesive-revision": service.revision},
+    });
+    const submitFailure = await service.invoke(location.origin, "missing").then(() => null, error => error);
+    check(submitFailure?.cause?.overflow === "units", "submit dropped query failure");
     for (const [status, headers, pattern] of [
       [503, {}, /HTTP 503/], [404, {}, /HTTP 404/],
       [200, {"x-cohesive-revision": app.revision}, /invalid Cohesive JSON/],

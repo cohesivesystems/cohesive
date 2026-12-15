@@ -1,0 +1,74 @@
+import Examples.Benchmark
+
+/-! Compensation for the actual transitions interpreted by the worker. -/
+open Cohesive
+namespace Benchmark
+
+/-- Given sufficient stock, reserving a positive quantity succeeds exactly once. -/
+theorem take_exact (sku part : String) (n q : Int) (pos : 1 ≤ q) (enough : q ≤ n) :
+    takeStock.action.decide (sku, part, n, ()) (q, ()) =
+      .ok ⟨(sku, part, n - q, ()), [], ReserveResult.member "reserved"⟩ := by
+  simp [takeStock, Portable.Transition.define, Transition.decide, Expr.eval, Path.read, pos, enough,
+    List.find?, Body.run, Path.write]
+
+/-- A release with room for the specified amount restores that amount. -/
+theorem release_exact (sku part : String) (n q : Int) (pos : 1 ≤ q) (room : n ≤ maxUnits - q) :
+    putBack.action.decide (sku, part, n, ()) (q, ()) =
+      .ok ⟨(sku, part, n + q, ()), [], ReleaseResult.member "released"⟩ := by
+  simp [putBack, Portable.Transition.define, Transition.decide, Expr.eval, Path.read, pos, room,
+    List.find?, Body.run, Path.write]
+
+/-- Preservation ranges over all successful candidates, independently of storage. -/
+def Preserves (t : Transition s c e o) (inv : Expr s .nil flag) : Prop :=
+  ∀ row cmd result, inv.eval row () = true →
+    t.decide row cmd = .ok result →
+    inv.eval result.after () = true
+
+theorem stock_bounds (row : Record InventoryItem.schema.shape) :
+    inventory.invariant.eval row () = true ↔
+      0 ≤ row.2.2.1 ∧ row.2.2.1 ≤ maxUnits := by
+  change (decide (0 ≤ row.2.2.1) && decide (row.2.2.1 ≤ maxUnits)) = true ↔ _
+  simp
+
+/-- Every accepted take preserves the invariant registered on the inventory module. -/
+theorem take_preserves : Preserves takeStock.action inventory.invariant := by
+  rintro ⟨sku, part, n, ⟨⟩⟩ ⟨q, ⟨⟩⟩ result h step
+  change Int at n q
+  have bounds : 0 ≤ n ∧ n ≤ maxUnits := (stock_bounds _).mp h
+  have guards := (Transition.admitted _ _ _).mp ⟨result, step⟩
+  have allowed : 1 ≤ q ∧ q ≤ n := by
+    simp [takeStock, Portable.Transition.define, Expr.eval, Path.read] at guards
+    exact ⟨of_decide_eq_true guards.1, of_decide_eq_true guards.2⟩
+  rw [take_exact sku part n q allowed.1 allowed.2] at step
+  cases step
+  apply (stock_bounds _).mpr
+  change 0 ≤ n - q ∧ n - q ≤ maxUnits
+  omega
+
+/-- Every accepted release preserves the invariant registered on the inventory module. -/
+theorem release_preserves : Preserves putBack.action inventory.invariant := by
+  rintro ⟨sku, part, n, ⟨⟩⟩ ⟨q, ⟨⟩⟩ result h step
+  change Int at n q
+  have bounds : 0 ≤ n ∧ n ≤ maxUnits := (stock_bounds _).mp h
+  have guards := (Transition.admitted _ _ _).mp ⟨result, step⟩
+  have allowed : 1 ≤ q ∧ n ≤ maxUnits - q := by
+    simp [putBack, Portable.Transition.define, Expr.eval, Path.read] at guards
+    exact ⟨of_decide_eq_true guards.1, of_decide_eq_true guards.2⟩
+  rw [release_exact sku part n q allowed.1 allowed.2] at step
+  cases step
+  apply (stock_bounds _).mpr
+  change 0 ≤ n + q ∧ n + q ≤ maxUnits
+  omega
+
+/-- With no intervening update, the compensation branch restores the exact row.
+This says nothing about database failures or delivery of a compensation. -/
+theorem compensation (sku part : String) (n q : Int) (capacity : n ≤ maxUnits)
+    (pos : 1 ≤ q) (enough : q ≤ n) :
+    (takeStock.action.decide (sku, part, n, ()) (q, ())).toOption.bind
+      (fun reserved => (putBack.action.decide reserved.after (q, ())).toOption.map Applied.after)
+      = some (sku, part, n, ()) := by
+  rw [take_exact sku part n q pos enough]
+  simp [Except.toOption, release_exact sku part (n - q) q pos (by omega)]
+  rfl
+
+end Benchmark

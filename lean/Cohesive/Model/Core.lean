@@ -22,12 +22,14 @@ abbrev Scalar.Val : Scalar → Type
   | .enumeration e => Case e
 
 mutual
-  /-- A scalar, an embedded record, or an ordered list of records. -/
+  /-- A scalar, a required or optional record, or an ordered list of records. -/
   inductive Contract where
     /-- A primitive leaf with no child fields. -/
     | scalar (k : Scalar)
     /-- A required nested record with the given ordered fields. -/
     | object (fields : Shape)
+    /-- One whole record when present. A missing join partner contributes `none`. -/
+    | optional (fields : Shape)
     /-- An ordered sequence of records with a common element shape. Duplicates are retained. -/
     | collection (element : Shape)
   /-- Ordered schema data, independent of any particular record. -/
@@ -38,11 +40,14 @@ mutual
     | field (name : String) (type : Contract) (rest : Shape)
 end
 
+deriving instance DecidableEq for Contract, Shape
+
 mutual
   /-- Interpret the contract as a Lean type, recursively through records and collections. -/
   abbrev Value : Contract → Type
     | .scalar k => k.Val
     | .object s => Record s
+    | .optional s => Option (Record s)
     | .collection s => List (Record s)
   /-- A right-nested tuple in field order, terminated by `Unit`. Field names live in the shape. -/
   abbrev Record : Shape → Type
@@ -102,7 +107,7 @@ def Shape.WellFormed : Shape → Prop
   | .field n k tail => n ∉ tail.names ∧ tail.WellFormed ∧
     match k with
     | .scalar _ => True
-    | .object child | .collection child => child.WellFormed
+    | .object child | .optional child | .collection child => child.WellFormed
 
 /-- Two explicit bindings, used for entity/command and left/right join inputs. -/
 inductive Expr (l r : Shape) : Contract → Type where

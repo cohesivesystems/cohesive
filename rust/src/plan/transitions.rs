@@ -1,15 +1,10 @@
 //! Admission, ordered execution over a snapshot, and candidate decisions.
-use super::{Bindings, Catalog, Check, Expr, Kind, Plan, Row, Shape, Value};
-use serde::{Deserialize, Serialize};
+use super::codec::Status;
+use super::{Bindings, Catalog, Check, Kind, Plan, Row, Value};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
-/// Command fields use the existing input contract. These are the v6+ output contracts.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Outputs {
-    pub(super) event: Shape,
-    pub(super) outcome: String,
-}
+pub(super) use super::codec::{Body, Emission, Outputs};
 
 // An ordinal belongs to this plan only. Endpoints bind status codes to it
 // once at admission. Workflows and JSON Lines use the domain decision directly.
@@ -20,10 +15,13 @@ pub(super) struct Outcome {
 
 pub(super) fn outcomes(
     outputs: Option<&Outputs>,
-    legacy: Option<&[(String, u16)]>,
+    text: Option<&[String]>,
     enums: &Catalog,
 ) -> Check<BTreeMap<String, Outcome>> {
     let mut result = BTreeMap::new();
+    if outputs.is_some() == text.is_some() {
+        return Err("expected exactly one output contract".into());
+    }
     if let Some(spec) = outputs {
         spec.event
             .validate(enums, false)
@@ -40,13 +38,9 @@ pub(super) fn outcomes(
                 },
             );
         }
-    } else {
-        // Early standalone formats used the response keys as their text vocabulary.
-        for (index, (id, _)) in legacy
-            .ok_or("linked command requires typed outputs")?
-            .iter()
-            .enumerate()
-        {
+    } else if let Some(cases) = text {
+        // The command owns its vocabulary even without a public endpoint.
+        for (index, id) in cases.iter().enumerate() {
             if result
                 .insert(
                     id.clone(),
@@ -57,7 +51,7 @@ pub(super) fn outcomes(
                 )
                 .is_some()
             {
-                return Err(format!("invalid or duplicate response '{id}'"));
+                return Err(format!("duplicate text outcome '{id}'"));
             }
         }
     }
@@ -67,13 +61,13 @@ pub(super) fn outcomes(
 // Validate the entire contract, including cases unreachable in this revision.
 pub(super) fn statuses(
     outcomes: &BTreeMap<String, Outcome>,
-    entries: Vec<(String, u16)>,
+    entries: Vec<Status>,
 ) -> Check<Vec<u16>> {
     if entries.len() != outcomes.len() {
         return Err("expected one HTTP response per outcome case in declaration order".into());
     }
     let mut codes = Vec::with_capacity(entries.len());
-    for (index, (id, code)) in entries.into_iter().enumerate() {
+    for (index, Status(id, code)) in entries.into_iter().enumerate() {
         if outcomes.get(&id).map(|o| o.index) != Some(index) {
             return Err(format!(
                 "expected one HTTP response per outcome case in declaration order, got '{id}' at {index}"
@@ -85,22 +79,6 @@ pub(super) fn statuses(
         codes.push(code);
     }
     Ok(codes)
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(super) enum Emission<F> {
-    Text(Expr<F>),
-    Record(Vec<(String, Expr<F>)>),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Body<F> {
-    Set(F, Expr<F>, Box<Self>),
-    Emit(Emission<F>, Box<Self>),
-    Branch(Expr<F>, Box<Self>, Box<Self>),
-    Ret(String),
 }
 
 impl Bindings<'_> {
@@ -251,17 +229,7 @@ impl<'p> Decision<'p> {
     }
 
     pub(crate) fn response<'a>(&'a self, plan: &'a Plan) -> impl Serialize + 'a {
-        #[derive(Serialize)]
-        struct ResultBody<'a> {
-            applied: bool,
-            after: BTreeMap<&'a str, &'a Value>,
-            emissions: &'a [Event<'a>],
-            outcome: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            references: Option<BTreeMap<&'a str, super::entities::Address<'a>>>,
-        }
-
-        ResultBody {
+        super::runtime::Decision {
             applied: self.applied,
             after: plan.state.object(&self.after),
             emissions: &self.emissions,

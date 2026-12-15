@@ -2,14 +2,16 @@
 
 [Prototype #700](https://github.com/cohesivesystems/cohesive/issues/700) builds
 on the Lean semantics from #687. Start with the [examples](../lean/Examples/README.md)
-or [model roadmap](../lean/ROADMAP.md). The Rust path runs without .NET,
-Azure or application-specific Rust code.
+or [model roadmap](../lean/ROADMAP.md). The generic Rust host runs without .NET,
+Azure or application-specific Rust code. The [standalone G0 example](examples/fulfillment/)
+adds a custom HTTP adapter and PostgreSQL process-step receipts.
 
 ## Runtime layout
 
 | Module | Responsibility |
 | --- | --- |
 | [plan](src/plan/mod.rs) | Decode the envelope, check its digest and prepare one immutable revision |
+| [codec](src/plan/codec.rs) | Generated Serde types for digest envelopes, manifests, capabilities, applications, modules, endpoints, operations, schemas, expressions, queries, runtime envelopes and host-only workflows, schedules and journals |
 | [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
 | [entities](src/plan/entities.rs) and [reads](src/plan/reads.rs) | Resolve partitioned identities, link references and prepare the projected GET result |
 | [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
@@ -17,10 +19,128 @@ Azure or application-specific Rust code.
 | [TypeScript](src/plan/typescript.rs) and [Wasm](src/wasm.rs) | Generate bindings and run the shared interpreter locally |
 | [cohesive](src/bin/cohesive.rs) and [cohesive-runtime](src/bin/cohesive-runtime.rs) | Build and watch sources, or run an existing artifact |
 
+## Run a catalog query
+
+[Order coverage](../lean/Examples/Queries.lean) exports a single read-only
+query. It groups unreleased reservations by SKU, applies a minimum demand,
+joins stock and collects the results under each matching order. From an
+unpacked SDK with `bin` on PATH, or from `lean/` with the built binaries on PATH,
+compile once and send one compact JSON request per line.
+
+```sh
+cohesive query Examples/Queries.lean coverage.cohesive
+cohesive-runtime query coverage.cohesive west <<'JSON'
+{"args":{"orderId":"A","minimum":1},"rows":{"example/order":[{"id":"A","partition":"west","status":"Draft"}],"example/reservation":[{"id":"r1","partition":"west","orderId":"A","sku":"X","quantity":2,"released":false}],"example/inventory":[]}}
+JSON
+```
+
+The absent inventory item keeps the demand line.
+
+```json
+{"rows":[{"id":"A","lines":[{"orderId":"A","sku":"X","units":2,"reservations":1,"stock":null}]}]}
+```
+
+The Rust API is `QueryPlan::load(&bytes)` followed by
+`plan.execute(partition, request_bytes)`. The caller supplies an authorized
+partition separately. The CLI accepts it as an argument for local testing.
+Supply exactly the named query arguments and one array per catalog entity,
+including empty arrays. Snapshot records use the existing scalar decoder,
+including exact enum wire tokens. Only declared row fields are read.
+The snapshot is caller-owned. There is no connection to a live application
+store or database and no check that these rows were committed together.
+
+### Query artifact and execution contract
+
+The [Lean exporter](../lean/Cohesive/Portable/Query.lean) uses the existing
+SHA-256 envelope. The query profile requires `catalog-query`, `ordered-bags`
+and `checked-i64` in that order. Trust the artifact producer. The hash
+detects changes and supplies `plan.revision()`, without authenticating the
+producer. Source locations refer to the export declaration.
+
+- Lean generates [query codecs](../lean/design/Encoding.md#relational-query-projection)
+  for the whole logical tree. `Node<F, S>` shares the operator definitions
+  between decoding and execution. Admission replaces paths and source
+  references with dense column and table indices. The declared result is
+  checked against the inferred layout before placement.
+- The [loader](src/plan/query/mod.rs) accepts flat scalar source and argument
+  shapes. Source refinements and constructed object expressions are unsupported.
+  Output rows can contain required, optional and collection-valued records.
+- [Admission](src/plan/query/wire.rs) checks source IDs and revisions, column
+  types, both join inputs, aggregate selectors, subquery argument shapes and
+  the inferred result. Shared expression tags `entity` and `command` denote
+  the first and second bindings. Query operands use arrays of field names,
+  resolved to slot paths once. Ordinary expressions see row and arguments.
+  A join predicate and match projection see the left and right rows.
+- [Execution](src/plan/query/eval.rs) preserves scan order and duplicate
+  occurrences. Hash grouping emits groups in first-key order. Left joins
+  visit candidate pairs in input order. A correlated child runs per parent.
+  A missing optional record encodes as JSON null.
+- Inputs, literals and scalar arithmetic intermediates must fit signed 64-bit
+  integers. Out-of-range scalar operations fail. Lean uses unbounded integers,
+  so only compare expressions within this target domain. Sums and floor averages
+  accumulate signed 64-bit selectors in 128 bits and check the final result
+  before any group filter. An empty global count or sum is zero.
+- A semantic error replaces the entire result for that line, for example
+  `{"error":{"overflow":"units"}}`, `{"error":{"empty":"low"}}` or
+  `{"error":{"cardinality":["line",2]}}`. The process can read the next line.
+  Invalid artifacts, malformed requests, target range failures and work-limit
+  exhaustion return a diagnostic and stop the CLI.
+- One request permits a combined million scoped scan rows, join candidate
+  pairs and parent rows entering child bindings. This guards repeated work.
+  Input decoding and intermediate rows still materialize in memory. Use
+  bounded local fixtures. The memory runner provides no byte limit, HTTP
+  route or browser query binding.
+
+See [Inspect query placement](PLACEMENT.md) to compare the same artifact
+under memory, PostgreSQL and bounded mixed policies before reading any rows.
+[Aggregate pushdown](AGGREGATES.md) walks through fulfillment on PostgreSQL and
+SQLite, including grouped joins, correlated children and failure ordering.
+
+### Native execution boundary
+
+The packaged SDK can [run order coverage against SQLite or PostgreSQL](DATABASES.md)
+using `cohesive-runtime live`. Build with `--features databases` to enable
+`SqlxDriver` in a custom host. Both drivers use the planner's statement,
+typed parameters and result layout.
+
+A native host can supply a [`QueryDriver`](src/plan/query/live/mod.rs) for
+one database domain. Bind the admitted physical plan to the approved pin
+once and reuse the reader across invocations. For example, given a
+host-owned driver, trusted partition and the two deployment artifacts,
+
+```rust
+use cohesive_host::{QueryDriver, QueryLimits, QueryPlan};
+
+async fn coverage(driver: &impl QueryDriver, artifact: &[u8], deployment: &[u8],
+                  pin: &str, partition: &str) -> Result<serde_json::Value, String> {
+    let query = QueryPlan::load(artifact)?;
+    let plan = query.place(Some(deployment))?;
+    let reader = plan.live(pin, driver, QueryLimits::default())?;
+    reader.execute(partition, br#"{"args":{"orderId":"A","minimum":0}}"#).await
+}
+```
+
+Use this API on Tokio. The caller supplies only named arguments and an
+authorized partition. The driver receives the generated SQL and positional
+values after input validation. It owns connection acquisition, execution,
+native cancellation and cleanup. Only complete database placements qualify.
+The [C# comparison](RELATIONS-PARITY.md) records the ownership decisions.
+
+Default limits are 10,000 top-level and collected rows combined, 8 MiB of
+provider JSON and a 10-second timeout for the driver future. A timeout drops
+the future. Provider work can outlive that deadline. A single JSON cell can
+already be buffered by the engine or driver before its size is checked.
+The byte budget covers returned cell contents, excluding protocol overhead.
+Successful statements return the same rows or named failures as the local
+runner. An aggregate input probe can also return a `workLimit` error.
+
 ## Linked applications
 
-The [native runtime](src/host/runtime.rs) accepts the original standalone
-artifacts and the [linked catalog](../lean/Examples/Store.lean). A single
+Every application uses the same catalog, from [Fleet](../lean/Examples/Fleet.lean)
+to [Store](../lean/Examples/Store.lean). Use `Application::load` to inspect
+an artifact or generate a client. Use [`Runtime::load`](src/host/runtime.rs)
+to host it with shared state. Rebuild old flat artifacts with the current Lean
+SDK and regenerate any pinned TypeScript or Wasm bundles. A single
 outer digest pins the entire application. The [planner](src/plan/application.rs)
 resolves exact symbols to operation indices, verifies shared entity and enum
 definitions and prepares workflow command templates. Each root
@@ -28,14 +148,25 @@ uses one in-memory index shared by all its operations. The current compiler
 needs at least one transition per root. It prepares each transition with
 the existing interpreter and checks layout agreement with the first one.
 
+The [generated application codecs](../lean/design/Encoding.md#application-and-operation-projection)
+decode shared state separately from each verified operation. The command
+cannot override the root layout, seeds or repository. Omit absent optional
+command members such as `refinements`. Supplying JSON null for those
+members is rejected. The last slot of a decision endpoint is required
+and can be null to request the full decision.
+
 | Target | HTTP | JSON Lines request | Successful body |
 | --- | --- | --- | --- |
 | Initializer | POST literal path | method only | Generated `id` |
 | Point query | GET path with `{id}` | method and `id` | Declared projection |
 | Transition | POST path with `{id}`, JSON command | method, `id` and `body` | `applied` and `outcome` |
+| Full decision | POST with `{id}` and, for declared entities, `{partition}` | — | State, applied flag, emissions, outcome and any reference keys |
+| Projected command | Bodyless POST with `{id}` | — | Point read of the committed row |
 | Workflow | POST literal path, JSON input | method and `body` containing input | `outcome` and `failed: true` for an authored failure |
 
-Linked transitions declare their outcome enum independently of HTTP.
+The command owns its outcomes independently of HTTP. Enum outcomes use
+declaration order. For text commands Lean collects distinct literal outcomes
+from guards and terminal returns in order and emits `textOutcomes`.
 During plan admission the interpreter resolves each case ID to a wire
 token and an index local to the plan. Every HTTP command route supplies
 its own table of case IDs and status codes in enum order. The planner
@@ -46,26 +177,89 @@ JSON Lines command returns status 200 for either domain decision. Inspect
 `body.applied` and `body.outcome` to distinguish them. Missing rows and
 invalid input still return adapter errors.
 
-Rebuild previously linked artifacts. The `http` tuple now has a fourth
-element containing the response table, empty for non-command routes.
-A transition with an embedded `responses` field fails admission.
-Standalone artifacts retain their existing route and table encoding.
+The `http` tuple carries a response table, empty for non-command routes.
+The `decision` tuple adds an optional projection target. The linker checks
+the exact revision and root. The runtime rejects embedded HTTP tables on
+transitions, ambiguous routes and unknown targets.
 
 HTTP callers may pin `x-cohesive-revision`. JSON Lines callers may pin
 `revision` and receive a `status`, `body` and `revision` per line. A stale
-pin returns 412 before execution. Requests use the application's fixed
-partition. Rebuild old linked workflow artifacts with the current SDK.
+pin returns 412 before execution. Workflows, point reads and standard
+mutations use the application's fixed partition. A full decision endpoint
+on a declared entity exposes a caller-selected partition and the whole row.
+There is no authorization check in this local adapter.
+
+[Runtime envelopes](../lean/design/Encoding.md#runtime-request-and-response-envelopes)
+come from Lean. Omit `body` on a bodyless method. An explicit `null` counts
+as input. Omit an unused `id` or `revision` too, since each must be a string
+when present. Duplicate JSON keys at any depth and repeated revision
+headers fail before dispatch. Shape validation still reports ordered
+JSON Pointer issues, up to 32, with `truncated` set for further issues.
+
+### Handling invocation problems
+
+The host returns a stable `code` alongside the existing human-readable
+`error` string. For example, `{"code":"unknownRoute","error":"unknown route"}`
+and `{"code":"unknownEntity","error":"unknown entity"}` both have status 404.
+Match the code to distinguish them. A business rejection can carry a lone
+`code` and remains an operation result.
+
+The [diagnostic contracts](../lean/design/Encoding.md#diagnostics-and-error-contracts)
+describe the other response shapes. Regenerate the TypeScript binding and
+deploy the matching `runtime.ts` with this host. A pinned invocation problem
+throws `RuntimeProblem` with `status`, `code` and `message`. The preview
+client's point read and collection submit return `undefined` for a missing
+entity. The shared `ProblemCode` type and `problemStatus` table are generated
+from Lean. Across a revision change only a matching 412 `revisionMismatch`
+problem may be decoded. Values and decisions from a different model are rejected.
+`ValidationError` retains the ordered field issues. A named query failure
+is available as the thrown error's `cause`.
 
 ### Local workflow execution
+
+The native host decodes [Lean workflow definitions](../lean/Cohesive/Portable/WorkflowWire.lean)
+as `Process<Flow>`. The [generated process codecs](../lean/design/Encoding.md#workflow-and-process-projection)
+also cover scheduled effects. Local admission only accepts the supported
+subset and checks the wait policies before publishing any journal entries.
 
 The [process planner](src/plan/application/process.rs) resolves the request
 layout, command arguments, predicates, branch IDs and join thresholds once.
 A request supplies text, flag or signed 64-bit integer fields. Browser
 generation rejects unbounded integers. Before any read or write the host
-checks all possible keys and command payloads, including compensation.
+checks keys and command payloads derived from the initial request, including
+compensation. For a row scope, it checks all derived operands on entry,
+before executing any commands from that pass.
 Conflicting accesses across branches reject the request with 400 if either
 one writes the same root and key. Read-only sharing is allowed.
 
+**Bounded row iteration** uses the same access conflict rule as named
+branches. Check every potential access before dispatch, including
+rejection paths and later batches. Owners may share reads. A write to an
+entity accessed by a different owner returns 422 before the pass starts.
+
+The result position identifies an occurrence within this invocation.
+By default each position owns its accesses and batches are consecutive.
+With [keyed iteration](DATABASES.md#pack-repeated-skus-in-order), equal
+keys share ownership and run in result order. Each batch admits the
+earliest pending occurrence of each distinct key up to the declared limit.
+The scheduler stores positions and a next-batch index per key.
+It never changes storage scope or coordinates separate requests.
+
+Each iteration is sequential. Nested parallel work is rejected.
+The local host shares eight
+extra worker permits with named branches. It processes an admitted batch
+in chunks of at most nine rows, so a large limit cannot allocate an
+unbounded number of futures or threads. Local operations can run on
+scoped threads. Bodies containing catalog observations use asynchronous
+polling and the existing database pool.
+
+Finish all admitted rows. Return the first fault by input position,
+otherwise the first domain exit by position. In either case skip later
+batches. The limit therefore affects which writes may commit on rejection
+and is part of the model fingerprint. Provider limits apply per read.
+Cancellation of the host invocation has no durable recovery guarantee.
+
+**Named branches** follow their declared join policy.
 A branch stops at its first absent row or rejected command. All branches
 finish before the host compares the successful count with the `all`, `any`
 or `required N` threshold. Branch order is stable by ID. Within each batch
@@ -76,11 +270,28 @@ A storage fault drains the current batch, reports the first fault in ID
 order and prevents new batches. Authored rejection edges handle only domain
 decisions. A workflow cannot atomically roll back multiple commits.
 
-The local profile rejects scheduled continuations, requested recovery,
+The in-memory profile rejects scheduled continuations, requested recovery,
 cancellation policies beyond waiting for completion, winner projections,
 retry policies and external effects at load time. See the
 [Lean capability summary](../lean/README.md#inspect-process-capabilities).
-There is no durable replay, event delivery or implicit authentication.
+This profile provides no durable replay, event delivery or implicit authentication.
+
+### Durable keyed iteration
+
+[Resume a packing order](DURABLE.md) on Unix with
+`cohesive-runtime resume FILE DIR INSTANCE DEPLOYMENT PINS`.
+This target requires `continueAttempt`, `durableAtomicEntity` and a
+single keyed loop over a captured scalar query. An activation can commit an inline
+batch, persist child requests, start children or resume a registered wait.
+A [suspended child](DURABLE.md#suspend-a-child-until-a-scan) retains its slot
+until the caller supplies the required activation, clock reading or signal.
+See [durable children](DURABLE.md#execute-a-child-per-reservation) for
+the delivery protocol. All instances in the directory share a local entity repository.
+Use a dedicated directory for each application revision. Sending
+[`"compact"`](DURABLE.md#compact-the-application-journal) upgrades that directory
+to periodic checkpoints and preserves pending waits and retry evidence.
+The host rejects
+HTTP and volatile JSON Lines serving for this profile.
 
 ### Scheduled process journal
 
@@ -118,6 +329,13 @@ responsibility to the finalizer. It cannot retract an external publication.
 The journal retains delivery IDs for its entire lifetime. Keep it for at
 least the declared retention period.
 
+[Lean journal declarations](../lean/Cohesive/Portable/JournalWire.lean)
+generate Rust codecs for schedule deliveries, accepted actions and keyed
+workflow histories. Schedule callers can omit the first revision and the
+receipt on a refusal. The stored journal retains the accepted action,
+including an explicit null receipt on refusal. The loaded schedule derives
+the current phase from those actions.
+
 The [journal](src/host/journal.rs) requires a private existing directory
 on a local filesystem with advisory locking, atomic rename and directory
 sync. A cooperating writer locks one instance, verifies its history, replays
@@ -135,25 +353,110 @@ adapter. It has no background dispatcher, automatic clock, distributed lease,
 retention collector or general child-process executor. The HTTP service
 continues to reject scheduled effects.
 
+### Database-backed application queries
+
+The [linked query walkthrough](DATABASES.md#serve-a-linked-application)
+uses the same catalog plan for POST, JSON Lines, workflow guards and
+[typed row actions](DATABASES.md#use-query-rows-in-a-workflow).
+The [workflow planner](src/plan/application/process.rs) resolves each use
+to a preceding fetch and prepares scalar slots for the row and request.
+The interpreter retains the bounded observation across passes. A second
+fetch observes a new statement snapshot.
+
+The linked workflow encoding separates `nonempty`, `one` and `forEach`.
+Only a loop body can `advance`. A singleton continuation must produce a
+workflow outcome. The `forEach` operands are the captured binding, the
+iteration policy, the row body and the continuation. The policy is
+`"sequential"`, `{"parallel":{"limit":4}}` or
+`{"partitioned":{"key":"sku","limit":2}}`. A limit must fit a positive
+unsigned 32-bit integer. The linker resolves the direct text column once.
+Rebuild earlier `visit` and three-operand `forEach` artifacts
+with the matching [Lean SDK](../lean/README.md#group-rows-and-correlate-subqueries).
+Bind approved physical pins with `Runtime::with_queries` before serving.
+The [C# comparison](RELATIONS-PARITY.md#services-and-processes)
+describes scope, consistency and recovery differences.
+
+### Application identity and inspection
+
+From `lean/`, use `cohesive build --framed --browser Examples/Fleet.lean fleet.cohesive`
+and `cohesive inspect fleet.cohesive`. The [frame contract](../lean/design/Encoding.md#application-frame-1)
+adds a checked root, capability manifest and semantic fingerprint. Only
+`revision` pins the exact deployed bytes in generated clients, HTTP calls,
+database deployments and durable execution. The semantic fingerprint helps
+compare builds across source moves. Existing unframed artifacts retain their
+old pins and report a null manifest. Keep using the matching original
+artifact when resuming an existing journal.
+
+The [Lean declarations](../lean/Cohesive/Portable/FrameWire.lean) generate
+the digest wrapper, frame constants and manifest codec. Rust derives the
+required [capabilities](../lean/Cohesive/Portable/Requirements.lean) again
+from the payload. The list must match exactly, including order. An unknown
+token or a missing, duplicate or unnecessary capability fails admission.
+
+For unframed JSON, `cohesive_host::package(model)?` now returns
+`Result<String, String>`. Supply one JSON value without surrounding
+whitespace. The encoder borrows its bytes and preserves internal whitespace
+and escapes. Call `Application::load` or `QueryPlan::load` to check the model.
+
+New framed builds include `manifest.definitions`. To inspect the direct
+dependencies of Store's fulfillment workflow, build Store with `--framed`
+and run
+
+```sh
+cohesive inspect store.cohesive | jq '.manifest.definitions[]
+  | select(.reference.kind == "workflow" and .reference.target.id == "store/fulfill")'
+```
+
+The workflow depends on the order summary, reservation, submit and
+compensation operations, the result enum and quantity refinement. Editing
+the submit guard changes the submit and fulfillment fingerprints. Moving
+a route changes only application identity. The [codec generator](../lean/Codegen/Codecs.lean)
+projects the Lean contracts into Rust, including the application payload
+read by the framing driver. See the
+[regeneration and verification steps](../lean/design/Encoding.md#regenerate-and-verify)
+when extending the contracts.
+
+The browser packager calls `cohesive preview-data` only for a fully exposed
+decision application. It writes revision-pinned `preview.json` for the
+sample form with seeds, an optional initializer, fields and enum choices.
+The sample page passes the original bytes to Wasm. HTTP-only bundles
+contain neither the model nor the sample data.
+
 ### Linked application publication
 
 Both adapters use the same dispatch function. Run one per process. The
 HTTP development watcher holds one revision across an entire workflow.
-Compatible publication preserves all roots and counters. A changed root
+The host holds an async read lease while awaiting a database query, with
+no entity row lock across the await. `Runtime::publish` and
+`Runtime::stdio` are now async. Compatible publication preserves all roots and counters. A changed root
 order, schema, seeds, scope or invalid retained row blocks the entire swap.
 
 From the checkout, run `bash rust/browser.sh rust/target/store.cohesive`
-after packaging. The linked archive includes generated TypeScript and ESM.
-Only the HTTP surface is projected. Local Wasm preview currently supports
-standalone operations. A linked workflow needs the host's stores.
+after packaging. Store ships only the generated HTTP client and its
+TypeScript runtime. A decision endpoint opts into the preview bundle,
+which includes the entire artifact and seeds. Preview requires one fully
+exposed module with one decision, no workflows, catalog queries or JSON
+Lines methods, and at most one point read. A projected decision also
+requires a create and the corresponding read. Mixed catalogs fail browser
+generation. The native runtime can still serve them.
 
 ```ts
-import { app } from "./application.js"
+import { app, workflowInputs } from "./application.js"
 
+const [min, max] = workflowInputs.fulfill.quantity.bounds.range
 const { id } = await app.createOrder(origin)
-const result = await app.fulfill(origin, { order: id, sku: "sku1" })
+const result = await app.fulfill(origin, { order: id, sku: "sku1", quantity: 2 })
 const current = await app.inventory(origin, "sku1")
 ```
+
+Refined workflow inputs use the same ordered field bindings and validation
+rules as commands. The optional `refinements` object uses `command` for the
+request and an empty `state` list. Plain workflows omit it. A bound violation
+produces status 422 and field diagnostics before workflow tasks run.
+Generated clients expose the bounds and diagnostics by HTTP route name in
+`workflowInputs`. The wire value remains a scalar. TypeScript checks its type
+and the host enforces the bounds. Browser generation rejects integer ranges
+outside the JavaScript safe interval.
 
 See [both transports in use](../lean/Examples/README.md#run-one-catalog-through-two-protocols).
 
@@ -286,8 +589,8 @@ Enum applications without validation or collections use IR v2. Its `enums` catal
 one revision with unique case IDs and JSON strings. Fields reference the ID.
 Literal expressions carry the ID and case ID. Preparation checks both and
 resolves the wire code once. The generated TypeScript `EnumValues` maps IDs
-to unions of accepted JSON strings. Driver now uses v4 signed 32-bit blocker refinements. Native v1 artifacts remain readable.
-The interpreter supports IR versions 1 through 7. Run `bash rust/browser.sh
+to unions of accepted JSON strings. Driver now uses v4 signed 32-bit blocker refinements. Version numbers 1 through 7 describe embedded transition encodings.
+The application catalog is required for all of them. Run `bash rust/browser.sh
 rust/target/orders.cohesive` after packaging to select the order example for
 the static demo. Run the script without arguments to restore the Driver demo
 before running the browser suite.
@@ -362,11 +665,11 @@ concurrent readers. Writers wait for those readers. The read is advisory. The re
 This example exposes adjustment across partitions for testing. It has no IAM.
 
 [PointRead](../lean/Cohesive/Portable/IR.lean) associates a result shape with
-typed source paths. The optional `pointRead` section of an entity artifact
-binds that query to a GET path and partition. The [planner](src/plan/reads.rs)
-checks the exact root revision and resolves the selected columns to slots.
-Older strict decoders reject the extra section. Artifacts without a read keep
-their original encoding. The current codec is handwritten pending #714.
+typed source paths. Each entity module registers its queries once. A GET
+endpoint binds the exact query revision and uses the application's partition.
+The [planner](src/plan/reads.rs) checks the root revision and resolves
+columns to slots. Lean generates the point read codec, including the exact
+owner revision and ordered output aliases.
 
 For applications with a read, the generated TypeScript client exposes
 `app.read(origin, id, signal?)`. It returns the projected row or `undefined` for
@@ -578,8 +881,8 @@ the preview page and proxies real commands to the native host.
   equality, integer comparison, conjunction and Boolean choice. Lean checks
   preservation over mathematical integers. IR v7 additionally checks each evaluated
   addition and subtraction for overflow.
-  A command POST has one `/{id}` segment. A domain catalog also requires
-  an earlier `/{partition}` segment unless the collection supplies the scope.
+  A command POST has one `/{id}` segment. A full decision on a declared entity
+  also requires an earlier `/{partition}` segment.
   Collection creates use a separate literal path and both collection POSTs
   have empty bodies. IDs use ASCII
   letters, digits, underscores and hyphens. For other applications the JSON body supplies the command, including all fields without
@@ -590,7 +893,9 @@ the preview page and proxies real commands to the native host.
   lock. Full decision responses include emissions. No delivery, durable receipt or
   retry guarantee is implied. A durable requirement fails preparation.
 * [The CLI](src/bin/cohesive.rs) builds the SDK modules once, polls the entry file every
-  75 ms and launches Lean with the cached module path for each edit. Restart
+  75 ms and checks changed bytes again after 25 ms before launching Lean.
+  An edit during compilation discards both stale plans and stale diagnostics.
+  Save by atomic replacement to avoid exposing a partial file. Restart
   after changing SDK or shared example modules. Loading and verification run off the request
   executor. Requests pin the revision after buffering the body and before
   routing. Publication waits for admitted requests, requires identical entity,
@@ -610,10 +915,22 @@ failed checks stop publication. A satisfying model is replayed through Lean's
 Run `python3 Tests/Runtime.py` from `lean/` with the release binaries on PATH.
 The suite compares Lean decisions to HTTP, tests malformed artifacts, checks
 concurrent activation and exercises reload failures in a disposable directory.
-[Rust wire decoding](src/plan/mod.rs) is handwritten. Conformance examples provide
-evidence for this subset, with no formal equivalence claim.
+[Generated codecs](src/plan/codec.rs) decode schemas, references, validation,
+expression trees, logical queries and transition programs on both native
+and Wasm targets. The [query tests](src/plan/codec_tests/query.rs) execute
+re-encoded plans and compare them with Lean's ordered results.
+The [application tests](src/plan/codec_tests/application.rs) check legacy
+and framed publication, exact query pins and independent HTTP and JSON
+Lines bindings on the same command.
+The [process tests](src/plan/codec_tests/process.rs) check host-only workflow
+and schedule contracts against Lean fixtures. The [journal tests](src/plan/codec_tests/journal.rs)
+check the distinction between caller-supplied evidence and persisted outcomes.
+[Admission](src/plan/mod.rs) still links and validates the model in Rust.
+These conformance examples provide evidence for the tested subset without
+establishing formal equivalence.
 
-Local observations on macOS arm64, release binaries, 1,072-byte sample,
+Historical measurements before the catalog migration used macOS arm64,
+release binaries, a 1,072-byte sample,
 Lean 4.36.0 and Z3 4.13.4. These measurements describe one development machine. The CLI logs phase timings for each revision.
 
 | Measurement | Observed |

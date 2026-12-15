@@ -10,8 +10,12 @@
 //! A returned diagnostic permits another request. After a trap, discard the
 //! instance because execution may have stopped with a live mutable borrow.
 use crate::{
-    Plan,
-    plan::{Failure, Object},
+    Application, Plan,
+    plan::{
+        Failure,
+        runtime::{Preview, Validated},
+        strict,
+    },
 };
 use std::cell::RefCell;
 
@@ -54,8 +58,9 @@ fn exchange(f: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn load_v1() -> i32 {
     exchange(|bytes| {
-        let plan = Plan::load(bytes)?;
-        let revision = serde_json::to_vec(&plan.revision).unwrap();
+        let application = Application::load(bytes)?;
+        let revision = serde_json::to_vec(&application.revision).unwrap();
+        let plan = application.into_preview()?;
         PLAN.set(Some(plan));
         Ok(revision)
     })
@@ -69,8 +74,9 @@ pub extern "C" fn preview_v1() -> i32 {
     exchange(|bytes| {
         PLAN.with_borrow(|current| {
             let plan = current.as_ref().ok_or("no loaded application")?;
-            let (state, command): (Object, serde_json::Value) =
-                serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            let pair = strict::request(bytes).map_err(|e| e.to_string())?;
+            let Preview(state, command) =
+                serde_json::from_value(pair).map_err(|e| e.to_string())?;
             let before = plan.snapshot(state)?;
             match plan.execute(command, || Ok(&before)) {
                 Ok((_, decision)) => serde_json::to_vec(&decision.response(plan)),
@@ -92,11 +98,11 @@ pub extern "C" fn validate_v1() -> i32 {
     exchange(|bytes| {
         PLAN.with_borrow(|current| {
             let plan = current.as_ref().ok_or("no loaded application")?;
-            let command = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            let command = strict::request(bytes).map_err(|e| e.to_string())?;
             match plan.command_row(command) {
-                Ok(row) => {
-                    serde_json::to_vec(&serde_json::json!({"value":plan.command.normalized(row)}))
-                }
+                Ok(row) => serde_json::to_vec(&Validated {
+                    value: plan.command.normalized(row),
+                }),
                 Err(issues) => serde_json::to_vec(&issues),
             }
             .map_err(|e| e.to_string())
@@ -123,19 +129,59 @@ mod tests {
         })
     }
 
+    fn model() -> Value {
+        json!({
+            "application":{"id":"test","revision":1},"partition":"local","workflows":[],
+            "entities":[{"state":{"entity":"Test","repository":"atomicEntity",
+                "state":[["ok","flag"]],"invariant":{"entity":"ok"},"seeds":[]},
+                "transitions":[{"version":3,"operation":"Run","revision":1,"source":"test",
+                  "verification":"z3-unsat","textOutcomes":["ok"],
+                  "command":[["tags",{"collection":[["label","text"]]}],["active","flag"]],
+                  "validation":{"defaults":[["active","missing",true]],"rules":[]},
+                  "guards":[],"body":{"ret":"ok"}}],"queries":[],"creates":[]}],
+            "endpoints":[{"decision":["run","/rows/{id}",{"id":"Run","revision":1},[["ok",200]],null]}]
+        })
+    }
+
+    #[test]
+    fn private_commands_prevent_distribution_of_the_catalog() {
+        let mut mixed = model();
+        let commands = mixed["entities"][0]["transitions"].as_array_mut().unwrap();
+        let mut private = commands[0].clone();
+        private["operation"] = json!("Internal");
+        commands.push(private);
+        let artifact = crate::package(&mixed.to_string()).unwrap();
+        let app = crate::Application::load(artifact.as_bytes()).unwrap();
+        assert!(app.typescript().unwrap_err().contains("fully exposed"));
+        assert!(
+            call(load_v1, artifact.as_bytes())
+                .unwrap_err()
+                .contains("fully exposed")
+        );
+    }
+
     fn load() {
-        let model = json!({
-            "version":3, "entity":"Test", "operation":"Run", "source":"test",
-            "repository":"atomicEntity", "verification":"z3-unsat",
-            "state":[["ok","flag"]], "invariant":{"entity":"ok"},
-            "command":[["tags",{"collection":[["label","text"]]}],["active","flag"]],
-            "validation":{"defaults":[["active","missing",true]],"rules":[]},
-            "guards":[], "body":{"ret":"ok"}, "responses":[["ok",200]],
-            "post":"/rows/{id}", "seeds":[]
-        });
-        let artifact = crate::package(&model.to_string());
+        let artifact = crate::package(&model().to_string()).unwrap();
         let revision = call(load_v1, artifact.as_bytes()).unwrap();
         assert_eq!(revision.as_str().unwrap().len(), 64);
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn framed_revision_and_failed_reload_use_the_same_mailbox() {
+        let mut model = model();
+        model["queries"] = json!([]);
+        let payload = json!({
+            "model":model, "results":[],
+            "requires":["atomic-entity","decision","http","transitions"]
+        });
+        let frame = crate::package_application(&payload.to_string()).unwrap();
+        let pin = call(load_v1, frame.as_bytes()).unwrap();
+        assert_eq!(pin, crate::plan::fingerprint(&frame));
+        let broken = frame.replace("Test", "test");
+        assert!(call(load_v1, broken.as_bytes()).is_err());
+        let value = call(validate_v1, br#"{"tags":[]}"#).unwrap();
+        assert_eq!(value["value"]["active"], true);
     }
 
     #[test]
@@ -148,6 +194,17 @@ mod tests {
         );
         let invalid = call(validate_v1, br#"{"tags":[{}]}"#).unwrap();
         assert_eq!(invalid["errors"][0]["path"], "/tags/0/label");
+    }
+
+    #[test]
+    fn duplicate_input_members_fail_without_poisoning_the_mailbox() {
+        load();
+        assert!(call(validate_v1, br#"{"tags":[{"label":"A","l\u0061bel":"B"}]}"#).is_err());
+        assert!(call(preview_v1, br#"[{"ok":false,"ok":true},{"tags":[]}]"#).is_err());
+        assert_eq!(
+            call(validate_v1, br#"{"tags":[]}"#).unwrap()["value"]["active"],
+            true
+        );
     }
 
     #[test]

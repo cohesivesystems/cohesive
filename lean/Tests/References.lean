@@ -152,24 +152,24 @@ example : True := by
 
 -- Reject invalid kinds, untyped targets, unrelated result enums and key paths
 -- at elaboration time, before the linker has a catalog to examine.
-example (_next : Workflow.Body FulfillmentRequest FulfillmentResult) : True := by
+example (_next : Workflow.Body FulfillmentRequest.shape FulfillmentResult) : True := by
   fail_if_success
     let _ := Endpoint.get "submit" "/submit/{id}" submit
   fail_if_success
     let _ := Endpoint.post "order" "/orders/{id}" orderSummary
   fail_if_success
-    let _ := Endpoint.jsonLines "run" ("store/fulfill", 1)
+    let _ := Endpoint.jsonLines "run" ("store/fulfill", 2)
   fail_if_success
-    let _ : Workflow.Body FulfillmentRequest FulfillmentResult :=
+    let _ : Workflow.Body FulfillmentRequest.shape FulfillmentResult :=
       .perform (.read submit (path% order) none) _next _next
   fail_if_success
-    let _ : Workflow.Body FulfillmentRequest FulfillmentResult :=
+    let _ : Workflow.Body FulfillmentRequest.shape FulfillmentResult :=
       .perform (.invoke reserve (path% sku) (.lit ())) _next _next
   fail_if_success
-    let _ : Workflow.Body FulfillmentRequest FulfillmentResult :=
+    let _ : Workflow.Body FulfillmentRequest.shape FulfillmentResult :=
       .perform (.invoke submit (path% missing) (.lit ())) _next _next
   fail_if_success
-    let _ : Workflow.Body FulfillmentRequest FulfillmentResult :=
+    let _ : Workflow.Body FulfillmentRequest.shape FulfillmentResult :=
       .done (CheckResult.member "unknown")
   trivial
 
@@ -226,7 +226,7 @@ private def other : Workflow CheckRequest CheckResult :=
 #guard diagnostic { store with endpoints := [.jsonLines "check" other] } ==
   "conflicting definition for 'store/check@1'"
 
-private def unused : Workflow FulfillmentRequest CheckResult :=
+private def unused : Workflow StoreKeys CheckResult :=
   { id := check.id, revision := check.revision
     body := .perform (.read stockSummary (path% sku) none)
       (.done (CheckResult.member "present")) (.done (CheckResult.member "unknown")) }
@@ -318,7 +318,7 @@ private def batch : Workflow BatchRequest CheckResult :=
     }
   }
 
-private def eitherRow : Workflow FulfillmentRequest CheckResult :=
+private def eitherRow : Workflow StoreKeys CheckResult :=
   workflow "store/either" 1 fun keys => {
     parallel any limit 1 {
       stock := { exists stockSummary(keys.sku) }
@@ -333,8 +333,57 @@ private def eitherRow : Workflow FulfillmentRequest CheckResult :=
 #guard (batch.preflight ("sku1", "sku2", 2, ())).isOk
 #guard (diagnostic { store with workflows := [check, fulfill, ready, batch] }) == ""
 
+-- Inspect a linked graph without decoding wire tags. The inner command
+-- keeps its versioned reference, while the exit keeps a semantic enum case.
+private def linkedReservation : Bool := Id.run do
+  let .ok #[_, doc, _] := store.processDefinitions | return false
+  let d := doc.definition
+  let .perform (.evaluateRelation query (.request "order") none)
+      (.perform (.invokeTransition op (.request "sku") args) _ (.done missing)) _ := d.entry
+    | return false
+  return doc.target == ⟨fulfill.id, fulfill.revision⟩ && doc.source == fulfill.source &&
+    d.input.fields.map (·.spec) == [Units] && d.result == FulfillmentResult &&
+    query == ⟨orderSummary.id, orderSummary.revision⟩ && op == ⟨reserve.id, reserve.revision⟩ &&
+    args == [("quantity", .input (.request "quantity"))] && missing.id == "unavailable"
+
+#guard linkedReservation
+
+-- A source move is harmless for linking. A changed predicate or recovery
+-- policy with the same ID, revision and result contract is a different process.
+private def batchLink (w : Workflow BatchRequest CheckResult) : String :=
+  diagnostic { store with workflows := [batch], endpoints := [.jsonLines "batch" w] }
+
+#guard batchLink {batch with source := "elsewhere.lean:1"} == ""
+#guard batchLink {batch with recovery := .continueAttempt} == "conflicting definition for 'store/batch@1'"
+#guard batchLink {batch with body := match batch.body with
+    | .choice _ yes no => .choice (.le (.left (path% units)) (.lit 5)) yes no
+    | body => body} == "conflicting definition for 'store/batch@1'"
+
+-- A fully literal command is checked directly against its command contract.
+private def literalReservation (quantity : Int) : Workflow CheckRequest CheckResult :=
+  { id := "test/literal", revision := 1
+    body := .perform (.invoke reserve (path% sku) (.cons (.lit quantity) (.lit ())))
+      (.done (CheckResult.member "present")) (.done (CheckResult.member "unknown")) }
+
+private def literalLink (quantity : Int) : String :=
+  diagnostic { store with
+    workflows := [literalReservation 1]
+    endpoints := [.jsonLines "reserve" (literalReservation quantity)] }
+
+#guard literalLink 1 == ""
+#guard literalLink 0 == "inventory/reserve: invalid workflow command"
+#guard literalLink 2 == "conflicting definition for 'test/literal@1'"
+
+-- Choices and terminals are indexed by their respective contracts.
+example : True := by
+  fail_if_success
+    let _ : IR.Process.Flow CheckResult := .done (FulfillmentResult.member "submitted")
+  fail_if_success
+    let _ : IR.Process.Test .flag := .le (.lit "1") (.lit 2)
+  trivial
+
 -- The interpreter chooses the same outcome independently of branch order.
-private def observed (w : Workflow FulfillmentRequest CheckResult) : Option String :=
+private def observed (w : Workflow StoreKeys CheckResult) : Option String :=
   (w.run (m := Except String) "local" ("1", "sku1", ()) fun
     | .existsRow q _ => pure (q.id == stockSummary.id)
     | .call .. => throw "unexpected command").toOption.map (·.outcome.wire)
@@ -382,14 +431,46 @@ local macro "inlineGraph" req:term:max : term => `(workflow "store/check" 1 {
 example : (inlineCheck CheckRequest).body = check.body := rfl
 example : (inlineGraph CheckRequest).body = check.body := rfl
 
+-- A predicate-only workflow has no nested command to supply validation.
+-- Even a legal terminal must not be reachable with an invalid quantity.
+open scoped Cohesive.Schema in
+private def ProbeInput := schema { quantity : Units }
+
+private def probe : Workflow ProbeInput CheckResult :=
+  workflow "store/probe" 1 fun input => do
+    require 1 <= input.quantity else .unknown
+    return .present
+
+#guard (probe.preflight (0, ())) matches .error "quantity.positive: Supply a positive stock quantity."
+#guard (probe.preflight (1, ())).isOk
+#guard (probe.preflight (maxUnits, ())).isOk
+#guard !(probe.preflight (maxUnits + 1, ())).isOk
+
+-- A workflow cannot silently redefine a command's shared refinement.
+open scoped Cohesive.Schema in
+private def ChangedUnits := schema { quantity : ({ Units with bounds := .range 2 maxUnits } : Refinement) }
+
+private def otherProbe : Workflow ChangedUnits CheckResult :=
+  { id := probe.id, revision := probe.revision, body := probe.body }
+
+#guard diagnostic { store with workflows := [check, fulfill, ready, otherProbe] } ==
+  "conflicting definitions for refinement 'store/units'"
+
+-- Matching field layouts alone do not authorize a different endpoint contract.
+private def unrefinedProbe : Workflow ProbeInput.shape CheckResult :=
+  { id := probe.id, revision := probe.revision, body := probe.body }
+
+#guard diagnostic { store with workflows := [probe], endpoints := [.jsonLines "probe" unrefinedProbe] } ==
+  "conflicting definition for 'store/probe@1'"
+
 -- The terminal compensation never falls through into the success path.
 -- Compare the complete body with the previous explicit rejection edges.
-private def explicitFulfill := workflow "store/fulfill" 1 {
+private def explicitFulfill := workflow "store/fulfill" 2 {
   input FulfillmentRequest returns FulfillmentResult
   require exists orderSummary(input.order) else .unknownOrder
-  call reserve(input.sku) { quantity := 2 } else return .unavailable
+  call reserve(input.sku) { quantity := input.quantity } else return .unavailable
   call submit(input.order) {} else {
-    call release(input.sku) { quantity := 2 } else return .releaseFailed
+    call release(input.sku) { quantity := input.quantity } else return .releaseFailed
     return .released
   }
   return .submitted

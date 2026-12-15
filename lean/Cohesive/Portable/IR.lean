@@ -1,7 +1,35 @@
+import Lean.Data.Json
 import Cohesive.Model.Entity
 import Cohesive.Relations.Relation
 
 namespace Cohesive.Portable.IR
+
+/-- Exact dependency, independent of the node or endpoint using it. -/
+structure Ref where
+  /-- Stable catalog identity. -/
+  id : String
+  /-- Positive, exact revision. -/
+  revision : Nat
+  deriving Lean.ToJson, Lean.FromJson, BEq
+
+/-- A versioned semantic payload and its diagnostic provenance. The linker
+compares the target and payload independently of the source location.
+Each definition family supplies its own transport projection. -/
+structure Document (α : Type) where
+  /-- Exact catalog identity of the operation. -/
+  target : Ref
+  /-- Declaration location recorded in the packaged artifact. -/
+  source : String
+  /-- Typed payload shared by interpreters. -/
+  definition : α
+
+/-- An external key or a versioned root with in-record key selectors. -/
+inductive Subject where
+  /-- The adapter supplies identity separately. -/
+  | external (id : String)
+  /-- The row owns both key fields. Neither can be written by a command. -/
+  | declared (root : Ref) (identity partition : String)
+  deriving BEq
 
 /-- Look up one exact entity key and disclose only selected fields. Result names
 may differ from source names. The projection preserves each field's type. -/

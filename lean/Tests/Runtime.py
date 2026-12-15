@@ -1,6 +1,7 @@
 """Run from lean/ with the release binaries on PATH. Never edit the real application."""
 import concurrent.futures
 import contextlib
+import copy
 import hashlib
 import http.client
 import json
@@ -21,6 +22,10 @@ ORDERS = EXAMPLES / "Orders.lean"
 STOCK = EXAMPLES / "Stock.lean"
 SOURCE = FLEET.read_text()
 GUARD = 'require entity.RemainingBlockers == 0 else "blocked";'
+
+
+# Send actual replies back through Lean in one batch, outside host timing checks.
+captures = []
 
 
 def run(*args, error=None):
@@ -45,15 +50,17 @@ def wait_for(proc, log, marker, start=0):
 
 
 @contextlib.contextmanager
-def serve(directory, *args):
-    env = dict(os.environ, COHESIVE_ADDR="127.0.0.1:0")
+def serve(directory, *args, environment=None):
+    env = dict(os.environ if environment is None else environment, COHESIVE_ADDR="127.0.0.1:0")
     if args[0] == RUNTIME:
         env["PATH"] = ""  # No Lean, Z3, cargo or other executables.
     log = directory / "server.log"
     started = time.perf_counter()
     with log.open("w") as out, subprocess.Popen(args, env=env, stderr=out) as proc:
         try:
-            text = wait_for(proc, log, "listening")
+            # Rust can write the address in fragments. The startup timing
+            # follows the complete port, even when its digits arrive separately.
+            text = wait_for(proc, log, " startup=")
             print(text.strip(), f"process_to_observed_ready={time.perf_counter()-started:.3f}s")
             port = int(re.search(r"127\.0\.0\.1:(\d+)", text)[1])
             yield proc, log, port
@@ -80,31 +87,64 @@ def write_model(path, model):
                      b'","model":' + raw + b'}')
 
 
+def decision_parts(model):
+    module, = model["entities"]
+    command, = module["transitions"]
+    route, = (e["decision"] for e in model["endpoints"] if "decision" in e)
+    return module["state"], command, route
+
+
+def write_decision(path, model, changes):
+    """Mutate one part of a linked example without changing the original fixture."""
+    candidate = copy.deepcopy(model)
+    state, command, route = decision_parts(candidate)
+    for key, value in changes.items():
+        if key == "post":
+            route[1] = value
+        elif key == "responses":
+            route[3] = value
+        elif key in state:
+            state[key] = value
+        else:
+            command[key] = value
+    write_model(path, candidate)
+
+
 def check_artifact(directory, original):
     doc = json.loads(original)
     model = doc["model"]
+    state, op, route = decision_parts(model)
     path = directory / "case.cohesive"
     path.write_bytes(original.replace(b"Driver", b"DrivEr"))
     run(RUNTIME, "run", path, error="SHA-256 mismatch")
+    # The old flat format has no application identity or link table.
+    write_model(path, state | op | {"post": route[1], "responses": route[3]})
+    run(RUNTIME, "run", path, error="application: unknown field")
+    stale = copy.deepcopy(model)
+    decision_parts(stale)[2][2]["revision"] += 1
+    write_model(path, stale)
+    run(RUNTIME, "run", path, error="unresolved target")
     for change, diagnostic in [
         ({"version": 999}, "unsupported IR version"),
-        ({"repository": "durableAtomicEntity"}, "cannot provide"),
+        ({"repository": "durableAtomicEntity"}, "journal requires workflow"),
         ({"verification": "pending"}, "verification"),
         ({"future": 0}, "unknown field"),
+        ({"textOutcomes": ["stale", "stale"]}, "duplicate text outcome"),
+        ({"responses": route[3][1:]}, "one HTTP response per"),
         ({"body": {"async": "x"}}, "unknown variant"),
         ({"body": {"ret": "unmapped"}}, "undeclared outcome"),
         ({"guards": [[{"entity": "Absent"}, "blocked"]]}, "unknown field"),
         ({"guards": [[{"lit": 1}, "blocked"]]}, "expected Flag"),
         ({"invariant": {"command": "ExpectedBlockers"}}, "unknown field"),
-        ({"state": model["state"] * 2}, "duplicate field"),
+        ({"state": state["state"] * 2}, "duplicate field"),
         ({"post": "/drivers/{id}/{id}"}, "unsupported POST"),
     ]:
-        write_model(path, model | change)
+        write_decision(path, model, change)
         run(RUNTIME, "run", path, error=diagnostic)
 
     # Native-only i64 remains available. Browser admission requires evidence on both rows.
     for field, message in [("state", "state.RemainingBlockers"), ("command", "command.ExpectedBlockers")]:
-        write_model(path, model | {"refinements": model["refinements"] | {field: []}})
+        write_decision(path, model, {"refinements": op["refinements"] | {field: []}})
         run(CLI, "types", path, error=message)
     unbounded = directory / "Native.lean"
     unbounded.write_text(SOURCE.replace("ExpectedBlockers : BlockerCount", "ExpectedBlockers : integer"))
@@ -113,22 +153,30 @@ def check_artifact(directory, original):
     run(CLI, "build", "--browser", unbounded, path, error="command.ExpectedBlockers")
     assert path.read_bytes() == previous
 
+    for edit, diagnostic in [
+        ('("stale", 204)', "invalid HTTP status"),
+        ('("typo", 409)', "expected one status"),
+    ]:
+        unbounded.write_text(SOURCE.replace('("stale", 409)', edit))
+        run(CLI, "verify", unbounded, error=diagnostic)
     check_cases(directory, model, FLEET, 12)
 
 
 def check_cases(directory, model, entry, count):
+    _, _, route = decision_parts(model)
     path = directory / "cases.cohesive"
     cases = [json.loads(line) for line in run("lake", "env", "lean", "--run",
              entry, "fixtures").stdout.splitlines()]
     assert len(cases) == count
     seeds = [[str(i), case["before"]] for i, case in enumerate(cases)]
-    write_model(path, model | {"seeds": seeds})
+    write_decision(path, model, {"seeds": seeds})
     with serve(directory, RUNTIME, "run", path) as (_, _, port):
         for i, case in enumerate(cases):
-            code, result, _ = post(port, i, case.pop("command"), model["post"])
+            code, result, _ = post(port, i, case.pop("command"), route[1])
             case.pop("before")
+            captures.append(("decision", result))
             assert result == case, (result, case)
-            assert code == dict(model["responses"])[case["outcome"]]
+            assert code == dict(route[3])[case["outcome"]]
     print(f"{len(cases)} Lean decisions matched Rust HTTP responses")
 
 
@@ -147,11 +195,12 @@ def check_enums(directory):
     path = directory / "orders.cohesive"
     run(CLI, "build", ORDERS, path)
     model = json.loads(path.read_bytes())["model"]
-    assert model["version"] == 2 and len(model["enums"]) == 1
+    _, op, route = decision_parts(model)
+    assert op["version"] == 2 and len(op["enums"]) == 1
     check_cases(directory, model, ORDERS, 16)
-    schema, = model["enums"]
+    schema, = op["enums"]
     def submit(expected):
-        return post(port, "example", {"expected": expected}, model["post"])
+        return post(port, "example", {"expected": expected}, route[1])
 
     with serve(directory, RUNTIME, "run", path) as (_, _, port):
         for invalid in ["draft", 0, "unknown"]:
@@ -159,23 +208,23 @@ def check_enums(directory):
         assert submit("Draft")[1]["after"]["status"] == "Submitted"
     # A v3 input can reference the same enum catalog as a v2 application.
     input_spec = {"defaults": [["expected", "missing", "Draft"]], "rules": []}
-    write_model(path, model | {"version": 3, "validation": input_spec})
+    write_decision(path, model, {"version": 3, "validation": input_spec})
     with serve(directory, RUNTIME, "run", path) as (_, _, port):
         for invalid, error in [("draft", "enum"), (0, "type"), (None, "null")]:
             status, body, _ = submit(invalid)
             assert status == 422 and body["errors"][0]["code"] == error
-        assert post(port, "example", {}, model["post"])[1]["outcome"] == "submitted"
+        assert post(port, "example", {}, route[1])[1]["outcome"] == "submitted"
     # Changing the code for a non-seed case must still invalidate retained state.
     entry = directory / "Orders.lean"
     source = inline_shared(ORDERS)
     entry.write_text(source)
     with serve(directory, CLI, "dev", entry) as (proc, log, port):
-        code, _, revision = post(port, "example", {"expected": "Draft"}, model["post"])
+        code, _, revision = post(port, "example", {"expected": "Draft"}, route[1])
         assert code == 200
         start = len(log.read_text())
         entry.write_text(source.replace('submitted => "Submitted"', 'submitted => "Sent"'))
         wait_for(proc, log, "incompatible", start)
-        code, reply, retained = post(port, "example", {"expected": "Submitted"}, model["post"])
+        code, reply, retained = post(port, "example", {"expected": "Submitted"}, route[1])
         assert retained == revision and code == 409 and reply["outcome"] == "not-draft"
 
     for change, diagnostic in [
@@ -190,7 +239,7 @@ def check_enums(directory):
         ({"enums": [schema, schema | {"id": "other"}],
           "command": [["expected", {"enum": "other"}]]}, "expected Enum"),
     ]:
-        write_model(path, model | change)
+        write_decision(path, model, change)
         run(RUNTIME, "run", path, error=diagnostic)
 
 
@@ -204,22 +253,23 @@ def check_entities(directory):
     run(CLI, "build", entry, path)
     assert path.read_bytes() == original
     model = json.loads(original)["model"]
-    assert model["version"] == 6 and "state" not in model
-    domain = model["domain"]
+    state, op, route = decision_parts(model)
+    assert op["version"] == 6 and "state" not in state
+    domain = state["domain"]
     inventory, order, root = domain["entities"]
-    assert inventory["identity"] == "sku" and root["id"] == model["entity"]
+    assert inventory["identity"] == "sku" and root["id"] == state["entity"]
     assert len(domain["references"]) == 2
     cases = [json.loads(line) for line in run("lake", "env", "lean", "--run",
              entry, "fixtures").stdout.splitlines()]
     assert len(cases) == 8
-    spec = model["outputs"]
-    assert spec["event"][-1] == model["command"][0]
+    spec = op["outputs"]
+    assert spec["event"][-1] == op["command"][0]
     assert spec["outcome"] == "reservation/result"
-    assert model["responses"] == [["marked", 200], ["alreadyMarked", 409]]
+    assert route[3] == [["marked", 200], ["alreadyMarked", 409]]
     def mark(partition, cmd=cases[0]["command"]):
-        return post(port, "r1", cmd, model["post"].replace("{partition}", partition))
+        return post(port, "r1", cmd, route[1].replace("{partition}", partition))
     unsafe_event = json.loads(original)["model"]
-    fields = unsafe_event["body"]["set"][2]["emit"][0]
+    fields = decision_parts(unsafe_event)[1]["body"]["set"][2]["emit"][0]
     next(field for field in fields if field[0] == "quantity")[1] = {"lit": 2**53}
     unprojectable = directory / "wide-event.cohesive"
     write_model(unprojectable, unsafe_event)
@@ -237,6 +287,7 @@ def check_entities(directory):
                     continue
                 partition = case["before"]["partition"]
                 status, actual, _ = mark(partition, case["command"])
+                captures.append(("decision", actual))
                 expected = {k: v for k, v in case.items() if k not in ("command", "before")}
                 assert status == (200 if case["applied"] else 409) and actual == expected, (case, actual)
                 if case["applied"]:
@@ -251,16 +302,26 @@ def check_entities(directory):
     def links(*items):
         return {"domain": domain | {"references": items}}
     bad = directory / "broken.cohesive"
-    event, ret = model["body"]["set"][2]["emit"]
+    # A shared layout must have exactly one owner. An override on the
+    # command fails decoding, while conflicting shared layouts fail admission.
+    ambiguous = copy.deepcopy(model)
+    decision_parts(ambiguous)[0]["state"] = root["fields"]
+    write_model(bad, ambiguous)
+    run(RUNTIME, "run", bad, error="invalid shared state")
+    without_outputs = copy.deepcopy(model)
+    del decision_parts(without_outputs)[1]["outputs"]
+    write_model(bad, without_outputs)
+    run(RUNTIME, "run", bad, error="typed outputs require v6")
+    event, ret = op["body"]["set"][2]["emit"]
     def emit(fields):
         return {"body": {"emit": [fields, ret]}}
     for patch, diagnostic in [
         ({"version": 5}, "typed outputs require v6"),
-        ({"outputs": None}, "typed outputs require v6"),
+        ({"outputs": None}, "invalid type: null"),
         ({"outputs": spec | {"outcome": "missing"}}, "unknown outcome enum"),
         ({"outputs": spec | {"event": spec["event"] * 2}}, "duplicate field"),
-        ({"responses": model["responses"][:1]}, "one HTTP response per"),
-        ({"responses": model["responses"] + [["extra", 200]]}, "one HTTP response per"),
+        ({"responses": route[3][:1]}, "one HTTP response per"),
+        ({"responses": route[3] + [["extra", 200]]}, "one HTTP response per"),
         ({"responses": [["marked", 200], ["marked", 409]]}, "one HTTP response per"),
         ({"responses": [["marked", 204], ["alreadyMarked", 409]]}, "invalid or duplicate response"),
         ({"body": {"ret": "Marked"}}, "undeclared outcome"),
@@ -271,10 +332,10 @@ def check_entities(directory):
         (emit(event[:-1] + [["reason", {"case": ["orders/status", "cancelled"]}]]),
          "event.reason: expected Enum"),
         ({"version": 4}, "state for v1-v4"),
-        ({"state": root["fields"]}, "state for v1-v4"),
+        ({"state": root["fields"]}, "unknown field `state`"),
         ({"post": "/reservations/{id}"}, "partitioned POST requires"),
-        ({"seeds": model["seeds"] * 2}, "duplicate or unsafe seed"),
-        ({"seeds": [["other", model["seeds"][0][1]]]}, "invalid entity key"),
+        ({"seeds": state["seeds"] * 2}, "duplicate or unsafe seed"),
+        ({"seeds": [["other", state["seeds"][0][1]]]}, "invalid entity key"),
         ({"entity": "absent"}, "unknown root entity"),
         (entities(inventory, order, root, root), "duplicate entity"),
         (entities(inventory, order, root | {"partition": "id"}), "identity and partition"),
@@ -285,7 +346,7 @@ def check_entities(directory):
         (links(first, first), "duplicate reference"),
         ({"body": {"set": ["partition", {"lit": "east"}, {"ret": "marked"}]}}, "cannot write key"),
     ]:
-        write_model(bad, model | patch)
+        write_decision(bad, model, patch)
         run(RUNTIME, "run", bad, error=diagnostic)
     # Verify the Lean gate independently of the Rust decoder.
     temp = directory / "Fulfillment.lean"
@@ -333,7 +394,9 @@ def check_schedule(directory):
             assert p.returncode and error in p.stderr, (error, p.stderr)
         else:
             assert not p.returncode, p.stderr
-            return json.loads(p.stdout)
+            status = json.loads(p.stdout)
+            captures.append(("schedule", status))
+            return status
 
     outcomes = set()
     for index, (events, phases) in enumerate(fixtures):
@@ -356,6 +419,8 @@ def check_schedule(directory):
         assert resume(instance, "begin", start, pin=None) == state
         assert resume(instance, events[-1], inputs[events[-1]]) == state
     assert outcomes == {"Confirmed", "Refused", "Expired", "cancelled", "reconcile"}
+    journals = [directory / f"trace{i}.journal" for i in range(len(fixtures))]
+    run("lake", "env", "lean", "--run", "Tests/JournalCodecs.lean", *journals)
 
     resume("probe", "begin", {"start": {"order": "42", "dueAt": "bad"}}, error="expected Integer")
     resume("probe", "begin", start)
@@ -395,21 +460,32 @@ def check_application(directory):
     assert json.loads(artifact.read_bytes())["sha256"] == revision
     fixtures = [json.loads(line) for line in run("lake", "env", "lean", "--run",
                                                 entry, "fixtures").stdout.splitlines()]
-    assert [f["outcome"] for f in fixtures] == ["Submitted", "Released"]
-    assert all(f["inventory"]["available"] == 3 for f in fixtures)
+    assert [f["quantity"] for f in fixtures] == [0, 2**31, 2**31 - 1, 2, 1]
+    assert [f.get("outcome") for f in fixtures] == [None, None, "Unavailable", "Submitted", "Released"]
+    assert [f["inventory"]["available"] for f in fixtures] == [5, 5, 5, 3, 3]
+    assert "refinements" not in model["workflows"][0][1]
+    contract = model["workflows"][1][1]["refinements"]
+    assert contract["command"] == [["quantity", "store/units"]]
 
     keys = {"order": "1", "sku": "sku1"}
+    request = keys | {"quantity": 2}
     lines = [{"method": "create", "revision": "stale"}, {"method": "create"},
              {"method": "inventory/release", "id": "sku1"}, {"method": "order", "id": "1"}]
-    for _ in fixtures:
-        lines.extend([{"method": "fulfill", "body": keys}, {"method": "stock", "id": "sku1"}])
+    for fixture in fixtures:
+        lines.extend([{"method": "fulfill", "body": keys | {"quantity": fixture["quantity"]}}, {"method": "stock", "id": "sku1"}])
     lines.append({"method": "ready", "body": keys})
     lines.append({"method": "create", "body": None})
     requests = "bad json\n" + "".join(json.dumps(msg) + "\n" for msg in lines)
     result = subprocess.run([RUNTIME, "stdio", artifact], input=requests, capture_output=True,
                             text=True, timeout=10, check=True, env=dict(os.environ, PATH=""))
     replies = [json.loads(line) for line in result.stdout.splitlines()]
-    assert [r["status"] for r in replies] == [400, 412, 201, 404, 200, 200, 200, 200, 200, 200, 400]
+    assert [r["status"] for r in replies] == [400, 412, 201, 404, 200, 422, 200, 422, 200,
+                                              200, 200, 200, 200, 200, 200, 200, 400]
+    captures.extend(("line", reply) for reply in replies)
+    for i, expected in [(0, "malformedRequest"), (1, "revisionMismatch"),
+                        (3, "unknownMethod"), (-1, "unexpectedBody")]:
+        assert replies[i]["body"]["code"] == expected
+        captures.append(("problem", replies[i]))
     assert replies[-2]["body"] == {"outcome": "Present"}
     assert all(r["revision"] == revision for r in replies)
     assert replies[2]["body"] == {"id": "1"} and replies[4]["body"]["status"] == "Draft"
@@ -425,10 +501,29 @@ def check_application(directory):
             conn.close()
 
     with serve(directory, RUNTIME, "run", artifact) as (_, _, port):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest("POST", "/orders")
+            conn.putheader("x-cohesive-revision", revision)
+            conn.putheader("X-Cohesive-Revision", "stale")
+            conn.endheaders()
+            response = conn.getresponse()
+            assert response.status == 400 and response.getheader("x-cohesive-revision") == revision
+            assert json.loads(response.read())["code"] == "duplicateRevision"
+        finally:
+            conn.close()
         assert call("/orders", "POST") == (201, replies[2]["body"], revision)
         assert call("/orders/1") == (200, replies[4]["body"], revision)
-        assert call("/orders/1", "POST")[0] == 405
-        assert call("/inventory/sku1/release", "POST")[0] == 404
+        for (status, problem, pin), expected in [
+            (call("/orders/1", "POST"), "methodNotAllowed"),
+            (call("/orders/missing"), "unknownEntity"),
+            (call("/inventory/sku1/release", "POST"), "unknownRoute"),
+            (call("/fulfill", "POST", request, "stale"), "revisionMismatch"),
+            (call("/ready", "POST", {"order": "1"}), "invalidInput"),
+            (call("/orders", "POST", "a" * (2 * 1024 * 1024)), "bodyTooLarge"),
+        ]:
+            assert pin == revision and problem["code"] == expected, (status, problem)
+            captures.append(("problem", {"status": status, "revision": pin, "body": problem}))
         assert call("/inventory/sku1/reserve", "POST", {"quantity": 0})[0] == 422
         assert call("/inventory/sku1/reserve", "POST", {"quantity": 6})[:2] == (
             409, {"applied": False, "outcome": "Insufficient"})
@@ -437,23 +532,28 @@ def check_application(directory):
         assert call("/check", "POST", {"sku": "missing"})[1] == {"outcome": "Unknown"}
         assert call("/ready", "POST", keys) == (200, replies[-2]["body"], revision)
         assert call("/ready", "POST", keys | {"sku": "missing"})[1] == {"outcome": "Unknown"}
-        assert call("/ready", "POST", {"order": "1"})[0] == 400
-        assert call("/fulfill", "POST", keys, "stale")[0] == 412
-        for bad in [{"sku": "sku1"}, keys | {"order": ""}, keys | {"tenant": "other"}]:
+        for bad in [keys, request | {"order": ""}, request | {"tenant": "other"}]:
             assert call("/fulfill", "POST", bad)[0] == 400
-        assert call("/fulfill", "POST", keys | {"order": "missing"})[1]["outcome"] == "UnknownOrder"
+        assert call("/fulfill", "POST", request | {"order": "missing"})[1]["outcome"] == "UnknownOrder"
         assert call("/inventory/sku1")[1]["available"] == 5
         for i, expected in enumerate(fixtures):
-            actual = call("/fulfill", "POST", keys)
-            assert actual == (200, replies[5 + i*2]["body"], revision)
-            assert actual[1]["outcome"] == expected["outcome"]
+            actual = call("/fulfill", "POST", keys | {"quantity": expected["quantity"]})
+            reply = replies[5 + i*2]
+            assert actual == (reply["status"], reply["body"], revision)
+            if "error" in expected:
+                code, message = expected["error"].split(": ", 1)
+                assert actual[:2] == (422, {"errors": [{"code": code, "message": message,
+                                                         "path": "/quantity"}], "truncated": False})
+                assert call("/orders/1")[1]["status"] == "Draft"
+            else:
+                assert actual[:2] == (200, {"outcome": expected["outcome"]})
             stock = call("/inventory/sku1")
             assert stock == (200, replies[6 + i*2]["body"], revision)
             assert stock[1] == expected["inventory"]
         assert call("/orders/1/submit", "POST")[:2] == (409, {"applied": False, "outcome": "OrderNotDraft"})
         assert call("/orders/1")[1]["status"] == "Submitted"
         assert call("/inventory/sku1/reserve", "POST", {"quantity": 3})[0] == 200
-        assert call("/fulfill", "POST", keys)[1]["outcome"] == "Unavailable"
+        assert call("/fulfill", "POST", request)[1]["outcome"] == "Unavailable"
         assert call("/inventory/sku1")[1]["available"] == 0
 
     # Mutate only compiler fixtures, with a new digest to reach link checks.
@@ -475,6 +575,29 @@ def check_application(directory):
     ]:
         write_model(invalid, model | {"endpoints": [{"http": [name, path, target, table]}]})
         run(RUNTIME, "run", invalid, error=message)
+    # Validate field bindings and identity even on a well-digested artifact.
+    def change_contract(delta):
+        altered = copy.deepcopy(model)
+        altered["workflows"][1][1]["refinements"].update(delta)
+        write_model(invalid, altered)
+
+    units, = contract["schemas"]
+    for delta, reason in [
+        ({"state": contract["command"]}, "cannot bind state"),
+        ({"command": [["order", units["id"]]]}, "incompatible bounds"),
+        ({"command": contract["command"] * 2}, "duplicate refinement binding"),
+        ({"schemas": [units | {"revision": 9}]}, "conflicting refinement"),
+        ({"schemas": []}, "unknown refinement"),
+    ]:
+        change_contract(delta)
+        run(RUNTIME, "run", invalid, error=reason)
+
+    # Native integers can exceed the exact browser range, even on a workflow
+    # whose nested commands use a narrower contract.
+    wide = units | {"id": "store/wide", "bounds": {"range": [1, 2**53]}}
+    change_contract({"schemas": [wide], "command": [["quantity", wide["id"]]]})
+    run(CLI, "types", invalid, error="store/wide: bounds exceed safe JavaScript integers")
+
     def broken_step(step):
         symbol, process = model["workflows"][0]
         node = {"perform": [step, {"return": "Present"}, {"return": "Unknown"}]}
@@ -486,7 +609,10 @@ def check_application(directory):
     for edit, message in [
         ({"entry": {"request": {}}}, "unsupported or invalid process node"),
         ({"recovery": "continueAttempt"}, "requires a scheduler"),
-        ({"finalizer": {}}, "requires a scheduler"),
+        ({"finalizer": {}}, "unsupported or invalid process node"),
+        ({"finalizer": {"cancellationFinalizer": {"child": {
+            "process": symbol, "contract": symbol, "returned": "ok", "failed": "failed",
+            "cancellation": "propagate"}}}}, "requires a scheduler"),
         ({"entry": {"fork": fork | {"branches": fork["branches"][:1] * 2}}}, "distinct ordered"),
         ({"entry": {"fork": fork | {"limits": fork["limits"] | {"maximumParallelism": 0}}}}, "fork limits"),
         *[({"entry": {"fork": fork | {"join": join | {"policy": join["policy"] | delta}}}}, error)
@@ -498,7 +624,7 @@ def check_application(directory):
 
     for edit, message in [
         ({"entities": [entities[0] | {"transitions": [submit | {"responses": statuses}]}, entities[1]]},
-         "operation override"),
+         "unknown field `responses`"),
         ({"endpoints": [{"http": ["read", "/orders/{id}", endpoints[1]["http"][2], statuses]}]},
          "only commands accept"),
         ({"entities": entities * 2}, "duplicate entity"),
@@ -533,12 +659,43 @@ def check_application(directory):
         assert call("/orders", "POST")[0] == 201
         assert call("/orders/2/submit", "POST") == (200, applied, revision)
         assert call("/send/2", "POST") == (422, rejected, revision)
-    requests = '{"method":"create"}\n' + '{"method":"send","id":"1"}\n' * 2
+    # Neither a malformed pin nor an ambiguous payload may allocate or mutate.
+    malformed = [
+        r'{"method":"create","revision":null}', r'{"method":"create","id":null}',
+        r'{"method":"create","extra":true}', r'{"method":"create","body":null}',
+        r'{"method":"create","meth\u006fd":"create"}', r'["create"]',
+    ]
+    requests = "\n".join(malformed) + '\n{"method":"create"}\n'
+    requests += r'{"method":"send","id":"1","body":{"x":0,"\u0078":1}}' + "\n"
+    requests += '{"method":"send","id":"1"}\n' * 2
     result = subprocess.run([RUNTIME, "stdio", alternate], input=requests, capture_output=True,
                             text=True, timeout=10, check=True)
     direct = [json.loads(line) for line in result.stdout.splitlines()]
-    assert [r["status"] for r in direct] == [201, 200, 200]
-    assert [r["body"] for r in direct[1:]] == [applied, rejected]
+    assert [r["status"] for r in direct] == [400] * len(malformed) + [201, 400, 200, 200]
+    assert direct[-4]["body"] == {"id": "1"}
+    assert [r["body"] for r in direct[-2:]] == [applied, rejected]
+    assert all(r["revision"] == revision for r in direct)
+    captures.extend(("problem" if reply["status"] == 400 else "line", reply) for reply in direct)
+
+    # Workflow-only refinements without nested command checks. Validate both
+    # fields in declaration order before even looking up the empty key.
+    temp.write_text(source.replace("def StoreKeys := shape { order : text, sku : text }", """
+abbrev Name : Refinement where
+  id := "store/name"
+  revision := 1
+  code := "name.size"
+  message := "Expected one to four code units."
+  bounds := .length 1 4
+
+open scoped Cohesive.Schema in
+def StoreKeys := schema { order : Name, sku : Name }"""))
+    run(CLI, "build", "--browser", temp, alternate)
+    revision = json.loads(alternate.read_bytes())["sha256"]
+    with serve(directory, RUNTIME, "run", alternate) as (_, _, port):
+        status, body, _ = call("/ready", "POST", {"sku": "ab😀c", "order": ""})
+        assert status == 422 and [(e["path"], e["code"]) for e in body["errors"]] == [
+            ("/order", "name.size"), ("/sku", "name.size")]
+        assert call("/ready", "POST", keys)[1] == {"outcome": "Unknown"}
 
     # A real scheduled process links in Lean. The local runtime refuses to
     # publish it even if no endpoint currently exposes that workflow.
@@ -579,7 +736,7 @@ def store : Application""").replace("[check, fulfill, ready]", "[check, fulfill,
 
     # Change each definition once. Every use must be pinned by lowering,
     # including nested steps and both protocol projections.
-    updated = source.replace('workflow "store/fulfill" 1', 'workflow "store/fulfill" 9')
+    updated = source.replace('workflow "store/fulfill" 2', 'workflow "store/fulfill" 9')
     updated = updated.replace('transition "inventory/reserve" 1',
                               'transition "inventory/reserve" 9')
     updated = updated.replace('query Order "orders/summary" 1', 'query Order "orders/summary" 9')
@@ -603,12 +760,12 @@ def store : Application""").replace("[check, fulfill, ready]", "[check, fulfill,
     run(CLI, "verify", temp, error="stale target")
     temp.write_text(source.replace('"/check"', '"/orders/one/submit"'))
     run(CLI, "verify", temp, error="ambiguous route")
-    temp.write_text(source.replace('call reserve(request.sku) { quantity := 2 }', 'call reserve(request.sku) { quantity := 0 }'))
+    temp.write_text(source.replace('call reserve(request.sku) { quantity := request.quantity }', 'call reserve(request.sku) { quantity := 0 }'))
     run(CLI, "verify", temp, error="invalid workflow command")
     temp.write_text(source)
     with serve(directory, CLI, "dev", temp) as (proc, log, port):
         revision = post(port, "", b"", "/orders")[2]
-        assert call("/fulfill", "POST", keys)[1]["outcome"] == "Submitted"
+        assert call("/fulfill", "POST", request)[1]["outcome"] == "Submitted"
         start = len(log.read_text())
         temp.write_text(source.replace('"/inventory/{id}"', '"/stock/{id}"'))
         wait_for(proc, log, "published", start)
@@ -632,25 +789,36 @@ def check_order_service(directory):
     run(CLI, "build", "--browser", entry, artifact)
     doc = json.loads(artifact.read_bytes())
     model, revision = doc["model"], doc["sha256"]
-    collection = model["collection"]
-    initial = collection["initial"]
-    for edit, message in [
-        ({"targetRevision": 99}, "unresolved root"),
-        ({"initial": initial | {"partition": "other"}}, "initializer key"),
-        ({"initial": initial | {"id": "chosen"}}, "initializer key"),
-        ({"initial": initial | {"status": "unknown"}}, "unknown orders/status"),
-        ({"path": "/orders/one/submit"}, "overlapping POST"),
-        ({"path": "/orders/.."}, "literal create path"),
+    module, = model["entities"]
+    (_, initial), = module["creates"]
+    for field, value, message in [
+        ("revision", 99, "unresolved target"),
+        ("initial", initial | {"partition": "other"}, "initializer key"),
+        ("initial", initial | {"id": "chosen"}, "initializer key"),
+        ("initial", initial | {"status": "unknown"}, "unknown orders/status"),
+        ("path", "/orders/one/submit", "ambiguous route"),
+        ("path", "/orders/..", "invalid literal POST path"),
+        ("projection", None, "requires a point read"),
     ]:
-        write_model(artifact, model | {"collection": collection | edit})
+        candidate = copy.deepcopy(model)
+        create = candidate["endpoints"][1]["http"]
+        if field == "initial":
+            candidate["entities"][0]["creates"][0][1] = value
+        elif field == "revision":
+            create[2]["revision"] = value
+        elif field == "path":
+            create[1] = value
+        else:
+            decision = decision_parts(candidate)[2]
+            decision[4] = decision[2]
+        write_model(artifact, candidate)
         run(RUNTIME, "run", artifact, error=message)
     for edit, message in [
-        ({"pointRead": None}, "requires a point read"),
         ({"command": [["request", "text"]]}, "command must be empty"),
         ({"invariant": {"lit": False}}, "unsafe collection initializer"),
         ({"responses": [["submitted", 409], ["notDraft", 200]]}, "2xx success"),
     ]:
-        write_model(artifact, model | edit)
+        write_decision(artifact, model, edit)
         run(RUNTIME, "run", artifact, error=message)
 
     def call(method, path, body=None, pin=None):
@@ -666,7 +834,7 @@ def check_order_service(directory):
 
     # The adapter must skip a colliding seed without replacing it.
     seed = initial | {"id": "1", "status": "Submitted"}
-    write_model(artifact, model | {"seeds": [["1", seed]]})
+    write_decision(artifact, model, {"seeds": [["1", seed]]})
     revision = json.loads(artifact.read_bytes())["sha256"]
     with serve(directory, RUNTIME, "run", artifact) as (_, _, port):
         assert call("POST", "/orders", pin="stale")[0] == 412
@@ -697,8 +865,8 @@ def check_order_service(directory):
     # Reload a new route without losing dynamic rows or resetting ID allocation.
     temp = directory / "OrderService.lean"
     source = inline_shared(entry)
-    temp.write_text(source.replace('path := "/orders"', 'path := "/orders/x/submit"'))
-    run(CLI, "verify", temp, error="overlapping POST")
+    temp.write_text(source.replace('"/orders"', '"/orders/x/submit"'))
+    run(CLI, "verify", temp, error="ambiguous route")
     temp.write_text(source)
     with serve(directory, CLI, "dev", temp) as (proc, log, port):
         def create(path):
@@ -707,7 +875,7 @@ def check_order_service(directory):
             return result["id"], rev
         key, previous = create("/orders")
         start = len(log.read_text())
-        temp.write_text(source.replace('path := "/orders"', 'path := "/new"'))
+        temp.write_text(source.replace('"/orders"', '"/new"'))
         wait_for(proc, log, "published", start)
         new, revision = create("/new")
         assert new != key and revision != previous
@@ -723,7 +891,8 @@ def check_inventory(directory):
     run(CLI, "build", entry, path)
     original = path.read_bytes()
     model = json.loads(original)["model"]
-    assert model["version"] == 7
+    _, op, route = decision_parts(model)
+    assert op["version"] == 7
     cases = [json.loads(line) for line in run("lake", "env", "lean", "--run",
              entry, "fixtures").stdout.splitlines()]
     assert len(cases) == 28
@@ -748,7 +917,7 @@ def check_inventory(directory):
             conn.close()
 
     def adjust(partition, cmd):
-        return post(port, "sku1", cmd, model["post"].replace("{partition}", partition))
+        return post(port, "sku1", cmd, route[1].replace("{partition}", partition))
 
     with serve(directory, RUNTIME, "run", path) as (_, _, port):
         assert get() == (200, present)
@@ -795,11 +964,10 @@ def check_inventory(directory):
         assert sum(r[0] == 409 for r in results) == 6
         assert get() == (200, {"sku": "sku1", "available": 1})
 
-    read = model["pointRead"]
-    query = read["query"]
+    query, = model["entities"][0]["queries"]
     bad = directory / "read.cohesive"
     for patch, error in [
-        ({"partition": ""}, "invalid GET partition"),
+        ({"partition": ""}, "application requires a partition"),
         ({"path": "/stock"}, "GET requires /{id}"),
         ({"query": query | {"id": ""}}, "requires an identity"),
         ({"query": query | {"revision": 0}}, "requires an identity"),
@@ -811,7 +979,14 @@ def check_inventory(directory):
         ({"query": query | {"columns": [["sku", "missing"]]}}, "unknown field"),
         ({"query": query | {"columns": [["a", "sku"], ["a", "available"]]}}, "duplicate field"),
     ]:
-        write_model(bad, model | {"pointRead": read | patch})
+        candidate = copy.deepcopy(model)
+        if "query" in patch:
+            candidate["entities"][0]["queries"][0] = patch["query"]
+        elif "path" in patch:
+            candidate["endpoints"][0]["http"][1] = patch["path"]
+        else:
+            candidate.update(patch)
+        write_model(bad, candidate)
         run(RUNTIME, "run", bad, error=error)
 
     # Rebind the same root, rename a projected field and change the route in Lean only.
@@ -831,7 +1006,9 @@ def check_inventory(directory):
 
     # Both templates match this URL. GET uses the fixed partition and POST uses its key.
     shared = "/partitions/west/inventory/{id}/adjust"
-    write_model(bad, model | {"pointRead": read | {"path": shared}})
+    candidate = copy.deepcopy(model)
+    candidate["endpoints"][0]["http"][1] = shared
+    write_model(bad, candidate)
     with serve(directory, RUNTIME, "run", bad) as (_, _, port):
         revision = json.loads(bad.read_bytes())["sha256"]
         assert get(shared.format(id="sku1")) == (200, present)
@@ -862,17 +1039,17 @@ def check_inventory(directory):
         ({"body": {"set": ["available", {"sub": [{"lit": 1}, {"lit": True}]}, {"ret": "reserved"}]}},
          "expected Integer"),
     ]:
-        write_model(bad, model | patch)
+        write_decision(bad, model, patch)
         run(RUNTIME, "run", bad, error=error)
-    for op, limit, name in [("add", 2**63 - 1, "addition"), ("sub", -2**63, "subtraction")]:
+    for operator, limit, name in [("add", 2**63 - 1, "addition"), ("sub", -2**63, "subtraction")]:
         # First candidate write must not leak if the next one fails.
         fail = {"set": ["available", {"lit": 0}, {"set": ["available",
-                {op: [{"lit": limit}, {"command": "quantity"}]}, {"ret": "reserved"}]}]}
-        body = {"branch": [{"eq": [{"command": "quantity"}, {"lit": 1}]}, fail, model["body"]]}
-        write_model(bad, model | {"body": body})
+                {operator: [{"lit": limit}, {"command": "quantity"}]}, {"ret": "reserved"}]}]}
+        body = {"branch": [{"eq": [{"command": "quantity"}, {"lit": 1}]}, fail, op["body"]]}
+        write_decision(bad, model, {"body": body})
         with serve(directory, RUNTIME, "run", bad) as (_, _, port):
             code, result, _ = adjust("west", {"change": "Reserve", "quantity": 1})
-            assert code == 500 and name + " overflow" in result["error"]
+            assert code == 500 and result["code"] == "executionFailed" and name + " overflow" in result["error"]
             code, result, _ = adjust("west", {"change": "Reserve", "quantity": 2})
             assert code == 200 and result["after"]["available"] == 3
     print("Projected inventory reads, 28 decisions, compensation, concurrency and overflow checks passed")
@@ -883,14 +1060,15 @@ def check_validation(directory):
     run(CLI, "build", STOCK, artifact)
     doc = json.loads(artifact.read_bytes())
     model = doc["model"]
-    assert model["version"] == 4
-    specs = model["refinements"]
+    state, op, route = decision_parts(model)
+    assert op["version"] == 4
+    specs = op["refinements"]
     quantity, note = specs["schemas"]
     assert quantity["bounds"] == {"range": [1, 10000]} and note["bounds"] == {"length": [0, 8]}
     assert specs["state"] == specs["command"] == [
         ["low", quantity["id"]], ["high", quantity["id"]], ["note", note["id"]]]
-    assert [r["code"] for r in model["validation"]["rules"]] == ["limits.order", "notify.count"]
-    contract = model["validation"]
+    assert [r["code"] for r in op["validation"]["rules"]] == ["limits.order", "notify.count"]
+    contract = op["validation"]
     rule = contract["rules"][0]
     bad = directory / "bad.cohesive"
     for patch, diagnostic in [
@@ -901,20 +1079,20 @@ def check_validation(directory):
         ({"state": [["note", quantity["id"]]]}, "incompatible bounds"),
         ({"state": [specs["state"][0]] * 2}, "duplicate refinement binding"),
     ]:
-        write_model(bad, model | {"refinements": specs | patch})
+        write_decision(bad, model, {"refinements": specs | patch})
         run(RUNTIME, "run", bad, error=diagnostic)
     huge = quantity | {"bounds": {"range": [1, 2 ** 53]}}
-    write_model(bad, model | {"refinements": specs | {"schemas": [huge, note]}})
+    write_decision(bad, model, {"refinements": specs | {"schemas": [huge, note]}})
     run(CLI, "types", bad, error="safe JavaScript integers")
-    write_model(bad, model | {"version": 3})
+    write_decision(bad, model, {"version": 3})
     run(RUNTIME, "run", bad, error="refinements require")
     for invalid in [{"low": 0}, {"note": "too long!"}]:
-        write_model(bad, model | {"seeds": [["x", model["seeds"][0][1] | invalid]]})
+        write_decision(bad, model, {"seeds": [["x", state["seeds"][0][1] | invalid]]})
         run(RUNTIME, "run", bad, error="violates refinement")
     # Even a producer claiming successful verification cannot bypass candidate checks.
-    write_model(bad, model | {"body": {"set": ["low", {"lit": 0}, {"ret": "ok"}]}})
+    write_decision(bad, model, {"body": {"set": ["low", {"lit": 0}, {"ret": "ok"}]}})
     with serve(directory, RUNTIME, "run", bad) as (_, _, port):
-        assert post(port, "ready", {"low": 1, "high": 2, "notify": [{"name": "Jo"}]}, model["post"])[0] == 500
+        assert post(port, "ready", {"low": 1, "high": 2, "notify": [{"name": "Jo"}]}, route[1])[0] == 500
     for patch, diagnostic in [
         ({"rules": [rule | {"field": "high", "code": "quantity.range"}]}, "duplicate input rule"),
         ({"rules": [rule | {"field": "absent"}]}, "unknown field"),
@@ -926,18 +1104,22 @@ def check_validation(directory):
         ({"defaults": contract["defaults"] * 2}, "duplicate default"),
         ({"defaults": [["note", "missing", False]]}, "invalid default"),
     ]:
-        write_model(bad, model | {"validation": contract | patch})
+        write_decision(bad, model, {"validation": contract | patch})
         run(RUNTIME, "run", bad, error=diagnostic)
-    write_model(bad, model | {"version": 2, "enums": []})
+    write_decision(bad, model, {"version": 2, "enums": []})
     run(RUNTIME, "run", bad, error="incompatible enum catalog")
-    write_model(bad, {k: v for k, v in model.items() if k != "validation"})
+    write_decision(bad, model, {"validation": None})
+    run(RUNTIME, "run", bad, error="invalid type: null")
+    without_validation = copy.deepcopy(model)
+    del decision_parts(without_validation)[1]["validation"]
+    write_model(bad, without_validation)
     run(RUNTIME, "run", bad, error="validation requires")
     entry = directory / "Stock.lean"
     source = STOCK.read_text()
     # Isolate the solver gate. The original theorem would reject the edit first.
     application = source.split("/-- Every admitted command")[0]
     entry.write_text(application.replace("cmd.low <= cmd.high", "cmd.low <= 0")
-                     + "def main : IO Unit := exportVerified stock\n")
+                     + "def main : IO Unit := stockApp.exportVerified\n")
     run(CLI, "verify", entry, error="unsatisfiable input predicates")
     for before, after, diagnostic in [
         ("stock/short-note", "stock/quantity", "conflicting definitions"),
@@ -953,13 +1135,13 @@ def check_validation(directory):
         start = len(log.read_text())
         entry.write_text(source.replace("revision := 1", "revision := 2"))
         wait_for(proc, log, "incompatible", start)
-        assert post(port, "ready", {}, model["post"])[2] == doc["sha256"]
+        assert post(port, "ready", {}, route[1])[2] == doc["sha256"]
     cases = [json.loads(line) for line in run("lake", "env", "lean", "--run",
              STOCK, "fixtures").stdout.splitlines()]
     assert len(cases) == 60
     with serve(directory, RUNTIME, "run", artifact) as (_, _, port):
         def submit(cmd, key="ready"):
-            code, body, revision = post(port, key, cmd, model["post"])
+            code, body, revision = post(port, key, cmd, route[1])
             assert revision == doc["sha256"]
             return code, body
 
@@ -980,14 +1162,19 @@ def check_validation(directory):
         assert submit(None)[1]["errors"][0]["path"] == ""
         assert submit(draft | {"low": None})[1]["errors"][0]["code"] == "null"
         code, result = submit(draft | {"notify": [{}] * 40})
+        captures.append(("issues", result))
         assert code == 422 and result["truncated"] and len(result["errors"]) == 32
         assert result["errors"][-1]["path"] == "/notify/31/name"
-        assert post(port, "ready", b"{", model["post"])[0] == 400
+        assert post(port, "ready", b"{", route[1])[0] == 400
     # Every commit locks the row in this variant. An invalid note must leave it open.
     entry.write_text(source.replace("set low := cmd.low;", "set locked := true; set low := cmd.low;"))
     run(CLI, "build", entry, artifact)
     doc = json.loads(artifact.read_bytes())
     with serve(directory, RUNTIME, "run", artifact) as (_, _, port):
+        ambiguous = br'{"low":1,"high":2,"notify":[{"name":"A","n\u0061me":"B"}]}'
+        assert submit(ambiguous)[0] == 400
+        code, issue = submit(draft | {"low": 1.5})
+        assert code == 422 and issue["errors"][0]["path"] == "/low"
         assert submit(draft | {"note": "too long!"})[0] == 422
         assert submit(draft)[0] == 200
         assert submit(draft)[0] == 409
@@ -1011,7 +1198,11 @@ def check_live(directory, entry, artifact):
 
         def edit(source, marker):
             start = len(log.read_text())
-            entry.write_text(source)
+            # Each assertion below describes one complete edit. Publish it
+            # atomically so an intermediate empty file is never a test case.
+            staged = entry.with_suffix(".saving")
+            staged.write_text(source)
+            staged.replace(entry)
             return wait_for(proc, log, marker, start)
 
         # A new rejection wins before the original stale guard.
@@ -1024,13 +1215,13 @@ def check_live(directory, entry, artifact):
         assert post(port, "ready", cmd)[1]["outcome"] == "already-active"
         print(f"edit_to_http={time.perf_counter()-started:.3f}s")
 
-        unsafe = SOURCE.replace(GUARD, "")
+        unsafe = SOURCE.replace(GUARD, "").replace('("blocked", 422), ', '')
         tightened = SOURCE.replace("invariant := safe", "invariant := .eq (.left .here) (.lit false)")
         tightened = tightened.replace(GUARD, 'require entity.Active else "blocked";')
         for source, marker in [
             (tightened, "retained entity"),
             (SOURCE.replace("cmd.ExpectedBlockers", "cmd.NoSuchField"), "unknown field"),
-            (SOURCE.replace('entity := "Driver"', 'entity := "Other"'), "incompatible"),
+            (SOURCE.replace('.external "Driver"', '.external "Other"'), "incompatible"),
             (unsafe, "invariant counterexample"),
         ]:
             message = edit(source, "retained previous revision")
@@ -1047,8 +1238,7 @@ def check_live(directory, entry, artifact):
         assert post(port, "blocked", blocked)[0] == 422
 
 
-with tempfile.TemporaryDirectory(dir=".") as tmp:
-    directory = Path(tmp)
+def main(directory):
     artifact = directory / "fleet.cohesive"
     entry = directory / "Fleet.lean"
     entry.write_text(SOURCE)
@@ -1073,5 +1263,14 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
     check_application(directory)
     if os.name == "posix":
         check_schedule(directory)
+    observed = directory / "runtime-replies.json"
+    observed.write_text(json.dumps(captures))
+    run("lake", "env", "lean", "--run", "Tests/RuntimeCodecs.lean", observed)
+    print(f"{len(captures)} runtime replies round-tripped through Lean")
     check_live(directory, entry, artifact)
     print("portable application checks passed")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(dir=".") as tmp:
+        main(Path(tmp))

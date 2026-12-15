@@ -26,10 +26,9 @@ def OrderSubmitted := shape {
 /-- Direct submit touches only the order. Reserving stock is a separate workflow.
 On success the collection returns the same projection as GET. A repeated submit
 reports the rejection case without changing the order. -/
-def orderService : SingleOperation Order.schema Shape.nil
-    (object OrderSubmitted) (enumeration SubmissionResult) where
-  entity := .declared Order
-  operation := "orders/submit"
+def orderService : Transition Order Shape.nil SubmissionResult OrderSubmitted where
+  id := "orders/submit"
+  revision := 1
   source := location%
   action := transition {
     require entity.status == .draft else .notDraft;
@@ -37,14 +36,31 @@ def orderService : SingleOperation Order.schema Shape.nil
     emit { id := entity.id };
     return .submitted
   }
-  invariant := .lit true
-  post := ⟨"/orders/{id}/submit", respond { submitted => 200, notDraft => 409 }⟩
-  get := some orderRead
-  collection := some { create := draftOrder, path := "/orders" }
-  repository := .atomicEntity
-  seeds := []
 
-example (id : String) : orderService.safe (Order.identity.write id draftOrder.initial) = true := rfl
+def orders : EntityModule where
+  schema := Order.schema
+  root := Order
+  invariant := .lit true
+  seeds := []
+  transitions := [orderService]
+  queries := [orderRead.query]
+  creates := [draftOrder]
+
+def orderServiceApp : Application where
+  id := "examples/order-service"
+  revision := 1
+  partition := orderRead.partition
+  repository := .atomicEntity
+  entities := [orders]
+  endpoints := [
+    .get "read" orderRead.path orderRead.query,
+    .post "create" "/orders" draftOrder,
+    .projected "orderService" "/orders/{id}/submit" orderService
+      (respond { submitted => 200, notDraft => 409 }) orderRead.query]
+
+private def orderServiceModel := orders.model orderService orderServiceApp.repository
+
+example (id : String) : orderServiceModel.safe (Order.identity.write id draftOrder.initial) = true := rfl
 
 /-- The fresh draft can be submitted once. Repeating the command rejects
 without requiring any inventory or reservation input. -/
@@ -62,8 +78,8 @@ def main (args : List String) : IO Unit := do
     let id := rest.headD "1"
     let some row := draftOrder.eval [] id | throw (IO.userError "expected fresh key")
     unless (draftOrder.eval [row] id).isNone do throw (IO.userError "duplicate key")
-    IO.println (fixture orderService row ()).compress
+    IO.println (orderServiceModel.fixture row ()).compress
     let .ok result := orderService.action.decide row () | throw (IO.userError "expected draft")
-    IO.println (fixture orderService result.after ()).compress
+    IO.println (orderServiceModel.fixture result.after ()).compress
   else
-    exportVerified orderService
+    orderServiceApp.exportVerified

@@ -17,13 +17,35 @@ this handle around without observing a runtime row during elaboration. -/
 structure Input (i : Shape) where
   private mk ::
 
-/-- Resolve a selector against the shape of its lexical receiver. Only
-the checked path survives in the workflow body. -/
-def Input.field (_ : Input i) (path : Path i k) : Path i k := path
+/-- An outer input remains readable inside the scope of one result row. -/
+class InScope (i scope : Shape) where
+  /-- Embed a checked request selector in the current lexical scope. -/
+  lift : Path i k → Path scope k
+
+instance : InScope i i := ⟨fun p => p⟩
+instance : InScope i (Focus i row) := ⟨Path.next⟩
+
+/-- Resolve a selector against the immutable request, even inside a row action. -/
+def Input.field (_ : Input i) (path : Path i k) [InScope i scope] : Path scope k :=
+  InScope.lift path
+
+/-- A symbolic occurrence, distinct from the workflow request even for equal shapes. -/
+structure Item (i row : Shape) where
+  private mk ::
+
+/-- A result field is selectable only in the matching row scope. -/
+def Item.field (_ : Item i row) (path : Path row k) : Path (Focus i row) k :=
+  .down .here path
+
+/-- A lexical reference to a complete observation, with its exact query type. -/
+structure Rows (i : Shape) (r : EnumSchema) (db : Catalog) (params row : Shape) where
+  private mk ::
+  private name : String
+  private query : CatalogQuery db params row
 
 /-- Supply the symbolic input once when materializing either workflow syntax.
 The expected workflow type determines both schemas. -/
-def bindInput (build : Input i → Workflow i r) : Workflow i r := build ⟨⟩
+def bindInput {i : Schema} (build : Input i.shape → Workflow i r) : Workflow i r := build ⟨⟩
 
 /-- A scoped two-outcome request for the whole workflow input. The receipt
 schema identifies the value available on the accepted edge. -/
@@ -79,10 +101,39 @@ private def finish (value : Case r) : Block i r :=
 
 /-- Materialize a complete program. Its final value is the successful result.
 The entry body stays inline, as in a handwritten workflow. -/
-def workflowOf (id : String) (revision : Nat) (source : String) (program : Script i r (Case r)) :
+def workflowOf {i : Schema} (id : String) (revision : Nat) (source : String)
+    (program : Script i.shape r (Case r)) :
     Workflow i r :=
   let ((_, body), blocks) := (program.lower finish "entry").run {}
   {id, revision, source, body, continuations := blocks.toList}
+
+/-- Bind one observation. Its stable label comes from the control-flow edge,
+independent of the spelling of the author's local variable. -/
+def fetch (q : CatalogQuery db params row) (args : Expr i .nil (object params)) :
+    Script i r (Rows i r db params row) :=
+  ⟨fun k label => do
+    let name := label ++ "_rows"
+    let (_, next) ← k ⟨name, q⟩ (label ++ "_next")
+    return (label, .fetch name q args next)⟩
+
+/-- Reject the workflow on a false predicate, otherwise continue. -/
+def requireTrue (test : Expr i .nil flag) (otherwise : Case r) : Script i r Unit :=
+  ⟨fun k label => do
+    let (_, yes) ← k () (label ++ "_next")
+    return (label, .choice test yes (.done otherwise))⟩
+
+/-- Require a particular returned case of a resumable child.
+An authored failure or another case takes the parent's rejection exit.
+The child owns its continuation labels. Cancellation finalizers still require
+an adapter with cancellation support. -/
+def requireChild (child : Workflow params out) (args : Expr i .nil (object params.shape))
+    (accepted : Case out) (rejected : Case r)
+    (_ : (child.recovery == .continueAttempt && child.finalizer.isNone) = true := by decide) : Script i r Unit :=
+  ⟨fun k label => do
+    let (_, next) ← k () (label ++ "_next")
+    let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
+    return (label, .invokeProcess (params := params) ⟨child.id, child.revision⟩ child.body
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) args accepted rejected next)⟩
 
 /-- Issue a request. Only acceptance supplies a receipt to the next statement. -/
 def issue (spec : Request) (refusal : Case r) : Script i r (Receipt spec.receipt) :=
@@ -154,4 +205,29 @@ def parallelAll (branches : List (String × Script i r Unit)) : Script i r Unit 
     return (label, .effect (.fork entries.reverse ⟨n, n, n, 1, []⟩ joinId))⟩
 
 end Script
+
+/-- Exit on an empty observation. This guard neither visits rows nor issues another read. -/
+def Rows.requireNonempty (rows : Rows i r db params row) (empty : Case r) : Script i r Unit :=
+  ⟨fun k label => do
+    let (_, next) ← k () (label ++ "_next")
+    return (label, .nonempty rows.name rows.query empty next)⟩
+
+/-- Iterate a captured result once per occurrence. The empty case does no work.
+A terminal outcome stops further admission after the current batch drains. -/
+def Rows.iterate (rows : Rows i r db params row) (policy : Iteration (Path row text))
+    (action : Item i row → Script (Focus i row) r Unit) : Script i r Unit :=
+  ⟨fun k label => do
+    let ((_, body), _) := ((action ⟨⟩).lower
+      (fun _ position => pure (position, .advance)) (label ++ "_item")).run {}
+    let (_, next) ← k () (label ++ "_next")
+    return (label, .forEach rows.name rows.query policy body next)⟩
+
+/-- Introduce a typed singleton for the remaining statements. Only the success
+branch has a row. Its terminal outcome completes the enclosing workflow. -/
+def Rows.requireOne (rows : Rows i r db params row) (empty multiple : Case r)
+    (rest : Item i row → Script (Focus i row) r (Case r)) : Script i r (Case r) :=
+  ⟨fun _ label => do
+    let ((_, next), _) := ((rest ⟨⟩).lower Script.finish (label ++ "_one")).run {}
+    return (label, .one rows.name rows.query empty multiple next)⟩
+
 end Cohesive.Portable.Workflow

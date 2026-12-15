@@ -1,84 +1,8 @@
 import Cohesive.Portable
-import Examples.Shared.Order
-import Examples.Shared.InventoryItem
+import Examples.Shared.Store
 
 open Cohesive Cohesive.Portable
 open scoped Cohesive.ExpressionSyntax Cohesive.TransitionSyntax Cohesive.WorkflowSyntax
-
-/-- Submit a draft order. The entity key is sufficient to address the order. -/
-def submit : Transition Order Shape.nil SubmissionResult :=
-  transition "orders/submit" 1 fun order _ => do
-    require order.status == .draft else .notDraft
-    set status := .submitted
-    return .submitted
-
-/-- The create operation supplies the initial status. The repository replaces
-the empty ID when it commits a new order in the local partition. -/
-def draft : IR.Create Order where
-  id := "orders/create"
-  revision := 1
-  initial := ("", "local", OrderStatus.member "draft", ())
-
-/-- Register the shared order summary once. The fulfillment workflow can
-check for an order through the same query served by both public adapters. -/
-def orders : EntityModule where
-  schema := Order.schema
-  root := Order
-  invariant := .lit true
-  transitions := [submit]
-  queries := [orderSummary]
-  creates := [draft]
-
-abbrev maxUnits := Int32.maxValue.toInt
-
-abbrev Units : Refinement where
-  id := "store/units"
-  revision := 1
-  code := "quantity.positive"
-  message := "Supply a positive stock quantity."
-  bounds := .range 1 maxUnits
-
-open scoped Cohesive.Schema in
-def Adjust := schema {
-  quantity : Units
-}
-
-def ReserveResult := enum "inventory/reservation" 1 {
-  reserved => "Reserved", insufficient => "Insufficient"
-}
-
-def ReleaseResult := enum "inventory/release-result" 1 {
-  released => "Released", overflow => "Overflow"
-}
-
-/-- Reserve validated units from the original inventory snapshot. -/
-def reserve : Transition InventoryItem Adjust ReserveResult :=
-  transition "inventory/reserve" 1 fun entity cmd => do
-    require cmd.quantity <= entity.available else .insufficient
-    set available := entity.available - cmd.quantity
-    return .reserved
-
-/-- Compensate a reservation within capacity. Only the workflow exposes this action. -/
-def release : Transition InventoryItem Adjust ReleaseResult :=
-  transition "inventory/release" 1 fun item adjustment => do
-    require item.available <= expr(.lit maxUnits) - adjustment.quantity else .overflow
-    set available := item.available + adjustment.quantity
-    return .released
-
-def stockSummary := query InventoryItem "inventory/summary" 1 {
-  select {
-    sku := entity.sku
-    available := entity.available
-  }
-}
-
-def stock : EntityModule where
-  schema := InventoryItem.schema
-  root := InventoryItem
-  invariant := transitionExpr% 0 <= entity.available && entity.available <= expr(.lit maxUnits)
-  seeds := [("sku1", "local", 5, ())]
-  transitions := [reserve, release]
-  queries := [stockSummary]
 
 def CheckRequest := shape { sku : text }
 def CheckResult := enum "store/check-result" 1 { present => "Present", unknown => "Unknown" }
@@ -88,7 +12,12 @@ def check : Workflow CheckRequest CheckResult :=
     require exists stockSummary(item.sku) else .unknown
     return .present
 
-def FulfillmentRequest := shape { order : text, sku : text }
+def StoreKeys := shape { order : text, sku : text }
+
+-- One validated quantity feeds both the reservation and its compensation.
+open scoped Cohesive.Schema in
+def FulfillmentRequest := schema { order : text, sku : text, quantity : Units }
+
 def FulfillmentResult := enum "store/fulfillment-result" 1 {
   submitted => "Submitted",
   released => "Released",
@@ -99,17 +28,17 @@ def FulfillmentResult := enum "store/fulfillment-result" 1 {
 
 /-- Independent commits. A failed submit requires an explicit release. -/
 def fulfill : Workflow FulfillmentRequest FulfillmentResult :=
-  workflow "store/fulfill" 1 fun request => do
+  workflow "store/fulfill" 2 fun request => do
     require exists orderSummary(request.order) else .unknownOrder
-    require call reserve(request.sku) { quantity := 2 } else .unavailable
+    require call reserve(request.sku) { quantity := request.quantity } else .unavailable
     require call submit(request.order) {} else do
-      require call release(request.sku) { quantity := 2 } else .releaseFailed
+      require call release(request.sku) { quantity := request.quantity } else .releaseFailed
       return .released
     return .submitted
 
 /-- Independent observations. This check neither reserves stock nor provides a
 transactional snapshot across roots. The subsequent commands still check guards. -/
-def ready : Workflow FulfillmentRequest CheckResult :=
+def ready : Workflow StoreKeys CheckResult :=
   workflow "store/ready" 1 fun keys => {
     parallel all limit 2 {
       order := { exists orderSummary(keys.order) }
@@ -120,7 +49,7 @@ def ready : Workflow FulfillmentRequest CheckResult :=
 
 def store : Application where
   id := "example/store"
-  revision := 1
+  revision := 2
   partition := "local"
   repository := .atomicEntity
   entities := [orders, stock]
@@ -165,10 +94,14 @@ def main (args : List String) : IO Unit := do
   let mut rows : Rows := Std.TreeMap.ofList [
     (Order.id, encode Order.schema.shape order),
     (InventoryItem.id, encode InventoryItem.schema.shape item)]
-  for _ in [:2] do
-    let (result, after) ← IO.ofExcept ((fulfill.run store.partition ("1", "sku1", ()) interpretStep).run rows)
-    rows := after
+  -- Run the same sequence through HTTP, JSON Lines and the generated client.
+  for q in [0, maxUnits + 1, maxUnits, 2, 1] do
+    let observation ← match (fulfill.run store.partition ("1", "sku1", q, ()) interpretStep).run rows with
+      | .error reason => pure ("error", Lean.Json.str reason)
+      | .ok (result, after) => do
+        rows := after
+        pure ("outcome", Lean.Json.str result.outcome.wire)
     let current ← IO.ofExcept (decode InventoryItem.schema.shape rows[InventoryItem.id]!)
     let read := stockSummary.eval [current] (InventoryItem.key current)
-    IO.println (Lean.Json.mkObj [("outcome", .str result.outcome.wire),
+    IO.println (Lean.Json.mkObj [("quantity", Lean.toJson q), observation,
       ("inventory", Lean.toJson (read.map (encode stockSummary.result)))]).compress

@@ -45,13 +45,15 @@ private def reordered := workflow "shipping/ship" 1 {
     return .confirmed
 }
 
--- Ignore the declaration location, which intentionally participates in
--- artifact identity. All labels and binding paths must agree exactly.
+-- Compare the linked payload directly, including labels and binding paths.
+-- The declaration location still participates in the artifact identity.
 private def equivalent : Bool :=
   let w := {durable with body := reordered.body, continuations := reordered.continuations}
   let app := {scheduled with workflows := [w]}
-  match scheduled.processModels, app.processModels with
-  | .ok a, .ok b => a == b
+  match scheduled.processDefinitions, app.processDefinitions with
+  | .ok #[a], .ok #[b] => a.definition == b.definition &&
+    a.definition.recovery == .continueAttempt && a.definition.finalizer == some cleanup &&
+    !a.definition.continuations.isEmpty && (a.definition.entry matches .effect (.request ..))
   | _, _ => false
 
 #guard equivalent
@@ -133,15 +135,17 @@ private def rejectedByLinker (w : Workflow.Packed) (reason : String) : Bool :=
 #guard rejectedByLinker isolated "unreachable continuation"
 #guard rejectedByLinker noOwner "join without fork"
 
--- Check the adapter instruction payloads and continuation cardinalities
--- independently of the shipping graph. No adapter runs during elaboration.
-private def instructions : List (IR.Process.Effect × Nat) :=
+/-- Additional effect payloads and continuation counts shared with the
+Rust codec tests. No adapter runs during elaboration. -/
+def instructions : List (IR.Process.Effect × Nat) :=
   let tracking : IR.Process.Binding := ⟨"tracking", shipment.receipt⟩
   let next : IR.Process.Continuation := { target := "next" }
   let key : IR.Process.ValuePath := { fields := ["order"] }
   [ (.invokeTransition ⟨submit.id, submit.revision⟩ key {} next (some tracking), 1),
     (.evaluateRelation ⟨orderSummary.id, orderSummary.revision⟩ key next
       (some { maxAttempts := 2, retryableFailureCodes := ["timeout"] }), 1),
+    (.timer { fields := ["dueAt"] } next, 1),
+    (.durableCut next, 1),
     (.sendSignal delivered key {} next, 1),
     (.reply delivered "delivery" {} next, 1),
     (.invokeProcess cleanup {} .compensation [

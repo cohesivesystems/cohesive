@@ -1,67 +1,14 @@
 //! Compile refinement and command rules once. Admission is independent of storage and transport.
+pub(crate) use super::runtime::Issues;
+use super::runtime::{ISSUE_LIMIT, InputCode, Issue, IssueCode};
 use super::{Bindings, Catalog, Check, Expr, Kind, Object, Plan, Row, Shape, Value, expect};
-use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Trigger {
-    Missing,
-    Null,
-}
+pub(super) use super::codec::{Bounds, Refinement, Refinements, Rule, Validation as Contract};
+use super::codec::{Substitution, Test, Trigger};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Test<F> {
-    Predicate(Expr<F>),
-    #[serde(skip)]
-    Range(i64, i64),
-    Length(u32, u32),
-    Count(u32, u32),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Rule<F> {
-    field: F,
-    pub(super) code: String,
-    message: String,
-    test: Test<F>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Contract {
-    defaults: Vec<(String, Trigger, Json)>,
-    rules: Vec<Rule<String>>,
-}
-
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Bounds {
-    Range(i64, i64),
-    Length(u32, u32),
-}
-
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Refinement {
-    pub(super) id: String,
-    pub(super) revision: u64,
-    code: String,
-    message: String,
-    pub(super) bounds: Bounds,
-}
-
-/// Bindings are ordered by field position. The sorted catalog is part of the revision.
-#[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Refinements {
-    pub(super) schemas: Vec<Refinement>,
-    pub(super) state: Vec<(String, String)>,
-    pub(super) command: Vec<(String, String)>,
-}
-
+// The generated representation preserves declaration order. Check catalog
+// identity and binding order before selecting field slots for execution.
 impl Refinements {
     pub(super) fn validate(&self) -> Check<()> {
         let mut previous = "";
@@ -88,13 +35,12 @@ impl Refinements {
         }
         Ok(())
     }
-    fn find(&self, id: &str) -> Option<&Refinement> {
+    pub(super) fn find(&self, id: &str) -> Option<&Refinement> {
         self.schemas
             .binary_search_by(|r| r.id.as_str().cmp(id))
             .ok()
             .map(|i| &self.schemas[i])
     }
-    #[cfg(feature = "host")]
     pub(super) fn same_state(&self, other: &Self) -> bool {
         self.state == other.state
             && self
@@ -153,9 +99,9 @@ impl Contract {
         refinements: &Refinements,
     ) -> Check<Prepared> {
         let mut defaults = vec![Defaults::default(); command.0.len()];
-        for (field, trigger, raw) in self.defaults {
+        for Substitution(field, trigger, raw) in self.defaults {
             let (i, k) = command.resolve(&field)?;
-            let value = scalar(raw, &k, enums)
+            let value = check_scalar(raw, &k, enums)
                 .map_err(|(_, msg)| format!("{field}: invalid default, {msg}"))?;
             let slot = match trigger {
                 Trigger::Missing => &mut defaults[i].missing,
@@ -208,19 +154,6 @@ impl Contract {
     }
 }
 
-#[derive(Serialize)]
-struct Issue {
-    path: String,
-    code: String,
-    message: String,
-}
-
-#[derive(Serialize, Default)]
-pub(crate) struct Issues {
-    errors: Vec<Issue>,
-    truncated: bool,
-}
-
 fn pointer(name: &str) -> String {
     format!("/{}", name.replace('~', "~0").replace('/', "~1"))
 }
@@ -229,36 +162,63 @@ impl Issues {
     pub(crate) fn first(self) -> String {
         self.errors.into_iter().next().unwrap().message
     }
-    fn push(&mut self, path: String, code: &str, message: String) {
-        if self.errors.len() == 32 {
+    fn push(&mut self, path: String, code: InputCode, message: String) {
+        self.record(path, IssueCode::Structural(code), message);
+    }
+
+    fn rule(&mut self, path: String, rule: &Rule<usize>) {
+        self.record(
+            path,
+            IssueCode::Rule(rule.code.clone()),
+            rule.message.clone(),
+        );
+    }
+
+    fn record(&mut self, path: String, code: IssueCode, message: String) {
+        if self.errors.len() == ISSUE_LIMIT {
             self.truncated = true;
             return;
         }
         self.errors.push(Issue {
             path,
-            code: code.into(),
+            code,
             message,
         });
     }
 }
 
 // One decoder for defaults, snapshots, command fields and collection members.
-fn scalar(raw: Json, k: &Kind, enums: &Catalog) -> Result<Value, (&'static str, String)> {
+pub(super) fn scalar(raw: Json, k: &Kind, enums: &Catalog) -> Result<Value, (InputCode, String)> {
     if raw.is_null() {
-        return Err(("null", "Null is not allowed.".into()));
+        return Err((InputCode::Null, "Null is not allowed.".into()));
     }
+    let value = match raw {
+        Json::String(token) => Value::Text(token),
+        _ => serde_json::from_value(raw).map_err(|_| {
+            let message = match k {
+                Kind::Enum(id) => format!("expected {id} string"),
+                _ => format!("expected {k:?} (integers must fit i64)"),
+            };
+            (InputCode::Type, message)
+        })?,
+    };
+    check_scalar(value, k, enums)
+}
+
+// Defaults are already decoded by the generated codec. Apply the same
+// kind and token checks to them as to scalars supplied by the caller.
+fn check_scalar(value: Value, k: &Kind, enums: &Catalog) -> Result<Value, (InputCode, String)> {
     if let Kind::Enum(id) = k {
-        let Json::String(token) = raw else {
-            return Err(("type", format!("expected {id} string")));
+        let Value::Text(token) = &value else {
+            return Err((InputCode::Type, format!("expected {id} string")));
         };
-        if !enums[id].cases.iter().any(|(_, wire)| wire == &token) {
-            return Err(("enum", format!("unknown {id} value")));
+        if !enums[id].cases.iter().any(|(_, wire)| wire == token) {
+            return Err((InputCode::Enum, format!("unknown {id} value")));
         }
-        return Ok(Value::Text(token));
+    } else {
+        let actual = value.kind().map_err(|e| (InputCode::Type, e))?;
+        expect(actual, k.clone()).map_err(|e| (InputCode::Type, e))?;
     }
-    let value: Value = serde_json::from_value(raw)
-        .map_err(|_| ("type", format!("expected {k:?} (integers must fit i64)")))?;
-    expect(value.kind().unwrap(), k.clone()).map_err(|e| ("type", e))?;
     Ok(value)
 }
 
@@ -281,11 +241,7 @@ impl Shape {
                     break;
                 }
                 if rule.failed(&row, partial) {
-                    issues.push(
-                        pointer(&self.0[rule.field].0),
-                        &rule.code,
-                        rule.message.clone(),
-                    );
+                    issues.rule(pointer(&self.0[rule.field].0), rule);
                 }
             }
         }
@@ -321,7 +277,11 @@ impl Shape {
                     if let Some(v) = defaults.and_then(|d| d.missing.as_ref()) {
                         return v.clone();
                     }
-                    issues.push(path(), "required", format!("missing field '{name}'"));
+                    issues.push(
+                        path(),
+                        InputCode::Required,
+                        format!("missing field '{name}'"),
+                    );
                     return Value::Invalid;
                 };
                 if raw.is_null()
@@ -332,9 +292,9 @@ impl Shape {
                 if let Kind::Collection(item) = k {
                     let Json::Array(items) = raw else {
                         if raw.is_null() {
-                            issues.push(path(), "null", "Null is not allowed.".into());
+                            issues.push(path(), InputCode::Null, "Null is not allowed.".into());
                         } else {
-                            issues.push(path(), "type", "Expected an array.".into());
+                            issues.push(path(), InputCode::Type, "Expected an array.".into());
                         }
                         return Value::Invalid;
                     };
@@ -346,7 +306,7 @@ impl Shape {
                         let Json::Object(obj) = raw else {
                             issues.push(
                                 format!("{}/{index}", path()),
-                                "type",
+                                InputCode::Type,
                                 "Expected an object.".into(),
                             );
                             records.push(Row::new());
@@ -396,20 +356,26 @@ impl Rule<usize> {
     }
 }
 
+impl Prepared {
+    // A projected row (child or nested command) is already decoded.
+    #[cfg(feature = "host")]
+    pub(super) fn check_row(&self, row: &Row) -> Check<()> {
+        if let Some(rule) = self.rules.iter().find(|r| r.failed(row, false)) {
+            return Err(format!("{}: {}", rule.code, rule.message));
+        }
+        Ok(())
+    }
+}
+
 impl Plan {
     /// A workflow supplies a complete typed row, so defaults and JSON decoding
     /// have already been resolved. Apply the same rules as a direct invocation.
     #[cfg(feature = "host")]
     pub(super) fn check_workflow_command(&self, row: &Row) -> Check<()> {
-        if let Some(rule) = self
-            .validation
-            .as_ref()
-            .and_then(|v| v.rules.iter().find(|r| r.failed(row, false)))
-        {
-            return Err(format!(
-                "{}: invalid workflow command ({})",
-                self.operation, rule.code
-            ));
+        if let Some(input) = &self.validation {
+            input.check_row(row).map_err(|reason| {
+                format!("{}: invalid workflow command ({reason})", self.operation)
+            })?;
         }
         Ok(())
     }
@@ -419,7 +385,11 @@ impl Plan {
     pub(crate) fn command_row(&self, raw: Json) -> Result<Row, Issues> {
         let Json::Object(obj) = raw else {
             let mut errors = Issues::default();
-            errors.push(String::new(), "type", "Expected a command object.".into());
+            errors.push(
+                String::new(),
+                InputCode::Type,
+                "Expected a command object.".into(),
+            );
             return Err(errors);
         };
         self.command
@@ -427,15 +397,18 @@ impl Plan {
     }
 }
 
-#[cfg(any(test, not(feature = "host")))]
 impl Shape {
-    /// Materialize JSON only when a caller requests the normalized command.
+    /// Materialize commands or inferred nested query rows at the JSON boundary.
     pub(crate) fn normalized(&self, row: Row) -> Object {
         self.0
             .iter()
             .zip(row)
             .map(|((name, k), value)| {
                 let json = match (k, value) {
+                    (Kind::Object(item) | Kind::Optional(item), Value::Object(fields)) => {
+                        Json::Object(item.normalized(fields))
+                    }
+                    (Kind::Optional(_), Value::Absent) => Json::Null,
                     (Kind::Collection(item), Value::Records(rows)) => Json::Array(
                         rows.into_iter()
                             .map(|r| Json::Object(item.normalized(r)))

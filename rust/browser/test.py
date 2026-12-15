@@ -74,14 +74,20 @@ def check(folder, fleet, stock, fulfillment, inventory, orderservice, store):
         shutil.copy(public / name, demo)
     for ext in ["js", "cohesive"]:
         shutil.copy(public / ("stock." + ext), demo / ("application." + ext))
-    for app, filename in [("Fleet", "fixtures.json"), ("Orders", "orders.json"), ("Stock", "stock.json"), ("Fulfillment", "fulfillment.json"), ("Inventory", "inventory.json"), ("OrderService", "orderservice.json")]:
+    with (demo / "preview.json").open("w") as data:
+        subprocess.run([TARGET / "release/cohesive", "preview-data", demo / "application.cohesive"], stdout=data, check=True)
+    for app, filename in [("Fleet", "fixtures.json"), ("Orders", "orders.json"), ("Stock", "stock.json"), ("Fulfillment", "fulfillment.json"), ("Inventory", "inventory.json"), ("OrderService", "orderservice.json"), ("Store", "store.json")]:
         fixtures = subprocess.check_output(["lake", "env", "lean", "--run", "Examples/" + app + ".lean", "fixtures"],
                                            cwd=ROOT / "lean", text=True)
         (public / filename).write_text(json.dumps([json.loads(s) for s in fixtures.splitlines()]))
     shutil.copy(Path(__file__).with_name("test.mjs"), public)
     (public / "test.html").write_text('<!doctype html><body><script type="module" src="test.mjs"></script>')
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(public))) as server:
-        server.ports = {json.loads((public / (name + ".cohesive")).read_bytes())["sha256"]: port
+        def revision(name):
+            data = subprocess.check_output([TARGET / "release/cohesive", "inspect", public / (name + ".cohesive")])
+            return json.loads(data)["revision"]
+
+        server.ports = {revision(name): port
                         for name, port in [("application", fleet), ("stock", stock), ("fulfillment", fulfillment), ("inventory", inventory), ("orderservice", orderservice), ("store", store)]}
         # Deliberate stale-client fixture. Every other unknown revision fails closed.
         server.ports["0" * 64] = fleet
@@ -116,5 +122,5 @@ def serve(name):
             host.wait(timeout=5)
 
 
-with tempfile.TemporaryDirectory() as tmp, serve("fleet") as fleet, serve("stock") as stock, serve("fulfillment") as fulfillment, serve("inventory") as inventory, serve("orderservice") as orderservice, serve("store") as store:
+with tempfile.TemporaryDirectory() as tmp, serve("browser/application") as fleet, serve("stock") as stock, serve("fulfillment") as fulfillment, serve("inventory") as inventory, serve("orderservice") as orderservice, serve("store") as store:
     check(Path(tmp), fleet, stock, fulfillment, inventory, orderservice, store)

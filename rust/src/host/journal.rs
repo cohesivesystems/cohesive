@@ -1,31 +1,61 @@
-//! One file per instance on a trusted local filesystem. Cooperating writers
+//! Schedule instances and linked applications use separate journals on a
+//! trusted local filesystem. Cooperating writers
 //! hold a stable sibling lock across read, validation, replay and replacement.
 //! An adapter receives pending work only after the journal is synchronized.
 use crate::{
-    Schedule, package,
-    plan::{Artifact, schedule::Record, valid_id},
+    Schedule,
+    plan::{
+        Artifact,
+        journal::{ScheduleDelivery, ScheduleJournal},
+        package_raw,
+        strict::Exact,
+        valid_id,
+    },
 };
-use serde::{Deserialize, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 use std::{
     fs::{self, File},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Journal {
-    revision: String,
-    instance: String,
-    history: Vec<Record>,
+// Deliveries allow ordinary JSON formatting. Reject duplicate properties
+// before an open input map can silently retain only the last occurrence.
+pub(super) fn decode_delivery<T: DeserializeOwned>(input: &[u8]) -> Result<Option<T>, String> {
+    let Exact(value) = serde_json::from_slice(input).map_err(|e| e.to_string())?;
+    serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Delivery {
-    revision: Option<String>,
-    record: Record,
+// A stored model must have exactly the encoding the typed writer produces.
+// Compare as it serializes to avoid allocating another journal-sized buffer.
+struct Expected<'a>(&'a [u8]);
+
+impl Write for Expected<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.strip_prefix(bytes).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "noncanonical journal record",
+            )
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn restore<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, String> {
+    let model = Artifact::verified_model(bytes)?;
+    let value: T = serde_json::from_str(model).map_err(|e| format!("journal: {e}"))?;
+    let mut expected = Expected(model.as_bytes());
+    serde_json::to_writer(&mut expected, &value).map_err(|e| e.to_string())?;
+    if !expected.0.is_empty() {
+        return Err("noncanonical journal record".into());
+    }
+    Ok(value)
 }
 
 impl Schedule {
@@ -43,36 +73,23 @@ impl Schedule {
         if !valid_id(instance) || instance.len() > 128 {
             return Err("invalid instance ID".into());
         }
-        let delivery: Option<Delivery> =
-            serde_json::from_slice(input).map_err(|e| e.to_string())?;
-        let path = dir.join(format!("{instance}.journal"));
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(format!("{instance}.lock")))
-            .map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|e| format!("instance lock: {e}"))?;
-        let mut journal = match fs::read(&path) {
-            Ok(bytes) => {
-                let envelope = Artifact::decode(&bytes)?;
-                let j: Journal =
-                    serde_json::from_str(envelope.model.get()).map_err(|e| e.to_string())?;
+        let delivery = decode_delivery::<ScheduleDelivery>(input)?;
+        let storage = Storage::lock(dir, instance)?;
+        let mut journal = match storage.read::<ScheduleJournal>()? {
+            Some(j) => {
                 if j.revision != self.revision || j.instance != instance || j.history.is_empty() {
                     return Err("journal instance or revision mismatch".into());
                 }
                 j
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Journal {
+            None => ScheduleJournal {
                 revision: self.revision.clone(),
                 instance: instance.into(),
                 history: vec![],
             },
-            Err(e) => return Err(e.to_string()),
         };
         let mut changed = false;
-        if let Some(Delivery { revision, record }) = delivery {
+        if let Some(ScheduleDelivery { revision, record }) = delivery {
             match journal.history.iter().position(|r| r.id == record.id) {
                 Some(i) if journal.history[i] != record => {
                     return Err("conflicting observation ID".into());
@@ -91,26 +108,102 @@ impl Schedule {
         }
         let result = self.replay(instance, &journal.history)?;
         if changed {
-            let body = serde_json::to_string(&journal).map_err(|e| e.to_string())?;
-            let (tmp, mut file) = (0..)
-                .find_map(|n| {
-                    let tmp = dir.join(format!(".{instance}.{}.{n}.tmp", std::process::id()));
-                    match File::create_new(&tmp) {
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                        r => Some(r.map(|file| (tmp, file))),
-                    }
-                })
-                .expect("unbounded temporary names")
-                .map_err(|e| e.to_string())?;
-            file.write_all(package(&body).as_bytes())
-                .and_then(|_| file.sync_all())
-                .and_then(|_| fs::rename(&tmp, &path))
-                .map_err(|e| e.to_string())?;
+            storage.replace(&journal)?;
         }
-        // Retry a directory sync even after an ambiguous prior result.
-        File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| e.to_string())?;
+        storage.sync()?;
         Ok(result)
+    }
+}
+
+// All local journal profiles use a stable lock inode, never the file
+// being replaced. The guard spans replay, publication and directory sync.
+pub(super) struct Storage<'a> {
+    dir: &'a Path,
+    name: &'a str,
+    path: PathBuf,
+    _lock: File,
+}
+
+impl<'a> Storage<'a> {
+    pub(super) fn lock(dir: &'a Path, name: &'a str) -> Result<Self, String> {
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{name}.lock")))
+            .map_err(|e| e.to_string())?;
+        lock.try_lock().map_err(|e| format!("instance lock: {e}"))?;
+        Ok(Self {
+            dir,
+            name,
+            path: dir.join(format!("{name}.journal")),
+            _lock: lock,
+        })
+    }
+
+    pub(super) fn read<T: DeserializeOwned + Serialize>(&self) -> Result<Option<T>, String> {
+        match fs::read(&self.path) {
+            Ok(bytes) => restore(&bytes).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub(super) fn replace(&self, value: &impl Serialize) -> Result<(), String> {
+        let dir = self.dir;
+        let name = self.name;
+        let body = serde_json::value::to_raw_value(value).map_err(|e| e.to_string())?;
+        let envelope = package_raw(&body)?;
+        let (tmp, mut file) = (0..)
+            .find_map(|n| {
+                let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+                match File::create_new(&tmp) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    r => Some(r.map(|file| (tmp, file))),
+                }
+            })
+            .expect("unbounded temporary names")
+            .map_err(|e| e.to_string())?;
+        file.write_all(envelope.as_bytes())
+            .and_then(|_| file.sync_all())
+            .and_then(|_| fs::rename(&tmp, &self.path))
+            .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    // Also sync on retries after an ambiguous rename or sync failure.
+    pub(super) fn sync(&self) -> Result<(), String> {
+        File::open(self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::journal::Delivery;
+
+    #[test]
+    fn duplicate_domain_properties_are_rejected_on_delivery_and_recovery() {
+        let offered = br#"{"start":{"method":"pack","body":{"sku":"X","\u0073ku":"Y"}}}"#;
+        let error = decode_delivery::<Delivery>(offered).unwrap_err();
+        assert!(error.contains("duplicate property"), "{error}");
+        let stored = r#"{"revision":"r","instance":"x","history":[{"id":"i","action":{"start":{"sku":"Y"}}}]}"#;
+        let bytes = crate::package(stored).unwrap();
+        let decoded: ScheduleJournal = restore(bytes.as_bytes()).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), stored);
+        // Reseal both edits. The typed writer would silently discard the
+        // first value or the extra whitespace if we accepted these bytes.
+        for changed in [
+            stored.replace(r#""sku":"Y""#, r#""sku":"X","\u0073ku":"Y""#),
+            stored.replacen('{', "{ ", 1),
+        ] {
+            let bytes = crate::package(&changed).unwrap();
+            let error = restore::<ScheduleJournal>(bytes.as_bytes()).unwrap_err();
+            assert!(error.contains("noncanonical journal"), "{error}");
+        }
     }
 }

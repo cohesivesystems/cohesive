@@ -1,86 +1,32 @@
 //! Link a bodyless create and command to the same scoped read projection.
-use super::{Body, Check, Object, Plan, valid_id};
+use super::{Body, Check, Object, Plan};
 #[cfg(feature = "host")]
 use super::{Row, Value};
-use serde::Deserialize;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Spec {
-    id: String,
-    revision: u64,
-    target: String,
-    target_revision: u64,
-    path: String,
-    initial: Object,
-}
-
 pub(crate) struct Prepared {
-    pub(crate) path: String,
     #[cfg(feature = "host")]
     initial: Row,
     #[cfg(feature = "host")]
     identity: usize,
 }
 
-impl Spec {
-    pub(super) fn prepare(self, plan: &Plan) -> Check<Prepared> {
-        let domain = plan
-            .domain
-            .as_ref()
-            .ok_or("collection requires an entity")?;
-        let get = plan
-            .read
-            .as_ref()
-            .ok_or("collection requires a point read")?;
-        if self.id.is_empty()
-            || self.id == plan.operation
-            || !(1..=(1 << 53) - 1).contains(&self.revision)
-            || self.target != plan.entity
-            || !domain.domain.contains(&self.target, self.target_revision)
-        {
-            return Err("invalid create identity or unresolved root".into());
-        }
-        if !plan.command.0.is_empty() {
-            return Err("collection command must be empty".into());
-        }
-        let segments = self
-            .path
-            .strip_prefix('/')
-            .ok_or("expected absolute create path")?;
-        if !segments.split('/').all(valid_id) {
-            return Err("expected literal create path".into());
-        }
-        // Every literal segment here is a valid ID, so overlap reduces to matching
-        // all fixed segments at equal depth. Never dispatch by registration order.
-        if self.path.split('/').count() == plan.route.split('/').count()
-            && self
-                .path
-                .split('/')
-                .zip(plan.route.split('/'))
-                .all(|(s, t)| t == "{id}" || s == t)
-        {
-            return Err("overlapping POST routes".into());
-        }
-        if !plan
-            .guards
-            .iter()
-            .all(|(_, id)| (400..500).contains(&plan.statuses[plan.outcomes[id].index]))
-            || !success(&plan.body, plan)
-        {
-            return Err("projected commands require 2xx success and 4xx rejection".into());
-        }
-        Prepared::initializer(plan, &get.partition, self.path, self.initial)
+// A projected POST returns either the admitted read or a rejection code.
+pub(super) fn check_projection(plan: &Plan, statuses: &[u16]) -> Check<()> {
+    if !plan.command.0.is_empty() {
+        return Err("collection command must be empty".into());
     }
+    if !plan
+        .guards
+        .iter()
+        .all(|(_, id)| (400..500).contains(&statuses[plan.outcomes[id].index]))
+        || !success(&plan.body, plan, statuses)
+    {
+        return Err("projected commands require 2xx success and 4xx rejection".into());
+    }
+    Ok(())
 }
 
 impl Prepared {
-    pub(super) fn initializer(
-        plan: &Plan,
-        partition: &str,
-        path: String,
-        initial: Object,
-    ) -> Check<Self> {
+    pub(super) fn initializer(plan: &Plan, partition: &str, initial: Object) -> Check<Self> {
         let domain = plan
             .domain
             .as_ref()
@@ -94,7 +40,6 @@ impl Prepared {
             return Err("unsafe collection initializer".into());
         }
         Ok(Prepared {
-            path,
             #[cfg(feature = "host")]
             initial,
             #[cfg(feature = "host")]
@@ -103,11 +48,11 @@ impl Prepared {
     }
 }
 
-fn success(body: &Body<usize>, plan: &Plan) -> bool {
+fn success(body: &Body<usize>, plan: &Plan, statuses: &[u16]) -> bool {
     match body {
-        Body::Ret(id) => (200..300).contains(&plan.statuses[plan.outcomes[id].index]),
-        Body::Set(_, _, next) | Body::Emit(_, next) => success(next, plan),
-        Body::Branch(_, a, b) => success(a, plan) && success(b, plan),
+        Body::Ret(id) => (200..300).contains(&statuses[plan.outcomes[id].index]),
+        Body::Set(_, _, next) | Body::Emit(_, next) => success(next, plan, statuses),
+        Body::Branch(_, a, b) => success(a, plan, statuses) && success(b, plan, statuses),
     }
 }
 
