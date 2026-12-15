@@ -9,8 +9,9 @@ The [standalone fulfillment plan](#standalone-fulfillment) tracks reference
 application parity and benchmark participation.
 
 The [encoding plan](design/Encoding.md) separates semantic identity, artifact bytes
-and prepared plans. JSON is the current deployment format. Deterministic CBOR
-is the first compact codec to evaluate.
+and prepared plans. JSON remains the default. Use `cohesive build --framed`
+for verified application requirements and a semantic SHA-256 fingerprint.
+Deterministic CBOR is the first compact codec to evaluate.
 
 ## Where a feature goes
 
@@ -82,9 +83,9 @@ and scored evaluation remain open under #725.
    creation, lookup and direct submit to the same order declaration. This
    profile supports one initializer and one bodyless transition.
    [Store](Examples/Store.lean) now links separate operations, projections
-   and workflows across two roots. Next, separate
-   semantic fingerprints from route, source and artifact identities, generate
-   Rust codecs and check required capabilities before admission.
+   and workflows across two roots. Rust checks the framed application
+   manifest at admission. Next, give each definition its own semantic
+   fingerprint independent of public exposure and generate Rust codecs.
 2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
    Store validates a caller-supplied quantity and reuses it for compensation.
    Benchmark adds dynamic typed inputs and reservation creation. Resolve the order and existing reservation,

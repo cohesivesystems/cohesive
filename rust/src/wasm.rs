@@ -161,6 +161,24 @@ mod tests {
         assert_eq!(revision.as_str().unwrap().len(), 64);
     }
 
+    #[cfg(feature = "host")]
+    #[test]
+    fn framed_revision_and_failed_reload_use_the_same_mailbox() {
+        let mut model = model();
+        model["queries"] = json!([]);
+        let payload = json!({
+            "model":model, "results":[],
+            "requires":["atomic-entity","decision","http","transitions"]
+        });
+        let frame = crate::package_application(&payload.to_string()).unwrap();
+        let pin = call(load_v1, frame.as_bytes()).unwrap();
+        assert_eq!(pin, crate::plan::fingerprint(&frame));
+        let broken = frame.replace("Test", "test");
+        assert!(call(load_v1, broken.as_bytes()).is_err());
+        let value = call(validate_v1, br#"{"tags":[]}"#).unwrap();
+        assert_eq!(value["value"]["active"], true);
+    }
+
     #[test]
     fn normalization_preserves_admitted_fields_and_defaults() {
         load();

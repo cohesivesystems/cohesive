@@ -189,7 +189,53 @@ impl Application {
     /// Rejects digest mismatches, unsupported capabilities, invalid state,
     /// unresolved references and incompatible endpoint bindings.
     pub fn load(bytes: &[u8]) -> Check<Self> {
-        let artifact = Artifact::decode(bytes)?;
+        let decoded = super::frame::decode(bytes)?;
+        Self::admit(decoded.artifact, decoded.results)
+    }
+
+    /// Report the exact deployment pin and verified manifest without starting
+    /// a server. Legacy artifacts have no semantic fingerprint.
+    /// # Errors
+    /// Requires the same full admission as [Self::load].
+    #[cfg(feature = "host")]
+    pub fn inspect(bytes: &[u8]) -> Check<Json> {
+        let decoded = super::frame::decode(bytes)?;
+        let app = Self::admit(decoded.artifact, decoded.results)?;
+        Ok(serde_json::json!({
+            "revision": app.revision,
+            "manifest": decoded.manifest,
+            "decisionEndpoints": app.requires_preview()
+        }))
+    }
+
+    /// Project the sample page inputs only for a distributable decision
+    /// catalog. Keep seeds out of ordinary HTTP clients and inspection output.
+    /// # Errors
+    /// Rejects invalid applications and unsupported browser profiles.
+    #[cfg(feature = "host")]
+    pub fn preview_data(bytes: &[u8]) -> Check<Json> {
+        let decoded = super::frame::decode(bytes)?;
+        let raw = decoded.artifact.model;
+        let app = Self::admit(decoded.artifact, decoded.results)?;
+        if !app.requires_preview() {
+            return Err("expected a decision endpoint".into());
+        }
+        app.typescript()?;
+        // The sample starts on the first authored row. The live repository
+        // indexes rows by address, which loses declaration order.
+        let model: Json = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
+        let module = &model["entities"][0];
+        let command = &module["transitions"][0];
+        Ok(serde_json::json!({
+            "revision": app.revision,
+            "seeds": module["state"]["seeds"],
+            "initial": module["creates"][0][1],
+            "fields": command["command"],
+            "enums": command["enums"]
+        }))
+    }
+
+    fn admit(artifact: Artifact<'_>, results: super::Catalog) -> Check<Self> {
         let spec: Spec =
             serde_json::from_str(artifact.model.get()).map_err(|e| format!("application: {e}"))?;
         check_target(&spec.application)?;
@@ -291,7 +337,7 @@ impl Application {
         // A referenced entity in one root can also be independently hosted.
         // Identity must mean the same contract in every component.
         let mut entities = BTreeMap::new();
-        let mut enums = BTreeMap::new();
+        let mut enums: BTreeMap<_, _> = results.iter().collect();
         let mut refinements = BTreeMap::new();
         for op in &linker.ops {
             // A query result may supply a command argument. Equal enum IDs

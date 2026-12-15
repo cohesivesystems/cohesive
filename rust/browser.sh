@@ -7,17 +7,18 @@ out="$root/target/browser"
 # Only explicit decision endpoints opt in to shipping the model. The Rust
 # generator below rejects mixed/private catalogs before we copy any artifact.
 preview=()
-profile=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).model.endpoints.some(e => e.decision) ? "preview" : "http")' "$artifact")
+cargo build --manifest-path "$root/Cargo.toml" --release --locked --bin cohesive
+profile=$("$root/target/release/cohesive" inspect "$artifact" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0, "utf8")).decisionEndpoints ? "preview" : "http")')
 if [[ "$profile" == "http" ]]; then
   out="$root/target/browser-http"
 else
-  preview=(index.html application.cohesive cohesive.wasm)
+  preview=(index.html preview.json application.cohesive cohesive.wasm)
 fi
 mkdir -p "$out"
-cargo build --manifest-path "$root/Cargo.toml" --release --locked --bin cohesive
 "$root/target/release/cohesive" types "$artifact" > "$out/application.ts"
 cp "$root/browser/runtime.ts" "$out/"
 if [[ "$profile" == "preview" ]]; then
+  "$root/target/release/cohesive" preview-data "$artifact" > "$out/preview.json"
   cargo rustc --manifest-path "$root/Cargo.toml" --release --locked --lib --no-default-features --crate-type cdylib --target wasm32-unknown-unknown
   cp "$artifact" "$out/application.cohesive"
   cp "$root/target/wasm32-unknown-unknown/release/cohesive_host.wasm" "$out/cohesive.wasm"

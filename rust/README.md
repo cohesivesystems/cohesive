@@ -325,6 +325,23 @@ Bind approved physical pins with `Runtime::with_queries` before serving.
 The [C# comparison](RELATIONS-PARITY.md#services-and-processes)
 describes scope, consistency and recovery differences.
 
+### Application identity and inspection
+
+From `lean/`, use `cohesive build --framed --browser Examples/Fleet.lean fleet.cohesive`
+and `cohesive inspect fleet.cohesive`. The [frame contract](../lean/design/Encoding.md#application-frame-1)
+adds a checked root, capability manifest and semantic fingerprint. Only
+`revision` pins the exact deployed bytes in generated clients, HTTP calls,
+database deployments and durable execution. The semantic fingerprint helps
+compare builds across source moves. Existing unframed artifacts retain their
+old pins and report a null manifest. Keep using the matching original
+artifact when resuming an existing journal.
+
+The browser packager calls `cohesive preview-data` only for a fully exposed
+decision application. It writes revision-pinned `preview.json` for the
+sample form with seeds, an optional initializer, fields and enum choices.
+The sample page passes the original bytes to Wasm. HTTP-only bundles
+contain neither the model nor the sample data.
+
 ### Linked application publication
 
 Both adapters use the same dispatch function. Run one per process. The

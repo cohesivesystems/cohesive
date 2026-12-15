@@ -70,10 +70,13 @@ private def commandFields (source operation : String) (definition : IR.Transitio
   let constraints ← ofExcept (Wire.refinements definition.observation definition.input)
   return ("refinements", constraints) :: fields
 
+/-- The semantic ID of each case and its external token are both required. -/
+def Wire.enumSchema (e : EnumSchema) : Json :=
+  Json.mkObj [("id", .str e.id), ("revision", toJson e.revision), ("cases", toJson e.cases)]
+
 /-- Emit registered enums in stable ID order. -/
 def Wire.enumCatalog (catalog : Catalog) : Json :=
-  toJson (catalog.toList.map fun (_, e) =>
-    Json.mkObj [("id", .str e.id), ("revision", toJson e.revision), ("cases", toJson e.cases)])
+  toJson (catalog.toList.map fun (_, e) => enumSchema e)
 
 /-- Project an operation in its exact enum closure. Proof evidence belongs
 to publication and is never implied by encoding a definition. -/

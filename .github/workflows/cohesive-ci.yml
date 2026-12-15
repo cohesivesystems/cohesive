@@ -74,6 +74,7 @@ jobs:
           export PATH="$sdk/bin:$PATH"
           docker pull postgres:16-alpine
           python3 Tests/Queries.py --postgres --live
+          python3 Tests/Frame.py
           python3 Tests/Runtime.py
       - uses: actions/setup-node@v4
         with:
@@ -85,7 +86,8 @@ jobs:
           cargo clippy --locked --manifest-path rust/Cargo.toml --lib --no-default-features --target wasm32-unknown-unknown -- -D warnings
           corepack enable
           corepack pnpm --filter cohesive install --frozen-lockfile --ignore-scripts
-          bash rust/browser.sh
+          (cd lean && ../rust/target/release/cohesive build --framed --browser Examples/Fleet.lean ../rust/target/preview.cohesive)
+          bash rust/browser.sh rust/target/preview.cohesive
           python3 rust/browser/test.py
       - name: Verify C# bridge and solver protocol
         run: |

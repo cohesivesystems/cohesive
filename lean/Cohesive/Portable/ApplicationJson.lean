@@ -58,16 +58,35 @@ def Application.processModels (app : Application) : Except String Json := do
 SMT needs the original typed expressions for witness replay. Only the
 linked IR supplies the published contracts. The verification markers cover
 individual transitions and make no workflow atomicity claim. -/
-def Application.verifiedModel (app : Application) : IO Json := do
+private def verifyApplication (app : Application) : IO IR.Application.Definition := do
   let linked ← IO.ofExcept app.lower
   for group in app.entities do
     for .pack op in group.transitions do
       (group.model op app.repository).verifyObligations
-  IO.ofExcept (encodeApplication linked)
+  return linked
+
+/-- Publish the original JSON profile with the same verification gate as framed builds. -/
+def Application.verifiedModel (app : Application) : IO Json := do
+  IO.ofExcept (encodeApplication (← verifyApplication app))
+
+/-- Supply the driver with the complete linked result contracts. A workflow
+token alone cannot distinguish changes to its enum revision or semantic case. -/
+def Application.verifiedPayload (app : Application) : IO Json := do
+  let d ← verifyApplication app
+  if d.entities.isEmpty && (d.repository matches .durableAtomicEntity) then
+    throw (IO.userError "durable repository requires an entity in the application profile")
+  let model ← IO.ofExcept (encodeApplication d)
+  let results := d.workflows.map fun w => (w.target, Wire.enumSchema w.definition.result)
+  return Json.mkObj [("requires", toJson d.requirements), ("results", toJson results), ("model", model)]
 
 /-- Emit one compact application artifact. A linking or verification failure
 produces no partial document. -/
 def Application.exportVerified (app : Application) : IO Unit := do
-  IO.println (← app.verifiedModel).compress
+  -- Only the compiler driver selects this projection. The source model
+  -- and the obligations above are independent of the output format.
+  match ← IO.getEnv "COHESIVE_EXPORT_PROFILE" with
+  | none => IO.println (← app.verifiedModel).compress
+  | some "application/1" => IO.println (← app.verifiedPayload).compress
+  | some profile => throw (IO.userError s!"unsupported export profile '{profile}'")
 
 end Cohesive.Portable

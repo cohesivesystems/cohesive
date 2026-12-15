@@ -472,6 +472,8 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
   let mut dependencies := []
   for w in app.workflows do
     let (doc, children) ← lowerWorkflow result w
+    let (_, merged) ← (IR.useEnum doc.definition.result).run enums
+    enums := merged
     refinements ← doc.definition.input.register refinements
     dependencies := children ++ dependencies
     result ← register result (workflowSymbol doc)

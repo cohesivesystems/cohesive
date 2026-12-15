@@ -36,6 +36,8 @@ struct Spec {
     plan: Node<Vec<String>, Target>,
 }
 
+pub(super) const REQUIREMENTS: [&str; 3] = ["catalog-query", "ordered-bags", "checked-i64"];
+
 struct Source {
     entity: Entity,
     partition: usize,
@@ -88,9 +90,7 @@ impl QueryPlan {
 
     fn prepare(spec: Spec, revision: String) -> Check<Self> {
         check_target(&spec.query)?;
-        if spec.source.is_empty()
-            || spec.requires != ["catalog-query", "ordered-bags", "checked-i64"]
-        {
+        if spec.source.is_empty() || spec.requires != REQUIREMENTS {
             return Err("missing query source or unsupported capability profile".into());
         }
         let enums = enum_catalog(spec.enums)?;

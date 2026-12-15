@@ -364,16 +364,18 @@ impl Application {
         Ok(*plan)
     }
 
+    pub(super) fn requires_preview(&self) -> bool {
+        self.routes
+            .iter()
+            .any(|r| r.projection != Projection::Standard)
+    }
+
     /// Generate a pinned TypeScript client for the admitted HTTP surface.
     /// # Errors
     /// Rejects unsafe JavaScript integers and unsupported combinations of
     /// preview and general application endpoints.
     pub fn typescript(&self) -> Check<String> {
-        if self
-            .routes
-            .iter()
-            .any(|r| r.projection != Projection::Standard)
-        {
+        if self.requires_preview() {
             let preview = self.preview()?;
             return self.root(0).decision_client(
                 &self.revision,

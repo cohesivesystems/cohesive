@@ -1,4 +1,5 @@
 import Cohesive.Portable.QueryLower
+import Cohesive.Portable.Requirements
 import Cohesive.Portable.Lower
 
 /-!
@@ -79,7 +80,7 @@ def Document.toJsonModel (doc : Document) : Except String Json := do
     let entities ← d.sources.mapM Wire.entitySpec
     return Json.mkObj [
       ("query", toJson doc.target), ("source", .str doc.source),
-      ("requires", toJson ["catalog-query", "ordered-bags", "checked-i64"]),
+      ("requires", toJson requirements),
       ("entities", toJson entities), ("params", toJson (← Wire.fields false d.params)),
       ("result", toJson (← resultFields d.result)), ("plan", ← tree d.plan)]
   let (model, enums) ← build.run d.enums

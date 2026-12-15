@@ -1,10 +1,10 @@
 # Encoding-independent portable IR
 
 Decision for [#700](https://github.com/cohesivesystems/cohesive/issues/700). JSON
-remains the deployed format. Deterministic CBOR is the first proposed compact
-encoding. The envelope, new fingerprints, binary codec and CLI flags below
-are planned work. Existing applications keep their current byte digest and
-revision pins until both producer and host support migration.
+remains the default. [Application frames](#application-frame-1) are available
+with `cohesive build --framed`. Deterministic CBOR is the first proposed
+compact encoding. Standalone schedules, queries and journal records keep
+their existing envelopes.
 
 ## One definition, several representations
 
@@ -85,15 +85,91 @@ and mismatched fingerprints. Recompute requirements and resolve exact
 references before admitting code. A failed reload must leave the last
 admitted plan serving. Retain old readers for persisted revisions and journals.
 
+## Application frame 1
+
+The first profile covers a whole linked application. The root includes its
+public routes, exact operation targets, referenced schemas and private
+dependencies. Individual definitions do not yet have independent fingerprints.
+The C# [execution fingerprinter](../../src/Cohesive/Execution/ExecutionDefinitionFingerprinter.cs)
+and [normalization tests](../../src/Cohesive.Tests/ExecutionKernel/ExecutionDefinitionNormalizationTests.cs)
+informed the separation of normalized semantic content from evidence and source.
+This profile restricts numbers to exact integers and uses its own hash domain.
+Its hashes cannot be substituted for C# execution references.
+
+From `lean/` with the SDK on PATH, run
+
+```sh
+cohesive build --framed Examples/Store.lean store.cohesive
+cohesive inspect store.cohesive
+cohesive types store.cohesive > application.ts
+```
+
+[Lean](../Cohesive/Portable/Requirements.lean) derives the ordered, unique
+requirements from the linked IR. The driver selects the projection only for
+this invocation. Both projections verify the same source obligations. The
+frame payload has three required members.
+
+- `model` retains the original application document, including embedded query
+  bytes for placement pins. Inner transition versions still describe the
+  historical layout for admission. They are frozen in this profile.
+- `results` pairs every workflow target in declaration order with its full
+  outcome enum. Its ordered tokens must match the executable body. Equal IDs
+  must have equal definitions across workflows, queries and commands.
+- `requires` lists interpreter capabilities in ascending UTF-8 order. The
+  `transitions` feature includes the current shape, validation and expression
+  language. Optional features identify enum contracts, checked arithmetic,
+  refinements, point reads, initializers, workflows, query semantics, repository
+  guarantees and endpoint protocols. Workflow support includes the current
+  structured iteration semantics. Placement, driver limits and authentication
+  remain deployment concerns. A durable requirement without an entity has
+  no representation in this profile and fails publication.
+
+[Rust](../../rust/src/plan/frame.rs) emits the following three parts. The
+complete frame is limited to 8 MiB. LF is one byte. There is no final LF.
+
+```text
+COHESIVE/1 json <decimal payload byte count> LF
+<compact manifest> LF
+<UTF-8 JSON payload>
+```
+
+The count uses shortest unsigned decimal. The manifest is the compact JSON
+serialization in fixed key order `language`, `root` (id then revision),
+`requires`, `semanticSha256`, `payloadSha256`. The language is `application/1`.
+The reader reconstructs the expected header and compares every byte. It
+rejects unsupported profiles, extra or missing requirements, duplicate JSON
+keys, floating point, oversized integers, invalid result contracts and digest
+mismatches. The ordinary application linker still checks evidence markers,
+exact references, target support, every operation and seed. A successful
+inspection performs that same admission without opening a repository.
+
+For the semantic digest, concatenate the ASCII domain
+`cohesive/application/1/c14n/1`, one zero byte and the canonical payload.
+Remove only transition `source` and `verification`, query `source` and workflow
+body `source`. Keep diagnostic codes and messages returned by validation.
+Encode compact UTF-8 JSON using serde_json string escaping, recursively
+sorted keys, exact decimal integers and original array order. Enum, refinement
+and domain catalogs must already be in unique ID order. Case, declaration,
+argument and action order remain significant. Hash with SHA-256 and use
+lowercase hex. [The independent fixture](../Tests/Frame.py) reproduces this
+from the Lean output and exercises an actual HTTP commit.
+
+The payload digest covers its exact bytes. The external deployment revision
+is SHA-256 of the entire frame. A source move changes the deployment pin but
+preserves semantic identity. The legacy revision remains SHA-256 of the
+original model bytes. Rebuild clients and provision distinct pins when
+switching profiles. Neither a digest nor a producer assertion authenticates
+the artifact. Keep trusted deployment pins outside the frame.
+
 ## Codec rollout and acceptance
 
 - Freeze stable tag assignments independently of Lean constructor order.
   Reserve retired IDs. Define the treatment of optional fields, absent values
   and explicit nulls. Enforce the target integer bounds without conversion
   through floating point. Never hash a lossy legacy projection. For example,
-  current workflow JSON carries outcome tokens while the typed definition
-  retains the complete result enum. A new lossless profile must carry that
-  contract or an exact reference to it.
+  legacy workflow JSON carries outcome tokens while the typed definition
+  retains the complete result enum. Preserve the result contracts added in
+  application frame 1 in every future codec.
 - Keep JSON for inspection. Start the compact profile with deterministic CBOR
   using integer keys, definite lengths, shortest exact integers and a single
   prescribed map ordering. Benchmark before adopting it as a default. For

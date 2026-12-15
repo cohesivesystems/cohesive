@@ -11,6 +11,7 @@ pub(crate) mod application;
 mod collection;
 mod entities;
 mod expressions;
+pub(crate) mod frame;
 mod model;
 pub(crate) mod query;
 mod reads;

@@ -1,7 +1,7 @@
 //! Compiler driver only. The standalone host links no Lean tooling.
 #[path = "shared/database.rs"]
 mod database;
-use cohesive_host::{Runtime, package};
+use cohesive_host::{APPLICATION_PROFILE, Application, Runtime, package, package_application};
 use std::{
     env, fs,
     path::Path,
@@ -25,6 +25,7 @@ fn run(command: &mut Command) -> Result<String, String> {
 struct Compiler {
     entry: String,
     lean_path: String,
+    framed: bool,
 }
 
 impl Compiler {
@@ -44,17 +45,29 @@ impl Compiler {
         Ok(Self {
             entry,
             lean_path: lean_path.trim_end().into(),
+            framed: false,
         })
     }
-    /// Both targets use the same envelope. Their admission checks run before publication.
+    /// The profile selects only the projection. Never inherit one from the shell.
     fn artifact(&self) -> Result<String, String> {
         let started = Instant::now();
-        let output = run(Command::new("lean")
-            .env("LEAN_PATH", &self.lean_path)
-            .args(["-DwarningAsError=true", "--run", &self.entry]))?;
+        let mut lean = Command::new("lean");
+        lean.env_remove("COHESIVE_EXPORT_PROFILE");
+        if self.framed {
+            lean.env("COHESIVE_EXPORT_PROFILE", APPLICATION_PROFILE);
+        }
+        let output = run(lean.env("LEAN_PATH", &self.lean_path).args([
+            "-DwarningAsError=true",
+            "--run",
+            &self.entry,
+        ]))?;
         eprintln!("lean_verify_export={:?}", started.elapsed());
         let start = Instant::now();
-        let artifact = package(output.trim());
+        let artifact = if self.framed {
+            package_application(output.trim())?
+        } else {
+            package(output.trim())
+        };
         eprintln!("package={:?}", start.elapsed());
         Ok(artifact)
     }
@@ -130,10 +143,29 @@ async fn main() -> std::process::ExitCode {
 async fn drive() -> Result<(), String> {
     let started = Instant::now();
     let mut args: Vec<_> = env::args().skip(1).collect();
-    let browser =
-        args.first().is_some_and(|s| s == "build") && args.get(1).is_some_and(|s| s == "--browser");
-    if browser {
-        args.remove(1);
+    let mut browser = false;
+    let mut framed = false;
+    if args.first().is_some_and(|s| s == "build") {
+        while let Some(arg) = args.get(1).filter(|s| s.starts_with("--")) {
+            match arg.as_str() {
+                "--browser" if !browser => browser = true,
+                "--framed" if !framed => framed = true,
+                _ => return Err(format!("unknown or duplicate build option '{arg}'")),
+            }
+            args.remove(1);
+        }
+    }
+    if let [mode, path] = args.as_slice()
+        && matches!(mode.as_str(), "inspect" | "preview-data")
+    {
+        let bytes = database::read_file(path)?;
+        let data = if mode == "inspect" {
+            Application::inspect(&bytes)?
+        } else {
+            Application::preview_data(&bytes)?
+        };
+        println!("{data}");
+        return Ok(());
     }
     if let [mode, path] = args.as_slice()
         && mode == "types"
@@ -155,7 +187,7 @@ async fn drive() -> Result<(), String> {
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types FILE or cohesive schedule|query ENTRY FILE"
+        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive schedule|query ENTRY FILE"
     );
     let Some(mode) = args.first() else {
         return Err(usage);
@@ -170,7 +202,8 @@ async fn drive() -> Result<(), String> {
     let initial = database::read_file(&entry)?;
     run(Command::new("z3").arg("-version"))
         .map_err(|e| format!("Z3 required on PATH for verification: {e}"))?;
-    let compiler = Compiler::new(entry)?;
+    let mut compiler = Compiler::new(entry)?;
+    compiler.framed = framed;
     let (artifact, plan) = compiler.compile()?;
     match mode.as_str() {
         "verify" => {

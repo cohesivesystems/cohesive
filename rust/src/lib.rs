@@ -31,6 +31,8 @@ pub use plan::{
 };
 
 #[cfg(feature = "host")]
+pub use plan::frame::{APPLICATION_PROFILE, package_application};
+#[cfg(feature = "host")]
 mod host;
 #[cfg(feature = "host")]
 pub use host::Runtime;
