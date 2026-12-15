@@ -27,7 +27,7 @@ internal sealed record WorkspaceEntry(string Id, string Kind, string? DisplayNam
     public string? Source { get; init; }
 
     public static WorkspaceEntry From(WorkspaceSubject subject, bool full) =>
-        new(subject.Id, subject.Kind, subject.DisplayName)
+        new(subject.Id, subject.Kind, full || subject.DisplayName != subject.Id ? subject.DisplayName : null)
         {
             Fingerprint = full ? subject.Fingerprint : null,
             Source = full ? subject.Source : null

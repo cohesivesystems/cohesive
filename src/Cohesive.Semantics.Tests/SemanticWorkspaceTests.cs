@@ -539,6 +539,15 @@ public sealed class SemanticWorkspaceTests : IDisposable
     }
 
     [Fact]
+    public void CompactEntryRetainsOnlyDistinctDisplayNames()
+    {
+        var subject = new WorkspaceSubject("shape/long-id", "shape", "shape/long-id", "hash", "source");
+        Assert.Null(WorkspaceEntry.From(subject, full: false).DisplayName);
+        Assert.Equal(subject.Id, WorkspaceEntry.From(subject, full: true).DisplayName);
+        Assert.Equal("Account", WorkspaceEntry.From(subject with { DisplayName = "Account" }, full: false).DisplayName);
+    }
+
+    [Fact]
     public void AuthoringIndexCountsTheEntireSnapshotAndPreservesPageAndFreshness()
     {
         var transition = OrderModel.Create();

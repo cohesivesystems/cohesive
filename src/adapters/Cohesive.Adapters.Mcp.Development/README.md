@@ -8,7 +8,8 @@ Start with a topic preview such as `learn(topic: "entity-delivery")`. Request
 `learn(topic: "entity-delivery", full: true)` for the complete guide and runnable example.
 Search, the capability index and the host guide still return their original content.
 
-By default `workspace` lists 10 identities with `id`, `kind` and `displayName`. Follow
+By default `workspace` lists 10 identities with `id`, `kind` and `displayName`. A name identical
+to the ID is null in the preview. Follow
 `nextOffset` for more. Use `resolve` for a specific identity or `workspace(full: true, limit: 20)`
 for the previous page format with source and fingerprint. Both modes retain snapshot
 identity, freshness, limitations and counts across the whole export.
@@ -162,7 +163,7 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 | --- | --- | --- |
 | `lookup` | symbol | Public SDK signatures and summaries for a type, method, or Type.Method. Optional expectedSnapshot, offset and limit (1–10). |
 | `learn` | optional topic, query, full | Host guidance, search or topic preview. Set full for examples. |
-| `workspace` | none | Scope, current snapshot, declared-input freshness and subjects. |
+| `workspace` | optional offset, limit, full | Scope, current snapshot, declared-input freshness and subjects. |
 | `resolve` | `query`, `expectedSnapshot` | Matching identities; resolve ambiguity before inspecting. |
 | `inspect` | `id`, `expectedSnapshot` | Selected JSON, child pointers and source attribution; `pointer` defaults to the root. |
 | `references` | `id`, `expectedSnapshot` | Direct consumers with reference evidence and incomplete coverage. |
