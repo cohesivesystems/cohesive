@@ -52,14 +52,16 @@ public static partial class ServiceEndpointRouteBuilderExtensions
     {
         var contract = runtime.InputContract(operationId);
         var readOutcome = ObservationMaterializer.PrepareJsonValue<TOutcome>(OutcomeJson, ObservationBytesJsonEncoding.Base64String);
+        var reader = HttpRequestBindingSupport.Prepare(projection.Operation);
         return endpoints.MapApiEndpoint(projection, async (OperationContext context, HttpContext http) =>
         {
             var subject = http.Request.RouteValues[subjectParameter]?.ToString();
             var tokens = http.Request.Headers[tokenHeader];
             if (string.IsNullOrWhiteSpace(subject) || tokens.Count != 1 || string.IsNullOrWhiteSpace(tokens[0]))
-                return Results.BadRequest();
-            var body = await HttpRequestBindingSupport.ReadOperationBodyAsync(http, projection.Operation, context.CancellationToken)
-                .ConfigureAwait(false);
+                return Results.BadRequest(new ApiValidationProblem("services.transition.invalidInvocation",
+                    "The entity identity and concurrency token are required.", []));
+            var (body, failure) = await reader.ReadAsync(http, context.CancellationToken).ConfigureAwait(false);
+            if (failure is not null) return failure;
             var observed = ObservationValue.FromObject(body);
             var input = observed.Kind switch
             {
@@ -178,7 +180,8 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         ExecutionDefinitionDocument declaration, ApiEndpoint projection, Func<IServiceProvider, ServiceRuntime> resolveRuntime,
         Func<ServiceRuntime, OperationContext, ProcessInstanceId, ValueTask<ServiceOperationResult<TValue>>> read,
         Func<HttpContext, TValue, TResponse> project, AspNetAuthorizationPolicyResolver? authorizationPolicyResolver,
-        string instanceParameter) where TValue : class
+        string instanceParameter, Func<ServiceOperationResult<TValue>, IResult?>? failure = null,
+        Func<string, ProcessInstanceId>? decode = null, Func<IResult?>? invalidToken = null) where TValue : class
     {
         return endpoints.MapApiEndpoint(projection, async (OperationContext context, HttpContext http) =>
         {
@@ -187,14 +190,21 @@ public static partial class ServiceEndpointRouteBuilderExtensions
                 return Results.BadRequest(new ApiValidationProblem("services.result.instanceRequired", "A Process instance is required.",
                     [new(instanceParameter, "services.result.instanceRequired", "Supply the logical Process instance identity.")]));
             var runtime = ResolveRuntime(declaration, resolveRuntime, http.RequestServices);
-            var result = await read(runtime, context, new(instance)).ConfigureAwait(false);
-            var status = projection.Operation.Results.Single(item => item.Kind == result.Kind).Http!.StatusCode;
+            ProcessInstanceId decoded;
+            try { decoded = decode is null ? new(instance) : decode(instance); }
+            catch (BadHttpRequestException) when (decode is not null)
+            {
+                if (invalidToken?.Invoke() is { } invalid) return invalid;
+                throw;
+            }
+            var result = await read(runtime, context, decoded).ConfigureAwait(false);
+
             if (result.Kind == ApiResultKind.Success)
             {
                 var value = result.Outcome ?? throw new InvalidOperationException("Successful result resolution returned no value.");
-                return Results.Json(project(http, value), statusCode: status);
+                return Results.Json(project(http, value), statusCode: projection.Operation.PrimaryResult.Http!.StatusCode);
             }
-            return ProjectServiceProblem(projection, result.Kind, result.Diagnostics);
+            return failure?.Invoke(result) ?? ProjectServiceProblem(projection, result.Kind, result.Diagnostics);
         }, authorizationPolicyResolver: authorizationPolicyResolver).WithMetadata(declaration);
     }
 
@@ -211,6 +221,11 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(diagnostics);
         var result = endpoint.Operation.Results.Single(candidate => candidate.Kind == kind && (resultId is null || candidate.Id == resultId));
+        return ProjectServiceProblem(result, diagnostics);
+    }
+
+    static IResult ProjectServiceProblem(ApiResultDefinition result, IEnumerable<DocumentValidationDiagnostic> diagnostics)
+    {
         var status = result.Http?.StatusCode
             ?? throw new InvalidOperationException("A service problem requires a declared HTTP status.");
         var issues = diagnostics.ToArray();
@@ -323,6 +338,78 @@ public static partial class ServiceEndpointRouteBuilderExtensions
             authorizationPolicyResolver, scopePolicies);
     }
 
+    /// <summary>Bind a bodyless POST to a Process whose sole input is a subject route value.</summary>
+    public static RouteHandlerBuilder MapServiceSubjectProcess<TOutput>(this IEndpointRouteBuilder endpoints,
+        ServiceRuntime runtime, string operationId, Cohesive.Processes.Authoring.Process<string, TOutput> process,
+        string route, AspNetAuthorizationPolicyResolver? authorizationPolicyResolver = null, string subjectParameter = "id")
+    {
+        ArgumentNullException.ThrowIfNull(runtime);
+        var http = SubjectRoute(route, subjectParameter);
+        return endpoints.MapServiceEphemeralProcess<string, TOutput, string, TOutput>(runtime.Declaration,
+            _ => runtime, operationId, process, http,
+            (request, _) => request.Request.RouteValues[subjectParameter]?.ToString() ?? string.Empty,
+            static result => result, authorizationPolicyResolver);
+    }
+
+    /// <summary>Bind a generated subject command to its declared route and required execution facility.</summary>
+    public static RouteHandlerBuilder MapServiceSubjectProcess<TOutcome>(this IEndpointRouteBuilder endpoints,
+        ServiceSubjectApi<TOutcome> api, IServicePersistence storage, InteractionAuthorityScope scope,
+        IServiceInvocationAuthorization authorization, AspNetAuthorizationPolicyResolver? authorizationPolicyResolver = null)
+        where TOutcome : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(api);
+        return endpoints.MapServiceSubjectProcess(api, api.BindAtomic(storage, scope, authorization), authorizationPolicyResolver);
+    }
+
+    /// <summary>Map the declared alternatives through an explicitly prepared runtime of the same service.</summary>
+    public static RouteHandlerBuilder MapServiceSubjectProcess<TOutcome>(this IEndpointRouteBuilder endpoints,
+        ServiceSubjectApi<TOutcome> api, ServiceRuntime runtime,
+        AspNetAuthorizationPolicyResolver? authorizationPolicyResolver = null) where TOutcome : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(api);
+        ArgumentNullException.ThrowIfNull(runtime);
+        if (runtime.Declaration.Reference != api.Declaration.Reference)
+            throw new ArgumentException("Bind the runtime for this exact service declaration.", nameof(runtime));
+        var http = api.Responses.Endpoint.Operation.Http!;
+        var subject = http.Parameters.Single().Name;
+        ValidateSubjectRoute(http.Route, subject);
+        return MapSubject(endpoints, runtime, api.OperationId, api.Responses, subject, authorizationPolicyResolver);
+    }
+
+    /// <summary>Map an enum-valued subject command to declared empty responses. Unexpected failures retain problem bodies.</summary>
+    public static RouteHandlerBuilder MapServiceSubjectProcess<TOutcome>(this IEndpointRouteBuilder endpoints,
+        ServiceRuntime runtime, string operationId, Cohesive.Processes.Authoring.Process<string, TOutcome> process,
+        string route, IReadOnlyDictionary<TOutcome, ApiResultKind> outcomes,
+        AspNetAuthorizationPolicyResolver? authorizationPolicyResolver = null, string subjectParameter = "id")
+        where TOutcome : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(runtime);
+        var projection = ServiceApiProjection.ProjectSubjectResponses(runtime.Declaration, operationId, process,
+            SubjectRoute(route, subjectParameter), outcomes);
+        return MapSubject(endpoints, runtime, operationId, projection, subjectParameter, authorizationPolicyResolver);
+    }
+
+    static RouteHandlerBuilder MapSubject<TOutcome>(IEndpointRouteBuilder endpoints, ServiceRuntime runtime,
+        string operationId, SubjectProcessResponses<TOutcome> projection, string subjectParameter,
+        AspNetAuthorizationPolicyResolver? authorizationPolicyResolver) where TOutcome : struct, Enum =>
+        MapTerminal<string, string, TOutcome>(endpoints, runtime.Declaration, _ => runtime, operationId,
+            projection.Endpoint, (request, _) => request.Request.RouteValues[subjectParameter]?.ToString() ?? string.Empty,
+            outcome => Results.StatusCode(projection.Status(outcome)), authorizationPolicyResolver);
+
+    static HttpBinding SubjectRoute(string route, string subjectParameter)
+    {
+        ValidateSubjectRoute(route, subjectParameter);
+        return new HttpBinding("POST", route, [new(subjectParameter, HttpParameterSource.Route, typeof(string))], body: null);
+    }
+
+    internal static void ValidateSubjectRoute(string route, string subjectParameter)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(subjectParameter);
+        var parameter = Microsoft.AspNetCore.Routing.Patterns.RoutePatternFactory.Parse(route).GetParameter(subjectParameter);
+        if (parameter is null || parameter.IsOptional || parameter.Default is not null)
+            throw new ArgumentException("The route must have a required subject parameter.", nameof(route));
+    }
+
     /// <summary>Maps an ephemeral Process through pure medium request and public response projections.</summary>
     /// <remarks>Registration resolves no runtime. Projections must perform no reads, writes or orchestration.
     /// The runtime validates the projected canonical input and owns authorization and bounded execution.
@@ -356,10 +443,22 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         ArgumentNullException.ThrowIfNull(project);
         var projection = ServiceApiProjection.ProjectEphemeralProcess<TRequest, TResponse, TInput, TOutput>(
             declaration, operationId, process, http, scopePolicies);
+        var success = projection.Operation.Results.Single(item => item.Kind == ApiResultKind.Success).Http!.StatusCode;
+        return MapTerminal<TRequest, TInput, TOutput>(endpoints, declaration, resolveRuntime, operationId,
+            projection, bind, output => Results.Json(project(output), statusCode: success), authorizationPolicyResolver);
+    }
+
+    static RouteHandlerBuilder MapTerminal<TRequest, TInput, TOutput>(IEndpointRouteBuilder endpoints,
+        ExecutionDefinitionDocument declaration, Func<IServiceProvider, ServiceRuntime> resolveRuntime, string operationId,
+        ApiEndpoint projection, Func<HttpContext, TRequest, TInput> bind, Func<TOutput, IResult> respond,
+        AspNetAuthorizationPolicyResolver? authorizationPolicyResolver)
+    {
         var readOutput = ObservationMaterializer.PrepareJsonValue<TOutput>(OutcomeJson, ObservationBytesJsonEncoding.Base64String);
+        var reader = HttpRequestBindingSupport.Prepare(projection.Operation);
         return endpoints.MapApiEndpoint(projection, async (OperationContext context, HttpContext request) =>
         {
-            var body = await HttpRequestBindingSupport.ReadOperationBodyAsync(request, projection.Operation, context.CancellationToken).ConfigureAwait(false);
+            var (body, failure) = await reader.ReadAsync(request, context.CancellationToken).ConfigureAwait(false);
+            if (failure is not null) return failure;
             var input = bind(request, (TRequest)body!);
             var runtime = ResolveRuntime(declaration, resolveRuntime, request.RequestServices);
             try
@@ -370,8 +469,7 @@ public static partial class ServiceEndpointRouteBuilderExtensions
                 {
                     var value = result.Outcome?.Decision.State.Terminal.Detail?.Value?.Value
                         ?? throw new InvalidOperationException("Completed Process returned no public value.");
-                    return Results.Json(project(readOutput(value)!),
-                        statusCode: projection.Operation.Results.Single(item => item.Kind == ApiResultKind.Success).Http!.StatusCode);
+                    return respond(readOutput(value)!);
                 }
                 // Failed execution carries internal evidence; classifier rejections contain only selected public diagnostics.
                 if (result.Kind == ApiResultKind.DomainError && result.Outcome is not null)
@@ -410,11 +508,11 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(bind);
         var projection = ServiceApiProjection.ProjectProcessInput<TRequest>(declaration, operationId, http, scopePolicies);
+        var reader = HttpRequestBindingSupport.Prepare(projection.Operation);
         return endpoints.MapApiEndpoint(projection, async (OperationContext context, HttpContext requestHttp) =>
         {
-            var request = await ProcessApiRequestSupport.ReadRequestAsync<TRequest>(requestHttp, projection.Operation,
-                context.CancellationToken).ConfigureAwait(false)
-                ?? throw new BadHttpRequestException("A Process command body is required.");
+            var (request, failure) = await ProcessApiRequestSupport.ReadRequestAsync<TRequest>(reader, requestHttp, context.CancellationToken).ConfigureAwait(false);
+            if (failure is not null) return failure;
             var input = bind(requestHttp, request);
             var runtime = ResolveRuntime(declaration, resolveRuntime, requestHttp.RequestServices);
             var result = await runtime.StartAsync(context, operationId, input.Command, input.Idempotency,
@@ -456,11 +554,11 @@ public static partial class ServiceEndpointRouteBuilderExtensions
             throw new ArgumentOutOfRangeException(nameof(maximumWait), "A positive finite timer duration is required.");
         var projection = ServiceApiProjection.ProjectProcessEntityCommand<TRequest, TResponse, TPending>(
             declaration, startOperationId, resultOperationId, http, scopePolicies);
+        var reader = HttpRequestBindingSupport.Prepare(projection.Operation);
         return endpoints.MapApiEndpoint(projection, async (OperationContext context, HttpContext requestHttp) =>
         {
-            var request = await ProcessApiRequestSupport.ReadRequestAsync<TRequest>(requestHttp, projection.Operation,
-                context.CancellationToken).ConfigureAwait(false)
-                ?? throw new BadHttpRequestException("A Process command body is required.");
+            var (request, failure) = await ProcessApiRequestSupport.ReadRequestAsync<TRequest>(reader, requestHttp, context.CancellationToken).ConfigureAwait(false);
+            if (failure is not null) return failure;
             var input = bind(requestHttp, request);
             var runtime = ResolveRuntime(declaration, resolveRuntime, requestHttp.RequestServices);
             var start = await runtime.StartAsync(context, startOperationId, input.Command, input.Idempotency,
@@ -519,11 +617,11 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         Func<ServiceRuntime, OperationContext, TRequest, HttpContext, ValueTask<ServiceOperationResult<TOutcome>>> invoke,
         AspNetAuthorizationPolicyResolver? authorizationPolicyResolver) where TRequest : class where TOutcome : class
     {
+        var reader = HttpRequestBindingSupport.Prepare(projection.Operation);
         return endpoints.MapApiEndpoint(projection, async (OperationContext context, HttpContext http) =>
         {
-            var request = await ProcessApiRequestSupport.ReadRequestAsync<TRequest>(http, projection.Operation,
-                context.CancellationToken).ConfigureAwait(false)
-                ?? throw new BadHttpRequestException("A native Process request body is required.");
+            var (request, failure) = await ProcessApiRequestSupport.ReadRequestAsync<TRequest>(reader, http, context.CancellationToken).ConfigureAwait(false);
+            if (failure is not null) return failure;
             var runtime = ResolveRuntime(declaration, resolveRuntime, http.RequestServices);
             var result = await invoke(runtime, context, request, http).ConfigureAwait(false);
             return ProjectProcessOutcome(projection, result);
@@ -561,11 +659,11 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         ArgumentNullException.ThrowIfNull(bind);
         ArgumentNullException.ThrowIfNull(project);
         var projection = ServiceApiProjection.ProjectQuery<TRequest, TResponse>(declaration, operationId, http, scopePolicies);
+        var reader = HttpRequestBindingSupport.Prepare(projection.Operation);
         return endpoints.MapApiEndpoint(projection, async (OperationContext context, HttpContext requestHttp) =>
         {
-            var request = await ProcessApiRequestSupport.ReadRequestAsync<TRequest>(requestHttp, projection.Operation,
-                context.CancellationToken).ConfigureAwait(false)
-                ?? throw new BadHttpRequestException("A query request is required.");
+            var (request, failure) = await ProcessApiRequestSupport.ReadRequestAsync<TRequest>(reader, requestHttp, context.CancellationToken).ConfigureAwait(false);
+            if (failure is not null) return failure;
             var runtime = ResolveRuntime(declaration, resolveRuntime, requestHttp.RequestServices);
             var result = await runtime.EvaluateAsync(context, operationId,
                 RelationQueryApiEndpointOptions.CreateConventionalEvaluationId(requestHttp, projection.Operation), bind(request)).ConfigureAwait(false);

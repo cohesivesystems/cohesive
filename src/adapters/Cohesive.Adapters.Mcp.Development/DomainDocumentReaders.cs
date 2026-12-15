@@ -15,6 +15,8 @@ namespace Cohesive.Adapters.Mcp.Development;
 // Domain dispatch stays outside the protocol-independent workspace. Original serializers own integrity.
 internal static class DomainDocumentReaders
 {
+    internal const string RelationKind = "relation-query";
+
     internal static readonly IReadOnlyDictionary<string, Func<JsonElement, WorkspaceDocument>> Readers =
         new Dictionary<string, Func<JsonElement, WorkspaceDocument>>
         {
@@ -39,7 +41,7 @@ internal static class DomainDocumentReaders
         };
         var fingerprint = document.DefinitionFingerprint;
         return new(new(new(id), null, new(fingerprint.Algorithm, fingerprint.Canonicalization, fingerprint.Value)),
-            "relation-query", document.Metadata?.Name ?? (document.Definition is QueryDefinition named ? named.Name.Value : id),
+            RelationKind, document.Metadata?.Name ?? (document.Definition is QueryDefinition named ? named.Name.Value : id),
             JsonSerializer.Deserialize<JsonElement>(RelationQueryJsonSerializer.Serialize(document)),
             string.IsNullOrWhiteSpace(document.Metadata?.SourceUri) ? null : new(document.Metadata.SourceUri), null,
             validation, true,

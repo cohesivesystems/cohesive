@@ -3,6 +3,15 @@
 Author typed source through the domain's authoring API. Lowering produces canonical domain documents;
 these documents are derived artifacts and must not be edited. Inspect source references to locate the owner.
 
+Use `learn(topic: "capabilities")` for the SDK index or `learn(query: "atomic database transaction")` to find a guide by goal.
+The standalone `cohesive find` and `cohesive learn` commands use the same catalog.
+Pass an exact definition `id` to `check` with the expected snapshot to validate just that subject.
+
+For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
+bind keyed lookup and submit, and recover a typed business rejection. For persistent work in a mapped PostgreSQL
+entity, `learn(topic: "entity-delivery")` shows how to bind receipt transitions and recover a lost reply.
+An `optional: true` lookup hit requires adding the indicated package at the listed version and restoring.
+
 Use `workspace` to discover exported scope and retain its snapshotId. Use `resolve` to find identities and
 `inspect` to retrieve document subtrees and sourceMappings with optional portable line locations. Missing
 locations must not be guessed from descriptions. Use `references` to discover direct consumers before editing;

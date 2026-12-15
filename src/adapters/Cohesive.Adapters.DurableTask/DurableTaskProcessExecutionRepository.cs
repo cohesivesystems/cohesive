@@ -1,3 +1,4 @@
+using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
 using System.Diagnostics;
 using Cohesive.Execution;
@@ -246,9 +247,27 @@ public sealed class DurableTaskProcessExecutionRepository :
             : MapCurrent(metadata);
     }
 
-    async ValueTask<ProcessExecutionTraceReadResult> GetCurrentTracesAsync(
-        OperationContext context,
-        string processId)
+    /// <summary>Reads payload-free recovery evidence for a physical execution. Uses the same retained
+    /// terminal artifact as trace reads, including the handoff for a failed root orchestration.</summary>
+    /// <param name="context">Read lifetime and cancellation.</param>
+    /// <param name="processId">Physical scheduler instance identity.</param>
+    /// <param name="plan">Exact plan for the retained execution.</param>
+    /// <returns>Evidence only for Available. Running and unavailable artifacts remain distinct.</returns>
+    public async ValueTask<(ProcessExecutionTraceReadState State, ProcessCompensationEvidence? Evidence)> GetCompensationAsync(
+        OperationContext context, string processId, CompiledProcessPlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentException.ThrowIfNullOrWhiteSpace(processId);
+        ArgumentNullException.ThrowIfNull(plan);
+        context.ThrowIfCancellationRequested();
+        if (currentClient is null)
+            throw new NotSupportedException("Compensation inspection requires a canonical Durable Task client.");
+        var (state, result) = await ReadCurrentArtifactAsync(context, processId).ConfigureAwait(false);
+        return (state, result?.InspectCompensation(plan));
+    }
+
+    async ValueTask<(ProcessExecutionTraceReadState State, DurableTaskSequentialProcessResult? Result)> ReadCurrentArtifactAsync(
+        OperationContext context, string processId)
     {
         var metadata = await currentClient!.GetInstanceAsync(
             processId,
@@ -256,7 +275,7 @@ public sealed class DurableTaskProcessExecutionRepository :
             context.CancellationToken).ConfigureAwait(false);
         if (metadata is null || !IsCurrentProcess(metadata))
         {
-            return ProcessExecutionTraceReadResult.NotFound();
+            return (ProcessExecutionTraceReadState.NotFound, null);
         }
 
         var execution = MapCurrent(metadata);
@@ -268,11 +287,20 @@ public sealed class DurableTaskProcessExecutionRepository :
                     metadata,
                     "contains a terminal canonical result while its task-hub execution is not terminal");
             }
-            return ProcessExecutionTraceReadResult.InProgress();
+            return (ProcessExecutionTraceReadState.InProgress, null);
         }
         var result = await ReadTerminalResultAsync(context, metadata, execution).ConfigureAwait(false);
-        if (result is null)
-            return ProcessExecutionTraceReadResult.TerminalArtifactUnavailable();
+        return result is null
+            ? (ProcessExecutionTraceReadState.TerminalArtifactUnavailable, null)
+            : (ProcessExecutionTraceReadState.Available, result);
+    }
+
+    async ValueTask<ProcessExecutionTraceReadResult> GetCurrentTracesAsync(
+        OperationContext context,
+        string processId)
+    {
+        var (state, result) = await ReadCurrentArtifactAsync(context, processId).ConfigureAwait(false);
+        if (result is null) return new(state);
         var missingTracePrefixCount = result.Evidence.Length - result.Traces.Length;
         return ProcessExecutionTraceReadResult.Available(new(
             ProcessExecutionTraceArtifact.CurrentSchemaVersion,
@@ -315,7 +343,9 @@ public sealed class DurableTaskProcessExecutionRepository :
         }
         var result = await ReadTerminalResultAsync(context, metadata, execution).ConfigureAwait(false);
         if (result is null)
-            return ProcessExecutionValueReadResult.TerminalArtifactUnavailable(values);
+            return metadata.RuntimeStatus is ModernOrchestrationStatus.Failed or ModernOrchestrationStatus.Terminated
+                ? new(ProcessExecutionValueReadState.ExecutionFailed, values)
+                : ProcessExecutionValueReadResult.TerminalArtifactUnavailable(values);
         return ProcessExecutionValueReadResult.Available(new(
             values.Definition,
             values.ProcessInstanceId,

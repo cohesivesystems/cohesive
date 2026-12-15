@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using Cohesive.Execution;
 using Cohesive.Model;
+using Cohesive.Prelude;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Transitions.Compilation;
 using Cohesive.Transitions.Execution;
@@ -62,12 +63,21 @@ public sealed class TransitionInputGenerationException : NotSupportedException
 
 public static partial class TransitionAssurance
 {
+    /// <summary>Executes a parameterless command with the caller's invocation identity.</summary>
+    public static OfflineTransitionResult<TEntity, TOutcome> Execute<TEntity, TOutcome>(
+        this TransitionProbe<TEntity, Unit, TOutcome> probe, TEntity before, ActivationId invocation)
+        where TEntity : notnull
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        return probe.Execute(before, default, invocation);
+    }
+
     /// <summary>Compiles once for typed, offline probing of an existing entity transition.</summary>
     /// <param name="transition">Canonical production transition to reuse without rewriting its rules.</param>
     /// <returns>A reusable, non-committing typed runner and boundary-input proposer.</returns>
     /// <exception cref="ArgumentNullException">Transition is null.</exception>
     /// <exception cref="ArgumentException">Compilation fails; the message includes its diagnostics.</exception>
-    /// <exception cref="NotSupportedException">The transition creates a subject or requires machine bindings.</exception>
+    /// <exception cref="NotSupportedException">The transition creates a subject.</exception>
     public static TransitionProbe<TEntity, TInput, TOutcome> Prepare<TEntity, TInput, TOutcome>(
         Transition<TEntity, TInput, TOutcome> transition) where TEntity : notnull
     {
@@ -149,7 +159,8 @@ public sealed partial class TransitionProbe<TEntity, TInput, TOutcome> where TEn
         }
     }
 
-    TransitionInputCases<TInput> GenerateInputs(TEntity before, TInput seed, int minimum, int maximum, CaseBudget budget)
+    TransitionInputCases<TInput> GenerateInputs(TEntity before, TInput seed, int minimum, int maximum, CaseBudget budget,
+        IReadOnlyDictionary<FieldPath, StateIntegerRange>? inputRanges = null)
     {
         budget.RequireRoom(0);
         if (minimum > maximum) throw new ArgumentOutOfRangeException(nameof(minimum));
@@ -170,7 +181,7 @@ public sealed partial class TransitionProbe<TEntity, TInput, TOutcome> where TEn
         var nodes = ImmutableArray.CreateBuilder<ExecutionNodeId>();
         foreach (var rule in GenerationGuards)
         {
-            nodes.Add(rule.Id);
+            if (!nodes.Contains(rule.Id)) nodes.Add(rule.Id);
             if (rule.Input is not { } path) continue;
             if (!template.TryGetField(path, out var original))
                 throw new ArgumentException($"Missing command field {path}.", nameof(seed));
@@ -181,14 +192,15 @@ public sealed partial class TransitionProbe<TEntity, TInput, TOutcome> where TEn
                     Add(template.WithField(path, ObservationValue.FromBool(value)), rule.Id);
                 continue;
             }
-            if (!original.TryGetInt32(out var seedValue) || seedValue < minimum || seedValue > maximum)
+            var range = inputRanges?.GetValueOrDefault(path, new(minimum, maximum)) ?? new(minimum, maximum);
+            if (!original.TryGetInt32(out var seedValue) || seedValue < range.Minimum || seedValue > range.Maximum)
                 throw new ArgumentOutOfRangeException(nameof(seed), "Invalid Int32 seed or outside supplied bounds.");
             var number = rule.Constant ?? ReadInteger(state, rule.Fields.Single());
             // Use Int64 for neighbor arithmetic, then clip to the declared Int32 profile.
-            long[] values = [minimum, -1, 0, 1, maximum, (long)number - 1, number, (long)number + 1];
+            long[] values = [range.Minimum, -1, 0, 1, range.Maximum, (long)number - 1, number, (long)number + 1];
             foreach (var value in values)
             {
-                if (value < minimum || value > maximum) continue;
+                if (value < range.Minimum || value > range.Maximum) continue;
                 var candidate = template.WithField(path, ObservationValue.FromInt64(value));
                 Add(candidate, rule.Id);
             }
@@ -197,7 +209,7 @@ public sealed partial class TransitionProbe<TEntity, TInput, TOutcome> where TEn
             p.Deserialize<TInput>() ?? throw new InvalidOperationException("No typed generated input."), [.. sources[p]]))], nodes.ToImmutable(), minimum, maximum, budget.Remaining);
     }
 
-    sealed record Guard(ExecutionNodeId Id, bool Boolean, FieldPath? Input, FieldPath[] Fields, int? Constant);
+    sealed record Guard(ExecutionNodeId Id, bool Boolean, FieldPath? Input, FieldPath[] Fields, int? Constant, bool MachineGuard = false, bool SelectedGuard = true);
 
     sealed record GuardInspection(ImmutableArray<Guard> Guards, TransitionGenerationDiagnostic? Diagnostic = null);
 
@@ -205,7 +217,29 @@ public sealed partial class TransitionProbe<TEntity, TInput, TOutcome> where TEn
     {
         try
         {
-            return new([.. plan.Definition.Preconditions.Select(r => Resolve(r.Id, r.Predicate))]);
+            var guards = plan.Definition.Preconditions.Select(r => Resolve(r.Id, r.Predicate)).ToList();
+            if (plan.Definition.MachineBinding is { } machine)
+            {
+                FieldPath? discriminator = null;
+                foreach (var (name, state) in machine.States)
+                {
+                    if (state.Assignments is not [var assignment] ||
+                        assignment.Value.Value is not { } value ||
+                        state.Predicate != Expr.Eq(Expr.Field(TransitionBindingIds.Observation, assignment.Path), Expr.Const(value)) ||
+                        discriminator is { } other && assignment.Path != other)
+                        throw Unsupported(plan.Definition.Body.Id, $"State '{name}' needs a single mapped discriminator field.");
+                    discriminator = assignment.Path;
+                }
+                foreach (var edge in plan.MachineEdges)
+                    for (var index = 0; index < edge.AdmissionGuards.Length; index++)
+                    {
+                        var predicate = edge.AdmissionGuards[index];
+                        if (predicate is ConstantExpr { Value.Kind: ObservationValueKind.Bool }
+                            or LiteralExpr { Value.Kind: ObservationValueKind.Bool }) continue;
+                        guards.Add(Resolve(edge.Edge, predicate) with { MachineGuard = true, SelectedGuard = index == edge.SelectedGuardIndex });
+                    }
+            }
+            return new([.. guards]);
         }
         catch (TransitionInputGenerationException error)
         {
@@ -229,11 +263,19 @@ public sealed partial class TransitionProbe<TEntity, TInput, TOutcome> where TEn
                     input = path;
                     contract = plan.Definition.Input.Type!;
                     break;
+                case FieldExpr field when field.Binding == TransitionBindingIds.Input && input is null:
+                    path = field.Path;
+                    input = path;
+                    contract = plan.Definition.Input.Type!;
+                    break;
                 case FieldExpr field when IsState(field):
                     path = field.Path;
                     fields.Add(path);
                     contract = plan.Definition.Observation.Type!;
                     break;
+                case LiteralExpr typed when kind == ScalarTypeKind.Int32 && typed.Value.TryGetInt32(out var threshold):
+                    constant = threshold;
+                    return;
                 case ConstantExpr literal when kind == ScalarTypeKind.Int32 && literal.Value.TryGetInt32(out var number):
                     constant = number;
                     return;

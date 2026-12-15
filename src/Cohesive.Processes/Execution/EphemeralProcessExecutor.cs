@@ -11,20 +11,34 @@ namespace Cohesive.Processes.Execution;
 /// <summary>Prepared, invocation-local execution of a finite Process through the canonical interpreter.</summary>
 /// <remarks>
 /// The executor retains only immutable preparation. Each invocation owns its continuation and host evidence;
-/// there is no scheduler, checkpoint store, mutation retry, or recovery after interruption. Entity writes performed by
-/// the host are real writes and are not rolled back by cancellation or a later failure. Hosts must enforce
-/// authorization and conditional commits and must not produce interaction emissions. Whole-definition atomicity
-/// requires a different, qualified realization and is rejected here before invoking a host.
+/// there is no scheduler, checkpoint store, mutation retry, or recovery after interruption. Ordinary hosts commit independently.
+/// An atomic binding supplies all operations within one transaction and publishes only on terminal success.
+/// Hosts must enforce authorization and conditional commits and must not produce interaction emissions.
 /// </remarks>
 public sealed class EphemeralProcessExecutor
 {
+    readonly IAtomicProcessBinding? atomic;
+
+    /// <summary>Prepare an atomic realization. An ordinary host cannot be substituted at invocation.</summary>
+    public static EphemeralProcessExecutor BindAtomic(IAtomicProcessBinding binding)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        if (binding.Plan.Definition.AtomicIsolation != binding.Isolation || !Enum.IsDefined(binding.Isolation))
+            throw new ArgumentException("The binding must supply the exact declared atomic isolation level.", nameof(binding));
+        return new(binding.Plan, binding);
+    }
+
     /// <summary>Admits a plan once, without resolving or invoking any physical operation.</summary>
     /// <exception cref="ArgumentNullException">The plan is null.</exception>
     /// <exception cref="ArgumentException">The plan needs an unsupported construct or atomic scope.</exception>
-    public EphemeralProcessExecutor(CompiledProcessPlan plan)
+    public EphemeralProcessExecutor(CompiledProcessPlan plan) : this(plan, null) { }
+
+    EphemeralProcessExecutor(CompiledProcessPlan plan, IAtomicProcessBinding? atomic)
     {
+        this.atomic = atomic;
         ArgumentNullException.ThrowIfNull(plan);
-        Realization = Realize(plan);
+        Realization = atomic is null ? Realize(plan)
+            : ProcessInterpreterRealizationCompiler.Compile(plan, atomic.Capabilities, ProcessExecutionLifetime.Ephemeral);
         var validation = Diagnostics(Realization);
         if (!validation.IsValid)
             throw new ArgumentException(string.Join("; ", validation.Diagnostics.Select(d => $"{d.Code}: {d.Message}")), nameof(plan));
@@ -88,6 +102,7 @@ public sealed class EphemeralProcessExecutor
     /// <param name="activationContext">Explicit authority, lineage and activation-local delivery policy.</param>
     /// <param name="host">Invocation-scoped physical operations; must honor cancellation and emit no interactions.</param>
     /// <param name="timeout">Positive finite cancellation budget, measured using the context's time provider.</param>
+    /// <param name="attribution">Optional admitted start context for scoped reads.</param>
     /// <returns>Canonical terminal decision, including output and ordered execution evidence.</returns>
     /// <remarks>The deadline requests cancellation; it cannot forcibly interrupt an uncooperative host. This method
     /// waits for host quiescence rather than abandon a potentially writing task. Cancellation or an exception can
@@ -96,13 +111,31 @@ public sealed class EphemeralProcessExecutor
     /// <exception cref="ArgumentOutOfRangeException">Timeout is not positive and representable by a timer.</exception>
     /// <exception cref="OperationCanceledException">Caller cancellation or deadline is observed; writes may have committed.</exception>
     /// <exception cref="EphemeralProcessExecutionException">Host execution or canonical evidence validation fails; earlier outcomes are retained.</exception>
-    public async ValueTask<EphemeralProcessResult> ExecuteAsync(OperationContext context,
+    public ValueTask<EphemeralProcessResult> ExecuteAsync(OperationContext context,
         ProcessContinuationIdentity continuation, PortableValue input, ProcessActivationContext activationContext,
-        IAsyncProcessReferenceHost host, TimeSpan timeout)
+        IAsyncProcessReferenceHost host, TimeSpan timeout, ProcessControlCommandContext? attribution = null)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        if (atomic is not null) throw new InvalidOperationException("Only the transaction-bound host can execute this Process.");
+        return ExecuteCoreAsync(context, continuation, input, activationContext, host, timeout, attribution);
+    }
+
+    /// <summary>Execute one atomic attempt. A failed decision aborts all operations. Exceptions during commit
+    /// can mean an unknown outcome and never cause automatic retry.</summary>
+    public ValueTask<EphemeralProcessResult> ExecuteAtomicAsync(OperationContext context,
+        ProcessContinuationIdentity continuation, PortableValue input, ProcessActivationContext activationContext,
+        TimeSpan timeout, ProcessControlCommandContext? attribution = null)
+    {
+        if (atomic is null) throw new InvalidOperationException("An atomic Process binding is required.");
+        return ExecuteCoreAsync(context, continuation, input, activationContext, null, timeout, attribution);
+    }
+
+    async ValueTask<EphemeralProcessResult> ExecuteCoreAsync(OperationContext context,
+        ProcessContinuationIdentity continuation, PortableValue input, ProcessActivationContext activationContext,
+        IAsyncProcessReferenceHost? host, TimeSpan timeout, ProcessControlCommandContext? attribution)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(activationContext);
-        ArgumentNullException.ThrowIfNull(host);
         if (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > uint.MaxValue - 1)
             throw new ArgumentOutOfRangeException(nameof(timeout));
         if (activationContext.Delivery.Durability != InteractionDurabilityDemand.ActivationLocal)
@@ -114,16 +147,24 @@ public sealed class EphemeralProcessExecutor
         var state = ProcessReferenceInterpreter.Create(Plan, continuation, input);
         var activation = new ProcessActivation(new("ephemeral/0"), ProcessActivationCause.Start,
             context.UtcNow, activationContext);
-        var observedHost = new ObservedHost(host);
+        await using var session = atomic is null ? null
+            : await atomic.BeginAsync(scoped, activationContext).ConfigureAwait(false);
+        var observedHost = new ObservedHost(session ?? host ?? throw new InvalidOperationException("Missing atomic session."), attribution);
         try
         {
-            var decision = await ProcessReferenceInterpreter.ActivateAsync(scoped, Plan, state, activation, observedHost).ConfigureAwait(false);
+            var decision = await ProcessReferenceInterpreter.ReduceAsync(scoped, Plan, state, activation, observedHost).ConfigureAwait(false);
             if (!decision.Emissions.IsEmpty)
                 throw new InvalidOperationException("The ephemeral host produced interactions without a qualified delivery boundary; writes may already have committed.");
             if (decision.Disposition is not (ProcessActivationDisposition.Completed or ProcessActivationDisposition.Failed
                 or ProcessActivationDisposition.Cancelled or ProcessActivationDisposition.Rejected))
                 throw new InvalidOperationException("Ephemeral execution did not terminate; no background continuation was admitted.");
-            return new(decision, Snapshot());
+            var evidence = Snapshot();
+            if (session is not null && decision.Disposition == ProcessActivationDisposition.Completed)
+            {
+                scoped.ThrowIfCancellationRequested();
+                await session.CommitAsync(scoped.CancellationToken).ConfigureAwait(false);
+            }
+            return new(decision, evidence);
         }
         catch (OperationCanceledException exception)
         {
@@ -138,7 +179,7 @@ public sealed class EphemeralProcessExecutor
             observedHost.Results.ToImmutableDictionary(), observedHost.InFlight);
     }
 
-    sealed class ObservedHost(IAsyncProcessReferenceHost inner) : IAsyncProcessReferenceHost
+    sealed class ObservedHost(IAsyncProcessReferenceHost inner, ProcessControlCommandContext? attribution) : IAsyncProcessReferenceHost
     {
         internal Dictionary<ExecutionNodeId, ProcessOperationResult> Results { get; } = [];
         internal ExecutionNodeId? InFlight { get; private set; }
@@ -152,6 +193,7 @@ public sealed class EphemeralProcessExecutor
         public async ValueTask<ProcessOperationResult> EvaluateRelationAsync(OperationContext context, ProcessRelationEvaluation evaluation)
         {
             InFlight = evaluation.Node;
+            if (attribution is not null) evaluation = evaluation.WithInvocationStartContext(attribution);
             return Observe(evaluation.Node, await inner.EvaluateRelationAsync(context, evaluation).ConfigureAwait(false), replaceFailedRead: evaluation.Policy is { MaxAttempts: > 1 });
         }
 

@@ -8,6 +8,8 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("Cohesive.Storage")]
 // Native preparation shares owner-scoped success-only slots with semantic preparation.
 [assembly: InternalsVisibleTo("Cohesive.Adapters.Postgres")]
+// Share a request-local anonymous principal without taking an HTTP dependency in the core.
+[assembly: InternalsVisibleTo("Cohesive.Adapters.AspNet")]
 
 [assembly: InternalsVisibleTo("Cohesive.Tests")]
 [assembly: InternalsVisibleTo("Cohesive.Relations.Benchmarks")]

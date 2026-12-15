@@ -1027,7 +1027,8 @@ public sealed partial class MaterializationRebuildProcessConformanceTests
             var workerChildAdapter = new ProcessChildDurableOperationAdapter(
                 runtime: workerRuntime,
                 planResolver: new ProcessChildPlanCatalog([artifacts.Leaf.WorkerPlan]),
-                supportedRequests: [artifacts.Leaf.WorkerInvocationRequest]);
+                parent: artifacts.Leaf.CoordinatorPlan,
+                request: artifacts.Leaf.WorkerInvocationRequest);
             var workerDelay = delayWorkerInvocation
                 ? new DelayedOperationAdapter(workerChildAdapter)
                 : null;
@@ -1091,14 +1092,16 @@ public sealed partial class MaterializationRebuildProcessConformanceTests
             var promotionChildAdapter = new ProcessChildDurableOperationAdapter(
                 runtime: promotionRuntime,
                 planResolver: new ProcessChildPlanCatalog([artifacts.PromotionWorkerPlan]),
-                supportedRequests: [artifacts.PromotionInvocationRequest]);
+                parent: artifacts.ParentPlan,
+                request: artifacts.PromotionInvocationRequest);
             var promotionDelay = delayPromotionInvocation
                 ? new DelayedOperationAdapter(promotionChildAdapter)
                 : null;
             var leafChildAdapter = new ProcessChildDurableOperationAdapter(
                 runtime: leafRuntime,
                 planResolver: new ProcessChildPlanCatalog([artifacts.Leaf.CoordinatorPlan]),
-                supportedRequests: [artifacts.LeafInvocationRequest]);
+                parent: artifacts.ParentPlan,
+                request: artifacts.LeafInvocationRequest);
             var leafDelay = delayLeafInvocation
                 ? new DelayedOperationAdapter(leafChildAdapter)
                 : null;

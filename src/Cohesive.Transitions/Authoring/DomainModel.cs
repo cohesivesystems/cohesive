@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using Cohesive.Prelude;
 using Cohesive.Transitions.Model;
 
@@ -35,6 +36,16 @@ public abstract class DomainModel : IAuthoringModel
     /// <exception cref="InvalidOperationException">The model is frozen.</exception>
     /// <exception cref="ArgumentException">An entity identity is duplicated.</exception>
     protected void Discover(DomainDiscovery discovery) => definition.Edit(() => builder.Discover(discovery));
+
+    /// <summary>Registers the catalog and initializes one public, privately set entity auto-property per included type.</summary>
+    [RequiresUnreferencedCode("Preserve the domain's entity handle properties and private setters.")]
+    [RequiresDynamicCode("Handle selection closes generic methods for the discovered types.")]
+    protected void DiscoverHandles(DomainDiscovery discovery) =>
+        Discover(discovery, staged =>
+        {
+            DiscoveredHandleProperties.Initialize(this, discovery, staged);
+            return true;
+        });
 
     /// <summary>Registers discovery and assigns a caller-selected group of typed handles.</summary>
     /// <typeparam name="TResult">Projected handle group.</typeparam>

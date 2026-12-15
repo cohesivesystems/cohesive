@@ -11,6 +11,20 @@ namespace Cohesive.Storage.Materialization;
 /// <summary>Entry point for deterministic C# authoring of canonical materialization definitions.</summary>
 public static class Materialization
 {
+    /// <summary>Declares a retained change feed for each input of a rooted projection.</summary>
+    /// <typeparam name="TResult">Nested result type of the projection.</typeparam>
+    /// <param name="id">Stable logical view identity.</param>
+    /// <param name="relation">Exact relation used for hydration and dependency tracking.</param>
+    /// <returns>A builder for the baseline and incremental feed plan.</returns>
+    /// <exception cref="ArgumentException">The identity is undefined or the relation is null.</exception>
+    /// <exception cref="NotSupportedException">The relation requires more than one root or non-page acquisition.</exception>
+    public static RootedSynchronizationBuilder<TResult> Synchronize<TResult>(
+        MaterializationId id, RootedRelation<TResult> relation) where TResult : class => new(id, relation);
+
+    /// <summary>Publishes the complete value of a typed query separately for each invocation key.</summary>
+    public static PerInputMaterialization<TInput, TResult> DefinePerInput<TInput, TResult>(
+        MaterializationId id, RelationQuery<TInput, TResult> query) where TInput : notnull => new(id, query);
+
     /// <summary>Materializes the complete output of an admitted typed rooted relation.</summary>
     /// <typeparam name="TResult">Nested result observation type.</typeparam>
     /// <param name="id">Stable materialization identity.</param>

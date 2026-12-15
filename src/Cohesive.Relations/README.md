@@ -1,5 +1,29 @@
 # Cohesive.Relations
 
+[Order nested children and move them between roots](rooted-view.md)
+
+[Discover and export typed queries](query-export.md)
+
+## Maintaining a nested document index
+
+Start with [the Load Search binding](../../eng/examples/load-search/LoadSearch.cs) for paginated backfill and incremental changes across stores. Declare a `RootedRelation<T>`, bind batched readers with `RootedPageSources`, and use the PostgreSQL adapter's `PostgresRootedView<TRoot, TDocument>`. Call `InitializeAsync` and `BackfillAsync` before `GetAsync` or `ApplyAsync(before, after)`. The [example and recovery guide](../../eng/examples/load-search/README.md) covers page limits, safe reader concurrency, recovery and plan changes.
+
+For a page with several independent child collections, `ReadPageAsync` can assemble each
+collection directly from admitted rows. For example, two stops and three notes require five
+child projections instead of six combinations with two projections each. This applies to
+optional left traversals with direct field mappings and one root-owned inverse per collection.
+Forward lookups can extend a branch. A missing forward target, a field that reads a sibling,
+a filter, tight execution bounds or active evaluation telemetry can require the general evaluator.
+Both paths use the same reads, dependency keys, identity checks and collection ordering.
+`EvaluateInMemoryAsync` continues to return the full flat result and evidence.
+
+## Try a projection locally
+
+In a .NET 10 console project with `Cohesive.Relations` installed, replace `Program.cs` with
+the first [DTO projection](docs/GETTING_STARTED.md#common-local-dto-projection) and run
+`dotnet run`. The guide ships in the package. It maps one load without a database
+and prints the summary for `load-42`.
+
 ## Instance composition
 
 `QueryModel` optionally groups instance-owned typed queries. Its `Queries` property exposes the same
@@ -113,6 +137,24 @@ var loadSearch = searchDocuments.BuildRelation(dto => dto.Id);
 The same traversal may become an in-memory lookup, a PostgreSQL join, bounded source reads followed by local
 correlation, or another capability-compatible realization. The relation itself does not change.
 
+## Author a single-extent schema mapping
+
+`Cohesive.Relations.Migrations.SchemaMapping` interprets a summary extent over an operational schema. Supply two exact `ClrShapeGraphBuildResult` snapshots and the operational `RelationshipCatalog`. Each mapped extent declares one required string field with `FieldRole.Identity`. The mapping derives its identity assignment from these fields.
+
+```csharp
+var mapping = SchemaMapping.Define<OrderSummary, Order>(
+    new RelationId("order-summary-over-sales"), summarySchema, salesSchema, relationships,
+    (summary, order) =>
+    {
+        var region = order.Via(orderCustomer).Via(customerRegion);
+        summary.Field(s => s.RegionCode, region, r => r.Code);
+    });
+
+var relation = mapping.Pullback();
+```
+
+The mapping document embeds the exact graphs and catalog and fingerprints their canonical JSON with the field clauses. The pullback produces an ordinary `RelationDefinition` through the structural core. Each distinct path prefix contributes one required forward traversal. This first profile admits direct, exact scalar assignments reached through required, non-null, single-valued acyclic paths. Runtime evidence of reference resolution, source-cut coverage, and destination parity belongs to migration execution. [Design and qualification plan](../../docs/design/relation-data-migrations.md)
+
 ## Use it for
 
 - DTO mapping and enrichment.
@@ -212,6 +254,11 @@ var definition = demand
     .Select((row, item) => new Availability(row.OrderId, item.Available))
     .BuildArrayQuery(id: new("availability"), name: new("Availability"), parameter: orderId);
 ```
+
+Use `orders.Join(ticketTotals, (o, t) => o.Id == t.OrderId && o.Remaining == t.Units).Left`
+when the next operation needs the existing order row. The left row appears once per matching
+pair. A left outer join also retains an unmatched left row.
+
 
 This is expression authoring, not `IQueryable` or deferred backend execution. `BuildArrayQuery` captures a
 `RelationQuery<TInput, TRow[]>`; adapters still own compilation and execution. It returns an empty array
@@ -333,3 +380,83 @@ invocation identity; the default is operation-local. `EvaluateAsync` accepts the
 results. These overloads delegate to the existing evaluation builder and Supply admission; parameters, partial
 root evidence and explicit partitions use the full builder. Source identities, evaluator binding and resource
 limits are explicit, with cancellation checked before enumeration and between roots.
+
+### Reading a relation with no input
+
+For a whole collection, capture the rows with `rows.BuildArrayQuery(id, name)`.
+Prepare the query with the same row and byte bounds as a parameterized query.
+With `Cohesive.Relations.Execution` in scope, `await reader.ReadAsync(ct)` returns
+the complete typed array. An empty collection returns an empty array. Capture
+rejects a query that declares an invocation parameter when this overload is used.
+
+## Grouped sums
+
+Project scalar or composite grouping keys and one or more exact sums into records or anonymous rows:
+
+```csharp
+var demand = lines.GroupBy(line => new { line.OrderId, line.Sku })
+    .Select(g => new { g.Key.OrderId, g.Key.Sku, Units = g.Sum(line => line.Quantity) });
+```
+
+Include every key component in the constructor (or project the entire key). Aliases and reordered
+fields are supported. Use a subsequent row projection to hide keys. The selector lowers to the
+same aggregate as explicit `Aggregate` authoring, with the same numeric and placement checks.
+
+### Integer totals and grouped predicates
+
+Widen the selector to sum Int32 fields into Int64. The next group can sum those
+totals directly. For example, given a quota per device and channel, keep devices
+whose total matches the expected reading and whose channels all stay within quota.
+
+```csharp
+var channels = readings.GroupBy(r => new { r.Device, r.Channel, r.Expected, r.Quota })
+    .Select(g => new { g.Key.Device, g.Key.Channel, g.Key.Expected, g.Key.Quota,
+        Units = g.Sum(r => (long)r.Units) });
+var devices = channels.GroupBy(c => new { c.Device, c.Expected })
+    .Where(g => g.Sum(c => c.Units) == g.Key.Expected && g.All(c => c.Units <= c.Quota))
+    .Select(g => new { g.Key.Device });
+```
+
+Built-in integer widening also works in projections and guarded left joins.
+For example, `required <= (stock == null ? 0L : (long)stock.Units)` keeps the
+comparison in the relation. Byte and Int16 values use the portable Int32 domain.
+Widening into Int64 uses the explicit `widenInt64` capability, including inside
+a conditional. Both checked and unchecked widening preserve the value. Narrowing,
+lifted numeric conversions and user-defined conversions remain unsupported.
+
+In memory and on PostgreSQL, Int32 and Int64 sums accumulate exactly and check
+the result width at each group boundary. A total outside the declared range fails.
+Since groups are unordered, an intermediate prefix can exceed that width if the
+group total fits. An empty sum is zero. Integer sums need no decimal range
+declaration. Decimal aggregates retain their existing evidence requirements.
+
+A grouped filter and the following projection share one distinct `Sum` and
+one distinct `All`. The projection can request a total the filter did not use.
+
+```csharp
+var usage = channels.GroupBy(c => c.Device)
+    .Where(g => g.All(c => c.Units <= c.Quota))
+    .Select(g => new { Device = g.Key, Total = g.Sum(c => c.Units) });
+```
+
+Both measures belong to one aggregate node before the filter. Repeating
+a selector in both clauses reuses its value. The declared numeric width
+still applies at that node, so choose a width that also fits rejected groups.
+For multiple distinct sums or checks, use grouped `Select` first and filter
+the projected fields.
+
+### Grouped stock coverage
+
+A grouped projection can return the key, `g.Sum(x => x.Quantity)` and
+`g.All(x => x.Covered)` together. To preserve an unmatched right row, use a
+left join and project a fallback such as `stock == null ? 0 : stock.Units`.
+The right shape needs a required, non-null scalar member to prove row presence.
+A matched row can still carry null in its other fields.
+
+For direct PostgreSQL reads, declare a compound primary key with
+`table.Identity(s => new { s.Location, s.Sku })`. Neither component is
+individually unique. For offline execution, bind the writer rows with
+`sources.BindRows(shape, stocks, s => new { s.Location, s.Sku })`.
+The offline key encoding accepts integer and text components and rejects
+duplicate tuples. Operations that require scalar observation-identity
+evidence still require a scalar identity mapping.

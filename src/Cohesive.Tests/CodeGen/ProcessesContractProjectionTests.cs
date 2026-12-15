@@ -102,6 +102,7 @@ public sealed class ProcessesContractProjectionTests
         Assert.Contains("export interface NormalizedExecutionTraceEvent", text, StringComparison.Ordinal);
         Assert.Contains("processOccurrence?: ProcessTraceOccurrenceEvidence | null;", text, StringComparison.Ordinal);
         Assert.Contains("requestOutcome?: RequestTerminalOutcomeId | null;", text, StringComparison.Ordinal);
+        Assert.Contains("settledResult?: ProcessOutputBinding | null;", text, StringComparison.Ordinal);
         Assert.Contains("export interface ProcessTraceOccurrenceEvidence", text, StringComparison.Ordinal);
         Assert.Contains("continuation?: ProcessContinuationIdentity | null;", text, StringComparison.Ordinal);
         Assert.Contains(

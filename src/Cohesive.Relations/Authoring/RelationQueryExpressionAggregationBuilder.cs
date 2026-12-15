@@ -68,6 +68,12 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
                 $"Grouping key type '{key.ReturnType}' does not match target field type '{typeof(TTarget)}'.",
                 nameof(key));
         }
+        return Group(owner.ResolveSelectorPath(target), key, bindings, assignmentSourceReference);
+    }
+
+    internal RelationQueryExpressionAggregateBuilder<TResult> Group(FieldPath target, LambdaExpression key,
+        IReadOnlyList<RelationQueryExpressionValueBinding> bindings, string? assignmentSourceReference = null)
+    {
         var reference = assignmentSourceReference ?? $"{sourceReference}/groupings/{groupings.Count}";
         RelationQueryExpressionAuthoring.RequireCarrierIndependentKey(key, "grouping", reference + "/key");
         var handles = owner.RequireBindings(key, bindings);
@@ -76,7 +82,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
             .LowerValue(key, handles, reference + "/key")
             .RequireValue();
         groupings.Add(new(
-            owner.ResolveSelectorPath(target),
+            target,
             lowered.Value,
             assignmentSource: RelationQueryExpressionAuthoring.Source(reference, "Expression-authored grouping."),
             keySource: lowered.Source));
@@ -247,6 +253,15 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         string? assignmentSourceReference = null)
     {
         ArgumentNullException.ThrowIfNull(target);
+        return Value(owner.ResolveSelectorPath(target), typeof(TTarget), operation, value, valueBindings,
+            filter, filterBindings, assignmentSourceReference);
+    }
+
+    internal RelationQueryExpressionAggregateBuilder<TResult> Value(
+        FieldPath target, Type targetType, AggregateOperator operation, LambdaExpression value,
+        IReadOnlyList<RelationQueryExpressionValueBinding> valueBindings, LambdaExpression? filter = null,
+        IReadOnlyList<RelationQueryExpressionValueBinding>? filterBindings = null, string? assignmentSourceReference = null)
+    {
         if (!Enum.IsDefined(operation))
         {
             throw new ArgumentOutOfRangeException(nameof(operation), operation, "Unsupported aggregate operation.");
@@ -258,7 +273,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         }
 
         ArgumentNullException.ThrowIfNull(value);
-        ValidateValueAggregateTypes<TTarget>(operation, value.ReturnType, nameof(value));
+        ValidateValueAggregateTypes(operation, targetType, value.ReturnType, nameof(value));
         if ((filter is null) != (filterBindings is null))
         {
             throw new ArgumentException("A filter and its binding list must be supplied together.", nameof(filterBindings));
@@ -283,7 +298,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         }
 
         aggregates.Add(new(
-            owner.ResolveSelectorPath(target),
+            target,
             operation,
             loweredValue.Value,
             loweredFilter?.Value,
@@ -303,12 +318,12 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         }
     }
 
-    static void ValidateValueAggregateTypes<TTarget>(
+    static void ValidateValueAggregateTypes(
         AggregateOperator operation,
+        Type targetType,
         Type valueType,
         string parameterName)
     {
-        var targetType = typeof(TTarget);
         var valid = operation switch
         {
             AggregateOperator.Sum =>

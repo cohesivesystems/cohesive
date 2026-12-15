@@ -81,9 +81,7 @@ static class DurableTaskSequentialProcessInterpreter
         var state = resumed?.State ?? ProcessReferenceInterpreter.Create(plan, start.Receipt);
         var control = resumed?.Control ?? start.Receipt.CreateInitialState();
         var controlExecutor = CreateControlExecutor(plan);
-        var cancellationPolicy = plan.Definition.Nodes.Any(static node => node is CancellationFinalizerProcessNode)
-            ? ProcessCancellationCompletionPolicy.AuthoredFinalization
-            : ProcessCancellationCompletionPolicy.Immediate;
+        var cancellationPolicy = plan.CancellationPolicy;
         ProcessControlDecision? latestControlDecision = resumed?.LatestControlDecision;
         var lastDisposition = resumed?.Disposition ?? ProcessActivationDisposition.Quiescent;
         var cause = resumed is null ? ProcessActivationCause.Start : ProcessActivationCause.Continue;
@@ -148,8 +146,9 @@ static class DurableTaskSequentialProcessInterpreter
                 observedAtUtc = RequireUtc(getCurrentUtc());
             }
             else if (control.Mode == ProcessControlMode.Cancelling
-                     && state.CancellationFinalization?.Phase
-                        == ProcessCancellationFinalizationPhase.FinalizerActive
+                     && state.CancellationFinalization?.Phase is (ProcessCancellationFinalizationPhase.FinalizerActive
+                        or ProcessCancellationFinalizationPhase.Compensating)
+                     && !state.Tokens.Any(static token => token.Disposition == ExecutionTokenDisposition.Ready)
                      && inputs.IsEmpty
                      && pendingOperations.Count != 0)
             {
@@ -1149,24 +1148,7 @@ static class DurableTaskSequentialProcessInterpreter
                 }
                 var operation = await pending.Execution.ConfigureAwait(true);
                 durableOperations[operation.State.OperationId] = operation;
-                var acknowledgement = operation.State.Acknowledgement
-                    ?? throw new InvalidOperationException(
-                        $"Cancellation-requested child '{intent.ChildRegistrationId}' returned no terminal "
-                        + "durable-operation acknowledgement.");
-                var target = pending.Request.ChildTarget
-                    ?? throw new InvalidOperationException(
-                        "A propagated child-cancellation operation retained no exact child target.");
-                if (target.Definition != intent.ChildDefinition
-                    || target.Continuation != intent.ChildContinuation)
-                {
-                    throw new InvalidOperationException(
-                        "A propagated child-cancellation result does not match its retained exact child target.");
-                }
-                closures.Add(new(
-                    intent.IntentId,
-                    intent.ChildContinuation,
-                    TerminalFor(target.OutcomeMapping, acknowledgement.Outcome.Id),
-                    RequireUtc(getCurrentUtc())));
+                closures.Add(intent.ObserveClosure(operation.State, RequireUtc(getCurrentUtc())));
             }
             return closures.MoveToImmutable();
         }
@@ -1222,16 +1204,6 @@ static class DurableTaskSequentialProcessInterpreter
     static ProcessControlExpectation Expectation(ProcessControlState state) => new(
         new(state.ProcessInstanceId, state.CurrentAttempt.AttemptId),
         state.Revision);
-
-    static ExecutionTerminalOutcomeKind TerminalFor(
-        ProcessChildOutcomeMapping mapping,
-        RequestTerminalOutcomeId outcome) =>
-        outcome == mapping.Completed ? ExecutionTerminalOutcomeKind.Completed
-        : outcome == mapping.Failed ? ExecutionTerminalOutcomeKind.Failed
-        : outcome == mapping.Cancelled ? ExecutionTerminalOutcomeKind.Cancelled
-        : outcome == mapping.Terminated ? ExecutionTerminalOutcomeKind.Terminated
-        : throw new InvalidOperationException(
-            $"Child Request outcome '{outcome.Value}' is absent from its exact terminal mapping.");
 
     internal static DurableTaskDurableOperationResult FenceAbandonedChildResult(
         DurableTaskDurableOperationResult result)

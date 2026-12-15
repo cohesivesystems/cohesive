@@ -161,15 +161,18 @@ public sealed record ProcessRequestOutcomeBranch
     /// <param name="id">Stable branch identity.</param>
     /// <param name="outcome">Stable outcome identity declared by the exact Request contract.</param>
     /// <param name="continuation">Typed continuation selected when this terminal outcome is accepted.</param>
+    /// <param name="onCancellation">Alternate route while settling an accepted cancellation.</param>
     [JsonConstructor]
     public ProcessRequestOutcomeBranch(
         ExecutionNodeId id,
         RequestTerminalOutcomeId outcome,
-        ProcessContinuation continuation)
+        ProcessContinuation continuation,
+        ProcessContinuation? onCancellation = null)
     {
         Id = id;
         Outcome = outcome;
         Continuation = continuation;
+        OnCancellation = onCancellation;
     }
 
     /// <summary>Stable branch identity.</summary>
@@ -180,6 +183,11 @@ public sealed record ProcessRequestOutcomeBranch
 
     /// <summary>Typed continuation selected when this terminal outcome is accepted.</summary>
     public ProcessContinuation Continuation { get; }
+
+    /// <summary>Alternative edge for this exact outcome when a cooperative cancellation is pending.
+    /// The usual reply validation and typed output binding still apply.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProcessContinuation? OnCancellation { get; }
 }
 
 /// <summary>Creates one durable typed Request obligation with explicit terminal continuations.</summary>
@@ -190,16 +198,22 @@ public sealed record RequestProcessNode : ProcessNode
     /// <param name="contract">Exact typed Request contract.</param>
     /// <param name="payload">Portable typed Request payload expression.</param>
     /// <param name="outcomes">Set-like terminal outcome branches keyed by Request-owned outcome identity.</param>
+    /// <param name="compensation">Optional scoped effect or correction and its exact association.</param>
+    /// <param name="settledResult">Optional nullable binding populated on every outcome with the single result or null on refusal.</param>
     [JsonConstructor]
     public RequestProcessNode(
         ExecutionNodeId id,
         RequestContractReference contract,
         Expr payload,
-        ImmutableArray<ProcessRequestOutcomeBranch> outcomes)
+        ImmutableArray<ProcessRequestOutcomeBranch> outcomes,
+        ProcessOutputBinding? settledResult = null,
+        ProcessCompensationSite? compensation = null)
         : base(id)
     {
         Contract = contract;
         Payload = payload;
+        SettledResult = settledResult;
+        Compensation = compensation;
         Outcomes = ProcessRequestSemantics.NormalizeOutcomes(outcomes);
     }
 
@@ -208,6 +222,21 @@ public sealed record RequestProcessNode : ProcessNode
 
     /// <summary>Portable typed Request payload expression.</summary>
     public Expr Payload { get; }
+
+    /// <summary>Single concrete result or explicit null on definitive refusal, available after an all-join.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProcessOutputBinding? SettledResult { get; }
+
+    /// <summary>Scoped Request identity used for inspection independently of naming conventions.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProcessCompensationSite? Compensation { get; }
+
+    internal static ValueContract SettlementContract(ValueContract result)
+    {
+        if (result.Nullability != FieldNullability.NonNullable || result.Presence != FieldPresence.Required)
+            throw new ArgumentException("A settled request needs a required, non-null result so refusal is unambiguous.");
+        return new(result.Type, result.Shape, result.Cardinality, result.Presence, FieldNullability.Nullable, result.Constraints);
+    }
 
     /// <summary>Terminal outcome branches in deterministic Request outcome-identity order.</summary>
     public ImmutableArray<ProcessRequestOutcomeBranch> Outcomes { get; }
@@ -221,6 +250,8 @@ public sealed record RequestProcessNode : ProcessNode
         && Id == other.Id
         && Contract == other.Contract
         && Payload == other.Payload
+        && SettledResult == other.SettledResult
+        && Compensation == other.Compensation
         && Outcomes.SequenceEqual(other.Outcomes);
 
     /// <summary>Returns a structural hash code for complete Request semantics.</summary>
@@ -231,6 +262,8 @@ public sealed record RequestProcessNode : ProcessNode
         hash.Add(Id);
         hash.Add(Contract);
         hash.Add(Payload);
+        hash.Add(SettledResult);
+        hash.Add(Compensation);
         foreach (var outcome in Outcomes)
             hash.Add(outcome);
         return hash.ToHashCode();
@@ -743,6 +776,33 @@ public sealed record ProcessJoinResultProjection
     }
 }
 
+/// <summary>Which requests a compensating worker may still emit at this barrier.</summary>
+public enum ProcessGroupRole
+{
+    /// <summary>No role was declared.</summary>
+    Unspecified = 0,
+    /// <summary>Only previously emitted requests remain obligations.</summary>
+    Forward = 1,
+    /// <summary>All corrections must run, including those not yet emitted.</summary>
+    Correction = 2
+}
+
+/// <summary>Cancellation policy of a group of independent, individually settled requests.</summary>
+public sealed record ProcessJoinRecovery
+{
+    /// <summary>Creates the alternate exit of a cancellable all-join.</summary>
+    /// <param name="role">Role of the incoming requests in the recovery policy.</param>
+    /// <param name="edge">Continuation selected while cancelling.</param>
+    [JsonConstructor]
+    public ProcessJoinRecovery(ProcessGroupRole role, ProcessEdge edge) => (Role, Edge) = (role, edge);
+
+    /// <summary>Determines whether unissued requests may run.</summary>
+    public ProcessGroupRole Role { get; }
+
+    /// <summary>Continuation after every sibling has settled or been skipped.</summary>
+    public ProcessEdge Edge { get; }
+}
+
 /// <summary>Converges tokens from one reciprocal Fork under an explicit deterministic policy.</summary>
 public sealed record JoinProcessNode : ProcessNode
 {
@@ -752,19 +812,22 @@ public sealed record JoinProcessNode : ProcessNode
     /// <param name="policy">Explicit completion, failure, cancellation, ordering, and tie-break policy.</param>
     /// <param name="next">Stable edge selected after the Join is satisfied.</param>
     /// <param name="result">Optional typed projection of selected partial-Join branch results.</param>
+    /// <param name="onCancellation">Optional recovery path for a settled all-join.</param>
     [JsonConstructor]
     public JoinProcessNode(
         ExecutionNodeId id,
         ExecutionNodeId fork,
         ProcessJoinPolicy policy,
         ProcessEdge next,
-        ProcessJoinResultProjection? result = null)
+        ProcessJoinResultProjection? result = null,
+        ProcessJoinRecovery? onCancellation = null)
         : base(id)
     {
         Fork = fork;
         Policy = policy;
         Next = next;
         Result = result;
+        OnCancellation = onCancellation;
     }
 
     /// <summary>Stable identity of the reciprocal Fork.</summary>
@@ -780,6 +843,10 @@ public sealed record JoinProcessNode : ProcessNode
     /// Optional typed projection populated from exactly the branches selected by a partial Join.
     /// </summary>
     public ProcessJoinResultProjection? Result { get; }
+
+    /// <summary>Alternate all-join exit selected when cancellation is being settled.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProcessJoinRecovery? OnCancellation { get; }
 }
 
 /// <summary>Durably registers a closed set of clauses and selects exactly one deterministic winner.</summary>
