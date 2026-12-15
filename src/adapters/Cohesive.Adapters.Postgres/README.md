@@ -109,7 +109,13 @@ The existing constructor remains available; neither API owns schema creation or 
 `PostgresEntityRepositoryMapping.For(domainEntity)` accepts a typed domain handle. Once a canonical
 query is compiled and its inputs placed, `.Table(placedInput, repositoryMapping)` projects the existing
 physical table and demanded columns into its native binding. No second column catalog is required.
-Standalone bindings use explicit C-collation equality. When persistence bindings select a product schema,
+Standalone repository bindings keep explicit C-collation equality. For direct, non-null text
+equality against a parameter or literal, the compiler also compares using the column's own
+collation. This allows an ordinary index scan even without catalog access. For example, a
+case-insensitive index may return both `abc` and `ABC` as candidates. The explicit comparison
+still admits only the exact spelling. Inequality cannot use this prefilter. A repeated literal
+uses a second constant slot while repeated runtime input reuses its original parameter.
+When persistence bindings select a product schema,
 direct text equality and inequality against a parameter or literal inherit the column's collation.
 This lets PostgreSQL match ordinary indexes on both database-default and explicitly collated columns.
 Schema preparation checks `pg_collation.collisdeterministic` on every mapped text column, including

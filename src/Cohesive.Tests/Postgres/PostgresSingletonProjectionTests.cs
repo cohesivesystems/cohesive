@@ -349,6 +349,56 @@ public sealed class PostgresSingletonProjectionTests
         await transaction.RollbackAsync();
     }
 
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Standalone_key_lookup_uses_both_index_columns_and_keeps_ordinal_equality()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "lookup_" + Guid.NewGuid().ToString("N");
+        var parent = new DomainModelBuilder().Entity<Parent>("lookup/parent");
+        var bindings = PostgresPersistenceBindings.Define(new("lookup"), b =>
+            b.Entity(parent, PostgresEntityRepositoryMapping.For(parent).Table(schema, "parents")
+                .Identity(p => p.Id, "id").Partition(p => p.Partition, "tenant").Column(p => p.Note, "note").Build()));
+        var store = bindings.Bind(db, "lookup");
+        var lookup = parent.Where((Parent p, string id) => id == p.Id && p.Partition == "local")
+            .Array("lookup", rows => rows.Select(p => new Parent(p.Id, p.Partition, p.Note)));
+        var reader = store.Query(lookup, 8, 1024);
+        await using var connection = await db.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using var setup = new NpgsqlCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.parents (tenant text, id text, note text NOT NULL, PRIMARY KEY (tenant, id));
+            INSERT INTO {schema}.parents SELECT 'local', 'p'||i, 'note' FROM generate_series(1, 2000) i;
+            ANALYZE {schema}.parents;
+            """, connection, transaction);
+        await setup.ExecuteNonQueryAsync();
+        await using var explain = new NpgsqlCommand("EXPLAIN " + reader.Artifact.Statement.Text, connection, transaction);
+        foreach (var slot in reader.Artifact.Statement.Parameters)
+            explain.Parameters.AddWithValue(slot.ConstantValue ?? "p1");
+        await using (var plan = await explain.ExecuteReaderAsync())
+        {
+            var lines = new List<string>();
+            while (await plan.ReadAsync()) lines.Add(plan.GetString(0));
+            var condition = Assert.Single(lines, line => line.Contains("Index Cond:"));
+            Assert.Contains("tenant", condition);
+            Assert.Contains("id", condition);
+        }
+
+        // The native index can return candidates that fail the required ordinal comparison.
+        setup.CommandText = $"""
+            CREATE COLLATION {schema}.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+            ALTER TABLE {schema}.parents ALTER COLUMN id TYPE text COLLATE {schema}.ci,
+                ALTER COLUMN tenant TYPE text COLLATE {schema}.ci;
+            INSERT INTO {schema}.parents VALUES ('LOCAL', 'extra', 'other');
+            """;
+        await setup.ExecuteNonQueryAsync();
+        Assert.Equal("p1", Assert.Single(await reader.ReadAsync(transaction, "p1")).Id);
+        Assert.Empty(await reader.ReadAsync(transaction, "P1"));
+        Assert.Empty(await reader.ReadAsync(transaction, "extra"));
+        var except = parent.Where((Parent p, string id) => p.Id != id && p.Id == "p1")
+            .Array("except", rows => rows.Select(p => new Parent(p.Id, p.Partition, p.Note)));
+        Assert.Single(await store.Query(except, 8, 1024).ReadAsync(transaction, "P1"));
+    }
+
     [Theory]
     [InlineData("key", true)]
     [InlineData("schema", true)]
