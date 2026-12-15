@@ -73,14 +73,14 @@ private def placementNames : List Name :=
 -- Native dispatch, portable evaluation and the browser ABI share payload
 -- schemas. Generate only the envelopes each profile can consume.
 private def dispatchNames : List Name :=
-  [``Wire.Runtime.Message, ``Wire.Runtime.LineReply, ``Wire.Runtime.Problem,
+  [``Wire.Runtime.Message, ``Wire.Runtime.LineReply, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.Problem,
    ``Wire.Runtime.Created, ``Wire.Runtime.CommandResult, ``Wire.Runtime.Rejection,
    ``Wire.Runtime.WorkflowResult, ``Wire.Runtime.QueryRequest]
 
 private def browserNames : List Name := [``Wire.Runtime.Preview, ``Wire.Runtime.Validated]
 
 private def runtimeNames : List Name := dispatchNames ++ browserNames ++
-  [``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode, ``Wire.Runtime.Issue, ``Wire.Runtime.Issues, ``Wire.Runtime.Address, ``Wire.Runtime.Decision,
+  [``Wire.Runtime.InputCode, ``Wire.Runtime.IssueCode, ``Wire.Runtime.Issue, ``Wire.Runtime.Issues, ``Wire.Runtime.Address, ``Wire.Runtime.Decision,
    ``Wire.Runtime.Snapshot, ``Cohesive.Catalog.QueryError,
    ``Wire.Runtime.QueryFailure, ``Wire.Runtime.QueryResult, ``Wire.Runtime.Observed, ``Wire.Runtime.Simulation]
 
@@ -276,7 +276,7 @@ private def variant (parent ctor : Name) : MetaM String := do
     -- Only the semantic arm delegates to the catalog's existing tagged
     -- union. The work limit must remain an object with one named member.
     if ctor == ``Wire.Runtime.QueryFailure.semantic then "#[serde(untagged)]\n"
-    else if parent == ``Wire.Emission then ""
+    else if parent == ``Wire.Emission || parent == ``Wire.Runtime.IssueCode then ""
     else if parent == ``Wire.Test && ctor == ``Cohesive.Bounds.range then "#[serde(skip)]\n"
     else "#[serde(rename = \"" ++ tag ++ "\"" ++ attr ++ ")]\n"
   return annotation ++ variantName parent tag ++ payload ++ ","
@@ -291,7 +291,8 @@ private def tokenReader (parent : Name) (ctors : List Name) : MetaM String := do
     let tag := ctor.getString!
     cases := cases.push (reprStr tag ++ " => Ok(Self::" ++ variantName parent tag ++ "),")
   let label := if parent == ``Capability then "capability profile" else rustName parent
-  return "impl TryFrom<String> for " ++ rustName parent ++ " {\n" ++
+  let guard := if dispatchNames.contains parent then "#[cfg(feature = \"host\")]\n" else ""
+  return guard ++ "impl TryFrom<String> for " ++ rustName parent ++ " {\n" ++
     "type Error = String;\nfn try_from(token: String) -> Result<Self, String> {\n" ++
     "match token.as_str() {\n" ++ String.intercalate "\n" cases.toList ++
     "\n_ => Err(format!(\"unsupported " ++ label ++ " token '{token}'\")),\n}\n}\n}\n"
@@ -327,7 +328,8 @@ private def declaration (n : Name) : MetaM String := do
       fields ++ "\n}\n"
   -- Preserve untagged precedence and the v4 guarantee ordering. Feature
   -- sets and definition kinds use lexical wire order.
-  let mut ctors := if [``Wire.Emission, ``Wire.Runtime.QueryFailure, ``Wire.Placement.Guarantee].contains n then info.ctors else
+  let mut ctors := if [``Wire.Emission, ``Wire.Runtime.QueryFailure, ``Wire.Runtime.IssueCode,
+      ``Wire.Placement.Guarantee].contains n then info.ctors else
     info.ctors.mergeSort (fun a b => a.getString! ≤ b.getString!)
   -- Prepared rules also carry catalog ranges. Reuse that constructor and
   -- exclude it from both directions of the command codec.
@@ -348,7 +350,7 @@ private def declaration (n : Name) : MetaM String := do
     else if n == ``Wire.Placement.Adapter then tagged Wire.Placement.profileTag
     else if n == ``Wire.Placement.Action then tagged Wire.Placement.operationTag
     else if n == ``Wire.Placement.Demand then tagged Wire.Placement.operatorTag
-    else if n == ``Wire.Emission then "#[serde(untagged)]\n"
+    else if n == ``Wire.Emission || n == ``Wire.Runtime.IssueCode then "#[serde(untagged)]\n"
     else if n == ``Wire.Journal.Pending then "#[serde(untagged, deny_unknown_fields)]\n"
     else if nativeName n then "#[serde(deny_unknown_fields)]\n" else ""
   let reader ← if token then tokenReader n ctors else pure ""
@@ -378,21 +380,35 @@ private def journalModule : MetaM String := do
 -- Reduce the Lean status function for each reflected constructor. Keeping
 -- this exhaustive prevents HTTP and JSON Lines from assigning different
 -- statuses to the same failure. Validation codes remain open on Issue.
-private def diagnosticMappings : MetaM String := do
+private def problemCodes : MetaM (List (String × Nat × String)) := do
   let problems ← getConstInfoInduct ``Wire.Runtime.ProblemCode
-  let statuses ← problems.ctors.mapM fun ctor => do
-    let value ← whnf (mkApp (mkConst ``Wire.Runtime.ProblemCode.status) (mkConst ctor))
-    let some status ← getNatValue? value | throwError "expected status for {ctor}"
+  problems.ctors.mapM fun ctor => do
+    let reduceField := fun n => whnf (mkApp (mkConst n) (mkConst ctor))
+    let some status ← getNatValue? (← reduceField ``Wire.Runtime.ProblemCode.status)
+      | throwError "expected status for {ctor}"
     unless 400 ≤ status && status < 600 do throwError "invalid diagnostic status for {ctor}"
-    return "Self::" ++ ctor.getString!.capitalize ++ " => " ++ toString status ++ ","
-  let inputs ← getConstInfoInduct ``Wire.Runtime.InputCode
-  let codes := inputs.ctors.map fun ctor =>
-    "InputCode::" ++ ctor.getString!.capitalize ++ " => " ++ reprStr ctor.getString! ++ ".into(),"
+    let .lit (.strVal text) ← reduceField ``Wire.Runtime.ProblemCode.message
+      | throwError "expected message for {ctor}"
+    return (ctor.getString!, status, text)
+
+private def diagnosticMappings : MetaM String := do
+  let cases ← problemCodes
+  let method := fun (name type : String) (value : Nat → String → String) =>
+    let arms := cases.map fun (tag, status, text) =>
+      "Self::" ++ tag.capitalize ++ " => " ++ value status text ++ ","
+    "pub(crate) const fn " ++ name ++ "(self) -> " ++ type ++ " {\nmatch self {\n" ++
+      String.intercalate "\n" arms ++ "\n}\n}\n"
   return "#[cfg(feature = \"host\")]\nimpl ProblemCode {\n" ++
-    "pub(crate) fn status(self) -> u16 {\nmatch self {\n" ++
-    String.intercalate "\n" statuses ++ "\n}\n}\n}\n" ++
-    "impl From<InputCode> for String {\nfn from(code: InputCode) -> Self {\nmatch code {\n" ++
-    String.intercalate "\n" codes ++ "\n}\n}\n}\n"
+    method "status" "u16" (fun status _ => toString status) ++
+    method "message" "&'static str" (fun _ text => reprStr text) ++ "}\n"
+
+-- Keep the shared browser runtime self-contained for direct SDK consumers.
+elab "browserProblems%" : term => do
+  let cases ← liftMetaM problemCodes
+  let entries := cases.map fun (tag, status, _) => "  " ++ tag ++ ": " ++ toString status ++ ","
+  return toExpr ("// Generated by lean/Codegen/Codecs.lean --typescript\n" ++
+    "export const problemStatus = Object.freeze({\n" ++ String.intercalate "\n" entries ++
+    "\n} as const);\nexport type ProblemCode = keyof typeof problemStatus;\n// End generated diagnostics\n")
 
 private def runtimeModule : MetaM String := do
   let decls ← runtimeNames.mapM fun n => do
@@ -430,4 +446,8 @@ elab "rustCodecs%" : term => do
     "use serde::{Deserialize, Serialize};\n\n" ++ frameConstants ++ "\n" ++
     String.intercalate "\n" declarations ++ "\n" ++ native ++ "\n" ++ pins ++ "\n" ++ journal ++ "\n" ++ planner ++ "\n" ++ runtime)
 
-def main : IO Unit := IO.print rustCodecs%
+def main (args : List String) : IO Unit :=
+  match args with
+  | [] => IO.print rustCodecs%
+  | ["--typescript"] => IO.print browserProblems%
+  | _ => throw (IO.userError "expected no arguments or --typescript")

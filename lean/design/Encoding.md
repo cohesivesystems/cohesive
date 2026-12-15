@@ -462,8 +462,15 @@ Lines. Database failures expose a generic `queryUnavailable` problem.
 Application validation messages and public execution explanations reach
 callers. Keep sensitive information out of those messages.
 
-`InputCode` supplies the structural codes. `Issue.code` stays open to
-authored refinement and rule codes. Validation retains declaration and
+The same Lean constructors generate the browser's `ProblemCode` union and
+`problemStatus` map. A single response classifier checks status, revision
+and projection. A 412 can explain the revision change, but only a matching
+revision can return a decision. Rust uses generated default messages unless
+the operation supplies a more specific public explanation.
+
+`IssueCode` retains structural `InputCode` values and authored rule tokens
+until serialization. Both encode as strings. Readers classify a spelling
+shared by both as structural, so use qualified tokens for authored codes. Validation retains declaration and
 occurrence order, the JSON Pointer to the offending value, and a shared
 budget of 32 issues. A placement rejection has different evidence.
 [RejectionCode](../Cohesive/Portable/PlacementWire.lean) classifies why
@@ -479,6 +486,90 @@ fingerprints are unchanged. Lean code constructing a placement rejection
 uses a constructor such as `.crossSourceJoin` in place of a string.
 Process-level CLI errors, Wasm v1 negative-length diagnostics and internal
 compiler messages remain text.
+
+#### Resident browser preview
+
+**Integration plan for [#875](https://github.com/cohesivesystems/cohesive/issues/875),
+[#876](https://github.com/cohesivesystems/cohesive/issues/876) and
+[#877](https://github.com/cohesivesystems/cohesive/issues/877).** Keep
+stateless JSON preview available. Specialize the internal TypeScript ↔ Wasm
+exchange for repeated previews of an immutable snapshot. The public
+[decision](../Cohesive/Portable/RuntimeWire.lean) and
+[diagnostic](../Cohesive/Portable/DiagnosticWire.lean) contracts determine
+the observable result. Local slot numbers have no meaning in application
+frames, definition fingerprints, HTTP requests, journals or replay records.
+The choice of a compact artifact encoding stays independent.
+
+**Evidence.** The prototype on `6f832b92` predates [#882](https://github.com/cohesivesystems/cohesive/pull/882)
+and [#884](https://github.com/cohesivesystems/cohesive/pull/884). These
+are local medians in µs per preview from the same #877 comparison, across
+18 timed batches in two run orders. Prepared sparse evaluation excludes
+transport and projection. The last three columns all deliver a full result
+to the caller, including JavaScript reconstruction for resident previews.
+
+| Case | Native prepared | Wasm prepared | Stateless JSON | Resident sparse JSON | Resident binary |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 0.482 | 0.520 | 5.08 | 3.83 | 1.32 |
+| 64 fields | 0.470 | 0.514 | 34.36 | 3.61 | 1.31 |
+| 32 extra writes | 1.421 | 1.317 | 35.00 | 10.40 | 7.86 |
+
+With 32 extra writes the binary delta alone took 4.05 µs. Report it
+separately from the 7.86 µs reconstructed result. After layout setup,
+binary won against stateless at one preview per handle in all ten models,
+including pin and disposal. Against sparse JSON, layout setup took an
+estimated 4–19 previews **per loaded model** to amortize across handles.
+The estimate divides warm setup cost by savings per reconstructed preview.
+RSS showed no consistent improvement. These runs repeated a successful
+reservation. Native PostgreSQL G0 exercises no Wasm path.
+
+See [cohesive-evals#272](https://github.com/cohesivesystems/cohesive-evals/issues/272)
+and the `snapshots`, `sparse-876` and `binary-877` reports under
+`benchmarks/order-fulfillment/runtime-performance/wasm-preview/` in that
+repository. Use `binary-877/batches.json` for the table above.
+
+**Acceptance criteria before enabling binary preview by default**
+
+1. **Bind once.** After model admission derive one checked, versioned layout
+   for commands, state slots, enum and outcome ordinals, events and references.
+   Use it for the Rust reader and writer and the matching TypeScript writer
+   and reader. Load one generic Wasm module across all models. Try lazy
+   setup on first resident use and cache within the loaded instance. Check
+   ABI version and artifact revision before use. Invalidate on reload.
+2. **Keep handles isolated.** Bound resident storage. Pin a validated private
+   snapshot. Compute net changes relative to that original row on every call.
+   Test repeated writes, reversions and independent handles. Restore the row
+   on success, rejection and recoverable error. Make disposal idempotent,
+   reject stale handles, refresh views after memory growth and retire a
+   trapped instance.
+3. **Preserve compatibility.** Use JSON for older guests or unrepresentable
+   inputs, including nested commands and defaults requiring normalization.
+   Keep omission distinct from null. Reject mismatched layouts, malformed
+   lengths, invalid ordinals, unsafe integers, duplicate or unordered slots
+   and trailing bytes. Never reinterpret a corrupt binary reply as JSON.
+4. **Compare independently.** For the same snapshot and command, apply
+   the delta to a fresh copy and compare with Lean fixtures and the
+   stateless JSON evaluator in Chrome. Check both sparse transports.
+   Compare applied status, outcome, every field, event order and payload,
+   and absent versus empty references. Exercise rejection, overflow,
+   invariant failures, escaped pointers, issue order, codes, messages and
+   truncation. Preserve the distinction between typed validation issues,
+   business rejections and ABI failures. Test malformed bytes separately.
+5. **Rebaseline the integrated build.** Repeat both run orders over all
+   ten models with pinned toolchain, model and binary digests. Measure
+   cold load, layout setup, handle lifetime, delta-only and reconstructed
+   previews, dense writes, retained guest bytes, RSS and compressed bundle
+   size. Include eventful and failing commands alongside the success cases.
+   Choose the default from end-to-end costs at realistic reuse counts.
+
+**Integration conflict.** Port the prototype's sparse evaluator onto
+[transitions.rs](../../rust/src/plan/transitions.rs) while retaining
+the generated `Decision` and `Address` projections. Its handwritten
+`ResultBody` and former address type predate those projections. Keep
+[Wasm](../../rust/src/wasm.rs) on the shared strict decoder and validation
+rules, and preserve [TypeScript](../../rust/browser/runtime.ts) problem
+classification when adding the resident methods. The prototype still
+uses JSON for validation issues and nonempty references inside binary
+replies. Include those paths in parity and timing checks.
 
 #### Workflow and process projection
 
@@ -629,6 +720,12 @@ From `lean/` with Z3 on `PATH`, run
 lake build
 lake env lean --run Codegen/Codecs.lean > ../rust/src/plan/codec.rs
 rustfmt --edition 2024 ../rust/src/plan/codec.rs
+# Replace the generated prefix, retaining the handwritten transport.
+runtime=../rust/browser/runtime.ts
+generated=$(mktemp)
+lake env lean --run Codegen/Codecs.lean --typescript > "$generated"
+sed '1,/^\/\/ End generated diagnostics$/d' "$runtime" >> "$generated"
+cp "$generated" "$runtime"
 lake env lean --run Tests/SchemaCodecs.lean > ../rust/src/plan/codec_vectors.json
 lake env lean Tests/TransitionCodecs.lean > ../rust/src/plan/transition_vectors.json
 lake env lean Tests/ProcessCodecs.lean > ../rust/src/plan/process_vectors.json
@@ -681,6 +778,9 @@ The [pin test](../Tests/DefinitionPins.lean) checks the reverse direction
 with Rust-produced references.
 
 ## Codec rollout and acceptance
+
+Qualify [resident browser preview](#resident-browser-preview) separately
+from these portable artifact gates.
 
 - Freeze stable tag assignments independently of Lean constructor order.
   Reserve retired IDs. Define the treatment of optional fields, absent values

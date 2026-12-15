@@ -209,7 +209,9 @@ describe the other response shapes. Regenerate the TypeScript binding and
 deploy the matching `runtime.ts` with this host. A pinned invocation problem
 throws `RuntimeProblem` with `status`, `code` and `message`. The preview
 client's point read and collection submit return `undefined` for a missing
-entity. A revision mismatch is checked before decoding the body.
+entity. The shared `ProblemCode` type and `problemStatus` table are generated
+from Lean. Across a revision change only a matching 412 `revisionMismatch`
+problem may be decoded. Values and decisions from a different model are rejected.
 `ValidationError` retains the ordered field issues. A named query failure
 is available as the thrown error's `cause`.
 

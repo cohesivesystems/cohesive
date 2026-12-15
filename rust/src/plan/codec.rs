@@ -2256,6 +2256,72 @@ pub(crate) mod runtime {
     }
 
     #[cfg(feature = "host")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum ProblemCode {
+        #[serde(rename = "bodyTooLarge")]
+        BodyTooLarge,
+        #[serde(rename = "duplicateRevision")]
+        DuplicateRevision,
+        #[serde(rename = "executionFailed")]
+        ExecutionFailed,
+        #[serde(rename = "invalidInput")]
+        InvalidInput,
+        #[serde(rename = "invalidKey")]
+        InvalidKey,
+        #[serde(rename = "invalidQueryArguments")]
+        InvalidQueryArguments,
+        #[serde(rename = "malformedRequest")]
+        MalformedRequest,
+        #[serde(rename = "methodNotAllowed")]
+        MethodNotAllowed,
+        #[serde(rename = "queryUnavailable")]
+        QueryUnavailable,
+        #[serde(rename = "repositoryUnavailable")]
+        RepositoryUnavailable,
+        #[serde(rename = "revisionMismatch")]
+        RevisionMismatch,
+        #[serde(rename = "unexpectedBody")]
+        UnexpectedBody,
+        #[serde(rename = "unknownEntity")]
+        UnknownEntity,
+        #[serde(rename = "unknownMethod")]
+        UnknownMethod,
+        #[serde(rename = "unknownRoute")]
+        UnknownRoute,
+        #[serde(rename = "unreadableBody")]
+        UnreadableBody,
+        #[serde(rename = "workflowBinding")]
+        WorkflowBinding,
+    }
+    #[cfg(feature = "host")]
+    impl TryFrom<String> for ProblemCode {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "bodyTooLarge" => Ok(Self::BodyTooLarge),
+                "duplicateRevision" => Ok(Self::DuplicateRevision),
+                "executionFailed" => Ok(Self::ExecutionFailed),
+                "invalidInput" => Ok(Self::InvalidInput),
+                "invalidKey" => Ok(Self::InvalidKey),
+                "invalidQueryArguments" => Ok(Self::InvalidQueryArguments),
+                "malformedRequest" => Ok(Self::MalformedRequest),
+                "methodNotAllowed" => Ok(Self::MethodNotAllowed),
+                "queryUnavailable" => Ok(Self::QueryUnavailable),
+                "repositoryUnavailable" => Ok(Self::RepositoryUnavailable),
+                "revisionMismatch" => Ok(Self::RevisionMismatch),
+                "unexpectedBody" => Ok(Self::UnexpectedBody),
+                "unknownEntity" => Ok(Self::UnknownEntity),
+                "unknownMethod" => Ok(Self::UnknownMethod),
+                "unknownRoute" => Ok(Self::UnknownRoute),
+                "unreadableBody" => Ok(Self::UnreadableBody),
+                "workflowBinding" => Ok(Self::WorkflowBinding),
+                _ => Err(format!("unsupported ProblemCode token '{token}'")),
+            }
+        }
+    }
+
+    #[cfg(feature = "host")]
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Problem {
@@ -2319,70 +2385,6 @@ pub(crate) mod runtime {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(try_from = "String")]
-    pub(crate) enum ProblemCode {
-        #[serde(rename = "bodyTooLarge")]
-        BodyTooLarge,
-        #[serde(rename = "duplicateRevision")]
-        DuplicateRevision,
-        #[serde(rename = "executionFailed")]
-        ExecutionFailed,
-        #[serde(rename = "invalidInput")]
-        InvalidInput,
-        #[serde(rename = "invalidKey")]
-        InvalidKey,
-        #[serde(rename = "invalidQueryArguments")]
-        InvalidQueryArguments,
-        #[serde(rename = "malformedRequest")]
-        MalformedRequest,
-        #[serde(rename = "methodNotAllowed")]
-        MethodNotAllowed,
-        #[serde(rename = "queryUnavailable")]
-        QueryUnavailable,
-        #[serde(rename = "repositoryUnavailable")]
-        RepositoryUnavailable,
-        #[serde(rename = "revisionMismatch")]
-        RevisionMismatch,
-        #[serde(rename = "unexpectedBody")]
-        UnexpectedBody,
-        #[serde(rename = "unknownEntity")]
-        UnknownEntity,
-        #[serde(rename = "unknownMethod")]
-        UnknownMethod,
-        #[serde(rename = "unknownRoute")]
-        UnknownRoute,
-        #[serde(rename = "unreadableBody")]
-        UnreadableBody,
-        #[serde(rename = "workflowBinding")]
-        WorkflowBinding,
-    }
-    impl TryFrom<String> for ProblemCode {
-        type Error = String;
-        fn try_from(token: String) -> Result<Self, String> {
-            match token.as_str() {
-                "bodyTooLarge" => Ok(Self::BodyTooLarge),
-                "duplicateRevision" => Ok(Self::DuplicateRevision),
-                "executionFailed" => Ok(Self::ExecutionFailed),
-                "invalidInput" => Ok(Self::InvalidInput),
-                "invalidKey" => Ok(Self::InvalidKey),
-                "invalidQueryArguments" => Ok(Self::InvalidQueryArguments),
-                "malformedRequest" => Ok(Self::MalformedRequest),
-                "methodNotAllowed" => Ok(Self::MethodNotAllowed),
-                "queryUnavailable" => Ok(Self::QueryUnavailable),
-                "repositoryUnavailable" => Ok(Self::RepositoryUnavailable),
-                "revisionMismatch" => Ok(Self::RevisionMismatch),
-                "unexpectedBody" => Ok(Self::UnexpectedBody),
-                "unknownEntity" => Ok(Self::UnknownEntity),
-                "unknownMethod" => Ok(Self::UnknownMethod),
-                "unknownRoute" => Ok(Self::UnknownRoute),
-                "unreadableBody" => Ok(Self::UnreadableBody),
-                "workflowBinding" => Ok(Self::WorkflowBinding),
-                _ => Err(format!("unsupported ProblemCode token '{token}'")),
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-    #[serde(try_from = "String")]
     pub(crate) enum InputCode {
         #[serde(rename = "enum")]
         Enum,
@@ -2407,10 +2409,17 @@ pub(crate) mod runtime {
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(untagged)]
+    pub(crate) enum IssueCode {
+        Structural(InputCode),
+        Rule(String),
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Issue {
         pub(crate) path: String,
-        pub(crate) code: String,
+        pub(crate) code: IssueCode,
         pub(crate) message: String,
     }
 
@@ -2509,7 +2518,7 @@ pub(crate) mod runtime {
     }
     #[cfg(feature = "host")]
     impl ProblemCode {
-        pub(crate) fn status(self) -> u16 {
+        pub(crate) const fn status(self) -> u16 {
             match self {
                 Self::MalformedRequest => 400,
                 Self::UnreadableBody => 400,
@@ -2530,14 +2539,25 @@ pub(crate) mod runtime {
                 Self::QueryUnavailable => 503,
             }
         }
-    }
-    impl From<InputCode> for String {
-        fn from(code: InputCode) -> Self {
-            match code {
-                InputCode::Required => "required".into(),
-                InputCode::Null => "null".into(),
-                InputCode::Type => "type".into(),
-                InputCode::Enum => "enum".into(),
+        pub(crate) const fn message(self) -> &'static str {
+            match self {
+                Self::MalformedRequest => "malformed request",
+                Self::UnreadableBody => "cannot read request body",
+                Self::BodyTooLarge => "request body too large",
+                Self::DuplicateRevision => "duplicate application revision",
+                Self::RevisionMismatch => "application revision changed",
+                Self::UnknownMethod => "unknown method",
+                Self::UnknownRoute => "unknown route",
+                Self::MethodNotAllowed => "method not allowed",
+                Self::InvalidKey => "invalid key",
+                Self::UnexpectedBody => "expected empty body",
+                Self::InvalidInput => "invalid operation input",
+                Self::UnknownEntity => "unknown entity",
+                Self::InvalidQueryArguments => "invalid query arguments",
+                Self::WorkflowBinding => "invalid workflow binding",
+                Self::ExecutionFailed => "execution failed",
+                Self::RepositoryUnavailable => "repository unavailable",
+                Self::QueryUnavailable => "database query unavailable",
             }
         }
     }

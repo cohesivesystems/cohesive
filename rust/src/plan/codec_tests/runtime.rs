@@ -105,12 +105,17 @@ fn query_inputs_and_complete_results_remain_distinct() {
 fn structural_codes_match_lean_and_authored_codes_remain_open() {
     let data = vectors();
     let builtins: Vec<InputCode> = round_trip(&data["inputs"]);
-    let tokens: Vec<String> = builtins.into_iter().map(String::from).collect();
-    assert_eq!(json!(tokens), data["inputs"]);
+    for code in builtins {
+        let issue: IssueCode = round_trip(&json!(code));
+        assert_eq!(issue, IssueCode::Structural(code));
+    }
     let issue: Issue = round_trip(&json!({
         "code": "warehouse.units.positive", "message": "Use positive units.", "path": "/units"
     }));
-    assert_eq!(issue.code, "warehouse.units.positive");
+    assert_eq!(
+        issue.code,
+        IssueCode::Rule("warehouse.units.positive".into())
+    );
 }
 
 #[cfg(feature = "host")]

@@ -34,12 +34,12 @@ private def vectors : Except String Json := do
     ⟨"reserve", some "one", some "revision", some command⟩]
   for m in messages do roundTrip Message (toJson m)
   let codes := [InputCode.required, .null, .type, .enum]
-  let issues : Issues := ⟨[⟨"/lines/0/a~1b", "required", "Supply a value."⟩], false⟩
+  let issues : Issues := ⟨[⟨"/lines/0/a~1b", .structural .required, "Supply a value."⟩], false⟩
   let lines : List (LineReply Json) := [
     ⟨toJson (Created.mk "one"), "rev", 201⟩,
     ⟨toJson (CommandResult.mk false "Unavailable"), "rev", 200⟩,
     ⟨toJson issues, "rev", 422⟩,
-    ⟨toJson (Problem.mk .revisionMismatch "application revision changed"), "rev", 412⟩,
+    ⟨toJson (Problem.mk .revisionMismatch ProblemCode.revisionMismatch.message), "rev", 412⟩,
     ⟨toJson (WorkflowResult.mk "Done" none), "rev", 200⟩,
     ⟨toJson (WorkflowResult.mk "Stopped" (some true)), "rev", 200⟩]
   let refs : Std.TreeMap String (Address String) :=

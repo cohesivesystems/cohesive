@@ -171,11 +171,19 @@ async function run() {
   check(runtime.preview({ ...before, Label: label }, command).emissions[0] === label, "memory growth");
   check(runtime.preview(before, command).outcome === "ok", "preview mutated state");
 
-  await rejects(() => stale.invoke(location.origin, "ready", command), /revision mismatch/);
+  const changed = await stale.invoke(location.origin, "ready", command).then(() => null, e => e);
+  check(changed instanceof RuntimeProblem && changed.code === "revisionMismatch" &&
+    changed.status === 412, "revision problem lost before classification");
   const unknown = bind({ ...app, revision: "1".repeat(64) });
   await rejects(() => unknown.invoke(location.origin, "ready", command), /HTTP 502/);
   const network = globalThis.fetch;
   try {
+    for (const body of [{code: "unknownEntity", error: "missing"}, {applied:false, outcome:"old"}]) {
+      globalThis.fetch = async () => new Response(JSON.stringify(body), {
+        status: 412, headers: {"x-cohesive-revision": "different"},
+      });
+      await rejects(() => service.invoke(location.origin, "missing"), /revision mismatch/);
+    }
     // Same status, different classifications. Text is deliberately misleading.
     for (const [client, call] of [[inventory, () => inventory.read(location.origin, "unknown")],
                                   [service, () => service.invoke(location.origin, "missing")]]) {
@@ -201,6 +209,11 @@ async function run() {
     });
     const failure = await store.ready(location.origin, args).then(() => null, error => error);
     check(failure?.cause?.empty === "min", "lost the named query failure");
+    globalThis.fetch = async () => new Response(JSON.stringify({error: {overflow: "units"}}), {
+      status: 422, headers: {"x-cohesive-revision": service.revision},
+    });
+    const submitFailure = await service.invoke(location.origin, "missing").then(() => null, error => error);
+    check(submitFailure?.cause?.overflow === "units", "submit dropped query failure");
     for (const [status, headers, pattern] of [
       [503, {}, /HTTP 503/], [404, {}, /HTTP 404/],
       [200, {"x-cohesive-revision": app.revision}, /invalid Cohesive JSON/],

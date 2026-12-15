@@ -225,7 +225,7 @@ export type Command = {{ {} }};
 export type Event = {event};
 export type Outcome = {outcomes};
 {read_type}export const app = bind<State, Command, Outcome, Key, References, Event{read_arg}{collection_arg}>({{
-  entity: {}, operation: {}, partitioned: {}, idChars: {}, unknownEntity: {}, post: {}, revision: {}{get}{create_path}
+  entity: {}, operation: {}, partitioned: {}, idChars: {}, post: {}, revision: {}{get}{create_path}
 }});
 "#,
             shape(&self.state, None, &self.refinements.state),
@@ -238,7 +238,6 @@ export type Outcome = {outcomes};
             quote(&self.operation),
             self.domain.is_some() && create.is_none(),
             quote(super::ID_CHARS),
-            serde_json::to_string(&super::runtime::ProblemCode::UnknownEntity).unwrap(),
             quote(post),
             quote(revision)
         ))

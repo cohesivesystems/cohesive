@@ -63,6 +63,26 @@ def ProblemCode.status : ProblemCode → Nat
   | .executionFailed => 500
   | .repositoryUnavailable | .queryUnavailable => 503
 
+/-- Safe default when the adapter has no more specific public explanation. -/
+def ProblemCode.message : ProblemCode → String
+  | .malformedRequest => "malformed request"
+  | .unreadableBody => "cannot read request body"
+  | .bodyTooLarge => "request body too large"
+  | .duplicateRevision => "duplicate application revision"
+  | .revisionMismatch => "application revision changed"
+  | .unknownMethod => "unknown method"
+  | .unknownRoute => "unknown route"
+  | .methodNotAllowed => "method not allowed"
+  | .invalidKey => "invalid key"
+  | .unexpectedBody => "expected empty body"
+  | .invalidInput => "invalid operation input"
+  | .unknownEntity => "unknown entity"
+  | .invalidQueryArguments => "invalid query arguments"
+  | .workflowBinding => "invalid workflow binding"
+  | .executionFailed => "execution failed"
+  | .repositoryUnavailable => "repository unavailable"
+  | .queryUnavailable => "database query unavailable"
+
 /-- Public explanation of an invocation failure. Provider details stay private. -/
 structure Problem where
   /-- Stable classification for clients. -/
@@ -84,12 +104,27 @@ inductive InputCode where
   | «enum»
   deriving ToJson, FromJson
 
+/-- Structural checks and authored rules share a string representation.
+On read, a token matching a built-in is canonicalized to that built-in. -/
+inductive IssueCode where
+  /-- Structural code selected by the decoder. -/
+  | structural : InputCode → IssueCode
+  /-- Open token from an admitted rule. -/
+  | rule : String → IssueCode
+
+instance : ToJson IssueCode := ⟨fun
+  | .structural code => Lean.toJson code
+  | .rule code => .str code⟩
+instance : FromJson IssueCode := ⟨fun j => do
+  if let .ok code := Lean.fromJson? (α := InputCode) j then return .structural code
+  return .rule (← j.getStr?)⟩
+
 /-- Ordered validation diagnostic. -/
 structure Issue where
   /-- JSON Pointer into the submitted command. Empty denotes the root. -/
   path : String
   /-- Stable machine-readable code. -/
-  code : String
+  code : IssueCode
   /-- Human-readable explanation. -/
   message : String
   deriving ToJson, FromJson

@@ -1,6 +1,6 @@
 //! Compile refinement and command rules once. Admission is independent of storage and transport.
 pub(crate) use super::runtime::Issues;
-use super::runtime::{ISSUE_LIMIT, InputCode, Issue};
+use super::runtime::{ISSUE_LIMIT, InputCode, Issue, IssueCode};
 use super::{Bindings, Catalog, Check, Expr, Kind, Object, Plan, Row, Shape, Value, expect};
 use serde_json::Value as Json;
 
@@ -162,14 +162,26 @@ impl Issues {
     pub(crate) fn first(self) -> String {
         self.errors.into_iter().next().unwrap().message
     }
-    fn push(&mut self, path: String, code: impl Into<String>, message: String) {
+    fn push(&mut self, path: String, code: InputCode, message: String) {
+        self.record(path, IssueCode::Structural(code), message);
+    }
+
+    fn rule(&mut self, path: String, rule: &Rule<usize>) {
+        self.record(
+            path,
+            IssueCode::Rule(rule.code.clone()),
+            rule.message.clone(),
+        );
+    }
+
+    fn record(&mut self, path: String, code: IssueCode, message: String) {
         if self.errors.len() == ISSUE_LIMIT {
             self.truncated = true;
             return;
         }
         self.errors.push(Issue {
             path,
-            code: code.into(),
+            code,
             message,
         });
     }
@@ -229,11 +241,7 @@ impl Shape {
                     break;
                 }
                 if rule.failed(&row, partial) {
-                    issues.push(
-                        pointer(&self.0[rule.field].0),
-                        rule.code.as_str(),
-                        rule.message.clone(),
-                    );
+                    issues.rule(pointer(&self.0[rule.field].0), rule);
                 }
             }
         }

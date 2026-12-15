@@ -1,5 +1,12 @@
 import { app, type State, type Command, type Outcome } from "./application.js";
 
+import { RuntimeProblem, type ProblemCode } from "./runtime.js";
+const classify = (error: RuntimeProblem): ProblemCode => error.code;
+// @ts-expect-error Problem codes are generated from Lean.
+const unknownProblem: ProblemCode = "unclassified";
+// @ts-expect-error The shared vocabulary is not binding metadata.
+app.unknownEntity;
+
 // Exercise the generated Fleet declarations without running an application.
 const command: Command = { ExpectedBlockers: 0 };
 const state: State = { Active: false, RemainingBlockers: 0, Label: "pending" };
