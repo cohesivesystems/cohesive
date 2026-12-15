@@ -218,6 +218,59 @@ public sealed class PostgresNestedProjectionTests
     }
 
     [Fact]
+    public void Buffered_rows_are_exclusive_cleared_and_bounded_and_results_are_owned()
+    {
+        var plan = Prepare(Query(), Names)!;
+        var buffer = plan.BeginBuffer();
+        using var overlapping = plan.BeginBuffer();
+        Assert.NotSame(buffer, overlapping);
+        var first = buffer.NextRow(6);
+        new object?[] { 7, "a", "one", "open", true, true }.CopyTo(first, 0);
+        Assert.True(buffer.TryProject(default, out var result, out _));
+        buffer.Dispose();
+        Assert.All(first, Assert.Null);
+        var reused = plan.BeginBuffer();
+        Assert.Same(buffer, reused);
+        Assert.True(reused.TryProject(default, out var empty, out _));
+        Assert.Null(empty);
+        Assert.Same(first, reused.NextRow(6));
+        first[0] = 9;
+        Assert.Throws<OperationCanceledException>(() => reused.TryProject(new(true), out _, out _));
+        reused.Dispose();
+        Assert.All(first, Assert.Null);
+        Assert.Equal(new Item("a", 7), Assert.Single(result!.Lines));
+
+        var large = plan.BeginBuffer();
+        for (int i = 0; i < 200; i++) large.NextRow(6);
+        large.Dispose();
+        using var fresh = plan.BeginBuffer();
+        Assert.NotSame(large, fresh);
+    }
+
+    [Fact]
+    public void Buffered_rejection_detaches_every_duplicate_in_provider_order()
+    {
+        var plan = Prepare(Query(), Names)!;
+        Row a = [1, "z", "one", "open", true, true];
+        Row b = [2, "b", "one", "open", true, true];
+        Row c = [3, "c", "one", "open", true, true];
+        Row conflict = [4, "c", "one", "open", true, true];
+        Row[] original = [a, a, b, c, conflict];
+        var buffer = plan.BeginBuffer();
+        foreach (var row in original) row.CopyTo(buffer.NextRow(row.Length));
+        Assert.False(buffer.TryProject(default, out _, out var reason));
+        Assert.Equal(PostgresProjectionRejection.ConflictingChild, reason);
+        var fallback = buffer.Detach();
+        buffer.Dispose();
+        using var next = plan.BeginBuffer();
+        Assert.Same(buffer, next);
+        Array.Fill(next.NextRow(6), "overwritten");
+        Assert.Equal(original.Length, fallback.Rows.Length);
+        for (int i = 0; i < original.Length; i++)
+            Assert.Equal(original[i].ToArray(), fallback.Rows[i].ToArray());
+    }
+
+    [Fact]
     public void Rejects_inconsistent_rows_before_construction_and_preserves_canonical_errors()
     {
         var query = Query();

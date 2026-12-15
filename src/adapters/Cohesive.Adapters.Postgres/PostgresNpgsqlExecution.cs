@@ -56,6 +56,10 @@ internal delegate ValueTask<PostgresNpgsqlCommandResult> PostgresNpgsqlCommandEx
 
 internal static class PostgresNpgsqlExecution
 {
+    // Limit the cleared workspace kept by a prepared projection, independently
+    // of the row and byte admission limits enforced on every execution.
+    internal const int MaximumRetainedSlots = 1024;
+
     internal const string DisableInfinityConversionsSwitch = "Npgsql.DisableDateTimeInfinityConversions";
 
     internal static async ValueTask<PostgresNpgsqlCommandResult> ExecuteAsync(
@@ -217,6 +221,18 @@ internal static class PostgresNpgsqlExecution
     // for a finite retention policy that needs early rejection during I/O.
     static bool CanBufferRow(PostgresNpgsqlCommand command) => command.MaximumResultBytes == long.MaxValue
         && command.ResultTypes.All(PostgresRelationQueryScalarCatalog.CanReadBuffered);
+
+    internal static ValueTask ProjectNestedAsync<TResult>(NpgsqlDataSource source, NpgsqlTransaction? transaction,
+        PostgresNpgsqlInvocation invocation, PostgresNestedProjection<TResult>.Buffer rows, CancellationToken token,
+        NpgsqlCommand? reusable)
+    {
+        var types = invocation.Command.ResultTypes;
+        return ConsumeProjectionAsync(source, transaction, invocation, token, null, reusable,
+            wholeRow: false, types.Length, Decode);
+
+        ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation) =>
+            DecodeValuesAsync(reader, types, budget, rows.NextRow(types.Length), cancellation);
+    }
 
     internal static ValueTask ProjectArrayAsync<TResult>(NpgsqlDataSource source, NpgsqlTransaction? transaction,
         PostgresNpgsqlInvocation invocation, PostgresArrayProjection<TResult>.Buffer page, CancellationToken token,

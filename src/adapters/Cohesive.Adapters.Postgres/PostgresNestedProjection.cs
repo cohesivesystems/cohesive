@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cohesive.Model;
@@ -215,12 +216,70 @@ internal sealed partial class PostgresNestedProjection<TResult>
         return null;
     }
 
+    // Each invocation exclusively owns the provider rows until all constructors
+    // finish. Concurrent or reentrant reads cannot see a partially decoded row.
+    Buffer? spare;
+    internal Buffer BeginBuffer() => Interlocked.Exchange(ref spare, null) ?? new(this);
+
+    internal sealed class Buffer(PostgresNestedProjection<TResult> owner) : IDisposable
+    {
+        readonly List<Row> rows = [];
+        readonly ReadOnlyMemory<Row>[] children = new ReadOnlyMemory<Row>[owner.collections.Length];
+        Row[] ordered = [];
+        int count;
+
+        internal object?[] NextRow(int width)
+        {
+            // As in streaming projection, a Row is a borrowed view over private
+            // scratch. Include the current row in cleanup even on partial decode.
+            if (count == rows.Count)
+                rows.Add(ImmutableCollectionsMarshal.AsImmutableArray(new object?[width]));
+            var values = ImmutableCollectionsMarshal.AsArray(rows[count++])!;
+            if (values.Length != width)
+                throw new InvalidOperationException("The native row width changed during projection.");
+            return values;
+        }
+
+        internal bool TryProject(CancellationToken token, out TResult result, out PostgresProjectionRejection reason)
+        {
+            if (ordered.Length < count) ordered = new Row[count];
+            return owner.TryProject(CollectionsMarshal.AsSpan(rows)[..count], ordered, children, token, out result, out reason);
+        }
+
+        // Transfer the original rows in provider order. Once detached, neither
+        // disposal nor a subsequent call may clear or overwrite their values.
+        internal PostgresNpgsqlCommandResult Detach()
+        {
+            var owned = ImmutableArray.Create<Row>(CollectionsMarshal.AsSpan(rows)[..count]);
+            rows.Clear();
+            count = 0;
+            return new(owned);
+        }
+
+        public void Dispose()
+        {
+            Array.Clear(children);
+            Array.Clear(ordered);
+            for (var i = 0; i < count; i++)
+                Array.Clear(ImmutableCollectionsMarshal.AsArray(rows[i])!);
+            count = 0;
+            var cells = rows.Count == 0 ? 0 : (long)rows.Count * rows[0].Length;
+            if (cells + rows.Capacity + ordered.Length + 2L * children.Length <= PostgresNpgsqlExecution.MaximumRetainedSlots)
+                Interlocked.CompareExchange(ref owner.spare, this, null);
+        }
+    }
+
     internal bool TryProject(ImmutableArray<Row> rows, CancellationToken token, out TResult result) =>
         TryProject(rows, token, out result, out _);
 
-    // A false result transfers the exact buffered rows to the canonical assembler.
+    // Injected executors supply owned rows, which must never become reusable scratch.
     internal bool TryProject(ImmutableArray<Row> rows, CancellationToken token, out TResult result,
-        out PostgresProjectionRejection reason)
+        out PostgresProjectionRejection reason) =>
+        TryProject(rows.AsSpan(), new Row[rows.Length], new ReadOnlyMemory<Row>[collections.Length],
+            token, out result, out reason);
+
+    bool TryProject(ReadOnlySpan<Row> rows, Row[] ordered, ReadOnlyMemory<Row>[] children,
+        CancellationToken token, out TResult result, out PostgresProjectionRejection reason)
     {
         result = default!;
         reason = default;
@@ -228,8 +287,6 @@ internal sealed partial class PostgresNestedProjection<TResult>
         if (rows.IsEmpty) return true;
         // Reuse one sort buffer across the Cartesian product. Only distinct rows
         // from earlier collections must survive until the final admission check.
-        var children = new ReadOnlyMemory<Row>[collections.Length];
-        var ordered = new Row[rows.Length];
         for (var index = 0; index < collections.Length; index++)
         {
             var plan = collections[index];

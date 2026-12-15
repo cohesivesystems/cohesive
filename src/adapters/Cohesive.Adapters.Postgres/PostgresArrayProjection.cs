@@ -158,7 +158,6 @@ internal sealed class PostgresArrayProjection<TResult>
     {
         // Cap retention by both row and cell count, independently of the query's
         // admission limits. Larger results still grow on demand for this call.
-        const int MaximumRetainedSlots = 1024;
         readonly List<PostgresArrayCell[]> rows = [];
         readonly PostgresArrayProjection<TResult> owner;
         // Shared by successive fields only while this workspace is exclusively leased.
@@ -213,7 +212,7 @@ internal sealed class PostgresArrayProjection<TResult>
             Array.Clear(ScalarBytes);
             Array.Clear(Modes);
             // Account for both the reference and the integer in each cell.
-            if (2L * rows.Count * owner.checks.Length + rows.Capacity > MaximumRetainedSlots)
+            if (2L * rows.Count * owner.checks.Length + rows.Capacity > PostgresNpgsqlExecution.MaximumRetainedSlots)
             {
                 rows.Clear();
                 Count = 0;

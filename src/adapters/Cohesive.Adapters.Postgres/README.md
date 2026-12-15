@@ -286,6 +286,14 @@ failed calls discard their commands. Each execution still acquires and releases
 a connection with the configured reset policy. Sessions and transactions never
 borrow this spare.
 
+A compiled buffered nested projection also keeps at most one small, cleared
+workspace for decoded rows and sort references. The retention cap is 1,024
+slots, independent of the query's row and byte limits. Larger results grow
+on demand and their workspace is discarded. Overlapping calls own separate
+storage. DTOs and lists belong to the caller. A rejected projection transfers
+its original rows to canonical assembly, including all duplicates in provider
+order. No constructor runs until the complete result has passed admission.
+
 ### Construct children while decoding
 
 When child DTO constructors are pure, total and preserve every supplied property value,
