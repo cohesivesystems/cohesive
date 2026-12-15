@@ -19,7 +19,10 @@ use super::{
     entities::Entity,
     model::{Target, check_target, enum_catalog},
 };
-use serde::Deserialize;
+use super::{
+    runtime::{QueryFailure, QueryResult, ROWS, Snapshot},
+    strict,
+};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use wire::{Node, Prepared};
@@ -37,11 +40,17 @@ struct Source {
     partition: usize,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Input {
-    args: Object,
-    rows: BTreeMap<String, Vec<Object>>,
+// The legacy JSON API owns the whole result. Transfer a completed bag
+// directly so a large nested query never copies its cells on publication.
+impl From<QueryResult<Json>> for Json {
+    fn from(result: QueryResult<Json>) -> Self {
+        match result {
+            QueryResult::Rows(rows) => {
+                Json::Object(Object::from_iter([(ROWS.into(), Json::Array(rows))]))
+            }
+            failure @ QueryResult::Error(_) => json!(failure),
+        }
+    }
 }
 
 /// Immutable, revision-pinned query over caller-owned snapshots. No storage
@@ -139,7 +148,7 @@ impl QueryPlan {
 
     fn evaluate(&self, partition: &str, request: &[u8]) -> Check<Json> {
         let (args, tables) = self.snapshot(partition, request)?;
-        self.output(self.plan.run(&tables, &args))
+        self.output(self.plan.run(&tables, &args)).map(Into::into)
     }
 
     pub(crate) fn arguments(&self, partition: &str, args: Object) -> Check<Row> {
@@ -153,8 +162,8 @@ impl QueryPlan {
     }
 
     fn snapshot(&self, partition: &str, request: &[u8]) -> Check<(Row, Vec<Vec<Row>>)> {
-        let mut input: Input =
-            serde_json::from_slice(request).map_err(|e| format!("query input: {e}"))?;
+        let mut input: Snapshot<Object, BTreeMap<String, Vec<Object>>> =
+            strict::request_object(request).map_err(|e| format!("query input: {e}"))?;
         let args = self.arguments(partition, input.args)?;
         let mut tables = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
@@ -213,7 +222,7 @@ impl QueryPlan {
             .map_err(|failure| {
                 let reason = match failure {
                     eval::Failure::Runtime(reason) => reason,
-                    domain => json!(domain).to_string(),
+                    eval::Failure::Semantic(domain) => json!(domain).to_string(),
                 };
                 format!("{}: {reason}", self.source)
             })
@@ -225,17 +234,11 @@ impl QueryPlan {
             .collect()
     }
 
-    fn output(&self, result: Result<Vec<Row>, eval::Failure>) -> Check<Json> {
+    fn output(&self, result: Result<Vec<Row>, eval::Failure>) -> Check<QueryResult<Json>> {
         match result {
-            Ok(rows) => {
-                let output = self.normalized_rows(rows);
-                Ok(Json::Object(Object::from_iter([(
-                    "rows".into(),
-                    Json::Array(output),
-                )])))
-            }
+            Ok(rows) => Ok(QueryResult::Rows(self.normalized_rows(rows))),
             Err(eval::Failure::Runtime(e)) => Err(e),
-            Err(e) => Ok(json!({"error": e})),
+            Err(eval::Failure::Semantic(e)) => Ok(QueryResult::Error(QueryFailure::Semantic(e))),
         }
     }
 }

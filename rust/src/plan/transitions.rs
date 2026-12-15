@@ -229,17 +229,7 @@ impl<'p> Decision<'p> {
     }
 
     pub(crate) fn response<'a>(&'a self, plan: &'a Plan) -> impl Serialize + 'a {
-        #[derive(Serialize)]
-        struct ResultBody<'a> {
-            applied: bool,
-            after: BTreeMap<&'a str, &'a Value>,
-            emissions: &'a [Event<'a>],
-            outcome: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            references: Option<BTreeMap<&'a str, super::entities::Address<'a>>>,
-        }
-
-        ResultBody {
+        super::runtime::Decision {
             applied: self.applied,
             after: plan.state.object(&self.after),
             emissions: &self.emissions,

@@ -6,11 +6,11 @@ namespace Cohesive.Catalog
 /-- Query failures identify the output label that could not be produced. -/
 inductive QueryError where
   /-- An exact integer result cannot be represented as a signed 64-bit value. -/
-  | overflow (field : String)
+  | overflow : String → QueryError
   /-- An extremum or floor average was requested over no values. -/
-  | empty (field : String)
+  | empty : String → QueryError
   /-- A scalar subquery returned zero or multiple rows. -/
-  | cardinality (field : String) (actual : Nat)
+  | cardinality : String → Nat → QueryError
   deriving Repr, DecidableEq
 
 /-- Group keys are scalar expressions. Composite keys use several named fields. -/

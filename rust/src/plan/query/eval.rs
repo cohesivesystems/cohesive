@@ -5,17 +5,18 @@ use super::{
     Expr, Row, Value,
     wire::{Columns, Measure, Mode, Node, Path, Prepared},
 };
-use serde::Serialize;
+use crate::plan::runtime::QueryError;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+// Runtime diagnostics never enter the protocol's closed set of query errors.
 pub(super) enum Failure {
-    Overflow(String),
-    Empty(String),
-    Cardinality(String, usize),
-    #[serde(skip)]
+    Semantic(QueryError),
     Runtime(String),
+}
+impl From<QueryError> for Failure {
+    fn from(error: QueryError) -> Self {
+        Self::Semantic(error)
+    }
 }
 impl From<String> for Failure {
     fn from(msg: String) -> Self {
@@ -36,7 +37,7 @@ impl Measure<Path> {
         let checked = |n: i128| {
             i64::try_from(n)
                 .map(Value::Integer)
-                .map_err(|_| Failure::Overflow(name.into()))
+                .map_err(|_| QueryError::Overflow(name.into()).into())
         };
         match self {
             Key(path) => Ok(path.read(key).clone()),
@@ -57,7 +58,7 @@ impl Measure<Path> {
                 }
                 if matches!(self, AvgFloor(_)) {
                     if rows.is_empty() {
-                        return Err(Failure::Empty(name.into()));
+                        return Err(QueryError::Empty(name.into()).into());
                     }
                     n = n.div_euclid(rows.len() as i128);
                 }
@@ -66,7 +67,7 @@ impl Measure<Path> {
             Min(e) | Max(e) => {
                 let (first, rest) = rows
                     .split_first()
-                    .ok_or_else(|| Failure::Empty(name.into()))?;
+                    .ok_or_else(|| QueryError::Empty(name.into()))?;
                 let mut best = e.integer(first, args)?;
                 for x in rest {
                     let n = e.integer(x, args)?;
@@ -215,7 +216,9 @@ impl Prepared {
                         Mode::Collect => Value::Records(rows),
                         Mode::Exists => Value::Flag(!rows.is_empty()),
                         Mode::Scalar if rows.len() == 1 => Value::Object(rows.pop().unwrap()),
-                        Mode::Scalar => return Err(Failure::Cardinality(name.clone(), rows.len())),
+                        Mode::Scalar => {
+                            return Err(QueryError::Cardinality(name.clone(), rows.len()).into());
+                        }
                     };
                     x.insert(0, observed);
                 }

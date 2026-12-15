@@ -24,6 +24,10 @@ SOURCE = FLEET.read_text()
 GUARD = 'require entity.RemainingBlockers == 0 else "blocked";'
 
 
+# Send actual replies back through Lean in one batch, outside host timing checks.
+captures = []
+
+
 def run(*args, error=None):
     p = subprocess.run(args, capture_output=True, text=True, timeout=60)
     if error is None:
@@ -170,6 +174,7 @@ def check_cases(directory, model, entry, count):
         for i, case in enumerate(cases):
             code, result, _ = post(port, i, case.pop("command"), route[1])
             case.pop("before")
+            captures.append(("decision", result))
             assert result == case, (result, case)
             assert code == dict(route[3])[case["outcome"]]
     print(f"{len(cases)} Lean decisions matched Rust HTTP responses")
@@ -282,6 +287,7 @@ def check_entities(directory):
                     continue
                 partition = case["before"]["partition"]
                 status, actual, _ = mark(partition, case["command"])
+                captures.append(("decision", actual))
                 expected = {k: v for k, v in case.items() if k not in ("command", "before")}
                 assert status == (200 if case["applied"] else 409) and actual == expected, (case, actual)
                 if case["applied"]:
@@ -388,7 +394,9 @@ def check_schedule(directory):
             assert p.returncode and error in p.stderr, (error, p.stderr)
         else:
             assert not p.returncode, p.stderr
-            return json.loads(p.stdout)
+            status = json.loads(p.stdout)
+            captures.append(("schedule", status))
+            return status
 
     outcomes = set()
     for index, (events, phases) in enumerate(fixtures):
@@ -473,6 +481,7 @@ def check_application(directory):
     replies = [json.loads(line) for line in result.stdout.splitlines()]
     assert [r["status"] for r in replies] == [400, 412, 201, 404, 200, 422, 200, 422, 200,
                                               200, 200, 200, 200, 200, 200, 200, 400]
+    captures.extend(("line", reply) for reply in replies)
     assert replies[-2]["body"] == {"outcome": "Present"}
     assert all(r["revision"] == revision for r in replies)
     assert replies[2]["body"] == {"id": "1"} and replies[4]["body"]["status"] == "Draft"
@@ -488,6 +497,17 @@ def check_application(directory):
             conn.close()
 
     with serve(directory, RUNTIME, "run", artifact) as (_, _, port):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest("POST", "/orders")
+            conn.putheader("x-cohesive-revision", revision)
+            conn.putheader("X-Cohesive-Revision", "stale")
+            conn.endheaders()
+            response = conn.getresponse()
+            assert response.status == 400 and response.getheader("x-cohesive-revision") == revision
+            assert "duplicate" in json.loads(response.read())["error"]
+        finally:
+            conn.close()
         assert call("/orders", "POST") == (201, replies[2]["body"], revision)
         assert call("/orders/1") == (200, replies[4]["body"], revision)
         assert call("/orders/1", "POST")[0] == 405
@@ -629,12 +649,23 @@ def check_application(directory):
         assert call("/orders", "POST")[0] == 201
         assert call("/orders/2/submit", "POST") == (200, applied, revision)
         assert call("/send/2", "POST") == (422, rejected, revision)
-    requests = '{"method":"create"}\n' + '{"method":"send","id":"1"}\n' * 2
+    # Neither a malformed pin nor an ambiguous payload may allocate or mutate.
+    malformed = [
+        r'{"method":"create","revision":null}', r'{"method":"create","id":null}',
+        r'{"method":"create","extra":true}', r'{"method":"create","body":null}',
+        r'{"method":"create","meth\u006fd":"create"}', r'["create"]',
+    ]
+    requests = "\n".join(malformed) + '\n{"method":"create"}\n'
+    requests += r'{"method":"send","id":"1","body":{"x":0,"\u0078":1}}' + "\n"
+    requests += '{"method":"send","id":"1"}\n' * 2
     result = subprocess.run([RUNTIME, "stdio", alternate], input=requests, capture_output=True,
                             text=True, timeout=10, check=True)
     direct = [json.loads(line) for line in result.stdout.splitlines()]
-    assert [r["status"] for r in direct] == [201, 200, 200]
-    assert [r["body"] for r in direct[1:]] == [applied, rejected]
+    assert [r["status"] for r in direct] == [400] * len(malformed) + [201, 400, 200, 200]
+    assert direct[-4]["body"] == {"id": "1"}
+    assert [r["body"] for r in direct[-2:]] == [applied, rejected]
+    assert all(r["revision"] == revision for r in direct)
+    captures.extend(("line", reply) for reply in direct)
 
     # Workflow-only refinements without nested command checks. Validate both
     # fields in declaration order before even looking up the empty key.
@@ -1121,6 +1152,7 @@ def check_validation(directory):
         assert submit(None)[1]["errors"][0]["path"] == ""
         assert submit(draft | {"low": None})[1]["errors"][0]["code"] == "null"
         code, result = submit(draft | {"notify": [{}] * 40})
+        captures.append(("issues", result))
         assert code == 422 and result["truncated"] and len(result["errors"]) == 32
         assert result["errors"][-1]["path"] == "/notify/31/name"
         assert post(port, "ready", b"{", route[1])[0] == 400
@@ -1129,6 +1161,10 @@ def check_validation(directory):
     run(CLI, "build", entry, artifact)
     doc = json.loads(artifact.read_bytes())
     with serve(directory, RUNTIME, "run", artifact) as (_, _, port):
+        ambiguous = br'{"low":1,"high":2,"notify":[{"name":"A","n\u0061me":"B"}]}'
+        assert submit(ambiguous)[0] == 400
+        code, issue = submit(draft | {"low": 1.5})
+        assert code == 422 and issue["errors"][0]["path"] == "/low"
         assert submit(draft | {"note": "too long!"})[0] == 422
         assert submit(draft)[0] == 200
         assert submit(draft)[0] == 409
@@ -1217,6 +1253,10 @@ def main(directory):
     check_application(directory)
     if os.name == "posix":
         check_schedule(directory)
+    observed = directory / "runtime-replies.json"
+    observed.write_text(json.dumps(captures))
+    run("lake", "env", "lean", "--run", "Tests/RuntimeCodecs.lean", observed)
+    print(f"{len(captures)} runtime replies round-tripped through Lean")
     check_live(directory, entry, artifact)
     print("portable application checks passed")
 

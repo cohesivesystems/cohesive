@@ -171,23 +171,18 @@ impl PhysicalPlan<'_> {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    args: Object,
-}
-
 impl<D: QueryDriver> LiveQuery<'_, D> {
     /// Validate exactly one `{"args":{...}}` request, bind the trusted
     /// partition separately and return a complete result or a named query
     /// failure. Protocol, driver and limit violations publish no prefix.
     pub async fn execute(&self, partition: &str, request: &[u8]) -> Check<Json> {
-        let Request { args } =
-            serde_json::from_slice(request).map_err(|_| "invalid database query input")?;
+        let crate::plan::runtime::QueryRequest { args } =
+            strict::request_object(request).map_err(|_| "invalid database query input")?;
         let args = self.query.arguments(partition, args)?;
         self.statement
             .run(self.query, self.driver, partition, &args)
             .await
+            .map(Into::into)
     }
 }
 
@@ -198,7 +193,7 @@ impl Statement {
         driver: &impl QueryDriver,
         partition: &str,
         args: &Row,
-    ) -> Check<Json> {
+    ) -> Check<QueryResult<Json>> {
         let parameters = self
             .slots
             .iter()

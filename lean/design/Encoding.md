@@ -239,6 +239,8 @@ running Lean.
 | [Artifact frames](../Cohesive/Portable/FrameWire.lean) and [requirements](../Cohesive/Portable/Requirements.lean) | Digest envelope, manifest, profile constants and capability tokens | Header boundaries, canonical bytes, derived requirements, hashes and pin diagnostics |
 | [Application envelopes](../Cohesive/Portable/ApplicationWire.lean) | Modules, endpoints, status pairs, application catalog and framed payload | Target resolution, ordered response coverage, route collisions, capability and fingerprint checks |
 | [Workflow layout](../Cohesive/Portable/WorkflowWire.lean) | `Process<Flow>`, tasks, operands, branches and joins | Lexical bindings, exact dependencies, outcomes, continuation reachability and limits |
+| [Runtime envelopes](../Cohesive/Portable/RuntimeWire.lean) | Invocations, replies, validation, previews, decisions, query inputs and results | Method, revision, operation-specific shape, scope and outcome |
+| [Runtime status](../Cohesive/Portable/RuntimeStatus.lean) | Schedule, parent, child and compaction replies | Journal admission, replay, current wait and next delivery |
 | [Query placement](../Cohesive/Portable/PlacementWire.lean) | Deployment, versioned adapters, physical plan manifest and approved query pins | Binding normalization, capability checks, stage coverage, SQL compilation and pin verification |
 | [Durable journals](../Cohesive/Portable/JournalWire.lean) | Schedule records, keyed deliveries and events, bound waits, checkpoint cursors and journal profiles | Storage locks, canonical byte comparison, receipt digests, replay and compaction |
 | Process policies, effects and [schedule](../Cohesive/Portable/Schedule.lean) | Typed clauses, effects, observations and schedule specification | Adapter support, wait arbitration, replay and cleanup |
@@ -397,6 +399,46 @@ approved pin and verifies the domain and dialect of the live driver.
 The dialect stays on the internal strategy. Deserializing a report cannot
 create a [live statement](../../rust/src/plan/query/live/mod.rs).
 
+#### Runtime request and response envelopes
+
+The [runtime contract](../Cohesive/Portable/RuntimeWire.lean) describes the
+parts shared across applications. A linked operation supplies the actual
+command, row and event schemas. For example, a bodyless JSON Lines method
+can receive `{"method":"create"}` and reply with
+`{"body":{"id":"1"},"revision":"…","status":201}`.
+Sending `{"method":"create","body":null}` supplies a value and fails before
+allocation. Optional `id` and `revision` must be strings if present.
+
+The [host](../../rust/src/host/runtime.rs) requires an object for each
+invocation. Its [JSON reader](../../rust/src/plan/strict.rs) rejects duplicate
+members, including escaped aliases in nested objects, before building a map.
+A fractional input can still reach field validation and receive a path-specific
+issue. Artifact and replay decoding retain their integer constraint.
+HTTP uses the same bodies with a separate status and revision header.
+Repeated revision headers return 400. A stale pin returns 412.
+
+A JSON Lines command can complete with status 200 and `applied: false`.
+A workflow reports its terminal `outcome` and adds `failed: true` for a failed
+terminal. Browser validation returns a normalized command or the shared
+ordered issue list. Preview keeps the v1 pair `[before, command]`.
+The generic decision contract allows Rust to borrow rows, references and
+events when serializing. The Wasm mailbox and application-specific HTTP
+facades retain their own framing.
+
+Snapshot queries take `args` and `rows`. Live queries take only `args`.
+A result carries a complete ordered bag or a named failure, so a workflow
+can distinguish zero rows from a failed query before recording its input.
+`Catalog.QueryError` supplies the semantic cases. Its constructor arguments
+are now positional in Lean to derive the existing JSON layout, for example
+`{"error":{"cardinality":["price",2]}}`. Callers using named arguments must
+switch to positional arguments. The driver can also report
+`{"error":{"workLimit":9}}`. Provider diagnostics stay in the host.
+
+[Schedule and child status](../Cohesive/Portable/RuntimeStatus.lean)
+reuse journal contracts. A returned `next` is a delivery the caller can
+submit. Reading it does not advance the process. The host still checks
+the current ticket, wait and replay history on submission.
+
 #### Workflow and process projection
 
 [Workflow projection](../Cohesive/Portable/WorkflowJson.lean) writes a
@@ -471,6 +513,14 @@ projection checks structure and is unsuitable for computing these byte pins.
 
 #### C# contracts and differences
 
+- The C# [interaction reader](../../src/Cohesive/Execution/InteractionEnvelopeJsonSerializer.cs)
+  checks the envelope before the [validator](../../src/Cohesive/Execution/InteractionEnvelopeValidator.cs)
+  checks the linked payload. [API problems](../../src/Cohesive.Api/ApiProblems.cs)
+  and [service result classification](../../src/Cohesive.Api/Services/ServiceResultClassification.cs)
+  separate diagnostics from domain outcomes. The portable runtime follows
+  those boundaries while keeping its smaller protocol. It does not carry
+  the full C# interaction metadata.
+
 - C# separates [source placement](../../src/Cohesive.Relations/Physical/RelationQuerySourcePlacement.cs)
   from the [physical stage graph](../../src/Cohesive.Relations/Physical/RelationQueryPhysicalPlan.cs)
   and [fingerprints](../../src/Cohesive.Relations/Physical/RelationQueryPhysicalFingerprinters.cs)
@@ -537,6 +587,7 @@ lake env lean Tests/QueryCodecs.lean > ../rust/src/plan/query_vectors.json
 lake env lean Tests/ApplicationCodecs.lean > ../rust/src/plan/application_vectors.json
 lake env lean --run Tests/JournalCodecs.lean > ../rust/src/plan/journal_vectors.json
 lake env lean --run Tests/PlacementCodecs.lean > ../rust/src/plan/placement_vectors.json
+lake env lean --run Tests/RuntimeCodecs.lean > ../rust/src/plan/runtime_vectors.json
 cargo test --manifest-path ../rust/Cargo.toml --locked codec_tests
 cargo test --manifest-path ../rust/Cargo.toml --locked plan::frame
 ```
@@ -564,6 +615,10 @@ recipe in [Rust](../../rust/src/plan/codec_tests/placement.rs).
 [Placement conformance](../Tests/Placement.py) verifies pre-generation pins,
 independently recomputes the digests and sends real Rust reports through
 Lean, including rejected and correlated plans.
+[Runtime fixtures](../Tests/RuntimeCodecs.lean) exercise request presence,
+rejection, preview and query failures in [Rust](../../rust/src/plan/codec_tests/runtime.rs).
+The [runtime suite](../Tests/Runtime.py) and [durable packing suite](../Tests/DurablePacking.py)
+send actual host replies back through the Lean codecs.
 The [journal fixtures](../Tests/JournalCodecs.lean) exercise schedule actions,
 both application profiles and all child waits. [Rust tests](../../rust/src/plan/codec_tests/journal.rs)
 read the Lean examples. The [schedule](../Tests/Runtime.py) and

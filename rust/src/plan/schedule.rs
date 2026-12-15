@@ -6,7 +6,7 @@ use super::{
     application::check_target,
     codec::process::{Observation, Ownership, Spec, Table},
     expect,
-    journal::{Action, Record},
+    journal::{Action, Pending, Record, ScheduleStatus},
     valid_id,
 };
 use serde_json::{Value as Json, json};
@@ -186,18 +186,36 @@ impl Schedule {
         let key = |role: &str| format!("{}:{instance}:{role}", self.revision);
         for (k, _) in p.machine.edges(phase) {
             let effect = match k {
-                Accept => json!({"key":key("request"),"request":p.request,"input":input,
-                    "scope":p.scope,"accept":p.accept,"refuse":p.refuse,"receiptSchema":p.receipt}),
-                Published => {
-                    json!({"key":key("event"),"event":p.event,"receipt":receipt.ok_or("missing receipt")?})
-                }
-                Delivered => json!({"key":key("wait"),"signal":p.signal,"dueAt":due,
-                    "deliveryFirst":p.delivery_first,"retentionMs":p.retention_ms}),
-                Cleaned => {
-                    json!({"key":key("cleanup"),"child":p.cleanup.process,"contract":p.cleanup.contract,
-                    "receipt":receipt.ok_or("missing receipt")?,"scope":p.scope,
-                    "returned":p.cleanup.returned,"failed":p.cleanup.failed})
-                }
+                Accept => Pending::Request {
+                    key: key("request"),
+                    request: p.request.clone(),
+                    input: input.clone(),
+                    scope: p.scope.clone(),
+                    accept: p.accept.clone(),
+                    refuse: p.refuse.clone(),
+                    receipt_schema: p.receipt.clone(),
+                },
+                Published => Pending::Event {
+                    key: key("event"),
+                    event: p.event.clone(),
+                    receipt: receipt.ok_or("missing receipt")?.clone(),
+                },
+                Delivered => Pending::Signal {
+                    key: key("wait"),
+                    signal: p.signal.clone(),
+                    due_at: due,
+                    delivery_first: p.delivery_first,
+                    retention_ms: p.retention_ms,
+                },
+                Cleaned => Pending::Child {
+                    key: key("cleanup"),
+                    child: p.cleanup.process.clone(),
+                    contract: p.cleanup.contract.clone(),
+                    receipt: receipt.ok_or("missing receipt")?.clone(),
+                    scope: p.scope.clone(),
+                    returned: p.cleanup.returned.clone(),
+                    failed: p.cleanup.failed.clone(),
+                },
                 Refuse | Expired | Cancel | Reconcile => continue,
             };
             pending.push(effect);
@@ -208,9 +226,14 @@ impl Schedule {
             .iter()
             .find(|(s, _)| s == phase)
             .map(|(_, v)| v);
-        Ok(
-            json!({"revision":self.revision,"workflow":p.workflow,"instance":instance,
-            "phase":phase,"outcome":outcome,"pending":pending,"version":history.len()}),
-        )
+        Ok(json!(ScheduleStatus {
+            revision: self.revision.clone(),
+            workflow: p.workflow.clone(),
+            instance: instance.into(),
+            phase: phase.clone(),
+            outcome: outcome.cloned(),
+            pending,
+            version: history.len()
+        }))
     }
 }

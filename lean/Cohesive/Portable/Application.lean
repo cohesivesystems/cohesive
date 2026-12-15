@@ -1,4 +1,5 @@
 import Cohesive.Portable.IR
+import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.WorkflowIR
 import Cohesive.Relations.Plan
 import Cohesive.Model.Json
@@ -178,19 +179,15 @@ def TransitionModel.fixture (app : TransitionModel s c e o) (x : Record s.shape)
   let result := match app.action.decide x y with
     | .error r => (false, x, [], r)
     | .ok a => (true, a.after, a.emissions, a.outcome)
-  let decision := Json.mkObj [("before", encode s.shape x), ("command", encode c.shape y),
-    ("applied", toJson result.1), ("after", encode s.shape result.2.1),
-    ("emissions", toJson (result.2.2.1.map (encodeValue e))), ("outcome", encodeValue o result.2.2.2)]
-
-  match app.entity with
-  | .external _ => decision
-  | .declared _ refs =>
-    let links := refs.map fun r =>
+  let links : Option (Std.TreeMap String (Wire.Runtime.Address String)) :=
+    match app.entity with
+    | .external _ => none
+    | .declared _ refs => some <| .ofList <| refs.map fun r =>
       let key := r.key result.2.1
-      (r.field.directName.get r.valid.1, Json.mkObj [
-        ("entity", .str r.target.id), ("revision", toJson r.target.revision),
-        ("partition", .str key.partition), ("id", .str key.id)])
-    decision.setObjVal! "references" (Json.mkObj links)
+      (r.field.directName.get r.valid.1, Wire.Runtime.Address.mk r.target.id r.target.revision key.partition key.id)
+  let decision := Wire.Runtime.Decision.mk result.1 (encode s.shape result.2.1)
+    (result.2.2.1.map (encodeValue e)) (encodeValue o result.2.2.2) links
+  (toJson decision).mergeObj (Json.mkObj [("before", encode s.shape x), ("command", encode c.shape y)])
 
 /-- A named transition with the state owner and command, event and outcome
 contracts required to resolve references before execution. -/

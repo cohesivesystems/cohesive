@@ -94,6 +94,10 @@ and scored evaluation remain open under #725.
    [Query deployment contracts](Cohesive/Portable/PlacementWire.lean)
    generate placement policies, source bindings, physical evidence and
    the approved query pins shared with durable recovery.
+   [Runtime envelopes](Cohesive/Portable/RuntimeWire.lean) cover JSON Lines,
+   HTTP response bodies, Wasm preview, validation and query results.
+   [Status replies](Cohesive/Portable/RuntimeStatus.lean) reuse the journal's
+   typed deliveries and waits.
    Rust recomputes application demands and checks each query's
    scope and result layout before choosing a physical plan.
 2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).

@@ -12,6 +12,7 @@ mod codec;
 pub use codec::QueryPins;
 #[cfg(feature = "host")]
 pub(crate) use codec::journal;
+pub(crate) use codec::runtime;
 #[cfg(test)]
 mod codec_tests;
 mod collection;

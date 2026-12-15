@@ -96,8 +96,12 @@ impl Cursor {
 }
 
 impl Checkpoint {
-    pub(super) fn report(&self) -> Json {
-        json!({"covered": self.covered, "receipts": self.receipts.len(), "interval": INTERVAL})
+    pub(super) fn report(&self) -> Compaction {
+        Compaction {
+            covered: self.covered,
+            receipts: self.receipts.len(),
+            interval: INTERVAL,
+        }
     }
 
     // Bind even the fields the tail can overwrite. The outer artifact hash

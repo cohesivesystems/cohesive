@@ -1,4 +1,5 @@
 import Examples.Proofs.Demand
+import Cohesive.Portable.RuntimeWire
 import Cohesive.Syntax.Workflow
 
 open Cohesive Fulfillment
@@ -7,20 +8,19 @@ open scoped Cohesive.RelationSyntax
 
 -- Each suite emits the unmodified model once. Only the separate oracle stream
 -- contains inputs and expected values. Neither crosses the artifact boundary.
-private def failure : Catalog.QueryError → Json
-  | .overflow name => Json.mkObj [("overflow", .str name)]
-  | .empty name => Json.mkObj [("empty", .str name)]
-  | .cardinality name n => Json.mkObj [("cardinality", toJson (name, n))]
-
+-- Snapshot requests contain the source bags. A live query accepts only
+-- the arguments. In either mode a named failure replaces the entire bag,
+-- even if a preceding parent already produced rows. Preserve the original
+-- source location below because the artifact digest includes provenance.
 private def suite (id : String) (q : Catalog.Plan sources a r)
     (inputs : List (String × sources.Snapshot × Record a)) : IO Unit := do
   let model ← IO.ofExcept (q.lowerQuery id 1 location%)
   let cases := inputs.map fun (partition, snapshot, args) =>
-    let request := Json.mkObj [("args", encode a args), ("rows", encode sources.snapshotShape snapshot.rows)]
-    let expected := match q.eval snapshot partition args with
-      | .ok rows => Json.mkObj [("rows", toJson (rows.map (encode r)))]
-      | .error e => Json.mkObj [("error", failure e)]
-    Json.mkObj [("partition", .str partition), ("request", request), ("expected", expected)]
+    let request := Portable.Wire.Runtime.Snapshot.mk (encode a args) (encode sources.snapshotShape snapshot.rows)
+    let expected : Portable.Wire.Runtime.QueryResult Json := match q.eval snapshot partition args with
+      | .ok rows => .rows (rows.map (encode r))
+      | .error e => .error (.semantic e)
+    Json.mkObj [("partition", .str partition), ("request", toJson request), ("expected", toJson expected)]
   IO.println (Json.mkObj [("model", .str model.compress), ("cases", toJson cases)]).compress
 
 private def matrix : List (String × sources.Snapshot × Record DemandFilter) :=

@@ -10,8 +10,9 @@ use crate::{
         application::{Request as Bound, Work},
         fingerprint,
         journal::{
-            Checkpoint, ChildRequest, ChildStep, Delivery, Event, FORMAT, History, Registration,
-            Reply, Resolution, Start, Ticket, Wait, WaitObservation as Observation,
+            Checkpoint, ChildRequest, ChildResult, ChildStatus, ChildStep, Compaction, Delivery,
+            Event, FORMAT, History, ParentStatus, Registration, Reply, Resolution, ResumeTarget,
+            Start, Ticket, Wait, WaitObservation as Observation,
         },
     },
 };
@@ -124,19 +125,23 @@ impl Instance<'_> {
         }
     }
 
-    fn status(&self, instance: &str, revision: &str) -> Json {
-        let mut reply =
-            json!({"revision":revision,"instance":instance,"completed":self.work.completed});
+    // Offer only deliveries the current instance can consume. Unstarted
+    // children take priority over immediately resumable checkpoints.
+    fn status(&self, instance: &str, revision: &str) -> Result<ParentStatus, String> {
+        let mut reply = ParentStatus {
+            revision: revision.into(),
+            instance: instance.into(),
+            completed: self.work.completed,
+            ..Default::default()
+        };
         if let Some((outcome, failed)) = self.work.terminal {
-            reply["outcome"] = json!(outcome);
-            if failed {
-                reply["failed"] = json!(true);
-            }
+            reply.outcome = Some(outcome.into());
+            reply.failed = failed.then_some(true);
         } else {
             if !self.active() {
-                reply["next"] = json!({"advance":self.ticket()});
+                reply.next = Some(Delivery::Advance(self.ticket()));
             }
-            reply["positions"] = json!(self.work.next());
+            reply.positions = self.work.next().map(<[usize]>::to_vec);
         }
         if let Some(batch) = &self.batch {
             let mut children = Vec::with_capacity(batch.requests.len());
@@ -146,40 +151,60 @@ impl Instance<'_> {
                 .zip(&batch.results)
                 .zip(&batch.activations)
             {
-                let mut child = json!({"request": request, "ticket": batch.ticket});
+                let ticket = batch.ticket.clone();
+                let position = request.position;
+                let mut child = ChildStatus {
+                    request: request.clone(),
+                    ticket: ticket.clone(),
+                    result: None,
+                    wait: None,
+                    next: None,
+                    resume: None,
+                };
                 match result {
                     Some(ChildStep::Returned(outcome, failed)) => {
-                        child["result"] = json!({"outcome": outcome, "failed": failed});
+                        child.result = Some(ChildResult {
+                            outcome: outcome.clone(),
+                            failed: *failed,
+                        });
                     }
                     Some(ChildStep::Waiting(wait)) => {
-                        child["wait"] = json!(wait);
-                        let mut target = json!({"ticket": batch.ticket, "position": request.position,
-                            "registration": activation.registration});
+                        child.wait = Some(wait.clone());
+                        // Children::record binds both fields together, including on replay.
+                        let registration = activation
+                            .registration
+                            .clone()
+                            .ok_or("missing wait registration")?;
                         if matches!(wait, Wait::Checkpoint { .. }) {
-                            target["observation"] = json!(Observation::Continue);
-                            child["next"] = json!({"resume": target});
-                            if reply.get("next").is_none() {
-                                reply["next"] = child["next"].clone();
+                            let next = Delivery::Resume {
+                                ticket,
+                                position,
+                                registration,
+                                observation: Observation::Continue,
+                            };
+                            if reply.next.is_none() {
+                                reply.next = Some(next.clone());
                             }
+                            child.next = Some(next);
                         } else {
-                            child["resume"] = target;
+                            child.resume = Some(ResumeTarget {
+                                ticket,
+                                position,
+                                registration,
+                            });
                         }
                     }
                     None => {
-                        child["next"] = json!({"execute": {
-                            "ticket": batch.ticket, "position": request.position
-                        }});
-                        reply["next"] = json!({"drain":batch.ticket});
+                        child.next = Some(Delivery::Execute { ticket, position });
+                        reply.next = Some(Delivery::Drain(batch.ticket.clone()));
                     }
                 }
                 children.push(child);
             }
-            reply["children"] = Json::Array(children);
-            if self.active() && reply.get("next").is_none() {
-                reply["waiting"] = json!(true);
-            }
+            reply.children = Some(children);
+            reply.waiting = (self.active() && reply.next.is_none()).then_some(true);
         }
-        reply
+        Ok(reply)
     }
 
     // Recompute the exact eligible set on replay. A caller can select a
@@ -506,13 +531,10 @@ impl Runtime {
                 } else {
                     let bound = live.bind_start(instance, &request)?;
                     let (query, args) = bound.acquisition()?;
-                    let mut result = live
+                    let rows = live
                         .read_query(query, args)
                         .await
                         .map_err(|(_, body)| body.to_string())?;
-                    let Json::Array(rows) = result["rows"].take() else {
-                        return Err("missing observation".into());
-                    };
                     let state = live.register(instance, &request, bound, &rows)?;
                     history.events.push(Event::Registered(Registration {
                         instance: instance.into(),
@@ -560,11 +582,15 @@ impl Runtime {
                     .dispatch(op, Some(id), None, None)
                     .await
                     .map_err(|(_, body)| body.to_string())?;
-                projection = Some(body);
+                let Json::Object(row) = body else {
+                    return Err("expected a point read object".into());
+                };
+                projection = Some(row);
             }
             Some(Delivery::Compact) | None => {}
         }
         let state = states.get(instance).ok_or("unknown instance")?;
+        let mut reply = state.status(instance, &live.app.revision)?;
         let appended = history.events.len() != count;
         if appended || (compact && count > 0) {
             history.projection = live.projection_digest()?;
@@ -574,18 +600,17 @@ impl Runtime {
             storage.replace(&history)?;
         }
         storage.sync()?;
-        let mut reply = state.status(instance, &live.app.revision);
         if compact {
-            reply["compaction"] = history
-                .checkpoint
-                .as_ref()
-                .ok_or("missing checkpoint")?
-                .report();
+            reply.compaction = Some(
+                history
+                    .checkpoint
+                    .as_ref()
+                    .ok_or("missing checkpoint")?
+                    .report(),
+            );
         }
-        if let Some(value) = projection {
-            reply["read"] = value;
-        }
-        Ok(reply)
+        reply.read = projection;
+        Ok(json!(reply))
     }
 }
 

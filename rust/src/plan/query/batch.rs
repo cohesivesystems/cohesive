@@ -6,7 +6,7 @@ use super::{
     placement::{Limits, Strategy},
     *,
 };
-use serde::Serialize;
+use crate::plan::runtime::{Observed, Simulation};
 use std::collections::HashMap;
 
 pub(super) struct Batch {
@@ -17,18 +17,6 @@ pub(super) struct Batch {
     pub left_key: usize,
     pub right_key: usize,
     pub source: usize,
-}
-
-#[derive(Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Observed {
-    rows: usize,
-    bytes: usize,
-    distinct_keys: usize,
-    round_trips: usize,
-    fan_out: usize,
-    output_rows: usize,
-    work: usize,
 }
 
 impl Observed {
@@ -160,7 +148,11 @@ impl PhysicalPlan<'_> {
             let result =
                 self.query
                     .output(batch.run(&self.query.plan, &tables, &args, &mut observed))?;
-            Ok(json!({"physical":self.fingerprint(),"fixture":observed,"result":result}))
+            Ok(json!(Simulation {
+                physical: self.fingerprint().into(),
+                fixture: observed,
+                result
+            }))
         })
     }
 }

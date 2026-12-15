@@ -2,12 +2,12 @@
 //! used by routes and process steps. No SQL or credentials in application IR.
 use crate::{
     QueryDriver, QueryLimits, QueryPins, QueryPlan,
-    plan::{Row, application::Application, query::live::Statement},
+    plan::{Row, application::Application, query::live::Statement, runtime::QueryResult},
 };
 use serde_json::Value as Json;
 use std::{collections::BTreeMap, pin::Pin, sync::Arc};
 
-type Read<'a> = Pin<Box<dyn Future<Output = Result<Json, String>> + Send + 'a>>;
+type Read<'a> = Pin<Box<dyn Future<Output = Result<QueryResult<Json>, String>> + Send + 'a>>;
 
 // Erase the pool type once at the host boundary, outside the result row loop.
 trait Reader: Send + Sync {
@@ -89,7 +89,7 @@ impl Queries {
         operation: usize,
         partition: &str,
         args: &Row,
-    ) -> Result<Json, String> {
+    ) -> Result<QueryResult<Json>, String> {
         self.readers
             .get(&operation)
             .ok_or("unbound query")?

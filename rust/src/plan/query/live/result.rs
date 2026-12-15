@@ -6,23 +6,6 @@ use crate::plan::validation::scalar;
 
 const INVALID: &str = "database result does not match the query contract";
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Envelope {
-    Rows(Vec<Json>),
-    Error(Failure),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum Failure {
-    Semantic(eval::Failure),
-    Limit {
-        #[serde(rename = "workLimit")]
-        limit: usize,
-    },
-}
-
 pub(super) struct Results<'a> {
     shape: &'a Shape,
     enums: &'a Catalog,
@@ -30,7 +13,7 @@ pub(super) struct Results<'a> {
     bytes: usize,
     rows: usize,
     output: Vec<Json>,
-    envelope: Option<Json>,
+    envelope: Option<QueryResult<Json>>,
 }
 
 impl<'a> Results<'a> {
@@ -60,22 +43,21 @@ impl<'a> Results<'a> {
             if self.envelope.is_some() {
                 return Err(INVALID.into());
             }
-            let data: Envelope = serde_json::from_slice(raw).map_err(|_| INVALID)?;
-            self.envelope = Some(match data {
-                Envelope::Rows(rows) => {
-                    for row in &rows {
+            let data: QueryResult<Json> = strict::request_object(raw).map_err(|_| INVALID)?;
+            match &data {
+                QueryResult::Rows(rows) => {
+                    for row in rows {
                         self.check_row(row, self.shape)?;
                     }
-                    Json::Object(Object::from_iter([("rows".into(), Json::Array(rows))]))
                 }
-                Envelope::Error(Failure::Semantic(e)) => json!({"error":e}),
-                Envelope::Error(Failure::Limit { limit: value }) if value == limit => {
-                    json!({"error":{"workLimit":limit}})
+                QueryResult::Error(QueryFailure::WorkLimit(value)) if *value != limit => {
+                    return Err(INVALID.into());
                 }
-                _ => return Err(INVALID.into()),
-            });
+                QueryResult::Error(_) => {}
+            }
+            self.envelope = Some(data);
         } else {
-            let row: Json = serde_json::from_slice(raw).map_err(|_| INVALID)?;
+            let row = strict::request(raw).map_err(|_| INVALID)?;
             self.check_row(&row, self.shape)?;
             self.output.push(row);
         }
@@ -115,14 +97,11 @@ impl<'a> Results<'a> {
         Ok(())
     }
 
-    pub fn finish(self) -> Check<Json> {
+    pub fn finish(self) -> Check<QueryResult<Json>> {
         if self.aggregate_limit.is_some() {
             self.envelope.ok_or_else(|| INVALID.into())
         } else {
-            Ok(Json::Object(Object::from_iter([(
-                "rows".into(),
-                Json::Array(self.output),
-            )])))
+            Ok(QueryResult::Rows(self.output))
         }
     }
 }
@@ -147,7 +126,7 @@ mod tests {
         let mut result = new();
         result.accept(valid).unwrap();
         assert_eq!(
-            result.finish().unwrap(),
+            Json::from(result.finish().unwrap()),
             serde_json::from_slice::<Json>(valid).unwrap()
         );
         let mut duplicate = new();
@@ -159,6 +138,8 @@ mod tests {
             r#"{"rows":[{"lines":[{"stock":null,"extra":1}]}]}"#,
             r#"{"rows":[{"lines":[{}]}]}"#,
             r#"{"rows":[{"lines":[{"stock":null},{"stock":null},{"stock":null}]}]}"#,
+            r#"{"rows":[{"lines":[],"l\u0069nes":[]}]}"#,
+            r#"{"error":[9]}"#,
             r#"{"error":{"workLimit":10}}"#,
             r#"{"error":{"workLimit":9,"extra":1}}"#,
             r#"{"error":{"runtime":"external"}}"#,

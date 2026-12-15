@@ -11,7 +11,7 @@ adds a custom HTTP adapter and PostgreSQL process-step receipts.
 | Module | Responsibility |
 | --- | --- |
 | [plan](src/plan/mod.rs) | Decode the envelope, check its digest and prepare one immutable revision |
-| [codec](src/plan/codec.rs) | Generated Serde types for digest envelopes, manifests, capabilities, applications, modules, endpoints, operations, schemas, expressions, queries and host-only workflows, schedules and journals |
+| [codec](src/plan/codec.rs) | Generated Serde types for digest envelopes, manifests, capabilities, applications, modules, endpoints, operations, schemas, expressions, queries, runtime envelopes and host-only workflows, schedules and journals |
 | [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
 | [entities](src/plan/entities.rs) and [reads](src/plan/reads.rs) | Resolve partitioned identities, link references and prepare the projected GET result |
 | [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
@@ -188,6 +188,13 @@ pin returns 412 before execution. Workflows, point reads and standard
 mutations use the application's fixed partition. A full decision endpoint
 on a declared entity exposes a caller-selected partition and the whole row.
 There is no authorization check in this local adapter.
+
+[Runtime envelopes](../lean/design/Encoding.md#runtime-request-and-response-envelopes)
+come from Lean. Omit `body` on a bodyless method. An explicit `null` counts
+as input. Omit an unused `id` or `revision` too, since each must be a string
+when present. Duplicate JSON keys at any depth and repeated revision
+headers fail before dispatch. Shape validation still reports ordered
+JSON Pointer issues, up to 32, with `truncated` set for further issues.
 
 ### Local workflow execution
 

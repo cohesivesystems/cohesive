@@ -4,7 +4,11 @@ use super::{Repository, http, queries::Queries};
 use crate::plan::{
     Failure, Row,
     application::{Action, Application, Projection, Route},
-    valid_id,
+    runtime::{
+        CommandResult, Created, LineReply, Message, Problem, QueryResult, REVISION_HEADER,
+        Rejection, WorkflowResult,
+    },
+    strict, valid_id,
 };
 use axum::{
     Router,
@@ -13,7 +17,6 @@ use axum::{
     http::{HeaderMap, Method, StatusCode as Status, Uri},
     response::Response,
 };
-use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use std::{
     io::{BufRead, Read, Write},
@@ -189,9 +192,14 @@ impl Runtime {
             let response = {
                 let live = live.read().await;
                 let (status, body) = live.line(&line).await;
-                json!({"status":status.as_u16(),"body":body,"revision":live.app.revision})
+                LineReply {
+                    status: status.as_u16(),
+                    body,
+                    revision: live.app.revision.clone(),
+                }
             };
-            writeln!(output, "{response}")
+            serde_json::to_writer(&mut output, &response).map_err(|e| e.to_string())?;
+            writeln!(output)
                 .and_then(|_| output.flush())
                 .map_err(|e| e.to_string())?;
         }
@@ -200,7 +208,12 @@ impl Runtime {
 
 type Reply = (Status, Json);
 fn error(status: Status, message: &str) -> Reply {
-    (status, json!({"error":message}))
+    (
+        status,
+        json!(Problem {
+            error: message.into()
+        }),
+    )
 }
 fn failure_reply(failure: Failure) -> Reply {
     match failure {
@@ -217,24 +230,9 @@ fn unavailable(message: &str) -> Reply {
     error(Status::SERVICE_UNAVAILABLE, message)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Message {
-    method: String,
-    id: Option<String>,
-    revision: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    body: Option<Json>,
-}
-
-// Preserve the difference between an omitted body and explicit JSON null.
-fn present<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<Json>, D::Error> {
-    Json::deserialize(decoder).map(Some)
-}
-
 impl Live {
     async fn line(&self, line: &[u8]) -> Reply {
-        let msg: Message = match serde_json::from_slice(line) {
+        let msg: Message = match strict::request_object(line) {
             Ok(v) => v,
             Err(e) => return bad(&e.to_string()),
         };
@@ -278,7 +276,7 @@ impl Live {
                         create.candidate(self.app.root(op.root), id)
                     })
                     .map_err(unavailable)?;
-                Ok((Status::CREATED, json!({"id":id})))
+                Ok((Status::CREATED, json!(Created { id })))
             }
             Action::Catalog(q) => {
                 let Some(Json::Object(fields)) = body else {
@@ -287,7 +285,8 @@ impl Live {
                 let args = q
                     .arguments(&self.app.partition, fields)
                     .map_err(|e| error(Status::UNPROCESSABLE_ENTITY, &e))?;
-                Ok((Status::OK, self.read_query(i, &args).await?))
+                let rows = self.read_query(i, &args).await?;
+                Ok((Status::OK, QueryResult::Rows(rows).into()))
             }
             Action::Query(q) => {
                 if body.is_some() {
@@ -327,7 +326,10 @@ impl Live {
                 // concurrent requests. No second read can race the response.
                 let result = match projection {
                     Projection::Standard => {
-                        json!({"applied": decision.applied, "outcome": decision.outcome()})
+                        json!(CommandResult {
+                            applied: decision.applied,
+                            outcome: decision.outcome().into()
+                        })
                     }
                     Projection::Decision => json!(decision.response(plan)),
                     Projection::Row(query) if decision.applied => {
@@ -336,7 +338,9 @@ impl Live {
                         };
                         json!(read.project(&decision.after))
                     }
-                    Projection::Row(_) => json!({"code":decision.outcome()}),
+                    Projection::Row(_) => json!(Rejection {
+                        code: decision.outcome().into()
+                    }),
                 };
                 if decision.applied {
                     *row = decision.after;
@@ -352,20 +356,14 @@ impl Live {
                     .run(
                         &self.app,
                         |op, key, command| self.apply(op, key, command),
-                        |op, args| async move {
-                            let mut result = self.read_query(op, &args).await?;
-                            let Json::Array(rows) = result["rows"].take() else {
-                                unreachable!("validated rows")
-                            };
-                            Ok(rows)
-                        },
+                        |op, args| async move { self.read_query(op, &args).await },
                         |message| error(Status::UNPROCESSABLE_ENTITY, &message),
                     )
                     .await?;
-                let mut body = json!({"outcome":outcome});
-                if failed {
-                    body["failed"] = Json::Bool(true);
-                }
+                let body = json!(WorkflowResult {
+                    outcome: outcome.into(),
+                    failed: failed.then_some(true)
+                });
                 Ok((Status::OK, body))
             }
         }
@@ -373,16 +371,16 @@ impl Live {
 
     // A named query failure is an observation, never an empty bag. Do not
     // expose adapter diagnostics (which can contain credentials) over HTTP.
-    async fn read_query(&self, i: usize, args: &Row) -> Result<Json, Reply> {
+    async fn read_query(&self, i: usize, args: &Row) -> Result<Vec<Json>, Reply> {
         let body = self
             .queries
             .execute(i, &self.app.partition, args)
             .await
             .map_err(|_| unavailable("database query unavailable"))?;
-        if body.get("error").is_some() {
-            return Err((Status::UNPROCESSABLE_ENTITY, body));
+        match body {
+            QueryResult::Rows(rows) => Ok(rows),
+            failure @ QueryResult::Error(_) => Err((Status::UNPROCESSABLE_ENTITY, failure.into())),
         }
-        Ok(body)
     }
 
     fn apply(&self, op: usize, key: &str, command: Option<&Row>) -> Result<bool, Reply> {
@@ -427,10 +425,12 @@ async fn request(
     let live = live.read().await;
     let rev = &live.app.revision;
     let reply = |(status, body)| http::reply(status, body, rev);
-    if headers
-        .get("x-cohesive-revision")
-        .is_some_and(|v| v.as_bytes() != rev.as_bytes())
-    {
+    let mut pins = headers.get_all(REVISION_HEADER).iter();
+    let pin = pins.next();
+    if pins.next().is_some() {
+        return reply(bad("duplicate application revision"));
+    }
+    if pin.is_some_and(|value| value.as_bytes() != rev.as_bytes()) {
         return reply(error(
             Status::PRECONDITION_FAILED,
             "application revision changed",
@@ -449,7 +449,7 @@ async fn request(
         }
         let body = match bytes {
             Ok(bytes) if bytes.is_empty() => None,
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(bytes) => match strict::request(&bytes) {
                 Ok(value) => Some(value),
                 Err(e) => return reply(bad(&e.to_string())),
             },

@@ -1,5 +1,6 @@
 import Cohesive.Portable.Process
 import Cohesive.Portable.PlacementWire
+import Cohesive.Portable.RuntimeWire
 import Lean.Data.Json.FromToJson.Extra
 
 /-!
@@ -15,7 +16,7 @@ open Lean (Json ToJson FromJson toJson fromJson?)
 open IR.Process (WaitObservation)
 
 /-- Opaque until the exact operation resolves its schema. -/
-abbrev Object := Std.TreeMap String Json
+abbrev Object := Runtime.Object
 
 /-- Zero-based positions and counts must fit the executing host's address space. -/
 abbrev Index := Nat

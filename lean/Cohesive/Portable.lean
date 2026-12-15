@@ -5,7 +5,7 @@ import Cohesive.Syntax.Transition
 import Cohesive.Syntax.Workflow
 import Cohesive.Portable.ApplicationJson
 import Cohesive.Portable.Definitions
-import Cohesive.Portable.JournalWire
+import Cohesive.Portable.RuntimeStatus
 import Cohesive.Portable.PlacementWire
 
 /-!

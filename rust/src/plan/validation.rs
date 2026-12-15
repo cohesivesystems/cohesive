@@ -1,6 +1,7 @@
 //! Compile refinement and command rules once. Admission is independent of storage and transport.
+pub(crate) use super::runtime::Issues;
+use super::runtime::{ISSUE_LIMIT, Issue};
 use super::{Bindings, Catalog, Check, Expr, Kind, Object, Plan, Row, Shape, Value, expect};
-use serde::Serialize;
 use serde_json::Value as Json;
 
 pub(super) use super::codec::{Bounds, Refinement, Refinements, Rule, Validation as Contract};
@@ -153,19 +154,6 @@ impl Contract {
     }
 }
 
-#[derive(Serialize)]
-struct Issue {
-    path: String,
-    code: String,
-    message: String,
-}
-
-#[derive(Serialize, Default)]
-pub(crate) struct Issues {
-    errors: Vec<Issue>,
-    truncated: bool,
-}
-
 fn pointer(name: &str) -> String {
     format!("/{}", name.replace('~', "~0").replace('/', "~1"))
 }
@@ -175,7 +163,7 @@ impl Issues {
         self.errors.into_iter().next().unwrap().message
     }
     fn push(&mut self, path: String, code: &str, message: String) {
-        if self.errors.len() == 32 {
+        if self.errors.len() == ISSUE_LIMIT {
             self.truncated = true;
             return;
         }

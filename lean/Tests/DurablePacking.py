@@ -436,6 +436,11 @@ def check_waits(root, send, slot, observations, interrupt):
 
         blocked = deliver(partial["next"])
         assert blocked["waiting"] and "next" not in blocked and "outcome" not in blocked
+        captures = folder / "parent-replies.json"
+        captures.write_text(json.dumps([("parent", s) for s in (
+            first, active, cuts, timed, partial, blocked,
+            deliver({"read": {"method": "pick", "id": "X"}}))]))
+        run("lake", "env", "lean", "--run", "Tests/RuntimeCodecs.lean", captures)
         assert deliver(active["next"]) == blocked
         ready = deliver(resume(blocked["children"][0], {"clock": 11}))
         assert ready["waiting"]
@@ -492,6 +497,8 @@ def check_waits(root, send, slot, observations, interrupt):
         interrupt("compact", folder)
         assert journal.read_bytes() == saved and deliver() == observed
         report = deliver("compact")
+        captures.write_text(json.dumps([("parent", s) for s in (closed, report)]))
+        run("lake", "env", "lean", "--run", "Tests/RuntimeCodecs.lean", captures)
         assert report["compaction"]["receipts"] == 2
         deliver("compact", instance="missing", error="unknown instance")
         compacted = journal.read_bytes()

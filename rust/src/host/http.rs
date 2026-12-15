@@ -1,5 +1,5 @@
 //! Native HTTP listener and common revision-pinned replies.
-use crate::plan::valid_id;
+use crate::plan::{runtime::REVISION_HEADER, valid_id};
 use axum::{
     Router,
     http::StatusCode,
@@ -28,7 +28,7 @@ pub(super) fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> R
         code,
         [
             ("content-type", "application/json"),
-            ("x-cohesive-revision", revision),
+            (REVISION_HEADER, revision),
             ("cache-control", "no-store"),
         ],
         serde_json::to_vec(&body).expect("scalar response"),

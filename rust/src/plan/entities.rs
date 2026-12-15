@@ -1,6 +1,6 @@
 //! A domain catalog binds one operation to one root and its same-partition references.
+use super::runtime::Address;
 use super::{Catalog, Check, Kind, Row, Shape, Value, valid_id};
-use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) use super::codec::{Domain, Entity};
@@ -11,14 +11,6 @@ pub(super) struct Prepared {
     identity: usize,
     partition: usize,
     links: Vec<usize>,
-}
-
-#[derive(Serialize)]
-pub(super) struct Address<'a> {
-    entity: &'a str,
-    revision: u64,
-    partition: &'a str,
-    id: &'a str,
 }
 
 fn selector(shape: &Shape, field: &str) -> Check<usize> {
@@ -158,7 +150,7 @@ impl Prepared {
     }
     /// Project same-partition addresses from the decision's resulting row.
     /// Consumers must still establish whether each target exists.
-    pub(super) fn addresses<'a>(&'a self, row: &'a Row) -> BTreeMap<&'a str, Address<'a>> {
+    pub(super) fn addresses<'a>(&'a self, row: &'a Row) -> BTreeMap<&'a str, Address<&'a str>> {
         let partition = text(row, self.partition);
         self.domain
             .references
@@ -168,7 +160,7 @@ impl Prepared {
                 (
                     link.field.as_str(),
                     Address {
-                        entity: &link.target,
+                        entity: link.target.as_str(),
                         revision: link.revision,
                         partition,
                         id: text(row, index),

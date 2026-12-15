@@ -11,7 +11,11 @@
 //! instance because execution may have stopped with a live mutable borrow.
 use crate::{
     Application, Plan,
-    plan::{Failure, Object},
+    plan::{
+        Failure,
+        runtime::{Preview, Validated},
+        strict,
+    },
 };
 use std::cell::RefCell;
 
@@ -70,8 +74,9 @@ pub extern "C" fn preview_v1() -> i32 {
     exchange(|bytes| {
         PLAN.with_borrow(|current| {
             let plan = current.as_ref().ok_or("no loaded application")?;
-            let (state, command): (Object, serde_json::Value) =
-                serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            let pair = strict::request(bytes).map_err(|e| e.to_string())?;
+            let Preview(state, command) =
+                serde_json::from_value(pair).map_err(|e| e.to_string())?;
             let before = plan.snapshot(state)?;
             match plan.execute(command, || Ok(&before)) {
                 Ok((_, decision)) => serde_json::to_vec(&decision.response(plan)),
@@ -93,11 +98,11 @@ pub extern "C" fn validate_v1() -> i32 {
     exchange(|bytes| {
         PLAN.with_borrow(|current| {
             let plan = current.as_ref().ok_or("no loaded application")?;
-            let command = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            let command = strict::request(bytes).map_err(|e| e.to_string())?;
             match plan.command_row(command) {
-                Ok(row) => {
-                    serde_json::to_vec(&serde_json::json!({"value":plan.command.normalized(row)}))
-                }
+                Ok(row) => serde_json::to_vec(&Validated {
+                    value: plan.command.normalized(row),
+                }),
                 Err(issues) => serde_json::to_vec(&issues),
             }
             .map_err(|e| e.to_string())
@@ -189,6 +194,17 @@ mod tests {
         );
         let invalid = call(validate_v1, br#"{"tags":[{}]}"#).unwrap();
         assert_eq!(invalid["errors"][0]["path"], "/tags/0/label");
+    }
+
+    #[test]
+    fn duplicate_input_members_fail_without_poisoning_the_mailbox() {
+        load();
+        assert!(call(validate_v1, br#"{"tags":[{"label":"A","l\u0061bel":"B"}]}"#).is_err());
+        assert!(call(preview_v1, br#"[{"ok":false,"ok":true},{"tags":[]}]"#).is_err());
+        assert_eq!(
+            call(validate_v1, br#"{"tags":[]}"#).unwrap()["value"]["active"],
+            true
+        );
     }
 
     #[test]

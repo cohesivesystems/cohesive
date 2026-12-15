@@ -1,6 +1,7 @@
 import Lean
 import Cohesive.Portable.FrameWire
-import Cohesive.Portable.JournalWire
+import Cohesive.Portable.RuntimeWire
+import Cohesive.Portable.RuntimeStatus
 import Cohesive.Portable.PlacementWire
 import Cohesive.Portable.ApplicationWire
 import Cohesive.Portable.QueryWire
@@ -52,7 +53,9 @@ private def journalNames : List Name :=
    ``Wire.Journal.Start, ``Wire.Journal.Ticket, ``Wire.Journal.Delivery,
    ``Wire.Journal.Registration, ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep,
    ``Wire.Journal.Reply, ``Wire.Journal.Resolution, ``Wire.Journal.Event,
-   ``Wire.Journal.Cursor, ``Wire.Journal.Change, ``Wire.Journal.Checkpoint, ``Wire.Journal.History]
+   ``Wire.Journal.Cursor, ``Wire.Journal.Change, ``Wire.Journal.Checkpoint, ``Wire.Journal.History,
+   ``Wire.Journal.Pending, ``Wire.Journal.ScheduleStatus, ``Wire.Journal.ResumeTarget,
+   ``Wire.Journal.ChildResult, ``Wire.Journal.ChildStatus, ``Wire.Journal.Compaction, ``Wire.Journal.ParentStatus]
 
 -- Placement is available offline, including in the portable planner.
 private def placementNames : List Name :=
@@ -67,6 +70,20 @@ private def placementNames : List Name :=
    ``Wire.Placement.Location, ``Wire.Placement.Demand, ``Wire.Placement.Requirement,
    ``Wire.Placement.Rejection, ``Wire.Placement.Manifest]
 
+-- Native dispatch, portable evaluation and the browser ABI share payload
+-- schemas. Generate only the envelopes each profile can consume.
+private def dispatchNames : List Name :=
+  [``Wire.Runtime.Message, ``Wire.Runtime.LineReply, ``Wire.Runtime.Problem,
+   ``Wire.Runtime.Created, ``Wire.Runtime.CommandResult, ``Wire.Runtime.Rejection,
+   ``Wire.Runtime.WorkflowResult, ``Wire.Runtime.QueryRequest]
+
+private def browserNames : List Name := [``Wire.Runtime.Preview, ``Wire.Runtime.Validated]
+
+private def runtimeNames : List Name := dispatchNames ++ browserNames ++
+  [``Wire.Runtime.Issue, ``Wire.Runtime.Issues, ``Wire.Runtime.Address, ``Wire.Runtime.Decision,
+   ``Wire.Runtime.Snapshot, ``Cohesive.Catalog.QueryError,
+   ``Wire.Runtime.QueryFailure, ``Wire.Runtime.QueryResult, ``Wire.Runtime.Observed, ``Wire.Runtime.Simulation]
+
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n
 
 private def rustName (n : Name) : String :=
@@ -74,9 +91,9 @@ private def rustName (n : Name) : String :=
   else if n == ``Wire.Layout then "Shape"
   else n.getString!
 
--- Two type parameters suffice for both the query tree (field and source)
--- and application catalog (embedded query and workflow body).
-private def parameters := #["F", "S"]
+-- The decision projection borrows the row, emissions, links and outcome
+-- independently. Other declarations use at most the first two parameters.
+private def parameters := #["F", "S", "L", "T"]
 
 private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM String := do
   for param in params, label in parameters do
@@ -90,7 +107,8 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isConstOf ``Wire.Journal.Index || e.isConstOf ``Wire.Placement.Size then return "usize"
   if e.isAppOfArity ``Wire.Placement.ById 1 then
     return "std::collections::BTreeMap<String, " ++ (← rustType e.appArg! params) ++ ">"
-  if e.isConstOf ``Wire.Journal.Object then return "Object"
+  if e.isConstOf ``Wire.Journal.Object || e.isConstOf ``Wire.Runtime.Object then return "Object"
+  if e.isConstOf ``Wire.Runtime.Payload then return "serde_json::Value"
   if e.isConstOf ``Nat then return "u64"
   if e.isConstOf ``Int then return "i64"
   -- Value only deserializes the three scalar cases. Row-only variants are skipped.
@@ -101,7 +119,7 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
   if e.isAppOfArity ``Prod 2 then
     return "(" ++ (← rustType e.appFn!.appArg! params) ++ ", " ++ (← rustType e.appArg! params) ++ ")"
   if let .const n _ := e.getAppFn then
-    if names.contains n || nativeName n || placementNames.contains n then
+    if names.contains n || nativeName n || placementNames.contains n || runtimeNames.contains n then
       let args ← e.getAppArgs.mapM fun arg => rustType arg params
       if args.isEmpty then return rustName n
       return rustName n ++ "<" ++ String.intercalate ", " args.toList ++ ">"
@@ -112,10 +130,11 @@ private def derives (n : Name) : String :=
     if [``Capability, ``DefinitionKind, ``Schedule.Observation,
         ``Wire.Placement.Guarantee, ``Wire.Placement.Feature].contains n then "Clone, Copy, PartialOrd, Ord, "
     else if [``Ref, ``DefinitionRef, ``DefinitionPin].contains n then "Clone, PartialOrd, Ord, "
-    else if n == ``Wire.Refinements || n == ``Wire.Validation then "Default, "
+    else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,
+        ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
     else if [``Repository, ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
     else if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
-        ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep].contains n then "Clone, "
+        ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
     else if [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Expr].contains n then "Clone, "
     else ""
@@ -126,7 +145,7 @@ private def snake (key : String) : String :=
 
 -- These structures use positional arrays on the wire, with proof fields erased.
 private def positional (n : Name) :=
-  [``Wire.Substitution, ``Application.Status, ``Wire.Journal.Reply].contains n
+  [``Wire.Substitution, ``Application.Status, ``Wire.Journal.Reply, ``Wire.Runtime.Preview].contains n
 
 -- Lean encodes fields ending in ? by omission. All other Option fields
 -- normally use explicit null. Only live schedule offers may omit a
@@ -186,8 +205,11 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
         return some "serde_json::Value"
       if owner == ``Wire.CommandFields && field == `version && type.isConstOf ``Nat then
         return some "u32"
-      if owner == ``Application.Status && field == `code && type.isConstOf ``Nat then
+      if (owner == ``Wire.Runtime.LineReply && field == `status ||
+          owner == ``Application.Status && field == `code) && type.isConstOf ``Nat then
         return some "u16"
+      if owner == ``Wire.Runtime.Observed && type.isConstOf ``Nat then
+        return some "usize"
       -- General effects have signed priorities. Keep the entire u64
       -- priority interval previously accepted for durable child waits.
       if info.name == ``Process.Clause && field == `priority && type.isConstOf ``Int then
@@ -197,7 +219,7 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
       if info.name == ``Wire.Relational.QuerySpec && field == `result && type.isConstOf ``Wire.Layout then
         return some "serde_json::Value"
       return some (← rustType type (xs.extract 0 info.numParams))) | continue
-    let vis := if journalNames.contains info.name then "pub(crate) " else "pub(in crate::plan) "
+    let vis := if journalNames.contains info.name || runtimeNames.contains info.name then "pub(crate) " else "pub(in crate::plan) "
     lines := lines.push (member info.name field ty vis)
   return lines
 
@@ -209,6 +231,8 @@ private def operand (parent ctor : Name) (ty result : Expr) (params : Array Expr
     if ty.isAppOfArity ``Wire.Program.Join 1 && some ty.appArg! == param then
       return "Box<Join<Self>>"
   if parent == ``Wire.Program.Arg && ty.isConstOf ``Json then return "serde_json::Value"
+  if (parent == ``Cohesive.Catalog.QueryError || parent == ``Wire.Runtime.QueryFailure) &&
+      ty.isConstOf ``Nat then return "usize"
   if parent == ``Workflow.Iteration && ty.isConstOf ``Nat then return "std::num::NonZeroU32"
   if [``Cohesive.Bounds.length, ``Wire.Test.length, ``Wire.Test.count].contains ctor &&
       ty.isConstOf ``Nat then return "u32"
@@ -248,7 +272,10 @@ private def variant (parent ctor : Name) : MetaM String := do
   let outputOnly := ctor == ``Wire.Kind.object || ctor == ``Wire.Kind.optional
   let attr := if outputOnly then ", skip_deserializing" else ""
   let annotation :=
-    if parent == ``Wire.Emission then ""
+    -- Only the semantic arm delegates to the catalog's existing tagged
+    -- union. The work limit must remain an object with one named member.
+    if ctor == ``Wire.Runtime.QueryFailure.semantic then "#[serde(untagged)]\n"
+    else if parent == ``Wire.Emission then ""
     else if parent == ``Wire.Test && ctor == ``Cohesive.Bounds.range then "#[serde(skip)]\n"
     else "#[serde(rename = \"" ++ tag ++ "\"" ++ attr ++ ")]\n"
   return annotation ++ variantName parent tag ++ payload ++ ","
@@ -299,7 +326,7 @@ private def declaration (n : Name) : MetaM String := do
       fields ++ "\n}\n"
   -- Preserve untagged precedence and the v4 guarantee ordering. Feature
   -- sets and definition kinds use lexical wire order.
-  let mut ctors := if n == ``Wire.Emission || n == ``Wire.Placement.Guarantee then info.ctors else
+  let mut ctors := if [``Wire.Emission, ``Wire.Runtime.QueryFailure, ``Wire.Placement.Guarantee].contains n then info.ctors else
     info.ctors.mergeSort (fun a b => a.getString! ≤ b.getString!)
   -- Prepared rules also carry catalog ranges. Reuse that constructor and
   -- exclude it from both directions of the command codec.
@@ -321,6 +348,7 @@ private def declaration (n : Name) : MetaM String := do
     else if n == ``Wire.Placement.Action then tagged Wire.Placement.operationTag
     else if n == ``Wire.Placement.Demand then tagged Wire.Placement.operatorTag
     else if n == ``Wire.Emission then "#[serde(untagged)]\n"
+    else if n == ``Wire.Journal.Pending then "#[serde(untagged, deny_unknown_fields)]\n"
     else if nativeName n then "#[serde(deny_unknown_fields)]\n" else ""
   let reader ← if token then tokenReader n ctors else pure ""
   return derives n ++ attr ++ "pub(crate) enum " ++ name ++ " {\n" ++
@@ -338,13 +366,28 @@ private def frameConstants : String :=
 private def journalModule : MetaM String := do
   let declarations ← journalNames.mapM fun n => do
     let guard := if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Record,
-        ``Wire.Journal.Action].contains n then "" else "#[cfg(unix)]\n"
+        ``Wire.Journal.Action, ``Wire.Journal.Pending, ``Wire.Journal.ScheduleStatus].contains n then "" else "#[cfg(unix)]\n"
     return guard ++ (← declaration n)
   return "#[cfg(feature = \"host\")]\npub(crate) mod journal {\n" ++
     "use super::Target;\nuse crate::plan::Object;\nuse serde::{Deserialize, Serialize};\n" ++
     "#[cfg(unix)]\npub(crate) const FORMAT: &str = " ++ reprStr Wire.Journal.originalFormat ++ ";\n" ++
     "#[cfg(unix)]\npub(crate) const COMPACTED: &str = " ++ reprStr Wire.Journal.compactedFormat ++ ";\n\n" ++
     String.intercalate "\n" declarations ++ "}\n"
+
+private def runtimeModule : MetaM String := do
+  let decls ← runtimeNames.mapM fun n => do
+    let guard := if dispatchNames.contains n then "#[cfg(feature = \"host\")]\n"
+      else if browserNames.contains n then "#[cfg(any(test, not(feature = \"host\")))]\n"
+      else ""
+    return guard ++ (← declaration n)
+  return "pub(crate) mod runtime {\nuse serde::{Deserialize, Serialize};\n" ++
+    "use crate::plan::Object;\n" ++
+    "#[cfg(feature = \"host\")]\npub(crate) const REVISION_HEADER: &str = " ++
+      reprStr Wire.Runtime.revisionHeader ++ ";\n" ++
+    "pub(crate) const ISSUE_LIMIT: usize = " ++ toString Wire.Runtime.issueLimit ++ ";\n" ++
+    -- Move complete result bags into the public JSON API without cloning every cell.
+    "pub(crate) const ROWS: &str = " ++ reprStr (``Wire.Runtime.QueryResult.rows).getString! ++ ";\n\n" ++
+    String.intercalate "\n" decls ++ "}\n"
 
 elab "rustCodecs%" : term => do
   let declarations ← liftMetaM (names.mapM declaration)
@@ -354,6 +397,7 @@ elab "rustCodecs%" : term => do
     return "#[cfg(feature = \"host\")]\n/// Approved physical fingerprints by query identity.\n" ++
       "pub type QueryPins = " ++ (← rustType d.value) ++ ";\n"
   let journal ← liftMetaM journalModule
+  let runtime ← liftMetaM runtimeModule
   let placement ← liftMetaM (placementNames.mapM declaration)
   let planner := "pub(in crate::plan) mod placement {\n" ++
     "use super::Target;\nuse serde::{Deserialize, Serialize};\n" ++
@@ -364,6 +408,6 @@ elab "rustCodecs%" : term => do
     String.intercalate "\n" process ++ "}\n"
   return toExpr ("// Generated by lean/Codegen/Codecs.lean. Do not edit.\n" ++
     "use serde::{Deserialize, Serialize};\n\n" ++ frameConstants ++ "\n" ++
-    String.intercalate "\n" declarations ++ "\n" ++ native ++ "\n" ++ pins ++ "\n" ++ journal ++ "\n" ++ planner)
+    String.intercalate "\n" declarations ++ "\n" ++ native ++ "\n" ++ pins ++ "\n" ++ journal ++ "\n" ++ planner ++ "\n" ++ runtime)
 
 def main : IO Unit := IO.print rustCodecs%

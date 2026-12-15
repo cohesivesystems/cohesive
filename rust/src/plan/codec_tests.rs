@@ -12,6 +12,7 @@ mod placement;
 #[cfg(feature = "host")]
 mod process;
 mod query;
+mod runtime;
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!("codec_vectors.json")).unwrap()
