@@ -1,5 +1,5 @@
 import Cohesive.Portable.IR
-import Lean.Data.Json.FromToJson.Extra
+import Cohesive.Portable.DiagnosticWire
 
 /-!
 # Query deployment and physical evidence
@@ -406,12 +406,91 @@ instance : FromJson Requirement := ⟨fun j => do
   return ⟨← j.getObjValAs? _ "node", ← fromJson? (← unpack operatorTag j),
     ← j.getObjValAs? _ "decision", ← j.getObjValAs? _ "stage"⟩⟩
 
+/-- Rejection categories supported by the v4 placement profile. The
+candidate, logical occurrence and explanation are recorded separately. -/
+inductive RejectionCode where
+  /-- Aggregate inputs require a common execution domain. -/
+  | aggregateAffinity
+  /-- Unsupported expression under an aggregate. -/
+  | aggregateExpression
+  /-- The adapter cannot prove the requested aggregate work bound. -/
+  | aggregateLimit
+  /-- Unsupported binding scope in an aggregate. -/
+  | aggregateScope
+  /-- Unsupported aggregate projection. -/
+  | aggregateSelector
+  /-- The adapter cannot compile the requested aggregate. -/
+  | aggregateUnavailable
+  /-- The lookup cannot lower a grouped input. -/
+  | aggregation
+  /-- The reader cannot perform the bounded batch. -/
+  | batchUnavailable
+  /-- The binding has no execution domain or relation. -/
+  | binding
+  /-- The correlated child cannot produce this projection. -/
+  | childProjection
+  /-- Two logical fields map to the same physical column. -/
+  | columnCollision
+  /-- The supplied column contract is incompatible. -/
+  | columnContract
+  /-- The recipe cannot preserve the requested consistency. -/
+  | consistency
+  /-- Unsupported correlation shape. -/
+  | correlation
+  /-- The join spans incompatible statement targets. -/
+  | crossSourceJoin
+  /-- A lookup needs a direct scan. -/
+  | derivedInput
+  /-- The reader and driver domains do not support this split. -/
+  | domain
+  /-- The binding lacks a required guarantee. -/
+  | guarantee
+  /-- A physical identifier cannot be represented safely. -/
+  | identifier
+  /-- Lookup keys must be text. -/
+  | keyType
+  /-- The requested limits cannot be honored. -/
+  | limits
+  /-- A demanded field has no column mapping. -/
+  | missingColumn
+  /-- No native statement compiler is available. -/
+  | nativeUnavailable
+  /-- The dialect cannot construct an object of this width. -/
+  | objectWidth
+  /-- The supplied ordering evidence is insufficient. -/
+  | orderEvidence
+  /-- A partition-only scan requires explicit permission. -/
+  | partitionDriver
+  /-- The requested policy forbids the recipe. -/
+  | policy
+  /-- The predicate cannot be lowered to a lookup. -/
+  | predicate
+  /-- The projection cannot be lowered to this placement. -/
+  | projection
+  /-- Batch reader limits are incompatible. -/
+  | readerLimits
+  /-- The dialect cannot represent the output label. -/
+  | resultLabel
+  /-- The binding pins a different schema. -/
+  | schemaMismatch
+  /-- The required ordered lookup prefix is absent. -/
+  | scopedIndex
+  /-- The requested split requires a join. -/
+  | split
+  /-- Unsupported operator topology. -/
+  | topology
+  /-- A demanded field cannot cross the boundary. -/
+  | transferDenied
+  /-- No deployment binding for a demanded source. -/
+  | unboundSource
+  deriving ToJson, FromJson
+
 /-- An alternative that failed admission, even when another succeeded. -/
 structure Rejection where
   /-- Strategy under consideration. -/
   candidate : Candidate
   /-- Machine-readable diagnostic. -/
-  code : String
+  code : RejectionCode
   /-- Affected logical occurrence. -/
   node : String
   /-- Human-readable explanation. -/

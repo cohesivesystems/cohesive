@@ -1,5 +1,5 @@
 import Cohesive.Relations.Plan
-import Lean.Data.Json.FromToJson.Extra
+import Cohesive.Portable.DiagnosticWire
 
 /-!
 # Runtime messages
@@ -53,12 +53,6 @@ structure LineReply (Body : Type) where
   status : Nat
   deriving ToJson, FromJson
 
-/-- A public transport diagnostic. Provider errors stay in the host. -/
-structure Problem where
-  /-- Public diagnostic text. -/
-  error : String
-  deriving ToJson, FromJson
-
 /-- Newly allocated identity in the active partition. -/
 structure Created where
   /-- Key to use on subsequent operations. -/
@@ -85,27 +79,6 @@ structure WorkflowResult where
   outcome : String
   /-- Only emitted for failed terminals. -/
   failed? : Option Bool := none
-  deriving ToJson, FromJson
-
-/-- Ordered validation diagnostic. -/
-structure Issue where
-  /-- JSON Pointer into the submitted command. Empty denotes the root. -/
-  path : String
-  /-- Stable machine-readable code. -/
-  code : String
-  /-- Human-readable explanation. -/
-  message : String
-  deriving ToJson, FromJson
-
-/-- Shared diagnostic budget for HTTP, JSON Lines and browser validation. -/
-def issueLimit := 32
-
-/-- Validation failure before domain execution. -/
-structure Issues where
-  /-- Issues in validation order. -/
-  errors : List Issue
-  /-- True only if at least one issue was omitted. -/
-  truncated : Bool
   deriving ToJson, FromJson
 
 /-- Successful browser validation, including applied defaults. -/

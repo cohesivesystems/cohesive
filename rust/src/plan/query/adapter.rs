@@ -2,7 +2,7 @@
 //! without being able to compile a statement. Keep those contracts distinct.
 use super::{
     access::{Input, Lookup},
-    placement::{Admission, Stage, reject},
+    placement::{Admission, RejectionCode, Stage, reject},
     sql::Dialect,
     *,
 };
@@ -63,7 +63,7 @@ impl Adapter {
     ) -> Admission<(Dialect, Stage)> {
         let (dialect, table) = self.native().ok_or_else(|| {
             reject(
-                "nativeUnavailable",
+                RejectionCode::NativeUnavailable,
                 &plan.left.node,
                 "a batch reader cannot compile a statement",
             )
@@ -88,11 +88,14 @@ impl Input<'_> {
         let b = self.binding;
         let fail = |code, reason: String| reject(code, &self.node, format!("{}: {reason}", b.id));
         if b.schema != q.schema(self.index) {
-            return Err(fail("schemaMismatch", "stale source schema".into()));
+            return Err(fail(
+                RejectionCode::SchemaMismatch,
+                "stale source schema".into(),
+            ));
         }
         if b.domain.trim().is_empty() || b.relation.trim().is_empty() {
             return Err(fail(
-                "binding",
+                RejectionCode::Binding,
                 "missing execution domain or relation".into(),
             ));
         }
@@ -105,13 +108,13 @@ impl Input<'_> {
                 .is_some_and(|(_, table)| table.allow_partition_driver)
         {
             return Err(fail(
-                "partitionDriver",
+                RejectionCode::PartitionDriver,
                 "partition-only access needs allowPartitionDriver".into(),
             ));
         }
         if !self.indexed() {
             return Err(fail(
-                "scopedIndex",
+                RejectionCode::ScopedIndex,
                 format!(
                     "missing scoped index ({}, {})",
                     self.name(self.partition),
@@ -128,7 +131,10 @@ impl Input<'_> {
             .chain(b.adapter.native().map(|_| StatementSnapshot));
         for g in required {
             if !b.guarantees.contains(&g) {
-                return Err(fail("guarantee", format!("missing guarantee {}", json!(g))));
+                return Err(fail(
+                    RejectionCode::Guarantee,
+                    format!("missing guarantee {}", json!(g)),
+                ));
             }
         }
         if let Some((dialect, table)) = b.adapter.native() {

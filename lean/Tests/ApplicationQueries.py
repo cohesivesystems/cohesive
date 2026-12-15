@@ -154,10 +154,12 @@ def check(application, deployment, env, suites, seed):
     assert rows == [
         {"revision": rev, "status": 200, "body": coverage[0]["expected"]},
         {"revision": rev, "status": 200, "body": {"outcome": workflows[0]["outcomes"][0]}},
-        {"revision": rev, "status": 412, "body": {"error": "application revision changed"}}]
+        {"revision": rev, "status": 412, "body": {"code": "revisionMismatch", "error": "application revision changed"}}]
+    invalid = lines(pins, [{"method": "coverage", "body": args | {"extra": True}}])
+    assert invalid[0]["status"] == 422 and invalid[0]["body"]["code"] == "invalidQueryArguments"
     # A provider budget failure cannot be observed as absence.
     limited = lines(pins, messages, COHESIVE_QUERY_MAX_BYTES="1")
-    assert all(r["status"] == 503 and r["body"] == {"error": "database query unavailable"}
+    assert all(r["status"] == 503 and r["body"] == {"code": "queryUnavailable", "error": "database query unavailable"}
                for r in limited) and len(limited) == 2
 
     # Each stdio process starts with empty local pick slots. Compare all

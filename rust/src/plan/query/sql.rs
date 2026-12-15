@@ -4,7 +4,7 @@
 //! syntax. Runtime parameters are allocated once in first-use order.
 use super::{
     access::{Input, Lookup},
-    placement::{Action, Admission, Parameter, Stage, reject},
+    placement::{Action, Admission, Parameter, RejectionCode, Stage, reject},
     wire::{Columns, Path},
     *,
 };
@@ -28,7 +28,7 @@ impl Dialect {
             || (self == Self::Postgres && name.len() > 63)
         {
             return Err(reject(
-                "identifier",
+                RejectionCode::Identifier,
                 node,
                 format!("invalid physical identifier {name:?}"),
             ));
@@ -61,7 +61,7 @@ impl Dialect {
         }
         if ordinal.nullable || !ordinal.unique_within_partition {
             return Err(reject(
-                "orderEvidence",
+                RejectionCode::OrderEvidence,
                 node,
                 "ordering needs a non-null, partition-unique ordinal",
             ));
@@ -76,7 +76,7 @@ impl Dialect {
             self.check_identifier(&c.column, node)?;
             if !logical.insert(&c.field) || !used.insert(normalize(&c.column)) {
                 return Err(reject(
-                    "columnCollision",
+                    RejectionCode::ColumnCollision,
                     node,
                     format!("ambiguous mapping for '{}'", c.field),
                 ));
@@ -93,14 +93,14 @@ impl Dialect {
                 .find(|c| &c.field == field)
                 .ok_or_else(|| {
                     reject(
-                        "missingColumn",
+                        RejectionCode::MissingColumn,
                         node,
                         format!("missing mapping for '{field}'"),
                     )
                 })?;
             if c.nullable || self.encoding(kind).as_ref() != Some(&c.encoding) {
                 return Err(reject(
-                    "columnContract",
+                    RejectionCode::ColumnContract,
                     node,
                     format!("'{field}' requires a non-null exact {kind:?} encoding"),
                 ));
@@ -147,7 +147,7 @@ impl Dialect {
         // Keep both profiles within the common 100-argument JSON constructor.
         if fields.len() > 50 {
             return Err(reject(
-                "objectWidth",
+                RejectionCode::ObjectWidth,
                 "root",
                 "JSON object argument limit exceeded",
             ));
@@ -163,7 +163,11 @@ impl Dialect {
     // PostgreSQL escape strings independently of standard_conforming_strings.
     fn label(self, name: &str) -> Admission<String> {
         if name.contains('\0') {
-            return Err(reject("resultLabel", "root", "NUL in SQL result label"));
+            return Err(reject(
+                RejectionCode::ResultLabel,
+                "root",
+                "NUL in SQL result label",
+            ));
         }
         let text = name.replace('\'', "''");
         Ok(match self {
@@ -205,7 +209,7 @@ impl Dialect {
                 .and_then(|n| n.checked_add(1))
                 .ok_or_else(|| {
                     reject(
-                        "limits",
+                        RejectionCode::Limits,
                         "root.left",
                         "row probe is outside signed 64-bit limits",
                     )

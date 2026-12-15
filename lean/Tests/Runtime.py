@@ -482,6 +482,10 @@ def check_application(directory):
     assert [r["status"] for r in replies] == [400, 412, 201, 404, 200, 422, 200, 422, 200,
                                               200, 200, 200, 200, 200, 200, 200, 400]
     captures.extend(("line", reply) for reply in replies)
+    for i, expected in [(0, "malformedRequest"), (1, "revisionMismatch"),
+                        (3, "unknownMethod"), (-1, "unexpectedBody")]:
+        assert replies[i]["body"]["code"] == expected
+        captures.append(("problem", replies[i]))
     assert replies[-2]["body"] == {"outcome": "Present"}
     assert all(r["revision"] == revision for r in replies)
     assert replies[2]["body"] == {"id": "1"} and replies[4]["body"]["status"] == "Draft"
@@ -505,13 +509,21 @@ def check_application(directory):
             conn.endheaders()
             response = conn.getresponse()
             assert response.status == 400 and response.getheader("x-cohesive-revision") == revision
-            assert "duplicate" in json.loads(response.read())["error"]
+            assert json.loads(response.read())["code"] == "duplicateRevision"
         finally:
             conn.close()
         assert call("/orders", "POST") == (201, replies[2]["body"], revision)
         assert call("/orders/1") == (200, replies[4]["body"], revision)
-        assert call("/orders/1", "POST")[0] == 405
-        assert call("/inventory/sku1/release", "POST")[0] == 404
+        for (status, problem, pin), expected in [
+            (call("/orders/1", "POST"), "methodNotAllowed"),
+            (call("/orders/missing"), "unknownEntity"),
+            (call("/inventory/sku1/release", "POST"), "unknownRoute"),
+            (call("/fulfill", "POST", request, "stale"), "revisionMismatch"),
+            (call("/ready", "POST", {"order": "1"}), "invalidInput"),
+            (call("/orders", "POST", "a" * (2 * 1024 * 1024)), "bodyTooLarge"),
+        ]:
+            assert pin == revision and problem["code"] == expected, (status, problem)
+            captures.append(("problem", {"status": status, "revision": pin, "body": problem}))
         assert call("/inventory/sku1/reserve", "POST", {"quantity": 0})[0] == 422
         assert call("/inventory/sku1/reserve", "POST", {"quantity": 6})[:2] == (
             409, {"applied": False, "outcome": "Insufficient"})
@@ -520,8 +532,6 @@ def check_application(directory):
         assert call("/check", "POST", {"sku": "missing"})[1] == {"outcome": "Unknown"}
         assert call("/ready", "POST", keys) == (200, replies[-2]["body"], revision)
         assert call("/ready", "POST", keys | {"sku": "missing"})[1] == {"outcome": "Unknown"}
-        assert call("/ready", "POST", {"order": "1"})[0] == 400
-        assert call("/fulfill", "POST", request, "stale")[0] == 412
         for bad in [keys, request | {"order": ""}, request | {"tenant": "other"}]:
             assert call("/fulfill", "POST", bad)[0] == 400
         assert call("/fulfill", "POST", request | {"order": "missing"})[1]["outcome"] == "UnknownOrder"
@@ -665,7 +675,7 @@ def check_application(directory):
     assert direct[-4]["body"] == {"id": "1"}
     assert [r["body"] for r in direct[-2:]] == [applied, rejected]
     assert all(r["revision"] == revision for r in direct)
-    captures.extend(("line", reply) for reply in direct)
+    captures.extend(("problem" if reply["status"] == 400 else "line", reply) for reply in direct)
 
     # Workflow-only refinements without nested command checks. Validate both
     # fields in declaration order before even looking up the empty key.
@@ -1039,7 +1049,7 @@ def check_inventory(directory):
         write_decision(bad, model, {"body": body})
         with serve(directory, RUNTIME, "run", bad) as (_, _, port):
             code, result, _ = adjust("west", {"change": "Reserve", "quantity": 1})
-            assert code == 500 and name + " overflow" in result["error"]
+            assert code == 500 and result["code"] == "executionFailed" and name + " overflow" in result["error"]
             code, result, _ = adjust("west", {"change": "Reserve", "quantity": 2})
             assert code == 200 and result["after"]["available"] == 3
     print("Projected inventory reads, 28 decisions, compensation, concurrency and overflow checks passed")

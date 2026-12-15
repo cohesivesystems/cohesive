@@ -39,7 +39,9 @@ fn json_lines_preserve_null_inputs_and_independent_transport_status() {
     assert_eq!(rejected.status, 200);
     assert!(!rejected.body.applied);
     round_trip::<LineReply<Issues>>(&lines[2]);
-    round_trip::<LineReply<Problem>>(&lines[3]);
+    let stale: LineReply<Problem> = round_trip(&lines[3]);
+    assert_eq!(stale.body.code, ProblemCode::RevisionMismatch);
+    assert_eq!(stale.status, stale.body.code.status());
     let success: LineReply<WorkflowResult> = round_trip(&lines[4]);
     let failed: LineReply<WorkflowResult> = round_trip(&lines[5]);
     assert_eq!(success.body.failed, None);
@@ -96,6 +98,36 @@ fn query_inputs_and_complete_results_remain_distinct() {
             serde_json::from_value::<QueryResult<Value>>(bad.clone()).is_err(),
             "{bad}"
         );
+    }
+}
+
+#[test]
+fn structural_codes_match_lean_and_authored_codes_remain_open() {
+    let data = vectors();
+    let builtins: Vec<InputCode> = round_trip(&data["inputs"]);
+    let tokens: Vec<String> = builtins.into_iter().map(String::from).collect();
+    assert_eq!(json!(tokens), data["inputs"]);
+    let issue: Issue = round_trip(&json!({
+        "code": "warehouse.units.positive", "message": "Use positive units.", "path": "/units"
+    }));
+    assert_eq!(issue.code, "warehouse.units.positive");
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn problems_require_a_known_code_and_are_disjoint_from_rejections() {
+    let data = vectors();
+    let problem = &data["lines"][3]["body"];
+    assert!(serde_json::from_value::<Rejection>(problem.clone()).is_err());
+    for invalid in [
+        data["rejection"].clone(),
+        json!({"error":"unknown entity"}),
+        json!({"code":"other","error":"unknown entity"}),
+        json!({"code":{"unknownEntity":null},"error":"unknown entity"}),
+        json!({"code":"unknownEntity","error":"missing","trace":"private"}),
+        json!({"code":"unknownEntity","error":{"workLimit":1}}),
+    ] {
+        assert!(serde_json::from_value::<Problem>(invalid).is_err());
     }
 }
 

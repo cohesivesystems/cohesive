@@ -5,7 +5,7 @@
 use super::{
     access::{Input, equality},
     adapter::Binding,
-    placement::{Admission, Stage, reject},
+    placement::{Admission, RejectionCode, Stage, reject},
     wire::{Measure, Path},
     *,
 };
@@ -57,7 +57,7 @@ fn demand(expr: &Expr<Path>, node: &str, x: &mut Fields, y: &mut Fields) -> Admi
         }
         _ => {
             return Err(reject(
-                "aggregateExpression",
+                RejectionCode::AggregateExpression,
                 node,
                 "expected fields, parameters, flags, equality, integer order or conjunction",
             ));
@@ -119,7 +119,7 @@ impl Resolve<'_> {
         keys: Vec<usize>,
     ) -> Admission<()> {
         let mut selected = Err(reject(
-            "aggregateScope",
+            RejectionCode::AggregateScope,
             path,
             "requires a mandatory indexed text field = parameter",
         ));
@@ -142,7 +142,7 @@ impl Resolve<'_> {
         let binding = input.binding;
         let (_, table) = binding.adapter.native().ok_or_else(|| {
             reject(
-                "aggregateUnavailable",
+                RejectionCode::AggregateUnavailable,
                 path,
                 "a key reader cannot aggregate a complete scoped input",
             )
@@ -151,7 +151,7 @@ impl Resolve<'_> {
             let other = first.input.binding;
             if binding.domain != other.domain || !binding.adapter.can_join(&other.adapter) {
                 return Err(reject(
-                    "aggregateAffinity",
+                    RejectionCode::AggregateAffinity,
                     path,
                     "aggregate requires one execution domain and native adapter profile",
                 ));
@@ -160,7 +160,7 @@ impl Resolve<'_> {
         let limit = table.max_aggregate_rows.unwrap_or(QueryPlan::WORK_LIMIT);
         if !(1..=QueryPlan::WORK_LIMIT).contains(&limit) {
             return Err(reject(
-                "aggregateLimit",
+                RejectionCode::AggregateLimit,
                 path,
                 "aggregate limit must be positive and within the runtime work limit",
             ));
@@ -184,7 +184,7 @@ impl Resolve<'_> {
         let input = format!("{path}.input");
         match n {
             Scan(_) => Err(reject(
-                "aggregateScope",
+                RejectionCode::AggregateScope,
                 path,
                 "aggregate requires an indexed, scoped input",
             )),
@@ -210,7 +210,7 @@ impl Resolve<'_> {
                 for (_, e) in keys {
                     if !matches!(e, Expr::Entity(_)) {
                         return Err(reject(
-                            "aggregateSelector",
+                            RejectionCode::AggregateSelector,
                             path,
                             "grouping requires direct fields",
                         ));
@@ -266,7 +266,7 @@ impl Resolve<'_> {
                 }
                 if !grouped(child) {
                     return Err(reject(
-                        "correlation",
+                        RejectionCode::Correlation,
                         path,
                         "correlated child requires an aggregate",
                     ));
@@ -279,7 +279,7 @@ impl Resolve<'_> {
                 }
                 if matches!(output, Bind(..)) {
                     return Err(reject(
-                        "childProjection",
+                        RejectionCode::ChildProjection,
                         path,
                         "project nested binding fields before returning them",
                     ));

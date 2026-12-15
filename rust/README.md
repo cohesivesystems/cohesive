@@ -196,6 +196,23 @@ when present. Duplicate JSON keys at any depth and repeated revision
 headers fail before dispatch. Shape validation still reports ordered
 JSON Pointer issues, up to 32, with `truncated` set for further issues.
 
+### Handling invocation problems
+
+The host returns a stable `code` alongside the existing human-readable
+`error` string. For example, `{"code":"unknownRoute","error":"unknown route"}`
+and `{"code":"unknownEntity","error":"unknown entity"}` both have status 404.
+Match the code to distinguish them. A business rejection can carry a lone
+`code` and remains an operation result.
+
+The [diagnostic contracts](../lean/design/Encoding.md#diagnostics-and-error-contracts)
+describe the other response shapes. Regenerate the TypeScript binding and
+deploy the matching `runtime.ts` with this host. A pinned invocation problem
+throws `RuntimeProblem` with `status`, `code` and `message`. The preview
+client's point read and collection submit return `undefined` for a missing
+entity. A revision mismatch is checked before decoding the body.
+`ValidationError` retains the ordered field issues. A named query failure
+is available as the thrown error's `cause`.
+
 ### Local workflow execution
 
 The native host decodes [Lean workflow definitions](../lean/Cohesive/Portable/WorkflowWire.lean)

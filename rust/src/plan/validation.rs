@@ -1,6 +1,6 @@
 //! Compile refinement and command rules once. Admission is independent of storage and transport.
 pub(crate) use super::runtime::Issues;
-use super::runtime::{ISSUE_LIMIT, Issue};
+use super::runtime::{ISSUE_LIMIT, InputCode, Issue};
 use super::{Bindings, Catalog, Check, Expr, Kind, Object, Plan, Row, Shape, Value, expect};
 use serde_json::Value as Json;
 
@@ -162,7 +162,7 @@ impl Issues {
     pub(crate) fn first(self) -> String {
         self.errors.into_iter().next().unwrap().message
     }
-    fn push(&mut self, path: String, code: &str, message: String) {
+    fn push(&mut self, path: String, code: impl Into<String>, message: String) {
         if self.errors.len() == ISSUE_LIMIT {
             self.truncated = true;
             return;
@@ -176,13 +176,9 @@ impl Issues {
 }
 
 // One decoder for defaults, snapshots, command fields and collection members.
-pub(super) fn scalar(
-    raw: Json,
-    k: &Kind,
-    enums: &Catalog,
-) -> Result<Value, (&'static str, String)> {
+pub(super) fn scalar(raw: Json, k: &Kind, enums: &Catalog) -> Result<Value, (InputCode, String)> {
     if raw.is_null() {
-        return Err(("null", "Null is not allowed.".into()));
+        return Err((InputCode::Null, "Null is not allowed.".into()));
     }
     let value = match raw {
         Json::String(token) => Value::Text(token),
@@ -191,7 +187,7 @@ pub(super) fn scalar(
                 Kind::Enum(id) => format!("expected {id} string"),
                 _ => format!("expected {k:?} (integers must fit i64)"),
             };
-            ("type", message)
+            (InputCode::Type, message)
         })?,
     };
     check_scalar(value, k, enums)
@@ -199,17 +195,17 @@ pub(super) fn scalar(
 
 // Defaults are already decoded by the generated codec. Apply the same
 // kind and token checks to them as to scalars supplied by the caller.
-fn check_scalar(value: Value, k: &Kind, enums: &Catalog) -> Result<Value, (&'static str, String)> {
+fn check_scalar(value: Value, k: &Kind, enums: &Catalog) -> Result<Value, (InputCode, String)> {
     if let Kind::Enum(id) = k {
         let Value::Text(token) = &value else {
-            return Err(("type", format!("expected {id} string")));
+            return Err((InputCode::Type, format!("expected {id} string")));
         };
         if !enums[id].cases.iter().any(|(_, wire)| wire == token) {
-            return Err(("enum", format!("unknown {id} value")));
+            return Err((InputCode::Enum, format!("unknown {id} value")));
         }
     } else {
-        let actual = value.kind().map_err(|e| ("type", e))?;
-        expect(actual, k.clone()).map_err(|e| ("type", e))?;
+        let actual = value.kind().map_err(|e| (InputCode::Type, e))?;
+        expect(actual, k.clone()).map_err(|e| (InputCode::Type, e))?;
     }
     Ok(value)
 }
@@ -235,7 +231,7 @@ impl Shape {
                 if rule.failed(&row, partial) {
                     issues.push(
                         pointer(&self.0[rule.field].0),
-                        &rule.code,
+                        rule.code.as_str(),
                         rule.message.clone(),
                     );
                 }
@@ -273,7 +269,11 @@ impl Shape {
                     if let Some(v) = defaults.and_then(|d| d.missing.as_ref()) {
                         return v.clone();
                     }
-                    issues.push(path(), "required", format!("missing field '{name}'"));
+                    issues.push(
+                        path(),
+                        InputCode::Required,
+                        format!("missing field '{name}'"),
+                    );
                     return Value::Invalid;
                 };
                 if raw.is_null()
@@ -284,9 +284,9 @@ impl Shape {
                 if let Kind::Collection(item) = k {
                     let Json::Array(items) = raw else {
                         if raw.is_null() {
-                            issues.push(path(), "null", "Null is not allowed.".into());
+                            issues.push(path(), InputCode::Null, "Null is not allowed.".into());
                         } else {
-                            issues.push(path(), "type", "Expected an array.".into());
+                            issues.push(path(), InputCode::Type, "Expected an array.".into());
                         }
                         return Value::Invalid;
                     };
@@ -298,7 +298,7 @@ impl Shape {
                         let Json::Object(obj) = raw else {
                             issues.push(
                                 format!("{}/{index}", path()),
-                                "type",
+                                InputCode::Type,
                                 "Expected an object.".into(),
                             );
                             records.push(Row::new());
@@ -377,7 +377,11 @@ impl Plan {
     pub(crate) fn command_row(&self, raw: Json) -> Result<Row, Issues> {
         let Json::Object(obj) = raw else {
             let mut errors = Issues::default();
-            errors.push(String::new(), "type", "Expected a command object.".into());
+            errors.push(
+                String::new(),
+                InputCode::Type,
+                "Expected a command object.".into(),
+            );
             return Err(errors);
         };
         self.command

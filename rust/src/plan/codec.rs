@@ -2060,10 +2060,134 @@ pub(in crate::plan) mod placement {
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum RejectionCode {
+        #[serde(rename = "aggregateAffinity")]
+        AggregateAffinity,
+        #[serde(rename = "aggregateExpression")]
+        AggregateExpression,
+        #[serde(rename = "aggregateLimit")]
+        AggregateLimit,
+        #[serde(rename = "aggregateScope")]
+        AggregateScope,
+        #[serde(rename = "aggregateSelector")]
+        AggregateSelector,
+        #[serde(rename = "aggregateUnavailable")]
+        AggregateUnavailable,
+        #[serde(rename = "aggregation")]
+        Aggregation,
+        #[serde(rename = "batchUnavailable")]
+        BatchUnavailable,
+        #[serde(rename = "binding")]
+        Binding,
+        #[serde(rename = "childProjection")]
+        ChildProjection,
+        #[serde(rename = "columnCollision")]
+        ColumnCollision,
+        #[serde(rename = "columnContract")]
+        ColumnContract,
+        #[serde(rename = "consistency")]
+        Consistency,
+        #[serde(rename = "correlation")]
+        Correlation,
+        #[serde(rename = "crossSourceJoin")]
+        CrossSourceJoin,
+        #[serde(rename = "derivedInput")]
+        DerivedInput,
+        #[serde(rename = "domain")]
+        Domain,
+        #[serde(rename = "guarantee")]
+        Guarantee,
+        #[serde(rename = "identifier")]
+        Identifier,
+        #[serde(rename = "keyType")]
+        KeyType,
+        #[serde(rename = "limits")]
+        Limits,
+        #[serde(rename = "missingColumn")]
+        MissingColumn,
+        #[serde(rename = "nativeUnavailable")]
+        NativeUnavailable,
+        #[serde(rename = "objectWidth")]
+        ObjectWidth,
+        #[serde(rename = "orderEvidence")]
+        OrderEvidence,
+        #[serde(rename = "partitionDriver")]
+        PartitionDriver,
+        #[serde(rename = "policy")]
+        Policy,
+        #[serde(rename = "predicate")]
+        Predicate,
+        #[serde(rename = "projection")]
+        Projection,
+        #[serde(rename = "readerLimits")]
+        ReaderLimits,
+        #[serde(rename = "resultLabel")]
+        ResultLabel,
+        #[serde(rename = "schemaMismatch")]
+        SchemaMismatch,
+        #[serde(rename = "scopedIndex")]
+        ScopedIndex,
+        #[serde(rename = "split")]
+        Split,
+        #[serde(rename = "topology")]
+        Topology,
+        #[serde(rename = "transferDenied")]
+        TransferDenied,
+        #[serde(rename = "unboundSource")]
+        UnboundSource,
+    }
+    impl TryFrom<String> for RejectionCode {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "aggregateAffinity" => Ok(Self::AggregateAffinity),
+                "aggregateExpression" => Ok(Self::AggregateExpression),
+                "aggregateLimit" => Ok(Self::AggregateLimit),
+                "aggregateScope" => Ok(Self::AggregateScope),
+                "aggregateSelector" => Ok(Self::AggregateSelector),
+                "aggregateUnavailable" => Ok(Self::AggregateUnavailable),
+                "aggregation" => Ok(Self::Aggregation),
+                "batchUnavailable" => Ok(Self::BatchUnavailable),
+                "binding" => Ok(Self::Binding),
+                "childProjection" => Ok(Self::ChildProjection),
+                "columnCollision" => Ok(Self::ColumnCollision),
+                "columnContract" => Ok(Self::ColumnContract),
+                "consistency" => Ok(Self::Consistency),
+                "correlation" => Ok(Self::Correlation),
+                "crossSourceJoin" => Ok(Self::CrossSourceJoin),
+                "derivedInput" => Ok(Self::DerivedInput),
+                "domain" => Ok(Self::Domain),
+                "guarantee" => Ok(Self::Guarantee),
+                "identifier" => Ok(Self::Identifier),
+                "keyType" => Ok(Self::KeyType),
+                "limits" => Ok(Self::Limits),
+                "missingColumn" => Ok(Self::MissingColumn),
+                "nativeUnavailable" => Ok(Self::NativeUnavailable),
+                "objectWidth" => Ok(Self::ObjectWidth),
+                "orderEvidence" => Ok(Self::OrderEvidence),
+                "partitionDriver" => Ok(Self::PartitionDriver),
+                "policy" => Ok(Self::Policy),
+                "predicate" => Ok(Self::Predicate),
+                "projection" => Ok(Self::Projection),
+                "readerLimits" => Ok(Self::ReaderLimits),
+                "resultLabel" => Ok(Self::ResultLabel),
+                "schemaMismatch" => Ok(Self::SchemaMismatch),
+                "scopedIndex" => Ok(Self::ScopedIndex),
+                "split" => Ok(Self::Split),
+                "topology" => Ok(Self::Topology),
+                "transferDenied" => Ok(Self::TransferDenied),
+                "unboundSource" => Ok(Self::UnboundSource),
+                _ => Err(format!("unsupported RejectionCode token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Rejection {
         pub(in crate::plan) candidate: Candidate,
-        pub(in crate::plan) code: String,
+        pub(in crate::plan) code: RejectionCode,
         pub(in crate::plan) node: String,
         pub(in crate::plan) reason: String,
     }
@@ -2135,6 +2259,7 @@ pub(crate) mod runtime {
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Problem {
+        pub(crate) code: ProblemCode,
         pub(crate) error: String,
     }
 
@@ -2190,6 +2315,95 @@ pub(crate) mod runtime {
     #[serde(deny_unknown_fields)]
     pub(crate) struct Validated<F> {
         pub(crate) value: F,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum ProblemCode {
+        #[serde(rename = "bodyTooLarge")]
+        BodyTooLarge,
+        #[serde(rename = "duplicateRevision")]
+        DuplicateRevision,
+        #[serde(rename = "executionFailed")]
+        ExecutionFailed,
+        #[serde(rename = "invalidInput")]
+        InvalidInput,
+        #[serde(rename = "invalidKey")]
+        InvalidKey,
+        #[serde(rename = "invalidQueryArguments")]
+        InvalidQueryArguments,
+        #[serde(rename = "malformedRequest")]
+        MalformedRequest,
+        #[serde(rename = "methodNotAllowed")]
+        MethodNotAllowed,
+        #[serde(rename = "queryUnavailable")]
+        QueryUnavailable,
+        #[serde(rename = "repositoryUnavailable")]
+        RepositoryUnavailable,
+        #[serde(rename = "revisionMismatch")]
+        RevisionMismatch,
+        #[serde(rename = "unexpectedBody")]
+        UnexpectedBody,
+        #[serde(rename = "unknownEntity")]
+        UnknownEntity,
+        #[serde(rename = "unknownMethod")]
+        UnknownMethod,
+        #[serde(rename = "unknownRoute")]
+        UnknownRoute,
+        #[serde(rename = "unreadableBody")]
+        UnreadableBody,
+        #[serde(rename = "workflowBinding")]
+        WorkflowBinding,
+    }
+    impl TryFrom<String> for ProblemCode {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "bodyTooLarge" => Ok(Self::BodyTooLarge),
+                "duplicateRevision" => Ok(Self::DuplicateRevision),
+                "executionFailed" => Ok(Self::ExecutionFailed),
+                "invalidInput" => Ok(Self::InvalidInput),
+                "invalidKey" => Ok(Self::InvalidKey),
+                "invalidQueryArguments" => Ok(Self::InvalidQueryArguments),
+                "malformedRequest" => Ok(Self::MalformedRequest),
+                "methodNotAllowed" => Ok(Self::MethodNotAllowed),
+                "queryUnavailable" => Ok(Self::QueryUnavailable),
+                "repositoryUnavailable" => Ok(Self::RepositoryUnavailable),
+                "revisionMismatch" => Ok(Self::RevisionMismatch),
+                "unexpectedBody" => Ok(Self::UnexpectedBody),
+                "unknownEntity" => Ok(Self::UnknownEntity),
+                "unknownMethod" => Ok(Self::UnknownMethod),
+                "unknownRoute" => Ok(Self::UnknownRoute),
+                "unreadableBody" => Ok(Self::UnreadableBody),
+                "workflowBinding" => Ok(Self::WorkflowBinding),
+                _ => Err(format!("unsupported ProblemCode token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum InputCode {
+        #[serde(rename = "enum")]
+        Enum,
+        #[serde(rename = "null")]
+        Null,
+        #[serde(rename = "required")]
+        Required,
+        #[serde(rename = "type")]
+        Type,
+    }
+    impl TryFrom<String> for InputCode {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "enum" => Ok(Self::Enum),
+                "null" => Ok(Self::Null),
+                "required" => Ok(Self::Required),
+                "type" => Ok(Self::Type),
+                _ => Err(format!("unsupported InputCode token '{token}'")),
+            }
+        }
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -2292,5 +2506,39 @@ pub(crate) mod runtime {
         pub(crate) physical: String,
         pub(crate) fixture: Observed,
         pub(crate) result: QueryResult<F>,
+    }
+    #[cfg(feature = "host")]
+    impl ProblemCode {
+        pub(crate) fn status(self) -> u16 {
+            match self {
+                Self::MalformedRequest => 400,
+                Self::UnreadableBody => 400,
+                Self::BodyTooLarge => 413,
+                Self::DuplicateRevision => 400,
+                Self::RevisionMismatch => 412,
+                Self::UnknownMethod => 404,
+                Self::UnknownRoute => 404,
+                Self::MethodNotAllowed => 405,
+                Self::InvalidKey => 400,
+                Self::UnexpectedBody => 400,
+                Self::InvalidInput => 400,
+                Self::UnknownEntity => 404,
+                Self::InvalidQueryArguments => 422,
+                Self::WorkflowBinding => 422,
+                Self::ExecutionFailed => 500,
+                Self::RepositoryUnavailable => 503,
+                Self::QueryUnavailable => 503,
+            }
+        }
+    }
+    impl From<InputCode> for String {
+        fn from(code: InputCode) -> Self {
+            match code {
+                InputCode::Required => "required".into(),
+                InputCode::Null => "null".into(),
+                InputCode::Type => "type".into(),
+                InputCode::Enum => "enum".into(),
+            }
+        }
     }
 }

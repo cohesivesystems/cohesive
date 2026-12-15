@@ -96,6 +96,9 @@ and scored evaluation remain open under #725.
    the approved query pins shared with durable recovery.
    [Runtime envelopes](Cohesive/Portable/RuntimeWire.lean) cover JSON Lines,
    HTTP response bodies, Wasm preview, validation and query results.
+   [Diagnostics](Cohesive/Portable/DiagnosticWire.lean) define shared
+   invocation codes and statuses, structural input codes and ordered issues.
+   Placement rejections carry typed codes and logical occurrence paths.
    [Status replies](Cohesive/Portable/RuntimeStatus.lean) reuse the journal's
    typed deliveries and waits.
    Rust recomputes application demands and checks each query's

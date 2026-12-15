@@ -4,7 +4,7 @@
 use super::{
     adapter::Binding,
     batch::Batch,
-    placement::{Action, Admission, Limits, Stage, reject},
+    placement::{Action, Admission, Limits, RejectionCode, Stage, reject},
     sql::Dialect,
     wire::{Columns, Path},
     *,
@@ -31,7 +31,7 @@ impl Input<'_> {
                 let field = self.name(i);
                 if !self.binding.transfer.contains(field) {
                     return Err(reject(
-                        "transferDenied",
+                        RejectionCode::TransferDenied,
                         &self.node,
                         format!("{}: transfer denied for '{field}'", self.binding.id),
                     ));
@@ -72,19 +72,23 @@ impl<'a> Input<'a> {
     ) -> Admission<Self> {
         let Node::Scan(index) = n else {
             return Err(reject(
-                "derivedInput",
+                RejectionCode::DerivedInput,
                 node,
                 "no remote lowering for this derived input",
             ));
         };
         let source = &q.sources[*index];
         let id = &source.entity.id;
-        let binding = bindings
-            .get(id.as_str())
-            .ok_or_else(|| reject("unboundSource", node, format!("unbound source '{id}'")))?;
+        let binding = bindings.get(id.as_str()).ok_or_else(|| {
+            reject(
+                RejectionCode::UnboundSource,
+                node,
+                format!("unbound source '{id}'"),
+            )
+        })?;
         if source.entity.fields.0[key].1 != Kind::Text {
             return Err(reject(
-                "keyType",
+                RejectionCode::KeyType,
                 node,
                 "indexed lookup requires a text key",
             ));
@@ -109,7 +113,7 @@ pub(super) fn equality(p: &Expr<Path>, node: &str) -> Admission<(usize, usize)> 
         return Ok((*x, *y));
     }
     Err(reject(
-        "predicate",
+        RejectionCode::Predicate,
         node,
         "requires indexed equality between direct fields of both bindings",
     ))
@@ -121,13 +125,17 @@ impl<'a> Lookup<'a> {
         let input = |n: &Prepared, key, node| Input::resolve(q, bindings, n, key, node);
         let unsupported = |n: &Prepared, path| match n {
             Bind(..) => reject(
-                "correlation",
+                RejectionCode::Correlation,
                 path,
                 "correlation outside a qualified aggregate query",
             ),
-            Group(..) => reject("aggregation", path, "unsupported aggregate input"),
+            Group(..) => reject(
+                RejectionCode::Aggregation,
+                path,
+                "unsupported aggregate input",
+            ),
             _ => reject(
-                "topology",
+                RejectionCode::Topology,
                 path,
                 "expected a scoped projection or left join without unrestricted scans",
             ),
@@ -197,7 +205,7 @@ impl<'a> Lookup<'a> {
                 }
                 _ => {
                     return Err(reject(
-                        "projection",
+                        RejectionCode::Projection,
                         "root",
                         "requires direct column projections",
                     ));
@@ -232,7 +240,7 @@ impl<'a> Lookup<'a> {
                 || !binding.adapter.can_join(&j.right.binding.adapter))
         {
             return Err(reject(
-                "crossSourceJoin",
+                RejectionCode::CrossSourceJoin,
                 "root",
                 "left join needs one execution domain and native adapter profile",
             ));
@@ -241,29 +249,34 @@ impl<'a> Lookup<'a> {
     }
 
     pub fn split(self, limits: Limits) -> Admission<(Batch, Vec<Stage>)> {
-        limits.validate().map_err(|e| reject("limits", "root", e))?;
-        let j = self
-            .join
-            .as_ref()
-            .ok_or_else(|| reject("split", "root", "batch strategy requires a left join"))?;
+        limits
+            .validate()
+            .map_err(|e| reject(RejectionCode::Limits, "root", e))?;
+        let j = self.join.as_ref().ok_or_else(|| {
+            reject(
+                RejectionCode::Split,
+                "root",
+                "batch strategy requires a left join",
+            )
+        })?;
         let r = &j.right;
         let reader = r.binding.adapter.reader().ok_or_else(|| {
             reject(
-                "batchUnavailable",
+                RejectionCode::BatchUnavailable,
                 &r.node,
                 "right input requires a bounded key reader",
             )
         })?;
         if r.binding.domain == self.left.binding.domain {
             return Err(reject(
-                "domain",
+                RejectionCode::Domain,
                 &r.node,
                 "split acquisition requires independent execution domains",
             ));
         }
         if reader.max_key_bytes == 0 || limits.batch_size > reader.max_batch_keys {
             return Err(reject(
-                "readerLimits",
+                RejectionCode::ReaderLimits,
                 &r.node,
                 "batch width exceeds reader capacity or key byte limit is zero",
             ));

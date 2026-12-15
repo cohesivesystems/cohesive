@@ -14,6 +14,11 @@ private def roundTrip (α : Type) [Lean.FromJson α] [Lean.ToJson α] (j : Json)
 private def check (kind : String) (j : Json) : Except String Unit :=
   match kind with
   | "line" => roundTrip (LineReply Json) j
+  | "problem" => do
+    roundTrip (LineReply Problem) j
+    let reply : LineReply Problem ← fromJson? j
+    unless reply.status == reply.body.code.status do throw "problem status mismatch"
+    if reply.body.error.trimAscii.isEmpty then throw "empty public message"
   | "schedule" => roundTrip Journal.ScheduleStatus j
   | "parent" => roundTrip Journal.ParentStatus j
   | "decision" => roundTrip (Decision Json (List Json) (Std.TreeMap String (Address String)) String) j
@@ -28,12 +33,13 @@ private def vectors : Except String Json := do
     { method := "create" }, { method := "create", body? := some .null },
     ⟨"reserve", some "one", some "revision", some command⟩]
   for m in messages do roundTrip Message (toJson m)
+  let codes := [InputCode.required, .null, .type, .enum]
   let issues : Issues := ⟨[⟨"/lines/0/a~1b", "required", "Supply a value."⟩], false⟩
   let lines : List (LineReply Json) := [
     ⟨toJson (Created.mk "one"), "rev", 201⟩,
     ⟨toJson (CommandResult.mk false "Unavailable"), "rev", 200⟩,
     ⟨toJson issues, "rev", 422⟩,
-    ⟨toJson (Problem.mk "application revision changed"), "rev", 412⟩,
+    ⟨toJson (Problem.mk .revisionMismatch "application revision changed"), "rev", 412⟩,
     ⟨toJson (WorkflowResult.mk "Done" none), "rev", 200⟩,
     ⟨toJson (WorkflowResult.mk "Stopped" (some true)), "rev", 200⟩]
   let refs : Std.TreeMap String (Address String) :=
@@ -43,9 +49,10 @@ private def vectors : Except String Json := do
     .rows [], .rows [toJson row, toJson row], .error (.semantic (.overflow "n")),
     .error (.semantic (.empty "min")), .error (.semantic (.cardinality "one" 2)),
     .error (.workLimit 10)]
+  check "problem" (toJson lines[3])
   for result in results do check "query" (toJson result)
   return Json.mkObj [
-    ("messages", toJson messages), ("lines", toJson lines), ("decision", toJson decision),
+    ("inputs", toJson codes), ("messages", toJson messages), ("lines", toJson lines), ("decision", toJson decision),
     ("preview", toJson (Preview.mk row command)), ("validated", toJson (Validated.mk command)),
     ("rejection", toJson (Rejection.mk "Unavailable")), ("queries", toJson results),
     ("snapshot", toJson (Snapshot.mk row (Json.mkObj [("items", toJson [row])]))),

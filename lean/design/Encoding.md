@@ -240,6 +240,7 @@ running Lean.
 | [Application envelopes](../Cohesive/Portable/ApplicationWire.lean) | Modules, endpoints, status pairs, application catalog and framed payload | Target resolution, ordered response coverage, route collisions, capability and fingerprint checks |
 | [Workflow layout](../Cohesive/Portable/WorkflowWire.lean) | `Process<Flow>`, tasks, operands, branches and joins | Lexical bindings, exact dependencies, outcomes, continuation reachability and limits |
 | [Runtime envelopes](../Cohesive/Portable/RuntimeWire.lean) | Invocations, replies, validation, previews, decisions, query inputs and results | Method, revision, operation-specific shape, scope and outcome |
+| [Diagnostics](../Cohesive/Portable/DiagnosticWire.lean) | Invocation problems, status mapping, structural codes and validation issues | Linked operation, issue order, path, truncation and public detail |
 | [Runtime status](../Cohesive/Portable/RuntimeStatus.lean) | Schedule, parent, child and compaction replies | Journal admission, replay, current wait and next delivery |
 | [Query placement](../Cohesive/Portable/PlacementWire.lean) | Deployment, versioned adapters, physical plan manifest and approved query pins | Binding normalization, capability checks, stage coverage, SQL compilation and pin verification |
 | [Durable journals](../Cohesive/Portable/JournalWire.lean) | Schedule records, keyed deliveries and events, bound waits, checkpoint cursors and journal profiles | Storage locks, canonical byte comparison, receipt digests, replay and compaction |
@@ -439,6 +440,46 @@ reuse journal contracts. A returned `next` is a delivery the caller can
 submit. Reading it does not advance the process. The host still checks
 the current ticket, wait and replay history on submission.
 
+#### Diagnostics and error contracts
+
+The [diagnostic definitions](../Cohesive/Portable/DiagnosticWire.lean)
+separate transport problems from model-defined outcomes. The same HTTP
+status can carry different meanings. For example, an absent entity and a
+missing route both return 404. Only the first means that a valid point
+read found no row.
+
+| Result | Example body | How to interpret it |
+| --- | --- | --- |
+| Invocation problem | `{"code":"unknownEntity","error":"unknown entity"}` | Match the stable code. Text can change. |
+| Field validation | `{"errors":[{"path":"/units","code":"quantity.positive","message":"Supply positive units."}],"truncated":false}` | Present the ordered issues against the submitted input. |
+| Projected business rejection | `{"code":"OrderNotDraft"}` | Interpret the declared outcome on the operation. |
+| Query failure | `{"error":{"empty":"min"}}` | The linked query failed to produce a complete bag. |
+
+The [generator](../Codegen/Codecs.lean) reduces `ProblemCode.status` for
+each constructor. It rejects a status outside 400–599. The host classifies
+the failure where it occurs and emits that status on both HTTP and JSON
+Lines. Database failures expose a generic `queryUnavailable` problem.
+Application validation messages and public execution explanations reach
+callers. Keep sensitive information out of those messages.
+
+`InputCode` supplies the structural codes. `Issue.code` stays open to
+authored refinement and rule codes. Validation retains declaration and
+occurrence order, the JSON Pointer to the offending value, and a shared
+budget of 32 issues. A placement rejection has different evidence.
+[RejectionCode](../Cohesive/Portable/PlacementWire.lean) classifies why
+a particular strategy failed at a logical node. A successful plan can
+still explain a rejected alternative.
+
+**Compatibility.** Generic invocation problems now require `code` in
+addition to the existing `error` string. Regenerate browser bindings and
+ship the matching runtime together with the host. The artifact revision
+does not identify the client protocol. The generated decoders reject
+unknown problem and placement tokens. Existing v4 planner tokens and
+fingerprints are unchanged. Lean code constructing a placement rejection
+uses a constructor such as `.crossSourceJoin` in place of a string.
+Process-level CLI errors, Wasm v1 negative-length diagnostics and internal
+compiler messages remain text.
+
 #### Workflow and process projection
 
 [Workflow projection](../Cohesive/Portable/WorkflowJson.lean) writes a
@@ -512,6 +553,14 @@ capture hashes, child registrations and checkpoint seals. Lean's JSON
 projection checks structure and is unsuitable for computing these byte pins.
 
 #### C# contracts and differences
+
+- C# [document diagnostics](../../src/Cohesive/Model/Serialization/DocumentValidation.cs)
+  carry location, severity and evidence. They normalize sets while preserving
+  meaningful producer order. [Physical planning diagnostics](../../src/Cohesive.Relations/Physical/RelationQueryPhysicalPlan.cs)
+  identify the affected input or stage. The portable contracts use the
+  enclosing protocol to identify the phase and disposition. Validation
+  issues are ordered errors. A rejected plan candidate can coexist with
+  a successful alternative.
 
 - The C# [interaction reader](../../src/Cohesive/Execution/InteractionEnvelopeJsonSerializer.cs)
   checks the envelope before the [validator](../../src/Cohesive/Execution/InteractionEnvelopeValidator.cs)

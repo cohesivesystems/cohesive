@@ -5,8 +5,8 @@ use crate::plan::{
     Failure, Row,
     application::{Action, Application, Projection, Route},
     runtime::{
-        CommandResult, Created, LineReply, Message, Problem, QueryResult, REVISION_HEADER,
-        Rejection, WorkflowResult,
+        CommandResult, Created, LineReply, Message, Problem, ProblemCode, QueryResult,
+        REVISION_HEADER, Rejection, WorkflowResult,
     },
     strict, valid_id,
 };
@@ -207,40 +207,50 @@ impl Runtime {
 }
 
 type Reply = (Status, Json);
-fn error(status: Status, message: &str) -> Reply {
+
+// Classify at the failing operation. Never parse a message or infer a
+// domain outcome from an HTTP status. Both transports use the Lean table.
+fn problem(code: ProblemCode, message: impl Into<String>) -> Reply {
     (
-        status,
+        Status::from_u16(code.status()).expect("generated diagnostic status"),
         json!(Problem {
+            code,
             error: message.into()
         }),
     )
 }
+
 fn failure_reply(failure: Failure) -> Reply {
     match failure {
         Failure::Input(issues) => (Status::UNPROCESSABLE_ENTITY, json!(issues)),
-        Failure::Malformed(message) => bad(&message),
+        Failure::Malformed(message) => problem(ProblemCode::InvalidInput, message),
         Failure::Snapshot(message) => unavailable(&message),
-        Failure::Execution(message) => error(Status::INTERNAL_SERVER_ERROR, &message),
+        Failure::Execution(message) => problem(ProblemCode::ExecutionFailed, message),
     }
 }
-fn bad(message: &str) -> Reply {
-    error(Status::BAD_REQUEST, message)
-}
+
 fn unavailable(message: &str) -> Reply {
-    error(Status::SERVICE_UNAVAILABLE, message)
+    problem(ProblemCode::RepositoryUnavailable, message)
+}
+
+fn revision_mismatch() -> Reply {
+    problem(
+        ProblemCode::RevisionMismatch,
+        "application revision changed",
+    )
 }
 
 impl Live {
     async fn line(&self, line: &[u8]) -> Reply {
         let msg: Message = match strict::request_object(line) {
             Ok(v) => v,
-            Err(e) => return bad(&e.to_string()),
+            Err(e) => return problem(ProblemCode::MalformedRequest, e.to_string()),
         };
         if msg.revision.is_some_and(|r| r != self.app.revision) {
-            return error(Status::PRECONDITION_FAILED, "application revision changed");
+            return revision_mismatch();
         }
         let Some(&i) = self.app.lines.get(&msg.method) else {
-            return error(Status::NOT_FOUND, "unknown method");
+            return problem(ProblemCode::UnknownMethod, "unknown method");
         };
         self.dispatch(i, msg.id, msg.body, None)
             .await
@@ -263,13 +273,13 @@ impl Live {
         let op = &self.app.ops[i];
         let keyed = matches!(op.action, Action::Command(_) | Action::Query(_));
         if keyed != id.is_some() || id.as_deref().is_some_and(|s| !valid_id(s)) {
-            return Err(bad("invalid key"));
+            return Err(problem(ProblemCode::InvalidKey, "invalid key"));
         }
         let id = id.unwrap_or_default();
         match &op.action {
             Action::Create(create) => {
                 if body.is_some() {
-                    return Err(bad("expected empty body"));
+                    return Err(problem(ProblemCode::UnexpectedBody, "expected empty body"));
                 }
                 let id = self.stores[op.root]
                     .create(&self.app.partition, |id| {
@@ -280,21 +290,24 @@ impl Live {
             }
             Action::Catalog(q) => {
                 let Some(Json::Object(fields)) = body else {
-                    return Err(bad("expected named query arguments"));
+                    return Err(problem(
+                        ProblemCode::InvalidInput,
+                        "expected named query arguments",
+                    ));
                 };
                 let args = q
                     .arguments(&self.app.partition, fields)
-                    .map_err(|e| error(Status::UNPROCESSABLE_ENTITY, &e))?;
+                    .map_err(|e| problem(ProblemCode::InvalidQueryArguments, e))?;
                 let rows = self.read_query(i, &args).await?;
                 Ok((Status::OK, QueryResult::Rows(rows).into()))
             }
             Action::Query(q) => {
                 if body.is_some() {
-                    return Err(bad("expected empty body"));
+                    return Err(problem(ProblemCode::UnexpectedBody, "expected empty body"));
                 }
                 let entry = self
                     .lookup(op.root, &id)?
-                    .ok_or_else(|| error(Status::NOT_FOUND, "unknown entity"))?;
+                    .ok_or_else(|| problem(ProblemCode::UnknownEntity, "unknown entity"))?;
                 let row = entry.read().map_err(|_| unavailable(UNAVAILABLE))?;
                 Ok((Status::OK, json!(q.project(&row))))
             }
@@ -307,12 +320,12 @@ impl Live {
                     _ => &self.app.partition,
                 };
                 if matches!(projection, Projection::Row(_)) && body.is_some() {
-                    return Err(bad("expected an empty body"));
+                    return Err(problem(ProblemCode::UnexpectedBody, "expected empty body"));
                 }
                 let entry = self.stores[op.root]
                     .lookup(&(plan.scope(partition).to_owned(), id))
                     .map_err(unavailable)?
-                    .ok_or_else(|| error(Status::NOT_FOUND, "unknown entity"))?;
+                    .ok_or_else(|| problem(ProblemCode::UnknownEntity, "unknown entity"))?;
                 let (mut row, decision) = plan
                     .execute(body.unwrap_or_else(|| json!({})), || {
                         entry.write().map_err(|_| UNAVAILABLE.into())
@@ -349,7 +362,10 @@ impl Live {
             }
             Action::Workflow(program) => {
                 let Some(Json::Object(args)) = body else {
-                    return Err(bad("expected workflow input"));
+                    return Err(problem(
+                        ProblemCode::InvalidInput,
+                        "expected workflow input",
+                    ));
                 };
                 let request = program.bind_input(&self.app, args).map_err(failure_reply)?;
                 let (outcome, failed) = request
@@ -357,7 +373,7 @@ impl Live {
                         &self.app,
                         |op, key, command| self.apply(op, key, command),
                         |op, args| async move { self.read_query(op, &args).await },
-                        |message| error(Status::UNPROCESSABLE_ENTITY, &message),
+                        |message| problem(ProblemCode::WorkflowBinding, message),
                     )
                     .await?;
                 let body = json!(WorkflowResult {
@@ -376,7 +392,7 @@ impl Live {
             .queries
             .execute(i, &self.app.partition, args)
             .await
-            .map_err(|_| unavailable("database query unavailable"))?;
+            .map_err(|_| problem(ProblemCode::QueryUnavailable, "database query unavailable"))?;
         match body {
             QueryResult::Rows(rows) => Ok(rows),
             failure @ QueryResult::Error(_) => Err((Status::UNPROCESSABLE_ENTITY, failure.into())),
@@ -406,7 +422,7 @@ impl Live {
         let mut row = entry.write().map_err(|_| unavailable(UNAVAILABLE))?;
         let decision = plan
             .decide(&row, cmd)
-            .map_err(|e| error(Status::INTERNAL_SERVER_ERROR, &e))?;
+            .map_err(|e| problem(ProblemCode::ExecutionFailed, e))?;
         let result = decision.applied;
         if decision.applied {
             *row = decision.after;
@@ -428,13 +444,13 @@ async fn request(
     let mut pins = headers.get_all(REVISION_HEADER).iter();
     let pin = pins.next();
     if pins.next().is_some() {
-        return reply(bad("duplicate application revision"));
+        return reply(problem(
+            ProblemCode::DuplicateRevision,
+            "duplicate application revision",
+        ));
     }
     if pin.is_some_and(|value| value.as_bytes() != rev.as_bytes()) {
-        return reply(error(
-            Status::PRECONDITION_FAILED,
-            "application revision changed",
-        ));
+        return reply(revision_mismatch());
     }
     let mut get = false;
     let mut post = false;
@@ -451,9 +467,17 @@ async fn request(
             Ok(bytes) if bytes.is_empty() => None,
             Ok(bytes) => match strict::request(&bytes) {
                 Ok(value) => Some(value),
-                Err(e) => return reply(bad(&e.to_string())),
+                Err(e) => return reply(problem(ProblemCode::MalformedRequest, e.to_string())),
             },
-            Err(e) => return reply(error(e.status(), &e.body_text())),
+            Err(e) if e.status() == Status::PAYLOAD_TOO_LARGE => {
+                return reply(problem(ProblemCode::BodyTooLarge, "request body too large"));
+            }
+            Err(_) => {
+                return reply(problem(
+                    ProblemCode::UnreadableBody,
+                    "cannot read request body",
+                ));
+            }
         };
         return reply(
             live.dispatch(
@@ -467,7 +491,7 @@ async fn request(
         );
     }
     if !get && !post {
-        return reply(error(Status::NOT_FOUND, "unknown route"));
+        return reply(problem(ProblemCode::UnknownRoute, "unknown route"));
     }
     let allow = if get && post {
         "GET, POST"
@@ -476,7 +500,7 @@ async fn request(
     } else {
         "POST"
     };
-    let mut response = reply(error(Status::METHOD_NOT_ALLOWED, "method not allowed"));
+    let mut response = reply(problem(ProblemCode::MethodNotAllowed, "method not allowed"));
     response
         .headers_mut()
         .insert("allow", allow.parse().unwrap());

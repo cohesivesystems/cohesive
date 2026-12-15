@@ -22,6 +22,15 @@ export type ValidationResult<Command> =
   | { readonly valid: true; readonly value: { readonly [K in keyof Command]-?: NonNullable<Command[K]> } }
   | ({ readonly valid: false } & Issues);
 
+/** A pinned invocation problem. Codes are stable across message translations.
+ * Business rejections and ordered input issues have their own contracts. */
+export class RuntimeProblem extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) {
+    super(message);
+    this.name = "RuntimeProblem";
+  }
+}
+
 export class ValidationError extends Error {
   constructor(readonly issues: Issues) {
     super(issues.errors.map(e => `${e.path} ${e.message}`).join("\n"));
@@ -47,6 +56,8 @@ export type ReferenceKeys<Links extends readonly {
 export interface Binding {
   readonly partitioned: boolean;
   readonly idChars: string;
+  /** Generated missing-row code, distinct from a missing route. */
+  readonly unknownEntity: string;
   readonly entity: string;
   readonly operation: string;
   readonly revision: string;
@@ -74,14 +85,14 @@ function exact(_key: string, value: unknown): unknown {
 }
 
 /** Read a current projection in the server-bound partition without loading Wasm. */
-function bindRead<Result>(revision: string, path: string, chars: string) {
+function bindRead<Result>(binding: Binding, path: string) {
   return async (origin: string, id: string, signal?: AbortSignal): Promise<Result | undefined> => {
-    if (!valid(id, chars)) throw new Error("Invalid entity ID");
+    if (!valid(id, binding.idChars)) throw new Error("Invalid entity ID");
     const response = await fetch(new URL(origin).origin + path.replace("{id}", id), {
-      signal, redirect: "error", cache: "no-store", headers: { "x-cohesive-revision": revision },
+      signal, redirect: "error", cache: "no-store", headers: { "x-cohesive-revision": binding.revision },
     });
-    const result = await pinned(response, revision);
-    if (response.status === 404 && result.error === "unknown entity") return undefined;
+    const result = await pinned(response, binding.revision, binding.unknownEntity);
+    if (result === undefined) return undefined;
     if (!response.ok) throw new Error(result.error ?? "Point read failed");
     return result;
   };
@@ -91,19 +102,26 @@ function valid(s: string, chars: string) {
   return typeof s === "string" && s.length > 0 && [...s].every(c => chars.includes(c));
 }
 
-async function pinned(response: Response, revision: string) {
+async function pinned(response: Response, revision: string, missing?: string) {
   const actual = response.headers.get("x-cohesive-revision");
   if (!actual) throw new Error(`HTTP ${response.status}: missing Cohesive revision`);
   if (actual !== revision) {
     if (response.status >= 500) throw new Error(`HTTP ${response.status}: server unavailable`);
     throw new Error("Server revision mismatch. Refresh the application before retrying.");
   }
+  let result;
   try {
-    return JSON.parse(await response.text(), exact);
+    result = JSON.parse(await response.text(), exact);
   } catch (cause) {
     if (cause instanceof RangeError) throw cause;
     throw new Error(`HTTP ${response.status}: invalid Cohesive JSON response`, { cause });
   }
+  // Successful projections may themselves contain fields named code or error.
+  if (!response.ok && typeof result?.error === "string" && typeof result.code === "string") {
+    if (response.status === 404 && result.code === missing) return undefined;
+    throw new RuntimeProblem(response.status, result.code, result.error);
+  }
+  return result;
 }
 
 /** Bind generated application types to one exact model revision. */
@@ -163,7 +181,7 @@ export function bind<State, Command, Outcome extends string,
     };
   }
 
-  async function send(origin: string, path: string, signal?: AbortSignal, body?: string) {
+  async function send(origin: string, path: string, signal?: AbortSignal, body?: string, missing?: string) {
     const response = await fetch(new URL(origin).origin + path, {
       method: "POST", signal, redirect: "error", body,
       headers: {
@@ -171,7 +189,7 @@ export function bind<State, Command, Outcome extends string,
         "x-cohesive-revision": revision,
       },
     });
-    return { response, result: await pinned(response, revision) };
+    return { response, result: await pinned(response, revision, missing) };
   }
 
   /** The server re-evaluates the command against its own row under the pinned revision. */
@@ -193,7 +211,7 @@ export function bind<State, Command, Outcome extends string,
     return result;
   }
 
-  const access = binding.get === undefined ? {} : { read: bindRead<ReadResult>(revision, binding.get, binding.idChars) };
+  const access = binding.get === undefined ? {} : { read: bindRead<ReadResult>(binding, binding.get) };
   // The binding above requires a GET route exactly when a result type was supplied.
   type Access = [ReadResult] extends [never] ? {} : { read: ReturnType<typeof bindRead<ReadResult>> };
   const base = { ...binding, load, ...access as Access };
@@ -209,9 +227,11 @@ export function bind<State, Command, Outcome extends string,
 
   async function submit(origin: string, id: string, signal?: AbortSignal): Promise<ReadResult | Rejection | undefined> {
     if (!valid(id, binding.idChars)) throw new Error("Invalid entity ID");
-    const { response, result } = await send(origin, post.replace("{id}", id), signal);
-    if (response.status === 404 && result.error === "unknown entity") return undefined;
-    if (!response.ok && !("code" in result)) throw new Error(result.error ?? "Command failed");
+    const { response, result } = await send(origin, post.replace("{id}", id), signal, undefined, binding.unknownEntity);
+    if (result === undefined) return undefined;
+    if (!response.ok && (typeof result?.code !== "string" || "error" in result)) {
+      throw new Error(result?.error ?? "Command failed");
+    }
     return result;
   }
 
@@ -240,7 +260,12 @@ export async function callEndpoint<Result>(
   const result = await pinned(response, revision);
   if (!response.ok) {
     if (result.errors) throw new ValidationError(result);
-    if (result.applied !== false) throw new Error(result.error ?? `HTTP ${response.status}`);
+    if (result.applied !== false) {
+      if (result.error && typeof result.error === "object") {
+        throw new Error(`HTTP ${response.status}: query failed`, { cause: result.error });
+      }
+      throw new Error(result.error ?? `HTTP ${response.status}`);
+    }
   }
   return result;
 }

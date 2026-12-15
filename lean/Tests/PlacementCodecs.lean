@@ -26,7 +26,7 @@ private def vectors : Json := Id.run do
     requirements := [⟨"root.right", .scan reader.id 2 reader.schema "tenant", .constrained, some 3⟩,
       ⟨"root", .orderedLeftJoin [.scalarEquality], .composed, some 4⟩]
     location := .mixed, decision := .composed, stages
-    rejected := [⟨.database, "crossSourceJoin", "root", "separate domains"⟩], physical := "synthetic" }
+    rejected := [⟨.database, .crossSourceJoin, "root", "separate domains"⟩], physical := "synthetic" }
   return Json.mkObj [("deployment", toJson deployment), ("manifest", toJson manifest)]
 
 private def checkReport (value : Json) : Except String Unit := do

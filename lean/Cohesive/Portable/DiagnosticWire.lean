@@ -1,0 +1,108 @@
+import Lean.Data.Json.FromToJson.Extra
+
+/-!
+# Portable diagnostics
+
+Classify a failure at its origin. A generic invocation problem, ordered
+input issues, a rejected placement and a domain outcome have different
+targets and recovery semantics. Never infer the class from English text.
+-/
+
+namespace Cohesive.Portable.Wire.Runtime
+open Lean (ToJson FromJson)
+
+/-- Public invocation failures. These are separate from operation-specific
+outcomes, validation reports and query result errors. -/
+inductive ProblemCode where
+  /-- Invalid JSON, duplicate members or an invalid invocation envelope. -/
+  | malformedRequest
+  /-- The transport could not collect the request body. -/
+  | unreadableBody
+  /-- The body exceeds the host's configured limit. -/
+  | bodyTooLarge
+  /-- The revision header occurred more than once. -/
+  | duplicateRevision
+  /-- The caller pinned another application revision. -/
+  | revisionMismatch
+  /-- No JSON Lines endpoint with that name. -/
+  | unknownMethod
+  /-- No HTTP route matches the path. -/
+  | unknownRoute
+  /-- The path exists but does not accept the supplied verb. -/
+  | methodNotAllowed
+  /-- Missing, unexpected or malformed key. -/
+  | invalidKey
+  /-- A body was supplied to a bodyless operation. -/
+  | unexpectedBody
+  /-- Invalid operation arguments without a structured validation report. -/
+  | invalidInput
+  /-- The requested row does not exist in the selected scope. -/
+  | unknownEntity
+  /-- Named query arguments failed linked shape checks. -/
+  | invalidQueryArguments
+  /-- The workflow cannot bind a step's input. -/
+  | workflowBinding
+  /-- The operation could not evaluate a safe transition. -/
+  | executionFailed
+  /-- The current row could not be acquired or stored. -/
+  | repositoryUnavailable
+  /-- An adapter failed independently of the logical query result. -/
+  | queryUnavailable
+  deriving ToJson, FromJson, DecidableEq
+
+/-- HTTP and JSON Lines share the same status for each invocation problem.
+Authored command response tables apply only to completed decisions. -/
+def ProblemCode.status : ProblemCode → Nat
+  | .malformedRequest | .unreadableBody | .duplicateRevision | .invalidKey
+  | .unexpectedBody | .invalidInput => 400
+  | .unknownMethod | .unknownRoute | .unknownEntity => 404
+  | .methodNotAllowed => 405
+  | .revisionMismatch => 412
+  | .bodyTooLarge => 413
+  | .invalidQueryArguments | .workflowBinding => 422
+  | .executionFailed => 500
+  | .repositoryUnavailable | .queryUnavailable => 503
+
+/-- Public explanation of an invocation failure. Provider details stay private. -/
+structure Problem where
+  /-- Stable classification for clients. -/
+  code : ProblemCode
+  /-- Human-readable text, independent of the classification. -/
+  error : String
+  deriving ToJson, FromJson
+
+/-- Structural checks have a closed vocabulary. The resulting issue also
+accepts codes authored on a refinement or command rule. -/
+inductive InputCode where
+  /-- Missing required field without a default. -/
+  | required
+  /-- Null without a substitution. -/
+  | null
+  /-- Value does not match its declared kind. -/
+  | «type»
+  /-- Unknown token in a linked enumeration. -/
+  | «enum»
+  deriving ToJson, FromJson
+
+/-- Ordered validation diagnostic. -/
+structure Issue where
+  /-- JSON Pointer into the submitted command. Empty denotes the root. -/
+  path : String
+  /-- Stable machine-readable code. -/
+  code : String
+  /-- Human-readable explanation. -/
+  message : String
+  deriving ToJson, FromJson
+
+/-- Shared diagnostic budget for HTTP, JSON Lines and browser validation. -/
+def issueLimit := 32
+
+/-- Validation failure before domain execution. -/
+structure Issues where
+  /-- Issues in validation order. -/
+  errors : List Issue
+  /-- True only if at least one issue was omitted. -/
+  truncated : Bool
+  deriving ToJson, FromJson
+
+end Cohesive.Portable.Wire.Runtime

@@ -88,6 +88,10 @@ guarantees and column encodings as string tokens.
   `$2` the named key argument. Bind both as text. `rejected` records why
   an alternative was unavailable. Match its stable `code` and logical `node`
   when tooling needs to distinguish a missing mapping from a policy failure.
+  The [v4 rejection codes](../lean/Cohesive/Portable/PlacementWire.lean)
+  are shared by the Rust planner and the report reader. For example,
+  `crossSourceJoin` can explain why a mixed plan skipped a single SQL
+  statement. Use `location` to determine whether the whole plan is available.
   The report's source location identifies the Lean export.
   Reports omit row values, arguments, credentials and partition tokens.
 

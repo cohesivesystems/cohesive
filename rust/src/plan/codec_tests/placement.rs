@@ -13,6 +13,7 @@ fn lean_placement_evidence_round_trips() {
     let deployment: Deployment = round_trip(&data["deployment"]);
     let manifest: Manifest = round_trip(&data["manifest"]);
     assert_eq!(manifest.planner, VERSION);
+    assert_eq!(manifest.rejected[0].code, RejectionCode::CrossSourceJoin);
     assert_eq!(manifest.policy, deployment.policy);
     assert_eq!(manifest.bindings["store/item"], deployment.bindings[0]);
     let scan = &manifest.requirements[0];
@@ -70,6 +71,8 @@ fn reject_unknown_or_inconsistent_evidence_shapes() {
         ("/methods/store~1item/0", json!("unknown")),
         ("/decision", json!("unqualified")),
         ("/rejected/0/candidate", json!("unknown")),
+        ("/rejected/0/code", json!("unknown")),
+        ("/rejected/0/code", json!({"crossSourceJoin":null})),
     ] {
         let mut bad = data["manifest"].clone();
         if let Some(slot) = bad.pointer_mut(path) {

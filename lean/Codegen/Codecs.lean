@@ -68,7 +68,7 @@ private def placementNames : List Name :=
    ``Wire.Placement.Parameter, ``Wire.Placement.AggregateContract, ``Wire.Placement.Statement,
    ``Wire.Placement.Action, ``Wire.Placement.Stage, ``Wire.Placement.Decision,
    ``Wire.Placement.Location, ``Wire.Placement.Demand, ``Wire.Placement.Requirement,
-   ``Wire.Placement.Rejection, ``Wire.Placement.Manifest]
+   ``Wire.Placement.RejectionCode, ``Wire.Placement.Rejection, ``Wire.Placement.Manifest]
 
 -- Native dispatch, portable evaluation and the browser ABI share payload
 -- schemas. Generate only the envelopes each profile can consume.
@@ -80,7 +80,7 @@ private def dispatchNames : List Name :=
 private def browserNames : List Name := [``Wire.Runtime.Preview, ``Wire.Runtime.Validated]
 
 private def runtimeNames : List Name := dispatchNames ++ browserNames ++
-  [``Wire.Runtime.Issue, ``Wire.Runtime.Issues, ``Wire.Runtime.Address, ``Wire.Runtime.Decision,
+  [``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode, ``Wire.Runtime.Issue, ``Wire.Runtime.Issues, ``Wire.Runtime.Address, ``Wire.Runtime.Decision,
    ``Wire.Runtime.Snapshot, ``Cohesive.Catalog.QueryError,
    ``Wire.Runtime.QueryFailure, ``Wire.Runtime.QueryResult, ``Wire.Runtime.Observed, ``Wire.Runtime.Simulation]
 
@@ -132,7 +132,8 @@ private def derives (n : Name) : String :=
     else if [``Ref, ``DefinitionRef, ``DefinitionPin].contains n then "Clone, PartialOrd, Ord, "
     else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
-    else if [``Repository, ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
+    else if [``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
+        ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
     else if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
     else if [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
@@ -281,7 +282,7 @@ private def variant (parent ctor : Name) : MetaM String := do
   return annotation ++ variantName parent tag ++ payload ++ ","
 
 -- Serde's default external enum representation also admits {"http":null}.
--- A capability or placement token is always a plain string.
+-- Closed vocabularies must always be plain strings.
 private def tokenReader (parent : Name) (ctors : List Name) : MetaM String := do
   let mut cases := #[]
   for ctor in ctors do
@@ -341,7 +342,7 @@ private def declaration (n : Name) : MetaM String := do
   -- reflected constructors so adding a new enum cannot bypass strict decoding.
   let token ← if placementNames.contains n then
       ctors.allM fun ctor => do return (← getConstInfoCtor ctor).numFields == 0
-    else pure (n == ``Capability)
+    else pure ([``Capability, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode].contains n)
   let tagged := fun key => "#[serde(deny_unknown_fields, tag = " ++ reprStr key ++ ")]\n"
   let attr := if token then "#[serde(try_from = \"String\")]\n"
     else if n == ``Wire.Placement.Adapter then tagged Wire.Placement.profileTag
@@ -374,6 +375,25 @@ private def journalModule : MetaM String := do
     "#[cfg(unix)]\npub(crate) const COMPACTED: &str = " ++ reprStr Wire.Journal.compactedFormat ++ ";\n\n" ++
     String.intercalate "\n" declarations ++ "}\n"
 
+-- Reduce the Lean status function for each reflected constructor. Keeping
+-- this exhaustive prevents HTTP and JSON Lines from assigning different
+-- statuses to the same failure. Validation codes remain open on Issue.
+private def diagnosticMappings : MetaM String := do
+  let problems ← getConstInfoInduct ``Wire.Runtime.ProblemCode
+  let statuses ← problems.ctors.mapM fun ctor => do
+    let value ← whnf (mkApp (mkConst ``Wire.Runtime.ProblemCode.status) (mkConst ctor))
+    let some status ← getNatValue? value | throwError "expected status for {ctor}"
+    unless 400 ≤ status && status < 600 do throwError "invalid diagnostic status for {ctor}"
+    return "Self::" ++ ctor.getString!.capitalize ++ " => " ++ toString status ++ ","
+  let inputs ← getConstInfoInduct ``Wire.Runtime.InputCode
+  let codes := inputs.ctors.map fun ctor =>
+    "InputCode::" ++ ctor.getString!.capitalize ++ " => " ++ reprStr ctor.getString! ++ ".into(),"
+  return "#[cfg(feature = \"host\")]\nimpl ProblemCode {\n" ++
+    "pub(crate) fn status(self) -> u16 {\nmatch self {\n" ++
+    String.intercalate "\n" statuses ++ "\n}\n}\n}\n" ++
+    "impl From<InputCode> for String {\nfn from(code: InputCode) -> Self {\nmatch code {\n" ++
+    String.intercalate "\n" codes ++ "\n}\n}\n}\n"
+
 private def runtimeModule : MetaM String := do
   let decls ← runtimeNames.mapM fun n => do
     let guard := if dispatchNames.contains n then "#[cfg(feature = \"host\")]\n"
@@ -387,7 +407,7 @@ private def runtimeModule : MetaM String := do
     "pub(crate) const ISSUE_LIMIT: usize = " ++ toString Wire.Runtime.issueLimit ++ ";\n" ++
     -- Move complete result bags into the public JSON API without cloning every cell.
     "pub(crate) const ROWS: &str = " ++ reprStr (``Wire.Runtime.QueryResult.rows).getString! ++ ";\n\n" ++
-    String.intercalate "\n" decls ++ "}\n"
+    String.intercalate "\n" decls ++ (← diagnosticMappings) ++ "}\n"
 
 elab "rustCodecs%" : term => do
   let declarations ← liftMetaM (names.mapM declaration)

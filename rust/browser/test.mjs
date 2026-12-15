@@ -1,11 +1,11 @@
-import { app as store, workflowInputs } from "./store.js";
+import { app as store, workflowInputs, revision as storeRevision } from "./store.js";
 import { app as service } from "./orderservice.js";
 import { app as inventory } from "./inventory.js";
 import { app as reservations } from "./fulfillment.js";
 import { app } from "./application.js";
 import { app as orders } from "./orders.js";
 import { app as stock } from "./stock.js";
-import { bind, ValidationError } from "./runtime.js";
+import { bind, RuntimeProblem, ValidationError } from "./runtime.js";
 
 function check(condition, message) {
   if (!condition) throw new Error(message);
@@ -176,6 +176,31 @@ async function run() {
   await rejects(() => unknown.invoke(location.origin, "ready", command), /HTTP 502/);
   const network = globalThis.fetch;
   try {
+    // Same status, different classifications. Text is deliberately misleading.
+    for (const [client, call] of [[inventory, () => inventory.read(location.origin, "unknown")],
+                                  [service, () => service.invoke(location.origin, "missing")]]) {
+      const respond = (status, body) => async () => new Response(JSON.stringify(body), {
+        status, headers: {"x-cohesive-revision": client.revision},
+      });
+      globalThis.fetch = respond(404, {code: "unknownEntity", error: "introuvable"});
+      check(await call() === undefined, "translated entity diagnostic");
+      globalThis.fetch = respond(404, {code: "unknownRoute", error: "unknown entity"});
+      const issue = await call().then(() => null, error => error);
+      check(issue instanceof RuntimeProblem && issue.code === "unknownRoute" && issue.status === 404,
+        "route problem mistaken for a missing entity or business rejection");
+      globalThis.fetch = respond(200, {code: "external", error: "a row"});
+      check((await call()).code === "external", "projection mistaken for a problem");
+    }
+    globalThis.fetch = async () => new Response(JSON.stringify({code: "unknownEntity"}), {
+      status: 404, headers: {"x-cohesive-revision": service.revision},
+    });
+    check((await service.invoke(location.origin, "missing")).code === "unknownEntity",
+      "authored rejection must not be treated as an invocation problem");
+    globalThis.fetch = async () => new Response(JSON.stringify({error: {empty: "min"}}), {
+      status: 422, headers: {"x-cohesive-revision": storeRevision},
+    });
+    const failure = await store.ready(location.origin, args).then(() => null, error => error);
+    check(failure?.cause?.empty === "min", "lost the named query failure");
     for (const [status, headers, pattern] of [
       [503, {}, /HTTP 503/], [404, {}, /HTTP 404/],
       [200, {"x-cohesive-revision": app.revision}, /invalid Cohesive JSON/],

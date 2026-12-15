@@ -2,7 +2,7 @@
 //! adapter lowering supplies evidence that a particular query fits it.
 use super::{access::Lookup, batch::Batch, *};
 pub(super) use crate::plan::codec::placement::{
-    Action, AggregateContract, Limits, Parameter, Stage,
+    Action, AggregateContract, Limits, Parameter, RejectionCode, Stage,
 };
 use crate::plan::codec::placement::{
     Candidate, Consistency, Decision, Deployment, Location, Manifest, Policy, Rejection, VERSION,
@@ -12,13 +12,13 @@ use std::sync::OnceLock;
 /// Stable, machine-readable rejection attached to an occurrence in the
 /// logical tree. The enclosing report carries the Lean declaration.
 pub(super) struct Issue {
-    code: &'static str,
+    code: RejectionCode,
     node: String,
     reason: String,
 }
 pub(super) type Admission<T> = Result<T, Issue>;
 
-pub(super) fn reject(code: &'static str, node: &str, reason: impl Into<String>) -> Issue {
+pub(super) fn reject(code: RejectionCode, node: &str, reason: impl Into<String>) -> Issue {
     Issue {
         code,
         node: node.to_owned(),
@@ -135,7 +135,7 @@ impl QueryPlan {
             if matches!(deployment.policy, Policy::Memory) {
                 if !bindings.is_empty() {
                     return Err(reject(
-                        "policy",
+                        RejectionCode::Policy,
                         "root",
                         "memory policy requires caller-owned snapshots without remote bindings",
                     ));
@@ -163,14 +163,14 @@ impl QueryPlan {
             }
             let Policy::BoundedMixed(limits) = deployment.policy else {
                 return Err(reject(
-                    "policy",
+                    RejectionCode::Policy,
                     "root",
                     "databaseOnly prohibits local residuals",
                 ));
             };
             if deployment.consistency != Consistency::Independent {
                 return Err(reject(
-                    "consistency",
+                    RejectionCode::Consistency,
                     "root",
                     "split acquisition cannot guarantee a single snapshot",
                 ));
@@ -193,7 +193,7 @@ impl QueryPlan {
             .into_iter()
             .map(|(candidate, issue)| Rejection {
                 candidate,
-                code: issue.code.into(),
+                code: issue.code,
                 node: issue.node,
                 reason: issue.reason,
             })
