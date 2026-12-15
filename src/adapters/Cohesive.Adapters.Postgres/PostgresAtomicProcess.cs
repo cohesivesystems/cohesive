@@ -15,6 +15,15 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
+/// <summary>Policy for local commands on a registration shared with receipt-backed operations.</summary>
+public enum AtomicReceiptPolicy
+{
+    /// <summary>Reject receipt-enabled registrations.</summary>
+    Reject,
+    /// <summary>Existing-row state changes only. This process neither records nor replays receipts.</summary>
+    StateOnly
+}
+
 public sealed partial class PostgresPersistenceRegistration
 {
     /// <summary>Prepare an atomic Process over mapped entities in one trusted tenant partition.</summary>
@@ -31,6 +40,7 @@ public sealed partial class PostgresPersistenceRegistration
     /// <param name="validateResource">Optional mapping validation for attached entities.</param>
     /// <param name="authorizeQuery">Grant access to the complete result for an exact query and input before acquisition.
     /// Omission rejects native query dependencies at binding.</param>
+    /// <param name="receipts">Explicit policy when sharing a receipt-enabled registration.</param>
     /// <returns>A prepared binding that borrows one transaction per execution.</returns>
     /// <exception cref="ArgumentException">A participant or scope is invalid or lacks required authorization.</exception>
     /// <exception cref="PostgresAtomicProcessException">The process cannot be compiled.</exception>
@@ -38,7 +48,8 @@ public sealed partial class PostgresPersistenceRegistration
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph = null,
         Action<EntityDefinition>? validateResource = null,
-        Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery = null)
+        Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery = null,
+        AtomicReceiptPolicy receipts = AtomicReceiptPolicy.Reject)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(scope);
@@ -47,7 +58,8 @@ public sealed partial class PostgresPersistenceRegistration
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Tenant);
         if (process.Definition.AtomicIsolation is null)
             throw new ArgumentException("Require atomicity on the Process before binding.", nameof(process));
-        var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource, authorizeQuery);
+        if (!Enum.IsDefined(receipts)) throw new ArgumentOutOfRangeException(nameof(receipts));
+        var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource, authorizeQuery, receipts);
         var participants = new HashSet<ExecutionDefinitionReference>();
         foreach (var dependency in dependencies)
         {
@@ -93,7 +105,8 @@ public sealed partial class PostgresPersistenceRegistration
 
     sealed class Participants(PostgresPersistenceRegistration storage, string partition,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource,
-        Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery) : IProcessDependencyReceiver
+        Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery,
+        AtomicReceiptPolicy receipts) : IProcessDependencyReceiver
     {
         internal readonly List<ProcessDefinitionLink> Links = [];
         internal readonly Dictionary<ExecutionDefinitionReference,
@@ -104,7 +117,10 @@ public sealed partial class PostgresPersistenceRegistration
         public void Transition<TEntity, TInput, TResult>(Transition<TEntity, TInput, TResult> transition) where TEntity : notnull
         {
             var repository = storage.ResolveRepository(transition.Definition.Observation);
-            var plan = storage.PrepareLocalPlan(repository.EntityDefinition, transition);
+            var plan = storage.PrepareLocalPlan(repository.EntityDefinition, transition,
+                allowReceiptRegistration: receipts == AtomicReceiptPolicy.StateOnly);
+            if (receipts == AtomicReceiptPolicy.StateOnly && plan.Definition.SubjectCreation is not null)
+                throw new NotSupportedException("State-only atomic commands require existing subjects.");
             validateResource?.Invoke(repository.EntityDefinition);
             var creates = plan.Definition.SubjectCreation is not null;
             if (creates)

@@ -97,6 +97,7 @@ public sealed class AtomicLambdaTests
         var commands = new OrderCommands();
         var storage = PostgresPersistenceBindings.Define(new("shop"), b =>
         {
+            b.TransitionReceipts(new("public", stock + "_receipts", "local"));
             b.Entity(Stocks, PostgresEntityRepositoryMapping.For(Stocks).Table("public", stock)
                 .Identity(s => s.Id, "id").Partition(s => s.Tenant, "tenant").Column(s => s.Units, "units").Build());
             b.Entity(commands.Lines, PostgresEntityRepositoryMapping.For(commands.Lines).Table("public", lines)
@@ -105,13 +106,17 @@ public sealed class AtomicLambdaTests
         }).Bind(db, authority: "shop");
         var scope = new InteractionAuthorityScope("shop", "local");
         var read = commands.ReserveAndRead;
-        Assert.Throws<ArgumentException>(() => storage.BindAtomic(read.Definition, scope, read.Dependencies,
+        Assert.Throws<NotSupportedException>(() => storage.BindAtomic(read.Definition, scope, read.Dependencies,
             (_, _) => ValueTask.FromResult(true)));
+        Assert.Throws<ArgumentException>(() => storage.BindAtomic(read.Definition, scope, read.Dependencies,
+            (_, _) => ValueTask.FromResult(true), receipts: AtomicReceiptPolicy.StateOnly));
         IAtomicProcessBinding BindRead(bool grant) => storage.BindAtomic(read.Definition, scope, read.Dependencies,
             (_, _) => ValueTask.FromResult(true), authorizeQuery: (_, reference, input) =>
-                ValueTask.FromResult(grant && reference == commands.Balance.Reference && input.Value?.GetRequiredString() == "sku"));
+                ValueTask.FromResult(grant && reference == commands.Balance.Reference && input.Value?.GetRequiredString() == "sku"),
+            receipts: AtomicReceiptPolicy.StateOnly);
         var model = commands.CancelRemainder;
-        var binding = storage.BindAtomic(model.Definition, scope, model.Dependencies, (_, _) => ValueTask.FromResult(true));
+        var binding = storage.BindAtomic(model.Definition, scope, model.Dependencies, (_, _) => ValueTask.FromResult(true),
+            receipts: AtomicReceiptPolicy.StateOnly);
         async Task<EphemeralProcessResult> Run(string id, IAtomicProcessBinding? target = null) =>
             await EphemeralProcessExecutor.BindAtomic(target ?? binding).ExecuteAtomicAsync(OperationContext.Create(),
                 new(new(Guid.NewGuid().ToString("N")), new("attempt")),
