@@ -1,3 +1,7 @@
+using Cohesive.Api.Services;
+using Cohesive.Execution;
+using Cohesive.Processes.Authoring;
+using Cohesive.Processes.Execution;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Cohesive.Api.Execution.Services;
@@ -50,8 +54,18 @@ public static class PostgresServicePersistenceExtensions
         return new ServicePersistence(persistence, receipts, stateHistory, outbox);
     }
 
-    sealed class ServicePersistence(PostgresPersistenceRegistration persistence, PostgresTransitionReceiptStorage? receipts, PostgresEntityHistoryStorage? stateHistory, PostgresEntityOutboxStorage? outbox) : IServicePersistence
+    sealed class ServicePersistence(PostgresPersistenceRegistration persistence, PostgresTransitionReceiptStorage? receipts, PostgresEntityHistoryStorage? stateHistory, PostgresEntityOutboxStorage? outbox) : IAtomicServicePersistence
     {
+        public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
+            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization)
+        {
+            // The local transaction path cannot yet enlist these repository attachments.
+            if (receipts is not null || stateHistory is not null || outbox is not null)
+                throw new NotSupportedException("Atomic PostgreSQL processes cannot bypass configured receipts, history or outbox storage.");
+            return persistence.BindAtomic(model.Definition, scope, model.Dependencies,
+                (context, snapshot) => authorization.AuthorizeResourceAsync(context, operation, snapshot));
+        }
+
         readonly Dictionary<ValueContract, IEntityRepository> repositories = [];
         readonly Dictionary<object, Dictionary<(int Rows, long Bytes), object>> queries = new(ReferenceEqualityComparer.Instance);
         public IEntityRepository Repository(ValueContract observation)

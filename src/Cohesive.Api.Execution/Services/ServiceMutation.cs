@@ -15,6 +15,27 @@ namespace Cohesive.Api.Execution.Services;
 /// the Transition owns domain invariants and freshness checks at its commit boundary.</remarks>
 public static class ServiceMutation
 {
+    /// <summary>Lower a command with a subject identity and no body into an ordinary typed Process.</summary>
+    /// <remarks>The only input is the subject. The Transition still receives its exact Unit contract.</remarks>
+    public static Process<string, TOutcome> ForSubject<TEntity, TOutcome>(
+        Transition<TEntity, Unit, TOutcome> transition, ProcessAuthoringMetadata metadata)
+        where TEntity : notnull where TOutcome : notnull
+    {
+        ArgumentNullException.ThrowIfNull(transition);
+        ArgumentNullException.ThrowIfNull(metadata);
+        if (!transition.IsValid) throw new ServiceBindingValidationException(transition.Validation);
+        var definition = transition.Definition;
+        return ProcessAuthoring.Create<string, TOutcome>(metadata.WithEntry(new("step/0")),
+            new(new ScalarTypeRef(ScalarTypeKind.String)), definition.Outcome, builder =>
+        {
+            var output = builder.Output<TOutcome>(new ValueBindingId("value/0"), definition.Outcome);
+            var unit = builder.CanonicalValue<Unit>(Expr.Const(ObservationValue.FromObject(Unit.Value)), definition.Input);
+            builder.InvokeTransition(new("step/0"), transition.Reference, builder.Input.Value, unit,
+                builder.Continuation(builder.Edge(new("edge/0"), new("step/1")), output));
+            builder.Return(new("step/1"), output.Value);
+        });
+    }
+
     /// <summary>Starts composition with a typed fact-acquisition query.</summary>
     public static ServiceMutation<TInput, TFacts> HydrateWith<TInput, TFacts>(HostedQuery<TInput, TFacts> query)
         where TInput : notnull where TFacts : notnull
@@ -95,8 +116,7 @@ public sealed class ServiceMutation<TInput, TCurrent> where TInput : notnull whe
         if (!applied) throw new InvalidOperationException("A service mutation requires an entity Transition.");
         if (metadata.EntryId is { } entry && entry != Node(0))
             throw new ArgumentException("The entry of a service mutation is derived from its first step.", nameof(metadata));
-        var derivedMetadata = new ProcessAuthoringMetadata(metadata.DefinitionId, metadata.RevisionId, Node(0),
-            metadata.RecoveryPolicy, metadata.Provenance, metadata.DisplayName, metadata.Description);
+        var derivedMetadata = metadata.WithEntry(Node(0));
         return ProcessAuthoring.Create<TInput, TCurrent>(derivedMetadata, input, current, builder =>
         {
             var binding = ProcessBindingIds.Input;

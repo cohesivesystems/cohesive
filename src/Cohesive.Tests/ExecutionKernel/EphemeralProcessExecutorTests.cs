@@ -102,6 +102,21 @@ public sealed class EphemeralProcessExecutorTests
     }
 
     [Fact]
+    public async Task RawHostCannotBypassAtomicAdmission()
+    {
+        var plan = Plan(atomic: true);
+        var host = new Host();
+        var state = ProcessReferenceInterpreter.Create(plan, new(new("one"), new("attempt")), Value("input"));
+        var activation = new ProcessActivation(new("start"), ProcessActivationCause.Start, DateTimeOffset.UtcNow,
+            new(new("tests", "tenant"), new("one"),
+                new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal), Provenance));
+        var failure = await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await ProcessReferenceInterpreter.ActivateAsync(OperationContext.Create(), plan, state, activation, host));
+        Assert.Contains("atomicBindingRequired", failure.Message);
+        Assert.Equal(0, host.Writes);
+    }
+
+    [Fact]
     public async Task CancellationBeforeInvocationDoesNotWrite()
     {
         using var cancellation = new CancellationTokenSource();

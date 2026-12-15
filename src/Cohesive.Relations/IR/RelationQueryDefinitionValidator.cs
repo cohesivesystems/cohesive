@@ -10,6 +10,14 @@ namespace Cohesive.Relations.IR;
 /// </summary>
 public static partial class RelationQueryDefinitionValidator
 {
+    internal static bool HasAggregateAncestry(IReadOnlyDictionary<QueryNodeId, LogicalQueryNode> nodes, QueryNodeId root)
+    {
+        var visited = new HashSet<QueryNodeId>();
+        bool Visit(QueryNodeId id) => visited.Add(id) && nodes.TryGetValue(id, out var node)
+            && (node is AggregateQueryNode || node.Inputs.Any(Visit));
+        return Visit(root);
+    }
+
     /// <summary>
     /// Validates a canonical relation or query definition without selecting a physical interpretation.
     /// </summary>
@@ -1087,7 +1095,7 @@ public static partial class RelationQueryDefinitionValidator
                         location: $"/definition/results/{result.Id.Value}/input");
                 }
 
-                var isAggregateResult = HasAggregateAncestry(result.Input, new HashSet<QueryNodeId>());
+                var isAggregateResult = HasAggregateAncestry(nodes, result.Input);
                 if (result is AggregationQueryResultDefinition && !isAggregateResult)
                 {
                     Add(code: "relationQuery.query.aggregationResultNodeInvalid",
@@ -1135,15 +1143,6 @@ public static partial class RelationQueryDefinitionValidator
                 return;
             foreach (var input in node.Inputs)
                 CollectReachable(input, reachable);
-        }
-
-        bool HasAggregateAncestry(QueryNodeId nodeId, ISet<QueryNodeId> visited)
-        {
-            if (!visited.Add(nodeId) || !nodes.TryGetValue(nodeId, out var node))
-                return false;
-
-            return node is AggregateQueryNode
-                   || node.Inputs.Any(input => HasAggregateAncestry(input, visited));
         }
 
         void ReportNullEntries<T>(

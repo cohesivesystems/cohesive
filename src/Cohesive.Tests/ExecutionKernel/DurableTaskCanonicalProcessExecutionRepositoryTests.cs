@@ -201,6 +201,34 @@ public sealed class DurableTaskCanonicalProcessExecutionRepositoryTests
     }
 
     [Fact]
+    public async Task CompensationInspectionDistinguishesAbsentArtifactsFromUnscopedWork()
+    {
+        var completed = await CreateCompletedFixtureAsync("process/repository-compensation", "input", "output");
+        var fixture = completed.Fixture;
+        var context = OperationContext.Create();
+        var metadata = Metadata(fixture, fixture.WaitingStatus, OrchestrationRuntimeStatus.Completed,
+            serializedOutput: fixture.Converter.Serialize(completed.Result));
+        var available = await new DurableTaskProcessExecutionRepository(new FakeDurableTaskClient([metadata]))
+            .GetCompensationAsync(context, fixture.PhysicalInstanceId, fixture.Plan.CanonicalPlan);
+        Assert.Equal(ProcessExecutionTraceReadState.Available, available.State);
+        Assert.NotNull(available.Evidence);
+        Assert.False(available.Evidence.HasScopedRequests);
+        Assert.Empty(available.Evidence.Effects);
+
+        var terminal = Terminal(fixture.WaitingStatus, ExecutionTerminalOutcomeKind.Completed,
+            ExecutionAttemptDisposition.Completed, ProcessControlMode.Running);
+        var unavailable = await new DurableTaskProcessExecutionRepository(new FakeDurableTaskClient([
+            Metadata(fixture, terminal, OrchestrationRuntimeStatus.Completed)
+        ])).GetCompensationAsync(context, fixture.PhysicalInstanceId, fixture.Plan.CanonicalPlan);
+        Assert.Equal(ProcessExecutionTraceReadState.TerminalArtifactUnavailable, unavailable.State);
+        Assert.Null(unavailable.Evidence);
+        var missing = await new DurableTaskProcessExecutionRepository(new FakeDurableTaskClient([]))
+            .GetCompensationAsync(context, fixture.PhysicalInstanceId, fixture.Plan.CanonicalPlan);
+        Assert.Equal(ProcessExecutionTraceReadState.NotFound, missing.State);
+        Assert.Null(missing.Evidence);
+    }
+
+    [Fact]
     public async Task GetTracesAsync_DistinguishesMissingActiveUnavailableAndAvailableArtifacts()
     {
         const string PrivateInput = "private-input-ari-318";

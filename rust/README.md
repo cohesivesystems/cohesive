@@ -1,0 +1,639 @@
+# Lean applications on the Rust host
+
+[Prototype #700](https://github.com/cohesivesystems/cohesive/issues/700) builds
+on the Lean semantics from #687. Start with the [examples](../lean/Examples/README.md)
+or [model roadmap](../lean/ROADMAP.md). The Rust path runs without .NET,
+Azure or application-specific Rust code.
+
+## Runtime layout
+
+| Module | Responsibility |
+| --- | --- |
+| [plan](src/plan/mod.rs) | Decode the envelope, check its digest and prepare one immutable revision |
+| [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
+| [entities](src/plan/entities.rs) and [reads](src/plan/reads.rs) | Resolve partitioned identities, link references and prepare the projected GET result |
+| [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
+| [host](src/host/mod.rs) and [HTTP](src/host/http.rs) | Publish revisions, own in-memory rows and commit under a per-key lock |
+| [TypeScript](src/plan/typescript.rs) and [Wasm](src/wasm.rs) | Generate bindings and run the shared interpreter locally |
+| [cohesive](src/bin/cohesive.rs) and [cohesive-runtime](src/bin/cohesive-runtime.rs) | Build and watch sources, or run an existing artifact |
+
+## Linked applications
+
+The [native runtime](src/host/runtime.rs) accepts the original standalone
+artifacts and the [linked catalog](../lean/Examples/Store.lean). A single
+outer digest pins the entire application. The [planner](src/plan/application.rs)
+resolves exact symbols to operation indices, verifies shared entity and enum
+definitions and prepares workflow command templates. Each root
+uses one in-memory index shared by all its operations. The current compiler
+needs at least one transition per root. It prepares each transition with
+the existing interpreter and checks layout agreement with the first one.
+
+| Target | HTTP | JSON Lines request | Successful body |
+| --- | --- | --- | --- |
+| Initializer | POST literal path | method only | Generated `id` |
+| Point query | GET path with `{id}` | method and `id` | Declared projection |
+| Transition | POST path with `{id}`, JSON command | method, `id` and `body` | `applied` and `outcome` |
+| Workflow | POST literal path, JSON input | method and `body` containing input | `outcome` and `failed: true` for an authored failure |
+
+Linked transitions declare their outcome enum independently of HTTP.
+During plan admission the interpreter resolves each case ID to a wire
+token and an index local to the plan. Every HTTP command route supplies
+its own table of case IDs and status codes in enum order. The planner
+checks completeness and rejects statuses that cannot carry a JSON body.
+Two routes can therefore report different statuses for one decision.
+Workflow branches depend on whether the command applied. A completed
+JSON Lines command returns status 200 for either domain decision. Inspect
+`body.applied` and `body.outcome` to distinguish them. Missing rows and
+invalid input still return adapter errors.
+
+Rebuild previously linked artifacts. The `http` tuple now has a fourth
+element containing the response table, empty for non-command routes.
+A transition with an embedded `responses` field fails admission.
+Standalone artifacts retain their existing route and table encoding.
+
+HTTP callers may pin `x-cohesive-revision`. JSON Lines callers may pin
+`revision` and receive a `status`, `body` and `revision` per line. A stale
+pin returns 412 before execution. Requests use the application's fixed
+partition. Rebuild old linked workflow artifacts with the current SDK.
+
+### Local workflow execution
+
+The [process planner](src/plan/application/process.rs) resolves the request
+layout, command arguments, predicates, branch IDs and join thresholds once.
+A request supplies text, flag or signed 64-bit integer fields. Browser
+generation rejects unbounded integers. Before any read or write the host
+checks all possible keys and command payloads, including compensation.
+Conflicting accesses across branches reject the request with 400 if either
+one writes the same root and key. Read-only sharing is allowed.
+
+A branch stops at its first absent row or rejected command. All branches
+finish before the host compares the successful count with the `all`, `any`
+or `required N` threshold. Branch order is stable by ID. Within each batch
+the caller runs one branch and can use scoped threads up to the declared
+limit. At most eight extra workers across the process can run at once.
+When permits run out, work runs inline. These bounds allow serial execution.
+A storage fault drains the current batch, reports the first fault in ID
+order and prevents new batches. Authored rejection edges handle only domain
+decisions. A workflow cannot atomically roll back multiple commits.
+
+The local profile rejects scheduled continuations, requested recovery,
+cancellation policies beyond waiting for completion, winner projections,
+retry policies and external effects at load time. See the
+[Lean capability summary](../lean/README.md#inspect-process-capabilities).
+There is no durable replay, event delivery or implicit authentication.
+
+### Scheduled process journal
+
+On Unix, `cohesive schedule ENTRY FILE.cohesive` and
+`cohesive-runtime resume FILE.cohesive DIR INSTANCE` provide a separate
+execution target for [shipping](../lean/Examples/README.md#resume-a-shipment-across-restarts).
+The [planner](src/plan/schedule.rs) checks the digest, contract identities,
+input shape and finite acyclic activation table. Lean selects the next
+state, terminal token, branch obligations and tie priority during lowering.
+Rust validates supplied observations and follows those edges. A trusted
+producer and adapter must agree on the versioned external contracts.
+
+The driver accepts one JSON value on stdin. Use `null` to inspect an
+existing instance. To advance it, send a `record` with a stable `id` and
+an `action`. After the first start, include the returned top-level
+`revision` alongside `record`. IDs use letters, digits, underscore and
+hyphen. Instance IDs have a 128-byte limit. Keep one directory per
+deployment and one unique instance ID per attempt.
+
+| Action | Accepted observation |
+| --- | --- |
+| `{"start":{...}}` | Complete typed input including an integer deadline |
+| `{"settle":{"case":"...","receipt":"..."}}` | Request settlement with a nonempty opaque receipt on acceptance. Omit the receipt on refusal |
+| `"published"` | Adapter confirms publication of the receipt |
+| `{"delivered":{"contract":{"id":"...","revision":1},"at":99}}` | Matching notification before the deadline or at equality when delivery wins |
+| `{"clock":100}` | Explicit time at or after the deadline |
+| `"cancel"` | Cancel an accepted, unfinished request and request cleanup |
+| `{"finalize":"..."}` | Report the child result under its declared return or failure case |
+
+Time is supplied in milliseconds from one agreed epoch. The adapter must
+order observations, including submitting a winning delivery before a clock
+tick at the same instant. Once committed, the first eligible observation
+settles the wait. Timeout still drains publication. Cancellation transfers
+responsibility to the finalizer. It cannot retract an external publication.
+The journal retains delivery IDs for its entire lifetime. Keep it for at
+least the declared retention period.
+
+The [journal](src/host/journal.rs) requires a private existing directory
+on a local filesystem with advisory locking, atomic rename and directory
+sync. A cooperating writer locks one instance, verifies its history, replays
+from the start and checks the new observation before replacing the file.
+Each successful write synchronizes the file and directory before returning
+pending work. On contention or an uncertain reply, retry the same record.
+Identical duplicates return the latest state. Conflicting reuse fails.
+Treat the journal as sensitive. Its checksum detects corruption and provides
+no authentication. A crash before rename can leave an ignored temporary file.
+
+Use the stable `pending[].key` for idempotent external dispatch. Delivery
+and acknowledgement can be separated by crashes, so downstream systems must
+deduplicate retries. This prototype supplies pending work to a trusted local
+adapter. It has no background dispatcher, automatic clock, distributed lease,
+retention collector or general child-process executor. The HTTP service
+continues to reject scheduled effects.
+
+### Linked application publication
+
+Both adapters use the same dispatch function. Run one per process. The
+HTTP development watcher holds one revision across an entire workflow.
+Compatible publication preserves all roots and counters. A changed root
+order, schema, seeds, scope or invalid retained row blocks the entire swap.
+
+From the checkout, run `bash rust/browser.sh rust/target/store.cohesive`
+after packaging. The linked archive includes generated TypeScript and ESM.
+Only the HTTP surface is projected. Local Wasm preview currently supports
+standalone operations. A linked workflow needs the host's stores.
+
+```ts
+import { app } from "./application.js"
+
+const { id } = await app.createOrder(origin)
+const result = await app.fulfill(origin, { order: id, sku: "sku1" })
+const current = await app.inventory(origin, "sku1")
+```
+
+See [both transports in use](../lean/Examples/README.md#run-one-catalog-through-two-protocols).
+
+## Collection bindings
+
+[OrderService](../lean/Examples/OrderService.lean) starts with no rows. A
+[collection plan](src/plan/collection.rs) links the initializer and the
+existing transition to the point read's exact root, fixed scope and result.
+The template must satisfy the state rules with a vacant identity. The host
+checks the concrete candidate again after supplying an ID. The command shape
+must be empty. Only a successful command returns projected fields. Failed
+guards return a code. Internal state and emissions stay out of these replies.
+
+From the generated TypeScript module, all three requests use one revision.
+
+```ts
+import { app } from "./application.js"
+
+const origin = "http://127.0.0.1:8787"
+const { id } = await app.create(origin)
+const draft = await app.read(origin, id)
+const result = await app.invoke(origin, id)
+if (result && "code" in result) console.log(result.code)
+```
+
+A missing key yields `undefined` for reads and commands. Wasm previews the
+underlying decision on a supplied snapshot. It cannot allocate or persist IDs.
+The native adapter allocates decimal IDs under an exclusive index lock, skips
+existing keys and retains its counter through compatible publications. Lookups
+release the index lock before waiting on the row. There is no retry deduplication,
+authentication or persistent storage. Keep this unbounded example on loopback.
+
+## Trace a stock adjustment
+
+Follow [Inventory.lean](../lean/Examples/Inventory.lean) from a command to
+its visible result. A request to reserve two units can fail at different stages.
+
+| Stage | Contract | Example |
+| --- | --- | --- |
+| [Lean export](../lean/Cohesive/Portable/Export.lean) | Check seeds, arithmetic and invariant preservation before emitting the model. | Removing the stock guard allows a negative balance and blocks export. |
+| [Plan admission](src/plan/mod.rs) | Verify the bytes and resolve the exact definitions before serving requests. | A query naming a different root revision fails to load. |
+| [Command validation](src/plan/validation.rs) | Apply defaults and refinements before acquiring a row lock. | A quantity of 2,147,483,648 is outside the command's signed 32-bit range. HTTP 422 carries field diagnostics. |
+| [Domain decision](src/plan/transitions.rs) | Evaluate ordered guards on one snapshot. | Zero is a valid integer but yields `InvalidQuantity`. HTTP 422 carries a decision with `applied: false`. |
+| [Commit](src/host/http.rs) | Only the native host replaces the row. | Reserving two of five leaves three. A Wasm preview computes the same candidate without changing storage. |
+| [Point read](src/plan/reads.rs) | Select the declared fields from the current row. | With no intervening writes, `GET /inventory/sku1` returns three available units in the fixed west partition. |
+
+In the generated client, catch `ValidationError` for field diagnostics and
+inspect `applied` and `outcome` for domain decisions. HTTP status alone
+cannot distinguish the two 422 responses. A transport failure can leave
+the commit outcome unknown.
+
+For API documentation, run `cargo doc --locked --no-deps --lib` from
+`rust/` and open `target/doc/cohesive_host/index.html`. Add
+`--document-private-items` to inspect the interpreter and adapter internals.
+
+## Run the sample
+
+With the host-platform SDK archive unpacked, install the Lean version in
+`lean-toolchain` via elan and put Z3 on PATH. CI uses `z3-solver==4.13.4.0`.
+From the extracted directory run
+
+```sh
+export PATH="$PWD/bin:$PATH"
+cohesive dev
+```
+
+To build both archives from this checkout, use Rust with edition 2024 support
+and the same Lean and Z3 tools. From the repository root run
+
+```sh
+bash rust/package.sh
+cd lean
+export PATH="$PWD/../rust/target/release:$PATH"
+cohesive dev
+```
+
+Try these requests from another terminal. The revision appears in
+`x-cohesive-revision`. The first activation returns the previous label
+`pending` followed by `activated`, even though the new label is `active`.
+
+```sh
+curl -i -H 'Content-Type: application/json' -d '{"ExpectedBlockers":0}' http://127.0.0.1:8787/drivers/ready/activate
+curl -i -H 'Content-Type: application/json' -d '{"ExpectedBlockers":1}' http://127.0.0.1:8787/drivers/blocked/activate
+```
+
+The second request returns 422. To see a compatible edit, insert
+`require cmd.ExpectedBlockers <= 0 else "stale";` before the existing guards
+in `Examples/Fleet.lean`. Repeat the second request for 409. Repeating the first still
+returns `already-active`. Undo the edit, then remove the zero-blocker guard.
+The compiler prints the violating state, command and candidate. That revision
+cannot replace the current one. Restore the guard before building.
+
+```sh
+cohesive verify
+lake env lean --run Examples/Fleet.lean check
+cohesive build Examples/Fleet.lean fleet.cohesive
+COHESIVE_ADDR=127.0.0.1:8788 cohesive-runtime run fleet.cohesive
+```
+
+The default entry and output are `Examples/Fleet.lean` and `fleet.cohesive`. The
+standalone service archive contains only `cohesive-runtime` and the artifact.
+Unpack it on the same OS and architecture and run
+`./cohesive-runtime run fleet.cohesive`. The process starts with the declared
+seeds every time. Keep the sample on loopback. It has no authentication.
+
+## Try an enum transition
+
+[Orders.lean](../lean/Examples/Orders.lean) is a one-transition schema example. It adds
+an expected-status check to the Aspire-first draft submission rule so both
+input and state exercise the same enum. It has no stock or reservation effects.
+From `lean/` with the CLI and solver on PATH run
+
+```sh
+cohesive build Examples/Orders.lean orders.cohesive
+cohesive types orders.cohesive
+cohesive-runtime run orders.cohesive
+```
+
+```sh
+curl -i -H 'Content-Type: application/json' -d '{"expected":"Draft"}' http://127.0.0.1:8787/orders/example/submit
+```
+
+The first request returns Submitted. Repeating it returns the stale rejection.
+A lowercase `draft` or a numeric position is an invalid wire value. Use
+`cohesive dev Examples/Orders.lean` for live edits. A change to any enum used by
+retained state blocks publication, even when the initial seed still decodes.
+The current policy requires an explicit restart, which loses in-memory state.
+
+Enum applications without validation or collections use IR v2. Its `enums` catalog binds each ID to
+one revision with unique case IDs and JSON strings. Fields reference the ID.
+Literal expressions carry the ID and case ID. Preparation checks both and
+resolves the wire code once. The generated TypeScript `EnumValues` maps IDs
+to unions of accepted JSON strings. Driver now uses v4 signed 32-bit blocker refinements. Native v1 artifacts remain readable.
+The interpreter supports IR versions 1 through 7. Run `bash rust/browser.sh
+rust/target/orders.cohesive` after packaging to select the order example for
+the static demo. Run the script without arguments to restore the Driver demo
+before running the browser suite.
+
+## Partitioned entities
+
+Run `cohesive dev Examples/Fulfillment.lean` from the Lean project directory
+or the SDK root. Try the same local reservation ID in two partitions.
+
+```sh
+for partition in west east west; do
+  curl -i -H 'Content-Type: application/json' -d '{"reason":"OrderCancelled"}' \
+    "http://127.0.0.1:8787/partitions/$partition/reservations/r1/mark-released"
+done
+```
+
+The first two calls return HTTP 200 with `Marked` and one event each.
+The third returns HTTP 409 with `AlreadyMarked` and an empty event list.
+A missing reason or an internal case ID such as `cancelled` returns HTTP 422.
+This example sets one reservation's release flag. It performs no stock
+update or order lookup. The caller-selected partition identifies a row.
+Production deployments would need separate authorization.
+
+Explicit entity declarations use the domain catalog introduced in IR v5. [Plan preparation](src/plan/entities.rs)
+resolves the root from `domain.entities`, then checks reference target IDs,
+revisions, field types and selector positions. Each identity and partition
+value must be a nonempty ASCII token containing only letters, digits,
+underscores or hyphens. The same restriction applies to referenced IDs.
+Reload requires compatible root and target definitions, including enum
+wire codes. The in-memory host indexes rows by partition and local ID
+within the active entity. Legacy models retain their string keys.
+
+IR v6 adds `outputs.event` (an ordered field shape) and `outputs.outcome`
+(an enum ID) to either key model. The command keeps the existing input
+contract. Event expressions are ordered name/expression pairs, evaluated
+against the original snapshot and normalized command. Each return, guard
+rejection and HTTP mapping names a stable case ID in the outcome schema.
+[Admission](src/plan/transitions.rs) checks every branch and requires one
+response per declared case in order. The decision uses the catalog's JSON
+token. Earlier formats continue to use text emissions and outcomes.
+
+Build the browser bundle with `bash rust/browser.sh rust/target/fulfillment.cohesive`
+from the repository root. The generated TypeScript exports `Command`, `Event`,
+`Outcome`, `domain`, `Key` and `References`. Given a same-origin host, a caller can use
+
+```ts
+import { app, type Key } from "./application.js";
+
+const key: Key = { partition: "west", id: "r1" };
+const result = await app.invoke(location.origin, key, { reason: "OrderCancelled" });
+for (const event of result.emissions) console.log(event.sku, event.quantity, event.reason);
+console.log(result.references.sku); // example/inventory, revision 4, west, sku1
+```
+
+Both native decisions and local previews project reference keys from the
+resulting row. A key includes the entity ID, revision, partition and local ID.
+Cross-entity queries and referential integrity checks are outside this slice.
+
+## Checked stock adjustments
+
+Start `cohesive dev Examples/Inventory.lean` and send the
+[reserve and release requests](../lean/Examples/README.md#reserve-and-compensate).
+The inventory host exposes one POST at `/partitions/{partition}/inventory/{id}/adjust`.
+The `change` field selects the branch on a single locked row.
+
+`GET /inventory/sku1` reads the same row in the fixed `west` partition.
+Expect `{"sku":"sku1","available":5}` initially and three after reserving two.
+A missing valid ID returns 404. Query parameters cannot choose the partition.
+GET and POST may share a URL. The method selects the handler. Per-key
+reader-writer locks keep snapshots stable during serialization and allow
+concurrent readers. Writers wait for those readers. The read is advisory. The reserve guard always checks current stock again.
+This example exposes adjustment across partitions for testing. It has no IAM.
+
+[PointRead](../lean/Cohesive/Portable/IR.lean) associates a result shape with
+typed source paths. The optional `pointRead` section of an entity artifact
+binds that query to a GET path and partition. The [planner](src/plan/reads.rs)
+checks the exact root revision and resolves the selected columns to slots.
+Older strict decoders reject the extra section. Artifacts without a read keep
+their original encoding. The current codec is handwritten pending #714.
+
+For applications with a read, the generated TypeScript client exposes
+`app.read(origin, id, signal?)`. It returns the projected row or `undefined` for
+a missing entity. A stale revision throws. No Wasm initialization is required.
+
+| Condition | HTTP | Result |
+| --- | --- | --- |
+| Missing or malformed input, including a quantity outside signed 32-bit bounds | 422 | Validation issues |
+| Nonpositive quantity | 422 | `InvalidQuantity` |
+| Reserve exceeds available stock | 409 | `InsufficientStock` |
+| Release would exceed 2,147,483,647 | 409 | `CapacityExceeded` |
+| Applied change | 200 | `Reserved` or `Released` |
+
+IR v7 enables `add` and `sub` in transition guards and bodies. The compiler
+checks [every evaluated intermediate](../lean/Cohesive/Portable/Arithmetic.lean)
+over the admitted input and state domain, including computations in events.
+The [shared evaluator](src/plan/expressions.rs) uses checked signed 64-bit
+operations in both native Rust and Wasm. If a malformed producer supplies an
+overflowing computation despite the verification marker, the host returns
+HTTP 500 and discards the entire candidate and its events. Preview reports
+an error. Arithmetic in input predicates and invariants fails plan preparation.
+
+Build the browser client with `bash rust/browser.sh rust/target/inventory.cohesive`.
+The TypeScript transport requires safe JavaScript integers on input and output.
+Every stock quantity and resulting balance in this example fits that range.
+
+## Validate a stock command
+
+[Stock.lean](../lean/Examples/Stock.lean) reuses the named schemas `Quantity` and
+`ShortNote` across state and command fields. The only additional input rules
+are interval ordering and recipient count. From `lean/`
+run `cohesive dev Examples/Stock.lean` with the CLI and Z3 on PATH. In another terminal
+try a reversed interval and a missing name.
+
+```sh
+curl -i -H 'Content-Type: application/json' \
+  -d '{"low":5,"high":2,"notify":[{}]}' http://127.0.0.1:8787/stock/ready/limits
+```
+
+The host returns HTTP 422 with this body.
+
+```json
+{
+  "errors": [
+    {"path":"/notify/0/name","code":"required","message":"missing field 'name'"},
+    {"path":"/high","code":"limits.order","message":"High must be at least low."}
+  ],
+  "truncated":false
+}
+```
+
+Try `{"low":1,"high":2,"notify":[{"name":"Jo"}]}`. The command applies
+and emits the empty string. Explicit `"note":null` emits `"none"`. Omission
+and null each require their own typed scalar default. Both defaults still
+pass through the rules. The same valid command at `/stock/locked/limits`
+returns a 409 decision with outcome `locked`.
+
+[Named scalar refinements](../lean/README.md#named-schemas-and-command-validation)
+use IR v4. Its `refinements.schemas` array is sorted by ID. Each entry
+contains a revision, code, message and either integer range or text length.
+The ordered `refinements.state` and `refinements.command` bindings pair field
+names with IDs. A definition is stored once and participates in the model
+digest. Preparation rejects unresolved IDs, duplicate bindings and
+incompatible base kinds. The runtime checks initial rows, browser snapshots
+and candidate states against their refinements and the explicit invariant.
+Changing a retained state's binding or definition requires an explicit
+restart. This in-memory adapter discards data on restart.
+
+Applications with defaults, input rules or command collections and no named
+refinements use IR v3.
+[Plan preparation](src/plan/validation.rs) resolves field names to slots,
+checks default types and unique triggers, and checks each predicate against
+the command alone. The pair of field and code identifies each rule in a
+revision. The target accepts one level of record arrays in commands. The
+interpreter can check their shape and count. Reading an array in a transition
+expression is unsupported. Size bounds are inclusive unsigned 32-bit values.
+Text length counts UTF-16 code units.
+
+* Malformed JSON returns 400. Extra object keys are ignored. For v3 through v7, decoding
+  failures and failed rules return 422 before locking the entity. Fields are
+  visited in schema order and elements in index order. Named rules run in field order,
+  followed by explicit input rules in declaration order. Predicates with undecodable inputs are skipped.
+  Responses contain up to 32 diagnostics with escaped JSON Pointer paths.
+  The empty path indicates the whole input. Additional failures set `truncated`.
+* A domain rejection remains a decision with `applied: false`, even if a
+  declared outcome also uses HTTP 422. Older v1 and v2 applications keep
+  their original HTTP 400 response for malformed commands.
+* Build the sample browser with `bash rust/browser.sh rust/target/stock.cohesive`
+  from the repository root after packaging. The generated `Command` type
+  references `RefinedValues`, which maps each ID to its wire type. The exported
+  `refinements` metadata supplies limits and messages to the generated number
+  and text controls. Edit the JSON directly to supply null, omit fields or
+  change recipients. TypeScript generation rejects integer bounds or revisions
+  outside the safe JavaScript range. The local validator accepts unknown JSON
+  data without requiring a state snapshot. A successful result narrows
+  `note` to a required string. Preview and HTTP submission independently
+  enforce validation and surface structured failures as `ValidationError`
+  with an `issues` property.
+
+```ts
+const result = local.validate({ low: 1, high: 2, notify: [{ name: "Jo" }] });
+if (result.valid) {
+  console.log(result.value.note.length);
+} else {
+  for (const { path, code, message } of result.errors) console.log(path, code, message);
+}
+```
+
+The browser can provide early feedback. The native host rechecks the exact
+revision against its own state. [Follow-up #717](https://github.com/cohesivesystems/cohesive/issues/717)
+covers richer forms, OpenAPI projections and checks that need other records.
+
+## Browser and TypeScript
+
+[Browser integration #708](https://github.com/cohesivesystems/cohesive/issues/708)
+has two independent entry points. The generated TypeScript client can submit
+commands over HTTP without loading WebAssembly. For local evaluation, a browser
+or worker loads the same verified artifact into a WebAssembly build of the
+Rust interpreter. A preview takes a caller-owned snapshot, returns a candidate
+and ordered emissions, and has no storage or delivery authority.
+
+After building the sample with `bash rust/package.sh`, run these commands at
+the repository root with the workspace TypeScript compiler installed. Set
+`TSC` to another path to the same compiler if needed.
+
+```sh
+rustup target add wasm32-unknown-unknown
+bash rust/browser.sh rust/target/fleet.cohesive
+python3 -m http.server 8080 --bind 127.0.0.1 --directory rust/target/browser
+```
+
+Open [the preview](http://127.0.0.1:8080/) to select a seed, edit the state
+or command, and inspect the local decision. The browser archive
+`rust/target/cohesive-browser.tar.gz` includes the static page, interpreter,
+artifact, generated ESM, TypeScript sources and declarations. Only distribute
+artifacts whose entire model, including seeds and rules, is safe to disclose.
+For a server-only model, deploy just `application.js`, `runtime.js` and their
+type declarations.
+
+```ts
+import { app, type State, type Command } from "./application.js";
+
+const snapshot: State = { Active: false, RemainingBlockers: 0, Label: "pending" };
+const command: Command = { ExpectedBlockers: 0 };
+const bytes = async (path: string) => (await fetch(path)).arrayBuffer();
+const local = await app.load(await bytes("./cohesive.wasm"), await bytes("./application.cohesive"));
+const candidate = local.preview(snapshot, command);
+
+// Explicit user action, with the API mounted on the same origin
+const committed = await app.invoke(location.origin, "ready", command);
+```
+
+The static preview only runs locally. To use `invoke` in a browser, route the
+declared POST and optional GET paths to the native host on the same origin and forward the
+`x-cohesive-revision` header both ways. The host checks a supplied revision
+under its publication lease before evaluation and returns 412 on mismatch.
+The revision identifies rules. Row versions are separate. The server always reads
+its own current snapshot. Reconcile against the returned decision. Avoid
+automatic retries after a transport or decoding failure because a write may
+already have committed.
+
+Use `cohesive build --browser ENTRY FILE` to require browser compatibility
+before publishing. `cohesive types FILE` applies the same checks. Native
+builds retain signed 64-bit support. State integers require a safe refinement
+or unconditional literal bounds in the invariant. Command integers require
+a safe refinement. Nested unbounded integers and arithmetic event outputs
+without range evidence are rejected. Events may copy checked inputs and
+state fields. Validation covers both applied and rejected decisions.
+
+The default Cargo feature `host` enables the native binaries and HTTP
+dependencies. The browser script selects a cdylib only for the Wasm build.
+`cargo test --locked` exercises the mailbox on the native test target.
+A Wasm trap retires that instance. Call `app.load` again to start fresh.
+An HTTP error without a revision reports its status. Treat a failed response
+after dispatch as an unknown outcome.
+Rebuild the bundle on each new artifact revision. Browser code checks the
+revision before preview, and domain rejections remain typed results. Numeric
+inputs and outputs must be safe JavaScript integers. The original artifact
+crosses the boundary as bytes so JavaScript never reconstructs the signed
+integer literals or the bytes covered by the hash.
+
+[wasm.rs](src/wasm.rs) exposes a synchronous, instance-owned byte buffer and
+three versioned calls for loading, validation and preview. The wrapper copies a request before each call and consumes
+the result immediately. It refreshes views after potential memory growth.
+Use a worker for large or frequent synchronous previews. No external Wasm
+binding library, Lean installation or server is required in the browser.
+
+Run `python3 rust/browser/test.py` after building both bundles. Set `CHROME`
+if Chrome is outside the usual locations. The test uses an isolated headless
+profile, compares the packaged interpreter with the Lean fixtures, exercises
+the preview page and proxies real commands to the native host.
+
+## What crosses the boundary
+
+* [Lower.lean](../lean/Cohesive/Portable/Lower.lean) lowers typed paths, expressions
+  and transition bodies. Only the entry's final compact JSON goes to stdout.
+  A source location identifies the application declaration. Entity and operation
+  names identify the contract. Ordered record schemas define field bindings.
+* The artifact envelope across versions uses UTF-8 Lean `Json.compress` with sorted object keys, ordered arrays and
+  no outer whitespace. SHA-256 covers the exact model bytes including the source
+  location, seeds, HTTP policy, version and verification result. The CLI wraps
+  those bytes as `{"sha256":"…","model":{…}}`. A change to any covered byte
+  creates a new revision. No target plan is persisted. Trust the build producer.
+  A digest detects corruption but anyone able to replace the artifact can
+  recompute it. There is no signature or proof certificate.
+* [Plan preparation](src/plan/mod.rs) prepares named reads and writes as typed slot indices.
+  The scalar fragment supports flags, text, enums and signed 64-bit
+  integers, literal text or enum outcomes, ordered guards, sets, emissions, branches,
+  equality, integer comparison, conjunction and Boolean choice. Lean checks
+  preservation over mathematical integers. IR v7 additionally checks each evaluated
+  addition and subtraction for overflow.
+  A command POST has one `/{id}` segment. A domain catalog also requires
+  an earlier `/{partition}` segment unless the collection supplies the scope.
+  Collection creates use a separate literal path and both collection POSTs
+  have empty bodies. IDs use ASCII
+  letters, digits, underscores and hyphens. For other applications the JSON body supplies the command, including all fields without
+  missing-value defaults. Extra fields are ignored. Outcomes map to HTTP status codes in Lean.
+* [The native host](src/host/mod.rs) implements the `atomicEntity` requirement in memory.
+  The first failed guard rejects without mutation. Every expression reads
+  the original row. Only a safe final candidate replaces it under a per-key
+  lock. Full decision responses include emissions. No delivery, durable receipt or
+  retry guarantee is implied. A durable requirement fails preparation.
+* [The CLI](src/bin/cohesive.rs) builds the SDK modules once, polls the entry file every
+  75 ms and launches Lean with the cached module path for each edit. Restart
+  after changing SDK or shared example modules. Loading and verification run off the request
+  executor. Requests pin the revision after buffering the body and before
+  routing. Publication waits for admitted requests, requires identical entity,
+  ordered state shape and seeds, and checks every retained row against the new
+  invariant. This scan pauses admission. Invalid changes leave the previous
+  revision intact. An explicit restart discards memory. There is no migration.
+
+## Evidence and limits
+
+The Lean kernel checks `safe_iff`, `admitted_limits` and the imported symbolic execution theorems.
+The independent bounded check explores up to four commands from the seeds with
+expected counts −1, 0 and 1. The release and dev paths both require valid seeds
+and a Z3 unsatisfiable result for the one-step violation formula. Unknown or
+failed checks stop publication. A satisfying model is replayed through Lean's
+`Transition.decide`. Rust still checks the candidate invariant before commit.
+
+Run `python3 Tests/Runtime.py` from `lean/` with the release binaries on PATH.
+The suite compares Lean decisions to HTTP, tests malformed artifacts, checks
+concurrent activation and exercises reload failures in a disposable directory.
+[Rust wire decoding](src/plan/mod.rs) is handwritten. Conformance examples provide
+evidence for this subset, with no formal equivalence claim.
+
+Local observations on macOS arm64, release binaries, 1,072-byte sample,
+Lean 4.36.0 and Z3 4.13.4. These measurements describe one development machine. The CLI logs phase timings for each revision.
+
+| Measurement | Observed |
+| --- | ---: |
+| Freshly unpacked SDK to listening, toolchain already installed | 4.62 s |
+| Dev process to observed ready with SDK modules cached | 0.81 s |
+| Guard save to changed HTTP response in two runs | 0.68 s, 0.95 s |
+| Standalone process to listening | 50 ms |
+| Standalone artifact file read | 49 µs |
+| Digest verification and JSON decode | 116 µs |
+| Plan preparation | 6 µs |
+| Standalone loopback HTTP p50 / p95 | 65 / 93 µs |
+
+The HTTP sample used a single persistent Python client, 100 warmup requests
+and 1,000 sequential already-active requests. It includes client and loopback
+overhead. Dev compilation, solver execution and stdout transfer are timed
+together. The standalone file read measures transfer separately for that path.
+The observed edit time is dominated by Lean and verification. Measure persistent
+elaboration before investing in a binary format or incremental plan replacement.
+
+[Cosmos persistence](https://github.com/cohesivesystems/cohesive/issues/706)
+and [relation and process execution](https://github.com/cohesivesystems/cohesive/issues/707)
+remain follow-on work.

@@ -74,3 +74,73 @@ and the distinction between replaying uncertain delivery and requesting new busi
 
 [Explicit episodes](episodes.md) extends the sketch with two acceptance cycles, episode-scoped
 prerequisites and target guards that reject late confirmation from an older cycle.
+
+## Reaction analysis and deterministic schedules
+
+`TenderEpisodeScenarios.ConfirmationFirst()` authors the canonical delivery/recovery schedule for two
+acceptance cycles. Its initial environment has already acknowledged acceptance 1 and revised the load
+to episode 2, ready for acceptance. Confirmation 2 arrives first and waits. Replaying acceptance 1
+cannot release it. Acceptance 2 releases its own confirmation; delayed confirmation 1 fails the target
+episode guard. The target adapter loses the first acknowledgement for episode 2 after committing, and
+recovery reuses the same operation identity. Repeated recovery of the completed instance adds no attempt.
+
+`MachineReactionSimulationTests` runs that schedule twice from independently built, fixed-clock native
+in-memory environments and compares the serialized portable traces. It also runs all 24 permutations
+of the four receipts against a load initially ready for episode 2: old acceptance is rejected, its
+confirmation cannot dispatch, and episode 2 converges. A separate schedule abandons acceptance 1 and
+shows that its dependent stays blocked while episode 2 proceeds.
+
+The example's source remains the fluent machines, reactions and scenario builder. The scenario document
+and trace are derived artifacts. Hosts execute the existing canonical Process and Transition definitions;
+the simulation layer only selects the next explicit action and time. Static registration diagnostics
+are covered in `MachineReactionAnalysisTests`. See the [simulation profile and boundaries](../../../src/Cohesive.Simulation.Transitions/README.md).
+
+
+### Declarative fault replay
+
+`TenderEpisodeScenarios.ConfirmationFirst()` now declares a failure before confirmation target execution
+and a lost acknowledgement after it returns. Both are serialized action inputs; duplicate delivery and
+delay remain schedule declarations. `TenderEpisodeRuntime` is the shared native example realization.
+`TenderEpisodeScenarios.Environment()` and `Reconstruct(...)` define its versioned portable initial-state
+recipe. Capture a run with `ReactionScenarioReplay.Capture(...)`, persist the returned JSON, and replay it
+with `ReactionScenarioReplay.ReplayAsync(artifact, TenderEpisodeScenarios.Reconstruct)`.
+
+The regression tests verify fresh-run trace equality, stable operation identity through both failures,
+unchanged load concurrency after receipt replay, stale-episode rejection, cross-episode waiting,
+invalid fault placement, unexercised faults, and reconstruction mismatch. See the
+[replay contract and operating limits](../../../src/Cohesive.Simulation.Transitions/README.md#declare-target-faults-and-replay).
+
+
+The runtime prepares source receipts through `EntityTransitionClient`, the repository-bound typed facade over
+`DirectTransitionExecutor`. Configuration and preparation happen once; invocation accepts the authored
+transition handle, entity ID and ordinary command. The canonical document supplies the input contract.
+The execution still shares the Process adapter's read/decide/project/atomic-commit mechanism and creates
+no Process provenance. The replay recipe stays `v2`: typed and portable calls produce identical receipt identities.
+
+```csharp
+var tenders = new EntityTransitionClient(repository, authority,
+    authorize: AuthorizeTenderAcceptance, partitionKey: organization);
+tenders.Prepare(model.Accept); // Optional eager setup validation; no repository IO.
+
+var execution = await tenders.ExecuteAsync(
+    model.Accept,
+    tenderId,
+    new EpisodeCommand(1),
+    operationId: new ActivationId(requestId),
+    context: context);
+var receipt = execution.Receipt; // Atomic state/decision evidence, or null on execution failure.
+```
+
+Preparation is scoped to this configured binding and shared safely for concurrent uses of the same document.
+Commands are projected afresh, and authorization is never cached. The existing canonical result retains
+its exact typed outcome contract, decision, diagnostics and receipt; this facade introduces no result DTO.
+
+The host's `AuthorizeTenderAcceptance` must authorize scope, resource access and receipt disclosure on
+every call, including replay. The isolated example explicitly permits its own fixture operations; that policy
+is not application authorization. Direct emissions are retained in the receipt with Transition provenance;
+the caller owns delivery. Existing-subject rejected decisions are replayable. Direct creation is rejected
+at binding time until a separate durable operation ledger can retain rejection without an entity.
+See the [typed execution and direct execution contract](../../../src/Cohesive.Storage/README.md#direct-receipt-backed-transition-execution).
+
+The runtime's repositories and targets are constructor-initialized read-only properties; only the
+Process store is replaceable to exercise durable restart.

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Sql;
 namespace AspireFirst.Orders;
@@ -11,16 +12,11 @@ public sealed class FulfillmentPostgresMappings
     public FulfillmentPostgresMappings(FulfillmentDomain domain)
     {
         this.domain = domain;
-        Orders = PostgresEntityRepositoryMapping.For(domain.Orders)
-            .Table("public", "cohesive_orders").Identity(x => x.Id, "order_id")
-            .Partition(x => x.Partition, "partition_key").Column(x => x.Status, "status").Build();
-        Reservations = PostgresEntityRepositoryMapping.For(domain.Reservations)
-            .Table("public", "cohesive_reservations").Identity(x => x.Id, "reservation_id")
-            .Partition(x => x.Partition, "partition_key").Column(x => x.OrderId, "order_id")
-            .Column(x => x.Sku, "sku").Column(x => x.Quantity, "quantity").Column(x => x.Released, "released").Build();
-        Inventory = PostgresEntityRepositoryMapping.For(domain.Inventory)
-            .Table("public", "cohesive_inventory").Identity(x => x.Sku, "sku")
-            .Partition(x => x.Partition, "partition_key").Column(x => x.Available, "available").Build();
+        var tables = new PostgresEntityMappingConvention(JsonNamingPolicy.SnakeCaseLower, partitionColumn: "partition_key");
+        Orders = tables.For(domain.Orders, "public", "cohesive_orders").Identity(x => x.Id, "order_id").Build();
+        Reservations = tables.For(domain.Reservations, "public", "cohesive_reservations")
+            .Identity(x => x.Id, "reservation_id").Build();
+        Inventory = tables.For(domain.Inventory, "public", "cohesive_inventory").Identity(x => x.Sku, "sku").Build();
     }
     /// <summary>Shared constraints for orders/reservations in either database placement.</summary>
     /// <param name="schema">Native schema declaration for the mapped entities.</param>

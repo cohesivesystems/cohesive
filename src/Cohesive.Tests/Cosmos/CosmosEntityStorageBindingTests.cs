@@ -8,7 +8,7 @@ namespace Cohesive.Tests.Cosmos;
 
 public sealed class CosmosEntityStorageBindingTests
 {
-    const string EmulatorKey = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==";
+    internal const string EmulatorKey = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==";
     public sealed record Stock([property: JsonPropertyName("sku")] string Sku,
         [property: JsonPropertyName("partition")] string Partition);
 
