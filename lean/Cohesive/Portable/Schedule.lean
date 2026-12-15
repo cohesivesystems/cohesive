@@ -104,13 +104,57 @@ private def cut (w : IR.Process.Definition) (label : String) : Except String IR.
 private def plain (spec : IR.Process.Effect) : Except String Unit := do
   unless (← spec.edges).all (·.output.isNone) do throw "unsupported edge binding"
 
-private def table (confirmed refused timedOut : String) (child : Child) : Json :=
+/-- Transition table for the standalone request adapter. Hosts treat
+phase labels as opaque and validate all edges before interpretation. -/
+structure Table where
+  /-- First phase. -/
+  initial : Phase
+  /-- Nonterminal phases in topological order. -/
+  states : List (Phase × List (Observation × Phase))
+  /-- Terminal phases paired with their external outcome tokens. -/
+  exits : List (Phase × String)
+  deriving Lean.ToJson
+
+/-- Adapter-specific schedule derived from a linked process. -/
+structure Spec where
+  /-- Exact process identity. -/
+  workflow : IR.Ref
+  /-- Source location for errors. -/
+  source : String
+  /-- Ordered request fields. -/
+  input : Wire.Layout
+  /-- External request contract. -/
+  request : IR.Ref
+  /-- Compensation scope of the request. -/
+  scope : String
+  /-- Accepted case ID. -/
+  accept : String
+  /-- Refused case ID. -/
+  refuse : String
+  /-- Commitment evidence contract. -/
+  receipt : IR.Ref
+  /-- Event publication contract. -/
+  event : IR.Ref
+  /-- Awaited interaction contract. -/
+  signal : IR.Ref
+  /-- Input field containing the absolute deadline. -/
+  deadline : String
+  /-- Whether delivery wins at the exact deadline. -/
+  deliveryFirst : Bool
+  /-- Minimum delivery identity retention in milliseconds. -/
+  retentionMs : Nat
+  /-- Finalizer invoked after cancellation. -/
+  cleanup : Child
+  /-- Reachable activation graph. -/
+  machine : Table
+  deriving Lean.ToJson
+
+private def table (confirmed refused timedOut : String) (child : Child) : Table :=
   let phases : List Phase := [.request, .parallel, .waiting, .publishing, .draining, .cleanup]
-  Json.mkObj [
-    ("initial", toJson Phase.request),
-    ("states", toJson (phases.map (fun p => (p, edges p)))),
-    ("exits", toJson [(Phase.confirmed, confirmed), (.refused, refused), (.timedOut, timedOut),
-                      (.cancelled, child.returned), (.unresolved, child.failed)])]
+  { initial := .request
+    states := phases.map fun p => (p, edges p)
+    exits := [(.confirmed, confirmed), (.refused, refused), (.timedOut, timedOut),
+              (.cancelled, child.returned), (.unresolved, child.failed)] }
 
 /-- Derive a finite activation table from one request followed by independent
 publication and a timed interaction. Reject any policy or data dependency
@@ -168,13 +212,12 @@ private def project (doc : Document) : Except String Json := do
   let timedOut ← failure w timer.next.target
   let deliveryFirst := incoming.priority < timer.priority ||
     (incoming.priority == timer.priority && incoming.id < timer.id)
-  return Json.mkObj [
-    ("workflow", toJson doc.target), ("source", toJson doc.source),
-    ("input", ← lowerWorkflowInput input.shape), ("request", toJson request), ("scope", toJson site.scope),
-    ("accept", toJson yes.caseId), ("refuse", toJson no.caseId), ("receipt", toJson receipt.schema),
-    ("event", toJson event), ("signal", toJson signal), ("deadline", toJson field),
-    ("deliveryFirst", toJson deliveryFirst), ("retentionMs", toJson retention.retentionMs),
-    ("cleanup", toJson child), ("machine", table resultValue.wire refused timedOut child)]
+  let spec : Spec := {
+    workflow := doc.target, source := doc.source, input := ← lowerWorkflowInput input.shape
+    request, scope := site.scope, accept := yes.caseId, refuse := no.caseId, receipt := receipt.schema
+    event, signal, deadline := field, deliveryFirst, retentionMs := retention.retentionMs
+    cleanup := child, machine := table resultValue.wire refused timedOut child }
+  return toJson spec
 
 /-- Link once and project the admitted process IR into a schedule. -/
 def compile (w : Workflow input result) : Except String Json :=

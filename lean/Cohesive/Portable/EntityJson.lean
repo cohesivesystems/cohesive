@@ -15,10 +15,9 @@ private def references (s : IR.SchemaDefinition) :=
   s.fields.map fun f => (f.name, f.spec.id)
 
 /-- Emit one definition per refinement ID and ordered field uses per schema. -/
-def refinements (s c : IR.SchemaDefinition) : Except String Json := do
+def refinements (s c : IR.SchemaDefinition) : Except String Refinements := do
   let specs ← s.register {} >>= c.register
-  let catalog : Refinements := ⟨specs.toList.map Prod.snd, references s, references c⟩
-  return toJson catalog
+  return ⟨specs.toList.map Prod.snd, references s, references c⟩
 
 /-- Project the exact selectors and row layout of a declared entity.
 Root constraints are carried separately with each command. -/

@@ -15,9 +15,9 @@ open Lean (Json toJson)
 open Wire
 private abbrev Catalog := Std.TreeMap String EnumSchema
 /-- Ordered layout for both process documents and standalone schedules. -/
-def lowerWorkflowInput (input : Shape) : Except String Json := do
+def lowerWorkflowInput (input : Shape) : Except String Layout := do
   checkWorkflowInput input
-  return toJson ((← (fields false input).run {}).1)
+  return (← (fields false input).run {}).1
 
 /-- Decode wire input to a total command before applying InputContract.validate. -/
 def decodeCommand (contract : InputContract c) (raw : Json) : Except String (Record c.shape) := do
@@ -49,10 +49,9 @@ private def wireVersion (d : IR.Transition.Definition) (requiresArithmetic : Boo
 
 /-- Use the command binding format for workflow inputs. Omit the extension
 for plain shapes so existing workflow artifacts retain their wire layout. -/
-def lowerWorkflowRefinements (input : IR.SchemaDefinition) : Except String (List (String × Json)) := do
-  if input.fields.isEmpty then return []
-  let refs ← Wire.refinements ⟨.nil, []⟩ input
-  return [("refinements", refs)]
+def lowerWorkflowRefinements (input : IR.SchemaDefinition) : Except String (Option Refinements) := do
+  if input.fields.isEmpty then return none
+  return some (← Wire.refinements ⟨.nil, []⟩ input)
 
 /-- Project a checked point read into the current transport. -/
 def IR.PointRead.lower {root : Cohesive.Entity s} (q : IR.PointRead root) : Except String Json := do
@@ -68,7 +67,7 @@ private def commandFields (source operation : String) (definition : IR.Transitio
     (← Wire.transition definition version)
   if definition.observation.fields.isEmpty && definition.input.fields.isEmpty then return fields
   let constraints ← ofExcept (Wire.refinements definition.observation definition.input)
-  return ("refinements", constraints) :: fields
+  return ("refinements", toJson constraints) :: fields
 
 /-- The semantic ID of each case and its external token are both required. -/
 def Wire.enumSchema (e : EnumSchema) : Json :=

@@ -371,6 +371,12 @@ result enum. Only the [JSON projection](Cohesive/Portable/WorkflowJson.lean)
 turns it into the token `"Unavailable"`. Use `#eval store.processModels`
 to inspect that wire representation.
 
+The [workflow layout](Cohesive/Portable/WorkflowWire.lean) and process
+policies also drive [Rust codec generation](design/Encoding.md#workflow-and-process-projection).
+The native host checks which instructions each adapter can execute. For
+example, Shipping's scheduled effects round-trip through the codec, but a
+local child can suspend only at a checkpoint, timer or supported signal wait.
+
 As in the [C# process IR](../src/Cohesive.Processes/IR/ProcessDefinition.cs),
 linking compares semantic payloads independently of declaration locations.
 Lean keeps lexical control flow as a tree and names resumption blocks. A child

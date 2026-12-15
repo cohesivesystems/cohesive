@@ -29,7 +29,7 @@ struct Spec {
     #[serde(default)]
     queries: Vec<Box<serde_json::value::RawValue>>,
     #[cfg(feature = "host")]
-    workflows: Vec<(Target, process::Process)>,
+    workflows: Vec<(Target, Box<serde_json::value::RawValue>)>,
     #[cfg(not(feature = "host"))]
     workflows: Vec<serde::de::IgnoredAny>,
     endpoints: Vec<Endpoint>,
@@ -329,7 +329,12 @@ impl Application {
             // Private children have no child dependencies and must link first.
             let mut workflows = spec.workflows;
             workflows.sort_by_key(|(target, _)| scope(target) == Scope::Coordinator);
-            for (target, body) in workflows {
+            for (target, raw) in workflows {
+                // Decode the complete tree once the target is known, so even
+                // malformed nested blocks carry the workflow identity.
+                let body: process::Process = serde_json::from_str(raw.get()).map_err(|e| {
+                    format!("{}: unsupported or invalid process node: {e}", target.id)
+                })?;
                 let prepared = body
                     .prepare(&linker, scope(&target))
                     .map_err(|e| format!("{}: {e}", target.id))?;

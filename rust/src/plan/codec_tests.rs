@@ -1,8 +1,11 @@
-//! Cross-language vectors from lean/Tests/{Schema,Transition}Codecs.lean.
+//! Cross-language vectors from the Lean schema, transition and process fixtures.
 //! CI checks the fixture against Lean. Cargo tests need only the checked-in bytes.
 use super::{codec::*, model::enum_catalog};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+
+#[cfg(feature = "host")]
+mod process;
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!("codec_vectors.json")).unwrap()

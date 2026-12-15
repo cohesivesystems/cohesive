@@ -227,3 +227,578 @@ pub(crate) struct Validation {
     pub(in crate::plan) defaults: Vec<Substitution>,
     pub(in crate::plan) rules: Vec<Rule<String>>,
 }
+
+#[cfg(feature = "host")]
+pub(in crate::plan) mod process {
+    use super::{Expr, Refinements, Shape, Target};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Binding {
+        pub(in crate::plan) name: String,
+        pub(in crate::plan) schema: Target,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ValuePath {
+        pub(in crate::plan) binding: String,
+        pub(in crate::plan) fields: Vec<String>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Continuation {
+        pub(in crate::plan) target: String,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub(in crate::plan) output: Option<Binding>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct WorkLimits {
+        #[serde(rename = "maximumItems")]
+        pub(in crate::plan) maximum_items: u64,
+        #[serde(rename = "maximumStartsPerActivation")]
+        pub(in crate::plan) maximum_starts_per_activation: u64,
+        #[serde(rename = "maximumParallelism")]
+        pub(in crate::plan) maximum_parallelism: u64,
+        #[serde(rename = "minimumParallelism")]
+        pub(in crate::plan) minimum_parallelism: u64,
+        #[serde(rename = "capacityDomains")]
+        pub(in crate::plan) capacity_domains: Vec<(String, u64)>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum JoinMode {
+        #[serde(rename = "all")]
+        All,
+        #[serde(rename = "any")]
+        Any,
+        #[serde(rename = "requiredCount")]
+        RequiredCount { count: u64 },
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum JoinFailure {
+        #[serde(rename = "excludeFailed")]
+        ExcludeFailed,
+        #[serde(rename = "failFast")]
+        FailFast,
+        #[serde(rename = "waitForRequired")]
+        WaitForRequired,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Remaining {
+        #[serde(rename = "awaitRemaining")]
+        Await,
+        #[serde(rename = "cancelRemaining")]
+        Cancel,
+        #[serde(rename = "continueRemaining")]
+        Continue,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Arbitration {
+        #[serde(rename = "branchIdentity")]
+        BranchIdentity,
+        #[serde(rename = "completionThenBranchIdentity")]
+        CompletionThenId,
+        #[serde(rename = "observableBranchIdentity")]
+        ObservableBranchIdentity,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Winners {
+        pub(in crate::plan) output: Binding,
+        pub(in crate::plan) branches: Vec<(String, ValuePath)>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct JoinPolicy {
+        pub(in crate::plan) mode: JoinMode,
+        pub(in crate::plan) failure: JoinFailure,
+        pub(in crate::plan) cancellation: Remaining,
+        pub(in crate::plan) order: Arbitration,
+        pub(in crate::plan) winners: Option<Winners>,
+        #[serde(rename = "onCancellation")]
+        pub(in crate::plan) on_cancellation: Option<Continuation>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ReadPolicy {
+        #[serde(rename = "timeoutMs")]
+        pub(in crate::plan) timeout_ms: Option<u64>,
+        #[serde(rename = "maxAttempts")]
+        pub(in crate::plan) max_attempts: u64,
+        #[serde(rename = "retryDelayMs")]
+        pub(in crate::plan) retry_delay_ms: u64,
+        #[serde(rename = "retryableFailureCodes")]
+        pub(in crate::plan) retryable_failure_codes: Vec<String>,
+        #[serde(rename = "durableProgress")]
+        pub(in crate::plan) durable_progress: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Trigger {
+        #[serde(rename = "cancellation")]
+        Cancellation,
+        #[serde(rename = "explicit")]
+        Explicit,
+        #[serde(rename = "failure")]
+        Failure,
+        #[serde(rename = "refusal")]
+        Refusal,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Compensation {
+        pub(in crate::plan) scope: String,
+        #[serde(rename = "nestedScope")]
+        pub(in crate::plan) nested_scope: Option<String>,
+        pub(in crate::plan) corrects: Option<(String, Trigger)>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Outcome {
+        #[serde(rename = "caseId")]
+        pub(in crate::plan) case_id: String,
+        pub(in crate::plan) next: Continuation,
+        #[serde(rename = "onCancellation")]
+        pub(in crate::plan) on_cancellation: Option<Continuation>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Disposition {
+        #[serde(rename = "observe")]
+        Observe,
+        #[serde(rename = "reject")]
+        Reject,
+        #[serde(rename = "reusePriorDisposition")]
+        ReusePrior,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum MissingTarget {
+        #[serde(rename = "deadLetter")]
+        DeadLetter,
+        #[serde(rename = "observe")]
+        Observe,
+        #[serde(rename = "reject")]
+        Reject,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum AwaitSource {
+        #[serde(rename = "interaction")]
+        Interaction {
+            contract: Target,
+            input: Binding,
+            #[serde(deserialize_with = "Option::deserialize")]
+            obligation: Option<String>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            guard: Option<ValuePath>,
+        },
+        #[serde(rename = "timer")]
+        Timer {
+            #[serde(rename = "dueAt")]
+            due_at: ValuePath,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Clause {
+        pub(in crate::plan) id: String,
+        pub(in crate::plan) priority: i128,
+        pub(in crate::plan) source: AwaitSource,
+        pub(in crate::plan) next: Continuation,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct AwaitPolicy {
+        #[serde(rename = "retentionMs")]
+        pub(in crate::plan) retention_ms: u64,
+        pub(in crate::plan) late: Disposition,
+        pub(in crate::plan) stale: Disposition,
+        pub(in crate::plan) duplicate: Disposition,
+        pub(in crate::plan) missing: MissingTarget,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Purpose {
+        #[serde(rename = "compensation")]
+        Compensation,
+        #[serde(rename = "reconciliation")]
+        Reconciliation,
+        #[serde(rename = "work")]
+        Work,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Ownership {
+        #[serde(rename = "detach")]
+        Detach,
+        #[serde(rename = "propagate")]
+        Propagate,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Child {
+        pub(in crate::plan) process: Target,
+        pub(in crate::plan) contract: Target,
+        pub(in crate::plan) returned: String,
+        pub(in crate::plan) failed: String,
+        pub(in crate::plan) cancellation: Ownership,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum PartitionFailure {
+        #[serde(rename = "awaitAll")]
+        AwaitAll,
+        #[serde(rename = "failFast")]
+        FailFast,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Partitions {
+        pub(in crate::plan) items: ValuePath,
+        pub(in crate::plan) partition: Binding,
+        pub(in crate::plan) progress: ValuePath,
+        pub(in crate::plan) child: Child,
+        pub(in crate::plan) payload: ValuePath,
+        pub(in crate::plan) limits: WorkLimits,
+        pub(in crate::plan) failure: PartitionFailure,
+        pub(in crate::plan) capacity: Option<ValuePath>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct LoopState {
+        pub(in crate::plan) initial: ValuePath,
+        pub(in crate::plan) next: ValuePath,
+        pub(in crate::plan) output: Binding,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Recurrence {
+        #[serde(rename = "continueWhen")]
+        pub(in crate::plan) continue_when: ValuePath,
+        pub(in crate::plan) progress: ValuePath,
+        #[serde(rename = "progressContract")]
+        pub(in crate::plan) progress_contract: Target,
+        #[serde(rename = "maxOccurrences")]
+        pub(in crate::plan) max_occurrences: u64,
+        #[serde(rename = "maxUnchanged")]
+        pub(in crate::plan) max_unchanged: u64,
+        pub(in crate::plan) state: Option<LoopState>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ScheduledBranch {
+        pub(in crate::plan) id: String,
+        pub(in crate::plan) entry: Continuation,
+        pub(in crate::plan) capacity: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Effect {
+        #[serde(rename = "awaitMatch")]
+        AwaitMatch {
+            clauses: Vec<Clause>,
+            policy: AwaitPolicy,
+        },
+        #[serde(rename = "cancellationFinalizer")]
+        CancellationFinalizer { child: Child },
+        #[serde(rename = "durableCut")]
+        DurableCut { resume: Continuation },
+        #[serde(rename = "emitEvent")]
+        EmitEvent {
+            contract: Target,
+            payload: ValuePath,
+            next: Continuation,
+        },
+        #[serde(rename = "evaluateRelation")]
+        EvaluateRelation {
+            relation: Target,
+            payload: ValuePath,
+            next: Continuation,
+            policy: Option<ReadPolicy>,
+        },
+        #[serde(rename = "forEachPartition")]
+        ForEachPartition {
+            work: Partitions,
+            completed: Continuation,
+            failed: Continuation,
+        },
+        #[serde(rename = "fork")]
+        Fork {
+            branches: Vec<ScheduledBranch>,
+            limits: WorkLimits,
+            join: String,
+        },
+        #[serde(rename = "invokeProcess")]
+        InvokeProcess {
+            child: Child,
+            payload: ValuePath,
+            purpose: Purpose,
+            outcomes: Vec<Outcome>,
+        },
+        #[serde(rename = "invokeTransition")]
+        InvokeTransition {
+            transition: Target,
+            subject: ValuePath,
+            payload: ValuePath,
+            next: Continuation,
+            receipt: Option<Binding>,
+        },
+        #[serde(rename = "join")]
+        Join {
+            policy: JoinPolicy,
+            next: Continuation,
+        },
+        #[serde(rename = "repeatAcrossActivation")]
+        RepeatAcrossActivation {
+            policy: Recurrence,
+            again: Continuation,
+            completed: Continuation,
+            exhausted: Continuation,
+            stalled: Continuation,
+        },
+        #[serde(rename = "reply")]
+        Reply {
+            contract: Target,
+            obligation: String,
+            payload: ValuePath,
+            next: Continuation,
+        },
+        #[serde(rename = "request")]
+        Request {
+            contract: Target,
+            payload: ValuePath,
+            settled: Option<Binding>,
+            compensation: Option<Compensation>,
+            outcomes: Vec<Outcome>,
+        },
+        #[serde(rename = "sendSignal")]
+        SendSignal {
+            contract: Target,
+            target: ValuePath,
+            payload: ValuePath,
+            next: Continuation,
+        },
+        #[serde(rename = "timer")]
+        Timer {
+            #[serde(rename = "dueAt")]
+            due_at: ValuePath,
+            next: Continuation,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Recovery {
+        #[serde(rename = "continueAttempt")]
+        ContinueAttempt,
+        #[serde(rename = "ephemeral")]
+        Ephemeral,
+        #[serde(rename = "restartAttempt")]
+        RestartAttempt,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Iteration<F> {
+        #[serde(rename = "parallel")]
+        Parallel { limit: std::num::NonZeroU32 },
+        #[serde(rename = "partitioned")]
+        Partitioned { limit: std::num::NonZeroU32, key: F },
+        #[serde(rename = "sequential")]
+        Sequential,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Arg {
+        #[serde(rename = "input")]
+        Input(String),
+        #[serde(rename = "lit")]
+        Lit(serde_json::Value),
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Task {
+        #[serde(rename = "evaluateRelation")]
+        EvaluateRelation(Target, String, Option<ReadPolicy>),
+        #[serde(rename = "invokeTransition")]
+        InvokeTransition(Target, String, std::collections::BTreeMap<String, Arg>),
+        #[serde(rename = "someRows")]
+        SomeRows(Target, std::collections::BTreeMap<String, Arg>),
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Branch {
+        pub(in crate::plan) id: String,
+        pub(in crate::plan) capacity: Option<String>,
+        pub(in crate::plan) tasks: Vec<Task>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Join<F> {
+        pub(in crate::plan) policy: JoinPolicy,
+        pub(in crate::plan) yes: F,
+        pub(in crate::plan) no: F,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Flow {
+        #[serde(rename = "advance")]
+        Advance,
+        #[serde(rename = "choice")]
+        Choice(Expr<String>, Box<Self>, Box<Self>),
+        #[serde(rename = "fail")]
+        Fail(String),
+        #[serde(rename = "fetch")]
+        Fetch(
+            String,
+            Target,
+            std::collections::BTreeMap<String, Arg>,
+            Box<Self>,
+        ),
+        #[serde(rename = "forEach")]
+        ForEach(String, Iteration<String>, Box<Self>, Box<Self>),
+        #[serde(rename = "fork")]
+        Fork {
+            branches: Vec<Branch>,
+            limits: WorkLimits,
+            join: Box<Join<Self>>,
+        },
+        #[serde(rename = "invokeProcess")]
+        InvokeProcess(
+            Target,
+            std::collections::BTreeMap<String, Arg>,
+            String,
+            String,
+        ),
+        #[serde(rename = "match")]
+        Match(String, String, Box<Self>, Box<Self>),
+        #[serde(rename = "nonempty")]
+        Nonempty(String, String, Box<Self>),
+        #[serde(rename = "one")]
+        One(String, String, String, Box<Self>),
+        #[serde(rename = "perform")]
+        Perform(Task, Box<Self>, Box<Self>),
+        #[serde(rename = "return")]
+        Return(String),
+        #[serde(rename = "durableCut")]
+        DurableCut { resume: Continuation },
+        #[serde(rename = "timer")]
+        Timer {
+            #[serde(rename = "dueAt")]
+            due_at: ValuePath,
+            next: Continuation,
+        },
+        #[serde(rename = "awaitMatch")]
+        AwaitMatch {
+            clauses: Vec<Clause>,
+            policy: AwaitPolicy,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Process<F> {
+        pub(in crate::plan) source: String,
+        pub(in crate::plan) input: Shape,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) refinements: Option<Refinements>,
+        pub(in crate::plan) outcomes: Vec<String>,
+        pub(in crate::plan) entry: F,
+        pub(in crate::plan) continuations: Vec<(String, F)>,
+        pub(in crate::plan) recovery: Recovery,
+        pub(in crate::plan) finalizer: Option<Effect>,
+    }
+
+    #[derive(Clone, Copy, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Observation {
+        #[serde(rename = "accept")]
+        Accept,
+        #[serde(rename = "cancel")]
+        Cancel,
+        #[serde(rename = "cleaned")]
+        Cleaned,
+        #[serde(rename = "delivered")]
+        Delivered,
+        #[serde(rename = "expired")]
+        Expired,
+        #[serde(rename = "published")]
+        Published,
+        #[serde(rename = "reconcile")]
+        Reconcile,
+        #[serde(rename = "refuse")]
+        Refuse,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Table {
+        pub(in crate::plan) initial: String,
+        pub(in crate::plan) states: Vec<(String, Vec<(Observation, String)>)>,
+        pub(in crate::plan) exits: Vec<(String, String)>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Spec {
+        pub(in crate::plan) workflow: Target,
+        pub(in crate::plan) source: String,
+        pub(in crate::plan) input: Shape,
+        pub(in crate::plan) request: Target,
+        pub(in crate::plan) scope: String,
+        pub(in crate::plan) accept: String,
+        pub(in crate::plan) refuse: String,
+        pub(in crate::plan) receipt: Target,
+        pub(in crate::plan) event: Target,
+        pub(in crate::plan) signal: Target,
+        pub(in crate::plan) deadline: String,
+        #[serde(rename = "deliveryFirst")]
+        pub(in crate::plan) delivery_first: bool,
+        #[serde(rename = "retentionMs")]
+        pub(in crate::plan) retention_ms: u64,
+        pub(in crate::plan) cleanup: Child,
+        pub(in crate::plan) machine: Table,
+    }
+}

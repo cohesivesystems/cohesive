@@ -1,6 +1,7 @@
 import Lean
 import Cohesive.Portable.Definitions
-import Cohesive.Portable.TransitionWire
+import Cohesive.Portable.WorkflowWire
+import Cohesive.Portable.Schedule
 
 /-!
 # Generate the Rust application codecs
@@ -22,6 +23,20 @@ private def names : List Name :=
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
    ``Wire.Validation]
 
+-- The native process reader shares the policy catalog with standalone
+-- schedules. The browser profile still excludes workflows entirely.
+private def processNames : List Name :=
+  [``Process.Binding, ``Process.ValuePath, ``Process.Continuation, ``Process.WorkLimits,
+   ``Process.JoinMode, ``Process.JoinFailure, ``Process.Remaining, ``Process.Arbitration,
+   ``Process.Winners, ``Process.JoinPolicy, ``Process.ReadPolicy, ``Process.Trigger,
+   ``Process.Compensation, ``Process.Outcome, ``Process.Disposition, ``Process.MissingTarget,
+   ``Process.AwaitSource, ``Process.Clause, ``Process.AwaitPolicy, ``Process.Purpose,
+   ``Process.Ownership, ``Process.Child, ``Process.PartitionFailure, ``Process.Partitions,
+   ``Process.LoopState, ``Process.Recurrence, ``Process.ScheduledBranch, ``Process.Effect,
+   ``Process.Recovery, ``Workflow.Iteration, ``Wire.Program.Arg, ``Wire.Program.Task,
+   ``Wire.Program.Branch, ``Wire.Program.Join, ``Wire.Program.Flow, ``Wire.Program.Process,
+   ``Schedule.Observation, ``Schedule.Table, ``Schedule.Spec]
+
 private def rustName (n : Name) : String :=
   if n == ``Ref then "Target"
   else if n == ``Wire.Layout then "Shape"
@@ -31,7 +46,11 @@ private def rustName (n : Name) : String :=
 -- names to slots in Rust and admits a path type for query expressions.
 private partial def rustType (e : Expr) (param : Option Expr := none) : MetaM String := do
   if some e == param then return "F"
-  if e.isConstOf ``String then return "String"
+  if e.isConstOf ``String || e.isConstOf ``Schedule.Phase then return "String"
+  if e.isConstOf ``Process.Ref then return "Target"
+  if e.isConstOf ``Bool then return "bool"
+  if e.isConstOf ``Wire.Program.Arguments then return "std::collections::BTreeMap<String, Arg>"
+  if e.isAppOfArity ``Option 1 then return "Option<" ++ (← rustType e.appArg! param) ++ ">"
   if e.isConstOf ``Nat then return "u64"
   if e.isConstOf ``Int then return "i64"
   -- Value only deserializes the three scalar cases. Row-only variants are skipped.
@@ -40,7 +59,7 @@ private partial def rustType (e : Expr) (param : Option Expr := none) : MetaM St
   if e.isAppOfArity ``Prod 2 then
     return "(" ++ (← rustType e.appFn!.appArg! param) ++ ", " ++ (← rustType e.appArg! param) ++ ")"
   if let .const n _ := e.getAppFn then
-    if names.contains n then
+    if names.contains n || processNames.contains n then
       match e.getAppArgs with
       | #[] => return rustName n
       | #[arg] => return rustName n ++ "<" ++ (← rustType arg param) ++ ">"
@@ -49,12 +68,31 @@ private partial def rustType (e : Expr) (param : Option Expr := none) : MetaM St
 
 private def derives (n : Name) : String :=
   let extra :=
-    if n == ``DefinitionKind then "Clone, Copy, PartialOrd, Ord, "
+    if n == ``DefinitionKind || n == ``Schedule.Observation then "Clone, Copy, PartialOrd, Ord, "
     else if [``Ref, ``DefinitionRef, ``DefinitionPin].contains n then "Clone, PartialOrd, Ord, "
     else if n == ``Wire.Refinements || n == ``Wire.Validation then "Default, "
     else if n == ``Wire.Kind || n == ``Wire.Layout then "Clone, "
     else ""
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
+
+private def snake (key : String) : String :=
+  String.ofList <| key.toList.flatMap fun c => if c.isUpper then ['_', c.toLower] else [c]
+
+-- Lean encodes fields ending in ? by omission. All other Option fields
+-- normally use explicit null. Preserve the required keys on wait edges.
+private def member (owner : Name) (name : Name) (ty : String) (vis : String) : String := Id.run do
+  let key := (name.getString!.dropEndWhile (· == '?')).copy
+  let ident := snake key
+  let mut attrs := ""
+  if ident != key then attrs := "#[serde(rename = \"" ++ key ++ "\")]\n"
+  if owner == ``Process.Continuation && key == "output" ||
+      owner == ``Process.AwaitSource && (key == "guard" || key == "obligation") then
+    attrs := attrs ++ "#[serde(deserialize_with = \"Option::deserialize\")]\n"
+  if name.getString!.endsWith "?" then
+    attrs := attrs ++ "#[serde(default, skip_serializing_if = \"Option::is_none\", " ++
+      "deserialize_with = \"crate::plan::model::present\")]\n"
+  let label := if owner == ``Wire.Substitution then "" else ident ++ ": "
+  return attrs ++ vis ++ label ++ ty ++ ","
 
 private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Array String) := do
   let mut lines := #[]
@@ -64,31 +102,52 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
     -- field must reach rustType intact and be rejected.
     let some ty ← forallBoundedTelescope proj.type (some (info.numParams + 1)) (fun xs type => do
       if ← isProp type then return none
+      -- General effects have signed priorities. Keep the entire u64
+      -- priority interval previously accepted for durable child waits.
+      if info.name == ``Process.Clause && field == `priority && type.isConstOf ``Int then
+        return some "i128"
       return some (← rustType type (if info.numParams == 0 then none else some xs[0]!))) | continue
-    let key := field.getString!
-    let ident := if key == "targetRevision" then "target_revision" else key
-    if ident != key then lines := lines.push ("#[serde(rename = \"" ++ key ++ "\")]")
-    let label := if info.name == ``Wire.Substitution then "" else ident ++ ": "
-    lines := lines.push ("pub(in crate::plan) " ++ label ++ ty ++ ",")
+    lines := lines.push (member info.name field ty "pub(in crate::plan) ")
   return lines
+
+private def operand (parent ctor : Name) (ty result : Expr) (param : Option Expr) : MetaM String := do
+  if ty == result then return "Box<Self>"
+  if parent == ``Wire.Program.Flow then
+    if some ty == param then return "Box<Self>"
+    if ty.isAppOfArity ``Wire.Program.Join 1 && some ty.appArg! == param then
+      return "Box<Join<Self>>"
+  if parent == ``Wire.Program.Arg && ty.isConstOf ``Json then return "serde_json::Value"
+  if parent == ``Workflow.Iteration && ty.isConstOf ``Nat then return "std::num::NonZeroU32"
+  if [``Cohesive.Bounds.length, ``Wire.Test.length, ``Wire.Test.count].contains ctor &&
+      ty.isConstOf ``Nat then return "u32"
+  if ← isDefEq ty (mkConst ``Wire.Layout) then return "Box<Shape>"
+  return ← rustType ty param
+
+-- Retain exact persisted tags while avoiding repeated policy names in Rust.
+private def variantName (parent : Name) (tag : String) : String :=
+  let name := tag.capitalize
+  if parent == ``Process.Remaining then (name.dropSuffix "Remaining").copy
+  else if parent == ``Process.Disposition then (name.dropSuffix "Disposition").copy
+  else if parent == ``Process.Arbitration then name.replace "ThenBranchIdentity" "ThenId"
+  else name
 
 private def variant (parent ctor : Name) : MetaM String := do
   let c ← getConstInfoCtor ctor
-  let args ← forallTelescope c.type fun xs result => do
+  let payload ← forallTelescope c.type fun xs result => do
     let param := if c.numParams == 0 then none else some xs[0]!
-    let mut types := #[]
+    let mut args := #[]
     for arg in xs[c.numParams:] do
       let ty ← inferType arg
       if ← isProp ty then continue
-      -- Only a direct recursive edge needs a box. A vector already owns
-      -- its children indirectly. Lengths and counts have the same u32 limit.
-      let ty ← if ty == result then pure "Box<Self>"
-        else if [``Cohesive.Bounds.length, ``Wire.Test.length, ``Wire.Test.count].contains ctor &&
-            ty.isConstOf ``Nat then pure "u32"
-        else if ← isDefEq ty (mkConst ``Wire.Layout) then pure "Box<Shape>"
-        else rustType ty param
-      types := types.push ty
-    return types
+      let key := (← arg.fvarId!.getDecl).userName
+      args := args.push (key, ← operand parent ctor ty result param)
+    if args.isEmpty then return ""
+    -- Match Lean's derived ToJson distinction between named constructor
+    -- arguments and positional operands. Schema variants predate deriving.
+    if processNames.contains parent && args.all (fun a => !a.1.hasMacroScopes) then
+      let fields := args.toList.map fun (key, ty) => member parent key ty ""
+      return " {\n" ++ String.intercalate "\n" fields ++ "\n}"
+    return "(" ++ String.intercalate ", " (args.toList.map Prod.snd) ++ ")"
   let tag :=
     if ctor == ``Transition.Trigger.nullValue then Wire.triggerTag .nullValue
     else if ctor == ``Transition.Trigger.missing then Wire.triggerTag .missing
@@ -99,8 +158,7 @@ private def variant (parent ctor : Name) : MetaM String := do
     if parent == ``Wire.Emission then ""
     else if parent == ``Wire.Test && ctor == ``Cohesive.Bounds.range then "#[serde(skip)]\n"
     else "#[serde(rename = \"" ++ tag ++ "\"" ++ attr ++ ")]\n"
-  let payload := if args.isEmpty then "" else "(" ++ String.intercalate ", " args.toList ++ ")"
-  return annotation ++ tag.capitalize ++ payload ++ ","
+  return annotation ++ variantName parent tag ++ payload ++ ","
 
 private def declaration (n : Name) : MetaM String := do
   let env ← getEnv
@@ -112,7 +170,7 @@ private def declaration (n : Name) : MetaM String := do
   if info.numParams > 1 || info.numIndices != 0 then throwError "unsupported codec parameters for {n}"
   if info.numParams == 1 && info.type.bindingDomain! != mkSort Level.one then
     throwError "expected a field type parameter for {n}"
-  let name := rustName n ++ (if info.numParams == 0 then "" else "<F>")
+  let name := rustName n ++ (if info.numParams == 0 || n == ``Wire.Program.Flow then "" else "<F>")
   if isStructure env n then
     let fields := String.intercalate "\n" (← recordFields env info).toList
     if n == ``Wire.Substitution then
@@ -126,13 +184,22 @@ private def declaration (n : Name) : MetaM String := do
   -- Prepared rules also carry catalog ranges. Reuse that constructor and
   -- exclude it from both directions of the command codec.
   if n == ``Wire.Test then ctors := ctors ++ [``Cohesive.Bounds.range]
-  let attr := if n == ``Wire.Emission then "#[serde(untagged)]\n" else ""
+  -- Only these scheduler instructions are executable at a local child
+  -- boundary. Derive their fields from Effect instead of copying variants.
+  if n == ``Wire.Program.Flow then
+    ctors := ctors ++ [``Process.Effect.durableCut, ``Process.Effect.timer, ``Process.Effect.awaitMatch]
+  let attr := if n == ``Wire.Emission then "#[serde(untagged)]\n"
+    else if processNames.contains n then "#[serde(deny_unknown_fields)]\n" else ""
   return derives n ++ attr ++ "pub(crate) enum " ++ name ++ " {\n" ++
     String.intercalate "\n" (← ctors.mapM (variant n)) ++ "\n}\n"
 
 elab "rustCodecs%" : term => do
   let declarations ← liftMetaM (names.mapM declaration)
+  let process ← liftMetaM (processNames.mapM declaration)
+  let native := "#[cfg(feature = \"host\")]\npub(in crate::plan) mod process {\n" ++
+    "use super::{Expr, Refinements, Shape, Target};\nuse serde::{Deserialize, Serialize};\n\n" ++
+    String.intercalate "\n" process ++ "}\n"
   return toExpr ("// Generated by lean/Codegen/Codecs.lean. Do not edit.\n" ++
-    "use serde::{Deserialize, Serialize};\n\n" ++ String.intercalate "\n" declarations)
+    "use serde::{Deserialize, Serialize};\n\n" ++ String.intercalate "\n" declarations ++ "\n" ++ native)
 
 def main : IO Unit := IO.print rustCodecs%

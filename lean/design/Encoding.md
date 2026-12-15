@@ -219,8 +219,9 @@ API compatibility from digest equality.
 
 [Codecs.lean](../Codegen/Codecs.lean) reads the elaborated Lean declarations.
 The generated [Rust module](../../rust/src/plan/codec.rs) uses Serde to read
-and write the same contracts on the host and in Wasm. Cargo uses the
-checked-in module without running Lean.
+and write the shared contracts on the host and in Wasm. The `host` feature
+adds workflows and schedules. Cargo uses the checked-in module without
+running Lean.
 
 | Lean authority | Rust projection | Checks after decoding |
 | --- | --- | --- |
@@ -232,6 +233,8 @@ checked-in module without running Lean.
 | [Wire expressions](../Cohesive/Portable/TransitionWire.lean) | `Expr<F>` with boxed recursive operands | Lexical scope, scalar type, exact case ID and arithmetic permission |
 | Wire outputs, emission and body | Ordered event columns or text, branches and continuations | Key immutability, event layout and declared outcomes on every path |
 | Wire validation and [semantic triggers](../Cohesive/Portable/TransitionIR.lean) | Positional defaults, predicates, length and count | Trigger uniqueness, field type, enum token, bounds and rule identity |
+| [Workflow layout](../Cohesive/Portable/WorkflowWire.lean) | `Process<Flow>`, tasks, operands, branches and joins | Lexical bindings, exact dependencies, outcomes, continuation reachability and limits |
+| Process policies, effects and [schedule](../Cohesive/Portable/Schedule.lean) | Typed clauses, effects, observations and schedule specification | Adapter support, wait arbitration, replay and cleanup |
 
 The [schema projection](../Cohesive/Portable/SchemaWire.lean) flattens the
 recursive field list and changes a full enum to a catalog ID. The linked
@@ -242,7 +245,7 @@ admission. Generated records deny unknown properties. The `object` and
 `optional` variants serialize inferred query results, but a declared input
 cannot deserialize either variant. The query reader infers the result shape
 and compares it with the submitted result. The outer application and operation
-envelopes, runtime rows, workflow and relational operators, admission checks
+envelopes, runtime rows, relational operators, admission checks
 and evaluators still use handwritten Rust.
 
 #### Expression and transition projection
@@ -270,6 +273,38 @@ uses `Box<Self>`. The event payload is untagged for compatibility, so a text
 expression is an object and a record event is an ordered array of pairs.
 A prepared rule can carry a range from the catalog. Serde skips this
 runtime variant in both directions.
+
+#### Workflow and process projection
+
+[Workflow projection](../Cohesive/Portable/WorkflowJson.lean) writes a
+`Flow Next` layer after projecting its children. Rust ties those recursive
+edges with boxes. A workflow carries an exact target alongside its body.
+The input refinement catalog can be absent or explicitly empty. A present
+catalog must be an object. Required nullable members such as a continuation's
+`output` must be present even when their value is `null`.
+
+For example, [Packing](../Examples/Shared/Packing.lean) partitions lines by
+SKU with a limit of two and calls `fulfillment/pack-reservation@1`. The
+iteration codec requires a key and a positive 32-bit limit. The
+[planner](../../rust/src/plan/application/process.rs) resolves the row field
+and checks the child argument types. Dependency discovery walks the same
+typed call sites. A literal object containing an `invokeProcess` key does
+not create a dependency. This follows the C# approach to
+[process linking](../../src/Cohesive.Processes/IR/ProcessDefinitionLinking.cs).
+
+The generated `Effect` covers all 15 process effects. Only `durableCut`,
+`timer` and `awaitMatch` can also appear as local wait instructions.
+[Child admission](../../rust/src/plan/application/process/waits.rs) further
+restricts these forms. For example, a guarded signal can be represented
+but cannot run locally. The [Shipping scheduler](../../rust/src/plan/schedule.rs)
+consumes a separate schedule specification. Runtime receipts, checkpoints
+and replay logic remain owned by Rust.
+
+Priority conventions differ. [C# clauses](../../src/Cohesive.Processes/IR/ProcessAwaitClauses.cs)
+favor larger values. Lean child waits require unsigned 64-bit priorities
+with delivery strictly below the deadline. An eligible delivery at the
+deadline wins. The codec preserves the numbers and does not translate
+between scheduler conventions.
 
 #### C# contracts and differences
 
@@ -309,16 +344,20 @@ lake env lean --run Codegen/Codecs.lean > ../rust/src/plan/codec.rs
 rustfmt --edition 2024 ../rust/src/plan/codec.rs
 lake env lean --run Tests/SchemaCodecs.lean > ../rust/src/plan/codec_vectors.json
 lake env lean Tests/TransitionCodecs.lean > ../rust/src/plan/transition_vectors.json
+lake env lean Tests/ProcessCodecs.lean > ../rust/src/plan/process_vectors.json
 cargo test --manifest-path ../rust/Cargo.toml --locked codec_tests
 ```
 
-CI regenerates the Rust source and both fixtures and checks for drift.
+CI regenerates the Rust source and all three fixtures and checks for drift.
 The [schema fixture](../Tests/SchemaCodecs.lean) covers integer limits, a
 Unicode token, nested query output, selectors and a renamed read column.
 The [transition fixture](../Tests/TransitionCodecs.lean) verifies two models
 and records Lean decisions for stock changes, rejections, missing fields and
 explicit nulls. [Rust tests](../../rust/src/plan/codec_tests.rs) round-trip
 the contracts, compare complete decisions and reject malformed inputs.
+The [process fixture](../Tests/ProcessCodecs.lean) exercises Store, Packing,
+Shipping and each effect. [Rust process tests](../../rust/src/plan/codec_tests/process.rs)
+check round trips, local effect restrictions, dependencies and required members.
 The [pin test](../Tests/DefinitionPins.lean) checks
 the reverse direction with Rust-produced references.
 

@@ -12,120 +12,13 @@ use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
 pub(crate) use waits::{Observation, Wait};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Process {
-    source: String,
-    input: Shape,
-    #[serde(default)]
-    refinements: validation::Refinements,
-    outcomes: Vec<String>,
-    entry: Json,
-    continuations: Vec<(String, Json)>,
-    recovery: String,
-    finalizer: Option<Json>,
-}
+use crate::plan::codec::process::{
+    Arbitration, Arg, Branch, Flow, Iteration, Join, JoinFailure, JoinMode, JoinPolicy, Recovery,
+    Remaining, Task, WorkLimits,
+};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Task {
-    SomeRows(Target, BTreeMap<String, Arg>),
-    EvaluateRelation(Target, String, Option<Json>),
-    InvokeTransition(Target, String, BTreeMap<String, Arg>),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Arg {
-    Lit(Json),
-    Input(String),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Limits {
-    maximum_items: usize,
-    maximum_starts_per_activation: usize,
-    maximum_parallelism: usize,
-    minimum_parallelism: usize,
-    capacity_domains: Vec<(String, usize)>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-enum Mode {
-    All,
-    Any,
-    RequiredCount { count: usize },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Policy {
-    mode: Mode,
-    failure: String,
-    cancellation: String,
-    order: String,
-    winners: Option<Json>,
-    on_cancellation: Option<Json>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Branch {
-    id: String,
-    tasks: Vec<Task>,
-    capacity: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Join {
-    policy: Policy,
-    yes: Flow,
-    no: Flow,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-enum Iteration<K> {
-    Sequential,
-    Parallel { limit: std::num::NonZeroU32 },
-    Partitioned { limit: std::num::NonZeroU32, key: K },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-enum Flow {
-    DurableCut {
-        resume: waits::Edge,
-    },
-    Timer {
-        #[serde(rename = "dueAt")]
-        due: waits::Path,
-        next: waits::Edge,
-    },
-    AwaitMatch {
-        clauses: Box<[waits::Clause; 2]>,
-        policy: waits::Policy,
-    },
-    Fetch(String, Target, BTreeMap<String, Arg>, Box<Self>),
-    Nonempty(String, String, Box<Self>),
-    One(String, String, String, Box<Self>),
-    ForEach(String, Iteration<String>, Box<Self>, Box<Self>),
-    InvokeProcess(Target, BTreeMap<String, Arg>, String, String),
-    Advance,
-    Return(String),
-    Fail(String),
-    Perform(Task, Box<Self>, Box<Self>),
-    Choice(Expr<String>, Box<Self>, Box<Self>),
-    Match(String, String, Box<Self>, Box<Self>),
-    Fork {
-        branches: Vec<Branch>,
-        limits: Limits,
-        join: Box<Join>,
-    },
-}
+/// The local profile only decodes structured nodes and executable child waits.
+pub(super) type Process = crate::plan::codec::process::Process<Flow>;
 
 // Traverse only executable call sites. A record literal, predicate or
 // external signal contract that resembles a target is never a local call.
@@ -414,26 +307,33 @@ impl<'a> Compiler<'a> {
         Ok(self.steps.len() - 1)
     }
 
-    fn group(&mut self, branches: Vec<Branch>, limits: Limits, policy: Policy) -> Check<Test> {
+    fn group(
+        &mut self,
+        branches: Vec<Branch>,
+        limits: WorkLimits,
+        policy: JoinPolicy,
+    ) -> Check<Test> {
         let n = branches.len();
         let threshold = match policy.mode {
-            Mode::All => n,
-            Mode::Any => 1,
-            Mode::RequiredCount { count } => count,
+            JoinMode::All => n,
+            JoinMode::Any => 1,
+            JoinMode::RequiredCount { count } => {
+                usize::try_from(count).map_err(|_| "join threshold exceeds host size")?
+            }
         };
         if n < 2
             || !(1..=n).contains(&threshold)
-            || n > limits.maximum_items
-            || n > limits.maximum_starts_per_activation
+            || n as u64 > limits.maximum_items
+            || n as u64 > limits.maximum_starts_per_activation
             || limits.maximum_parallelism == 0
             || limits.minimum_parallelism != 1
             || !limits.capacity_domains.is_empty()
         {
             return Err("unsupported fork limits or join threshold".into());
         }
-        if policy.cancellation != "awaitRemaining"
-            || policy.failure != "excludeFailed"
-            || policy.order != "branchIdentity"
+        if policy.cancellation != Remaining::Await
+            || policy.failure != JoinFailure::ExcludeFailed
+            || policy.order != Arbitration::BranchIdentity
             || policy.winners.is_some()
             || policy.on_cancellation.is_some()
         {
@@ -455,7 +355,8 @@ impl<'a> Compiler<'a> {
         }
         Ok(Test::Fork {
             branches: work,
-            width: limits.maximum_parallelism,
+            width: usize::try_from(limits.maximum_parallelism)
+                .map_err(|_| "fork width exceeds host size")?,
             threshold,
         })
     }
@@ -494,22 +395,22 @@ impl<'a> Compiler<'a> {
         }))
     }
 
+    fn wait(&self, plan: Check<Wait<usize>>) -> Check<Node> {
+        if self.scope != Scope::DurableChild {
+            return Err("wait requires a durable child".into());
+        }
+        Ok(Node::Wait(Box::new(plan?)))
+    }
+
     fn flow(&mut self, flow: Flow) -> Check<Node> {
         let failed = matches!(flow, Flow::Fail(_));
         let (test, yes, no) = match flow {
-            wait @ (Flow::DurableCut { .. } | Flow::Timer { .. } | Flow::AwaitMatch { .. }) => {
-                if self.scope != Scope::DurableChild {
-                    return Err("wait requires a durable child".into());
-                }
-                let plan = match wait {
-                    Flow::DurableCut { resume } => Wait::checkpoint(resume),
-                    Flow::Timer { due, next } => Wait::timer(self.input, due, next)?,
-                    Flow::AwaitMatch { clauses, policy } => {
-                        Wait::signal(self.input, *clauses, policy)?
-                    }
-                    _ => unreachable!(),
-                };
-                return Ok(Node::Wait(Box::new(plan)));
+            Flow::DurableCut { resume } => return self.wait(Wait::checkpoint(resume)),
+            Flow::Timer { due_at, next } => {
+                return self.wait(Wait::timer(self.input, due_at, next));
+            }
+            Flow::AwaitMatch { clauses, policy } => {
+                return self.wait(Wait::signal(self.input, clauses, policy));
             }
             Flow::Advance => {
                 if !matches!(self.scope, Scope::Iteration | Scope::ParallelRow) {
@@ -659,10 +560,10 @@ impl<'a> Compiler<'a> {
 
 impl Process {
     pub(super) fn prepare(self, linker: &Linker, scope: Scope) -> Check<Prepared> {
-        let expected = if scope == Scope::Request {
-            "ephemeral"
+        let (expected, name) = if scope == Scope::Request {
+            (Recovery::Ephemeral, "ephemeral")
         } else {
-            "continueAttempt"
+            (Recovery::ContinueAttempt, "continueAttempt")
         };
         let coordinator = scope == Scope::Coordinator;
         let child = scope == Scope::DurableChild;
@@ -671,46 +572,39 @@ impl Process {
             || (!child && !self.continuations.is_empty())
         {
             return Err(format!(
-                "{}: workflow requires a scheduler for recovery, finalizers or continuations (expected {expected})",
+                "{}: workflow requires a scheduler for recovery, finalizers or continuations (expected {name})",
                 self.source
             ));
         }
         self.input.validate(&Catalog::new(), false)?;
         // The command binding format describes an input record without
         // introducing another catalog. A workflow has no state fields.
-        self.refinements.validate()?;
-        if !self.refinements.state.is_empty() {
+        let refinements = self.refinements.unwrap_or_default();
+        refinements.validate()?;
+        if !refinements.state.is_empty() {
             return Err("workflow cannot bind state refinements".into());
         }
-        let validation = if self.refinements.command.is_empty() {
+        let validation = if refinements.command.is_empty() {
             None
         } else {
             Some(validation::Contract::default().prepare(
                 &self.input,
                 &Catalog::new(),
-                &self.refinements,
+                &refinements,
             )?)
         };
         if self.input.0.iter().any(|(name, _)| !valid_id(name)) {
             return Err("invalid workflow field".into());
         }
-        let decode = |block| {
-            serde_json::from_value(block)
-                .map_err(|e| format!("{}: unsupported or invalid process node: {e}", self.source))
-        };
         let mut compiler = Compiler::new(linker, &self.input, scope);
-        let entry = decode(self.entry)?;
+        let entry = self.entry;
         if coordinator && !matches!(entry, Flow::Fetch(..)) {
             return Err("journal coordinator requires an initial fetch".into());
         }
         let entry = compiler.flow(entry)?;
         let mut blocks = BTreeMap::new();
         for (label, body) in self.continuations {
-            if !valid_id(&label)
-                || blocks
-                    .insert(label, compiler.flow(decode(body)?)?)
-                    .is_some()
-            {
+            if !valid_id(&label) || blocks.insert(label, compiler.flow(body)?).is_some() {
                 return Err("invalid or duplicate child continuation".into());
             }
         }
@@ -727,7 +621,7 @@ impl Process {
         } = compiler;
         let program = Prepared {
             input: self.input,
-            refinements: self.refinements,
+            refinements,
             validation,
             outcomes: self.outcomes,
             can_fail,

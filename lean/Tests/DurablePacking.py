@@ -52,7 +52,16 @@ def build(directory):
            "duplicate child continuation", 4)
     reject(lambda w: timer(w)["dueAt"].update(fields=["sku"]), "expected Integer", 4)
     reject(lambda w: signal(w)["clauses"][0].update(priority=1), "wait policy", 4)
-    reject(lambda w: signal(w)["policy"].update(late="accept"), "wait policy", 4)
+    reject(lambda w: signal(w)["policy"].update(late="accept"), "unknown variant", 4)
+    reject(lambda w: signal(w)["policy"].update(late="observe"), "wait policy", 4)
+    reject(lambda w: signal(w)["policy"].update(retentionMs=0), "wait policy", 4)
+    reject(lambda w: signal(w)["clauses"].pop(), "two child wait clauses", 4)
+    reject(lambda w: timer(w)["dueAt"].update(fields=[]), "direct child deadline", 4)
+    reject(lambda w: timer(w)["next"].pop("output"), "missing field", 4)
+    reject(lambda w: timer(w)["next"].update(output={"name": "x", "schema": {"id": "x", "revision": 1}}),
+           "continuation binding", 4)
+    reject(lambda w: signal(w)["clauses"][0]["source"]["interaction"].update(obligation="reply"),
+           "unguarded child signal", 4)
     reject(lambda w: signal(w)["clauses"][0]["source"]["interaction"]["contract"].update(revision=2),
            "signal binding", 4)
     model = json.loads(app.read_bytes())["model"]

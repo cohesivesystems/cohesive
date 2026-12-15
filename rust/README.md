@@ -11,7 +11,7 @@ adds a custom HTTP adapter and PostgreSQL process-step receipts.
 | Module | Responsibility |
 | --- | --- |
 | [plan](src/plan/mod.rs) | Decode the envelope, check its digest and prepare one immutable revision |
-| [codec](src/plan/codec.rs) | Generated Serde types for references, schemas, entity catalogs, reads, expressions, validation and transition programs |
+| [codec](src/plan/codec.rs) | Generated Serde types for references, schemas, entity catalogs, reads, expressions, validation, transition programs and host-only workflows and schedules |
 | [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
 | [entities](src/plan/entities.rs) and [reads](src/plan/reads.rs) | Resolve partitioned identities, link references and prepare the projected GET result |
 | [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
@@ -178,6 +178,11 @@ on a declared entity exposes a caller-selected partition and the whole row.
 There is no authorization check in this local adapter.
 
 ### Local workflow execution
+
+The native host decodes [Lean workflow definitions](../lean/Cohesive/Portable/WorkflowWire.lean)
+as `Process<Flow>`. The [generated process codecs](../lean/design/Encoding.md#workflow-and-process-projection)
+also cover scheduled effects. Local admission only accepts the supported
+subset and checks the wait policies before publishing any journal entries.
 
 The [process planner](src/plan/application/process.rs) resolves the request
 layout, command arguments, predicates, branch IDs and join thresholds once.
@@ -350,7 +355,8 @@ The workflow depends on the order summary, reservation, submit and
 compensation operations, the result enum and quantity refinement. Editing
 the submit guard changes the submit and fulfillment fingerprints. Moving
 a route changes only application identity. The [codec generator](../lean/Codegen/Codecs.lean)
-projects reference, schema and transition declarations into Rust. See the
+projects reference, schema, transition, workflow and process declarations
+into Rust. See the
 [regeneration and verification steps](../lean/design/Encoding.md#regenerate-and-verify)
 when extending the contracts.
 
@@ -855,6 +861,8 @@ The suite compares Lean decisions to HTTP, tests malformed artifacts, checks
 concurrent activation and exercises reload failures in a disposable directory.
 [Generated codecs](src/plan/codec.rs) decode schemas, references, validation,
 expression trees and transition programs on both native and Wasm targets.
+The [process tests](src/plan/codec_tests/process.rs) check host-only workflow
+and schedule contracts against Lean fixtures.
 [Admission](src/plan/mod.rs) still links and validates the model in Rust.
 These conformance examples provide evidence for the tested subset without
 establishing formal equivalence.

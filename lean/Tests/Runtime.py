@@ -567,7 +567,10 @@ def check_application(directory):
     for edit, message in [
         ({"entry": {"request": {}}}, "unsupported or invalid process node"),
         ({"recovery": "continueAttempt"}, "requires a scheduler"),
-        ({"finalizer": {}}, "requires a scheduler"),
+        ({"finalizer": {}}, "unsupported or invalid process node"),
+        ({"finalizer": {"cancellationFinalizer": {"child": {
+            "process": symbol, "contract": symbol, "returned": "ok", "failed": "failed",
+            "cancellation": "propagate"}}}}, "requires a scheduler"),
         ({"entry": {"fork": fork | {"branches": fork["branches"][:1] * 2}}}, "distinct ordered"),
         ({"entry": {"fork": fork | {"limits": fork["limits"] | {"maximumParallelism": 0}}}}, "fork limits"),
         *[({"entry": {"fork": fork | {"join": join | {"policy": join["policy"] | delta}}}}, error)

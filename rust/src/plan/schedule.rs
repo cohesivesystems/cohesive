@@ -1,63 +1,15 @@
 //! Execute an acyclic activation table lowered by Lean. State labels are opaque.
 //! The adapter owns observation decoding and pending effect envelopes. Only the
 //! artifact selects successor states and terminal results.
-use super::{Artifact, Catalog, Check, Kind, Object, Shape, expect, valid_id};
+use super::{
+    Artifact, Catalog, Check, Kind, Object,
+    application::{Target, check_target},
+    codec::process::{Observation, Ownership, Spec, Table},
+    expect, valid_id,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeSet;
-
-use super::application::{Target, check_target};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Child {
-    process: Target,
-    contract: Target,
-    returned: String,
-    failed: String,
-    cancellation: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Observation {
-    Accept,
-    Refuse,
-    Published,
-    Delivered,
-    Expired,
-    Cancel,
-    Cleaned,
-    Reconcile,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Table {
-    initial: String,
-    states: Vec<(String, Vec<(Observation, String)>)>,
-    exits: Vec<(String, String)>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Spec {
-    workflow: Target,
-    source: String,
-    input: Shape,
-    deadline: String,
-    delivery_first: bool,
-    retention_ms: u64,
-    scope: String,
-    request: Target,
-    accept: String,
-    refuse: String,
-    receipt: Target,
-    event: Target,
-    signal: Target,
-    cleanup: Child,
-    machine: Table,
-}
 
 /// A revision-pinned request, publication and timed interaction schedule.
 /// Load once per model. Replay consumes only recorded adapter observations.
@@ -147,7 +99,7 @@ impl Schedule {
             || p.accept.is_empty()
             || p.refuse.is_empty()
             || p.accept == p.refuse
-            || p.cleanup.cancellation != "propagate"
+            || p.cleanup.cancellation != Ownership::Propagate
             || p.cleanup.returned == p.cleanup.failed
             || p.cleanup.returned.is_empty()
             || p.cleanup.failed.is_empty()

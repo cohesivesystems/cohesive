@@ -6,75 +6,29 @@ use crate::plan::application::check_target;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-// Project the supported IR.Process.Effect shapes. Unit fields require null:
-// this profile never produces a payload binding or evaluates a signal guard.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Edge {
-    target: String,
-    #[serde(rename = "output")]
-    _output: (),
-}
+use crate::plan::codec::process::{
+    AwaitPolicy, AwaitSource, Clause, Continuation, Disposition, MissingTarget, ValuePath,
+};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Path {
-    binding: String,
-    fields: [String; 1],
-}
-
-impl Path {
-    fn slot(self, input: &Shape) -> Check<usize> {
-        if self.binding != "input" {
-            return Err("expected child deadline in input".into());
-        }
-        let (slot, kind) = input.resolve(&self.fields[0])?;
-        expect(kind, Kind::Integer)?;
-        Ok(slot)
+// The process codec represents richer scheduling contracts than the local
+// child runner. Reject any work the runner cannot perform before journaling.
+fn target(edge: Continuation) -> Check<String> {
+    if edge.output.is_some() {
+        return Err("child wait cannot produce a continuation binding".into());
     }
+    Ok(edge.target)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Binding {
-    name: String,
-    schema: Target,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-enum Source {
-    Interaction {
-        contract: Target,
-        input: Binding,
-        #[serde(rename = "guard")]
-        _guard: (),
-        #[serde(rename = "obligation")]
-        _obligation: (),
-    },
-    Timer {
-        #[serde(rename = "dueAt")]
-        due: Path,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Clause {
-    id: String,
-    priority: u64,
-    source: Source,
-    next: Edge,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Policy {
-    retention_ms: std::num::NonZeroU64,
-    late: String,
-    stale: String,
-    duplicate: String,
-    missing: String,
+fn deadline(input: &Shape, path: ValuePath) -> Check<usize> {
+    let [field] = path.fields.as_slice() else {
+        return Err("expected a direct child deadline field".into());
+    };
+    if path.binding != "input" {
+        return Err("expected child deadline in input".into());
+    }
+    let (slot, kind) = input.resolve(field)?;
+    expect(kind, Kind::Integer)?;
+    Ok(slot)
 }
 
 /// D is an input slot during planning and a recorded millisecond instant
@@ -103,53 +57,58 @@ pub(crate) enum Wait<D> {
 }
 
 impl Wait<usize> {
-    pub(super) fn checkpoint(edge: Edge) -> Self {
-        Self::Checkpoint { next: edge.target }
-    }
-
-    pub(super) fn timer(input: &Shape, path: Path, edge: Edge) -> Check<Self> {
-        Ok(Self::Timer {
-            due_at: path.slot(input)?,
-            next: edge.target,
+    pub(super) fn checkpoint(edge: Continuation) -> Check<Self> {
+        Ok(Self::Checkpoint {
+            next: target(edge)?,
         })
     }
 
-    pub(super) fn signal(
-        input: &Shape,
-        [delivery, deadline]: [Clause; 2],
-        policy: Policy,
-    ) -> Check<Self> {
+    pub(super) fn timer(input: &Shape, path: ValuePath, edge: Continuation) -> Check<Self> {
+        Ok(Self::Timer {
+            due_at: deadline(input, path)?,
+            next: target(edge)?,
+        })
+    }
+
+    pub(super) fn signal(input: &Shape, clauses: Vec<Clause>, policy: AwaitPolicy) -> Check<Self> {
+        let [delivery, timeout]: [Clause; 2] = clauses
+            .try_into()
+            .map_err(|_| "expected exactly two child wait clauses")?;
         let (
-            Source::Interaction {
+            AwaitSource::Interaction {
                 contract,
                 input: binding,
-                ..
+                guard: None,
+                obligation: None,
             },
-            Source::Timer { due },
-        ) = (delivery.source, deadline.source)
+            AwaitSource::Timer { due_at },
+        ) = (delivery.source, timeout.source)
         else {
-            return Err("expected child signal followed by deadline".into());
+            return Err("expected unguarded child signal followed by deadline".into());
         };
         check_target(&contract)?;
         if delivery.id != "delivery"
-            || deadline.id != "deadline"
-            || delivery.priority >= deadline.priority
+            || timeout.id != "deadline"
+            || delivery.priority < 0
+            || timeout.priority > i128::from(u64::MAX)
+            || delivery.priority >= timeout.priority
             || binding.schema != contract
             || binding.name.trim().is_empty()
             || binding.name == "input"
-            || policy.late != "reject"
-            || policy.stale != "reject"
-            || policy.duplicate != "reusePriorDisposition"
-            || policy.missing != "reject"
+            || policy.retention_ms == 0
+            || policy.late != Disposition::Reject
+            || policy.stale != Disposition::Reject
+            || policy.duplicate != Disposition::ReusePrior
+            || policy.missing != MissingTarget::Reject
         {
             return Err("unsupported child signal binding or wait policy".into());
         }
         Ok(Self::Signal {
             contract,
-            due_at: due.slot(input)?,
-            retention_ms: policy.retention_ms.get(),
-            received: delivery.next.target,
-            expired: deadline.next.target,
+            due_at: deadline(input, due_at)?,
+            retention_ms: policy.retention_ms,
+            received: target(delivery.next)?,
+            expired: target(timeout.next)?,
         })
     }
 
