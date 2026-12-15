@@ -1,5 +1,5 @@
 import Cohesive.Portable.IR
-import Cohesive.Portable.Process
+import Cohesive.Portable.WorkflowIR
 import Cohesive.Relations.Plan
 import Cohesive.Model.Json
 import Cohesive.Transitions.Transition
@@ -274,33 +274,6 @@ structure Workflow.Branch (input : Shape) where
 
 /-- A lexical row scope preserves the immutable request as its tail. -/
 abbrev Workflow.Focus (input row : Shape) := Shape.field "$row" (object row) input
-
-/-- Iteration over a bounded observation. A partition selector starts as a
-typed row path. The wire representation keeps its direct field name. -/
-inductive Workflow.Iteration (Key : Type) where
-  /-- Stop immediately on a terminal result. Repeated writes are legal. -/
-  | sequential
-  /-- Every position is independent, including across batches. -/
-  | parallel (limit : Nat)
-  /-- Equal keys run in result order. Distinct keys must be independent. -/
-  | partitioned (limit : Nat) (key : Key)
-  deriving Lean.ToJson
-
-/-- The wire limit must fit a positive unsigned 32-bit count on every target. -/
-def Workflow.Iteration.checkLimit (n : Nat) : Except String Unit := do
-  unless 0 < n && n < 2^32 do throw "parallel for limit must be in 1..4294967295"
-
-/-- Resolve the selector once during linking. Only direct text columns
-are schedulable in the local profile. -/
-def Workflow.Iteration.lower : Iteration (Path row text) → Except String (Iteration String)
-  | .sequential => pure .sequential
-  | .parallel limit => do
-    checkLimit limit
-    return .parallel limit
-  | .partitioned limit key => do
-    checkLimit limit
-    let some name := key.directName | throw "partition by requires a direct text column"
-    return .partitioned limit name
 
 /-- Structured control flow. Each fork owns exactly one reciprocal join.
 External instructions resume through explicit labels in the same workflow. -/

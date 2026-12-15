@@ -1,5 +1,6 @@
 import Cohesive.Portable.Export
 import Cohesive.Portable.Query
+import Cohesive.Portable.WorkflowJson
 
 /-!
 # Link a portable application
@@ -21,7 +22,7 @@ private inductive Definition where
   | command (model : Json)
   | query (owner projection : Json)
   | create (owner initial : Json)
-  | workflow (fields : List String) (result : EnumSchema) (body : Json)
+  | workflow (definition : IR.Process.Definition)
   deriving BEq
 
 private structure Symbol where
@@ -77,47 +78,65 @@ private structure ContractUse where
 
 private abbrev FlowM := StateT ContractUse (Except String)
 
-private def inputField (path : Path input k) : FlowM Json := do
-  let some key := workflowField path | throw "expected a direct request field or scalar result column"
-  if key.startsWith "$row." then return .str key
-  unless Get.validPartition key do throw s!"invalid workflow field '{key}'"
-  modify fun use => { use with keys := key :: use.keys }
-  return .str key
+/-- Resolve the lexical row separately from the invocation. Only direct
+scalar columns can escape a row into a local task or predicate. -/
+def workflowField (p : Path i k) : Option IR.Process.Field :=
+  match p with
+  | .down parent child => do
+    guard (k matches .scalar _)
+    guard (parent.directName == some "$row")
+    return .row (← child.directName)
+  | _ => .request <$> p.directName
 
--- Only literals and direct input paths are admitted as payload fields. This
--- permits every command, including compensation, to be validated before writes.
-private def arguments : {s : Shape} → Expr input .nil (object s) → FlowM (List (String × Json))
-  | .nil, .lit _ => pure []
+private def inputField (path : Path input k) : FlowM IR.Process.Field := do
+  let some field := workflowField path | throw "expected a direct request field or scalar result column"
+  if let .request key := field then
+    unless Get.validPartition key do throw s!"invalid workflow field '{key}'"
+    modify fun use => { use with keys := key :: use.keys }
+  return field
+
+-- Preserve a constant row when all arguments are literals. Command rules
+-- can then run directly on the typed values, before any writes take place.
+private def arguments : {s : Shape} → Expr input .nil (object s) →
+    FlowM (IR.Process.Arguments × Option (Record s))
+  | .nil, .lit _ => pure ([], some ())
   | .field name k _, .cons v tail => do
-    let arg ← match v with
-      | .left p => do pure (Json.mkObj [("input", ← inputField p)])
-      | .lit x => pure (Json.mkObj [("lit", encodeValue k x)])
-      | _ => throw s!"{name}: expected literal or input field"
-    return (name, arg) :: (← arguments tail)
+    let (arg, value) ← (match v with
+      | .left p => do pure (.input (← inputField p), none)
+      | .lit x => pure (.lit k x, some x)
+      | _ => throw s!"{name}: expected literal or input field" : FlowM (IR.Process.Argument × Option (Value k)))
+    let (args, rest) ← arguments tail
+    return ((name, arg) :: args, Prod.mk <$> value <*> rest)
   | _, _ => throw "expected named workflow arguments"
 
-private def task (symbols : Symbols) : Workflow.Task input → FlowM Json
+private def task (symbols : Symbols) : Workflow.Task input → FlowM IR.Process.Task
   | .someRows q args => do
     let target ← ofExcept (catalogSymbol q >>= resolve symbols)
-    return Json.mkObj [("someRows", .arr #[toJson target, Json.mkObj (← arguments args)])]
+    return .someRows target (← arguments args).1
   | .read q key policy => do
     let target ← ofExcept (querySymbol q >>= resolve symbols)
     if let some p := policy then ofExcept p.check
-    return Json.mkObj [("evaluateRelation", .arr #[toJson target, ← inputField key, toJson policy])]
-  | .invoke (cmd := schema) op key cmd => do
+    return .evaluateRelation target (← inputField key) policy
+  | .invoke op key cmd => do
     let target ← ofExcept (commandSymbol op >>= resolve symbols)
-    let args ← arguments cmd
-    if args.all (fun (_, v) => (v.getObjVal? "lit").isOk) then
-      let obj := Json.mkObj (args.map fun (k, v) => (k, v.getObjValD "lit"))
-      let row ← ofExcept (decode schema.shape obj)
+    let (args, constant) ← arguments cmd
+    if let some row := constant then
       unless (op.input.violations row).isEmpty do throw s!"{op.id}: invalid workflow command"
-    return Json.mkObj [("invokeTransition", .arr #[toJson target, ← inputField key, Json.mkObj args])]
+    return .invokeTransition target (← inputField key) args
 
-private def predicateFields : Expr input .nil k → List String
-  | .left p => p.directName.toList
-  | .eq a b | .le a b | .both a b => predicateFields a ++ predicateFields b
-  | .choose p a b => predicateFields p ++ predicateFields a ++ predicateFields b
-  | _ => []
+private def predicate : {k : Scalar} → Expr input .nil (.scalar k) → FlowM (IR.Process.Test k)
+  | .enumeration _, .lit _ => throw "workflow enum predicate requires catalog support"
+  | .integer, .lit n => do
+    ofExcept (Wire.checkInteger n)
+    return .lit n
+  | .text, .lit v | .flag, .lit v => pure (.lit v)
+  | _, .left p => do return .field (← inputField p)
+  | _, .eq a b => do return .eq (← predicate a) (← predicate b)
+  | _, .le a b => do return .le (← predicate a) (← predicate b)
+  | _, .both a b => do return .both (← predicate a) (← predicate b)
+  | _, .choose p a b => do return .choose (← predicate p) (← predicate a) (← predicate b)
+  | _, .add .. | _, .sub .. => throw "workflow arithmetic requires overflow evidence"
+  | _, .get .. | _, .right .. => throw "unsupported workflow expression"
 
 -- Each child receives only the definitions that dominate that edge.
 private inductive Context where
@@ -134,31 +153,34 @@ private def checkResult (symbols : Symbols) (scope : Scope) (name : String)
   unless scope.context == .request && scope.bags.lookup name == some target do
     throw s!"unbound or incompatible query result '{name}'"
 
-private def workflowJson (input : Schema) (result : EnumSchema) (entry : Json)
-    (source : Json) (blocks : Array Json) (recovery : IR.Process.Recovery)
-    (finalizer : Option IR.Process.Child) : Except String Json := do
-  return Json.mkObj <| [("source", source), ("input", ← lowerWorkflowInput input.shape),
-    ("outcomes", toJson (result.cases.map Prod.snd)), ("entry", entry), ("continuations", .arr blocks),
-    ("recovery", toJson recovery), ("finalizer", toJson (finalizer.map IR.Process.Effect.cancellationFinalizer))] ++
-    (← lowerWorkflowRefinements input)
+-- Both a child call's linking evidence and the declared process go through
+-- this constructor. The call keeps only its exact reference after resolution.
+private def definition (input : Schema) (result : EnumSchema) (entry : IR.Process.Flow result)
+    (blocks : List (String × IR.Process.Flow result)) (recovery : IR.Process.Recovery)
+    (finalizer : Option IR.Process.Child) : Except String IR.Process.Definition := do
+  checkWorkflowInput input.shape
+  let _ ← registerRefinements {} input
+  unless input.fields.all (·.path.directName.isSome) do throw "nested paths are unsupported"
+  return ⟨input, result, entry, blocks, recovery, finalizer⟩
 
-private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input result → FlowM Json
+private def flow (symbols : Symbols) (scope : Scope) :
+    Workflow.Body input result → FlowM (IR.Process.Flow result)
   | .fetch name q args next => do
     if scope.context != .request || !Get.validPartition name || (scope.bags.map Prod.fst).contains name then
       throw s!"invalid query binding '{name}'"
     let target ← ofExcept (catalogSymbol q >>= resolve symbols)
-    let values ← arguments args
+    let (values, _) ← arguments args
     let tail ← flow symbols {scope with bags := (name, target) :: scope.bags} next
-    return Json.mkObj [("fetch", .arr #[.str name, toJson target, Json.mkObj values, tail])]
+    return .fetch name target values tail
   | .nonempty name q empty next => do
     checkResult symbols scope name q
-    modify fun s => {s with outcomes := empty.wire :: s.outcomes}
-    return Json.mkObj [("nonempty", .arr #[.str name, .str empty.wire, ← flow symbols scope next])]
+    modify fun s => {s with outcomes := empty.id :: s.outcomes}
+    return .nonempty name empty (← flow symbols scope next)
   | .one name q empty multiple next => do
     checkResult symbols scope name q
-    modify fun s => {s with outcomes := empty.wire :: multiple.wire :: s.outcomes}
+    modify fun s => {s with outcomes := empty.id :: multiple.id :: s.outcomes}
     let tail ← flow symbols {context := .singleton} next
-    return Json.mkObj [("one", .arr #[.str name, .str empty.wire, .str multiple.wire, tail])]
+    return .one name empty multiple tail
   | .forEach name q policy action next => do
     checkResult symbols scope name q
     let policy ← ofExcept policy.lower
@@ -167,7 +189,7 @@ private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input resul
       | .sequential, _ => .iteration
       | _, _ => .parallelRow
     let body ← flow symbols {context} action
-    return Json.mkObj [("forEach", .arr #[.str name, toJson policy, body, ← flow symbols scope next])]
+    return .forEach name policy body (← flow symbols scope next)
   | .invokeProcess (params := params) (out := out) ref entry labels block args accepted rejected next => do
     unless scope.context == .partitionChild && (next matches .advance) do
       throw "require child must be the only statement in a partitioned parallel for"
@@ -178,43 +200,39 @@ private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input resul
     let continuations ← (List.finRange labels.length).mapM fun i => do
       let (body, usage) ← ofExcept ((flow symbols {} (block i)).run {})
       unless usage.children.isEmpty do throw "nested child workflows are unsupported"
-      pure (toJson (labels[i], body))
-    let model ← ofExcept (workflowJson params out child .null continuations.toArray .continueAttempt none)
-    let expected : Symbol := ⟨ref, .workflow params.shape.names out model⟩
-    modify fun s => {s with children := expected :: s.children, outcomes := rejected.wire :: s.outcomes}
-    return Json.mkObj [("invokeProcess", .arr #[toJson ref, Json.mkObj (← arguments args),
-      .str accepted.wire, .str rejected.wire])]
+      pure (labels[i], body)
+    let blocks := continuations.mergeSort (fun a b => a.1 ≤ b.1)
+    let model ← ofExcept (definition params out child blocks .continueAttempt none)
+    let expected : Symbol := ⟨ref, .workflow model⟩
+    modify fun s => {s with children := expected :: s.children, outcomes := rejected.id :: s.outcomes}
+    return .invokeProcess ref (← arguments args).1 ⟨out, accepted⟩ rejected
   | .advance => do
     unless scope.context == .iteration || scope.context == .parallelRow do throw "advance outside iteration"
-    return .str "advance"
+    return .advance
   | .done outcome => do
-    modify fun use => { use with outcomes := outcome.wire :: use.outcomes }
-    return Json.mkObj [("return", .str outcome.wire)]
+    modify fun use => { use with outcomes := outcome.id :: use.outcomes }
+    return .done outcome
   | .fail outcome => do
-    modify fun use => { use with outcomes := outcome.wire :: use.outcomes }
-    return Json.mkObj [("fail", .str outcome.wire)]
+    modify fun use => { use with outcomes := outcome.id :: use.outcomes }
+    return .fail outcome
   | .perform action yes no => do
-    return Json.mkObj [("perform", .arr #[← task symbols action, ← flow symbols scope yes, ← flow symbols scope no])]
+    return .perform (← task symbols action) (← flow symbols scope yes) (← flow symbols scope no)
   | .choice test yes no => do
-    let predicate ← ofExcept (lowerWorkflowPredicate test)
-    modify fun s => {s with keys := predicateFields test ++ s.keys}
-    return Json.mkObj [("choice", .arr #[predicate, ← flow symbols scope yes, ← flow symbols scope no])]
+    return .choice (← predicate test) (← flow symbols scope yes) (← flow symbols scope no)
   | .matchText key pattern yes no => do
-    return Json.mkObj [("match", .arr #[← inputField key, .str pattern, ← flow symbols scope yes, ← flow symbols scope no])]
+    return .matchText (← inputField key) pattern (← flow symbols scope yes) (← flow symbols scope no)
   | .parallel branches limits policy yes no => do
     if scope.context == .parallelRow then throw "nested parallel work is unsupported"
     ofExcept (policy.check (branches.map (·.id)) limits)
     if let some edge := policy.onCancellation then
       modify fun s => {s with targets := edge.target :: s.targets}
-    let mut tasks := #[]
+    let mut linked : Array IR.Process.Branch := #[]
     for branch in branches.mergeSort (fun a b => a.id ≤ b.id) do
       if !Get.validPartition branch.id || branch.tasks.isEmpty ||
           branch.capacity.any (fun c => !(limits.capacityDomains.map Prod.fst).contains c) then
         throw s!"invalid fork branch '{branch.id}'"
-      tasks := tasks.push (Json.mkObj [("id", .str branch.id), ("capacity", toJson branch.capacity),
-        ("tasks", toJson (← branch.tasks.mapM (task symbols)))])
-    let join := Json.mkObj [("policy", toJson policy), ("yes", ← flow symbols scope yes), ("no", ← flow symbols scope no)]
-    return Json.mkObj [("fork", Json.mkObj [("branches", .arr tasks), ("limits", toJson limits), ("join", join)])]
+      linked := linked.push ⟨branch.id, branch.capacity, ← branch.tasks.mapM (task symbols)⟩
+    return .fork linked.toList limits policy (← flow symbols scope yes) (← flow symbols scope no)
   | .effect spec => do
     if scope.context != .request then throw "row actions cannot suspend"
     let edges ← ofExcept spec.edges
@@ -232,9 +250,13 @@ private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input resul
       modify fun s => {s with forks := (label, branches.map (·.id), limits) :: s.forks}
     | .join .. => modify fun s => {s with joins := s.joins + 1}
     | _ => pure ()
-    return toJson spec.canonical
+    return .effect spec.canonical
 
-private def workflowSymbol (symbols : Symbols) : Workflow.Packed → Except String (Symbol × Json × List Symbol)
+private def workflowSymbol (doc : IR.Process.Document) : Symbol :=
+  ⟨doc.target, .workflow doc.definition⟩
+
+private def lowerWorkflow (symbols : Symbols) :
+    Workflow.Packed → Except String (IR.Process.Document × List Symbol)
   | .pack (input := input) (result := result) w => do
     let labels := w.continuations.map Prod.fst
     unless labels.all Get.validPartition && labels.eraseDups.length == labels.length do
@@ -243,13 +265,13 @@ private def workflowSymbol (symbols : Symbols) : Workflow.Packed → Except Stri
     let mut use := initial
     let mut graph : Std.TreeMap String (List String) := {}
     let mut joins : Std.TreeMap String IR.Process.JoinPolicy := {}
-    let mut blocks := #[]
+    let mut blocks : Array (String × IR.Process.Flow result) := #[]
     for (label, b) in w.continuations.mergeSort (fun a b => a.1 ≤ b.1) do
       let (block, state) ← (flow symbols {} b).run {use with targets := []}
       graph := graph.insert label state.targets
-      if let .effect (.join policy _) := b then joins := joins.insert label policy
+      if let .effect (.join policy _) := block then joins := joins.insert label policy
       use := {state with targets := state.targets ++ use.targets}
-      blocks := blocks.push (toJson (label, block))
+      blocks := blocks.push (label, block)
     for label in use.targets do
       unless labels.contains label do throw s!"{w.id}: unknown continuation '{label}'"
     -- Walk from the entry. An isolated cycle cannot justify its own declarations.
@@ -277,21 +299,26 @@ private def workflowSymbol (symbols : Symbols) : Workflow.Packed → Except Stri
     unless input.shape.names.eraseDups == input.shape.names && input.shape.names.all Get.validPartition &&
         (input.shape.names.mergeSort == use.keys.eraseDups.mergeSort) do
       throw s!"{w.id}: invalid workflow inputs"
-    unless (result.cases.map Prod.snd).mergeSort == use.outcomes.eraseDups.mergeSort do
+    unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"
-    let body ← workflowJson input result entry (.str w.source) blocks w.recovery w.finalizer
-    return (⟨⟨w.id, w.revision⟩, .workflow input.shape.names result (body.setObjVal! "source" .null)⟩, body, use.children)
+    let body ← definition input result entry blocks.toList w.recovery w.finalizer
+    return (⟨⟨w.id, w.revision⟩, w.source, body⟩, use.children)
 
 /-- Verify an exact typed dependency independently of declaration order. -/
 private def checkChildren (symbols : Symbols) (children : List Symbol) : Except String Unit := do
   for child in children do discard (resolve symbols child)
 
-/-- Check a standalone process against an empty entity catalog. Scheduler
-targets use this to reject local entity calls before deriving a plan. -/
-def Workflow.checkStandalone (w : Workflow input result) : Except String Unit := do
-  let (sym, _, children) ← workflowSymbol {} (.pack w)
+/-- Lower against an empty local catalog. A scheduler can inspect the linked
+graph without accepting entity calls or arbitrary host-language continuations. -/
+def Workflow.lowerStandalone (w : Workflow input result) : Except String IR.Process.Document := do
+  let (doc, children) ← lowerWorkflow {} (.pack w)
   checkChildren {} children
-  let _ ← register {} sym
+  let _ ← register {} (workflowSymbol doc)
+  return doc
+
+/-- Check a standalone process without selecting a scheduler. -/
+def Workflow.checkStandalone (w : Workflow input result) : Except String Unit :=
+  discard w.lowerStandalone
 
 private def handlerTarget (table : Symbols) (handler : Handler) : Except String Target := do
   let sym ← match handler with
@@ -300,9 +327,9 @@ private def handlerTarget (table : Symbols) (handler : Handler) : Except String 
     | .mutation (.command op) => commandSymbol op
     | .mutation (.create c) => createSymbol c
     | .mutation (.workflow w) => do
-      let (sym, _, children) ← workflowSymbol table w
+      let (doc, children) ← lowerWorkflow table w
       checkChildren table children
-      pure sym
+      pure (workflowSymbol doc)
   resolve table sym
 
 -- Reject ambiguous bindings before paying for solver calls. An ID segment
@@ -398,7 +425,7 @@ private def initializerSymbol : (b : Binding s) → b.Create → Except String S
   | .declared .., c => createSymbol c
   | .external _, c => nomatch c
 
-private def symbols (app : Application) : Except String (Symbols × Array Json) := do
+private def symbols (app : Application) : Except String (Symbols × Array IR.Process.Document) := do
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
       (app.entities.isEmpty && app.queries.isEmpty) || app.endpoints.isEmpty then
     throw "expected a named, versioned application with entities or queries and endpoints"
@@ -420,10 +447,10 @@ private def symbols (app : Application) : Except String (Symbols × Array Json) 
   for w in app.workflows do
     let .pack (input := input) _ := w
     refinements ← registerRefinements refinements input
-    let (sym, body, children) ← workflowSymbol result w
+    let (doc, children) ← lowerWorkflow result w
     dependencies := children ++ dependencies
-    result ← register result sym
-    workflows := workflows.push (toJson (sym.target, body))
+    result ← register result (workflowSymbol doc)
+    workflows := workflows.push doc
   checkChildren result dependencies
   return (result, workflows)
 
@@ -458,7 +485,7 @@ private def moduleJson (app : Application) (group : EntityModule) : IO Json := d
   return Json.mkObj [("state", state), ("transitions", .arr transitions),
     ("queries", toJson queries), ("creates", toJson creates)]
 
-private def link (app : Application) : Except String (Array Json × Array Json) := do
+private def link (app : Application) : Except String (Array IR.Process.Document × Array Json) := do
   let (table, workflows) ← symbols app
   return (workflows, ← bindings table app.endpoints)
 
@@ -469,21 +496,28 @@ def Application.checkLinks (app : Application) : Except String Unit := do
   let _ ← link app
   return ()
 
-/-- Inspect derived process bodies, including scheduler-only instructions.
+/-- Inspect linked process definitions in application order, before encoding.
+This performs the same local contract, link and route checks as export. -/
+def Application.processDefinitions (app : Application) : Except String (Array IR.Process.Document) := do
+  return (← link app).1
+
+/-- Inspect derived process bodies as JSON, including scheduler-only instructions.
 This checks local symbols and control transfers without invoking a solver or host.
 External contracts and the availability of recorded bindings require a scheduler. -/
 def Application.processModels (app : Application) : Except String Json := do
-  return .arr (← link app).1
+  let workflows ← app.processDefinitions
+  return .arr (← workflows.mapM IR.Process.Document.toJsonPair)
 
 /-- Verify every transition, including private workflow steps, then emit one
 compact application artifact. Linking and solver failures emit no partial model.
 The verification markers cover individual transitions, not workflow atomicity. -/
 def Application.exportVerified (app : Application) : IO Unit := do
   let (workflows, endpoints) ← IO.ofExcept (link app)
+  let models ← IO.ofExcept (workflows.mapM IR.Process.Document.toJsonPair)
   let modules ← app.entities.mapM (moduleJson app)
   let queries ← app.queries.mapM fun (.pack q) => IO.ofExcept (q.plan.lowerQuery q.id q.revision q.source)
   IO.println (Json.mkObj [("queries", toJson queries), ("application", toJson (⟨app.id, app.revision⟩ : Target)),
     ("partition", .str app.partition), ("entities", toJson modules),
-    ("workflows", toJson workflows), ("endpoints", toJson endpoints)]).compress
+    ("workflows", .arr models), ("endpoints", toJson endpoints)]).compress
 
 end Cohesive.Portable

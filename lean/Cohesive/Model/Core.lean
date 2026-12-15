@@ -40,6 +40,8 @@ mutual
     | field (name : String) (type : Contract) (rest : Shape)
 end
 
+deriving instance DecidableEq for Contract, Shape
+
 mutual
   /-- Interpret the contract as a Lean type, recursively through records and collections. -/
   abbrev Value : Contract → Type

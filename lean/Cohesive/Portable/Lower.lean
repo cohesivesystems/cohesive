@@ -49,11 +49,15 @@ private def field (p : Path s k) : Lower String := do
   let some name := p.directName | throw "nested paths are unsupported"
   return name
 
+/-- Reject out-of-range literals before the runtime receives an artifact. -/
+def Wire.checkInteger (n : Int) : Except String Unit := do
+  unless Int64.minValue.toInt ≤ n && n ≤ Int64.maxValue.toInt do
+    throw s!"integer literal {n} exceeds signed 64-bit range"
+
 private def literal : (k : Contract) → Value k → Lower Json
   | .scalar .flag, b => pure (node "lit" (.bool b))
   | .scalar .integer, n => do
-    unless Int64.minValue.toInt ≤ n && n ≤ Int64.maxValue.toInt do
-      throw s!"integer literal {n} exceeds signed 64-bit range"
+    ofExcept (checkInteger n)
     return node "lit" (toJson (n : Int))
   | .scalar .text, t => pure (node "lit" (.str t))
   | .scalar (.enumeration e), v => do return node "case" (.arr #[.str (← register e), .str v.id])
@@ -76,31 +80,18 @@ def Wire.expression (path : ∀ {s k}, Path s k → Lower Json) : Expr s c k →
 private def lowerExpr (e : Expr s c k) : Lower Json :=
   expression (fun p => Json.str <$> field p) e
 
-/-- Typed request fields admitted by the local process interpreter. -/
+/-- The local workflow profile accepts flat, non-enum scalar inputs.
+Check the contract before linking, independently of document encoding. -/
+def checkWorkflowInput : Shape → Except String Unit
+  | .nil => pure ()
+  | .field _ (.scalar (.enumeration _)) _ => throw "workflow enum input requires catalog support"
+  | .field _ (.scalar _) tail => checkWorkflowInput tail
+  | .field name _ _ => throw s!"{name}: workflow inputs require direct scalar fields"
+
+/-- Ordered layout for both process documents and standalone schedules. -/
 def lowerWorkflowInput (input : Shape) : Except String Json := do
-  let (layout, catalog) ← (fields false input).run {}
-  unless catalog.isEmpty do throw "workflow enum input requires catalog support"
-  return toJson layout
-
-/-- The reserved row prefix cannot collide with a legal request field.
-Only direct scalar columns are exposed. Nested collections need their own binding. -/
-def workflowField (p : Path i k) : Option String :=
-  match p with
-  | .down parent child => do
-    guard (k matches .scalar _)
-    guard (parent.directName == some "$row")
-    return "$row." ++ (← child.directName)
-  | _ => p.directName
-
-/-- Check a pure workflow choice using the existing expression encoding.
-The request is the left binding. Arithmetic requires separate safety evidence. -/
-def lowerWorkflowPredicate (p : Expr input .nil flag) : Except String Json := do
-  if (Arithmetic.expression p).isSome then throw "workflow arithmetic requires overflow evidence"
-  let (expr, catalog) ← (expression (fun path => do
-    let some name := workflowField path | throw "unsupported workflow path"
-    return .str name) p).run {}
-  unless catalog.isEmpty do throw "workflow enum predicate requires catalog support"
-  return expr
+  checkWorkflowInput input
+  return toJson ((← (fields false input).run {}).1)
 
 private def outcome : {k : Contract} → Expr s c k → Lower String
   | .scalar .text, .lit v => pure v

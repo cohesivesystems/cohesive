@@ -25,7 +25,7 @@ structure Binding where
   name : String
   /-- Versioned result contract. -/
   schema : Ref
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- A reference into the input, a recorded receipt, or another explicit binding. -/
 structure ValuePath where
@@ -33,7 +33,7 @@ structure ValuePath where
   binding : String := "input"
   /-- Ordered field names. Empty selects the entire binding. -/
   fields : List String := []
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- A named control transfer with an optional produced binding. -/
 structure Continuation where
@@ -41,7 +41,7 @@ structure Continuation where
   target : String
   /-- Introduce a value on this edge only. -/
   output : Option Binding := none
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Logical bounds on group work, distinct from local worker availability. -/
 structure WorkLimits where
@@ -55,7 +55,7 @@ structure WorkLimits where
   minimumParallelism : Nat := 1
   /-- Additional resource-specific bounds. -/
   capacityDomains : List (String × Nat) := []
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- A threshold of eligible branch completions. -/
 inductive JoinMode where
@@ -103,7 +103,7 @@ structure Winners where
   output : Binding
   /-- One result selector per named branch. -/
   branches : List (String × ValuePath)
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Explicit join semantics. The default waits for every independent branch. -/
 structure JoinPolicy where
@@ -119,7 +119,7 @@ structure JoinPolicy where
   winners : Option Winners := none
   /-- Explicit recovery edge when the group is cancelled. -/
   onCancellation : Option Continuation := none
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Interpret the completion threshold independently of physical scheduling. -/
 def JoinMode.threshold (total : Nat) : JoinMode → Nat
@@ -140,7 +140,7 @@ structure ReadPolicy where
   retryableFailureCodes : List String := []
   /-- Require recorded attempts and deadline recovery across restarts. -/
   durableProgress : Bool := false
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Why a compensating request corrects a confirmed receipt. -/
 inductive Trigger where
@@ -152,7 +152,7 @@ inductive Trigger where
   | explicit
   /-- The scope was cancelled. -/
   | cancellation
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Forward effect or correction of a prior commitment in a named scope. -/
 structure Compensation where
@@ -162,7 +162,7 @@ structure Compensation where
   nestedScope : Option String := none
   /-- Original request node and trigger for a correction. -/
   corrects : Option (String × Trigger) := none
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Contract-owned terminal outcome and the selected continuation. -/
 structure Outcome where
@@ -172,7 +172,7 @@ structure Outcome where
   next : Continuation
   /-- Compensation or reconciliation during cancellation. -/
   onCancellation : Option Continuation := none
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- What to do with a late, stale or duplicate input. -/
 inductive Disposition where
@@ -182,7 +182,7 @@ inductive Disposition where
   | observe
   /-- Recover the previously recorded disposition. -/
   | reusePriorDisposition
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- No matching process was found. -/
 inductive MissingTarget where
@@ -192,7 +192,7 @@ inductive MissingTarget where
   | observe
   /-- Move the delivery to a dead letter destination. -/
   | deadLetter
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- An eligible interaction or timer, resolved exclusively by priority then ID. -/
 inductive AwaitSource where
@@ -200,7 +200,7 @@ inductive AwaitSource where
   | interaction (contract : Ref) (input : Binding) (obligation : Option String) (guard : Option ValuePath)
   /-- Absolute deadline from the recorded environment. -/
   | timer (dueAt : ValuePath)
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- One named candidate for an exclusive wait. -/
 structure Clause where
@@ -212,7 +212,7 @@ structure Clause where
   source : AwaitSource
   /-- Only the winning clause advances. -/
   next : Continuation
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Retention and handling of unmatched deliveries. -/
 structure AwaitPolicy where
@@ -226,7 +226,7 @@ structure AwaitPolicy where
   duplicate : Disposition := .reusePriorDisposition
   /-- No such target instance. -/
   missing : MissingTarget := .reject
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Lifecycle role of a child process. -/
 inductive Purpose where
@@ -236,7 +236,7 @@ inductive Purpose where
   | compensation
   /-- Resolve an ambiguous result. -/
   | reconciliation
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Ownership of cancellation at a child boundary. -/
 inductive Ownership where
@@ -244,7 +244,7 @@ inductive Ownership where
   | propagate
   /-- Child proceeds independently. -/
   | detach
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Exact child declaration and its terminal request protocol. -/
 structure Child where
@@ -258,7 +258,7 @@ structure Child where
   failed : String
   /-- Cancellation propagation. -/
   cancellation : Ownership := .propagate
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Handling of failed partition children. -/
 inductive PartitionFailure where
@@ -266,7 +266,7 @@ inductive PartitionFailure where
   | failFast
   /-- Observe all outcomes. -/
   | awaitAll
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Explicitly bound work over a collection of partition values. -/
 structure Partitions where
@@ -286,7 +286,7 @@ structure Partitions where
   failure : PartitionFailure
   /-- Optional selector of a capacity domain. -/
   capacity : Option ValuePath := none
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Optional loop-carried value with one contract across activations. -/
 structure LoopState where
@@ -296,7 +296,7 @@ structure LoopState where
   next : ValuePath
   /-- Binding supplied to the next activation. -/
   output : Binding
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Cross-activation progression with explicit termination budgets. -/
 structure Recurrence where
@@ -312,7 +312,7 @@ structure Recurrence where
   maxUnchanged : Nat
   /-- Optional carried state. -/
   state : Option LoopState := none
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- A named branch of a scheduled fork. Its entry can lead to any instruction,
 including a wait or another scheduled fork. -/
@@ -323,7 +323,7 @@ structure ScheduledBranch where
   entry : Continuation
   /-- Restrict parallelism in one named domain. -/
   capacity : Option String := none
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Adapter instructions with named continuation targets. They are visible
 to analyzers even on hosts without the corresponding execution capabilities. -/
@@ -361,7 +361,7 @@ inductive Effect where
   | repeatAcrossActivation (policy : Recurrence) (again completed exhausted stalled : Continuation)
   /-- Run the declared cleanup process on cancellation. -/
   | cancellationFinalizer (child : Child)
-  deriving Lean.ToJson
+  deriving Lean.ToJson, BEq
 
 /-- Reject zero work, impossible admission bounds and ambiguous capacity identities. -/
 def WorkLimits.check (limits : WorkLimits) : Except String Unit := do

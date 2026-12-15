@@ -45,13 +45,15 @@ private def reordered := workflow "shipping/ship" 1 {
     return .confirmed
 }
 
--- Ignore the declaration location, which intentionally participates in
--- artifact identity. All labels and binding paths must agree exactly.
+-- Compare the linked payload directly, including labels and binding paths.
+-- The declaration location still participates in the artifact identity.
 private def equivalent : Bool :=
   let w := {durable with body := reordered.body, continuations := reordered.continuations}
   let app := {scheduled with workflows := [w]}
-  match scheduled.processModels, app.processModels with
-  | .ok a, .ok b => a == b
+  match scheduled.processDefinitions, app.processDefinitions with
+  | .ok #[a], .ok #[b] => a.definition == b.definition &&
+    a.definition.recovery == .continueAttempt && a.definition.finalizer == some cleanup &&
+    !a.definition.continuations.isEmpty && (a.definition.entry matches .effect (.request ..))
   | _, _ => false
 
 #guard equivalent

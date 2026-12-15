@@ -333,6 +333,55 @@ private def eitherRow : Workflow StoreKeys CheckResult :=
 #guard (batch.preflight ("sku1", "sku2", 2, ())).isOk
 #guard (diagnostic { store with workflows := [check, fulfill, ready, batch] }) == ""
 
+-- Inspect a linked graph without decoding wire tags. The inner command
+-- keeps its versioned reference, while the exit keeps a semantic enum case.
+private def linkedReservation : Bool := Id.run do
+  let .ok #[_, doc, _] := store.processDefinitions | return false
+  let d := doc.definition
+  let .perform (.evaluateRelation query (.request "order") none)
+      (.perform (.invokeTransition op (.request "sku") args) _ (.done missing)) _ := d.entry
+    | return false
+  return doc.target == ⟨fulfill.id, fulfill.revision⟩ && doc.source == fulfill.source &&
+    d.input.fields.map (·.spec) == [Units] && d.result == FulfillmentResult &&
+    query == ⟨orderSummary.id, orderSummary.revision⟩ && op == ⟨reserve.id, reserve.revision⟩ &&
+    args == [("quantity", .input (.request "quantity"))] && missing.id == "unavailable"
+
+#guard linkedReservation
+
+-- A source move is harmless for linking. A changed predicate or recovery
+-- policy with the same ID, revision and result contract is a different process.
+private def batchLink (w : Workflow BatchRequest CheckResult) : String :=
+  diagnostic { store with workflows := [batch], endpoints := [.jsonLines "batch" w] }
+
+#guard batchLink {batch with source := "elsewhere.lean:1"} == ""
+#guard batchLink {batch with recovery := .continueAttempt} == "conflicting definition for 'store/batch@1'"
+#guard batchLink {batch with body := match batch.body with
+    | .choice _ yes no => .choice (.le (.left (path% units)) (.lit 5)) yes no
+    | body => body} == "conflicting definition for 'store/batch@1'"
+
+-- A fully literal command is checked directly against its command contract.
+private def literalReservation (quantity : Int) : Workflow CheckRequest CheckResult :=
+  { id := "test/literal", revision := 1
+    body := .perform (.invoke reserve (path% sku) (.cons (.lit quantity) (.lit ())))
+      (.done (CheckResult.member "present")) (.done (CheckResult.member "unknown")) }
+
+private def literalLink (quantity : Int) : String :=
+  diagnostic { store with
+    workflows := [literalReservation 1]
+    endpoints := [.jsonLines "reserve" (literalReservation quantity)] }
+
+#guard literalLink 1 == ""
+#guard literalLink 0 == "inventory/reserve: invalid workflow command"
+#guard literalLink 2 == "conflicting definition for 'test/literal@1'"
+
+-- Choices and terminals are indexed by their respective contracts.
+example : True := by
+  fail_if_success
+    let _ : IR.Process.Flow CheckResult := .done (FulfillmentResult.member "submitted")
+  fail_if_success
+    let _ : IR.Process.Test .flag := .le (.lit "1") (.lit 2)
+  trivial
+
 -- The interpreter chooses the same outcome independently of branch order.
 private def observed (w : Workflow StoreKeys CheckResult) : Option String :=
   (w.run (m := Except String) "local" ("1", "sku1", ()) fun

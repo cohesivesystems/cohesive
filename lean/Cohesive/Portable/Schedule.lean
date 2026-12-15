@@ -86,17 +86,17 @@ private def isInteger (field : String) : Shape → Bool
   | .field name (.scalar .integer) rest => name == field || isInteger field rest
   | .field _ _ rest => isInteger field rest
 
-private def node (w : Workflow input result) (label : String) :
-    Except String (Workflow.Body input.shape result) :=
+private def node (w : IR.Process.Definition) (label : String) :
+    Except String (Flow w.result) :=
   match w.continuations.lookup label with
   | some b => pure b
   | none => throw s!"unknown continuation '{label}'"
 
-private def failure (w : Workflow input result) (label : String) : Except String String := do
+private def failure (w : IR.Process.Definition) (label : String) : Except String String := do
   let .fail value ← node w label | throw s!"{label}: expected failure exit"
   return value.wire
 
-private def cut (w : Workflow input result) (label : String) : Except String IR.Process.Effect := do
+private def cut (w : IR.Process.Definition) (label : String) : Except String IR.Process.Effect := do
   let .effect instruction ← node w label | throw s!"{label}: expected scheduled instruction"
   return instruction
 
@@ -115,13 +115,14 @@ private def table (confirmed refused timedOut : String) (child : Child) : Json :
 publication and a timed interaction. Reject any policy or data dependency
 that the journal adapter cannot implement. The accepted outcome must lead to
 the fork and the refused outcome directly to a failure exit. -/
-def compile (w : Workflow input result) : Except String Json := do
-  w.checkStandalone
+private def project (doc : Document) : Except String Json := do
+  let w := doc.definition
+  let input := w.input
   unless input.fields.isEmpty do throw "schedule adapter does not support refined inputs"
   let some child := w.finalizer | throw "expected an explicit finalizer"
   unless w.recovery == .continueAttempt do throw "expected continueAttempt recovery"
   let .propagate := child.cancellation | throw "detached finalizer unsupported"
-  let .effect entry := w.body | throw "expected a request"
+  let .effect entry := w.entry | throw "expected a request"
   let .request request payload (some receipt) (some site) [x, y] := entry
     | throw "expected a scoped request with a receipt and two outcomes"
   plain entry
@@ -153,7 +154,7 @@ def compile (w : Workflow input result) : Except String Json := do
   unless path.binding == receipt.name && path.fields.isEmpty && ack.target == joinId do
     throw "event must publish the settled receipt and proceed to the join"
   let .awaitMatch [c, d] retention := wait | throw "expected interaction and timer"
-  unless toJson retention == toJson ({retentionMs := retention.retentionMs} : AwaitPolicy) do
+  unless retention == ({retentionMs := retention.retentionMs} : AwaitPolicy) do
     throw "unsupported late, stale or duplicate delivery policy"
   let (incoming, timer) := match c.source with
     | .interaction .. => (c, d)
@@ -167,11 +168,15 @@ def compile (w : Workflow input result) : Except String Json := do
   let deliveryFirst := incoming.priority < timer.priority ||
     (incoming.priority == timer.priority && incoming.id < timer.id)
   return Json.mkObj [
-    ("workflow", toJson (⟨w.id, w.revision⟩ : IR.Process.Ref)), ("source", toJson w.source),
+    ("workflow", toJson doc.target), ("source", toJson doc.source),
     ("input", ← lowerWorkflowInput input.shape), ("request", toJson request), ("scope", toJson site.scope),
     ("accept", toJson yes.caseId), ("refuse", toJson no.caseId), ("receipt", toJson receipt.schema),
     ("event", toJson event), ("signal", toJson signal), ("deadline", toJson field),
     ("deliveryFirst", toJson deliveryFirst), ("retentionMs", toJson retention.retentionMs),
     ("cleanup", toJson child), ("machine", table resultValue.wire refused timedOut child)]
+
+/-- Link once and project the admitted process IR into a schedule. -/
+def compile (w : Workflow input result) : Except String Json :=
+  w.lowerStandalone >>= project
 
 end Cohesive.Portable.Schedule

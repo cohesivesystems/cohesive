@@ -261,13 +261,37 @@ ResultName ... }` form still expands to a typed workflow with the binder
 
 ### Inspect process capabilities
 
-Use `#eval store.checkLinks` for fast feedback without Z3. Use
-`#eval store.processModels` to inspect the derived process graph. The
-[linker](Cohesive/Portable/Link.lean) checks every local symbol, including
-private steps, against the registered definition. It checks input usage,
-terminal cases, continuation reachability, join ownership, thresholds and
-work limits. Branches and labeled blocks lower in stable identity order.
-Rebuild previously linked workflow artifacts to get the new process format.
+Use `#eval store.checkLinks` for fast feedback without Z3. To inspect a
+workflow in Lean, import `Examples.Store` and select the parts you need.
+
+```lean
+#eval store.processDefinitions.map fun docs =>
+  docs.map fun doc =>
+    (doc.target.id, doc.target.revision, doc.definition.input.shape.names,
+     doc.definition.result.id, doc.definition.continuations.map Prod.fst)
+```
+
+The [linker](Cohesive/Portable/Link.lean) turns the authored `Workflow.Body`
+into an [`IR.Process.Definition`](Cohesive/Portable/WorkflowIR.lean).
+Each `Document` pairs that payload with its exact target and source location.
+For example, the reservation in `store/fulfill` becomes an `invokeTransition`
+task targeting `inventory/reserve@1`. Its key is the request's `sku` and its
+`quantity` argument selects the request's `quantity`. A row selector is a
+distinct case. The terminal `unavailable` still belongs to the fulfillment
+result enum. Only the [JSON projection](Cohesive/Portable/WorkflowJson.lean)
+turns it into the token `"Unavailable"`. Use `#eval store.processModels`
+to inspect that wire representation.
+
+As in the [C# process IR](../src/Cohesive.Processes/IR/ProcessDefinition.cs),
+linking compares semantic payloads independently of declaration locations.
+Lean keeps lexical control flow as a tree and names resumption blocks. A child
+call carries its exact reference, arguments and result mapping. The linker
+checks the referenced body against the declaration before discarding the
+authoring closure. It checks input usage, terminal cases, continuation
+reachability, join ownership, thresholds and work limits. Branches and labeled
+blocks lower in stable identity order. Source locations still affect the
+packaged bytes. Command and query links currently retain their own serialization
+checks. The Rust artifact format and workflow syntax are unchanged.
 
 | Scope | Available behavior |
 | --- | --- |
@@ -283,8 +307,9 @@ and evaluate `Shipping.scheduled.processModels`. The
 contract references and binding paths. The HTTP and JSON Lines host
 rejects an application that requires a scheduler.
 
-A separate [schedule compiler](Cohesive/Portable/Schedule.lean) admits
-one bounded profile. A request settles, then publication and a timed
+The [schedule compiler](Cohesive/Portable/Schedule.lean) consumes the same
+typed definition via `Workflow.lowerStandalone` and admits one bounded
+profile. A request settles, then publication and a timed
 interaction proceed in parallel with an all-join and a cancellation
 finalizer. It checks receipt use, deadlines, control transfers, scope and
 the supported policy choices. Lean reduces the graph to a finite table
