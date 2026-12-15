@@ -804,7 +804,20 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
     {
         ArgumentNullException.ThrowIfNull(contract);
         ArgumentNullException.ThrowIfNull(payload);
-        return Emit(Context.NextConventionId("emit"), contract.Document.Reference, payload,
+        return Emit(Context.NextConventionId("emit"), contract, payload,
+            sourceFile, sourceLine, sourceMember);
+    }
+
+    /// <summary>Pin both the emission node ID and the typed document used by a command.</summary>
+    public TransitionSequenceBuilder<TEntity, TInput, TOutcome> Emit<TPayload>(
+        ExecutionNodeId id, AuthoredDomainEventContract<TPayload> contract,
+        Expression<Func<TEntity, TInput, TPayload>> payload,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "")
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        Context.EventCatalog?.TryAdd(contract.Document.Reference, contract.Document);
+        return Emit(id, contract.Document.Reference, payload,
             sourceFile, sourceLine, sourceMember);
     }
 
@@ -829,6 +842,8 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
     {
         ArgumentNullException.ThrowIfNull(contract);
         ArgumentNullException.ThrowIfNull(payload);
+        if (Context.EventCatalog is { } catalog && !catalog.ContainsKey(contract))
+            throw new ArgumentException("Commands require a typed event contract. Use Transition for external references.", nameof(contract));
         Add(
             new EmitTransitionNode(id, contract, Context.Translate(payload)),
             Context.Source(sourceFile, sourceLine, sourceMember, $"Emission '{id.Value}'"));
@@ -1414,6 +1429,16 @@ internal sealed class TransitionAuthoringContext<TEntity, TInput, TOutcome>
     readonly IClrTypeRefMapper typeRefMapper;
     readonly Shape entityShape;
     int conventionOrdinal;
+    internal Dictionary<ExecutionDefinitionReference, ExecutionDefinitionDocument>? EventCatalog { get; set; }
+
+    internal AuthoredDomainEventContract<TPayload> ConventionalEvent<TPayload>()
+    {
+        if (EventCatalog is null)
+            throw new InvalidOperationException("Implicit event contracts require Command. Use an explicit contract for Transition.");
+        return InteractionContractAuthoring.CreateDomainEvent<TPayload>(
+            new($"{entityShape.Id.Value}/events/{EntityCommandAuthoring.Name(typeof(TPayload))}"), metadata.RevisionId);
+    }
+
 
     internal ExecutionNodeId NextConventionId(string kind) =>
         new($"{metadata.BodyId.Value}/auto/{kind}/{(++conventionOrdinal).ToString(System.Globalization.CultureInfo.InvariantCulture)}");

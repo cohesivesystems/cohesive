@@ -25,6 +25,26 @@ public sealed class DomainEntity<T> where T : notnull
     /// <summary>Canonical entity definition shared by transition and storage bindings.</summary>
     public EntityDefinition Definition { get; }
 
+    /// <summary>Use the entity ID, kebab-case command name and revision 1 unless overridden.</summary>
+    /// <remarks>Pin IDs before renaming CLR types. Register only one definition per ID and revision.</remarks>
+    public EntityCommand<T, TInput, TOutcome> Command<TInput, TOutcome>(
+        Action<TransitionBuilder<T, TInput, TOutcome>> configure,
+        string? id = null, string revision = "1",
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "")
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var events = new Dictionary<ExecutionDefinitionReference, ExecutionDefinitionDocument>();
+        var prefix = Definition.Shape.Id.Value;
+        var transition = Transition<TInput, TOutcome>(new(id ?? $"{prefix}/{EntityCommandAuthoring.Name(typeof(TInput))}"),
+            new(revision), steps =>
+            {
+                steps.Context.EventCatalog = events;
+                configure(steps);
+            }, sourceFile, sourceLine, sourceMember);
+        return new(transition, events.Values);
+    }
+
     /// <summary>Authors a transition with a typed invocation payload.</summary>
     /// <typeparam name="TInput">Invocation payload.</typeparam>
     /// <typeparam name="TOutcome">Decision outcome.</typeparam>

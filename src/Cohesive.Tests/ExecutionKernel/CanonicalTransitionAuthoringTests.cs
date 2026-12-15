@@ -33,6 +33,21 @@ public sealed class CanonicalTransitionAuthoringTests
     sealed record Shipped(long Quantity, string Unit);
 
     [Fact]
+    public void Command_conventions_lower_to_the_explicit_transition_and_event()
+    {
+        var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
+        var prefix = orders.Definition.Shape.Id.Value;
+        var contract = InteractionContractAuthoring.CreateDomainEvent<Shipped>(new($"{prefix}/events/shipped"), new("1"));
+        var compact = orders.Command<Ship, long>(t => t.Emit((_, c) => new Shipped(c.Quantity, "each")).Return(1L));
+        var explicitForm = orders.Transition<Ship, long>(new($"{prefix}/ship"), new("1"),
+            t => t.Emit(contract, (_, c) => new Shipped(c.Quantity, "each")).Return(1L));
+        Assert.True(compact.Transition.IsValid, Format(compact.Transition.Validation));
+        Assert.Equal(explicitForm.Reference, compact.Transition.Reference);
+        Assert.Equal(contract.Document.Reference, Assert.Single(compact.Events).Reference);
+        Assert.Empty(orders.Command<Ship, long>(t => t.Return(0L)).Events);
+    }
+
+    [Fact]
     public void UnnamedBranchesAndLocals_ShareOneDeterministicSequence()
     {
         var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
