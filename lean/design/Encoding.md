@@ -22,10 +22,13 @@ revision pins until both producer and host support migration.
 The [platform review](platform-review.md) defines identity and linkage.
 Follow the C# [execution document pattern](../../src/Cohesive.Transitions/IR/TransitionDefinitionDocuments.cs)
 by separating the payload from identity, source metadata and evidence.
-Lean workflows and transitions already share a typed document and scalar
-expression language.
-Finish migrating entity, query and endpoint documents before treating the
-whole application as independent of JSON.
+Lean workflows and transitions share a typed document and scalar expression
+language. [Entity contracts](../Cohesive/Portable/EntityIR.lean) resolve
+selectors and [schema refinements](../Cohesive/Portable/SchemaIR.lean) before
+encoding. Point reads and initializers compare typed owners and payloads.
+[JSON projection](../Cohesive/Portable/EntityJson.lean) chooses where to
+place catalogs, field bindings and creation rows. Logical query plans,
+endpoint bindings and application framing still depend on JSON.
 
 ## Identity and framing
 

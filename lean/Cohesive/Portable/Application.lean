@@ -120,9 +120,13 @@ structure TransitionModel (s c : Schema) (event outcome : Contract) where
   /-- Defaults and command rules applied before the transition. Schema refinements also apply. -/
   input : InputContract c := {}
 
+/-- A concrete observation must satisfy all refinements and the entity invariant. -/
+def safeObservation (s : Schema) (inv : Expr s.shape .nil flag) (row : Record s.shape) : Bool :=
+  inv.eval row () && (({} : InputContract s).violations row).isEmpty
+
 /-- Both schema refinements and the application invariant must hold. -/
 def TransitionModel.safe (app : TransitionModel s c e o) (x : Record s.shape) : Bool :=
-  app.invariant.eval x () && (({} : InputContract s).violations x).isEmpty
+  safeObservation s app.invariant x
 
 /-- Search the finite tree of commands from a seed. Return the shortest prefix on
 the first failing path. Rejected commands leave the snapshot unchanged, so their

@@ -330,8 +330,8 @@ checks the referenced body against the declaration before discarding the
 authoring closure. It checks input usage, terminal cases, continuation
 reachability, join ownership, thresholds and work limits. Branches and labeled
 blocks lower in stable identity order. Source locations still affect the
-packaged bytes. Command links use typed definitions too. Point reads, initializers and
-catalog queries still use serialized comparisons. The Rust artifact format and workflow syntax are unchanged.
+packaged bytes. Commands, point reads and initializers use typed comparisons.
+Catalog queries still compare their serialized plans.
 
 | Scope | Available behavior |
 | --- | --- |
@@ -430,6 +430,49 @@ supports one root per module and no refinements on reference targets.
 See the [partitioned HTTP example](../rust/README.md#partitioned-entities).
 Run `lake build Examples.Fulfillment` followed by
 `lake env lean Tests/Entities.lean` for the positive and negative type checks.
+
+### Inspect the entity before encoding
+
+Use `Schema.lower` for a flat row, `EntityModule.lower` for one module in a
+known partition, or `Application.entityDefinitions` to check the full set of
+links and inspect the modules in application order. All three return
+`Except String` and run without a solver or a host.
+
+```lean
+import Examples.Benchmark
+
+#eval Benchmark.reservations.lower "local" |>.map fun d =>
+  (d.root.id, d.references.map (fun r => (r.field, r.target.id)),
+   d.creates.map (·.target.id))
+-- Except.ok ("example/reservation", [("orderId", "example/order"),
+--   ("sku", "example/inventory")], ["fulfillment/initial"])
+```
+
+The [schema definition](Cohesive/Portable/SchemaIR.lean) retains field order,
+enum cases and the full refinement at each constrained field. A refinement
+ID has one revision, diagnostic and inclusive bound throughout the application.
+[Lowering](Cohesive/Portable/EntityLower.lean) checks unique field names,
+ordered bindings, signed 64-bit integers and unsigned 32-bit UTF-16 lengths.
+A [single contract](Cohesive/Portable/EntityIR.lean) pairs the row schema with
+its key policy. Commands, reads and initializers share this contract. The
+linker rejects conflicting contracts under one ID even when a second use
+comes from a reference or a catalog query.
+
+A seed has a complete key. Local IDs may repeat across partitions. A creation
+template leaves its identity vacant and fixes the application partition.
+Lean checks both kinds of rows against the invariant, field refinements and
+reference key syntax. A reference through the identity itself receives its
+value when the host fills the vacant slot. The repository still has to check
+absence and validate the completed candidate before committing it.
+
+This follows C# [shape graph binding](../src/Cohesive.Transitions/Model/EntityShapeGraphBinding.cs)
+for exact declarations and [creation](../src/Cohesive.Transitions/Execution/TransitionReferenceInterpreter.cs)
+on an absent subject. The portable profile covers direct, same-partition
+references and literal initial rows. The [current encoding](Cohesive/Portable/EntityJson.lean)
+carries root refinements with commands. It cannot preserve refinements on a
+reference target or catalog query source, so those uses fail during lowering.
+[Executable examples](Examples/Proofs/PortableEntity.lean) cover these contracts
+and conflicting declarations.
 
 ## Read a projected row
 

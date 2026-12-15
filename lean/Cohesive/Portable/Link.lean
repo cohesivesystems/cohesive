@@ -20,8 +20,8 @@ private abbrev Target := IR.Ref
 private inductive Definition where
   | catalog (model : Json)
   | command (model : IR.Transition.Definition)
-  | query (owner projection : Json)
-  | create (owner initial : Json)
+  | query (model : IR.ReadDefinition)
+  | create (model : IR.Initializer)
   | workflow (definition : IR.Process.Definition)
   deriving BEq
 
@@ -52,16 +52,16 @@ private def commandSymbol {s : Schema} {root : Binding s} (op : Command root cmd
   return ⟨doc.target, .command doc.definition⟩
 
 private def querySymbol (q : IR.PointRead root) : Except String Symbol := do
-  return ⟨⟨q.id, q.revision⟩, .query (← lowerEntityContract root) (← q.lower)⟩
+  let (d, _) ← q.definition.run {}
+  return ⟨d.target, .query d⟩
 
 private def catalogSymbol (q : CatalogQuery db params result) : Except String Symbol := do
   let model ← q.plan.lowerQuery q.id q.revision q.source
   return ⟨⟨q.id, q.revision⟩, .catalog model⟩
 
-private def createTarget (c : IR.Create root) : Target := ⟨c.id, c.revision⟩
-
 private def createSymbol {root : Entity s} (c : IR.Create root) : Except String Symbol := do
-  return ⟨createTarget c, .create (← lowerEntityContract root) (encode s.shape c.initial)⟩
+  let (d, _) ← c.definition.run {}
+  return ⟨d.target, .create d⟩
 
 -- Turn the structured body into an inspectable process. Branch order is
 -- canonical. Scope and endpoint names never enter the task definitions.
@@ -147,9 +147,7 @@ private def definition (input : Schema) (result : EnumSchema) (entry : IR.Proces
     (blocks : List (String × IR.Process.Flow result)) (recovery : IR.Process.Recovery)
     (finalizer : Option IR.Process.Child) : Except String IR.Process.Definition := do
   checkWorkflowInput input.shape
-  let _ ← registerRefinements {} input
-  unless input.fields.all (·.path.directName.isSome) do throw "nested paths are unsupported"
-  return ⟨input, result, entry, blocks, recovery, finalizer⟩
+  return ⟨← input.lower, result, entry, blocks, recovery, finalizer⟩
 
 private def flow (symbols : Symbols) (scope : Scope) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
@@ -405,57 +403,51 @@ private def bindings (table : Symbols) (entries : List Endpoint) : Except String
       result := result.push (Json.mkObj [("http", Json.arr #[.str name, .str path, toJson target, codes])])
   return result
 
-private def readSymbol : (b : Binding s) → b.Query → Except String Symbol
-  | .declared .., q => querySymbol q
-  | .external _, q => nomatch q
+-- Pair each lowered module with the source needed for transition verification.
+private structure Linked where
+  entities : Array (EntityModule × IR.EntityDefinition)
+  workflows : Array IR.Process.Document
+  endpoints : Array Json
 
-private def initializerSymbol : (b : Binding s) → b.Create → Except String Symbol
-  | .declared .., c => createSymbol c
-  | .external _, c => nomatch c
-
-private def symbols (app : Application) : Except String (Symbols × Array IR.Process.Document) := do
+private def link (app : Application) : Except String Linked := do
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
       (app.entities.isEmpty && app.queries.isEmpty) || app.endpoints.isEmpty then
     throw "expected a named, versioned application with entities or queries and endpoints"
   let mut result := ({} : Symbols)
-  let mut roots := ([] : List String)
+  let mut roots : Std.TreeSet String := {}
+  let mut contracts : Std.TreeMap String IR.EntityContract := {}
+  let mut entities := #[]
   let mut refinements := ({} : Std.TreeMap String Refinement)
   for group in app.entities do
     if roots.contains group.root.id then throw s!"duplicate entity '{group.root.id}'"
-    roots := group.root.id :: roots
-    refinements ← registerRefinements refinements group.schema
-    for .pack (cmd := cmd) op in group.transitions do
-      refinements ← registerRefinements refinements cmd
-      result ← register result (← commandSymbol op)
-    for q in group.queries do result ← register result (← readSymbol group.root q)
-    for c in group.creates do result ← register result (← initializerSymbol group.root c)
-  for .pack q in app.queries do result ← register result (← catalogSymbol q)
+    roots := roots.insert group.root.id
+    let d ← group.lower app.partition
+    contracts ← d.register contracts
+    refinements ← d.root.schema.register refinements
+    for .pack op in group.transitions do
+      let doc ← op.lower
+      refinements ← doc.definition.input.register refinements
+      result ← register result ⟨doc.target, .command doc.definition⟩
+    for q in d.queries do result ← register result ⟨q.target, .query q⟩
+    for c in d.creates do result ← register result ⟨c.target, .create c⟩
+    entities := entities.push (group, d)
+  for .pack (db := db) q in app.queries do
+    for ⟨_, source⟩ in db.entries do
+      let (contract, _) ← (IR.entityContract source).run {}
+      contracts ← contract.register contracts
+    result ← register result (← catalogSymbol q)
   let mut workflows := #[]
   let mut dependencies := []
   for w in app.workflows do
-    let .pack (input := input) _ := w
-    refinements ← registerRefinements refinements input
     let (doc, children) ← lowerWorkflow result w
+    refinements ← doc.definition.input.register refinements
     dependencies := children ++ dependencies
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
-  return (result, workflows)
+  return ⟨entities, workflows, ← bindings result app.endpoints⟩
 
-private def lowerRead : (b : Binding s) → b.Query → Except String Json
-  | .declared .., q => q.lower
-  | .external _, q => nomatch q
-
-private def lowerCreate (partition : String) (inv : Expr s.shape .nil flag) :
-    (b : Binding s) → b.Create → IO Json
-  | .external _, c => nomatch c
-  | .declared root _, c => do
-    unless root.partition.read c.initial == partition &&
-        inv.eval c.initial () && (({} : InputContract s).violations c.initial).isEmpty do
-      throw (IO.userError s!"{c.id}: unsafe or out-of-scope initializer")
-    pure (toJson (createTarget c, encode s.shape c.initial))
-
-private def moduleJson (app : Application) (group : EntityModule) : IO Json := do
+private def moduleJson (app : Application) (group : EntityModule) (d : IR.EntityDefinition) : IO Json := do
   let mut transitions := #[]
   let mut state := Json.null
   for .pack op in group.transitions do
@@ -464,26 +456,27 @@ private def moduleJson (app : Application) (group : EntityModule) : IO Json := d
     if transitions.isEmpty then state := Json.mkObj shared
     transitions := transitions.push (Json.mkObj (("revision", toJson op.revision) :: operation))
   if transitions.isEmpty then throw (IO.userError s!"{group.root.id}: expected at least one transition")
-  let queries ← IO.ofExcept (group.queries.mapM (lowerRead group.root))
-  let creates ← group.creates.mapM (lowerCreate app.partition group.invariant group.root)
+  let queries ← IO.ofExcept (d.queries.mapM Wire.readDefinition)
+  let creates := d.creates.map Wire.initializerJson
   return Json.mkObj [("state", state), ("transitions", .arr transitions),
     ("queries", toJson queries), ("creates", toJson creates)]
 
-private def link (app : Application) : Except String (Array IR.Process.Document × Array Json) := do
-  let (table, workflows) ← symbols app
-  return (workflows, ← bindings table app.endpoints)
-
-/-- Check membership, exact definitions, workflow contracts and route conflicts
-in Lean without running a solver. Export additionally verifies each transition
-and checks initializers. The host still admits the resulting artifact. -/
+/-- Check exact declarations, seeds, initializers, workflow contracts and
+route conflicts without a solver. Export additionally verifies transitions.
+The host still admits the resulting artifact. -/
 def Application.checkLinks (app : Application) : Except String Unit := do
   let _ ← link app
   return ()
 
+/-- Inspect linked entity definitions in application order. Every shared
+entity ID resolves to one exact contract across roots, links and query sources. -/
+def Application.entityDefinitions (app : Application) : Except String (Array IR.EntityDefinition) := do
+  return (← link app).entities.map Prod.snd
+
 /-- Inspect linked process definitions in application order, before encoding.
 This performs the same local contract, link and route checks as export. -/
 def Application.processDefinitions (app : Application) : Except String (Array IR.Process.Document) := do
-  return (← link app).1
+  return (← link app).workflows
 
 /-- Inspect derived process bodies as JSON, including scheduler-only instructions.
 This checks local symbols and control transfers without invoking a solver or host.
@@ -496,9 +489,9 @@ def Application.processModels (app : Application) : Except String Json := do
 compact application artifact. Linking and solver failures emit no partial model.
 The verification markers cover individual transitions, not workflow atomicity. -/
 def Application.exportVerified (app : Application) : IO Unit := do
-  let (workflows, endpoints) ← IO.ofExcept (link app)
+  let ⟨entities, workflows, endpoints⟩ ← IO.ofExcept (link app)
   let models ← IO.ofExcept (workflows.mapM IR.Process.Document.toJsonPair)
-  let modules ← app.entities.mapM (moduleJson app)
+  let modules ← entities.mapM fun (group, d) => moduleJson app group d
   let queries ← app.queries.mapM fun (.pack q) => IO.ofExcept (q.plan.lowerQuery q.id q.revision q.source)
   IO.println (Json.mkObj [("queries", toJson queries), ("application", toJson (⟨app.id, app.revision⟩ : Target)),
     ("partition", .str app.partition), ("entities", toJson modules),

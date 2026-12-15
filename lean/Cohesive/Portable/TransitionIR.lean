@@ -1,5 +1,4 @@
-import Cohesive.Portable.Expression
-import Cohesive.Portable.IR
+import Cohesive.Portable.EntityIR
 
 /-!
 # Finite transition IR
@@ -10,13 +9,8 @@ module supplies its invariant, seeds, references and repository separately.
 -/
 namespace Cohesive.Portable.IR.Transition
 
-/-- An external key or a versioned root with in-record key selectors. -/
-inductive Subject where
-  /-- The adapter supplies identity separately. -/
-  | external (id : String)
-  /-- The row owns both key fields. Neither can be written by a command. -/
-  | declared (root : Ref) (identity partition : String)
-  deriving BEq
+/-- Transitions use the owning entity's portable identity policy. -/
+abbrev Subject := IR.Subject
 
 /-- The left binding is the original observation and the right binding is
 the normalized command. Each selector identifies one direct scalar field. -/
@@ -140,12 +134,10 @@ structure Rule where
 /-- The semantic payload compared during command linking. Source, route,
 repository and verification evidence belong to the enclosing application. -/
 structure Definition where
-  /-- Owner and key policy. -/
-  subject : Subject
-  /-- Original state shape with its refinements. -/
-  observation : Schema
+  /-- The same exact observation and key contract used by reads and initializers. -/
+  owner : EntityContract
   /-- Normalized command shape with its refinements. -/
-  input : Schema
+  input : SchemaDefinition
   /-- Missing-key and explicit-null substitutions in declaration order. -/
   defaults : List Default
   /-- Additional ordered input requirements. -/
@@ -157,9 +149,15 @@ structure Definition where
   /-- Run only when every guard passed. -/
   body : Body outputs
 
+/-- Identity policy for the addressed observation. -/
+def Definition.subject (d : Definition) : Subject := d.owner.subject
+
+/-- The original state shape with its refinements. -/
+def Definition.observation (d : Definition) : SchemaDefinition := d.owner.schema
+
 instance : BEq Definition where
-  beq a b := a.subject == b.subject && sameSchema a.observation b.observation &&
-    sameSchema a.input b.input && a.defaults == b.defaults && a.rules == b.rules &&
+  beq a b := a.owner == b.owner &&
+    a.input == b.input && a.defaults == b.defaults && a.rules == b.rules &&
     if h : b.outputs = a.outputs then
       a.guards == (h ▸ b.guards) && a.body == (h ▸ b.body)
     else false

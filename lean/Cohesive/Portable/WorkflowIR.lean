@@ -1,4 +1,5 @@
 import Cohesive.Portable.Expression
+import Cohesive.Portable.SchemaIR
 import Cohesive.Portable.Process
 
 /-!
@@ -53,20 +54,6 @@ inductive Field where
 /-- Workflow predicates share the portable scalar language. The local
 workflow profile rejects arithmetic without overflow evidence at admission. -/
 abbrev Test := Expression Field
-
-mutual
-  private def sameValue : (k : Contract) → Value k → Value k → Bool
-    | .scalar k, a, b => k.equal a b
-    | .object s, a, b => sameRecord s a b
-    | .optional _, none, none => true
-    | .optional s, some a, some b => sameRecord s a b
-    | .optional _, _, _ => false
-    | .collection s, a, b => List.isEqv a b (sameRecord s)
-
-  private def sameRecord : (s : Shape) → Record s → Record s → Bool
-    | .nil, _, _ => true
-    | .field _ k rest, a, b => sameValue k a.1 b.1 && sameRecord rest a.2 b.2
-end
 
 /-- Payloads may copy a field or supply a typed constant, including enum
 cases and collections. They cannot evaluate arbitrary code at dispatch. -/
@@ -152,7 +139,7 @@ inductive Flow (result : EnumSchema) where
 closures, source locations, endpoint names or serialized nodes are retained. -/
 structure Definition where
   /-- Ordered request shape with field refinements. -/
-  input : Schema
+  input : SchemaDefinition
   /-- Exact enum including semantic case IDs and wire tokens. -/
   result : EnumSchema
   /-- Control flow on the first activation. -/
@@ -166,7 +153,7 @@ structure Definition where
 
 instance : BEq Definition where
   beq a b :=
-    sameSchema a.input b.input &&
+    a.input == b.input &&
     a.recovery == b.recovery && a.finalizer == b.finalizer &&
     if h : b.result = a.result then
       a.entry == (h ▸ b.entry) && a.continuations == (h ▸ b.continuations)

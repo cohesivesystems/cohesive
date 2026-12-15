@@ -10,7 +10,7 @@ where
   emptyPath : ∀ {t}, Path .nil t → False
     | _, .down p _ => emptyPath p
 
-/-- Check seeds, command feasibility, arithmetic safety and preservation of the state
+/-- After lowering checks the seeds, verify command feasibility, arithmetic safety and preservation of the state
 invariant. The solver domain conservatively omits length and count rules. A witness
 outside those rules leaves verification pending.
 
@@ -21,9 +21,6 @@ private def verify (app : TransitionModel s c e o) : IO Unit := do
   let stateDomain : Expr s.shape c.shape flag :=
     Expr.subst (.lit ()) noCommand .left ({} : InputContract s).domain
   let inv := if s.fields.isEmpty then inv else Expr.both inv stateDomain
-  for (id, x) in app.seeds.map app.entity.seed do
-    unless app.safe x do
-      throw (IO.userError s!"{app.source}: initial invariant failed for {id}")
   let domain : Expr s.shape c.shape flag := Expr.subst (.lit ()) noCommand .right app.input.domain
   unless app.input.effectiveRules.isEmpty do
     unless ← SMT.satisfiable (.both (Arithmetic.inputs .nil c.shape) app.input.domain) do

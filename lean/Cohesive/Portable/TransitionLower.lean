@@ -10,59 +10,20 @@ length obligations outside the SMT abstraction.
 -/
 namespace Cohesive.Portable
 
-/-- All uses of a refinement ID in one application must agree on its exact
-revision, bounds and diagnostic, including uses across different operations. -/
-def registerRefinements (catalog : Std.TreeMap String Refinement) (s : Schema) :
-    Except String (Std.TreeMap String Refinement) := do
-  let mut specs := catalog
-  for field in s.fields do
-    let r := field.spec
-    if let some prev := specs[r.id]? then
-      unless prev = r do throw s!"conflicting definitions for refinement '{r.id}'"
-    specs := specs.insert r.id r
-  return specs
-
 namespace IR
 
-/-- Exact enum dependencies, collected while resolving fields and constants. -/
-abbrev Lower := StateT (Std.TreeMap String EnumSchema) (Except String)
+/-- Resolve either external identity or two distinct text selectors. -/
+def subjectOf : Binding s → Lower Subject
+  | .external id => do
+    if id.isEmpty then throw "empty entity identity"
+    return .external id
+  | .declared root _ => do
+    if root.revision >= 2^53 then throw s!"invalid entity revision '{root.id}@{root.revision}'"
+    return .declared ⟨root.id, root.revision⟩ (← direct root.identity) (← direct root.partition)
 
-/-- Each artifact binds a schema ID to one exact revision and definition. -/
-def registerEnum (e : EnumSchema) : Lower String := do
-  if let some other := (← get)[e.id]? then
-    unless other = e do throw s!"conflicting definitions for enum '{e.id}'"
-  else
-    modify (·.insert e.id e)
-  return e.id
+end IR
 
-/-- Register a literal's enum even if it appears only inside an expression. -/
-def useEnum (e : EnumSchema) : Lower Unit := discard (registerEnum e)
-
-/-- Resolve a selector in the flat executable profile. -/
-def direct (p : Path s k) : Lower String := do
-  let some name := p.directName | throw "nested paths are unsupported"
-  return name
-
-/-- Walk the same layout for admission and encoding. The visitor decides what
-to collect. Lists can only occur at the top of a command. -/
-def layout (scalar : Scalar → Lower α) (items : List (String × α) → α)
-    (allowLists : Bool) : Shape → Lower (List (String × α))
-  | .nil => pure []
-  | .field name (.scalar k) rest => do
-    return (name, ← scalar k) :: (← layout scalar items allowLists rest)
-  | .field name (.collection item) rest => do
-    unless allowLists do throw s!"{name}: collections supported only on root command fields"
-    let kind := items (← layout scalar items false item)
-    return (name, kind) :: (← layout scalar items true rest)
-  | .field name (.optional _) _ => throw s!"{name}: optional records require query runtime support"
-  | .field name _ _ => throw s!"{name}: unsupported object field"
-
-private def admit (allowLists : Bool) (s : Shape) : Lower Unit := do
-  let scalar : Scalar → Lower Unit := fun k => do
-    if let .enumeration e := k then useEnum e
-  discard (layout scalar (fun _ => ()) allowLists s)
-
-namespace Transition
+namespace IR.Transition
 
 private def term (expr : Expr s c (.scalar k)) : Lower (Term k) :=
   Expression.lower (fun p => Selection.left <$> direct p)
@@ -136,7 +97,11 @@ private def build (s c : Schema) (owner : Subject) (input : InputContract c)
     (exit : Expr s.shape c.shape o → Lower (Outcome out)) : Lower Definition := do
   let guards ← action.guards.mapM fun (p, r) => do pure (← term p, ← exit r)
   let program ← body s c owner emit exit action.body
-  return ⟨owner, s, c, ← input.defaults.mapM lowerDefault, ← input.rules.mapM rule, out, guards, program⟩
+  let observation ← schemaDefinition s
+  let command ← schemaDefinition c true
+  let _ ← ofExcept (observation.register {} >>= command.register)
+  return ⟨⟨owner, observation⟩, command, ← input.defaults.mapM lowerDefault, ← input.rules.mapM rule,
+    out, guards, program⟩
 
 private def action (s c : Schema) (owner : Subject) (input : InputContract c) :
     {e o : Contract} → Cohesive.Transition s.shape c.shape e o → Lower Definition
@@ -156,21 +121,9 @@ private def action (s c : Schema) (owner : Subject) (input : InputContract c) :
 time. Entity references and seeds belong to the enclosing entity module. -/
 def lower {s c : Schema} (binding : Binding s) (input : InputContract c)
     (t : Cohesive.Transition s.shape c.shape e o) : Lower Definition := do
-  admit false s.shape
-  admit true c.shape
-  let catalog ← ofExcept (registerRefinements {} s)
-  let _ ← ofExcept (registerRefinements catalog c)
-  unless s.fields.all (·.path.directName.isSome) && c.fields.all (·.path.directName.isSome) do
-    throw "nested paths are unsupported"
-  let owner ← (match binding with
-    | .external id => pure (.external id)
-    | .declared root _ => do
-      return .declared ⟨root.id, root.revision⟩ (← direct root.identity) (← direct root.partition)
-    : Lower Subject)
-  action s c owner input t
+  action s c (← subjectOf binding) input t
 
-end Transition
-end IR
+end IR.Transition
 
 /-- Inspect a command's portable IR without a route, entity seeds or SMT.
 Application export additionally verifies the owning module's invariant. -/

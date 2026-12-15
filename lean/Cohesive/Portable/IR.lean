@@ -23,10 +23,13 @@ structure Document (α : Type) where
   /-- Typed payload shared by interpreters. -/
   definition : α
 
-/-- Compare contracts after checking every refinement uses a direct path. -/
-def sameSchema (a b : Schema) : Bool :=
-  let constraints := fun (s : Schema) => s.fields.map fun f => (f.path.directName, f.spec)
-  a.shape == b.shape && constraints a == constraints b
+/-- An external key or a versioned root with in-record key selectors. -/
+inductive Subject where
+  /-- The adapter supplies identity separately. -/
+  | external (id : String)
+  /-- The row owns both key fields. Neither can be written by a command. -/
+  | declared (root : Ref) (identity partition : String)
+  deriving BEq
 
 /-- Look up one exact entity key and disclose only selected fields. Result names
 may differ from source names. The projection preserves each field's type. -/

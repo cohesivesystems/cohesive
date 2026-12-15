@@ -88,7 +88,7 @@ def Plan.lowerQuery {db : Catalog} (q : Plan db a r) (id : String) (revision : N
   let build : Lower Json := do
     let entities ← db.entries.mapM fun ⟨s, root⟩ => do
       unless s.fields.isEmpty do throw s!"{root.id}: query source refinements unsupported"
-      entitySpec root
+      entitySpec (← Portable.IR.entityContract root)
     return Json.mkObj [
       ("query", toJson (⟨id, revision⟩ : Portable.IR.Ref)), ("source", .str source),
       ("requires", toJson ["catalog-query", "ordered-bags", "checked-i64"]),
