@@ -12,8 +12,8 @@ namespace Cohesive.Adapters.Postgres;
 /// <summary>Bind a PostgreSQL rooted view over flat records with snake_case columns.</summary>
 public static class PostgresRootedView
 {
-    /// <summary>Start a single-session, sequential reader. The root key must be unique C-collated text.
-    /// Use the explicit PostgresRootedView constructor for other mappings or parallel providers.</summary>
+    /// <summary>Start a single-session table reader. The root key must be unique C-collated text.
+    /// Ready tables share one batch. ConcurrentReads above one allows independent external providers to overlap it.</summary>
     public static PostgresRootedTables<T> For<T>(NpgsqlConnection sql, string table,
         Expression<Func<T, string>> key, RootedPageLimits limits, string schema = "public") where T : class =>
         new(sql, table, key, limits, schema);
@@ -49,8 +49,7 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
     {
         ArgumentNullException.ThrowIfNull(sql);
         ArgumentNullException.ThrowIfNull(limits);
-        if (limits.ConcurrentReads != 1)
-            throw new ArgumentException("Readers on a shared PostgreSQL session must run sequentially.", nameof(limits));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limits.ConcurrentReads);
         if (limits.SourceRows is <= 0 or int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(limits), "Allow room for one overflow row.");
         this.sql = sql;
@@ -79,6 +78,8 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
         var query = $"select {string.Join(",", read.Columns.Select(Quote))} from {Quote(schema)}.{Quote(table)} " +
             $"where {Quote(column)}=any($1) limit $2";
         if (built) throw new InvalidOperationException("The view is already bound.");
+        // Equal method-group delegates form a single provider group even when
+        // independent Bind callbacks may run concurrently with this session.
         sources.Readers.Add(typeof(T), ReadTables);
         tables.Add(typeof(T), new(query, async (rows, limit, ct) =>
         {
@@ -126,7 +127,8 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
     }
 
     /// <summary>Bind a non-table reader. Apply the supplied take value including the overflow row.
-    /// Page admission rejects over-budget results before publication.</summary>
+    /// Page admission rejects over-budget results before publication. When ConcurrentReads
+    /// exceeds one, callbacks must be independent of each other and the view connection.</summary>
     public PostgresRootedTables<TRoot> Bind<T>(Func<IReadOnlyList<string>, int, CancellationToken, Task<T[]>> read)
         where T : notnull
     {

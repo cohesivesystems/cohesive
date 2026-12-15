@@ -320,9 +320,11 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     // One live change holds this gate across all reads and writes to keep its documents and
     // replay keys atomic. Build registration, cutover and abort wait behind it. Scan and
     // optimistic replay read outside the gate. The final drain runs inside it to guarantee progress.
+    const string WriteGateSql = "select pg_advisory_xact_lock($1)";
+
     async Task Gate(CancellationToken ct)
     {
-        await using var gate = Command("select pg_advisory_xact_lock($1)", writeLock);
+        await using var gate = Command(WriteGateSql, writeLock);
         await gate.ExecuteNonQueryAsync(ct);
     }
 
@@ -502,8 +504,11 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             var input = relation.TraversalInput<T>();
             edge = relation.Plan.InputContract.Traversals.Single(t => t.Input.Id == input);
         }
-        await Gate(ct);
-        await using var current = Command($"""
+        // Keep separate READ COMMITTED statements so a queued writer takes its
+        // generation snapshot after the lock is granted, even in a single batch.
+        await using var current = new NpgsqlBatch(sql, transaction);
+        Add(current, WriteGateSql, writeLock);
+        Add(current, $"""
             select live.id, live.revision, build.id, build.lookup_routes is not null,
                    build.lookup_routes ->> $2::text
             from {store}.cohesive_root_generations live
@@ -515,7 +520,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         LookupRoute? candidateRoute;
         await using (var reader = await current.ExecuteReaderAsync(ct))
         {
-            if (!await reader.ReadAsync(ct))
+            if (!await reader.NextResultAsync(ct) || !await reader.ReadAsync(ct))
                 throw new InvalidOperationException("Complete the initial backfill before applying changes.");
             var published = reader.GetString(1);
             if (published != revision)
