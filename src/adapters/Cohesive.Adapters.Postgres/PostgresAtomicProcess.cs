@@ -18,13 +18,27 @@ namespace Cohesive.Adapters.Postgres;
 public sealed partial class PostgresPersistenceRegistration
 {
     /// <summary>Prepare an atomic Process over mapped entities in one trusted tenant partition.</summary>
-    /// <remarks>Only registered point reads and non-emitting transitions participate. No connection is opened
+    /// <remarks>Bounded ProcessQuery reads require a separate explicit grant for the whole projection.
+    /// A query observes the transaction without locking its rows. It must enforce partition filtering
+    /// in its declaration. Resource checks on point reads do not authorize projected query results. No connection is opened
     /// during preparation. Authorization runs against each locked snapshot before use and each validated
     /// creation candidate before insert (with a default concurrency token). Creation requires absence.</remarks>
+    /// <param name="process">Compiled authoring declaration with atomic isolation.</param>
+    /// <param name="scope">Trusted authority and tenant.</param>
+    /// <param name="dependencies">Exact typed attachments.</param>
+    /// <param name="authorizeResource">Checks each locked or created entity.</param>
+    /// <param name="shapeGraph">Optional shape definitions for compilation.</param>
+    /// <param name="validateResource">Optional mapping validation for attached entities.</param>
+    /// <param name="authorizeQuery">Grant access to the complete result for an exact query and input before acquisition.
+    /// Omission rejects native query dependencies at binding.</param>
+    /// <returns>A prepared binding that borrows one transaction per execution.</returns>
+    /// <exception cref="ArgumentException">A participant or scope is invalid or lacks required authorization.</exception>
+    /// <exception cref="PostgresAtomicProcessException">The process cannot be compiled.</exception>
     public IAtomicProcessBinding BindAtomic<TInput, TResult>(Process<TInput, TResult> process,
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph = null,
-        Action<EntityDefinition>? validateResource = null)
+        Action<EntityDefinition>? validateResource = null,
+        Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery = null)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(scope);
@@ -33,7 +47,7 @@ public sealed partial class PostgresPersistenceRegistration
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Tenant);
         if (process.Definition.AtomicIsolation is null)
             throw new ArgumentException("Require atomicity on the Process before binding.", nameof(process));
-        var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource);
+        var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource, authorizeQuery);
         var participants = new HashSet<ExecutionDefinitionReference>();
         foreach (var dependency in dependencies)
         {
@@ -78,7 +92,8 @@ public sealed partial class PostgresPersistenceRegistration
     }
 
     sealed class Participants(PostgresPersistenceRegistration storage, string partition,
-        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource) : IProcessDependencyReceiver
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource,
+        Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery) : IProcessDependencyReceiver
     {
         internal readonly List<ProcessDefinitionLink> Links = [];
         internal readonly Dictionary<ExecutionDefinitionReference,
@@ -119,6 +134,25 @@ public sealed partial class PostgresPersistenceRegistration
 
                 ProcessOperationResult Failure(string code, string message) =>
                     ProcessOperationResult.Failed(new(code, DiagnosticSeverity.Error, message, invocation.Node.Value));
+            });
+        }
+
+        public void Query<TInput, TResult>(ProcessQuery<TInput, TResult> query)
+            where TInput : notnull where TResult : notnull
+        {
+            if (authorizeQuery is null)
+                throw new ArgumentException("An atomic relation query requires explicit projection authorization.", nameof(authorizeQuery));
+            var reader = storage.Query(query.Query, query.MaximumRows, query.MaximumBytes);
+            Links.Add(query.Contract.CreateProcessDefinitionLink());
+            Reads.Add(query.Reference, async (tx, context, evaluation) =>
+            {
+                if (!await authorizeQuery(context, query.Reference, evaluation.Input).ConfigureAwait(false))
+                    throw new UnauthorizedAccessException("Access to the atomic relation query was denied.");
+                var value = evaluation.Input.Value ?? throw new InvalidOperationException("Missing query input.");
+                var input = value.Deserialize<TInput>() ?? throw new InvalidOperationException("Null query input.");
+                var result = await reader.ReadAsync(tx, input, context.CancellationToken).ConfigureAwait(false);
+                return ProcessOperationResult.Completed(PortableValue.Concrete(query.Contract.ResultContract,
+                    ObservationValue.FromObject(result)));
             });
         }
 

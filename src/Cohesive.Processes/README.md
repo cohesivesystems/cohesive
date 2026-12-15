@@ -73,9 +73,9 @@ internal sealed partial class OrderCommands
             if (line.Entity == null)
                 return Admission.Missing;
             var outcome = await process.TryTransition(Cancel, id);
-            if (outcome == "replay")
+            if (outcome == Cancellation.Replay)
                 return Admission.Accepted;
-            if (outcome != "applied")
+            if (outcome != Cancellation.Applied)
                 return Admission.Conflict;
             await process.Transition(Credit, process.RequireValue(line.Entity.Sku), process.RequireValue(line.Entity));
             return Admission.Accepted;

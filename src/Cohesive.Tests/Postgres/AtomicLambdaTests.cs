@@ -13,21 +13,29 @@ using static Cohesive.Tests.Postgres.AtomicOrder;
 
 namespace Cohesive.Tests.Postgres;
 
-internal sealed partial class OrderCommands
+internal enum Cancellation { Applied, Replay, Conflict }
+
+internal sealed partial class OrderCommands : QueryModel
 {
     internal sealed record Line(string Id, string Tenant, string Sku, int Remaining, int Cancelled);
 
     internal readonly DomainEntity<Line> Lines = new DomainModelBuilder().Entity<Line>("shop/line");
-    readonly Transition<Line, Unit, string> Cancel;
+    readonly Transition<Line, Unit, Cancellation> Cancel;
     readonly Transition<Stock, Line, bool> Credit;
+
+    internal readonly ProcessQuery<string, Stock[]> Balance;
 
     internal OrderCommands()
     {
-        Cancel = Lines.Transition<string>(new("shop/cancel"), new("1"), t => t
-            .Requires(o => o.Cancelled == 0, _ => "replay")
-            .Requires(o => o.Remaining > 0, _ => "conflict")
+        var balance = Queries.WithInput<string>("sku").Array("shop/balance-query", (q, sku) =>
+            q.Source(Stocks).Where(s => s.Tenant == "local" && s.Id == sku.Value)
+                .Select(s => new Stock(s.Id, s.Tenant, s.Units)));
+        Balance = new(balance, new("1"), 1, 4096, Cohesive.Relations.Execution.RelationQueryConsistency.SingleSnapshot);
+        Cancel = Lines.Transition<Cancellation>(new("shop/cancel"), new("1"), t => t
+            .Requires(o => o.Cancelled == 0, _ => Cancellation.Replay)
+            .Requires(o => o.Remaining > 0, _ => Cancellation.Conflict)
             .Set(new("record"), o => o.Cancelled, (o, _) => o.Remaining)
-            .Set(o => o.Remaining, 0).Return("applied"));
+            .Set(o => o.Remaining, 0).Return(Cancellation.Applied));
         Credit = Stocks.Transition<Line, bool>(new("shop/credit"), new("1"), t => t
             .Requires((s, line) => s.Units >= 0 && line.Remaining > 0, (_, _) => false)
             .Set(new("credit"), s => s.Units, (s, line) => s.Units + line.Remaining).Return(true));
@@ -41,13 +49,20 @@ internal sealed partial class OrderCommands
             if (line.Entity == null)
                 return Admission.Missing;
             var outcome = await process.TryTransition(Cancel, id);
-            if (outcome == "replay")
+            if (outcome == Cancellation.Replay)
                 return Admission.Accepted;
-            if (outcome != "applied")
+            if (outcome != Cancellation.Applied)
                 return Admission.Conflict;
             await process.Transition(Credit, process.RequireValue(line.Entity.Sku), process.RequireValue(line.Entity));
             return Admission.Accepted;
         }, id: "shop/cancel-remainder");
+
+        Process.Atomic<string, Stock[]>("ReserveAndRead", async (process, sku) =>
+        {
+            var reserved = await process.Transition(Reserve, sku);
+            var balance = await process.Query(Balance, sku);
+            return balance;
+        });
 
         Process.Atomic<string, bool>("ConfirmOrder", async (process, input) =>
         {
@@ -88,15 +103,22 @@ public sealed class AtomicLambdaTests
                 .Identity(o => o.Id, "id").Partition(o => o.Tenant, "tenant").Column(o => o.Sku, "sku")
                 .Column(o => o.Remaining, "remaining").Column(o => o.Cancelled, "cancelled").Build());
         }).Bind(db, authority: "shop");
-        var model = commands.CancelRemainder;
         var scope = new InteractionAuthorityScope("shop", "local");
+        var read = commands.ReserveAndRead;
+        Assert.Throws<ArgumentException>(() => storage.BindAtomic(read.Definition, scope, read.Dependencies,
+            (_, _) => ValueTask.FromResult(true)));
+        IAtomicProcessBinding BindRead(bool grant) => storage.BindAtomic(read.Definition, scope, read.Dependencies,
+            (_, _) => ValueTask.FromResult(true), authorizeQuery: (_, reference, input) =>
+                ValueTask.FromResult(grant && reference == commands.Balance.Reference && input.Value?.GetRequiredString() == "sku"));
+        var model = commands.CancelRemainder;
         var binding = storage.BindAtomic(model.Definition, scope, model.Dependencies, (_, _) => ValueTask.FromResult(true));
-        async Task<EphemeralProcessResult> Run(string id) =>
-            await EphemeralProcessExecutor.BindAtomic(binding).ExecuteAtomicAsync(OperationContext.Create(),
+        async Task<EphemeralProcessResult> Run(string id, IAtomicProcessBinding? target = null) =>
+            await EphemeralProcessExecutor.BindAtomic(target ?? binding).ExecuteAtomicAsync(OperationContext.Create(),
                 new(new(Guid.NewGuid().ToString("N")), new("attempt")),
                 PortableValue.Concrete(model.Definition.Definition.Input, ObservationValue.FromString(id)),
                 new(scope, new("correlation"),
-                    new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal), model.Provenance),
+                    new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal),
+                    target is null ? model.Provenance : read.Provenance),
                 TimeSpan.FromSeconds(5));
         try
         {
@@ -114,6 +136,10 @@ public sealed class AtomicLambdaTests
                     string.Join(" | ", result.Decision.Diagnostics.Select(d => d.Code + " " + d.Message)));
                 Assert.Equal(expected.ToString(), result.Decision.State.Terminal!.Detail!.Value!.Value!.Value.GetString());
             }
+            var denied = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run("sku", BindRead(false)));
+            Assert.IsType<UnauthorizedAccessException>(denied.InnerException);
+            var observed = await Run("sku", BindRead(true));
+            Assert.Equal(6, Assert.Single(observed.Decision.State.Terminal!.Detail!.Value!.Value!.Value.Deserialize<Stock[]>()!).Units);
             await Expect("missing", Admission.Missing);
             await Expect("done", Admission.Conflict);
             await Task.WhenAll(Expect("one", Admission.Accepted), Expect("one", Admission.Accepted));
@@ -126,7 +152,7 @@ public sealed class AtomicLambdaTests
                 SELECT string_agg(l.id || '/' || remaining || '/' || cancelled || '/' || units, ',' ORDER BY l.id)
                 FROM {lines} l JOIN {stock} s ON l.sku = s.id
                 """);
-            Assert.Equal("done/0/0/9,one/0/2/9,two/2/0/-1", await state.ExecuteScalarAsync());
+            Assert.Equal("done/0/0/8,one/0/2/8,two/2/0/-1", await state.ExecuteScalarAsync());
         }
         finally
         {

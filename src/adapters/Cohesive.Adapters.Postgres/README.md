@@ -1139,3 +1139,27 @@ Serve from the source until StatusAsync reports a nonzero Active. Applications t
 during source outages should retain the active routing decision or read the published alias directly.
 A fixed parent is still required for WatchThrough. A changing assignment table needs its own
 invalidation strategy.
+
+## Transactional relation queries in an atomic process
+
+Attach a bounded `ProcessQuery<TInput, TResult>` and use
+`var rows = await process.Query(balance, sku);` in the async block.
+The [atomic example](../../Cohesive.Tests/Postgres/AtomicLambdaTests.cs) reads the
+updated stock before commit. Bind the generated model with an explicit grant
+for the exact projection, including its revision and acquisition bounds.
+
+```csharp
+var read = commands.ReserveAndRead;
+var binding = storage.BindAtomic(read.Definition, scope, read.Dependencies,
+    authorizeResource, authorizeQuery: (context, reference, input) =>
+        ValueTask.FromResult(reference == commands.Balance.Reference &&
+            CanReadStock(context, scope, input.Value!.GetRequiredString())));
+```
+
+The host supplies the stock access policy. Only approve declarations whose
+source filters enforce the trusted partition for every projected row.
+The adapter cannot infer per-row authorization from a joined result.
+Omitting the grant fails binding. A denied invocation aborts the transaction.
+The query uses the existing transaction and enforces its declared row and
+byte limits. ReadCommitted gives a snapshot per statement. Use PointRead to
+lock mutable inputs before deciding a write, or select stronger isolation.
