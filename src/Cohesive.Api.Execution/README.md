@@ -107,6 +107,13 @@ decision and conditional commit. API CLR types are checked projections of the Tr
 
 `IdentityServiceInvocationAuthorization` interprets declared requirements as explicit capabilities in
 normalized identity grants and checks logical entity ownership independently of physical placement.
+When binding a protected read or PostgreSQL atomic command, each resource must expose the
+policy's exact logical field as a single string. For example, `Tenant` and `tenant` can map to
+the same database column yet fail binding with `services.binding.ownershipFieldInvalid`.
+Check JSON aliases on every loaded entity and creation target. Binding validates the shape.
+A missing value or a different owner still denies access at invocation.
+See `cohesive learn atomic-service` and run the sample with `--existing-host` to add a
+service to an existing ASP.NET host using `ForServices()`.
 It adds the existing `Cohesive.Identity` dependency to this optional composition package. Generic API
 consumers still do not acquire storage, identity or Process runtime dependencies through `Cohesive.Api`.
 

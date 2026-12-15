@@ -81,6 +81,68 @@ public sealed class ServiceSubjectRegistrationTests
         public required ShopStorage Storage { get; init; }
     }
 
+    [Theory]
+    [InlineData("tenant")]
+    [InlineData("Missing")]
+    [InlineData("Reserved")]
+    public void AtomicBindingRequiresTheExactStringOwnerBeforeOpeningStorage(string field)
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var persistence = new ShopStorage("orders").Mappings.Bind(db, "shop").ForServices();
+        var command = Command("confirm", new AdmitOrder(), "write");
+        var error = Assert.Throws<ServiceBindingValidationException>(() =>
+            command.BindAtomic(persistence, Scope, new IdentityServiceInvocationAuthorization("tenant", new(field))));
+        var diagnostic = Assert.Single(error.Validation.Diagnostics);
+        Assert.Equal(ServiceBindingDiagnosticCodes.OwnershipFieldInvalid, diagnostic.Code);
+        Assert.Contains(field, diagnostic.Message);
+        Assert.Contains("confirm", diagnostic.Message);
+        Assert.Contains(AtomicOrder.Orders.Definition.Name.Value, diagnostic.Message);
+        command.BindAtomic(persistence, Scope, Access);
+    }
+
+    [Fact]
+    public void CreationOnlyOperationChecksOwnershipWithoutAnyPointRead()
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var storage = new ShopStorage("orders").Mappings.Bind(db, "shop");
+        var model = new OpenOrder();
+        var declaration = Service.Define(new("shop/open"), new("1"), model.Provenance)
+            .Operation("open").Run(model.Definition).ExecuteEphemerally(TimeSpan.FromSeconds(5)).Build();
+        var policy = new IdentityServiceInvocationAuthorization("tenant", new("tenant"));
+        var error = Assert.Throws<ServiceBindingValidationException>(() =>
+            storage.BindAtomicService(declaration, model.Definition, Scope, model.Dependencies, policy));
+        Assert.Equal(ServiceBindingDiagnosticCodes.OwnershipFieldInvalid, Assert.Single(error.Validation.Diagnostics).Code);
+        storage.BindAtomicService(declaration, model.Definition, Scope, model.Dependencies, Access);
+    }
+
+    sealed record Summary(string Id, string Owner);
+
+    [Fact]
+    public void ProtectedReadChecksItsOwnLogicalOwnerEvenWithMatchingPhysicalPartitionColumns()
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var summary = new Cohesive.Transitions.Authoring.DomainModelBuilder().Entity<Summary>("shop/summary");
+        var mappings = PostgresPersistenceBindings.Define(new("shop"), b =>
+        {
+            b.Entity(AtomicOrder.Orders, PostgresEntityRepositoryMapping.For(AtomicOrder.Orders).Table("public", "orders")
+                .Identity(o => o.Id, "id").Partition(o => o.Tenant, "tenant").Column(o => o.Reserved, "reserved").Build());
+            b.Entity(summary, PostgresEntityRepositoryMapping.For(summary).Table("public", "summaries")
+                .Identity(s => s.Id, "id").Partition(s => s.Owner, "tenant").Build());
+        });
+        var service = Service.Define(new("shop/summary-api"), new("1"), AtomicOrder.Source)
+            .Subjects<Admission>(new("write"), TimeSpan.FromSeconds(5),
+                r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict))
+            .Post("confirm", "/orders/{id}/confirm", new AdmitOrder())
+            .Get("summary", "/orders/{id}", summary, new("read"), s => s.Id).Build();
+        var persistence = mappings.Bind(db, "shop").ForServices();
+        var error = Assert.Throws<ServiceBindingValidationException>(() => service.BindAtomic(persistence, Scope, Access));
+        var diagnostic = Assert.Single(error.Validation.Diagnostics);
+        Assert.Equal(ServiceBindingDiagnosticCodes.OwnershipFieldInvalid, diagnostic.Code);
+        Assert.Contains("summary", diagnostic.Message);
+        Assert.Contains("Tenant", diagnostic.Message);
+        service.BindAtomic(persistence, Scope, new DenyRead("local", "local"));
+    }
+
     [Fact]
     public void SubjectGroupFreezesRoutesAndRejectsInvalidRoutesOrNonAtomicCommands()
     {
