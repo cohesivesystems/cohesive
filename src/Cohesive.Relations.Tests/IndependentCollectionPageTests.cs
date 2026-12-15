@@ -67,6 +67,50 @@ public sealed class IndependentCollectionPageTests
         if (missing) Assert.Contains(new("a", plan.TraversalInput<Place>(), "missing"), page.Dependencies);
     }
 
+    [Fact]
+    public async Task CompiledReadersKeepForwardTargetsLocalToEachPage()
+    {
+        var plan = Plan();
+        plan.ProbeTypedPages = true;
+        Assert.True(plan.SupportsTypedPages);
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+        async Task Check(int i)
+        {
+            var sources = new RootedPageSources()
+                .Bind<Visit>((_, _) => Task.FromResult<Visit[]>([new("v", "a", i, "p")]))
+                .Bind<Note>((_, _) => Task.FromResult<Note[]>([new("n", "a", $"note{i}")]))
+                .Bind<Place>(async (_, ct) =>
+                {
+                    if (Interlocked.Increment(ref count) == 8) ready.SetResult();
+                    await ready.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                    return [new("p", $"place{i}")];
+                });
+            var page = await plan.ReadPageAsync<Root>([new("a")], sources, new(1, 1, 10));
+            var document = Assert.Single(page.Rows);
+            Assert.Equal(new Entry("v", i, $"place{i}"), Assert.Single(document.Visits));
+            Assert.Equal(new Label("n", $"note{i}"), Assert.Single(document.Notes));
+        }
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(Check));
+    }
+
+    [Fact]
+    public async Task CompiledReaderPreservesInvalidInputDiagnostics()
+    {
+        var plan = Plan();
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Task.FromResult<Visit[]>([new("v", "a", 1, "p")]))
+            .Bind<Note>((_, _) => Task.FromResult<Note[]>([new("n", "a", null!)]))
+            .Bind<Place>((_, _) => Task.FromResult<Place[]>([new("p", "place")]));
+        async Task<ArgumentException> Invalid(bool typed)
+        {
+            plan.ProbeTypedPages = typed;
+            return await Assert.ThrowsAsync<ArgumentException>(async () =>
+                await plan.ReadPageAsync<Root>([new("a")], sources, new(1, 1, 10)));
+        }
+        Assert.Equal((await Invalid(false)).Message, (await Invalid(true)).Message);
+    }
+
     public sealed record MutableVisit(string Id, string Owner, string Place)
     {
         public int Position { get; set; }

@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
 using Cohesive.Relations.Execution;
+using Cohesive.Relations.Compilation;
 
 namespace Cohesive.Relations.Authoring;
 
@@ -18,7 +19,7 @@ public sealed partial class RootedRelation<TResult>
     {
         // Compile only complete, flat scalar records and independent lists. More complex
         // constraints and serializer contracts keep the ordinary nested result validator.
-        internal TypedPlan? CompileTyped()
+        internal TypedPlan? CompileTyped(CompiledRelationQueryPlan plan)
         {
             if (!RuntimeFeature.IsDynamicCodeSupported || !shape.Constraints.IsEmpty ||
                 parent.Outputs.Count + children.Length != shape.Fields.Length)
@@ -26,6 +27,7 @@ public sealed partial class RootedRelation<TResult>
             // A complete, non-null array of validated elements satisfies the collection
             // contract when it has no additional constraints. Identity must be unique
             // in the admitted source for the direct path to omit grouping by child key.
+            var compiler = new ReaderCompiler(plan);
             var childPlans = new Child[children.Length];
             var lists = new Dictionary<string, int>(StringComparer.Ordinal);
             for (var i = 0; i < children.Length; i++)
@@ -41,18 +43,18 @@ public sealed partial class RootedRelation<TResult>
                     list.GetGenericTypeDefinition() != typeof(IReadOnlyList<>))
                     return null;
                 var element = list.GenericTypeArguments[0];
-                var create = Factory(children[i], element, item, null);
+                var create = Factory(compiler, children[i], element, item, null);
                 if (create is null) return null;
                 var order = mapping.OrderBy?.Segments[0].Segment;
                 var rank = order is null ? -1 : children[i].Outputs.Single(o => o.Name == order).Index;
                 childPlans[i] = new(children[i], element, create, rank);
                 lists.Add(name, i);
             }
-            var root = Factory(parent, typeof(TResult), null, lists);
-            return root is null ? null : new(parent, root, childPlans);
+            var root = Factory(compiler, parent, typeof(TResult), null, lists);
+            return root is null ? null : new(parent, root, childPlans, [.. compiler.Targets]);
         }
 
-        FactoryPlan? Factory(Branch branch, Type type, TypeDefinition.Structural? item, Dictionary<string, int>? lists)
+        FactoryPlan? Factory(ReaderCompiler compiler, Branch branch, Type type, TypeDefinition.Structural? item, Dictionary<string, int>? lists)
         {
             if (!type.IsClass || !type.IsSealed || type.GetConstructors() is not [var ctor] ||
                 type.CustomAttributes.Any(a => a.AttributeType.Namespace == "System.Text.Json.Serialization"))
@@ -97,11 +99,11 @@ public sealed partial class RootedRelation<TResult>
             }
             var create = Expression.Lambda<Func<ObservationValue[], object[], object>>(
                 Expression.New(ctor, args), slots, arrays).Compile();
-            return new(create, [.. guards]);
+            return new(compiler.Compile(branch), create, [.. guards]);
         }
     }
 
-    sealed record FactoryPlan(Func<ObservationValue[], object[], object> Create, Func<ObservationValue[], bool>[] Guards)
+    sealed record FactoryPlan(ReadBranch Read, Func<ObservationValue[], object[], object> Create, Func<ObservationValue[], bool>[] Guards)
     {
         internal bool Valid(ObservationValue[] slots)
         {
@@ -113,12 +115,14 @@ public sealed partial class RootedRelation<TResult>
 
     sealed record Child(Branch Branch, Type Element, FactoryPlan Factory, int Rank);
 
-    sealed class TypedPlan(Branch parent, FactoryPlan root, Child[] children)
+    sealed class TypedPlan(Branch parent, FactoryPlan root, Child[] children, ValueBindingId[] targets)
     {
         internal TResult[]? Project(ImmutableArray<(string Id, ObservationValue Value)> roots,
             (AdmittedRows Rows, ILookup<string, int> Positions)[] groups,
-            ObservationValue[] slots, Func<Branch, ObservationValue, bool> read)
+            ObservationValue[] slots, Dictionary<ValueBindingId, PageInput> inputs, CancellationToken token)
         {
+            var indexes = new ForwardIndex[targets.Length];
+            for (var i = 0; i < targets.Length; i++) indexes[i] = new(inputs[targets[i]]);
             var documents = new TResult[roots.Length];
             var fields = new ObservationValue[parent.Slots.Count];
             var arrays = new object[children.Length];
@@ -126,7 +130,8 @@ public sealed partial class RootedRelation<TResult>
             var position = 0;
             foreach (var row in roots.OrderBy(r => r.Id, StringComparer.Ordinal))
             {
-                if (!read(parent, row.Value) || slots[parent.Identity].String != row.Id || !root.Valid(slots))
+                token.ThrowIfCancellationRequested();
+                if (!root.Read(row.Value, indexes, slots) || slots[parent.Identity].String != row.Id || !root.Valid(slots))
                     return null;
                 slots.AsSpan(0, fields.Length).CopyTo(fields);
                 for (var i = 0; i < children.Length; i++)
@@ -136,7 +141,8 @@ public sealed partial class RootedRelation<TResult>
                     foreach (var index in groups[i].Positions[row.Id])
                     {
                         var input = groups[i].Rows[index];
-                        if (!read(child.Branch, input.Value) ||
+                        token.ThrowIfCancellationRequested();
+                        if (!child.Factory.Read(input.Value, indexes, slots) ||
                             slots[child.Branch.Identity].String != input.Id || !child.Factory.Valid(slots))
                             return null;
                         var rank = child.Rank < 0 ? 0 : slots[child.Rank].GetInt64();

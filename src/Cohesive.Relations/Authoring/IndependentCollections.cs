@@ -106,16 +106,6 @@ public sealed partial class RootedRelation<TResult>
                 occurrences += (long)inputs[child.Start].Rows.Length * (1 + child.Lookups.Count);
             if (occurrences > limit) return null;
 
-            var targets = new Dictionary<ValueBindingId, (PageInput Input, Dictionary<string, int> Index)>();
-            foreach (var branch in children.Prepend(parent))
-                foreach (var edge in branch.Lookups)
-                {
-                    var input = inputs[edge.Result];
-                    var rows = input.Rows;
-                    var index = new Dictionary<string, int>(rows.Length, StringComparer.Ordinal);
-                    for (var i = 0; i < rows.Length; i++) index.Add(rows[i].Id, i);
-                    targets.Add(edge.Result, (input, index));
-                }
             // Group positions, keeping each admitted value in its original snapshot.
             var byOwner = children.Select(c =>
             {
@@ -125,12 +115,16 @@ public sealed partial class RootedRelation<TResult>
                 return (Input: input, Positions: positions, Fields: new PageFieldRows<Property>(c.Outputs.Count, input.Rows.Length));
             }).ToArray();
             token.ThrowIfCancellationRequested();
-            var bound = new Dictionary<ValueBindingId, ObservationValue>();
             // All slots of the current branch are overwritten before use. Only the final
             // completed output ranges escape the page.
             var slots = new ObservationValue[Math.Max(parent.Slots.Count, children.Max(c => c.Slots.Count))];
             if (typed is not null)
-                return typed.Project(roots, byOwner.Select(g => (g.Input.Rows, g.Positions)).ToArray(), slots, Read);
+                return typed.Project(roots, byOwner.Select(g => (g.Input.Rows, g.Positions)).ToArray(), slots, inputs, token);
+            var bound = new Dictionary<ValueBindingId, ObservationValue>();
+            var targets = new Dictionary<ValueBindingId, ForwardIndex>();
+            foreach (var branch in children.Prepend(parent))
+                foreach (var edge in branch.Lookups)
+                    targets.Add(edge.Result, new(inputs[edge.Result]));
             var parents = new PageFieldRows<Property>(parent.Outputs.Count + children.Length, roots.Length);
             var documents = new ObservationValue[roots.Length];
             var items = children.Select(_ => new NestedQueryResultAssembler.ChildCollection()).ToArray();
@@ -172,9 +166,8 @@ public sealed partial class RootedRelation<TResult>
                 foreach (var edge in branch.Lookups)
                 {
                     var key = Reference(bound[edge.From], edge);
-                    var (input, index) = targets[edge.Result];
-                    if (key is null || !index.TryGetValue(key, out var target)) return false;
-                    bound[edge.Result] = input.Rows[target].Value;
+                    if (!targets[edge.Result].TryResolve(key, out var target)) return false;
+                    bound[edge.Result] = target;
                 }
                 for (var i = 0; i < branch.Slots.Count; i++)
                 {

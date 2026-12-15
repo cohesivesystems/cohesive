@@ -299,9 +299,12 @@ public sealed partial class RootedRelation<TResult>
         public PageOwners Owners(int index) => owners is null ? new(rows[index].Id) : owners[index];
     }
 
-    static string? Reference(ObservationValue value, RelationQueryTraversalInputContract edge)
+    static string? Reference(ObservationValue value, RelationQueryTraversalInputContract edge) =>
+        value.TryGetField(edge.Definition.SourceReference, out var key) ? ReferenceKey(key) : null;
+
+    static string? ReferenceKey(ObservationValue key)
     {
-        if (!value.TryGetField(edge.Definition.SourceReference, out var key) || key.Kind == ObservationValueKind.Null)
+        if (key.Kind == ObservationValueKind.Null)
             return null;
         if (key.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(key.String))
             throw new NotSupportedException("Page reads require scalar string relationship keys.");

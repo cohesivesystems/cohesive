@@ -23,6 +23,20 @@ public sealed class LoadSearchPageTests
         string? Preferences, string? Profile, IReadOnlyList<Item> Stops, IReadOnlyList<Item> Shipments,
         IReadOnlyList<Item> Events, IReadOnlyList<Item> Notes);
 
+    [Fact]
+    public void SnapshotFieldOrdinalsAreScopedToTheirLayout()
+    {
+        var graph = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
+            .AddShape<Customer>().AddShape<Shipment>().BuildResult();
+        var layout = ObservationLayout.Create(graph.GetShape<Customer>());
+        var ordinal = layout.GetOrdinal("Name");
+        var other = graph.GetShape<Shipment>();
+        Assert.NotEqual(ordinal, ObservationLayout.Create(other).GetOrdinal("Name"));
+        var row = RootedInputAdmission<Shipment>.PrepareValue(other, compact: true)(new("s", "l", "Cargo"));
+        Assert.True(row.TryReadSnapshot(layout, ordinal, "Name", out var name));
+        Assert.Equal("Cargo", name.String);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -185,6 +199,8 @@ public sealed class LoadSearchPageTests
         var page = await relation.ReadPageAsync<Load>([new("b", "c", "r", "e"), new("a", "c", "r", "e")],
             sources, new(2, 3, 100));
         Assert.Equal(["a", "b"], page.Rows.Select(row => row.Id));
+        Assert.All(page.Rows, row => Assert.Equal(("Alice", "Truck", "Van", "Morning", "Local"),
+            (row.Customer, row.Carrier, row.EquipmentType, row.Preferences, row.Profile)));
         Assert.Equal(new Item("1", "East"), Assert.Single(page.Rows[0].Stops));
         Assert.Equal([new Item("2", "West"), new Item("3", "East")], page.Rows[1].Stops);
         Assert.Equal(["Box", "Mail"], page.Rows.Select(row => Assert.Single(row.Shipments).Name));

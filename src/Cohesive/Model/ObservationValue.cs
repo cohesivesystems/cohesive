@@ -762,7 +762,8 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
             return new(this, offset);
         }
 
-        ObservationValue Read(int i) => numbers?[i] is int n ? FromInt64(n) : FromString(text[i]);
+        internal ObservationLayout Layout => layout;
+        internal ObservationValue Read(int i) => numbers?[i] is int n ? FromInt64(n) : FromString(text[i]);
 
         internal bool TryRead(int offset, string name, out ObservationValue value)
         {
@@ -776,6 +777,17 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
             for (var i = 0; i < fields.Length; i++) fields[i] = Read(offset + i);
             return new(layout, ImmutableCollectionsMarshal.AsImmutableArray(fields), fields.Length, 0);
         }
+    }
+
+    // Ordinals are valid only for the layout that admitted this snapshot.
+    internal bool TryReadSnapshot(ObservationLayout layout, int ordinal, string name, out ObservationValue value)
+    {
+        if (reference is ScalarPage page && ReferenceEquals(page.Layout, layout) && (uint)ordinal < (uint)layout.Count)
+        {
+            value = page.Read((int)scalar.Int64 + ordinal);
+            return true;
+        }
+        return TryGetProperty(name, out value);
     }
 
     internal ScalarPage? PageAt(int position) =>
