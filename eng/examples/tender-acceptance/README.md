@@ -94,3 +94,75 @@ The example's source remains the fluent machines, reactions and scenario builder
 and trace are derived artifacts. Hosts execute the existing canonical Process and Transition definitions;
 the simulation layer only selects the next explicit action and time. Static registration diagnostics
 are covered in `MachineReactionAnalysisTests`. See the [simulation profile and boundaries](../../../src/Cohesive.Simulation.Transitions/README.md).
+
+
+### Declarative fault replay
+
+`TenderEpisodeScenarios.ConfirmationFirst()` now declares a failure before confirmation target execution
+and a lost acknowledgement after it returns. Both are serialized action inputs; duplicate delivery and
+delay remain schedule declarations. `TenderEpisodeRuntime` is the shared native example realization.
+`TenderEpisodeScenarios.Environment()` and `Reconstruct(...)` define its versioned portable initial-state
+recipe. Capture a run with `ReactionScenarioReplay.Capture(...)`, persist the returned JSON, and replay it
+with `ReactionScenarioReplay.ReplayAsync(artifact, TenderEpisodeScenarios.Reconstruct)`.
+
+The regression tests verify fresh-run trace equality, stable operation identity through both failures,
+unchanged load concurrency after receipt replay, stale-episode rejection, cross-episode waiting,
+invalid fault placement, unexercised faults, and reconstruction mismatch. See the
+[replay contract and operating limits](../../../src/Cohesive.Simulation.Transitions/README.md#declare-target-faults-and-replay).
+
+
+The runtime prepares source receipts through `EntityTransitionClient`, the repository-bound typed facade over
+`DirectTransitionExecutor`. Configuration and preparation happen once; invocation accepts the authored
+transition handle, entity ID and ordinary command. The canonical document supplies the input contract.
+The execution still shares the Process adapter's read/decide/project/atomic-commit mechanism and creates
+no Process provenance. The replay recipe stays `v2`: typed and portable calls produce identical receipt identities.
+
+```csharp
+var tenders = new EntityTransitionClient(repository, authority,
+    authorize: AuthorizeTenderAcceptance, partitionKey: organization);
+tenders.Prepare(model.Accept); // Optional eager setup validation; no repository IO.
+
+var execution = await tenders.ExecuteAsync(
+    model.Accept,
+    tenderId,
+    new EpisodeCommand(1),
+    operationId: new ActivationId(requestId),
+    context: context);
+var receipt = execution.Receipt; // Atomic state/decision evidence, or null on execution failure.
+```
+
+Preparation is scoped to this configured binding and shared safely for concurrent uses of the same document.
+Commands are projected afresh, and authorization is never cached. The existing canonical result retains
+its exact typed outcome contract, decision, diagnostics and receipt; this facade introduces no result DTO.
+
+The host's `AuthorizeTenderAcceptance` must authorize scope, resource access and receipt disclosure on
+every call, including replay. The isolated example explicitly permits its own fixture operations; that policy
+is not application authorization. Direct emissions are retained in the receipt with Transition provenance;
+the caller owns delivery. Existing-subject rejected decisions are replayable. Direct creation is rejected
+at binding time until a separate durable operation ledger can retain rejection without an entity.
+See the [typed execution and direct execution contract](../../../src/Cohesive.Storage/README.md#direct-receipt-backed-transition-execution).
+
+The runtime's repositories and targets are constructor-initialized read-only properties; only the
+Process store is replaceable to exercise durable restart.
+
+### Deliver committed tender movements
+
+When the tender repository uses Cosmos, run one change-feed processor for each hosted reaction.
+For example, bind the acceptance reaction to the repository that handles the direct tender command:
+
+```csharp
+var source = new CosmosMachineReactionSource(tenderRepository, leases, acceptanceHost,
+    processorName: "tender-acceptance", instanceName: workerId, fromUtc: initialObservationTime);
+await source.RunAsync(createWorkerContext, stoppingToken);
+```
+
+Choose an initial observation time that covers the first relevant receipt and retain receipts through
+the recovery window. The Cosmos lease records progress for the policy revision and authority. Each batch
+decodes immutable receipts and calls `MachineReactionHost.AdmitBatchAsync`. The host authorizes and
+durably admits matching movements before invoking the source's checkpoint callback. A supervised recovery
+worker then dispatches pending reactions. Confirmation has its own processor and waits for acceptance in
+the same episode. Other transports can supply ordered receipt batches and their durable checkpoint callback.
+
+The direct-acceptance restart test in `MachineReactionHostTests` exercises a commit before delivery,
+a failed checkpoint after admission, a restarted worker, and duplicate delivery after load acknowledgement
+has entered the pending state.

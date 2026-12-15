@@ -1,0 +1,210 @@
+using System.Net;
+using Cohesive.Adapters.AspNet;
+using Cohesive.Adapters.AspNet.Services;
+using Cohesive.Adapters.Postgres;
+using Cohesive.Adapters.Postgres.Services;
+using Cohesive.Api.Execution.Services;
+using Cohesive.Api.Services;
+using Cohesive.Application;
+using Cohesive.Identity;
+using Cohesive.Model;
+using Cohesive.Prelude;
+using Cohesive.Processes.Authoring;
+using Cohesive.Processes.IR;
+using Cohesive.Storage;
+using Cohesive.Transitions.Authoring;
+using Npgsql;
+using static Library;
+
+record Member(string Id, string Campus, int Credits);
+record Card(string Id, string Campus, bool Active);
+record CardStatus(bool Active);
+enum Admission { Accepted, Missing, Conflict }
+
+static class Library
+{
+    static readonly DomainModelBuilder Domain = new();
+    public static readonly DomainEntity<Member> Members = Domain.Entity<Member>("library/member");
+    public static readonly DomainEntity<Card> Cards = Domain.Entity<Card>("library/card");
+
+    public static readonly Transition<Card, Member, bool> Issue = Cards.Transition<Member, bool>(
+        new("library/issue"), new("1"), t => t
+            .CreatesFrom(new("initial"), m => new Card(m.Id, m.Campus, true))
+            .Requires((_, m) => m.Credits > 0, (_, _) => false).Return(true));
+
+    public static readonly Transition<Member, Unit, bool> Spend = Members.Transition<bool>(
+        new("library/spend"), new("1"), t => t.Requires(m => m.Credits > 0, _ => false)
+            .Set(new("credit"), m => m.Credits, (m, _) => m.Credits - 1).Return(true));
+
+    public static readonly Transition<Card, Unit, bool> Suspend = Cards.Transition<bool>(
+        new("library/suspend"), new("1"), t => t.Set(c => c.Active, false).Return(true));
+}
+
+[Process("library/issue-card", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+sealed partial class IssueCard : ProcessModel<string, Admission>
+{
+    protected override async ProcessTask<Admission> Execute(ProcessContext process, string input)
+    {
+        // Lock the existing member first so concurrent retries see the winning card.
+        var member = await process.PointRead(Members, input);
+        if (member.Entity == null)
+            return Admission.Missing;
+        var card = await process.PointRead(Cards, input);
+        if (card.Entity != null)
+            return Admission.Accepted;
+        if (member.Entity.Credits == 0)
+            return Admission.Conflict;
+        var issued = await process.Transition(Issue, input, process.RequireValue(member.Entity));
+        var spent = await process.Transition(Spend, input);
+        return Admission.Accepted;
+    }
+}
+
+[Process("library/suspend-card", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+sealed partial class SuspendCard : ProcessModel<string, Admission>
+{
+    protected override async ProcessTask<Admission> Execute(ProcessContext process, string input)
+    {
+        var card = await process.PointRead(Cards, input);
+        if (card.Entity == null)
+            return Admission.Missing;
+        var suspended = await process.Transition(Suspend, input);
+        return Admission.Accepted;
+    }
+}
+
+#region Service composition
+sealed class CardApi : ApiBindingModel
+{
+    public CardApi()
+    {
+        var issue = new IssueCard();
+        var service = Service.Define(new("library/cards"), new("1"), issue.Provenance)
+            .Subjects<Admission>(new("cards.write"), TimeSpan.FromSeconds(5),
+                r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict))
+            .Post("issue", "/cards/{id}/issue", issue)
+            .Post("suspend", "/cards/{id}/suspend", new SuspendCard())
+            .Get("status", "/cards/{id}", Cards, new("cards.read"), c => new CardStatus(c.Active))
+            .Build();
+        Bindings.BindAtomic(new("library", "north"),
+            new IdentityServiceInvocationAuthorization("campus", new("Campus")), service);
+    }
+}
+#endregion Service composition
+
+sealed class LibraryStorage : StorageModel
+{
+    public PostgresPersistenceBindings Mappings { get; }
+
+    public LibraryStorage(string schema) =>
+        Mappings = Storage.Postgres(new("library"), b =>
+        {
+            b.Entity(Members, PostgresEntityRepositoryMapping.For(Members).Table(schema, "members")
+                .Identity(m => m.Id, "id").Partition(m => m.Campus, "campus").Column(m => m.Credits, "credits").Build());
+            b.Entity(Cards, PostgresEntityRepositoryMapping.For(Cards).Table(schema, "cards")
+                .Identity(c => c.Id, "id").Partition(c => c.Campus, "campus").Column(c => c.Active, "active").Build());
+        }, "library");
+}
+
+sealed class LibraryApp : ApplicationModel
+{
+    public required LibraryStorage Storage { get; init; }
+    public required CardApi Api { get; init; }
+}
+
+static class Program
+{
+    // Give each loopback host one fixed test identity. Use authenticated callers in production.
+    static async Task<WebApplication> Start(NpgsqlDataSource db, LibraryStorage storage, string grant, bool existingHost)
+    {
+        var actor = new PrincipalRef("librarian", PrincipalKind.User);
+        var campus = new ScopeRef("north", "campus", PartitionKey: "north");
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddRequestOperationContext();
+        builder.Services.AddFixedRequestIdentity(new IdentityContext(actor,
+            EffectiveScope: new([campus], ScopeSelectionMode.Single, ScopeSelectionSource.Ambient),
+            Grants: [new(actor, campus, [grant], "demo")]));
+        if (existingHost)
+        {
+            // Incremental adoption. Reuse the host's data source and one registration for both entities.
+            builder.Services.AddSingleton(db);
+            builder.Services.AddSingleton(sp =>
+                storage.Mappings.Bind(sp.GetRequiredService<NpgsqlDataSource>(), "library"));
+            #region Existing host
+            builder.Services.AddCohesiveServices(new CardApi(), (sp, _) =>
+                new(sp.GetRequiredService<PostgresPersistenceRegistration>().ForServices()));
+            #endregion Existing host
+        }
+        else
+        {
+            builder.Services.AddKeyedSingleton(storage.Mappings.Database.Value, db);
+            builder.Services.AddCohesiveServices(ModelActivator.Create<LibraryApp>(s => s.AddSingleton(storage)));
+        }
+        var app = builder.Build();
+        app.UseRequestOperationContext();
+        app.UseAuthorization();
+        if (existingHost)
+            await app.MapServicesAsync<CardApi>();
+        else
+            await app.MapServicesAsync();
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        return app;
+    }
+
+    static async Task Expect(Task<HttpResponseMessage> call, HttpStatusCode expected)
+    {
+        using var response = await call;
+        if (response.StatusCode != expected)
+            throw new InvalidOperationException($"{response.RequestMessage?.RequestUri} expected {expected}, got {response.StatusCode}");
+    }
+
+    static async Task Main(string[] args)
+    {
+        var existingHost = args.Contains("--existing-host");
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("LIBRARY_DB")
+            ?? throw new InvalidOperationException("Set LIBRARY_DB to a disposable PostgreSQL database."));
+        var schema = "library_" + Guid.NewGuid().ToString("N");
+        await using var setup = db.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.members (id text, campus text, credits int NOT NULL CHECK (credits >= 0),
+                observation_version bigint NOT NULL, PRIMARY KEY(campus,id));
+            CREATE TABLE {schema}.cards (id text, campus text, active boolean NOT NULL,
+                observation_version bigint NOT NULL, PRIMARY KEY(campus,id));
+            INSERT INTO {schema}.members VALUES ('ada','north',2,0), ('lin','north',0,0);
+            INSERT INTO {schema}.cards VALUES ('sam','south',true,0);
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var storage = new LibraryStorage(schema);
+            await using var writer = await Start(db, storage, "cards.write", existingHost);
+            await using var reader = await Start(db, storage, "cards.read", existingHost);
+            using var write = new HttpClient { BaseAddress = new(writer.Urls.Single()) };
+            using var read = new HttpClient { BaseAddress = new(reader.Urls.Single()) };
+            await Expect(read.PostAsync("/cards/ada/issue", null), HttpStatusCode.Forbidden);
+            await Expect(read.GetAsync("/cards/ada"), HttpStatusCode.NotFound);
+            await Expect(write.PostAsync("/cards/missing/issue", null), HttpStatusCode.NotFound);
+            await Expect(write.PostAsync("/cards/lin/issue", null), HttpStatusCode.Conflict);
+            await Expect(read.GetAsync("/cards/lin"), HttpStatusCode.NotFound);
+            await Task.WhenAll(Enumerable.Range(0, 4).Select(_ =>
+                Expect(write.PostAsync("/cards/ada/issue", null), HttpStatusCode.Accepted)));
+            await Expect(write.GetAsync("/cards/ada"), HttpStatusCode.Forbidden);
+            await Expect(read.GetAsync("/cards/sam"), HttpStatusCode.NotFound);
+            if (await read.GetFromJsonAsync<CardStatus>("/cards/ada") != new CardStatus(true))
+                throw new InvalidOperationException("Expected an active card.");
+            await Expect(write.PostAsync("/cards/ada/suspend", null), HttpStatusCode.Accepted);
+            await Expect(write.PostAsync("/cards/ada/issue", null), HttpStatusCode.Accepted);
+            await using var credits = db.CreateCommand($"SELECT credits FROM {schema}.members WHERE id = 'ada'");
+            if (await read.GetFromJsonAsync<CardStatus>("/cards/ada") != new CardStatus(false)
+                || await credits.ExecuteScalarAsync() is not 1)
+                throw new InvalidOperationException("Replay must preserve suspension and spend just one credit.");
+            Console.WriteLine("Library checks passed.");
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+}

@@ -21,8 +21,7 @@ public sealed class FulfillmentDomain : DomainModel
     /// <summary>Declares the shared entities and their canonical references.</summary>
     public FulfillmentDomain() : base(revision: "4")
     {
-        (Orders, Inventory, Reservations) = Discover(DomainDiscovery.For<FulfillmentDomain>(),
-            entities => (entities.Entity<Order>(), entities.Entity<InventoryItem>(), entities.Entity<Reservation>()));
+        DiscoverHandles(DomainDiscovery.For<FulfillmentDomain>());
         ReservationOrder = Reservations.References(reservation => reservation.OrderId, Orders);
         ReservationItem = Reservations.References(reservation => reservation.Sku, Inventory);
         OrderTransitions = new(Orders);
@@ -39,11 +38,11 @@ public sealed class FulfillmentDomain : DomainModel
     public ReservationTransitions ReservationTransitions { get; }
 
     /// <summary>Canonical order state authority.</summary>
-    public DomainEntity<Order> Orders { get; }
+    public DomainEntity<Order> Orders { get; private set; } = null!;
     /// <summary>Canonical inventory state authority.</summary>
-    public DomainEntity<InventoryItem> Inventory { get; }
+    public DomainEntity<InventoryItem> Inventory { get; private set; } = null!;
     /// <summary>Canonical reservation state authority.</summary>
-    public DomainEntity<Reservation> Reservations { get; }
+    public DomainEntity<Reservation> Reservations { get; private set; } = null!;
     /// <summary>Reservation-to-order semantic reference, reusable by queries and later processes.</summary>
     public RelationQueryExpressionRelationship<Reservation, Order> ReservationOrder { get; }
     /// <summary>Reservation-to-inventory semantic reference.</summary>

@@ -6,8 +6,8 @@ Apple M5 Max, 1 CPU, 18 logical and 18 physical cores
   [Host]     : .NET 10.0.13 (10.0.13, 10.0.1326.50504), Arm64 RyuJIT armv8.0-a
   Job-JOEEOJ : .NET 10.0.13 (10.0.13, 10.0.1326.50504), Arm64 RyuJIT armv8.0-a
 
-IterationCount=11  IterationTime=250ms  LaunchCount=2  
-WarmupCount=5  
+IterationCount=11  IterationTime=250ms  LaunchCount=2
+WarmupCount=5
 
 ```
 | Method | Rejected | Mean     | Error     | StdDev    | Op/s      | Gen0   | Gen1   | Allocated |

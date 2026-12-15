@@ -57,7 +57,9 @@ internal static class OrdersWorkflow
                 Arguments = [typeof(OrdersWorkspace).Assembly.Location, "serve", scratch]
             }), cancellationToken: token);
             var tools = await client.ListToolsAsync(cancellationToken: token);
-            Require(tools.Select(t => t.Name).Order().SequenceEqual(new[] { "check", "compare", "compatibility", "impact", "inspect", "learn", "references", "resolve", "workspace" }), "Tool discovery differed.");
+            string[] expected = ["check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "references", "resolve", "workspace"];
+            var discovered = tools.Select(t => t.Name).Order(StringComparer.Ordinal).ToArray();
+            Require(discovered.SequenceEqual(expected), $"Unexpected tool inventory: {string.Join(", ", discovered)}.");
             var guide = await Call("learn");
             Require(guide.GetProperty("content").GetString()!.Contains("Author a query and expose it as a read endpoint", StringComparison.Ordinal), "Query authoring recipe is missing.");
             JsonElement? authoringComparison = null;
@@ -95,7 +97,8 @@ internal static class OrdersWorkflow
                     .Any(d => d.GetProperty("code").GetString() == "api.compatibility.endpointRemoved"), "New clients require the missing endpoint.");
             }
             var before = await Workspace();
-            Require(before.ChangedInputs.IsEmpty && before.Result.Total > 5, "Expected fresh execution, relation and endpoint documents.");
+            Require(before.ChangedInputs.IsEmpty && before.Result.GetProperty("total").GetInt32() > 5, "Expected fresh execution, relation and endpoint documents.");
+            Require(before.Result.GetProperty("authoringCapabilities").GetArrayLength() > 0, "Workspace authoring capabilities are missing.");
             var skuReferences = await Call("references", new() { ["id"] = skuQuery, ["expectedSnapshot"] = before.SnapshotId });
             Require(skuReferences.GetProperty("result").GetProperty("references").GetProperty("items").EnumerateArray().Any(row =>
                 row.GetProperty("source").GetProperty("definitionId").GetString() == skuEndpoint && row.GetProperty("isContentMatch").GetBoolean()),
@@ -254,7 +257,7 @@ internal static class OrdersWorkflow
             var evidence = new
             {
                 AuthoringBase = authoringBase, AuthoringComparison = authoringComparison, ExistingClients = existingClients, ProposedClients = proposedClients, SkuReferences = skuReferences,
-                ToolNames = tools.Select(t => t.Name).Order(), Before = before.SnapshotId, After = after.SnapshotId,
+                ToolNames = discovered, Before = before.SnapshotId, After = after.SnapshotId,
                 ChangedInputsBeforeExport = stale.ChangedInputs, Inspection = inspection, SourceMap = sourceMap, Guard = guard, Checks = checks,
                 AdditiveCompatibility = additiveCompatibility, OldGeneratedReaderAcceptedAddition = true, RevisedPayload = emitted, OldGeneratedReaderRejected = true, FieldIdentity = fieldId, FieldImpact = fieldImpact, ResponseComparison = responseComparison, Compatibility = compatibility,
                 QueryInspection = queryBefore, EndpointInspection = endpointBefore, QueryComparison = queryComparison, QueryImpact = queryImpact, TransitionImpact = transitionImpact,
@@ -278,8 +281,8 @@ internal static class OrdersWorkflow
                 Require(result.IsError != true && result.StructuredContent is not null, $"{name}: {JsonSerializer.Serialize(result.Content)}");
                 return result.StructuredContent!.Value;
             }
-            async Task<WorkspaceResult<WorkspacePage<WorkspaceSubject>>> Workspace() =>
-                (await Call("workspace")).Deserialize<WorkspaceResult<WorkspacePage<WorkspaceSubject>>>(StrictDocumentJson.CreateOptions())!;
+            async Task<WorkspaceResult<JsonElement>> Workspace() =>
+                (await Call("workspace")).Deserialize<WorkspaceResult<JsonElement>>(StrictDocumentJson.CreateOptions())!;
             async Task<JsonElement> Check(string snapshot)
             {
                 JsonElement result;

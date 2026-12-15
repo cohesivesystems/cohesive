@@ -1245,7 +1245,8 @@ public sealed partial class RelationQueryExpressionAuthoring
 
     internal ImmutableDictionary<Type, QualifiedShapeId> SnapshotSourceTypes(CompiledRelationQueryPlan plan)
     {
-        var sourceShapes = plan.InputContract.Sources.Select(static input => input.Shape).ToHashSet();
+        var sourceShapes = plan.InputContract.Sources.Select(static input => input.Shape)
+            .Concat(plan.InputContract.Traversals.Select(static input => input.ResultShape)).ToHashSet();
         return clrPaths.Where(entry => sourceShapes.Contains(entry.Value.Id))
             .ToImmutableDictionary(static entry => entry.Key, static entry => entry.Value.Id);
     }

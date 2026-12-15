@@ -1,3 +1,4 @@
+using Cohesive.Transitions.Authoring;
 using Cohesive.Model;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Execution;
@@ -14,6 +15,16 @@ public interface IServicePersistence
     /// <param name="observation">Required entity observation contract.</param>
     /// <returns>A shared repository using the registered entity authority.</returns>
     IEntityRepository Repository(ValueContract observation);
+
+    /// <summary>Projects the shared repository with its prepared storage attachments into a typed handle.</summary>
+    public IEntityRepository<TEntity> Repository<TEntity>(DomainEntity<TEntity> entity) where TEntity : notnull
+    {
+        ArgumentNullException.ThrowIfNull(entity);
+        var repository = Repository(ValueContract.FromShape(entity.Definition.Shape));
+        if (!ReferenceEquals(repository.EntityDefinition, entity.Definition))
+            throw new InvalidOperationException("The resolved repository belongs to a different entity definition.");
+        return repository as IEntityRepository<TEntity> ?? new TypedEntityRepository<TEntity>(repository);
+    }
 
     /// <summary>Prepares a query using explicit native placement and complete-result bounds.</summary>
     /// <typeparam name="TInput">Query input.</typeparam><typeparam name="TResult">Query result.</typeparam>

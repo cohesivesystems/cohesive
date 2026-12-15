@@ -25,7 +25,8 @@ public class TransitionParameterMetadataBenchmarks
     [GlobalSetup]
     public void Setup()
     {
-        plan = EntityTransitionEndToEnd.CompileAssign(ShipmentEntity.Instance);
+        plan = EntityTransitionEndToEnd.CompileAssign(
+            EntityTransitionEndToEnd.AuthorAssign(ShipmentEntity.Instance));
         var now = new DateTimeOffset(2026, 11, 15, 12, 0, 0, TimeSpan.Zero);
         var shipment = EntityTransitionEndToEnd.InitialState(now);
         if (Rejected) shipment = shipment with { Status = "Delivered" };

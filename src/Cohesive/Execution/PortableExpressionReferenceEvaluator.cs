@@ -401,6 +401,9 @@ internal sealed class PortableExpressionReferenceEvaluator
             ExprFunctionNames.RequireValue => PortableExpressionValue.Concrete(
                 Evaluate(call.Arguments[0], context).RequireConcrete(call.Function)),
             ExprFunctionNames.Contains => EvaluateContains(call, context),
+            ExprFunctionNames.WidenInt64 => Evaluate(call.Arguments[0], context).RequireConcrete(call.Function)
+                is { Kind: ObservationValueKind.Int64 } integer
+                    ? PortableExpressionValue.Concrete(integer) : throw InvalidOperand("widenInt64 requires an integer."),
             ExprFunctionNames.Count => EvaluateCount(call, context),
             ExprFunctionNames.EndsWith => EvaluateTextPredicate(call, context, static (value, part) => value.EndsWith(part, StringComparison.Ordinal)),
             ExprFunctionNames.StartsWith => EvaluateTextPredicate(call, context, static (value, part) => value.StartsWith(part, StringComparison.Ordinal)),

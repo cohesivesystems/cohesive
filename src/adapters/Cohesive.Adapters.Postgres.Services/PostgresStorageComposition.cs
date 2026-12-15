@@ -51,3 +51,20 @@ public sealed class PostgresStorageComposition : IServiceStorageComposition
         return prepared.ForServices();
     }
 }
+
+/// <summary>Single-database storage composition for application services.</summary>
+public static class PostgresStorageModelExtensions
+{
+    /// <summary>Declare native mappings once for service preparation and host-owned workers.</summary>
+    /// <remarks>Returns the frozen mapping set. Host clients are still resolved at startup.</remarks>
+    public static PostgresPersistenceBindings Postgres(this StorageModelBuilder storage,
+        PostgresRelationQueryDatabaseId database, Action<PostgresPersistenceBindings> configure, string? authority = null)
+    {
+        ArgumentNullException.ThrowIfNull(storage);
+        if (storage.Composition is not null) throw new InvalidOperationException("Storage composition is already declared.");
+        if (authority is not null) ArgumentException.ThrowIfNullOrWhiteSpace(authority);
+        var bindings = storage.Define(() => PostgresPersistenceBindings.Define(database, configure));
+        storage.Compose(() => new PostgresStorageComposition(bindings, authority));
+        return bindings;
+    }
+}

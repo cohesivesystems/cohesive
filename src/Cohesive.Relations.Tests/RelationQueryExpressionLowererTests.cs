@@ -199,13 +199,46 @@ public sealed class RelationQueryExpressionLowererTests
     }
 
     [Fact]
+    public void BuiltInWideningPreservesTheValueAndRejectsLossyOrCustomCasts()
+    {
+        var load = RelationQuery.Expression().Source<Load>(LoadShape);
+        var lowerer = new ExpressionLowerer(ResolvePath);
+        Expr Lower<T>(Expression<Func<Load, T>> expression) =>
+            lowerer.LowerValue(expression, [load.Binding], "integer").RequireValue().Value;
+        Assert.Equal(Lower(x => x.Small), Lower<int>(x => x.Small));
+        Assert.Equal(Lower(x => x.Tiny), Lower<short>(x => x.Tiny));
+        Assert.IsType<CallExpr>(Lower<long>(x => x.Small));
+        Assert.IsType<CallExpr>(Lower<long>(x => x.Tiny));
+        var field = Lower(x => x.Sequence);
+        foreach (var expression in new[] { Lower<long>(x => x.Sequence), Lower(x => checked((long)x.Sequence)),
+                     Lower(x => (long)x.Sequence) })
+        {
+            var call = Assert.IsType<CallExpr>(expression);
+            Assert.Equal(ExprFunctionNames.WidenInt64, call.Function);
+            Assert.Equal(field, Assert.Single(call.Arguments));
+        }
+        Assert.IsType<ConditionalExpr>(Lower(x => x.Sequence > 0 ? (long)x.Sequence : 0L));
+        Assert.IsType<BinaryExpr>(Lower(x => (long)x.Sequence <= int.MaxValue + 1L));
+
+        Expression<Func<Load, long>> rewritten = x => (long)(short)x.Sequence;
+        Expression<Func<Load, long>> custom = x => (long)x.Sequence;
+        var customCast = Expression.Convert(((UnaryExpression)custom.Body).Operand, typeof(long),
+            typeof(RelationQueryExpressionLowererTests).GetMethod(nameof(Adjust)));
+        var result = lowerer.LowerValue(Expression.Lambda(customCast, custom.Parameters), [load.Binding], "custom");
+        Assert.Equal(ExpressionDiagnosticCodes.ConversionUnsupported, Assert.Single(result.Diagnostics).Code);
+        Assert.False(lowerer.LowerValue(rewritten, [load.Binding], "nested").IsSuccess);
+    }
+
+    public static long Adjust(int value) => value + 1L;
+
+    [Fact]
     public void CultureSensitiveEndsWithAndLossyConversion_FailClosed()
     {
         var author = RelationQuery.Expression();
         var load = author.Source<Load>(LoadShape);
         var lowerer = new ExpressionLowerer(ResolvePath);
         Expression<Func<Load, bool>> suffix = sourceLoad => sourceLoad.Status.EndsWith("Ready");
-        Expression<Func<Load, long>> conversion = sourceLoad => sourceLoad.Sequence;
+        Expression<Func<Load, short>> conversion = sourceLoad => (short)sourceLoad.Sequence;
 
         var suffixResult = lowerer.LowerValue(
             suffix,
@@ -961,6 +994,9 @@ public sealed class RelationQueryExpressionLowererTests
 
         [JsonPropertyName("load_status")]
         public string Status { get; init; } = string.Empty;
+
+        public short Small { get; init; }
+        public byte Tiny { get; init; }
 
         [JsonPropertyName("load_sequence")]
         public int Sequence { get; init; }

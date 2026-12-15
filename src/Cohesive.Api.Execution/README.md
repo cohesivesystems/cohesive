@@ -107,6 +107,13 @@ decision and conditional commit. API CLR types are checked projections of the Tr
 
 `IdentityServiceInvocationAuthorization` interprets declared requirements as explicit capabilities in
 normalized identity grants and checks logical entity ownership independently of physical placement.
+When binding a protected read or PostgreSQL atomic command, each resource must expose the
+policy's exact logical field as a single string. For example, `Tenant` and `tenant` can map to
+the same database column yet fail binding with `services.binding.ownershipFieldInvalid`.
+Check JSON aliases on every loaded entity and creation target. Binding validates the shape.
+A missing value or a different owner still denies access at invocation.
+See `cohesive learn atomic-service` and run the sample with `--existing-host` to add a
+service to an existing ASP.NET host using `ForServices()`.
 It adds the existing `Cohesive.Identity` dependency to this optional composition package. Generic API
 consumers still do not acquire storage, identity or Process runtime dependencies through `Cohesive.Api`.
 
@@ -505,3 +512,21 @@ not capability or identity evidence (`ElasticMaterializationReadBinding.BackendN
 entity transitions, using the existing authorization policy and canonical Transition interpreter without writes.
 See [transition discovery](Services/TRANSITION_DISCOVERY.md) for capability grants, visibility policy, input
 requirements, result semantics and execution rechecks.
+
+## Typed hosted execution
+
+Pass the same repositories to `declaration.Bind(process, orders, inventory, reservations)` or
+`declaration.PrepareProcess(process, orders, inventory, reservations)`. Both match exact observation
+contracts and reject duplicate or missing authorities during setup. Use the resolver overload for
+additional interaction contracts or native queries.
+
+```csharp
+var execution = await hosted.ExecuteAsync(context, new(new(operationId), new("attempt/1")), input);
+var result = execution.RequireResult();
+```
+
+The host supplies the declared operation. The caller supplies the instance and attempt. Inspect
+`execution.Response` for the original service kind, diagnostics, trace and decision before requiring
+success. Cancellation propagates. A missing, redacted or nonterminal result raises an invalid operation
+error. Incompatible JSON raises a decoding error. Record constructor requirements and enum converters
+apply. Reusing an identity does not itself make ephemeral side effects durable.

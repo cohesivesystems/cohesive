@@ -1026,6 +1026,17 @@ public sealed class RelationQueryPhysicalExecutor
                         && computed.TryGetField(contract.Definition.SourceReference, out var computedReference)
                         ? computedReference
                         : null;
+                // An explicit null on an optional left edge proves there is no target.
+                // Missing or unreadable references still lack sufficient evidence.
+                if (observed?.State == RelationQuerySourceReadFieldState.Null
+                    && contract.AcceptsNullReference(referenceInput))
+                {
+                    traversalEvidence.Add(new(contract.Input.Id, owner.Occurrence.Id,
+                        RelationQueryTraversalEvidenceState.Completed,
+                        completeness: RelationQueryEvidenceCompleteness.Complete,
+                        evidenceReference: observed.EvidenceReference));
+                    continue;
+                }
                 if (reference is null)
                 {
                     traversalEvidence.Add(new(
@@ -1203,7 +1214,7 @@ public sealed class RelationQueryPhysicalExecutor
             var source = sources[binding.Source];
             var stage = RequireStage(binding.Id, RelationQueryPhysicalStageKind.BatchedPredicateLookup);
             var relationshipKey = binding.RelationshipKeys.Single(key => key.Input == contract.Input.Id);
-            var fields = CreateInverseFields(contract.Fields, binding, relationshipKey);
+            var fields = RelationQuerySourceReadFields.CreateInverse(contract.Fields, binding, relationshipKey);
             if (SelectReachableOwners(contract, stage, out var owners) is { } reachabilityFailure)
                 return reachabilityFailure;
             List<OwnerKeys> active = [];
@@ -1297,8 +1308,11 @@ public sealed class RelationQueryPhysicalExecutor
                             result.EvidenceReference,
                             "A relationship correlation value is not a string or bounded string array.");
                     }
-                    foreach (var key in correlationKeys.Where(batch.Contains))
+                    foreach (var key in correlationKeys)
                     {
+                        // Chunking the ordinally sorted request preserves order within each batch.
+                        if (Array.BinarySearch(batch, key, StringComparer.Ordinal) < 0)
+                            continue;
                         if (!rows.TryGetValue(key, out var found))
                             rows.Add(key, found = []);
                         found.Add(row);
@@ -1385,18 +1399,16 @@ public sealed class RelationQueryPhysicalExecutor
                 return null;
             }
 
+            // Prior stages are complete. Preserve duplicate detection while avoiding a scan per owner.
+            var priorOutcomes = traversalEvidence.ToLookup(static item => (item.Input, item.From));
             List<AcquiredOccurrence> reachable = new(candidates.Length);
             foreach (var candidate in candidates)
             {
                 RelationQueryTraversalEvidence? blocker = null;
                 foreach (var prior in reachability.InterveningTraversals)
                 {
-                    var matches = traversalEvidence
-                        .Where(evidence => evidence.Input == prior.Input.Id
-                            && evidence.From == candidate.Occurrence.Id)
-                        .Take(2)
-                        .ToArray();
-                    if (matches.Length != 1)
+                    var matches = priorOutcomes[(prior.Input.Id, candidate.Occurrence.Id)];
+                    if (matches.Count() != 1)
                     {
                         owners = [];
                         return Diagnostic(
@@ -1406,9 +1418,10 @@ public sealed class RelationQueryPhysicalExecutor
                             contract.Input.Id,
                             placements[contract.Input.Id].Source);
                     }
-                    if (!PreservesLeftRow(matches[0]))
+                    var outcome = matches.First();
+                    if (!PreservesLeftRow(outcome))
                     {
-                        blocker = matches[0];
+                        blocker = outcome;
                         break;
                     }
                 }
@@ -1573,7 +1586,7 @@ public sealed class RelationQueryPhysicalExecutor
             }
 
             if (read.Constraint is RelationQueryIdentityBatchLookup identity
-                && result.Observations.Any(row => !identity.Identities.Contains(row.Identity, StringComparer.Ordinal)))
+                && result.Observations.Any(row => identity.Identities.BinarySearch(row.Identity, StringComparer.Ordinal) < 0))
             {
                 return Invalid(read, result.EvidenceReference, "An identity lookup returned an observation outside the requested key batch.");
             }
@@ -1597,7 +1610,7 @@ public sealed class RelationQueryPhysicalExecutor
                             "A predicate lookup returned a correlation value beyond the explicit fan-out boundary.");
                     }
                     if (extraction == RelationQueryReferenceKeyExtractionState.Invalid
-                        || !correlationKeys.Any(key => relationship.Keys.Contains(key, StringComparer.Ordinal)))
+                        || !correlationKeys.Any(key => relationship.Keys.BinarySearch(key, StringComparer.Ordinal) >= 0))
                     {
                         return Invalid(
                             read,
@@ -1859,35 +1872,6 @@ public sealed class RelationQueryPhysicalExecutor
                     constraint,
                     "Unsupported source-read constraint.")
             };
-
-        ImmutableArray<RelationQuerySourceReadField> CreateInverseFields(
-            ImmutableArray<RelationQueryFieldInputContract> contracts,
-            RelationQuerySourcePlacementBinding binding,
-            RelationQueryRelationshipKeyBinding relationshipKey)
-        {
-            var fields = RelationQuerySourceReadFields.CreateSemantic(contracts, binding).ToBuilder();
-            var combined = fields
-                .Select((field, index) => (field, index))
-                .FirstOrDefault(candidate => candidate.field.SemanticPath == relationshipKey.SemanticPath
-                    && string.Equals(candidate.field.SourceSelector, relationshipKey.SourceSelector, StringComparison.Ordinal));
-            if (combined.field is not null)
-            {
-                fields[combined.index] = new(
-                    combined.field.Input,
-                    combined.field.SemanticPath,
-                    combined.field.SourceSelector,
-                    RelationQuerySourceReadFieldPurpose.SemanticInputAndCorrelation);
-            }
-            else
-            {
-                fields.Add(new(
-                    input: null,
-                    relationshipKey.SemanticPath,
-                    relationshipKey.SourceSelector,
-                    RelationQuerySourceReadFieldPurpose.Correlation));
-            }
-            return [.. fields];
-        }
 
         static RelationQueryReferenceKeyExtractionState ExtractCorrelationKeys(
             RelationQuerySourceReadObservation row,

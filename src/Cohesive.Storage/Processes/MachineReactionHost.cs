@@ -12,6 +12,7 @@ namespace Cohesive.Storage.Processes;
 public sealed partial class MachineReactionHost
 {
     readonly IProcessDurableStore store;
+    readonly ProcessDurableRuntimeOptions options;
     readonly MachineReactionTarget target;
     readonly ProcessDurableRuntime runtime;
     readonly ProcessDurableRuntime recoveryRuntime;
@@ -36,6 +37,7 @@ public sealed partial class MachineReactionHost
         ProcessDurableRuntimeOptions options,
         MachineReactionRecoveryPolicy? recovery = null, MachineReactionHost? prerequisite = null)
     {
+        this.options = options;
         this.recovery = recovery;
         this.prerequisite = prerequisite;
         ArgumentNullException.ThrowIfNull(store);
@@ -60,6 +62,22 @@ public sealed partial class MachineReactionHost
 
     /// <summary>Exact authority and tenant routed to this host; other scopes are unrelated deliveries.</summary>
     public InteractionAuthorityScope Authority => target.Authority;
+
+    /// <summary>Creates an independent host using a decorated target and the same policy, storage and authorization.</summary>
+    /// <param name="decorate">Infrastructure decorator receiving the actual registered target exactly once.</param>
+    /// <returns>A new host with the decorated execution and receipt-resolution boundary; the original host is unchanged.</returns>
+    /// <exception cref="ArgumentNullException">The decorator or its result is null.</exception>
+    /// <exception cref="ArgumentException">The decorated target changes transition revision or authority.</exception>
+    /// <remarks>Prerequisite inspection retains its existing host; decoration cannot replace coordination semantics.
+    /// This is runtime infrastructure configuration and never enters canonical reaction IR.</remarks>
+    internal MachineReactionHost DecorateTarget(Func<MachineReactionTarget, MachineReactionTarget> decorate)
+    {
+        ArgumentNullException.ThrowIfNull(decorate);
+        var decorated = decorate(target) ?? throw new ArgumentNullException(nameof(decorate), "A target decorator returned null.");
+        if (decorated.Transition != target.Transition || decorated.Authority != target.Authority)
+            throw new ArgumentException("A target decorator must preserve the exact transition and authority.", nameof(decorate));
+        return new(Policy, store, decorated, authorize, options, recovery, prerequisite);
+    }
 
     internal IProcessDurableStore Store => store;
     internal bool SupportsRecovery => recovery is not null;
@@ -107,6 +125,32 @@ public sealed partial class MachineReactionHost
             results.Add(retained.Start.InitialContinuation.ProcessInstanceId);
         }
         return results.ToImmutable();
+    }
+
+    /// <summary>Durably admits one ordered delivery batch before advancing its source checkpoint.</summary>
+    /// <param name="context">Trusted worker context carrying delivery cancellation.</param>
+    /// <param name="receipts">Committed receipts from one bounded source batch, in delivery order.</param>
+    /// <param name="checkpointAsync">Advances the transport-owned checkpoint for this policy and batch.</param>
+    /// <returns>Completes after all admissions and the checkpoint have completed. Recovery executes admitted work separately.</returns>
+    /// <remarks>Use a separate cursor per policy and authority. Enumeration or admission failure leaves the batch
+    /// unacknowledged. If the checkpoint fails or its acknowledgement is lost, the source can redeliver the
+    /// entire batch. Durable admission reuses the same logical reaction identities.</remarks>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation is observed before checkpointing.</exception>
+    public async Task AdmitBatchAsync(OperationContext context, IEnumerable<EntityTransitionOperationReceipt> receipts,
+        Func<Task> checkpointAsync)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(receipts);
+        ArgumentNullException.ThrowIfNull(checkpointAsync);
+        context.ThrowIfCancellationRequested();
+        foreach (var receipt in receipts)
+        {
+            context.ThrowIfCancellationRequested();
+            await AdmitAsync(context, receipt).ConfigureAwait(false);
+        }
+        context.ThrowIfCancellationRequested();
+        await checkpointAsync().ConfigureAwait(false);
     }
 
     /// <summary>Admits and immediately executes a delivery for synchronous callers.</summary>

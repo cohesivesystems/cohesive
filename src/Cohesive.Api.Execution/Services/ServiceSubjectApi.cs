@@ -1,0 +1,117 @@
+using Cohesive.Api.Services;
+using Cohesive.Execution;
+using Cohesive.Processes.Authoring;
+using Cohesive.Processes.Execution;
+
+namespace Cohesive.Api.Execution.Services;
+
+/// <summary>A persistence target that can realize a whole Process in one transaction.</summary>
+public interface IAtomicServicePersistence : IServicePersistence
+{
+    /// <summary>Prepare the exact model with its generated dependencies and locked resource checks.</summary>
+    IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
+        InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization);
+}
+
+/// <summary>Declares bodyless success and refusal alternatives for a terminal result.</summary>
+public sealed class SubjectOutcomes<T> where T : struct, Enum
+{
+    internal SubjectOutcomes() { }
+    internal Dictionary<T, ApiResultKind> Rules { get; } = [];
+
+    /// <summary>The request intent was recorded (202).</summary>
+    public SubjectOutcomes<T> Accepted(T value) => Add(value, ApiResultKind.Accepted);
+    /// <summary>The command completed (204).</summary>
+    public SubjectOutcomes<T> NoContent(T value) => Add(value, ApiResultKind.NoContent);
+    /// <summary>The subject is absent (404).</summary>
+    public SubjectOutcomes<T> NotFound(T value) => Add(value, ApiResultKind.NotFound);
+    /// <summary>The command conflicts with current state (409).</summary>
+    public SubjectOutcomes<T> Conflict(T value) => Add(value, ApiResultKind.Conflict);
+    /// <summary>A request precondition failed (412).</summary>
+    public SubjectOutcomes<T> PreconditionFailed(T value) => Add(value, ApiResultKind.PreconditionFailed);
+
+    SubjectOutcomes<T> Add(T value, ApiResultKind kind)
+    {
+        if (!Rules.TryAdd(value, kind))
+            throw new ArgumentException($"Outcome '{value}' already maps to {Rules[value]}.", nameof(value));
+        return this;
+    }
+}
+
+/// <summary>Attaches HTTP subject selection to a generated finite Process.</summary>
+public static class ServiceSubjectExtensions
+{
+    /// <summary>Share a command grant, timeout and exhaustive response mapping within one service.</summary>
+    public static ServiceSubjectBuilder<T> Subjects<T>(this ServiceBuilder service, ApiAuthorizationRequirement write,
+        TimeSpan timeout, Action<SubjectOutcomes<T>> respond) where T : struct, Enum =>
+        new(service, write, timeout, respond);
+
+    /// <summary>Use the named route parameter as the sole input. Freeze all terminal outcomes at declaration.</summary>
+    public static ServiceSubjectApi<T> PostSubject<T>(this ServiceProcessEndpointBuilder<string, T> operation,
+        string route, Action<SubjectOutcomes<T>> respond, string subject = "id") where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        ArgumentNullException.ThrowIfNull(respond);
+        var outcomes = new SubjectOutcomes<T>();
+        respond(outcomes);
+        var http = new HttpBinding("POST", route, [new(subject, HttpParameterSource.Route, typeof(string))], body: null);
+        var projection = ServiceApiProjection.ProjectSubjectResponses(operation.Declaration, operation.OperationId,
+            operation.Model.Definition, http, outcomes.Rules);
+        operation.Include(projection.Endpoint);
+        return new(operation, projection);
+    }
+}
+
+/// <summary>One inspectable HTTP projection and the exact generated model needed to bind it.</summary>
+public sealed class ServiceSubjectApi<T> where T : struct, Enum
+{
+    readonly ProcessModel<string, T> model;
+
+    internal ServiceSubjectApi(ServiceProcessEndpointBuilder<string, T> operation, SubjectProcessResponses<T> responses)
+        : this(operation.Declaration, operation.OperationId, operation.Model, responses) { }
+
+    internal ServiceSubjectApi(ExecutionDefinitionDocument declaration, string id, ProcessModel<string, T> process,
+        SubjectProcessResponses<T> responses)
+    {
+        Declaration = declaration;
+        OperationId = id;
+        model = process;
+        Operation = (ServiceProcessOperation)declaration.GetDefinition<ServiceDefinition>().Operations.Single(o => o.Id == id);
+        Responses = responses;
+    }
+
+    /// <summary>The canonical finite service document.</summary>
+    public ExecutionDefinitionDocument Declaration { get; }
+    /// <summary>The single selected operation.</summary>
+    public string OperationId { get; }
+    /// <summary>The exact operation selected for authorization and execution.</summary>
+    public ServiceProcessOperation Operation { get; }
+
+    internal ProcessModel<string, T> AtomicModel => model.Definition.Definition.AtomicIsolation is not null ? model
+        : throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.ExecutionMismatch,
+            $"Operation '{OperationId}' declares no atomic scope. Supply a prepared runtime.", "/bindings/process");
+
+    /// <summary>HTTP metadata and status mapping from the same declaration.</summary>
+    public SubjectProcessResponses<T> Responses { get; }
+
+    /// <summary>Prepare the generated atomic model once. Ordinary processes require an explicitly prepared runtime.</summary>
+    public ServiceRuntime BindAtomic(IServicePersistence storage, InteractionAuthorityScope scope, IServiceInvocationAuthorization authorization) =>
+        new(Declaration, [PrepareAtomic(storage, scope, authorization)], authorization);
+
+    internal ServiceEphemeralProcessBinding PrepareAtomic(IServicePersistence storage, InteractionAuthorityScope scope,
+        IServiceInvocationAuthorization authorization)
+    {
+        ArgumentNullException.ThrowIfNull(storage);
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(authorization);
+        var process = AtomicModel;
+        if (storage is not IAtomicServicePersistence target)
+            throw ServiceBindingValidationException.Error("services.binding.atomicityUnsupported",
+                $"Operation '{OperationId}' requires a transactional persistence target.", "/bindings/process");
+        var binding = target.BindAtomic(process, scope, Operation, authorization);
+        if (binding.Scope != scope)
+            throw ServiceBindingValidationException.Error("services.binding.scopeMismatch",
+                "Atomic persistence returned a different authority or tenant.", "/bindings/process");
+        return new ServiceEphemeralProcessBinding(OperationId, binding);
+    }
+}

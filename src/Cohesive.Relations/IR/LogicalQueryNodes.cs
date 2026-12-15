@@ -68,6 +68,7 @@ public enum QueryNullPlacement
 [JsonDerivedType(typeof(AggregateQueryNode), RelationQueryWireNames.AggregateNode)]
 [JsonDerivedType(typeof(OrderQueryNode), RelationQueryWireNames.OrderNode)]
 [JsonDerivedType(typeof(PageQueryNode), RelationQueryWireNames.PageNode)]
+[LoweringOutput]
 public abstract record LogicalQueryNode
 {
     /// <summary>
@@ -280,7 +281,8 @@ public sealed record JoinQueryNode : LogicalQueryNode
     /// <summary>Predicate evaluated over the combined binding environment.</summary>
     public Expr Predicate { get; init; }
 
-    internal bool TryGetEquijoin(out FieldExpr left, out FieldExpr right)
+    /// <summary>Inspect a single equality between fields on distinct bindings.</summary>
+    public bool TryGetEquijoin(out FieldExpr left, out FieldExpr right)
     {
         if (Predicate is BinaryExpr
             {

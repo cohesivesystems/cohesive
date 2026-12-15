@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
+using Cohesive.Relations.Authoring;
 using Cohesive.Transitions.IR;
 using DevelopmentMcp.Example;
 using ModelContextProtocol.Client;
@@ -18,6 +19,42 @@ public sealed class SemanticWorkspaceTests : IDisposable
     {
         Directory.CreateDirectory(root);
         File.WriteAllText(Path.Combine(root, "source.cs"), "authoring input");
+    }
+
+    sealed record Declaration(ExecutionDefinitionDocument Document) : IExecutionDefinitionModel;
+    sealed class Declarations(Declaration a, Declaration b)
+    {
+        public Declaration Second => b;
+        public Declaration First => a;
+        public IExecutionDefinitionModel FirstAlias => a;
+        public object Unrelated => throw new Exception("Unrelated getter ran");
+        public Declaration this[int i] => throw new Exception("Indexer ran");
+        public static Declaration Static => throw new Exception("Static getter ran");
+    }
+
+    [Fact]
+    public void SelectedGroupExportsEveryTypedMemberOnce()
+    {
+        var a = Document("a", "first");
+        var b = Document("b", "second");
+        Assert.Equal(new[] { a, b }, SemanticWorkspaceExport.ExecutionMembers(new Declarations(new(a), new(b))));
+        Assert.Contains("Declarations.Second", Assert.Throws<InvalidOperationException>(() =>
+            SemanticWorkspaceExport.ExecutionMembers(new Declarations(new(a), null!))).Message);
+    }
+
+    [Fact]
+    public void ExportIgnoresDictionaryEnumerationOrderAndRetainsSequencesAndNumberTokens()
+    {
+        string Export(string json) => SemanticWorkspaceExport.CreateDocuments(root, ["source.cs"], "sdk",
+            _ => [JsonSerializer.Deserialize<JsonElement>(json)]);
+        var a = Export("""{"id":"line","data":{"b":1.00,"a":[2,1]}}""");
+        var b = Export("""{"data":{"a":[2,1],"b":1.00},"id":"line"}""");
+        Assert.Equal(a, b);
+        using var bundle = JsonDocument.Parse(a);
+        var data = bundle.RootElement.GetProperty("documents")[0].GetProperty("data");
+        Assert.Equal("1.00", data.GetProperty("b").GetRawText());
+        Assert.Equal(2, data.GetProperty("a")[0].GetInt32());
+        Assert.NotEqual(a, Export("""{"id":"line","data":{"b":1.00,"a":[1,2]}}"""));
     }
 
     [Fact]
@@ -381,6 +418,12 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Equal("b", Assert.Single(calls));
         Assert.Equal(2, page.Total);
         calls.Clear();
+        var exact = workspace.Check(snapshot, id: "b").Result;
+        Assert.Equal(1, exact.Total);
+        Assert.Equal("b", Assert.Single(calls));
+        calls.Clear();
+        Assert.Empty(workspace.Check(snapshot, id: "b", offset: 1).Result.Items);
+        Assert.Throws<KeyNotFoundException>(() => workspace.Check(snapshot, id: "B"));
         Assert.Throws<ArgumentOutOfRangeException>(() => workspace.Check(snapshot, diagnosticOffset: -1));
         Assert.Empty(calls);
     }
@@ -471,11 +514,61 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var tools = new DevelopmentTools(workspace, guide);
         // No export exists yet; the static guide is still available.
         Assert.Same(guide, tools.Learn());
-        Assert.Equal(9, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
+        Assert.NotEqual(guide.Version, tools.Learn("machine-replay").Version);
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("../AuthoringGuide.md"));
+        var provider = tools.Learn("provider-requests");
+        Assert.Contains("BindIdempotentJson<RenderError>", provider.Content);
+        Assert.Contains(".Failure<RenderError>", provider.Content);
+        Assert.Contains("entity-delivery", provider.Content);
+        var delivery = tools.Learn("entity-delivery");
+        Assert.Contains("jobs.RequestEffect", delivery.Content);
+        Assert.Contains("storage.DeliverFrom", delivery.Content);
+        Assert.Contains("api.Publish.BindIdempotentJson", delivery.Content);
+        Assert.Contains("provider-requests", Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("typo")).Message);
+        var example = tools.Learn("external-postgres");
+        Assert.Contains("db.ReadTable<Reading>", example.Content);
+        Assert.Contains("CREATE TABLE reading", example.Content);
+        Assert.Contains("PRIMARY KEY (site, channel)", example.Content);
+        Assert.Contains("Identity(r => new { r.Site, r.Channel })", example.Content);
+        Assert.Contains("rule == null ? -1m : rule.Maximum", example.Content);
+        Assert.Contains("external-postgres", Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("typo")).Message);
+        Assert.Equal(10, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
         Export();
         var result = tools.Check(workspace.Describe().SnapshotId).Result.Items[0];
         Assert.False(result.GetProperty("isValid").GetBoolean());
         Assert.Contains("custom.failure", result.GetRawText());
+    }
+
+    [Fact]
+    public void AuthoringIndexCountsTheEntireSnapshotAndPreservesPageAndFreshness()
+    {
+        var transition = OrderModel.Create();
+        Export([Document("a", "first"), transition]);
+        var workspace = Open();
+        var tools = new DevelopmentTools(workspace, new("custom", "help"));
+        var page = workspace.Describe(limit: 1);
+        var first = tools.Workspace(limit: 1);
+        Assert.Equal(page.SnapshotId, first.SnapshotId);
+        Assert.Equal(page.SemanticFingerprint, first.SemanticFingerprint);
+        Assert.Equal(page.Result.Items.Single(), first.Result.Items.Single());
+        Assert.Equal("test", first.Result.Items.Single().Kind);
+        Assert.Equal(2, first.Result.Total);
+        Assert.Equal(1, first.Result.NextOffset);
+        var index = first.Result.AuthoringCapabilities;
+        Assert.Contains("rooted-view", index.Single(c => c.Kind == "relation-query").Guidance);
+        Assert.Equal("transition-admission", index.Single(c => c.Kind == transition.Kind.Value).LearnTopic);
+        Assert.Equal("durable-execution", index.Single(c => c.Kind == Cohesive.Processes.IR.ProcessDefinitionDocuments.Kind.Value).LearnTopic);
+        Assert.Equal(1, index.Single(c => c.Kind == transition.Kind.Value).ExportedCount);
+        Assert.Equal(0, index.Single(c => c.Kind == "relation-query").ExportedCount);
+        Assert.Equal(index.ToArray(), tools.Workspace(1, 1).Result.AuthoringCapabilities.ToArray());
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Workspace(limit: 101));
+
+        File.AppendAllText(Path.Combine(root, "source.cs"), "// changed");
+        Assert.Equal("source.cs", tools.Workspace().ChangedInputs.Single());
+        Export([Document("a", "first")]);
+        var next = tools.Workspace();
+        Assert.NotEqual(first.SnapshotId, next.SnapshotId);
+        Assert.All(next.Result.AuthoringCapabilities, c => Assert.Equal(0, c.ExportedCount));
     }
 
     [Fact]
@@ -492,11 +585,79 @@ public sealed class SemanticWorkspaceTests : IDisposable
                 Path.Combine(basePath, "Cohesive.Adapters.Mcp.Development.dll"), root, Bundle]
         }), cancellationToken: timeout.Token);
         var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
-        Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "references", "resolve", "workspace"], tools.Select(t => t.Name).Order());
+        Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "references", "resolve", "workspace"], tools.Select(t => t.Name).Order());
+        void ValidateOutput(string name, JsonElement output)
+        {
+            var schema = tools.Single(tool => tool.Name == name).ProtocolTool.OutputSchema!.Value;
+            var validation = Json.Schema.JsonSchema.FromText(schema.GetRawText()).Evaluate(output);
+            Assert.True(validation.IsValid, $"Response for {name} does not match tools/list: {output}");
+        }
+
+        var lookup = tools.Single(tool => tool.Name == "lookup").JsonSchema.GetProperty("properties");
+        Assert.Equal(1, lookup.GetProperty("limit").GetProperty("minimum").GetInt32());
+        Assert.Equal(10, lookup.GetProperty("limit").GetProperty("maximum").GetInt32());
+        Assert.Equal(6, lookup.GetProperty("limit").GetProperty("default").GetInt32());
+        Assert.Equal(0, lookup.GetProperty("offset").GetProperty("minimum").GetInt32());
+        Assert.Equal(180, lookup.GetProperty("symbol").GetProperty("maxLength").GetInt32());
         Assert.Contains(Cohesive.Api.ApiContractCompatibility.Policy, tools.Single(tool => tool.Name == "compatibility").Description);
+        var example = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = "external-postgres" }, cancellationToken: timeout.Token);
+        Assert.False(example.IsError ?? false);
+        Assert.Contains("reader.ReadAsync", example.StructuredContent!.Value.GetProperty("content").GetString());
         var discovery = await client.CallToolAsync("workspace", cancellationToken: timeout.Token);
         Assert.False(discovery.IsError ?? false);
         var snapshot = discovery.StructuredContent!.Value.GetProperty("snapshotId").GetString()!;
+        ValidateOutput("workspace", discovery.StructuredContent.Value);
+        var index = discovery.StructuredContent.Value.GetProperty("result").GetProperty("authoringCapabilities");
+        Assert.InRange(index.GetRawText().Length, 1, 900);
+        var serviceEntry = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "service");
+        Assert.Equal("atomic-service", serviceEntry.GetProperty("learnTopic").GetString());
+        var integration = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "interaction");
+        Assert.Equal(0, integration.GetProperty("exportedCount").GetInt32());
+        var topic = integration.GetProperty("learnTopic").GetString();
+        Assert.Equal("provider-requests", topic);
+        var provider = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = topic }, cancellationToken: timeout.Token);
+        Assert.Contains("Bindings.BindAtomic(", provider.StructuredContent!.Value.GetProperty("content").GetString());
+        Assert.Contains("Decision.Rejected", provider.StructuredContent!.Value.GetProperty("content").GetString());
+        var relation = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "relation-query");
+        Assert.Equal("external-postgres", relation.GetProperty("learnTopic").GetString());
+        Assert.Contains("GroupBy", relation.GetProperty("guidance").GetString());
+        Assert.Equal(1, index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "transition")
+            .GetProperty("exportedCount").GetInt32());
+        foreach (var (guideTopic, fragment) in new[]
+        {
+            ("postgres-transactions", "TransitionDecisionKind.Applied"),
+            ("machine-replay", "TransitionOutcomeDisposition.NoChange"),
+            ("query-export", "queries.Definition")
+        })
+        {
+            var lesson = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = guideTopic },
+                cancellationToken: timeout.Token);
+            Assert.False(lesson.IsError ?? false);
+            var text = lesson.StructuredContent!.Value.GetProperty("content").GetString()!;
+            Assert.Contains(fragment, text);
+            Assert.InRange(text.Length, 1, 2400);
+        }
+        var search = await client.CallToolAsync("learn", new Dictionary<string, object?>
+            { ["query"] = "durable external HTTP requests" }, cancellationToken: timeout.Token);
+        Assert.False(search.IsError ?? false);
+        Assert.StartsWith("entity-delivery ", search.StructuredContent!.Value.GetProperty("content").GetString());
+        var service = await client.CallToolAsync("learn", new Dictionary<string, object?>
+            { ["topic"] = "atomic-service" }, cancellationToken: timeout.Token);
+        Assert.False(service.IsError ?? false);
+        var atomicGuide = service.StructuredContent!.Value.GetProperty("content").GetString()!;
+        Assert.Contains(".CreatesFrom(", atomicGuide);
+        Assert.Contains("Storage.Postgres(", atomicGuide);
+        Assert.Contains("--existing-host", atomicGuide);
+        Assert.Contains(".ForServices()", atomicGuide);
+        Assert.Contains("MapServicesAsync<CardApi>()", atomicGuide);
+        Assert.Contains(".Subjects<Admission>", atomicGuide);
+        Assert.Contains("Library checks passed.", atomicGuide);
+        var targeted = await client.CallToolAsync("check", new Dictionary<string, object?>
+            { ["expectedSnapshot"] = snapshot, ["id"] = "orders/cancel" }, cancellationToken: timeout.Token);
+        Assert.False(targeted.IsError ?? false);
+        var resultPage = targeted.StructuredContent!.Value.GetProperty("result");
+        Assert.Equal(1, resultPage.GetProperty("total").GetInt32());
+        Assert.Equal("orders/cancel", resultPage.GetProperty("items")[0].GetProperty("id").GetString());
         foreach (var tool in new[] { "resolve", "inspect", "check", "learn", "compare", "references", "impact" })
         {
             var arguments = new Dictionary<string, object?>();
@@ -507,7 +668,14 @@ public sealed class SemanticWorkspaceTests : IDisposable
             var result = await client.CallToolAsync(tool, arguments, cancellationToken: timeout.Token);
             Assert.False(result.IsError ?? false, JsonSerializer.Serialize(result.Content));
             Assert.NotNull(result.StructuredContent);
+            ValidateOutput(tool, result.StructuredContent.Value);
         }
+        var empty = await client.CallToolAsync("resolve", new Dictionary<string, object?>
+        {
+            ["query"] = "no-such-order", ["expectedSnapshot"] = snapshot
+        }, cancellationToken: timeout.Token);
+        ValidateOutput("resolve", empty.StructuredContent!.Value);
+        Assert.Equal(0, empty.StructuredContent.Value.GetProperty("result").GetProperty("total").GetInt32());
         File.AppendAllText(Path.Combine(root, "source.cs"), " // edited through the agent's normal editor");
         var stale = await client.CallToolAsync("workspace", cancellationToken: timeout.Token);
         Assert.Equal("source.cs", stale.StructuredContent!.Value.GetProperty("changedInputs")[0].GetString());
@@ -522,7 +690,23 @@ public sealed class SemanticWorkspaceTests : IDisposable
             ["expectedSnapshot"] = refreshed.StructuredContent!.Value.GetProperty("snapshotId").GetString()
         }, cancellationToken: timeout.Token);
         Assert.False(comparison.IsError ?? false);
+        ValidateOutput("compare", comparison.StructuredContent!.Value);
         Assert.Equal(2, comparison.StructuredContent!.Value.GetProperty("result").GetProperty("changes").GetProperty("total").GetInt32());
+
+        Export([Document("a", "first"), OrderModel.Create()]);
+        for (var offset = 0; offset < 2; offset++)
+        {
+            var page = await client.CallToolAsync("workspace", new Dictionary<string, object?>
+            {
+                ["offset"] = offset, ["limit"] = 1
+            }, cancellationToken: timeout.Token);
+            ValidateOutput("workspace", page.StructuredContent!.Value);
+            var next = page.StructuredContent.Value.GetProperty("result").GetProperty("nextOffset");
+            if (offset == 0)
+                Assert.Equal(1, next.GetInt32());
+            else
+                Assert.Equal(JsonValueKind.Null, next.ValueKind);
+        }
     }
 
     [Fact]
@@ -574,9 +758,10 @@ public sealed class SemanticWorkspaceTests : IDisposable
     [Fact]
     public void NativeRelationAndEndpointRoundTripPreserveContentWithoutInventingRevision()
     {
-        var query = Cohesive.Relations.Serialization.RelationQueryDocument.FromDefinition(new Cohesive.Relations.IR.QueryDefinition(
-            new("query"), new("Query"), new([new Cohesive.Relations.IR.SourceQueryNode(new("source"), new("row"), new(new("graph"), new("shape")))]),
-            [new Cohesive.Relations.IR.RowsQueryResultDefinition(new("rows"), new("source"))]));
+        var author = RelationQuery.Structural();
+        var source = author.Source(new(new("graph"), new("shape")), nodeId: new("source"), bindingId: new("row"));
+        var query = author.BuildQuery(new("query"), new("Query"),
+            [author.Rows(source.Node, id: new("rows"))]).CreateDocument();
         var fingerprint = query.DefinitionFingerprint;
         var reference = new ExecutionDefinitionReference(new("query"), new("authored-1"), new(fingerprint.Algorithm, fingerprint.Canonicalization, fingerprint.Value));
         var endpoint = Cohesive.Application.ApplicationEndpointDocument.Create(new(new("query-endpoint"), Cohesive.Api.ApiOperationKind.Query,
@@ -586,6 +771,9 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var workspace = DevelopmentMcpServer.CreateDefaultWorkspace(root, Bundle);
         var snapshot = workspace.Describe();
         Assert.Equal(2, snapshot.Result.Total);
+        var candidate = Assert.Single(workspace.Resolve("query", snapshot.SnapshotId).Result.Items, x => x.Id == "query");
+        var selected = Assert.Single(workspace.Check(snapshot.SnapshotId, id: candidate.Id).Result.Items);
+        Assert.True(selected.IsValid && selected.DomainValidationAvailable);
         var edge = Assert.Single(workspace.References("query", snapshot.SnapshotId).Result.References.Items);
         Assert.True(edge.IsContentMatch);
         Assert.False(edge.IsExactMatch);

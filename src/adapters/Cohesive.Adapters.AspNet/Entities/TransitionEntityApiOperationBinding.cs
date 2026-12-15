@@ -20,24 +20,6 @@ sealed class TransitionEntityApiOperationBinding : EntityApiOperationBinding
     readonly Func<EntityApiCommitContext, TransitionEmissionLoweringPolicy>? createEmissionPolicy;
 
     internal TransitionEntityApiOperationBinding(
-        string operationName,
-        CompiledTransitionPlan plan,
-        Func<EntityApiRequestContext, object?, object?>? createTransitionInput,
-        Func<EntityApiCommitContext, EntitySnapshot, IResult> createResult,
-        Func<EntityApiRequestContext, object?, EntityConcurrencyToken?>? getExpectedConcurrencyToken,
-        InteractionContractCatalog? interactionContracts,
-        Func<EntityApiCommitContext, TransitionEmissionLoweringPolicy>? createEmissionPolicy)
-        : base(operationName)
-    {
-        this.plan = plan ?? throw new ArgumentNullException(nameof(plan));
-        this.createTransitionInput = createTransitionInput;
-        this.createResult = createResult ?? throw new ArgumentNullException(nameof(createResult));
-        this.getExpectedConcurrencyToken = getExpectedConcurrencyToken;
-        this.interactionContracts = interactionContracts;
-        this.createEmissionPolicy = createEmissionPolicy;
-    }
-
-    internal TransitionEntityApiOperationBinding(
         ApiEndpoint endpoint,
         CompiledTransitionPlan plan,
         Func<EntityApiRequestContext, object?, object?>? createTransitionInput,
@@ -66,15 +48,13 @@ sealed class TransitionEntityApiOperationBinding : EntityApiOperationBinding
                 + $"'{plan.DefinitionReference.RevisionId.Value}'.");
         }
 
+        var reader = HttpRequestBindingSupport.Prepare(operation);
         return async (OperationContext operationContext, HttpContext httpContext) =>
         {
             var repository = EntityApiRequestSupport.ResolveRepository(httpContext, options);
             var entityId = EntityApiRequestSupport.GetRequiredEntityId(httpContext, options);
-            var request = await EntityApiRequestSupport.ReadBodyRequestAsync(
-                    httpContext,
-                    operation,
-                    operationContext.CancellationToken)
-                .ConfigureAwait(false);
+            var (request, failure) = await reader.ReadAsync(httpContext, operationContext.CancellationToken).ConfigureAwait(false);
+            if (failure is not null) return failure;
             var initialRequestContext = new EntityApiRequestContext(
                 operationContext,
                 httpContext,

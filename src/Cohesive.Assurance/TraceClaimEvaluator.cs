@@ -31,8 +31,23 @@ public static class TraceClaimEvaluator
         return new Evaluation(claim, batch, limits, cancellationToken).Run();
     }
 
+    // Advance constructs the batch by appending to this exact accepted prefix.
+    internal static TraceEvaluation EvaluateAppend(TraceEvaluation prefix, TraceObservationBatch batch,
+        CancellationToken cancellation) => new Evaluation(prefix.Claim, batch, prefix.Limits, cancellation,
+            CanReuse(prefix) ? prefix : null).Run();
+
+    static bool CanReuse(TraceEvaluation prefix) => prefix.Claim.Definition.Form switch
+    {
+        ClaimForm.StateInvariant or ClaimForm.TransitionContract => true,
+        // Predicate diagnostics can depend on shared input preparation across triggers.
+        // Replay those prefixes in full to preserve exact diagnostic ordering.
+        ClaimForm.BoundedResponse => prefix.Alternatives[0].DuplicateDeliveries == 0
+            && prefix.Diagnostics.All(d => d.Code is TraceEvaluationCodes.ScopeOpen or TraceEvaluationCodes.ResponsePending),
+        _ => false
+    };
+
     sealed class Evaluation(ClaimDocument document, TraceObservationBatch batch,
-        TraceEvaluationLimits limits, CancellationToken cancellation)
+        TraceEvaluationLimits limits, CancellationToken cancellation, TraceEvaluation? prefix = null)
     {
         static readonly PortableExpressionValue Missing = new(PortableValueState.Missing, default);
         readonly ClaimDefinition claim = document.Definition;
@@ -42,6 +57,8 @@ public static class TraceClaimEvaluator
         AssuranceAttemptStatus status = AssuranceAttemptStatus.Completed;
         long predicateEvaluations;
         long candidateVisits;
+        sealed record ResponsePrefix(ImmutableArray<ClaimObligationResult> Obligations,
+            Dictionary<(string Partition, string Occurrence), int> WitnessIndices);
         readonly Dictionary<ValueBindingId, int> inputIndices = document.Definition.Inputs
             .Select((input, index) => (input.Id, index)).ToDictionary(x => x.Id, x => x.index);
         // Invocation-owned, bounded by observations × declared inputs; cleared between alternatives.
@@ -116,14 +133,9 @@ public static class TraceClaimEvaluator
             foreach (var observation in alternative.Observations)
             {
                 cancellation.ThrowIfCancellationRequested();
-                if (observation is null || observation.Selector is null || observation.Values is null
-                    || string.IsNullOrWhiteSpace(observation.Occurrence) || string.IsNullOrWhiteSpace(observation.Partition)
-                    || observation.Step < 0 || observation.Ticks < 0 || !Enum.IsDefined(observation.Kind)
-                    || observation.Values.Keys.Any(x => !Enum.IsDefined(x))
-                    || observation.Kind == SemanticObservationKind.Event && observation.Values.Count != 0
-                    || observation.Kind != SemanticObservationKind.Event && observation.EventPayload is not null)
+                if (TraceObservationValidation.Observe(observation, seen, out var duplicate) is { } invalid)
                 {
-                    Invalid("/observations", "An observation has invalid identity, role, time, kind or selector.");
+                    Invalid(invalid.Location, invalid.Message);
                     return observations;
                 }
                 if (!CompatibleKind(observation) || observation.Kind == SemanticObservationKind.InitialState && observation.Step != 0)
@@ -131,18 +143,11 @@ public static class TraceClaimEvaluator
                     Invalid(observation.Occurrence, "Observation kind does not match the selected claim form or initial boundary.");
                     return observations;
                 }
-                var key = (observation.Partition, observation.Occurrence);
-                if (seen.TryGetValue(key, out var previous))
+                if (duplicate)
                 {
-                    if (!SameOccurrence(previous, observation))
-                    {
-                        Invalid(observation.Occurrence, "Duplicate identity has contradictory content; append a new correction epoch instead.");
-                        return observations;
-                    }
                     duplicates++;
                     continue;
                 }
-                seen.Add(key, observation);
                 if (observation.Step < previousStep || observation.Ticks < previousTime
                     || observation.Step == previousStep && observation.Ticks != previousTime)
                 {
@@ -162,11 +167,9 @@ public static class TraceClaimEvaluator
             frontiers.Clear();
             foreach (var frontier in alternative.Completeness)
             {
-                if (frontier is null || frontier.Selector is null || frontier.Evidence is null
-                    || frontier.ThroughStep < 0 || frontier.ThroughTicks < 0 || !Enum.IsDefined(frontier.Closure)
-                    || !frontiers.TryAdd((frontier.Selector, frontier.Partition), frontier))
+                if (TraceObservationValidation.Register(frontier, frontiers) is { } invalid)
                 {
-                    Invalid("/completeness", "Frontiers require unique source/selector keys, nonnegative bounds and exact evidence.");
+                    Invalid(invalid.Location, invalid.Message);
                     return observations;
                 }
                 var requirement = requirements.GetValueOrDefault(frontier.Selector);
@@ -197,26 +200,51 @@ public static class TraceClaimEvaluator
             };
         }
 
-        static bool SameOccurrence(SemanticObservation a, SemanticObservation b) =>
-            a.Step == b.Step && a.Ticks == b.Ticks && a.Kind == b.Kind && a.Selector == b.Selector
-            && Nullable.Equals(a.EventPayload, b.EventPayload)
-            && a.Values.Count == b.Values.Count && a.Values.All(x => b.Values.TryGetValue(x.Key, out var value) && x.Value.Equals(value));
-
         TraceAlternativeResult EvaluateAlternative(TraceObservationAlternative alternative,
             List<SemanticObservation> observations, int duplicates)
         {
             preparedInputs.Clear();
             List<ClaimObligationResult> obligations = [];
-            var candidates = observations.Where(x => x.Kind == SemanticObservationKind.Event && x.Selector == claim.Witness).ToList();
+            var localObligations = ImmutableArray<ClaimObligationResult>.Empty;
+            ResponsePrefix? response = null;
+            if (prefix is not null)
+            {
+                if (claim.Form == ClaimForm.BoundedResponse)
+                    response = new(prefix.Alternatives[0].Obligations, []);
+                else
+                {
+                    localObligations = prefix.Alternatives[0].Obligations;
+                    foreach (var diagnostic in prefix.Diagnostics)
+                        if (diagnostic.Code != TraceEvaluationCodes.ScopeOpen) diagnostics.Add(diagnostic);
+                }
+            }
+            var candidates = new List<SemanticObservation>();
+            int priorRows = prefix?.Batch.Alternatives[0].Observations.Length ?? 0;
+            for (var i = 0; i < observations.Count; i++)
+            {
+                var row = observations[i];
+                if (row.Kind != SemanticObservationKind.Event || row.Selector != claim.Witness) continue;
+                if (response is not null && i < priorRows)
+                    response.WitnessIndices.Add(TraceObservationValidation.Key(row), candidates.Count);
+                candidates.Add(row);
+            }
             foreach (var observation in observations)
             {
                 if (observation.Selector != claim.Selection || !Selects(observation.Kind)) continue;
                 cancellation.ThrowIfCancellationRequested();
+                // A selected occurrence in the retained prefix has the same inputs and position.
+                // Charge its original logical work so limits agree with a fresh batch run.
+                if (obligations.Count < localObligations.Length)
+                {
+                    obligations.Add(localObligations[obligations.Count]);
+                    if (observation.Kind != SemanticObservationKind.UnknownOutcome) predicateEvaluations++;
+                    continue;
+                }
                 var result = observation.Kind == SemanticObservationKind.UnknownOutcome
                     ? Obligation(observation, ClaimVerdict.Inconclusive, TraceEvaluationCodes.CommitOutcomeUnknown)
                     : claim.Form is ClaimForm.StateInvariant or ClaimForm.TransitionContract
                         ? Obligation(observation, Predicate(observation, null), TraceEvaluationCodes.Predicate)
-                        : Match(alternative, observation, candidates);
+                        : Match(observation, candidates, obligations.Count, response);
                 obligations.Add(result);
                 if (status == AssuranceAttemptStatus.BudgetExceeded) break;
             }
@@ -236,8 +264,7 @@ public static class TraceClaimEvaluator
             _ => kind == SemanticObservationKind.Event
         };
 
-        ClaimObligationResult Match(TraceObservationAlternative alternative, SemanticObservation trigger,
-            List<SemanticObservation> observations)
+        ClaimObligationResult Match(SemanticObservation trigger, List<SemanticObservation> observations, int obligationIndex, ResponsePrefix? response)
         {
             long deadline = 0;
             if (claim.Form == ClaimForm.BoundedResponse)
@@ -257,6 +284,24 @@ public static class TraceClaimEvaluator
             var end = claim.Form == ClaimForm.HistoricalRequirement
                 ? Bound(observations, trigger.Step, byTime: false, inclusive: false)
                 : Bound(observations, deadline, byTime: true, inclusive: true);
+            if (response is not null && obligationIndex < response.Obligations.Length)
+            {
+                var previous = response.Obligations[obligationIndex];
+                var resume = previous.WitnessOccurrence is { } occurrence
+                    ? response.WitnessIndices[(previous.WitnessPartition!, occurrence)] + 1
+                    : Math.Clamp(response.WitnessIndices.Count, start, end);
+                var visits = resume - start;
+                // New work on an earlier trigger may have consumed the remaining budget.
+                // In that case replay this range to report the same first failure as batch.
+                if (visits <= limits.MaxEventCandidateVisits - candidateVisits
+                    && visits <= limits.MaxPredicateEvaluations - predicateEvaluations)
+                {
+                    candidateVisits += visits;
+                    predicateEvaluations += visits;
+                    if (previous.WitnessOccurrence is not null) return previous;
+                    start = resume;
+                }
+            }
             for (var index = start; index < end; index++)
             {
                 var candidate = observations[index];

@@ -26,6 +26,10 @@ public interface IServiceInvocationAuthorization
     /// <exception cref="OperationCanceledException">Invocation cancellation was observed.</exception>
     ValueTask<ScopeRef?> AdmitAsync(OperationContext context, ServiceOperation operation);
 
+    /// <summary>Check policy prerequisites on a bound resource before any row is loaded.</summary>
+    /// <remarks>Policies with no structural requirements need no preparation. This does not grant access.</remarks>
+    void ValidateResource(ServiceOperation operation, EntityDefinition entity) { }
+
     /// <summary>Authorizes the exact runtime-loaded resource; false rejects without evaluating or committing.</summary>
     /// <exception cref="OperationCanceledException">Invocation cancellation was observed.</exception>
     ValueTask<bool> AuthorizeResourceAsync(OperationContext context, ServiceOperation operation, EntitySnapshot snapshot);
@@ -62,6 +66,9 @@ public static class ServiceBindingDiagnosticCodes
 
     /// <summary>The native binding cannot realize the selected acquisition consistency.</summary>
     public const string QueryPlacementUnsupported = "services.binding.queryPlacementUnsupported";
+
+    /// <summary>A protected resource cannot supply the declared logical owner.</summary>
+    public const string OwnershipFieldInvalid = "services.binding.ownershipFieldInvalid";
 
     /// <summary>A point lookup repository has no fixed trusted partition.</summary>
     public const string LookupPartitionMissing = "services.binding.lookupPartitionMissing";
@@ -260,6 +267,20 @@ public sealed partial class ServiceRuntime
                     throw ServiceBindingValidationException.Error("services.binding.inexact",
                         "A binding factory must return its declared operation.", "/bindings");
                 binding.Validate(operation);
+                switch (binding)
+                {
+                    case SubjectReadBinding read:
+                        authorization.ValidateResource(operation, read.Repository.EntityDefinition);
+                        break;
+                    case ServiceTransitionBinding transition:
+                        authorization.ValidateResource(operation, transition.Entity);
+                        if (!ReferenceEquals(authorization, this.discoveryAuthorization))
+                            this.discoveryAuthorization.ValidateResource(operation, transition.Entity);
+                        break;
+                    case ServiceProcessEntityResultBinding result:
+                        authorization.ValidateResource(operation, result.Entity.Entity);
+                        break;
+                }
                 return binding;
             });
             if (eager) _ = resolution.Value;
