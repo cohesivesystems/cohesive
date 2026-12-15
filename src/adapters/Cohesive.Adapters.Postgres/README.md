@@ -976,6 +976,27 @@ Native `Prepare(query)` selects the demanded inputs and fields for each direct r
 uses the existing placement and compilation diagnostics, and caches preparation by request.
 Read table declarations do not create tables or verify their contents.
 
+For a direct array with a final `Take`, preparation can use the page size as its row limit.
+The byte budget stays explicit. In this example `number` is a unique integer column and the
+read mapping uses ordinal text equality.
+
+```csharp
+var bindings = PostgresPersistenceBindings.Define(new("orders"), b => b.ReadTables(t =>
+{
+    t.UseOrdinalTextEquality();
+    t.Table<Header>("orders").OrderedIdentity(o => o.Number);
+}));
+var page = RelationQuery.Where((Header o, int cursor) => o.Tenant == "local" && o.Number > cursor)
+    .Array("page", rows => rows.OrderBy(o => o.Number).Take(8));
+var reader = bindings.Bind(db, "orders").Query(page, maximumBytes: 65536);
+Header[] result = await reader.ReadAsync(after);
+```
+
+`OrderedIdentity` declares exact, stable and unique ordering on a single identity column.
+Only use it when the database provides those guarantees. Use `Identity` with explicit options
+for other keys. A nested result or a query without a final page still needs an explicit
+row budget. A single parent may require many joined rows.
+
 For a group of existing tables, configure local defaults in one callback.
 
 ```csharp

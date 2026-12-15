@@ -4,6 +4,7 @@ using Cohesive.Model;
 using Cohesive.Transitions.Model;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Compilation;
+using Cohesive.Relations.IR;
 using Cohesive.Relations.Execution;
 using Cohesive.Relations.Realization;
 using Cohesive.Transitions.Authoring;
@@ -67,6 +68,20 @@ public sealed partial class PostgresPersistenceRegistration
             throw new InvalidOperationException("Exactly one registered entity mapping must match the observation contract.");
         var attachment = matches[0];
         return new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, stateHistory);
+    }
+
+    /// <summary>Prepare a direct array ending in Take, using its canonical limit as the result row budget.</summary>
+    /// <exception cref="ArgumentException">The query has no terminal page. Supply an explicit maximumRows instead.</exception>
+    public PostgresQueryReader<TInput, TRow[]> Query<TInput, TRow>(RelationQuery<TInput, TRow[]> query,
+        long maximumBytes)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        if (!query.IsDirectRowArray ||
+            query.CompilationRequest.DefinitionDocument.Definition is not QueryDefinition
+                { Results: [RowsQueryResultDefinition result] } definition ||
+            definition.Body.Nodes.Single(node => node.Id == result.Input) is not PageQueryNode page)
+            throw new ArgumentException("End the direct array query with Take or specify maximumRows.", nameof(query));
+        return Query(query, page.Page.Limit, maximumBytes);
     }
 
     /// <summary>Validates and prepares a typed query using the existing static, placement and native compilers.</summary>
