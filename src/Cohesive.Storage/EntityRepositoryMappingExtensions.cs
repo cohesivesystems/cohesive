@@ -142,8 +142,11 @@ public static class EntityRepositoryMappingExtensions
         Func<TEntity, long>? selectVersion) where TEntity : notnull
     {
         ArgumentNullException.ThrowIfNull(entity);
-        var state = repository.EntityDefinition.CreateState(ResolveEntityId(entity, selectEntityId ?? PrepareIdentitySelector<TEntity>(repository.IdentityField)), entity, ResolveVersion(entity, selectVersion));
-        return new(Entity: state.Snapshot, ExpectedConcurrencyToken: expectedConcurrencyToken);
+        var snapshot = repository.EntityDefinition.CreateSnapshot(
+            ResolveEntityId(entity, selectEntityId ?? PrepareIdentitySelector<TEntity>(repository.IdentityField)),
+            entity,
+            ResolveVersion(entity, selectVersion));
+        return new(Entity: snapshot, ExpectedConcurrencyToken: expectedConcurrencyToken);
     }
 
     static TEntity Materialize<TEntity>(

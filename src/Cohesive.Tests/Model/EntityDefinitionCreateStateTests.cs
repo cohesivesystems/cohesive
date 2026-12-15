@@ -150,6 +150,46 @@ public sealed class EntityDefinitionCreateStateTests
     }
 
     [Fact]
+    public void SnapshotOnlyMappingOwnsValuesAndValidatesFallbackState()
+    {
+        var definition = new EntityDefinition(new("shipment"),
+        [
+            new(new("Id"), new ScalarTypeRef(ScalarTypeKind.String)),
+            new(new("tenant"), new ScalarTypeRef(ScalarTypeKind.String), presence: FieldPresence.Optional,
+                nullability: FieldNullability.Nullable),
+            new(new("Quantity"), new ScalarTypeRef(ScalarTypeKind.Int32))
+        ]);
+        var shipment = new Shipment { Quantity = 7 };
+        var snapshot = definition.CreateSnapshot("first", shipment, 9);
+        var explicitFields = ObservationValue.FromObject(shipment).Fields!;
+        shipment.Quantity = 99;
+        Assert.Equal(definition.CreateState("first", explicitFields, 9).Snapshot, snapshot);
+        definition.ValidateObservation(snapshot.Observation);
+
+        var sparse = definition.CreateSnapshot("first", new { Id = "first", Quantity = 7 }, 9);
+        Assert.False(sparse.Observation.TryGetField("tenant", out _));
+        Assert.True(snapshot.Observation.TryGetField("tenant", out var tenant));
+        Assert.Equal(ObservationValue.Null, tenant);
+        Assert.Throws<ArgumentOutOfRangeException>(() => definition.CreateSnapshot("first", shipment, -1));
+        Assert.Throws<SemanticRuleViolationException>(() => definition.CreateSnapshot("first", new { Id = "first" }));
+    }
+
+    [Fact]
+    public void OrdinalValidationUsesReceivingFieldsEvenWhenGraphIdsMatch()
+    {
+        var definition = new EntityDefinition(new("customer"), EntityShape("customer", ScalarTypeKind.String));
+        var shape = EntityShape("customer", ScalarTypeKind.Int64);
+        ShapeGraph graph = new(definition.StateShape.Graph.Id, [shape]);
+        GraphShapeId foreign = new(graph, shape.Id);
+        var layout = ObservationLayout.Create(foreign);
+        var observation = Cohesive.Model.Observation.Create(foreign, layout,
+            System.Collections.Immutable.ImmutableArray.Create(ObservationValue.FromInt64(42)));
+        Assert.Equal(definition.StateShape.QualifiedId, observation.ShapeId);
+        var error = Assert.Throws<SemanticRuleViolationException>(() => definition.ValidateObservation(observation));
+        Assert.Contains("field 'Value'", error.Message);
+    }
+
+    [Fact]
     public void ProjectionUsesEachDefinitionAndPreservesFirstInvalidField()
     {
         var definition = new CustomerEntity().Definition;
