@@ -8,6 +8,10 @@ references, a typed release command, a record event and a closed result.
 The [standalone fulfillment plan](#standalone-fulfillment) tracks reference
 application parity and benchmark participation.
 
+The [encoding plan](design/Encoding.md) separates semantic identity, artifact bytes
+and prepared plans. JSON is the current deployment format. Deterministic CBOR
+is the first compact codec to evaluate.
+
 ## Where a feature goes
 
 | Area | Lean authority | Rust support today |
@@ -15,15 +19,15 @@ application parity and benchmark participation.
 | Contracts and values | [Model](Cohesive/Model) holds shapes, paths, expressions, enums, refinements and codecs | [Model](../rust/src/plan/model.rs) and [validation](../rust/src/plan/validation.rs) support flat state, scalar command fields and one level of command arrays |
 | Authoring | [Syntax](Cohesive/Syntax) resolves names and builds typed terms | The runtime consumes the derived artifact |
 | Entities | [Entity](Cohesive/Model/Entity.lean) defines typed identity and partition selectors and same-partition references | [Entity preparation](../rust/src/plan/entities.rs) resolves a root and its targets and projects typed keys |
-| Decisions | [Transitions](Cohesive/Transitions) defines guards, snapshot reads, writes, emissions and weakest preconditions | [Transitions](../rust/src/plan/transitions.rs) executes verified operations with typed record emissions and closed outcomes or legacy text outputs |
+| Decisions | [Transitions](Cohesive/Transitions) defines the reference semantics and weakest preconditions. [Portable definitions](Cohesive/Portable/TransitionIR.lean) preserve guards, snapshot reads, writes and emissions through linking | [Transitions](../rust/src/plan/transitions.rs) executes verified operations with typed record emissions and closed outcomes or legacy text outputs |
 | Queries | [Relations](Cohesive/Relations) defines projections, joins, enrichments and Datalog | Typed root point reads and [standalone catalog queries](../rust/README.md#run-a-catalog-query) over supplied in-memory snapshots. [Physical planning](../rust/PLACEMENT.md) covers scoped PostgreSQL and SQLite lookups, [joined and correlated aggregate pushdown](../rust/AGGREGATES.md) and bounded mixed joins. [Native SQLx drivers](../rust/DATABASES.md) execute single-statement reads. Live mixed joins and Datalog execution remain open |
 | Workflows | [Workflow.run](Cohesive/Portable/Application.lean) interprets finite linked workflows. [Effect.resumeWait](Cohesive/Portable/Process.lean) selects an edge for an explicit observation | Hosts can [bind and traverse catalog results](../rust/DATABASES.md#use-query-rows-in-a-workflow) and invoke commands across roots. The [Unix journal](../rust/DURABLE.md) resumes keyed batches and acyclic child workflows |
 | Assurance | [Verification](Cohesive/Verification) contains solver translation and compatibility analysis | Rust checks the declared evidence marker, model digest, typed plan and runtime invariants. It trusts the build producer |
 | Transport and adapters | [Application](Cohesive/Portable/Application.lean) links entities, operations, workflows and protocol bindings | [Host](../rust/src/host) dispatches HTTP and JSON Lines with in-memory atomic single-key updates |
 
 Keep the Lean definition executable as a reference. Add syntax only after
-the semantic operation is clear. Extend [lowering](Cohesive/Portable/Lower.lean)
-with a versioned encoding and explicit unsupported cases. Keep publication
+the semantic operation is clear. Lower into typed portable definitions with explicit unsupported cases.
+Project them at the [encoding boundary](Cohesive/Portable/Lower.lean). Keep publication
 checks in [export](Cohesive/Portable/Export.lean). Resolve IDs and capabilities
 once during [plan preparation](../rust/src/plan/mod.rs). Model-specific Rust,
 TypeScript or HTTP handlers would create an additional source of behavior.

@@ -1,4 +1,4 @@
-import Cohesive.Model.Entity
+import Cohesive.Portable.Expression
 import Cohesive.Portable.Process
 
 /-!
@@ -50,32 +50,9 @@ inductive Field where
   | row (column : String)
   deriving BEq
 
-/-- The pure, scalar fragment admitted for process choices. The index rules
-out comparing unrelated operands or branching on a non-Boolean value. -/
-inductive Test : Scalar → Type where
-  /-- A constant under its exact scalar contract. -/
-  | lit {k : Scalar} (value : k.Val) : Test k
-  /-- A field resolved against the lexical scope during lowering. -/
-  | field {k : Scalar} (path : Field) : Test k
-  /-- Exact equality of two scalars of the same type. -/
-  | eq {k : Scalar} (a b : Test k) : Test .flag
-  /-- Inclusive integer comparison. -/
-  | le (a b : Test .integer) : Test .flag
-  /-- Short-circuit conjunction. -/
-  | both (a b : Test .flag) : Test .flag
-  /-- Evaluate only the selected Boolean alternative. -/
-  | choose (p a b : Test .flag) : Test .flag
-
-private def sameTest : {k : Scalar} → Test k → Test k → Bool
-  | k, .lit a, .lit b => k.equal a b
-  | _, .field a, .field b => a == b
-  | _, .eq (k := k) a b, .eq (k := l) c d =>
-    if h : l = k then sameTest a (h ▸ c) && sameTest b (h ▸ d) else false
-  | _, .le a b, .le c d | _, .both a b, .both c d => sameTest a c && sameTest b d
-  | _, .choose p a b, .choose q c d => sameTest p q && sameTest a c && sameTest b d
-  | _, _, _ => false
-
-instance : BEq (Test k) := ⟨sameTest⟩
+/-- Workflow predicates share the portable scalar language. The local
+workflow profile rejects arithmetic without overflow evidence at admission. -/
+abbrev Test := Expression Field
 
 mutual
   private def sameValue : (k : Contract) → Value k → Value k → Bool
@@ -187,26 +164,16 @@ structure Definition where
   /-- Optional cancellation cleanup. -/
   finalizer : Option Child
 
--- All refinement selectors in an admitted workflow are direct fields.
-private def constraints (s : Schema) :=
-  s.fields.map fun field => (field.path.directName, field.spec)
-
 instance : BEq Definition where
   beq a b :=
-    a.input.shape == b.input.shape && constraints a.input == constraints b.input &&
+    sameSchema a.input b.input &&
     a.recovery == b.recovery && a.finalizer == b.finalizer &&
     if h : b.result = a.result then
       a.entry == (h ▸ b.entry) && a.continuations == (h ▸ b.continuations)
     else false
 
-/-- A linked definition with the exact catalog identity and diagnostic provenance. -/
-structure Document where
-  /-- Public workflow ID and revision. -/
-  target : Ref
-  /-- Declaration location emitted with the artifact. -/
-  source : String
-  /-- Semantic payload shared by all interpretations. -/
-  definition : Definition
+/-- A linked process with exact catalog identity and diagnostic provenance. -/
+abbrev Document := IR.Document Definition
 
 end IR.Process
 end Cohesive.Portable

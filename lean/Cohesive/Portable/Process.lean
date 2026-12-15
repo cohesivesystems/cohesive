@@ -1,4 +1,4 @@
-import Lean.Data.Json
+import Cohesive.Portable.IR
 
 /-!
 # Process policies and adapter instructions
@@ -11,13 +11,8 @@ credentials are captured here. A host must reject unsupported capabilities.
 -/
 namespace Cohesive.Portable.IR.Process
 
-/-- Exact dependency, independent of the node or endpoint using it. -/
-structure Ref where
-  /-- Stable catalog identity. -/
-  id : String
-  /-- Positive, exact revision. -/
-  revision : Nat
-  deriving Lean.ToJson, BEq
+/-- Process references use the same exact identities as other portable definitions. -/
+abbrev Ref := IR.Ref
 
 /-- A named value produced by a continuation, with its declared schema. -/
 structure Binding where

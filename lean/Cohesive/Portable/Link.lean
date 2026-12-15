@@ -13,13 +13,13 @@ namespace Cohesive.Portable
 open Lean (Json toJson)
 
 -- Derive a versioned dependency from each linked definition.
-private abbrev Target := IR.Process.Ref
+private abbrev Target := IR.Ref
 
 -- A record update can change a definition while keeping its ID and revision.
 -- Compare portable semantics before erasing the typed reference to a Target.
 private inductive Definition where
   | catalog (model : Json)
-  | command (model : Json)
+  | command (model : IR.Transition.Definition)
   | query (owner projection : Json)
   | create (owner initial : Json)
   | workflow (definition : IR.Process.Definition)
@@ -48,11 +48,8 @@ private def resolve (symbols : Symbols) (sym : Symbol) : Except String Target :=
 
 private def commandSymbol {s : Schema} {root : Binding s} (op : Command root cmd event result) :
     Except String Symbol := do
-  -- Compare the command alone. The module owns the invariant, seeds and repository.
-  let model : TransitionModel s cmd event result := {
-    entity := root, operation := op.id, source := op.source, action := op.action, input := op.input,
-    invariant := .lit true, seeds := [], repository := .atomicEntity }
-  return ⟨⟨op.id, op.revision⟩, .command ((← model.lower).setObjVal! "source" .null)⟩
+  let doc ← op.lower
+  return ⟨doc.target, .command doc.definition⟩
 
 private def querySymbol (q : IR.PointRead root) : Except String Symbol := do
   return ⟨⟨q.id, q.revision⟩, .query (← lowerEntityContract root) (← q.lower)⟩
@@ -124,19 +121,10 @@ private def task (symbols : Symbols) : Workflow.Task input → FlowM IR.Process.
       unless (op.input.violations row).isEmpty do throw s!"{op.id}: invalid workflow command"
     return .invokeTransition target (← inputField key) args
 
-private def predicate : {k : Scalar} → Expr input .nil (.scalar k) → FlowM (IR.Process.Test k)
-  | .enumeration _, .lit _ => throw "workflow enum predicate requires catalog support"
-  | .integer, .lit n => do
-    ofExcept (Wire.checkInteger n)
-    return .lit n
-  | .text, .lit v | .flag, .lit v => pure (.lit v)
-  | _, .left p => do return .field (← inputField p)
-  | _, .eq a b => do return .eq (← predicate a) (← predicate b)
-  | _, .le a b => do return .le (← predicate a) (← predicate b)
-  | _, .both a b => do return .both (← predicate a) (← predicate b)
-  | _, .choose p a b => do return .choose (← predicate p) (← predicate a) (← predicate b)
-  | _, .add .. | _, .sub .. => throw "workflow arithmetic requires overflow evidence"
-  | _, .get .. | _, .right .. => throw "unsupported workflow expression"
+private def predicate (test : Expr input .nil flag) : FlowM (IR.Process.Test .flag) := do
+  if (Arithmetic.expression test).isSome then throw "workflow arithmetic requires overflow evidence"
+  IR.Expression.lower (fun p => inputField p) (fun _ => throw "unsupported workflow expression")
+    (fun _ => throw "workflow enum predicate requires catalog support") test
 
 -- Each child receives only the definitions that dominate that edge.
 private inductive Context where
@@ -367,7 +355,7 @@ private def closedStatuses (id : String) (table : ClosedResponses schema) : Exce
 private def decisionStatuses (sym : Symbol) : (o : Contract) → Responses o → Except String Json
   | .scalar .text, table => do
     let .command model := sym.definition | throw "expected command"
-    unless model.getObjValD "textOutcomes" == toJson (table.map Prod.fst) do
+    unless model.outcomeIds == table.map Prod.fst do
       throw s!"{sym.target.id}: expected one status per distinct guard and return outcome in order"
     checkStatuses sym.target.id table
   | .scalar (.enumeration _), table => closedStatuses sym.target.id table
@@ -472,13 +460,9 @@ private def moduleJson (app : Application) (group : EntityModule) : IO Json := d
   let mut state := Json.null
   for .pack op in group.transitions do
     -- Verify every command, including those with no public binding.
-    let model ← (group.model op app.repository).verifiedModel
-    let layout := if (model.getObjVal? "domain").isOk then "domain" else "state"
-    let shared := ["entity", layout, "seeds", "invariant", "repository"]
-    state := Json.mkObj (shared.map fun k => (k, model.getObjValD k))
-    let fields ← IO.ofExcept model.getObj?
-    let body := shared.foldl (fun m k => m.erase k) fields
-    transitions := transitions.push ((Json.obj body).setObjVal! "revision" (toJson op.revision))
+    let (shared, operation) ← (group.model op app.repository).verifiedParts
+    if transitions.isEmpty then state := Json.mkObj shared
+    transitions := transitions.push (Json.mkObj (("revision", toJson op.revision) :: operation))
   if transitions.isEmpty then throw (IO.userError s!"{group.root.id}: expected at least one transition")
   let queries ← IO.ofExcept (group.queries.mapM (lowerRead group.root))
   let creates ← group.creates.mapM (lowerCreate app.partition group.invariant group.root)

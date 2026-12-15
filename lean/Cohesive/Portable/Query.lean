@@ -16,8 +16,17 @@ private def segments : Path s k → List String
   | .next p => segments p
   | .down p q => segments p ++ segments q
 
-private def expr (e : Expr s c k) : Lower Json :=
-  expression (fun p => pure (toJson (segments p))) e
+-- Whole nested records can be selected by queries. Scalar terms share the
+-- same checked IR and encoding as transitions and workflow predicates.
+private def expr : {k : Contract} → Expr s c k → Lower Json
+  | .scalar _, e => do
+    let term ← Portable.IR.Expression.lower
+      (fun p => pure (Portable.IR.Selection.left (segments p)))
+      (fun p => pure (Portable.IR.Selection.right (segments p))) Portable.IR.useEnum e
+    return expression (selection toJson) term
+  | _, .left p => pure (selection toJson (.left (segments p)))
+  | _, .right p => pure (selection toJson (.right (segments p)))
+  | _, _ => throw "unsupported object expression"
 
 private def projection (lower : ∀ {k}, f k → Lower Json) :
     Projection f s → Lower (List (String × Json))
@@ -57,7 +66,7 @@ private def resultFields : Shape → Lower (List (String × Json))
     return (name, kind) :: (← resultFields rest)
 
 private def tree : Plan db a r → Lower Json
-  | .scan root _ => pure (Json.mkObj [("scan", toJson (⟨root.id, root.revision⟩ : Portable.IR.Process.Ref))])
+  | .scan root _ => pure (Json.mkObj [("scan", toJson (⟨root.id, root.revision⟩ : Portable.IR.Ref))])
   | .filter input pred => do return node "filter" #[← tree input, ← expr pred]
   | .project input cols => do return node "project" #[← tree input, toJson (← projection expr cols)]
   | .leftJoin name left right pred required matched _ => do
@@ -81,7 +90,7 @@ def Plan.lowerQuery {db : Catalog} (q : Plan db a r) (id : String) (revision : N
       unless s.fields.isEmpty do throw s!"{root.id}: query source refinements unsupported"
       entitySpec root
     return Json.mkObj [
-      ("query", toJson (⟨id, revision⟩ : Portable.IR.Process.Ref)), ("source", .str source),
+      ("query", toJson (⟨id, revision⟩ : Portable.IR.Ref)), ("source", .str source),
       ("requires", toJson ["catalog-query", "ordered-bags", "checked-i64"]),
       ("entities", toJson entities), ("params", toJson (← Portable.Wire.fields false a)),
       ("result", toJson (← resultFields r)), ("plan", ← tree q)]

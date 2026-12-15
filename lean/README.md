@@ -97,6 +97,46 @@ nor `.call submit (path% order) () …` needs a response table. The private
 `release` command has no public binding. Rebuild linked applications with
 the matching Rust host when moving from operation-level status tables.
 
+### Inspect a command before serialization
+
+Import `Examples.Store` and evaluate the following expression. This runs
+the portable lowering checks without a route, a database or a solver.
+
+```lean
+#eval reserve.lower.map fun doc =>
+  (doc.target.id, doc.target.revision, doc.definition.input.shape.names,
+   doc.definition.guards.map (·.2.id), doc.definition.outcomeIds)
+-- Except.ok ("inventory/reserve", 1, ["quantity"], ["insufficient"],
+--            ["reserved", "insufficient"])
+```
+
+[`Command.lower`](Cohesive/Portable/TransitionLower.lean) returns an
+`Except String IR.Transition.Document`. Workflows and transitions share
+[one document type](Cohesive/Portable/IR.lean). It keeps the source
+location and exact target outside the [definition](Cohesive/Portable/TransitionIR.lean).
+The linker compares the definition, including the owner, field refinements,
+ordered defaults and rules, guards, writes, events and outcomes. The owner
+module supplies the invariant, seeds, references and repository. Export
+checks seeds and proves the transition obligations with the existing SMT
+path before publishing the operation.
+
+For example, the write in `reserve` subtracts `.field (.right "quantity")`
+from `.field (.left "available")`. On every step, left means the original
+observation and right means the normalized input. Earlier writes affect
+only the candidate. Both operands are integer terms. Each emitted record
+has one typed expression per declared field. An enum outcome carries a
+case of its exact schema. See the [inventory checks](Examples/Proofs/PortableTransition.lean)
+for examples of inspecting and comparing these values.
+
+[Scalar expressions](Cohesive/Portable/Expression.lean) are shared by
+transitions, query expressions and workflow choices. Their field types
+reflect the available bindings. Input checks can select only command fields,
+and an invariant can select only observation fields. Workflow arithmetic
+still requires overflow evidence and is rejected by the local profile.
+The [JSON projection](Cohesive/Portable/TransitionJson.lean) preserves the
+Rust contract. The [encoding plan](design/Encoding.md) describes the
+proposed binary format, fingerprint rules and migration tests.
+
 ### Register workflows and endpoints
 
 Workflow declarations own their identity, request schema and result enum.
@@ -290,8 +330,8 @@ checks the referenced body against the declaration before discarding the
 authoring closure. It checks input usage, terminal cases, continuation
 reachability, join ownership, thresholds and work limits. Branches and labeled
 blocks lower in stable identity order. Source locations still affect the
-packaged bytes. Command and query links currently retain their own serialization
-checks. The Rust artifact format and workflow syntax are unchanged.
+packaged bytes. Command links use typed definitions too. Point reads, initializers and
+catalog queries still use serialized comparisons. The Rust artifact format and workflow syntax are unchanged.
 
 | Scope | Available behavior |
 | --- | --- |

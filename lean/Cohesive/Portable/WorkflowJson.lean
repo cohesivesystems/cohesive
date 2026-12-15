@@ -16,13 +16,8 @@ private def field : Field → Json
   | .request name => .str name
   | .row name => .str ("$row." ++ name)
 
-private def test : {k : Scalar} → Test k → Json
-  | k, .lit v => node "lit" (encodeScalar k v)
-  | _, .field p => node "entity" (field p)
-  | _, .eq a b => node "eq" (.arr #[test a, test b])
-  | _, .le a b => node "le" (.arr #[test a, test b])
-  | _, .both a b => node "both" (.arr #[test a, test b])
-  | _, .choose p a b => node "choose" (.arr #[test p, test a, test b])
+private def test (p : Test .flag) : Json :=
+  Wire.expression (fun f => node "entity" (field f)) p
 
 private def arguments (args : Arguments) : Json :=
   Json.mkObj <| args.map fun (name, arg) => (name, match arg with
