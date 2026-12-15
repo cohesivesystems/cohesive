@@ -6,6 +6,11 @@ Use `PostgresRootedView.For` to bind the roots, set page budgets, bind child tab
 `Table` and custom readers with `Bind`, then call `Open`. Run `InitializeAsync` and
 `BackfillAsync` before reading published documents with `GetAsync`.
 
+The default `ConcurrentReads: 1` runs one provider at a time. Ready `Table` lookups
+share one PostgreSQL batch and count as one provider. For three independent `Bind`
+readers, `ConcurrentReads: 4` lets them overlap that batch once their keys are known.
+Only enable overlap if the callbacks can run together and never use the view connection.
+
 The [Load Search binding](https://github.com/cohesivesystems/cohesive/blob/main/eng/examples/load-search/LoadSearch.cs)
 groups stops by load and looks up facilities. To add sequence ordering, first add an integer
 `Sequence` to both the stop row and the projected item. In the collection mapping use
