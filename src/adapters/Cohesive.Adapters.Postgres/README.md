@@ -2,6 +2,12 @@
 
 [Atomic changes across mapped PostgreSQL rows](postgres-transactions.md)
 
+For an existing-row change on a registration that also declares transition receipts,
+choose `storage.PrepareStateOnlyTransition(entity, transition)` only if this command
+needs no receipt or replay. Keep the existing repository for receipt-backed operations.
+Call `ApplyAsync(tx, context, partition: partition, id: id, input: input, invocation: activation)`.
+See the runnable mixed-registration example in [postgres-transactions.md](postgres-transactions.md).
+
 ## Instance composition
 
 `PostgresPersistenceBindings.Define(databaseId, configure)` accepts inline or extracted configuration through the existing native builder and freezes the result. `bindings.Entity(entity, mapping => mapping.Table(...).Identity(...).Partition(...))` removes the need for a parallel mapping-property catalog. `Mapping(entity)` exposes a declared immutable mapping and rejects a foreign entity authority. Runtime `Bind` still attaches a caller-owned Npgsql data source and shares the frozen mappings.

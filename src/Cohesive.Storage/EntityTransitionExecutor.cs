@@ -172,10 +172,20 @@ internal static class EntityTransitionExecutor
                 ? EntityTransitionSubjectCondition.MustBeAbsent
                 : EntityTransitionSubjectCondition.MustExist);
         var committed = await repository.CommitTransitionOperation(context, commit).ConfigureAwait(false);
+        // A concurrent direct call can win between the initial receipt miss and the subject read.
+        // Its new state changes our candidate fingerprint. Only the exact authorized request may
+        // recover the original result. Keep the storage commit and Process comparisons strict.
+        if (commit.PublicationAuthority == EntityTransitionEmissionPublicationAuthority.ReceiptHandoff
+            && committed.Disposition == EntityTransitionOperationDisposition.IdentityConflict)
+        {
+            var winner = await repository.TryGetTransitionOperation(context, request).ConfigureAwait(false);
+            if (winner.Disposition == EntityTransitionOperationDisposition.Replayed)
+                return Retained(winner);
+        }
         return Retained(committed);
     }
 
-    static EntityTransitionExecutionResult Retained(EntityTransitionOperationResult operation) => new(
+    internal static EntityTransitionExecutionResult Retained(EntityTransitionOperationResult operation) => new(
         operation.Receipt is { } receipt
             ? receipt.Result.WithReceiptReference(EntityTransitionReceiptReferences.Project(receipt.Request.Reference))
             : ProcessOperationResult.Failed(operation.Diagnostics.FirstOrDefault() is { } diagnostic
