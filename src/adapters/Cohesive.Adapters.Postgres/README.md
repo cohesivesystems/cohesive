@@ -113,8 +113,11 @@ Standalone repository bindings keep explicit C-collation equality. For direct, n
 equality against a parameter or literal, the compiler also compares using the column's own
 collation. This allows an ordinary index scan even without catalog access. For example, a
 case-insensitive index may return both `abc` and `ABC` as candidates. The explicit comparison
-still admits only the exact spelling. Inequality cannot use this prefilter. A repeated literal
-uses a second constant slot while repeated runtime input reuses its original parameter.
+still admits only the exact spelling. Inequality cannot use this prefilter. Both tests reuse one parameter for
+the same text operand. Separately authored literals retain independent slots, even for equal values.
+The compiler emits a fixed true predicate inside the nullable side of an outer join. It becomes
+NULL when the join misses and consumes no parameter. Recompilation can change statement text,
+parameter positions and artifact fingerprints. Previously stored templates retain their own slots.
 When persistence bindings select a product schema,
 direct text equality and inequality against a parameter or literal inherit the column's collation.
 This lets PostgreSQL match ordinary indexes on both database-default and explicitly collated columns.
@@ -435,9 +438,8 @@ var read = reader.PrepareKeyedWebJson(
 
 The adapter can inline direct column projections from a chain of inner and
 left joins. It preserves the key and partition filters, collation, join order,
-result ordinals and the extra row for overflow detection. It drops only trailing
-true constants for proven presence markers. Remaining parameter slots must match
-the original binder exactly. A filtered right side, a repeated physical alias,
+result ordinals and the extra row for overflow detection. It drops only proven presence
+markers. All parameter slots must match the original binder exactly. A filtered right side, a repeated physical alias,
 a computed projection or an unsupported predicate keeps the original query.
 The optimization uses SQL syntax retained on eligible in-memory artifacts.
 Rehydrated artifacts use their persisted statement. The persisted format and

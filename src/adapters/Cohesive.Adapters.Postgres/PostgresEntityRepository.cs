@@ -487,7 +487,7 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
     {
         ArgumentNullException.ThrowIfNull(write);
         ArgumentNullException.ThrowIfNull(write.Entity);
-        _ = EntityDefinition.CreateState(write.Entity);
+        EntityDefinition.ValidateObservation(write.Entity.Observation);
         var identity = write.Entity.Observation.GetField(mapping.IdentityField).GetRequiredString();
         if (!string.Equals(identity, write.Entity.EntityId.Value, StringComparison.Ordinal))
         {

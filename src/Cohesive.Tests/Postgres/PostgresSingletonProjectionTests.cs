@@ -411,6 +411,71 @@ public sealed class PostgresSingletonProjectionTests
         await transaction.RollbackAsync();
     }
 
+    public sealed record Basket(string Id, IReadOnlyList<Line> Lines);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Direct_lookup_charges_repeated_keys_and_markers_and_keeps_the_overflow_row()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING"))
+            { MaxPoolSize = 1, MaxAutoPrepare = 8, AutoPrepareMinUsages = 2 };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        var schema = "bounded_" + Guid.NewGuid().ToString("N");
+        var domain = new DomainModelBuilder();
+        var parents = domain.Entity<Parent>("bounded/parent");
+        var children = domain.Entity<Child>("bounded/child");
+        var owner = children.References(c => c.ParentId, parents);
+        var bindings = PostgresPersistenceBindings.Define(new("bounded"), b =>
+        {
+            b.Entity(parents, PostgresEntityRepositoryMapping.For(parents).Table(schema, "parents")
+                .Identity(p => p.Id, "id").Partition(p => p.Partition, "tenant").Column(p => p.Note, "note").Build());
+            b.Entity(children, PostgresEntityRepositoryMapping.For(children).Table(schema, "children")
+                .Identity(c => c.Id, "id").Partition(c => c.Partition, "tenant")
+                .Column(c => c.ParentId, "parent_id").Column(c => c.Quantity, "quantity").Build());
+        });
+        var items = owner.Project(c => new Line(c.Id, c.Quantity));
+        var lookup = parents.Where((Parent p, string id) => p.Id == id && p.Partition == "local")
+            .SingleOrDefault("basket", p => new Basket(p.Id, items.For(p)));
+        var store = bindings.Bind(db, "test");
+        await using var setup = db.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.parents (id text, tenant text, note text);
+            CREATE TABLE {schema}.children (id text, tenant text, parent_id text, quantity int);
+            INSERT INTO {schema}.parents VALUES ('é','local','one'), ('é','other','two'), ('x','local','empty');
+            INSERT INTO {schema}.children VALUES ('b','local','é',2), ('a','local','é',1);
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            // Two UTF-8 bytes of parent id per row, one child id, an integer and a true marker.
+            const int bytes = 2 * (2 + 1 + sizeof(int) + sizeof(bool));
+            var exact = store.Query(lookup, 2, bytes).RequireCompiledProjection();
+            Assert.Equal($"{exact.Artifact.Statement.Text} LIMIT 3",
+                PostgresQueryRowsReader.PrepareCommandText(exact.Artifact, 2));
+            Assert.Equal([new Line("a", 1), new Line("b", 2)], (await exact.ReadAsync("é"))!.Lines);
+            Assert.Null(await exact.ReadAsync("absent"));
+            Assert.Equal("x", (await exact.ReadAsync("x"))!.Id);
+            // Verify actual pooled SQL. A session retains the full projection.
+            await using var check = db.CreateCommand("SELECT statement FROM pg_prepared_statements WHERE strpos(statement, $1) > 0");
+            check.Parameters.AddWithValue(schema);
+            var executed = Assert.IsType<string>(await check.ExecuteScalarAsync());
+            Assert.DoesNotContain("AS \"slot_0\"", executed);
+            Assert.Contains("AS \"slot_1\"", executed);
+            Assert.EndsWith(" LIMIT 3", executed);
+            await using (var session = await exact.OpenReadSessionAsync())
+                Assert.Equal("é", (await session.ReadAsync("é"))!.Id);
+            Assert.Empty((await store.Query(lookup, 1, 1).ReadAsync("x"))!.Lines);
+            await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(
+                () => store.Query(lookup, 2, bytes - 1).ReadAsync("é"));
+            await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(
+                () => store.Query(lookup, 1, bytes).ReadAsync("é"));
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task Standalone_key_lookup_uses_both_index_columns_and_keeps_ordinal_equality()
     {
@@ -472,8 +537,9 @@ public sealed class PostgresSingletonProjectionTests
     public void Requires_a_complete_key_and_direct_root_assignments(string variant, bool admitted)
     {
         var domain = new DomainModelBuilder();
-        var parents = domain.Entity<Parent>("singleton/parent");
-        var children = domain.Entity<Child>("singleton/child");
+        // Exercise distinct qualified shapes with the same local name and key path.
+        var parents = domain.Entity<Parent>("parents/entry");
+        var children = domain.Entity<Child>("children/entry");
         var reference = children.References(c => c.ParentId, parents);
         var bindings = PostgresPersistenceBindings.Define(new("db"), b =>
         {
@@ -505,6 +571,30 @@ public sealed class PostgresSingletonProjectionTests
         });
 
         var artifact = bindings.Prepare(query.CompilationRequest);
+        if (variant == "key")
+        {
+            var sql = artifact.Statement.Text;
+            Assert.Equal(2, artifact.Statement.Parameters.Length);
+            Assert.Equal("local", artifact.Statement.Parameters[1].ConstantValue);
+            Assert.Contains("$2 COLLATE", sql);
+            Assert.Contains("= $2)", sql);
+            Assert.DoesNotContain("local", sql);
+            Assert.DoesNotContain("$3", sql);
+            Assert.DoesNotContain("FROM (", sql);
+            Assert.Contains("CASE WHEN", sql);
+            Assert.Contains("IS NOT NULL THEN TRUE END", sql);
+            foreach (var field in artifact.ResultFields)
+                Assert.Contains($"AS \"{field.Alias}\"", sql);
+            Assert.DoesNotContain("shape_entity_parents_entry", sql);
+            Assert.Contains("AS \"__presence__shape_entity_children_entry\"", sql);
+            Assert.Equal($"{sql} LIMIT 9", PostgresQueryRowsReader.PrepareCommandText(artifact, 8));
+            var restored = PostgresRelationQueryArtifactJsonSerializer.DeserializeTrusted(
+                PostgresRelationQueryArtifactJsonSerializer.Serialize(artifact));
+            Assert.Null(restored.LookupQuery);
+            Assert.EndsWith($"FROM ({sql}) AS bounded_result LIMIT 9",
+                PostgresQueryRowsReader.PrepareCommandText(restored, 8));
+            Assert.Equal(sql, bindings.Prepare(query.CompilationRequest).Statement.Text);
+        }
         if (variant is "key" or "schema" or "reverse")
         {
             // Only the schema-backed lookup can rely on the column for both the
@@ -563,7 +653,7 @@ public sealed class PostgresSingletonProjectionTests
         Assert.DoesNotContain(marker.Alias, terminal);
         Assert.Contains($"FROM ({artifact.Statement.Text}) AS bounded_result LIMIT 9", inferred.Sql);
         var flat = reader.PrepareSingleton(bindings, body, slots, identity, false, inferPresence: true, flattenJoins: true)!;
-        Assert.Equal(2, flat.ParameterCount);
+        Assert.True(flat.Flattened);
         Assert.Equal(inferred.PresenceSources, flat.PresenceSources);
         Assert.EndsWith(" LIMIT 9", flat.Sql);
         Assert.DoesNotContain("FROM (", flat.Sql);

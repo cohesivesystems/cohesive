@@ -9,7 +9,7 @@ namespace Cohesive.Adapters.Postgres;
 internal sealed record PostgresSingletonProjection(string? Sql, bool[] ParentSlots, int Identity,
     bool HasHeader, int[] PresenceSources)
 {
-    internal int? ParameterCount { get; init; }
+    internal bool Flattened { get; init; }
 
     internal static PostgresSingletonProjection? Prepare(PostgresPersistenceBindings bindings,
         LogicalQueryDefinition body, PostgresRelationQueryCompiledArtifact artifact,
@@ -45,15 +45,12 @@ internal sealed record PostgresSingletonProjection(string? Sql, bool[] ParentSlo
             && artifact.LookupQuery?.FlattenLookup(artifact.ResultFields.Length) is { } flat)
         {
             var template = flat.ToCommandTemplate(PostgresSqlDialect.Instance);
-            var count = template.Parameters.Length;
             var original = artifact.Statement.Parameters;
-            // Reuse the validated binder only if the sole difference is a
-            // trailing run of discarded boolean presence constants.
-            if (original.Length == count + sources.Length && original.Take(count).SequenceEqual(template.Parameters)
-                && original.Skip(count).All(slot => slot.ConstantValue is true))
+            // Structural markers have no parameters. Flattening must preserve the entire binder.
+            if (original.SequenceEqual(template.Parameters))
             {
                 var sql = FormattableString.Invariant($"{template.Text} LIMIT {checked(maximumRows + 1)}");
-                return new(sql, mask, identity, false, sources) { ParameterCount = count };
+                return new(sql, mask, identity, false, sources) { Flattened = true };
             }
         }
         // Apply marker elimination inside the existing projection. Projecting
