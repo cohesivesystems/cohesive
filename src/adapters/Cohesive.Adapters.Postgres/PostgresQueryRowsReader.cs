@@ -327,7 +327,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         PostgresNestedProjection<TResult>.JsonPlan writer, TInput input, CancellationToken token,
         PostgresFactoredProjection? factor, PostgresSingletonProjection? singleton = null, NpgsqlCommand? session = null)
     {
-        var command = BindInput(reader.Definition, input, token, singleton?.ParameterCount).Materialize(singleton?.ParameterCount);
+        var command = BindInput(reader.Definition, input, token).Materialize();
         var stream = writer.Begin();
         if (factor is null)
             await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, null, command, stream.Add, token, stream.TryBuffered, singleton, session).ConfigureAwait(false);
@@ -369,12 +369,12 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     }
 
     PostgresNpgsqlInvocation BindInput<TInput, TResult>(RelationQuery<TInput, TResult> query, TInput input,
-        CancellationToken cancellationToken, int? parameterCount = null)
+        CancellationToken cancellationToken)
     {
         // The typed query declares exactly one key or none. Only bypass its dictionary
         // when the compiled artifact expects the very same scalar.
         if (scalarTemplate is null || query.InvocationParameter != artifact.Parameters[0].Parameter)
-            return new(CreateCommand(query.BindParameters(input), cancellationToken, parameterCount));
+            return new(CreateCommand(query.BindParameters(input), cancellationToken));
 
         var supplied = input is int number ? ObservationValue.FromInt64(number) : ObservationValue.FromObject(input);
         CheckExecution(cancellationToken);
@@ -397,16 +397,16 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     }
 
     PostgresNpgsqlCommand CreateCommand(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
-        CancellationToken cancellationToken, int? parameterCount = null)
+        CancellationToken cancellationToken)
     {
         CheckExecution(cancellationToken);
         if (scalarTemplate is not null && parameters is Dictionary<QueryParameterId, ObservationValue> { Count: 1 } input
             && input.Comparer == EqualityComparer<QueryParameterId>.Default
             && input.TryGetValue(artifact.Parameters[0].Parameter, out var supplied))
-            return BindScalar(scalarTemplate, supplied).Materialize(parameterCount);
+            return BindScalar(scalarTemplate, supplied).Materialize();
 
         var statement = artifact.Bind(parameters);
-        var length = parameterCount ?? statement.Parameters.Length;
+        var length = statement.Parameters.Length;
         var bound = ImmutableArray.CreateBuilder<PostgresNpgsqlParameter>(length);
         for (var index = 0; index < length; index++)
             bound.Add(new(statement.Parameters[index].Value ?? DBNull.Value, parameterTypes[index], IsArray: false));

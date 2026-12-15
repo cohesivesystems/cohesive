@@ -1060,10 +1060,8 @@ public sealed class PostgresRelationQueryCompilerTests
         var artifact = Assert.Single(result.Artifacts);
         Assert.Equal(2, artifact.Statement.Text.Split("LEFT JOIN", StringSplitOptions.None).Length - 1);
         Assert.Equal(2, artifact.PresenceBindings.Length);
-        Assert.Equal(
-            2,
-            artifact.Statement.Parameters.Count(static slot =>
-                slot.Constant is { Kind: SqlConstantKind.Boolean, Value: "true" }));
+        Assert.Equal(2, artifact.Statement.Text.Split("(1 = 1) AS", StringSplitOptions.None).Length - 1);
+        Assert.DoesNotContain(artifact.Statement.Parameters, static slot => slot.Constant?.Kind == SqlConstantKind.Boolean);
 
         var customerName = Assert.Single(
             artifact.ResultFields,

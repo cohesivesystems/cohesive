@@ -2497,7 +2497,10 @@ public sealed partial class PostgresRelationQueryCompiler
             var converted = value.Kind == ObservationValueKind.Null
                 ? null
                 : PostgresRelationQueryValueConverter.Convert(value, encoding, site.Analysis.Site.Id.Value);
-            return new(SqlExpression.Constant(converted), contract, encoding, null,
+            // The ordinal filter and index prefilter can reference the same text operand.
+            // Keep independently authored literals distinct, even when their values match.
+            var operand = converted is string ? SqlExpression.SharedConstant(converted) : SqlExpression.Constant(converted);
+            return new(operand, contract, encoding, null,
                 PostgresRelationQueryOrderingCapability.None, null, null, null,
                 ConstantText: encoding == PostgresRelationQueryValueEncoding.Text
                               && value.Kind == ObservationValueKind.String
@@ -3214,7 +3217,7 @@ public sealed partial class PostgresRelationQueryCompiler
                         node);
                 }
                 var markerAlias = ValueAlias("__presence", BindingAlias(binding));
-                builder.Select(SqlExpression.Constant(true), markerAlias);
+                builder.Select(SqlExpression.JoinPresence, markerAlias);
                 markers.Add(binding, new(markerAlias, placements[0]));
             }
             ApplyOrder(builder, scope, sourceAlias);

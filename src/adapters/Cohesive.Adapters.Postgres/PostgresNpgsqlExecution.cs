@@ -35,12 +35,11 @@ internal readonly record struct PostgresNpgsqlArgument(int Position, object Valu
 
 internal readonly record struct PostgresNpgsqlInvocation(PostgresNpgsqlCommand Command, PostgresNpgsqlArgument Argument = default)
 {
-    // Executors that own a raw command can retain it. Flattened projections
-    // can additionally omit trailing constants.
-    internal PostgresNpgsqlCommand Materialize(int? count = null)
+    // Executors that own a raw command can retain it.
+    internal PostgresNpgsqlCommand Materialize()
     {
         if (Argument.Position == 0) return Command;
-        var slots = Command.Parameters.AsSpan(0, count ?? Command.Parameters.Length).ToArray();
+        var slots = Command.Parameters.AsSpan().ToArray();
         var index = Argument.Position - 1;
         slots[index] = Argument.Apply(index, slots[index]);
         return Command with { Parameters = System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(slots) };

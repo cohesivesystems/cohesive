@@ -15,9 +15,10 @@ public sealed class PostgresNpgsqlExecutionTests
         var first = new PostgresNpgsqlInvocation(template, new(2, int.MinValue));
         var second = new PostgresNpgsqlInvocation(template, new(2, int.MaxValue));
         var snapshot = first.Materialize();
-        var prefix = second.Materialize(2);
-        Assert.Equal(2, prefix.Parameters.Length);
-        Assert.Equal(int.MaxValue, prefix.Parameters[1].Value);
+        var latest = second.Materialize();
+        Assert.Equal(3, latest.Parameters.Length);
+        Assert.Equal(int.MaxValue, latest.Parameters[1].Value);
+        Assert.Equal(8, latest.Parameters[2].Value);
         Assert.Equal(int.MinValue, snapshot.Parameters[1].Value);
         Assert.Same(DBNull.Value, template.Parameters[1].Value);
 

@@ -509,6 +509,12 @@ public sealed class PostgresSingletonProjectionTests
         if (variant == "key")
         {
             var sql = artifact.Statement.Text;
+            Assert.Equal(2, artifact.Statement.Parameters.Length);
+            Assert.Equal("local", artifact.Statement.Parameters[1].ConstantValue);
+            Assert.Contains("$2 COLLATE", sql);
+            Assert.Contains("= $2)", sql);
+            Assert.DoesNotContain("local", sql);
+            Assert.DoesNotContain("$3", sql);
             Assert.Contains("AS \"entry__Id\"", sql);
             Assert.Contains("AS \"entry__Id__", sql);
             Assert.DoesNotContain("shape_entity_parents_entry", sql);
@@ -573,7 +579,7 @@ public sealed class PostgresSingletonProjectionTests
         Assert.DoesNotContain(marker.Alias, terminal);
         Assert.Contains($"FROM ({artifact.Statement.Text}) AS bounded_result LIMIT 9", inferred.Sql);
         var flat = reader.PrepareSingleton(bindings, body, slots, identity, false, inferPresence: true, flattenJoins: true)!;
-        Assert.Equal(2, flat.ParameterCount);
+        Assert.True(flat.Flattened);
         Assert.Equal(inferred.PresenceSources, flat.PresenceSources);
         Assert.EndsWith(" LIMIT 9", flat.Sql);
         Assert.DoesNotContain("FROM (", flat.Sql);

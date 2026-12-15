@@ -377,7 +377,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
             else
             {
                 if (inferPresence && singleton.PresenceSources.Length == 0) PostgresProjectionEvents.Log.Declined("PresenceInferenceUnavailable");
-                if (flattenJoins && singleton.ParameterCount is null) PostgresProjectionEvents.Log.Declined("FlatteningUnavailable");
+                if (flattenJoins && !singleton.Flattened) PostgresProjectionEvents.Log.Declined("FlatteningUnavailable");
             }
         }
         var writer = projection?.PrepareJson(singleton: singleton)

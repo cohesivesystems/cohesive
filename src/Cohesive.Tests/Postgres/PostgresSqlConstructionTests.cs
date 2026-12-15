@@ -6,6 +6,30 @@ namespace Cohesive.Tests.Postgres;
 public sealed class PostgresSqlConstructionTests
 {
     [Fact]
+    public void Shared_constants_use_expression_identity_and_statement_local_slots()
+    {
+        var shared = SqlExpression.SharedConstant("tenant");
+        var ordinary = SqlExpression.Constant("tenant");
+        var query = new SqlSelectBuilder(new SqlQualifiedTable("orders"), "o")
+            .Select(ordinary, "first")
+            .Select(shared, "second")
+            .Select(SqlExpression.SharedConstant("tenant"), "third")
+            .Select(shared, "repeat")
+            .Select(ordinary, "fourth")
+            .Select(SqlExpression.JoinPresence, "present")
+            .BuildQuery();
+        var template = query.ToCommandTemplate(PostgresSqlDialect.Instance);
+        Assert.Equal(4, template.Parameters.Length);
+        Assert.Contains("$2 AS \"repeat\"", template.Text);
+        Assert.Contains("$4 AS \"fourth\"", template.Text);
+        Assert.DoesNotContain("tenant", template.Text);
+        var next = new SqlSelectBuilder(new SqlQualifiedTable("orders"), "o")
+            .Select(shared, "only").BuildQuery().ToCommandTemplate(PostgresSqlDialect.Instance);
+        Assert.Single(next.Parameters);
+        Assert.Contains("$1 AS \"only\"", next.Text);
+    }
+
+    [Fact]
     public void Lookup_flattening_requires_a_marker_and_an_unfiltered_unique_right_source()
     {
         static SqlExpression Equal(SqlExpression left, SqlExpression right) =>

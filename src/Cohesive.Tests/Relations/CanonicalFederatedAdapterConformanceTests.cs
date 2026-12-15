@@ -152,9 +152,9 @@ public sealed class CanonicalFederatedAdapterConformanceTests
         Assert.Equal(RowsBranch, artifact.Branch.Id);
         Assert.Empty(artifact.Parameters);
         var statement = artifact.Bind(new Dictionary<QueryParameterId, ObservationValue>());
-        var compilerLiteral = Assert.Single(statement.Parameters);
-        Assert.Null(compilerLiteral.Binding);
-        Assert.Equal(true, compilerLiteral.Value);
+        Assert.Empty(statement.Parameters);
+        Assert.Single(artifact.PresenceBindings);
+        Assert.Contains("(1 = 1) AS", artifact.Statement.Text);
         Assert.Equal(1, artifact.Statement.Text.Split("LEFT JOIN", StringSplitOptions.None).Length - 1);
         Assert.DoesNotContain("equipment", artifact.Statement.Text, StringComparison.OrdinalIgnoreCase);
         string[] expectedSelectedFields =

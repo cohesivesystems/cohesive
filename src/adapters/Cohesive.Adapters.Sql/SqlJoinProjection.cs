@@ -4,9 +4,20 @@ namespace Cohesive.Adapters.Sql;
 
 public abstract partial record SqlExpression
 {
+    /// <summary>Marks a row inside the nullable input of an outer join without a bind parameter.</summary>
+    /// <returns>A fixed SQL predicate, true for input rows and null after null extension.</returns>
+    public static SqlExpression JoinPresence { get; } = new PresenceExpression();
+
+    sealed record PresenceExpression : SqlExpression
+    {
+        internal override void WriteTo(SqlRenderContext context, System.Text.StringBuilder builder) =>
+            builder.Append("(1 = 1)");
+    }
+
     // Only direct columns and the compiler's constant outer-presence markers
     // may cross projection boundaries. An absent expression denotes a marker.
-    internal bool IsPresenceConstant => this is ConstantExpression constant && constant.Value == SqlConstant.Capture(true);
+    internal bool IsPresenceConstant => this is PresenceExpression
+        || this is ConstantExpression constant && constant.Value == SqlConstant.Capture(true);
 
     internal SqlExpression? RebindLookup(Func<ColumnExpression, SqlExpression?> resolve) => this switch
     {
