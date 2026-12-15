@@ -12,11 +12,9 @@ public sealed partial class RootedRelation<TResult>
 
     // A left traversal can multiply the flat relation without changing any sibling's values.
     // Prove that each projected field belongs to exactly one branch before removing that product.
-    sealed class IndependentCollections(NestedQueryResultAssembly assembly, Branch parent, Branch[] children,
+    sealed partial class IndependentCollections(NestedQueryResultAssembly assembly, Branch parent, Branch[] children,
         ShapeGraph graph, Shape shape)
     {
-        internal TypedPlan CompileTyped(RootedRelation<TResult> relation) => new(relation, assembly, parent, children);
-
         internal static IndependentCollections? Compile(CompiledRelationQueryPlan plan)
         {
             if (plan.Definition is not RelationDefinition { Assembly: { Collections.Length: >= 2 } result }
@@ -99,8 +97,8 @@ public sealed partial class RootedRelation<TResult>
 
         // Count traversal occurrences, including repeated uses of shared targets. Tight bounds
         // and missing forward targets go through canonical acquisition and gap analysis.
-        internal ObservationValue[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
-            int limit, CancellationToken token)
+        internal TResult[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
+            int limit, CancellationToken token, TypedPlan? typed, RootedRelation<TResult> relation)
         {
             var roots = inputs[parent.Start].Rows;
             long occurrences = (long)roots.Length * (1 + parent.Lookups.Count);
@@ -131,6 +129,8 @@ public sealed partial class RootedRelation<TResult>
             // All slots of the current branch are overwritten before use. Only the final
             // completed output ranges escape the page.
             var slots = new ObservationValue[Math.Max(parent.Slots.Count, children.Max(c => c.Slots.Count))];
+            if (typed is not null)
+                return typed.Project(roots, byOwner.Select(g => (g.Input.Rows, g.Positions)).ToArray(), slots, Read);
             var parents = new PageFieldRows<Property>(parent.Outputs.Count + children.Length, roots.Length);
             var documents = new ObservationValue[roots.Length];
             var items = children.Select(_ => new NestedQueryResultAssembler.ChildCollection()).ToArray();
@@ -157,7 +157,13 @@ public sealed partial class RootedRelation<TResult>
                 if (!ObservationValidator.TryValidateAgainstShape(document, shape, out _, graph)) return null;
                 documents[position++] = document;
             }
-            return documents;
+            var results = new TResult[documents.Length];
+            for (var i = 0; i < results.Length; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                results[i] = relation.ToDto(documents[i]);
+            }
+            return results;
 
             bool Read(Branch branch, ObservationValue source)
             {

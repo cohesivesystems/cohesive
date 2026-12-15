@@ -1,193 +1,156 @@
+using System.Collections.Immutable;
 using System.Linq.Expressions;
-using Cohesive.Relations.Compilation;
+using System.Runtime.CompilerServices;
 using Cohesive.Relations.Execution;
-using Cohesive.Relations.IR;
 
 namespace Cohesive.Relations.Authoring;
 
 public sealed partial class RootedRelation<TResult>
 {
-    // Benchmark only. Force the path or fail: no silent fallback that would contaminate measurements.
-    // Assumes trusted immutable positional records with ordinary CLR names and string Id.
     internal bool ProbeTypedPages { get; set; } =
         AppContext.TryGetSwitch("Cohesive.Experiment.TypedPages", out var enabled) && enabled;
-    readonly Lazy<TypedPlan> typedPlan;
+    // Timing hosts can require direct execution. Ordinary callers always retain fallback.
+    static readonly bool RequireDirect = AppContext.TryGetSwitch("Cohesive.Experiment.RequireDirect", out var require) && require;
+    readonly Lazy<TypedPlan?> typedPlan;
+    internal bool SupportsTypedPages => typedPlan.Value is not null;
 
-    sealed class TypedPlan
+    sealed partial class IndependentCollections
     {
-        readonly Dictionary<ValueBindingId, int> slots = [];
-        readonly Dictionary<ValueBindingId, Func<object, string>> identities = [];
-        readonly Dictionary<ValueBindingId, Func<object, string?>> references = [];
-        readonly Branch parent;
-        readonly Branch[] children;
-        readonly Func<object?[], object> construct;
-        readonly Child[] collections;
-        sealed record Child(Type Element, Func<object?[], object> Create, Func<object, int>? Rank);
-
-        internal TypedPlan(RootedRelation<TResult> relation, NestedQueryResultAssembly assembly,
-            Branch parent, Branch[] children)
+        // Compile only complete, flat scalar records and independent lists. More complex
+        // constraints and serializer contracts keep the ordinary nested result validator.
+        internal TypedPlan? CompileTyped()
         {
-            this.parent = parent;
-            this.children = children;
-            var types = new Dictionary<ValueBindingId, Type>();
-            var contract = relation.Plan.InputContract;
-            Register(parent.Start, contract.Sources.Single().Shape);
-            foreach (var edge in contract.Traversals)
-                Register(edge.Result, edge.ResultShape);
-            foreach (var edge in contract.Traversals)
-            {
-                var source = edge.Input.Direction == RelationshipTraversalDirection.Inverse ? edge.Result : edge.From;
-                references.Add(edge.Result, Getter<string?>(types[source], Name(edge.Definition.SourceReference)));
-            }
-
-            void Register(ValueBindingId binding, QualifiedShapeId shape)
-            {
-                var type = relation.sourceTypes.Single(p => p.Value == shape).Key;
-                var graph = relation.Plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == shape.GraphId).Graph;
-                if (!type.IsSealed || !type.IsClass ||
-                    RelationQueryInMemorySources.DefaultStringIdentity(graph.GetShape(shape)) != "Id")
-                    throw new NotSupportedException($"Probe requires a sealed row with string Id: {type}.");
-                types.Add(binding, type);
-                slots.Add(binding, slots.Count);
-                identities.Add(binding, Getter<string>(type, "Id"));
-            }
-
-            var values = Expression.Parameter(typeof(object[]));
-            var fields = new Dictionary<string, Expression>(StringComparer.OrdinalIgnoreCase);
-            collections = new Child[children.Length];
+            if (!RuntimeFeature.IsDynamicCodeSupported || !shape.Constraints.IsEmpty ||
+                parent.Outputs.Count + children.Length != shape.Fields.Length)
+                return null;
+            // A complete, non-null array of validated elements satisfies the collection
+            // contract when it has no additional constraints. Identity must be unique
+            // in the admitted source for the direct path to omit grouping by child key.
+            var childPlans = new Child[children.Length];
+            var lists = new Dictionary<string, int>(StringComparer.Ordinal);
             for (var i = 0; i < children.Length; i++)
             {
                 var mapping = assembly.Collections[i];
-                var name = Name(mapping.Target);
-                var list = typeof(TResult).GetProperty(name)!.PropertyType;
-                if (!list.IsGenericType || list.GetGenericTypeDefinition() != typeof(IReadOnlyList<>))
-                    throw new NotSupportedException("Probe requires IReadOnlyList<T>.");
-                var item = list.GenericTypeArguments[0];
-                collections[i] = new(item, Factory(children[i], item, new(StringComparer.OrdinalIgnoreCase)),
-                    mapping.OrderBy is { } order ? Getter<int>(item, Name(order)) : null);
-                fields.Add(name, Expression.Convert(Expression.ArrayIndex(values, Expression.Constant(slots.Count + i)), list));
+                var name = mapping.Target.Segments[0].Segment!;
+                if (!shape.TryGetField(name, out var field) || !field.Constraints.IsEmpty ||
+                    field.Cardinality != FieldCardinality.Many || field.Type is not NamedTypeRef named ||
+                    !graph.TryGetType(named.TypeId, out var type) || type is not TypeDefinition.Structural item ||
+                    !item.Constraints.IsEmpty || item.Fields.Length != children[i].Outputs.Count ||
+                    children[i].Slots[children[i].Identity].Path.Segments[0].Segment != "Id" ||
+                    typeof(TResult).GetProperty(name)?.PropertyType is not { IsGenericType: true } list ||
+                    list.GetGenericTypeDefinition() != typeof(IReadOnlyList<>))
+                    return null;
+                var element = list.GenericTypeArguments[0];
+                var create = Factory(children[i], element, item, null);
+                if (create is null) return null;
+                var order = mapping.OrderBy?.Segments[0].Segment;
+                var rank = order is null ? -1 : children[i].Outputs.Single(o => o.Name == order).Index;
+                childPlans[i] = new(children[i], element, create, rank);
+                lists.Add(name, i);
             }
-            construct = Factory(parent, typeof(TResult), fields);
+            var root = Factory(parent, typeof(TResult), null, lists);
+            return root is null ? null : new(parent, root, childPlans);
+        }
 
-            Func<object?[], object> Factory(Branch branch, Type type, Dictionary<string, Expression> args)
+        FactoryPlan? Factory(Branch branch, Type type, TypeDefinition.Structural? item, Dictionary<string, int>? lists)
+        {
+            if (!type.IsClass || !type.IsSealed || type.GetConstructors() is not [var ctor] ||
+                type.CustomAttributes.Any(a => a.AttributeType.Namespace == "System.Text.Json.Serialization"))
+                return null;
+            var slots = Expression.Parameter(typeof(ObservationValue[]));
+            var arrays = Expression.Parameter(typeof(object[]));
+            var args = new List<Expression>();
+            var guards = new List<Func<ObservationValue[], bool>>();
+            var parameters = ctor.GetParameters();
+            if (parameters.Length != branch.Outputs.Count + (lists?.Count ?? 0)) return null;
+            foreach (var parameter in parameters)
             {
-                if (Name(branch.Slots[branch.Identity].Path) != "Id")
-                    throw new NotSupportedException("Probe requires source identities for grouping.");
-                foreach (var (name, index) in branch.Outputs)
+                if (parameter.Name is not { } name || type.GetProperty(name) is not { } property ||
+                    property.PropertyType != parameter.ParameterType ||
+                    property.CustomAttributes.Any(a => a.AttributeType.Namespace == "System.Text.Json.Serialization"))
+                    return null;
+                if (lists is not null && lists.TryGetValue(name, out var index))
                 {
-                    var slot = branch.Slots[index];
-                    var row = Expression.ArrayIndex(values, Expression.Constant(slots[slot.Binding]));
-                    var field = Expression.Property(Expression.Convert(row, types[slot.Binding]), Name(slot.Path));
-                    Expression value = field;
-                    if (slot.Binding != branch.Start)
-                    {
-                        if (field.Type.IsValueType) throw new NotSupportedException("Nullable reference fields only.");
-                        value = Expression.Condition(Expression.Equal(row, Expression.Constant(null)),
-                            Expression.Default(field.Type), field);
-                    }
-                    args.Add(name, value);
+                    args.Add(Expression.Convert(Expression.ArrayIndex(arrays, Expression.Constant(index)), property.PropertyType));
+                    continue;
                 }
-                var ctor = type.GetConstructors().Single();
-                var parameters = ctor.GetParameters();
-                if (parameters.Length != args.Count) throw new NotSupportedException("Incomplete constructor binding.");
-                var body = Expression.New(ctor, parameters.Select(p => args[p.Name!]));
-                return Expression.Lambda<Func<object?[], object>>(body, values).Compile();
-            }
-        }
-
-        static string Name(FieldPath path) => path.Segments[0].Segment!;
-
-        static Func<object, T> Getter<T>(Type type, string name)
-        {
-            var row = Expression.Parameter(typeof(object));
-            var value = Expression.Property(Expression.Convert(row, type), name);
-            return Expression.Lambda<Func<object, T>>(value, row).Compile();
-        }
-
-        internal string? Key(ValueBindingId result, object row)
-        {
-            var key = references[result](row);
-            if (key is not null && string.IsNullOrWhiteSpace(key))
-                throw new InvalidOperationException("Invalid typed lookup key.");
-            return key;
-        }
-
-        internal TypedRows Read(ValueBindingId binding, IEnumerable<object> rows, int limit, CancellationToken token)
-        {
-            var id = identities[binding];
-            var capacity = rows.TryGetNonEnumeratedCount(out var count) && count <= limit ? count : 0;
-            var values = new List<object>(capacity);
-            var positions = new Dictionary<string, int>(capacity, StringComparer.Ordinal);
-            foreach (var row in rows)
-            {
-                token.ThrowIfCancellationRequested();
-                if (values.Count == limit) throw new ArgumentException("Typed input exceeded its bound.");
-                var key = id(row);
-                if (string.IsNullOrWhiteSpace(key) || !positions.TryAdd(key, values.Count))
-                    throw new ArgumentException("Missing or duplicate identities.");
-                values.Add(row);
-            }
-            return new(values, positions, id);
-        }
-
-        internal TResult[] Project(Dictionary<ValueBindingId, PageInput> inputs, int limit, CancellationToken token)
-        {
-            var roots = inputs[parent.Start].Typed!;
-            long occurrences = (long)roots.Values.Count * (1 + parent.Lookups.Count);
-            foreach (var branch in children)
-                occurrences += (long)inputs[branch.Start].Count * (1 + branch.Lookups.Count);
-            if (occurrences > limit) throw new NotSupportedException("Probe requires a complete execution budget.");
-
-            var groups = children.Select(branch =>
-            {
-                var input = inputs[branch.Start];
-                return Enumerable.Range(0, input.Count).ToLookup(i => input.Owners(i).Single(), StringComparer.Ordinal);
-            }).ToArray();
-            var bound = new object?[slots.Count + children.Length];
-            var results = new TResult[roots.Values.Count];
-            var items = new List<(string Id, int Rank, object Value)>();
-            var position = 0;
-            foreach (var root in roots.Positions.Keys.Order(StringComparer.Ordinal))
-            {
-                Bind(parent, roots.Values[roots.Positions[root]]);
-                for (var i = 0; i < children.Length; i++)
+                var output = branch.Outputs.SingleOrDefault(o => o.Name == name);
+                if (output.Name is null) return null;
+                var ordinal = output.Index;
+                var value = Expression.ArrayIndex(slots, Expression.Constant(ordinal));
+                var kind = property.PropertyType == typeof(string) ? ScalarTypeKind.String : ScalarTypeKind.Int32;
+                if (property.PropertyType != typeof(string) && property.PropertyType != typeof(int)) return null;
+                if (item is null)
                 {
-                    var branch = children[i];
-                    var rows = inputs[branch.Start].Typed!;
-                    var collection = collections[i];
-                    items.Clear();
-                    foreach (var index in groups[i][root])
-                    {
-                        var row = rows.Values[index];
-                        Bind(branch, row);
-                        var value = collection.Create(bound);
-                        items.Add((rows.Id(row), collection.Rank?.Invoke(value) ?? 0, value));
-                    }
-                    items.Sort(static (a, b) => a.Rank != b.Rank
-                        ? a.Rank.CompareTo(b.Rank) : StringComparer.Ordinal.Compare(a.Id, b.Id));
-                    var array = (object[])Array.CreateInstance(collection.Element, items.Count);
-                    for (var j = 0; j < items.Count; j++) array[j] = items[j].Value;
-                    bound[slots.Count + i] = array;
+                    if (!shape.TryGetField(name, out var field) || field.Cardinality != FieldCardinality.Single ||
+                        field.Type is not ScalarTypeRef scalar || scalar.Kind != kind) return null;
+                    guards.Add(row => ObservationValidator.ValidateProjectedField(row[ordinal], field, graph));
                 }
-                results[position++] = (TResult)construct(bound);
-            }
-            return results;
-
-            void Bind(Branch branch, object row)
-            {
-                token.ThrowIfCancellationRequested();
-                bound[slots[branch.Start]] = row;
-                foreach (var edge in branch.Lookups)
+                else
                 {
-                    var from = bound[slots[edge.From]];
-                    var key = from is null ? null : Key(edge.Result, from);
-                    var input = inputs[edge.Result].Typed!;
-                    bound[slots[edge.Result]] = key is not null && input.Positions.TryGetValue(key, out var target)
-                        ? input.Values[target] : null;
+                    if (!item.TryGetField(name, out var field) || field.Cardinality != FieldCardinality.Single ||
+                        field.Type is not ScalarTypeRef scalar || scalar.Kind != kind) return null;
+                    guards.Add(row => ObservationValidator.ValidateProjectedField(row[ordinal], field, graph));
                 }
+                args.Add(Expression.Call(value, kind == ScalarTypeKind.String
+                    ? nameof(ObservationValue.GetString) : nameof(ObservationValue.GetInt32), Type.EmptyTypes));
             }
+            var create = Expression.Lambda<Func<ObservationValue[], object[], object>>(
+                Expression.New(ctor, args), slots, arrays).Compile();
+            return new(create, [.. guards]);
         }
     }
 
-    sealed record TypedRows(List<object> Values, Dictionary<string, int> Positions, Func<object, string> Id);
+    sealed record FactoryPlan(Func<ObservationValue[], object[], object> Create, Func<ObservationValue[], bool>[] Guards)
+    {
+        internal bool Valid(ObservationValue[] slots)
+        {
+            foreach (var guard in Guards)
+                if (!guard(slots)) return false;
+            return true;
+        }
+    }
+
+    sealed record Child(Branch Branch, Type Element, FactoryPlan Factory, int Rank);
+
+    sealed class TypedPlan(Branch parent, FactoryPlan root, Child[] children)
+    {
+        internal TResult[]? Project(ImmutableArray<(string Id, ObservationValue Value)> roots,
+            (ImmutableArray<(string Id, ObservationValue Value)> Rows, ILookup<string, int> Positions)[] groups,
+            ObservationValue[] slots, Func<Branch, ObservationValue, bool> read)
+        {
+            var documents = new TResult[roots.Length];
+            var fields = new ObservationValue[parent.Slots.Count];
+            var arrays = new object[children.Length];
+            var items = new List<(string Id, long Rank, object Value)>();
+            var position = 0;
+            foreach (var row in roots.OrderBy(r => r.Id, StringComparer.Ordinal))
+            {
+                if (!read(parent, row.Value) || slots[parent.Identity].String != row.Id || !root.Valid(slots))
+                    return null;
+                slots.AsSpan(0, fields.Length).CopyTo(fields);
+                for (var i = 0; i < children.Length; i++)
+                {
+                    var child = children[i];
+                    items.Clear();
+                    foreach (var index in groups[i].Positions[row.Id])
+                    {
+                        var input = groups[i].Rows[index];
+                        if (!read(child.Branch, input.Value) ||
+                            slots[child.Branch.Identity].String != input.Id || !child.Factory.Valid(slots))
+                            return null;
+                        var rank = child.Rank < 0 ? 0 : slots[child.Rank].GetInt64();
+                        items.Add((input.Id, rank, child.Factory.Create(slots, arrays)));
+                    }
+                    items.Sort(static (x, y) => x.Rank != y.Rank
+                        ? x.Rank.CompareTo(y.Rank) : StringComparer.Ordinal.Compare(x.Id, y.Id));
+                    var array = (object[])Array.CreateInstance(child.Element, items.Count);
+                    for (var j = 0; j < items.Count; j++) array[j] = items[j].Value;
+                    arrays[i] = array;
+                }
+                documents[position++] = (TResult)root.Create(fields, arrays);
+            }
+            return documents;
+        }
+    }
 }

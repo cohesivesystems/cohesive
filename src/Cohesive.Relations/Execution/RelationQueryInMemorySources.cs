@@ -80,8 +80,7 @@ public sealed class RelationQueryInMemorySources
         return RelationQueryEvaluationBuilder.RequireRootIdentity(key, field);
     }
 
-    internal IEnumerable<object>? ProbeRows { get; set; }
-    internal bool CaptureProbeRows { get; init; }
+    internal bool CompactSnapshots { get; init; }
     internal bool UsesDefaultPlacement => !explicitPlacement;
     internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input].EvidenceRows();
     internal OwnerScopedChildIndex? BoundChildren(RelationQueryInputId input) => sources[input].Children;
@@ -176,11 +175,6 @@ public sealed class RelationQueryInMemorySources
         ArgumentNullException.ThrowIfNull(rows);
         if (!sourceTypes.TryGetValue(typeof(T), out var shape))
             throw new ArgumentException($"Row type '{typeof(T)}' is not a source type of this prepared relation.", nameof(rows));
-        if (CaptureProbeRows)
-        {
-            ProbeRows = rows as IEnumerable<object> ?? throw new NotSupportedException("Reference rows required.");
-            return this;
-        }
         var input = FindInput(shape, root: false, nameof(rows));
         return Bind(input, rows, DefaultIdentityField(input));
     }
@@ -233,7 +227,7 @@ public sealed class RelationQueryInMemorySources
         // probing arbitrary enumerables or trusting a count beyond the execution limit.
         var count = rows switch { T[] array => array.Length, List<T> list => list.Count, _ => 0 };
         var capacity = count <= maximumRows ? count : 0;
-        var admit = prepareScalarReaders ? RootedInputAdmission<T>.PrepareValue(graphShape, capacity) : null;
+        var admit = prepareScalarReaders ? RootedInputAdmission<T>.PrepareValue(graphShape, capacity, CompactSnapshots) : null;
         var snapshot = children is null ? ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>(capacity) : null;
         var keys = children is null ? new HashSet<string>(capacity, StringComparer.Ordinal) : null;
         foreach (var row in rows)

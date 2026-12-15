@@ -23,12 +23,14 @@ public sealed class LoadSearchPageTests
         string? Preferences, string? Profile, IReadOnlyList<Item> Stops, IReadOnlyList<Item> Shipments,
         IReadOnlyList<Item> Events, IReadOnlyList<Item> Notes);
 
-    [Fact]
-    public void AdmittedRowsStayIndependentAcrossChunksAndCountUnderestimates()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AdmittedRowsStayIndependentAcrossChunksAndCountUnderestimates(bool compact)
     {
         var shape = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
             .AddShape<Customer>().BuildResult().GetShape<Customer>();
-        var admit = RootedInputAdmission<Customer>.PrepareValue(shape, 1100);
+        var admit = RootedInputAdmission<Customer>.PrepareValue(shape, 1100, compact);
         var rows = Enumerable.Range(0, 1102).Select(i => new Customer($"c{i}", $"name{i}")).ToArray();
         var snapshot = rows.Select(admit).ToArray();
         for (var i = 0; i < rows.Length; i++)
@@ -38,6 +40,22 @@ public sealed class LoadSearchPageTests
             foreach (var (name, value) in expected.Fields!)
                 Assert.Equal(value, snapshot[i].GetProperty(name));
         }
+    }
+
+    [Fact]
+    public void CompactAdmissionPreservesValidationAndPreviouslyCapturedValues()
+    {
+        var shape = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
+            .AddShape<Customer>().BuildResult().GetShape<Customer>();
+        var admit = RootedInputAdmission<Customer>.PrepareValue(shape, 4, compact: true);
+        var first = admit(new("a", "Original"));
+        var invalid = new Customer("b", null!);
+        var expected = Assert.Throws<ArgumentException>(() => RootedInputAdmission<Customer>.PrepareValue(shape)(invalid));
+        var actual = Assert.Throws<ArgumentException>(() => admit(invalid));
+        Assert.Equal(expected.Message, actual.Message);
+        var third = admit(new("c", "Later"));
+        Assert.Equal("Original", first.GetProperty("Name").String);
+        Assert.Equal("Later", third.GetProperty("Name").String);
     }
 
     static RootedRelation<Document> Search()
@@ -114,6 +132,7 @@ public sealed class LoadSearchPageTests
             .Bind<DispatchNote>((_, _) => Task.FromResult<DispatchNote[]>([]));
         var relation = Search();
         relation.ProbeTypedPages = typed;
+        Assert.True(relation.SupportsTypedPages);
         var page = await relation.ReadPageAsync<Load>([new("b", "c", "r", "e"), new("a", "c", "r", "e")],
             sources, new(2, 3, 100));
         Assert.Equal(["a", "b"], page.Rows.Select(row => row.Id));

@@ -109,7 +109,7 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     // use framework immutable collections. Identity scopes derived structural evidence only.
     // A page identifies many rows. Caching evidence under its identity would mix them.
     internal object? CompositeStorage => Kind is ObservationValueKind.Object or ObservationValueKind.Array
-        && reference is not OrdinalPage ? reference : null;
+        && reference is not (OrdinalPage or ScalarPage) ? reference : null;
 
     /// <summary>Creates a value whose active payload is selected by <paramref name="kind"/>.</summary>
     /// <param name="kind">The logical value kind that selects the active payload.</param>
@@ -214,6 +214,7 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     /// </summary>
     public IReadOnlyDictionary<string, ObservationValue>? Fields =>
         reference is OrdinalPage page ? page.View((int)scalar.Int64)
+            : reference is ScalarPage compact ? compact.View((int)scalar.Int64)
             : reference as IReadOnlyDictionary<string, ObservationValue>;
 
     /// <summary>
@@ -723,6 +724,57 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
 
         internal OrdinalObservationFields View(int offset) => new(admission.Layout,
             ImmutableCollectionsMarshal.AsImmutableArray(slots), admission.Layout.Count, offset);
+    }
+
+    // Append-only page for validated string, Int32 and null values. Row handles never
+    // expose storage, and the general evaluator can request a full row on demand.
+    internal sealed class ScalarPage(ObservationLayout layout, int capacity)
+    {
+        readonly string?[] text = new string?[capacity * layout.Count];
+        int?[]? numbers;
+        int next;
+
+        internal bool Full => next == text.Length;
+
+        internal ObservationValue Append(ReadOnlySpan<ObservationValue> row)
+        {
+            if (Full || row.Length != layout.Count) throw new InvalidOperationException("Invalid page range.");
+            var offset = next;
+            foreach (var value in row)
+            {
+                switch (value.Kind)
+                {
+                    case ObservationValueKind.String: text[next] = value.String; break;
+                    case ObservationValueKind.Int64: (numbers ??= new int?[text.Length])[next] = value.GetInt32(); break;
+                    case ObservationValueKind.Null: break;
+                    default: throw new InvalidOperationException("Unexpected scalar type.");
+                }
+                next++;
+            }
+            return new(this, offset);
+        }
+
+        ObservationValue Read(int i) => numbers?[i] is int n ? FromInt64(n) : FromString(text[i]);
+
+        internal bool TryRead(int offset, string name, out ObservationValue value)
+        {
+            value = layout.TryGetOrdinal(name, out var ordinal) ? Read(offset + ordinal) : default;
+            return value.Kind != ObservationValueKind.Undefined;
+        }
+
+        internal OrdinalObservationFields View(int offset)
+        {
+            var fields = new ObservationValue[layout.Count];
+            for (var i = 0; i < fields.Length; i++) fields[i] = Read(offset + i);
+            return new(layout, ImmutableCollectionsMarshal.AsImmutableArray(fields), fields.Length, 0);
+        }
+    }
+
+    ObservationValue(ScalarPage page, int offset)
+    {
+        Kind = ObservationValueKind.Object;
+        scalar = new((long)offset);
+        reference = page;
     }
 
     ObservationValue(OrdinalPage page, int offset)
@@ -1752,6 +1804,8 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         ArgumentException.ThrowIfNullOrWhiteSpace(propertyName);
         if (reference is OrdinalPage page)
             return page.TryRead((int)scalar.Int64, propertyName, out value);
+        if (reference is ScalarPage compact)
+            return compact.TryRead((int)scalar.Int64, propertyName, out value);
         if (reference is not IReadOnlyDictionary<string, ObservationValue> fields)
         {
             value = default;

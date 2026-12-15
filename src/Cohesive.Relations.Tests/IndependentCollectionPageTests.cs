@@ -72,10 +72,8 @@ public sealed class IndependentCollectionPageTests
         public int Position { get; set; }
     }
 
-    // Characterize the unsafe boundary of the experiment. A production path must
-    // snapshot these fields or reject this input shape before invoking any provider.
     [Fact]
-    public async Task TypedProbeExposesChangesMadeByALaterReader()
+    public async Task TypedPagesPreserveValuesWhenALaterReaderMutatesTheSource()
     {
         var roots = RelationQuery.Expression().Rooted<Root>(r => r.Id);
         var visits = roots.Children<MutableVisit>(v => v.Owner);
@@ -91,24 +89,30 @@ public sealed class IndependentCollectionPageTests
                 child => child.Field(l => l.Name, notes, n => n.Name))
             .BuildRelation(new("MutableInput"));
 
-        async Task<int> Position(bool typed)
+        async Task<int> Position(bool typed, bool missing = false)
         {
             plan.ProbeTypedPages = typed;
+            var reads = 0;
             var visit = new MutableVisit("v", "a", "p") { Position = 1 };
             var sources = new RootedPageSources()
                 .Bind<MutableVisit>((_, _) => Task.FromResult(new[] { visit }))
                 .Bind<Note>((_, _) => Task.FromResult(Array.Empty<Note>()))
                 .Bind<Place>((_, _) =>
                 {
+                    reads++;
                     visit.Position = 99;
+                    if (missing) return Task.FromResult(Array.Empty<Place>());
                     return Task.FromResult<Place[]>([new("p", "Depot")]);
                 });
             var page = await plan.ReadPageAsync<Root>([new("a")], sources, new(1, 1, 10));
+            Assert.Equal(1, reads);
             return Assert.Single(Assert.Single(page.Rows).Visits).Position;
         }
 
         Assert.Equal(1, await Position(false));
-        Assert.Equal(99, await Position(true));
+        Assert.True(plan.SupportsTypedPages);
+        Assert.Equal(1, await Position(true));
+        Assert.Equal(1, await Position(true, missing: true));
     }
 
     [Fact]
@@ -224,7 +228,10 @@ public sealed class IndependentCollectionPageTests
             .Bind<Visit>((_, _) => Read(new Visit("v", "a", 1, "p")))
             .Bind<Place>((_, _) => Read(new Place("p", "Dock")))
             .Bind<Note>((_, _) => Read(new Note("n", "a", "Note")));
-        var page = await Plan(crossBranch: true).ReadPageAsync<Root>([new("a")], sources, new(1, 1, 3));
+        var plan = Plan(crossBranch: true);
+        plan.ProbeTypedPages = true;
+        Assert.False(plan.SupportsTypedPages);
+        var page = await plan.ReadPageAsync<Root>([new("a")], sources, new(1, 1, 3));
         var document = Assert.Single(page.Rows);
         Assert.Equal("v", Assert.Single(document.Notes).Name);
         Assert.Equal("Dock", Assert.Single(document.Visits).Name);
