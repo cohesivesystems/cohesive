@@ -159,6 +159,7 @@ public sealed class ProcessInterpreterRealizationTests
         {
             RequestPlan(out _),
             RequestPlan(out _, cancellable: true),
+            Postgres.PostgresAtomicProcessTests.RejectionPlan(),
             ParallelCompensationTests.Shipping().Plan,
             ParallelCompensationTests.Shipping(cancellable: true).Plan,
             ForkPlan(),

@@ -12,6 +12,27 @@ its required isolation with `metadata.RequireAtomicity(ProcessIsolation.Serializ
 binding executes mapped transitions and point reads in one transaction. A bodyless subject command
 can use `ServiceMutation.ForSubject` to generate the process.
 
+### Handling a rejected command in an atomic Process
+
+Use `Transition` when a refusal must roll back prior writes. Use `TryTransition` for a refusal
+the Process can handle. For example, confirming an already confirmed order can be a successful replay.
+
+```csharp
+var changed = await process.TryTransition(domain.Confirm, input.OrderId);
+if (!changed)
+    return Admission.AlreadyConfirmed;
+return Admission.Confirmed;
+```
+
+The result is the transition's own outcome. Give refusals distinct values if the caller needs to tell
+them apart. Only a rejection with no commit requirement can continue. A rejection that retains an
+emission requires a commit. PostgreSQL local bindings already reject emitting plans during setup.
+If a commit-requiring rejection reaches the atomic decision handler, it aborts with
+`processes.atomic.rejectionRequiresCommit`. On successful completion earlier changes commit. A missing subject, create conflict, denied
+resource or storage fault still aborts. Check existence separately when absence has business meaning.
+The invocation's `returnRejection` flag participates in the Process fingerprint. It requires an atomic
+root, no commit receipt on that invocation and a target supporting `typedTransitionRejection` (PostgreSQL).
+
 [Declarative machine reactions](Machines/README.md) select committed entity movements and lower typed
 target-command projections into ordinary Processes. The tender example demonstrates receipt-backed
 completion, target guard rejection and exact-operation recovery.

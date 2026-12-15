@@ -52,6 +52,31 @@ public sealed partial class PostgresPersistenceRegistration
         return binding;
     }
 
+    // A rejection retaining effects cannot be acknowledged as a non-writing outcome.
+    internal static ProcessOperationResult ProjectAtomicTransition(TransitionDecision decision, bool creates,
+        bool returnRejection, string node)
+    {
+        return decision.Kind switch
+        {
+            TransitionDecisionKind.NoChange when !creates => Completed(),
+            TransitionDecisionKind.Applied => Completed(),
+            TransitionDecisionKind.AdmissionRejected or TransitionDecisionKind.DomainRejected when returnRejection =>
+                decision.GuaranteeDemands.CommitRequired
+                    ? Failure("processes.atomic.rejectionRequiresCommit", "TryTransition cannot return a rejection that requires a commit.")
+                    : Completed(),
+            TransitionDecisionKind.AdmissionRejected or TransitionDecisionKind.DomainRejected =>
+                Failure("processes.atomic.transitionRejected", "The transition rejected the command."),
+            TransitionDecisionKind.Conflict => Failure("processes.atomic.conflict", "The observation is stale."),
+            _ => throw new InvalidOperationException($"Invalid transition decision {decision.Kind}.")
+        };
+
+        ProcessOperationResult Completed() =>
+            ProcessOperationResult.Completed(decision.Outcome ?? throw new InvalidOperationException("Missing transition outcome."));
+
+        ProcessOperationResult Failure(string code, string message) =>
+            ProcessOperationResult.Failed(new(code, DiagnosticSeverity.Error, message, node));
+    }
+
     sealed class Participants(PostgresPersistenceRegistration storage, string partition,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource) : IProcessDependencyReceiver
     {
@@ -90,18 +115,7 @@ public sealed partial class PostgresPersistenceRegistration
                         return Failure("processes.atomic.subjectMissing", "The subject does not exist in the admitted partition.");
                     decision = result.Decision;
                 }
-                return decision.Kind switch
-                {
-                    TransitionDecisionKind.NoChange when !creates => Completed(decision),
-                    TransitionDecisionKind.Applied => Completed(decision),
-                    TransitionDecisionKind.AdmissionRejected or TransitionDecisionKind.DomainRejected =>
-                        Failure("processes.atomic.transitionRejected", "The transition rejected the command."),
-                    TransitionDecisionKind.Conflict => Failure("processes.atomic.conflict", "The observation is stale."),
-                    _ => throw new InvalidOperationException($"Invalid transition decision {decision.Kind}.")
-                };
-
-                static ProcessOperationResult Completed(TransitionDecision decision) =>
-                    ProcessOperationResult.Completed(decision.Outcome ?? throw new InvalidOperationException("Missing transition outcome."));
+                return ProjectAtomicTransition(decision, creates, invocation.ReturnRejection, invocation.Node.Value);
 
                 ProcessOperationResult Failure(string code, string message) =>
                     ProcessOperationResult.Failed(new(code, DiagnosticSeverity.Error, message, invocation.Node.Value));
@@ -151,6 +165,8 @@ public sealed partial class PostgresPersistenceRegistration
         public ProcessInterpreterCapabilityProfile Capabilities { get; } = new(
             new($"postgres/atomic/{plan.Definition.AtomicIsolation}/v1"), new("postgres/atomic"),
             [.. EphemeralProcessExecutor.CapabilityProfile.Evidence,
+                new(new("postgres/typed-rejection"), ProcessInterpreterGuarantees.TypedTransitionRejection,
+                    CapabilityRealizationKind.Native),
                 new(new("postgres/one-transaction"), ProcessInterpreterGuarantees.WholeDefinitionAtomicity,
                     CapabilityRealizationKind.Constrained, operatingBoundaries:
                     [new("postgres/single-registration"), new("postgres/tenant-partition"),

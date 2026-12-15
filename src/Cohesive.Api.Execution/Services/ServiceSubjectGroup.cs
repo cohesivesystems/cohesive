@@ -5,12 +5,13 @@ using Cohesive.Identity;
 using Cohesive.Model;
 using Cohesive.Processes.Authoring;
 using Cohesive.Storage;
+using Cohesive.Relations.Authoring;
 using Cohesive.Transitions.Authoring;
 
 namespace Cohesive.Api.Execution.Services;
 
 /// <summary>Authors an atomic command family and separately authorized entity reads on a fresh service.</summary>
-/// <remarks>Post and Get return new builders. A shared prefix can be extended and built independently.</remarks>
+/// <remarks>Post, Get and GetMany return new builders. A shared prefix can be extended and built independently.</remarks>
 public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
 {
     readonly ServiceBuilder service;
@@ -19,6 +20,8 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
     readonly ImmutableDictionary<T, ApiResultKind> rules;
     readonly ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectApi<T>>> commands = [];
     readonly ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectRead>> reads = [];
+
+    readonly ImmutableArray<Func<ExecutionDefinitionDocument, ServiceCollectionRead>> collections = [];
 
     internal ServiceSubjectBuilder(ServiceBuilder service, ApiAuthorizationRequirement write,
         TimeSpan timeout, Action<SubjectOutcomes<T>> respond)
@@ -34,7 +37,8 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
 
     ServiceSubjectBuilder(ServiceSubjectBuilder<T> previous, ServiceBuilder service,
         ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectApi<T>>> commands,
-        ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectRead>> reads)
+        ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectRead>> reads,
+        ImmutableArray<Func<ExecutionDefinitionDocument, ServiceCollectionRead>>? collections = null)
     {
         this.service = service;
         write = previous.write;
@@ -42,6 +46,7 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         rules = previous.rules;
         this.commands = commands;
         this.reads = reads;
+        this.collections = collections ?? previous.collections;
     }
 
     /// <summary>Use a required route subject as the input to one independent command transaction.</summary>
@@ -86,14 +91,35 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
             snapshot => project(materializer.Materialize(snapshot.Entity.Observation)))));
     }
 
+    /// <summary>Expose a scoped, single-source row projection. Only the admitted logical scope supplies query input.</summary>
+    /// <remarks>The predicate must require equality between the ownership field and the parameter. The identity
+    /// grant covers the entire scope. The authorization policy is supplied at endpoint registration or
+    /// runtime binding, where per-resource policies and unverifiable ownership are rejected.
+    /// A complete result exceeding either limit returns a domain error (HTTP 422) without partial rows.
+    /// Omitted revision and budgets independently inherit the service defaults for this operation.</remarks>
+    public ServiceSubjectBuilder<T> GetMany<TRow>(string id, string route, RelationQuery<string, TRow[]> query,
+        ApiAuthorizationRequirement read, ExecutionRevisionId? revision = null, int? maximumRows = null, long? maximumBytes = null)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ArgumentNullException.ThrowIfNull(read);
+        var selectedRevision = revision ?? service.QueryRevision;
+        var limits = service.QueryLimits.Override(maximumRows, maximumBytes);
+        if (query.InvocationParameter is not { } parameter || !query.IsDirectRowArray)
+            throw new ArgumentException("A scoped collection requires a parameterized direct row array.", nameof(query));
+        var next = service.Operation(id).Require(read).EvaluateQuery(query.CompilationRequest, selectedRevision, parameter);
+        return new(this, next, commands, reads, collections.Add(document =>
+            new ServiceCollectionRead<TRow>(document, id, route, query, limits)));
+    }
+
     /// <summary>Freeze all routes against one immutable service revision.</summary>
     public ServiceSubjectGroup<T> Build()
     {
         if (commands.IsEmpty) throw new ArgumentException("Declare at least one subject command.");
         var declaration = service.Build();
-        if (declaration.GetDefinition<ServiceDefinition>().Operations.Length != commands.Length + reads.Length)
+        if (declaration.GetDefinition<ServiceDefinition>().Operations.Length != commands.Length + reads.Length + collections.Length)
             throw new ArgumentException("Start the subject group before adding individual service operations.");
-        return new(declaration, [.. commands.Select(create => create(declaration))], [.. reads.Select(create => create(declaration))]);
+        return new(declaration, [.. commands.Select(create => create(declaration))], [.. reads.Select(create => create(declaration))],
+            [.. collections.Select(create => create(declaration))]);
     }
 }
 
@@ -101,7 +127,8 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
 public sealed class ServiceSubjectGroup<T> where T : struct, Enum
 {
     internal ServiceSubjectGroup(ExecutionDefinitionDocument declaration, ImmutableArray<ServiceSubjectApi<T>> commands,
-        ImmutableArray<ServiceSubjectRead> reads) => (Declaration, Commands, Reads) = (declaration, commands, reads);
+        ImmutableArray<ServiceSubjectRead> reads, ImmutableArray<ServiceCollectionRead> collections) =>
+        (Declaration, Commands, Reads, Collections) = (declaration, commands, reads, collections);
 
     /// <summary>Common service identity for every operation.</summary>
     public ExecutionDefinitionDocument Declaration { get; }
@@ -110,12 +137,16 @@ public sealed class ServiceSubjectGroup<T> where T : struct, Enum
     /// <summary>Separately protected reads outside the command transactions.</summary>
     public ImmutableArray<ServiceSubjectRead> Reads { get; }
 
+    /// <summary>Authorized collection projections scoped independently of the command transactions.</summary>
+    public ImmutableArray<ServiceCollectionRead> Collections { get; }
+
     /// <summary>Resolve all dependencies and verify exact operation coverage before serving requests.</summary>
     public ServiceRuntime BindAtomic(IServicePersistence storage, InteractionAuthorityScope scope,
         IServiceInvocationAuthorization authorization)
     {
         var bindings = Commands.Select(command => (ServiceBinding)command.PrepareAtomic(storage, scope, authorization))
-            .Concat(Reads.Select(read => new SubjectReadBinding(read, storage.Repository(read.Observation), scope)));
+            .Concat(Reads.Select(read => new SubjectReadBinding(read, storage.Repository(read.Observation), scope)))
+            .Concat(Collections.Select(read => read.Bind(storage, scope, authorization)));
         return new(Declaration, bindings, authorization);
     }
 }
@@ -175,8 +206,8 @@ public sealed partial class ServiceRuntime
         context.ThrowIfCancellationRequested();
         if (!operations.TryGetValue(operationId, out var linked) || linked.Binding is not SubjectReadBinding binding)
             throw new ArgumentException("Expected a subject read operation.", nameof(operationId));
-        var scope = await authorization.AdmitAsync(context, linked.Operation).ConfigureAwait(false);
-        if (scope is null || scope.Id != binding.Tenant || scope.ResolvePartitionKey() != binding.Tenant)
+        var scope = await AdmitReadAsync(context, linked.Operation, binding.Tenant).ConfigureAwait(false);
+        if (scope is null)
             return (ApiResultKind.Forbidden, null);
         var options = EntityReadOptions.Full.WithPartitionKey(scope.ResolvePartitionKey());
         var snapshot = await binding.Repository.TryGet(context, subject, options).ConfigureAwait(false);

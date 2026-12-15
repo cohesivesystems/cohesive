@@ -590,6 +590,54 @@ the resource before calling the projection. Under the fixed-identity host, a den
 403 before the lookup. A missing row and an inaccessible row both return an empty 404. The host retains
 control of authentication challenges.
 
+### A protected collection
+
+In a `QueryModel`, declare a direct array of projected rows. The owner comparison must be a mandatory
+predicate on the single source. It can be combined with further filters using `&&`.
+
+```csharp
+Reserved = Queries.WithInput<string>("owner").Array("shop/reserved", (q, owner) =>
+    q.Source(domain.Orders)
+        .Where(o => o.Tenant == owner.Value && o.Reserved)
+        .Select(o => new OrderRow(o.Id)));
+```
+
+Before `.Build()`, add a route to the same subject group.
+
+```csharp
+.GetMany("reserved", "/reserved", queries.Reserved, new("orders.read"))
+```
+
+Queries inherit the service revision. Each collection defaults to 10,000 rows and 16 MiB of
+decoded scalar values, including presence fields. HTTP serialization and CLR object overhead
+are outside this budget. Exceeding either budget returns `ApiResultKind.DomainError` with
+an `ApiProblem` carrying code `services.query.resultLimitExceeded` (HTTP 422). No partial rows
+or provider details are returned. Authorization failure remains a bodyless 403.
+
+To change the defaults, call `.WithQueryDefaults(revision: new("v2"), limits: new(500, 1_048_576))`
+on the service before `.Subjects(...)`. Override only what differs on each operation.
+
+```csharp
+.GetMany("reserved", "/reserved", queries.Reserved, new("orders.read"), maximumRows: 100)
+.GetMany("available", "/available", queries.Available, new("orders.read"),
+    revision: new("v3"), maximumBytes: 65_536)
+```
+
+Here `reserved` retains v2 and the 1 MiB budget. `available` retains the 500-row limit.
+The revision contributes to query identity. Limits belong to the prepared reader. Reuses of the
+same query definition must agree on revision and limits in a plan. Use explicit positive budgets
+appropriate to the workload. Readers can impose additional restrictions at preparation time.
+These routes materialize the complete array in memory.
+
+The service records the query revision and fingerprint. The host supplies authorization when registering
+the endpoint or binding the runtime. This is when the scope-wide `IdentityServiceInvocationAuthorization`
+policy and exact configured ownership field are checked. Binding also requires a single-snapshot reader.
+The owner comparison must use the configured field
+(including JSON aliases). Joins, ownership under OR alone, route parameters and custom per-resource
+policies fail registration. The admitted logical scope supplies the only argument. Both it and the
+physical partition must match the bound tenant. HTTP parameters cannot change either. The row and
+byte limits apply to the complete result. A successful empty result returns `[]`.
+
 For a single PostgreSQL placement, register the mappings in a `StorageModel` constructor.
 
 ```csharp

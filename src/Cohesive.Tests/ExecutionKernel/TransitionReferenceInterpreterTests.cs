@@ -351,8 +351,7 @@ public sealed class TransitionReferenceInterpreterTests
         AssertNoCommitArtifacts(failed);
     }
 
-    [Fact]
-    public void Decide_DomainRejectedDiscardsCandidatePatchButRetainsEmissionIntent()
+    internal static TransitionDecision RejectionWithEmission()
     {
         var observation = ObjectContract(new ObjectFieldTypeDef("status", StringContract.Type!));
         var definition = Definition(
@@ -364,12 +363,17 @@ public sealed class TransitionReferenceInterpreterTests
             observation: observation);
         var plan = Compile(definition);
 
-        var decision = TransitionReferenceInterpreter.DecideSparse(
+        return TransitionReferenceInterpreter.DecideSparse(
             plan,
             new("domain-rejected"),
             EmptyInput(definition.Input),
             [Entry(plan, "status", ObservationValue.FromString("pending"))]);
+    }
 
+    [Fact]
+    public void Decide_DomainRejectedDiscardsCandidatePatchButRetainsEmissionIntent()
+    {
+        var decision = RejectionWithEmission();
         Assert.Equal(TransitionDecisionKind.DomainRejected, decision.Kind);
         Assert.Empty(decision.Patch);
         Assert.Single(decision.Emissions);

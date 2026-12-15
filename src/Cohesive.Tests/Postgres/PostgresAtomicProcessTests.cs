@@ -104,13 +104,108 @@ internal sealed partial class OpenOrder : ProcessModel<Stock, bool>
 {
     protected override async ProcessTask<bool> Execute(ProcessContext process, Stock input)
     {
-        var created = await process.Transition(CreateOrder.Create, "direct", input);
+        var created = await process.TryTransition(CreateOrder.Create, "direct", input);
         return created;
+    }
+}
+
+[Process("shop/try-confirm", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class TryConfirm : ProcessModel<string, bool>
+{
+    protected override async ProcessTask<bool> Execute(ProcessContext process, string input)
+    {
+        var reserved = await process.Transition(Reserve, "sku");
+        var confirmed = await process.TryTransition(Confirm, input);
+        return confirmed;
     }
 }
 
 public sealed class PostgresAtomicProcessTests
 {
+    internal static CompiledProcessPlan RejectionPlan()
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var model = new TryConfirm();
+        return Storage(db, "stock", "orders").BindAtomic(model.Definition, Scope, model.Dependencies, Allow).Plan;
+    }
+
+    [Fact]
+    public void TryTransitionCannotReturnARejectionThatRequiresCommit()
+    {
+        // Local PostgreSQL setup already rejects emitting plans. Exercise the defensive projection
+        // with the interpreter's actual decision for a rejected transition retaining an emission.
+        var decision = ExecutionKernel.TransitionReferenceInterpreterTests.RejectionWithEmission();
+        Assert.True(decision.GuaranteeDemands.CommitRequired);
+        var attempted = PostgresPersistenceRegistration.ProjectAtomicTransition(decision, false, true, "attempt");
+        Assert.Equal("processes.atomic.rejectionRequiresCommit", attempted.Failure?.Code);
+        Assert.Contains("requires a commit", attempted.Failure!.Message);
+        var strict = PostgresPersistenceRegistration.ProjectAtomicTransition(decision, false, false, "strict");
+        Assert.Equal("processes.atomic.transitionRejected", strict.Failure?.Code);
+    }
+
+    [Fact]
+    public void RejectionPolicyIsPerInvocationAndRequiresAtomicity()
+    {
+        var plan = RejectionPlan();
+        var json = ExecutionDefinitionJsonSerializer.Serialize(plan.Document);
+        Assert.True(ProcessDefinitionDocuments.TryDeserialize(json, out _, out var restored).IsValid);
+        Assert.Equal(plan.Definition, restored);
+        var nodes = restored!.Nodes.OfType<InvokeTransitionProcessNode>().ToArray();
+        Assert.False(nodes.Single(n => n.Transition == Reserve.Reference).ReturnRejection);
+        Assert.True(nodes.Single(n => n.Transition == Confirm.Reference).ReturnRejection);
+        var ordinary = new Cohesive.Processes.IR.ProcessDefinition(restored.Input, restored.Result, restored.Entry,
+            restored.Nodes, restored.RecoveryPolicy);
+        var invalid = ProcessDefinitionValidator.Validate(ordinary);
+        Assert.Contains(invalid.Diagnostics, d => d.Code == ProcessDefinitionDiagnosticCodes.InvalidRejectionPolicy);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task TryTransitionReturnsDeclaredOutcomeButMissingOrDeniedSubjectsRollback()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var stock = "stock_" + Guid.NewGuid().ToString("N");
+        var orders = "orders_" + Guid.NewGuid().ToString("N");
+        var storage = Storage(db, stock, orders);
+        var model = new TryConfirm();
+        var process = model.Definition;
+        var binding = storage.BindAtomic(process, Scope, model.Dependencies, Allow);
+        async Task<EphemeralProcessResult> Run(string order, IAtomicProcessBinding target) =>
+            await EphemeralProcessExecutor.BindAtomic(target).ExecuteAtomicAsync(OperationContext.Create(),
+                Attempt, PortableValue.Concrete(process.Definition.Input, ObservationValue.FromString(order)),
+                new(Scope, new("correlation"),
+                    new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal), model.Provenance),
+                TimeSpan.FromSeconds(5));
+        try
+        {
+            await using var setup = db.CreateCommand($"""
+                CREATE TABLE {stock}(id text, tenant text, units integer, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {stock} VALUES ('sku','local',5,0);
+                INSERT INTO {orders} VALUES ('one','local',false,0);
+                """);
+            await setup.ExecuteNonQueryAsync();
+            foreach (var expected in new[] { true, false })
+            {
+                var result = await Run("one", binding);
+                Assert.True(result.Decision.Disposition == ProcessActivationDisposition.Completed,
+                    $"expected {expected}, got {result.Decision.Disposition} " + string.Join(" | ", result.Decision.Diagnostics.Select(d => d.Code + " " + d.Message)));
+                Assert.Equal(expected, result.Decision.State.Terminal!.Detail!.Value!.Value!.Value.GetBoolean());
+            }
+            Assert.Equal(ProcessActivationDisposition.Failed, (await Run("missing", binding)).Decision.Disposition);
+            var count = 0;
+            var denied = storage.BindAtomic(process, Scope, model.Dependencies, (_, _) => ValueTask.FromResult(++count == 1));
+            var failure = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run("one", denied));
+            Assert.IsType<UnauthorizedAccessException>(failure.InnerException);
+            await using var state = db.CreateCommand($"SELECT units || '/' || o.observation_version FROM {stock} s CROSS JOIN {orders} o");
+            Assert.Equal("3/1", await state.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {orders}, {stock}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
     static readonly ProcessAuthoringMetadata Metadata = new(new("shop/process"), new("1"),
         ProcessRecoveryPolicy.ContinueAttempt, Source);
     static readonly InteractionAuthorityScope Scope = new("shop", "local");
@@ -205,6 +300,11 @@ public sealed class PostgresAtomicProcessTests
                 """);
             await setup.ExecuteNonQueryAsync();
             var valid = new Stock("direct", "local", 1);
+            var refused = await Run(valid with { Units = -1 });
+            Assert.Equal(ProcessActivationDisposition.Completed, refused.Decision.Disposition);
+            Assert.False(refused.Decision.State.Terminal!.Detail!.Value!.Value!.Value.GetBoolean());
+            await using var empty = db.CreateCommand($"SELECT count(*) FROM {orders}");
+            Assert.Equal(0L, await empty.ExecuteScalarAsync());
             foreach (var invalid in new[] { valid with { Id = "other" }, valid with { Tenant = "other" } })
             {
                 var error = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run(invalid));

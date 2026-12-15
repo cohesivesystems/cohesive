@@ -1763,7 +1763,7 @@ public static partial class ProcessReferenceInterpreter
                 node.Id,
                 token.Step,
                 activation.ObservedAtUtc,
-                activation.Context));
+                activation.Context) { ReturnRejection = node.ReturnRejection });
             CompleteOperation(token, node.Id, node.Continuation, link.Result, result, node.Receipt);
         }
 
