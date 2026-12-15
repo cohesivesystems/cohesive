@@ -41,6 +41,10 @@ public sealed class DiscoveryCommandTests
 
     [Theory]
     [InlineData("durable external HTTP requests", "entity-delivery")]
+    [InlineData("transactional entity creation", "atomic-service")]
+    [InlineData("atomic commands", "atomic-service")]
+    [InlineData("protected entity reads", "atomic-service")]
+    [InlineData("bind a repository to a service", "atomic-service")]
     [InlineData("atomic database transaction", "postgres-transactions")]
     [InlineData("grouping missing rows", "external-postgres")]
     [InlineData("state machine retry", "machine-replay")]

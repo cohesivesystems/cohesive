@@ -637,6 +637,14 @@ public sealed class SemanticWorkspaceTests : IDisposable
             { ["query"] = "durable external HTTP requests" }, cancellationToken: timeout.Token);
         Assert.False(search.IsError ?? false);
         Assert.StartsWith("entity-delivery ", search.StructuredContent!.Value.GetProperty("content").GetString());
+        var service = await client.CallToolAsync("learn", new Dictionary<string, object?>
+            { ["topic"] = "atomic-service" }, cancellationToken: timeout.Token);
+        Assert.False(service.IsError ?? false);
+        var atomicGuide = service.StructuredContent!.Value.GetProperty("content").GetString()!;
+        Assert.Contains(".CreatesFrom(", atomicGuide);
+        Assert.Contains("Storage.Postgres(", atomicGuide);
+        Assert.Contains(".Subjects<Admission>", atomicGuide);
+        Assert.Contains("Library checks passed.", atomicGuide);
         var targeted = await client.CallToolAsync("check", new Dictionary<string, object?>
             { ["expectedSnapshot"] = snapshot, ["id"] = "orders/cancel" }, cancellationToken: timeout.Token);
         Assert.False(targeted.IsError ?? false);

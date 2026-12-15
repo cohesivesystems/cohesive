@@ -164,6 +164,7 @@ jobs:
           grep -E 'Passed .*ReplacementReconcilesLostReplyAndUsesExactReceiptForNextRequest' "$RUNNER_TEMP/postgres-tests.log"
           grep -E 'Passed .*LostRefusalIsRecoveredByLookupAndRetainedAcrossRestart' "$RUNNER_TEMP/postgres-tests.log"
           if grep -E 'Skipped .*Postgres(EntityDelivery|Request)Tests' "$RUNNER_TEMP/postgres-tests.log"; then exit 1; fi
+          LIBRARY_DB="$COHESIVE_POSTGRES_TEST_CONNECTION_STRING" dotnet run --project eng/examples/atomic-service -c Release
           STUDIO_DB="$COHESIVE_POSTGRES_TEST_CONNECTION_STRING" dotnet run --project eng/examples/entity-delivery -c Release
         env:
           COHESIVE_POSTGRES_TEST_OWNER: 'true'

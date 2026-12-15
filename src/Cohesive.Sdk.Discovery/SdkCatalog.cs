@@ -25,6 +25,7 @@ internal static class SdkCatalog
     internal const string RootedView = "rooted-view";
     internal const string DurableExecution = "durable-execution";
     internal const string TransitionAdmission = "transition-admission";
+    internal const string AtomicService = "atomic-service";
     internal const string Delivery = "entity-delivery";
 
     internal static readonly string Version = typeof(SdkCatalog).Assembly
@@ -36,7 +37,7 @@ internal static class SdkCatalog
             "Deliver durable HTTP requests from persisted entity state with RequestEffect and DeliverFrom.",
             "recover recovery lost replies reply retry retries worker external provider idempotent background scheduling",
             "Keep each returned RequestEffect handle. Its receipt guards determine eligibility. Bind each handle to a transport inside DeliverFrom and register the returned worker with services.AddHostedService. Calling RequestEffect alone schedules nothing. " +
-            "The host admits immutable input and stable keys. The provider must deduplicate requests and retain results. For a separate immutable intent use PersistInPostgres.\n\n" +
+            "For transactional admission and protected status reads see atomic-service. The host admits immutable input and stable keys. The provider must deduplicate requests and retain results. For a separate immutable intent use PersistInPostgres.\n\n" +
             "Use a .NET 10 console project with a Microsoft.AspNetCore.App framework reference and the listed package. Set STUDIO_DB to a disposable PostgreSQL database. This studio demo drives the worker manually and simulates a lost reply before a dependent request.",
             "EntityDelivery.cs"),
         new(ProviderRequests, "Cohesive.Integrations",
@@ -60,6 +61,15 @@ internal static class SdkCatalog
         new("caller-authorization", "Cohesive.Adapters.AspNet",
             "Authorize a caller at the HTTP boundary and enforce service grants.",
             "permission actor scope policy ASP.NET forbidden", Read("caller-authorization.md")),
+        new(AtomicService, "Cohesive.Adapters.Postgres.Services",
+            "Bind atomic commands and protected entity reads to one service with CreatesFrom, Storage.Postgres and Subjects.",
+            "transactional creation create insert admission repository repositories mapping persistence process BindAtomic endpoint endpoints status GET POST authorization grants",
+            "Issue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. Suspend is a second command. The GET has a separate read grant. " +
+            "For external work after commit see entity-delivery. For individual existing-row updates see postgres-transactions.\n\n" +
+            "Use a .NET 10 Web project with Cohesive.Adapters.Postgres.Services, Cohesive.Adapters.AspNet and Cohesive.Analyzers (process generator) at matching versions. " +
+            "Replace Program.cs with this source. Set LIBRARY_DB to a disposable database with schema creation rights and run dotnet run. " +
+            "Two loopback hosts use fixed demo identities. Expect Library checks passed.",
+            "AtomicService.cs"),
         new("postgres-transactions", "Cohesive.Adapters.Postgres",
             "Apply transitions atomically with InTransactionAsync and PrepareTransition.",
             "database PostgreSQL transaction rollback commit multiple rows locks", Read("postgres-transactions.md")),
@@ -86,7 +96,7 @@ internal static class SdkCatalog
         new("http-api", "Cohesive.Adapters.AspNet",
             "Bind an HTTP endpoint to an entity transition with FromBody.",
             "API route JSON DTO validation rejection ASP.NET",
-            "Use FromBody() when the DTO already matches the transition input. Use FromBody<TBody>((ctx, body) => input) when the route supplies additional data. Classify invalid input separately from a domain conflict."),
+            "Use FromBody() when the DTO already matches the transition input. Use FromBody<TBody>((ctx, body) => input) when the route supplies additional data. Classify invalid input separately from a domain conflict. For commands and reads on the same service see atomic-service."),
         new("materialization", "Cohesive.Adapters.Postgres",
             "Maintain a persisted view asynchronously with MaterializeAsyncRows.",
             "materialized projection async incremental worker checkpoint backfill PostgreSQL",

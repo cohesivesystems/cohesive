@@ -1,6 +1,7 @@
 # Atomic changes across mapped PostgreSQL rows
 
 Use one PostgresPersistenceRegistration for existing, state-only entities. Prepare once at startup.
+For transactional creation, repository binding and protected reads, use the `atomic-service` example.
 This example moves units between distinct accounts using an adjustment transition with a signed Delta input.
 
 ```csharp

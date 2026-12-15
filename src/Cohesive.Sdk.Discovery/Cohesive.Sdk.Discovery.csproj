@@ -23,5 +23,6 @@
     <EmbeddedResource Include="../../eng/examples/external-postgres/writer.sql" LogicalName="writer.sql" />
     <EmbeddedResource Include="../../eng/examples/provider-requests/Program.cs" LogicalName="ProviderRequests.cs" />
     <EmbeddedResource Include="../../eng/examples/entity-delivery/Program.cs" LogicalName="EntityDelivery.cs" />
+    <EmbeddedResource Include="../../eng/examples/atomic-service/Program.cs" LogicalName="AtomicService.cs" />
   </ItemGroup>
 </Project>
