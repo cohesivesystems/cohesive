@@ -1120,9 +1120,9 @@ internal static class PostgresRelationQueryScalarCatalog
             {
                 // The exact UTF-8 wire size is also the retained text charge.
                 // Reject before copying or renting storage, including on reuse.
-                budget.Consume(length);
                 if (length > bytes.Length)
-                    return ReadLongTextAsync(stream, length, token);
+                    return ReadLongTextAsync(stream, length, budget, token);
+                budget.Consume(length);
                 bytes = bytes[..length];
             }
             else if (length != bytes.Length)
@@ -1143,20 +1143,25 @@ internal static class PostgresRelationQueryScalarCatalog
         stream.Dispose();
         return new(Decode(bytes.Span, mode, previous));
 
-        static async ValueTask<PostgresArrayCell> ReadLongTextAsync(Stream stream, int length, CancellationToken token)
+        static async ValueTask<PostgresArrayCell> ReadLongTextAsync(Stream stream, int length,
+            PostgresNpgsqlResultBudget budget, CancellationToken token)
         {
             await using (stream.ConfigureAwait(false))
             {
-                // Never rent a field-sized byte array for a large permitted value.
                 if (length > PostgresNpgsqlBoundedResult.ByteSegmentLength)
                 {
+                    // Reject before any I/O. The bounded decoder charges the actual
+                    // UTF-8 bytes as it fills pooled character segments.
+                    budget.EnsureAvailable(length);
+                    var before = budget.ConsumedBytes;
                     using var text = new StreamReader(stream, StrictUtf8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
-                    var value = await text.ReadToEndAsync(token).ConfigureAwait(false);
-                    if (SqlUtf8.GetTextByteCount(value, nameof(value)) != length)
+                    var value = await PostgresNpgsqlBoundedResult.ReadTextAsync(text, budget, token).ConfigureAwait(false);
+                    if (budget.ConsumedBytes - before != length)
                         throw new EndOfStreamException("Incomplete PostgreSQL text field.");
                     return PostgresArrayCell.FromText(value);
                 }
 
+                budget.Consume(length);
                 var rented = ArrayPool<byte>.Shared.Rent(length);
                 try
                 {

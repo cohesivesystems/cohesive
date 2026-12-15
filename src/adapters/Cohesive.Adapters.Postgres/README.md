@@ -207,7 +207,7 @@ their workspace after use.
 For finite budgets, native direct arrays use a 128-byte scratch buffer shared
 by successive scalar reads in one exclusive workspace. For a positioned,
 non-null text, varchar or bpchar column mapped to string on a UTF-8 data
-source, the reader charges the column stream's byte length before copying
+source, the reader checks the column stream's byte length before copying
 any payload. When fewer bytes remain than the scratch capacity, a resumable
 length check first rejects an oversized value without opening the stream.
 
@@ -215,8 +215,11 @@ A short field can reuse the previous row's string at the same ordinal only
 when the bytes match that string exactly as ASCII. Every occurrence counts
 against the limit. Reuse ends at the page boundary. The reader clears the
 scratch buffer on workspace return. Text above 128 bytes through 8 KiB uses
-a temporary pooled buffer cleared on return. Larger text is decoded as a
-stream, preserving leading U+FEFF. All three paths validate strict UTF-8.
+a temporary pooled buffer cleared on return. For larger fields, the reader
+checks the entire wire length against the remaining limit before reading.
+It then charges once as the bounded decoder fills pooled character segments
+and verifies that the total matches the wire length. This preserves leading
+U+FEFF. All three paths validate strict UTF-8.
 
 Other encodings and borrowed transactions keep the positioned Npgsql text
 reader and its cumulative decoded UTF-8 limit. Values spanning provider
