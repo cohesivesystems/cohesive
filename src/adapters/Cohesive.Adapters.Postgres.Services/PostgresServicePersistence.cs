@@ -63,7 +63,8 @@ public static class PostgresServicePersistenceExtensions
             if (receipts is not null || stateHistory is not null || outbox is not null)
                 throw new NotSupportedException("Atomic PostgreSQL processes cannot bypass configured receipts, history or outbox storage.");
             return persistence.BindAtomic(model.Definition, scope, model.Dependencies,
-                (context, snapshot) => authorization.AuthorizeResourceAsync(context, operation, snapshot));
+                (context, snapshot) => authorization.AuthorizeResourceAsync(context, operation, snapshot),
+                validateResource: entity => authorization.ValidateResource(operation, entity));
         }
 
         readonly Dictionary<ValueContract, IEntityRepository> repositories = [];

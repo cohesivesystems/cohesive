@@ -42,6 +42,8 @@ public sealed class DiscoveryCommandTests
     [Theory]
     [InlineData("durable external HTTP requests", "entity-delivery")]
     [InlineData("transactional entity creation", "atomic-service")]
+    [InlineData("existing ASP.NET host", "atomic-service")]
+    [InlineData("ForServices", "atomic-service")]
     [InlineData("atomic commands", "atomic-service")]
     [InlineData("protected entity reads", "atomic-service")]
     [InlineData("bind a repository to a service", "atomic-service")]

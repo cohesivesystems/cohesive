@@ -10,6 +10,7 @@ using Cohesive.Storage;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Transitions.IR;
 using Cohesive.Transitions.Execution;
+using Cohesive.Transitions.Model;
 using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
@@ -22,7 +23,8 @@ public sealed partial class PostgresPersistenceRegistration
     /// creation candidate before insert (with a default concurrency token). Creation requires absence.</remarks>
     public IAtomicProcessBinding BindAtomic<TInput, TResult>(Process<TInput, TResult> process,
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
-        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph = null)
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph = null,
+        Action<EntityDefinition>? validateResource = null)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(scope);
@@ -31,7 +33,7 @@ public sealed partial class PostgresPersistenceRegistration
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Tenant);
         if (process.Definition.AtomicIsolation is null)
             throw new ArgumentException("Require atomicity on the Process before binding.", nameof(process));
-        var operations = new Participants(this, scope.Tenant, authorizeResource);
+        var operations = new Participants(this, scope.Tenant, authorizeResource, validateResource);
         var participants = new HashSet<ExecutionDefinitionReference>();
         foreach (var dependency in dependencies)
         {
@@ -51,7 +53,7 @@ public sealed partial class PostgresPersistenceRegistration
     }
 
     sealed class Participants(PostgresPersistenceRegistration storage, string partition,
-        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize) : IProcessDependencyReceiver
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource) : IProcessDependencyReceiver
     {
         internal readonly List<ProcessDefinitionLink> Links = [];
         internal readonly Dictionary<ExecutionDefinitionReference,
@@ -63,6 +65,7 @@ public sealed partial class PostgresPersistenceRegistration
         {
             var repository = storage.ResolveRepository(transition.Definition.Observation);
             var plan = storage.PrepareLocalPlan(repository.EntityDefinition, transition);
+            validateResource?.Invoke(repository.EntityDefinition);
             var creates = plan.Definition.SubjectCreation is not null;
             if (creates)
                 repository.CreationCapabilities.Require(EntityCreationPolicy.IfAbsent);
@@ -111,6 +114,7 @@ public sealed partial class PostgresPersistenceRegistration
             if (!storage.tables.TryGetValue(read.Entity.Definition.StateShape.QualifiedId, out var mapping)
                 || !ReferenceEquals(mapping.Entity, read.Entity.Definition))
                 throw new ArgumentException("An atomic point read requires its exact registered entity.", nameof(read));
+            validateResource?.Invoke(mapping.Entity);
             var repository = new PostgresEntityRepository(mapping.Entity, storage.runtime, mapping.Mapping);
             Links.Add(read.Query.CreateProcessDefinitionLink());
             Reads.Add(read.Reference, async (tx, context, evaluation) =>

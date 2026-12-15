@@ -113,7 +113,7 @@ sealed class LibraryApp : ApplicationModel
 static class Program
 {
     // Give each loopback host one fixed test identity. Use authenticated callers in production.
-    static async Task<WebApplication> Start(NpgsqlDataSource db, LibraryStorage storage, string grant)
+    static async Task<WebApplication> Start(NpgsqlDataSource db, LibraryStorage storage, string grant, bool existingHost)
     {
         var actor = new PrincipalRef("librarian", PrincipalKind.User);
         var campus = new ScopeRef("north", "campus", PartitionKey: "north");
@@ -122,12 +122,27 @@ static class Program
         builder.Services.AddFixedRequestIdentity(new IdentityContext(actor,
             EffectiveScope: new([campus], ScopeSelectionMode.Single, ScopeSelectionSource.Ambient),
             Grants: [new(actor, campus, [grant], "demo")]));
-        builder.Services.AddKeyedSingleton(storage.Mappings.Database.Value, db);
-        builder.Services.AddCohesiveServices(ModelActivator.Create<LibraryApp>(s => s.AddSingleton(storage)));
+        if (existingHost)
+        {
+            // Incremental adoption. Reuse the host's data source and one registration for both entities.
+            builder.Services.AddSingleton(db);
+            builder.Services.AddSingleton(sp =>
+                storage.Mappings.Bind(sp.GetRequiredService<NpgsqlDataSource>(), "library"));
+            builder.Services.AddCohesiveServices(new CardApi(), (sp, _) =>
+                new(sp.GetRequiredService<PostgresPersistenceRegistration>().ForServices()));
+        }
+        else
+        {
+            builder.Services.AddKeyedSingleton(storage.Mappings.Database.Value, db);
+            builder.Services.AddCohesiveServices(ModelActivator.Create<LibraryApp>(s => s.AddSingleton(storage)));
+        }
         var app = builder.Build();
         app.UseRequestOperationContext();
         app.UseAuthorization();
-        await app.MapServicesAsync();
+        if (existingHost)
+            await app.MapServicesAsync<CardApi>();
+        else
+            await app.MapServicesAsync();
         app.Urls.Add("http://127.0.0.1:0");
         await app.StartAsync();
         return app;
@@ -140,8 +155,9 @@ static class Program
             throw new InvalidOperationException($"{response.RequestMessage?.RequestUri} expected {expected}, got {response.StatusCode}");
     }
 
-    static async Task Main()
+    static async Task Main(string[] args)
     {
+        var existingHost = args.Contains("--existing-host");
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("LIBRARY_DB")
             ?? throw new InvalidOperationException("Set LIBRARY_DB to a disposable PostgreSQL database."));
         var schema = "library_" + Guid.NewGuid().ToString("N");
@@ -158,8 +174,8 @@ static class Program
         try
         {
             var storage = new LibraryStorage(schema);
-            await using var writer = await Start(db, storage, "cards.write");
-            await using var reader = await Start(db, storage, "cards.read");
+            await using var writer = await Start(db, storage, "cards.write", existingHost);
+            await using var reader = await Start(db, storage, "cards.read", existingHost);
             using var write = new HttpClient { BaseAddress = new(writer.Urls.Single()) };
             using var read = new HttpClient { BaseAddress = new(reader.Urls.Single()) };
             await Expect(read.PostAsync("/cards/ada/issue", null), HttpStatusCode.Forbidden);

@@ -643,6 +643,9 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var atomicGuide = service.StructuredContent!.Value.GetProperty("content").GetString()!;
         Assert.Contains(".CreatesFrom(", atomicGuide);
         Assert.Contains("Storage.Postgres(", atomicGuide);
+        Assert.Contains("--existing-host", atomicGuide);
+        Assert.Contains(".ForServices()", atomicGuide);
+        Assert.Contains("MapServicesAsync<CardApi>()", atomicGuide);
         Assert.Contains(".Subjects<Admission>", atomicGuide);
         Assert.Contains("Library checks passed.", atomicGuide);
         var targeted = await client.CallToolAsync("check", new Dictionary<string, object?>

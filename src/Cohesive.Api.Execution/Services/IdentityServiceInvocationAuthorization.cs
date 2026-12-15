@@ -2,6 +2,7 @@ using Cohesive.Api.Services;
 using Cohesive.Identity;
 using Cohesive.Model;
 using Cohesive.Storage;
+using Cohesive.Transitions.Model;
 
 namespace Cohesive.Api.Execution.Services;
 
@@ -28,6 +29,22 @@ public sealed class IdentityServiceInvocationAuthorization : IServiceInvocationA
     public string ScopeKind { get; }
     /// <summary>Logical ownership field; independent of repository partition layout.</summary>
     public FieldName OwnershipField { get; }
+
+    /// <inheritdoc />
+    /// <exception cref="ServiceBindingValidationException">The logical owner is absent or cannot hold a string.</exception>
+    public void ValidateResource(ServiceOperation operation, EntityDefinition entity)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        ArgumentNullException.ThrowIfNull(entity);
+        var field = entity.Shape.Fields.FirstOrDefault(f => f.Name.Value == OwnershipField.Value);
+        if (field is { Cardinality: FieldCardinality.Single, Type: ScalarTypeRef { Kind: ScalarTypeKind.String } })
+            return;
+
+        throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.OwnershipFieldInvalid,
+            $"Operation '{operation.Id}' requires entity '{entity.Name}' to declare a single string ownership field " +
+            $"'{OwnershipField.Value}' with exact logical spelling. Check the entity field name, including JSON aliases.",
+            "/bindings/authorization/ownershipField");
+    }
 
     /// <inheritdoc />
     public ValueTask<ScopeRef?> AdmitAsync(OperationContext context, ServiceOperation operation)

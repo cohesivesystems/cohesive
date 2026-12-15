@@ -63,11 +63,15 @@ internal static class SdkCatalog
             "permission actor scope policy ASP.NET forbidden", Read("caller-authorization.md")),
         new(AtomicService, "Cohesive.Adapters.Postgres.Services",
             "Bind atomic commands and protected entity reads to one service with CreatesFrom, Storage.Postgres and Subjects.",
-            "transactional creation create insert admission repository repositories mapping persistence process BindAtomic endpoint endpoints status GET POST authorization grants",
+            "transactional creation create insert admission repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants",
+            "Existing ASP.NET host? Reuse the data source and group participating mappings under one transaction owner. " +
+            "Pass the API binding and persistence.ForServices() to AddCohesiveServices, then call MapServicesAsync<CardApi>(). No root ApplicationModel is required. " +
+            "Every resource needs the exact logical string field named by the identity policy, including JSON aliases. The database column can differ.\n\n" +
             "Issue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. Suspend is a second command. The GET has a separate read grant. " +
             "For external work after commit see entity-delivery. For individual existing-row updates see postgres-transactions.\n\n" +
             "Use a .NET 10 Web project with Cohesive.Adapters.Postgres.Services, Cohesive.Adapters.AspNet and Cohesive.Analyzers (process generator) at matching versions. " +
             "Replace Program.cs with this source. Set LIBRARY_DB to a disposable database with schema creation rights and run dotnet run. " +
+            "Run dotnet run -- --existing-host to exercise incremental registration with the same checks. " +
             "Two loopback hosts use fixed demo identities. Expect Library checks passed.",
             "AtomicService.cs"),
         new("postgres-transactions", "Cohesive.Adapters.Postgres",
