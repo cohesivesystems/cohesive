@@ -30,7 +30,12 @@ public sealed class DiscoveryCommandTests
             var guide = await Run("learn", topic.Topic);
             Assert.Equal(0, guide.Exit);
             Assert.Contains(topic.Package, guide.Output);
-            Assert.Equal(tools.Learn(topic.Topic).Content, guide.Output);
+            var preview = tools.Learn(topic.Topic).Content;
+            Assert.StartsWith(topic.Card, preview);
+            Assert.Contains("full: true", preview);
+            Assert.DoesNotContain("```", preview);
+            Assert.InRange(preview.Length, 1, 1000);
+            Assert.Equal(tools.Learn(topic.Topic, full: true).Content, guide.Output);
             if (topic.Source is null) continue;
             var sample = await Run("example", topic.Topic);
             Assert.Equal(0, sample.Exit);

@@ -8,6 +8,7 @@ using Cohesive.Model.Serialization;
 using Cohesive.Processes.IR;
 using Cohesive.Relations.Serialization;
 using Cohesive.Semantics;
+using Cohesive.Sdk.Discovery;
 using Cohesive.Transitions.IR;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
@@ -27,8 +28,21 @@ public static class DevelopmentMcpServer
     static readonly string Version = typeof(DevelopmentMcpServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
     static readonly DevelopmentGuide DefaultGuide = new(Version, ReadResource("AuthoringGuide.md"));
 
-    internal static DevelopmentGuide Learn(string topic, string? query) =>
-        new(Version, Sdk.Discovery.SdkCatalog.Learn(topic, query));
+    internal static DevelopmentGuide Learn(string topic, string? query, bool full)
+    {
+        // Keep index/search validation and full examples identical to the CLI.
+        if (full || topic == "capabilities" || query is not null)
+            return new(Version, SdkCatalog.Learn(topic, query));
+
+        var entry = SdkCatalog.Get(topic);
+        var preview = entry.Card;
+        // Runnable examples start with an authoring note before their setup instructions.
+        if (entry.Source is not null)
+            preview += "\n" + entry.Details.Split("\n\n", 2)[0];
+        if (SdkCatalog.ServiceContext(topic) is { } context)
+            preview += $"\n{context} {SdkCatalog.ServiceHint}";
+        return new(Version, $"{preview}\nFor the complete guide use learn(topic: \"{topic}\", full: true).");
+    }
 
     /// <summary>Creates the standalone server's conventional validator configuration.</summary>
     /// <param name="root">Repository root.</param>
@@ -85,7 +99,7 @@ public static class DevelopmentMcpServer
         return new()
         {
             ServerInfo = new() { Name = "cohesive-development", Version = Version },
-            ServerInstructions = "Use learn for host guidance and runnable authoring examples without a snapshot. Call workspace for exported semantics and retain snapshotId. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
+            ServerInstructions = "Use learn for guidance without a snapshot. Request full=true for a chosen example. Call workspace for exported semantics and retain snapshotId. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
             ToolCollection =
             [
                 Tool(tools.Workspace), Tool(tools.Lookup), Tool(tools.Resolve),

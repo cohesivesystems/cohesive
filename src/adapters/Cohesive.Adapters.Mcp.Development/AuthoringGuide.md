@@ -7,9 +7,9 @@ Use `learn(topic: "capabilities")` for the SDK index or `learn(query: "atomic da
 The standalone `cohesive find` and `cohesive learn` commands use the same catalog.
 Pass an exact definition `id` to `check` with the expected snapshot to validate just that subject.
 
-For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
+For an external JSON provider, `learn(topic: "provider-requests", full: true)` shows how to declare an integration,
 bind keyed lookup and submit, and recover a typed business rejection. For persistent work in a mapped PostgreSQL
-entity, `learn(topic: "entity-delivery")` shows how to bind receipt transitions and recover a lost reply.
+entity, `learn(topic: "entity-delivery", full: true)` shows how to bind receipt transitions and recover a lost reply.
 An `optional: true` lookup hit requires adding the indicated package at the listed version and restoring.
 
 Use `workspace` to discover exported scope and retain its snapshotId. Use `resolve` to find identities and
