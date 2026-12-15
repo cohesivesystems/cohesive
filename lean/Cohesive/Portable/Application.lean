@@ -75,12 +75,40 @@ private def keyChar (c : Char) : Bool :=
 def Get.validPartition (partition : String) : Bool :=
   !partition.isEmpty && partition.toList.all keyChar
 
-/-- Match the native route grammar. Exactly one complete segment supplies the ID. -/
+/-- A path variable occupies an entire segment. Literal text containing
+braces never becomes part of the key or partition by substitution. -/
+inductive IR.Application.Segment where
+  /-- Literal route text, including the empty prefix before a leading slash. -/
+  | literal (value : String)
+  /-- A row ID within its partition. -/
+  | id
+  /-- A partition supplied by an explicit full-decision route. -/
+  | partition
+  deriving BEq, Repr
+
+namespace IR.Application.Segment
+
+/-- Preserve all segment boundaries, including trailing slashes. -/
+def parse (path : String) : List Segment :=
+  (path.toList.splitOnP (· == '/')).map fun part =>
+    if part == "{id}".toList then .id
+    else if part == "{partition}".toList then .partition
+    else .literal (String.ofList part)
+
+/-- Check a keyed path against the native route grammar. -/
+def validKey (parts : List Segment) (partitioned : Bool) : Bool :=
+  parts.head? == some (.literal "") && parts.count .id == 1 &&
+    (if partitioned then parts.count .partition == 1 && parts.idxOf .partition < parts.idxOf .id
+      else !parts.contains .partition) &&
+    parts.all fun
+      | .literal value => value != "." && value != ".." && value.toList.all fun c => keyChar c || c == '.'
+      | _ => true
+
+end IR.Application.Segment
+
+/-- Match the native local route grammar with exactly one ID segment. -/
 def Get.validPath (path : String) : Bool :=
-  let parts := path.toList.splitOnP (· == '/')
-  path.toList.head? == some '/' && parts.count "{id}".toList == 1 && parts.all fun part =>
-    part == "{id}".toList || (part != ['.'] && part != ['.', '.'] &&
-      part.all fun c => keyChar c || c == '.')
+  IR.Application.Segment.validKey (IR.Application.Segment.parse path) false
 
 /-- A local HTTP binding supplies the partition. Only the ID comes from the URL. -/
 structure Get (root : Entity s) where
@@ -244,6 +272,14 @@ structure CatalogQuery (db : Catalog) (params result : Shape) where
   source : String
   /-- The logical plan also used by the Lean reference interpreter. -/
   plan : Catalog.Plan db params result
+
+/-- The local workflow profile accepts flat, non-enum scalar inputs.
+Check the contract before linking, independently of document encoding. -/
+def checkWorkflowInput : Shape → Except String Unit
+  | .nil => pure ()
+  | .field _ (.scalar (.enumeration _)) _ => throw "workflow enum input requires catalog support"
+  | .field _ (.scalar _) tail => checkWorkflowInput tail
+  | .field name _ _ => throw s!"{name}: workflow inputs require direct scalar fields"
 
 /-- Register differently shaped queries without erasing their plans. -/
 inductive CatalogQuery.Packed where

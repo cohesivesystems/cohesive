@@ -99,16 +99,19 @@ private def creation (partition : String) (inv : Expr s.shape .nil flag) :
 
 end IR
 
+/-- Resolve entity-owned declarations and collect dependencies for every
+command on this root, including enums used only in the invariant. -/
+def EntityModule.lowerState (group : EntityModule) (partition : String) : IR.Lower IR.EntityDefinition := do
+  unless Get.validPartition partition do throw s!"invalid application partition '{partition}'"
+  let d ← IR.entityState group.root group.invariant group.seeds
+  let queries ← group.queries.mapM (IR.read group.root)
+  let creates ← group.creates.mapM (IR.creation partition group.invariant group.root)
+  return { d with queries, creates }
+
 /-- Inspect a module's typed state, direct reference contracts, point reads
 and creation templates. The application supplies its trusted local partition.
 Transition verification remains a separate publication step. -/
 def EntityModule.lower (group : EntityModule) (partition : String) : Except String IR.EntityDefinition := do
-  unless Get.validPartition partition do throw s!"invalid application partition '{partition}'"
-  let build : IR.Lower IR.EntityDefinition := do
-    let d ← IR.entityState group.root group.invariant group.seeds
-    let queries ← group.queries.mapM (IR.read group.root)
-    let creates ← group.creates.mapM (IR.creation partition group.invariant group.root)
-    return { d with queries, creates }
-  return (← build.run {}).1
+  return (← (group.lowerState partition).run {}).1
 
 end Cohesive.Portable

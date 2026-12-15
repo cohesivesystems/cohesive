@@ -37,8 +37,25 @@ Lean's current profile is an ordered tree with explicit child arguments. It has
 no shared node IDs or general DAG, temporal joins, paging or Datalog transport.
 Preserve snapshot order, argument order, projection order and duplicates across
 codecs. [Query JSON](../Cohesive/Portable/Query.lean) alone selects transport
-tags and positional operands. Endpoint bindings and application framing
-still depend on JSON.
+tags and positional operands.
+
+[Application IR](../Cohesive/Portable/ApplicationIR.lean) completes the
+typed model for the current executable profile. Like C# [offline composition](../../src/Cohesive.Application/ApplicationModelBuilder.cs)
+and [API contracts](../../src/Cohesive.Api/ApiDefinition.cs), the model
+separates named operations from their public exposure and host lifecycle.
+HTTP and JSON Lines can target the same revision. Preserve the operation
+kind, path segments, command response mapping, projected read reference
+and endpoint order. The current profile does not include gRPC, GraphQL,
+pagination or authorization policy.
+
+[Linking](../Cohesive/Portable/Link.lean) returns data without a proof
+marker. [Publication](../Cohesive/Portable/ApplicationJson.lean) uses the
+original typed transitions for solver checks and the linked model for the
+artifact. A future encoder must reuse this gate. The current JSON projection
+puts repository requirements on each entity and repeats shared enum
+dependencies in each command. These are wire layout choices. The application
+owns the repository requirement and every command retains its own enum
+closure for independent admission.
 
 ## Identity and framing
 

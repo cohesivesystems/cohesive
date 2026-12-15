@@ -1,0 +1,145 @@
+import Cohesive.Portable.Application
+import Cohesive.Portable.QueryIR
+import Cohesive.Portable.TransitionIR
+
+/-!
+# Offline application composition
+
+An application owns typed declarations and explicit public bindings. Several
+protocols may expose the same operation. The only dispatch identity is the
+exact operation reference. A route or method never becomes a workflow target.
+-/
+namespace Cohesive.Portable.IR.Application
+
+/-- Every mapped response in the current adapter profile carries a body. -/
+def Status.supported (code : Nat) : Bool :=
+  200 ≤ code && code < 600 && ![204, 205, 304].contains code
+
+/-- An exhaustive command mapping uses semantic outcome IDs in declaration
+order. Every admitted response carries a body under the current profile. -/
+structure Status where
+  /-- Case ID or distinct legacy text outcome. -/
+  outcome : String
+  /-- HTTP response status. -/
+  code : Nat
+  /-- Informational and bodyless responses cannot carry the result. -/
+  valid : Status.supported code = true := by decide
+  deriving DecidableEq
+
+/-- Which command result the HTTP adapter discloses. -/
+inductive Reply where
+  /-- Return the ordinary command response in application scope. -/
+  | standard
+  /-- Expose the full decision. A declared entity takes its partition from the path. -/
+  | decision
+  /-- Return a point projection of the same root on success. -/
+  | projected (query : Ref)
+  deriving BEq
+
+/-- Only commands have a case mapping and a configurable result projection. -/
+structure HttpCommand where
+  /-- Response projection independent of the operation body. -/
+  reply : Reply
+  /-- Exactly one entry per outcome, including unreachable enum cases. -/
+  statuses : List Status
+  deriving BEq
+
+/-- A resolved operation tagged by its catalog kind. The protocol supplies
+only its command-specific options. JSON Lines needs no HTTP response table. -/
+inductive Operation (options : Type) where
+  /-- Read one row by local identity. -/
+  | read (target : Ref)
+  /-- Execute a parameterized relational query. -/
+  | catalog (target : Ref)
+  /-- Create an absent subject. -/
+  | create (target : Ref)
+  /-- Execute one transition. -/
+  | command (target : Ref) (response : options)
+  /-- Invoke a named process. -/
+  | workflow (target : Ref)
+  deriving BEq
+
+/-- Address of the declaration, independent of the protocol name. -/
+def Operation.target : Operation options → Ref
+  | .read t | .catalog t | .create t | .command t _ | .workflow t => t
+
+/-- HTTP methods supported by the current portable profile. -/
+inductive Method where
+  /-- Fetch a point projection. -/
+  | get
+  /-- Supply a request for a query, creation, command or workflow. -/
+  | post
+  deriving BEq, Repr
+
+/-- An HTTP binding after target resolution and route checks. -/
+structure Http where
+  /-- Unique within the HTTP surface, independent of JSON Lines names. -/
+  name : String
+  /-- Validated path template including any key selectors. -/
+  segments : List Segment
+  /-- Exact target and response policy. -/
+  operation : Operation HttpCommand
+  deriving BEq
+
+/-- Render the original template from its validated segments. -/
+def Http.path (route : Http) : String :=
+  String.intercalate "/" (route.segments.map fun
+    | .id => "{id}"
+    | .partition => "{partition}"
+    | .literal text => text)
+
+/-- Derive the verb from the operation once for validation and inspection. -/
+def Http.method (route : Http) : Method :=
+  match route.operation with
+  | .read _ => .get
+  | _ => .post
+
+/-- The protocol boundary. Private operations have no entry here. -/
+inductive Endpoint where
+  /-- Named route, including command response policy when applicable. -/
+  | http (route : Http)
+  /-- Named request on the line-oriented transport. -/
+  | jsonLines (method : String) (operation : Operation Unit)
+  deriving BEq
+
+/-- Exact operation exposed by this endpoint. -/
+def Endpoint.target : Endpoint → Ref
+  | .http route => route.operation.target
+  | .jsonLines _ op => op.target
+
+/-- A command plus the dependencies and obligations of its owning module.
+These facts determine admission, without asserting that a proof was run. -/
+structure LinkedCommand where
+  /-- Exact command identity, definition and diagnostic location. -/
+  document : Transition.Document
+  /-- Enum closure of the root, references, invariant and this command. -/
+  enums : Std.TreeMap String EnumSchema
+  /-- Whether evaluation needs checked signed arithmetic and overflow evidence. -/
+  requiresArithmetic : Bool
+
+/-- Commands share the root, seed rows, references, reads and initializers. -/
+structure Module where
+  /-- Checked observation contracts and entity-owned operations. -/
+  state : EntityDefinition
+  /-- Every declared command, including internal workflow steps. -/
+  transitions : Array LinkedCommand
+
+/-- Complete offline application in declaration order. No authoring
+closures, live adapters, solver assertions or encoded documents are retained. -/
+structure Definition where
+  /-- Stable application identity and exact revision. -/
+  target : Ref
+  /-- Trusted scope for ordinary operations. -/
+  partition : String
+  /-- Minimum per-commit repository requirement. -/
+  repository : Repository
+  /-- State owners and command declarations. -/
+  entities : Array Module
+  /-- Relational queries with their own source catalogs. -/
+  queries : Array Query.Document
+  /-- Process definitions and exact operation dependencies. -/
+  workflows : Array Process.Document
+  /-- Public protocol bindings in authoring order. -/
+  endpoints : Array Endpoint
+
+end Cohesive.Portable.IR.Application

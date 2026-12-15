@@ -125,11 +125,16 @@ def lower {s c : Schema} (binding : Binding s) (input : InputContract c)
 
 end IR.Transition
 
+/-- Resolve a command in the enum catalog of its enclosing module. -/
+def Command.lowerIn {s : Schema} {root : Binding s} (op : Command root cmd event result) :
+    IR.Lower IR.Transition.Document := do
+  let definition ← IR.Transition.lower root op.input op.action
+  return ⟨⟨op.id, op.revision⟩, op.source, definition⟩
+
 /-- Inspect a command's portable IR without a route, entity seeds or SMT.
 Application export additionally verifies the owning module's invariant. -/
 def Command.lower {s : Schema} {root : Binding s} (op : Command root cmd event result) :
     Except String IR.Transition.Document := do
-  let (definition, _) ← (IR.Transition.lower root op.input op.action).run {}
-  return ⟨⟨op.id, op.revision⟩, op.source, definition⟩
+  return (← op.lowerIn.run {}).1
 
 end Cohesive.Portable

@@ -162,7 +162,8 @@ instance : BEq Definition where
       a.guards == (h ▸ b.guards) && a.body == (h ▸ b.body)
     else false
 
-private def exits : Body outputs → List String
+/-- Applied outcomes on all return paths, including both sides of a branch. -/
+def Body.exits : Body outputs → List String
   | .set _ rest | .emit _ rest => exits rest
   | .branch _ yes no => exits yes ++ exits no
   | .ret value => [value.id]
@@ -172,7 +173,7 @@ Text commands retain the first occurrence across guards and body exits. -/
 def Definition.outcomeIds (d : Definition) : List String :=
   match d.outputs with
   | .closed _ e => e.cases.map Prod.fst
-  | .text => (d.guards.map (·.2.id) ++ exits d.body).eraseDups
+  | .text => (d.guards.map (·.2.id) ++ d.body.exits).eraseDups
 
 /-- Identity and diagnostic provenance surrounding a command definition. -/
 abbrev Document := IR.Document Definition

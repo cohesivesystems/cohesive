@@ -14,14 +14,6 @@ open Lean (Json toJson)
 
 open Wire
 private abbrev Catalog := Std.TreeMap String EnumSchema
-/-- The local workflow profile accepts flat, non-enum scalar inputs.
-Check the contract before linking, independently of document encoding. -/
-def checkWorkflowInput : Shape → Except String Unit
-  | .nil => pure ()
-  | .field _ (.scalar (.enumeration _)) _ => throw "workflow enum input requires catalog support"
-  | .field _ (.scalar _) tail => checkWorkflowInput tail
-  | .field name _ _ => throw s!"{name}: workflow inputs require direct scalar fields"
-
 /-- Ordered layout for both process documents and standalone schedules. -/
 def lowerWorkflowInput (input : Shape) : Except String Json := do
   checkWorkflowInput input
@@ -47,9 +39,8 @@ private def hasLists : Shape → Bool
 
 -- The wire version describes the current Rust reader's cumulative feature
 -- sets. Only the overflow obligation comes from verification of the source.
-private def wireVersion (d : IR.Transition.Definition) (action : Cohesive.Transition s c e o) :
-    Lower Nat := do
-  if (Arithmetic.safety action).isSome then return 7
+private def wireVersion (d : IR.Transition.Definition) (requiresArithmetic : Bool) : Lower Nat := do
+  if requiresArithmetic then return 7
   if d.outputs matches .closed .. then return 6
   if d.subject matches .declared .. then return 5
   if !d.observation.fields.isEmpty || !d.input.fields.isEmpty then return 4
@@ -68,32 +59,40 @@ def IR.PointRead.lower {root : Entity s} (q : IR.PointRead root) : Except String
   let (d, _) ← q.definition.run {}
   Wire.readDefinition d
 
--- Keep entity-owned and operation-owned members separate throughout export.
--- Only the standalone compatibility view combines them into one object.
-private def application (app : TransitionModel s c e o) :
-    Lower (List (String × Json) × List (String × Json)) := do
-  let entity ← IR.entityState app.entity app.invariant app.seeds
-  let definition ← IR.Transition.lower app.entity app.input app.action
-  let shared ← Wire.entityState entity app.repository
-  let version ← wireVersion definition app.action
-  let operation := [("source", Json.str app.source), ("operation", .str app.operation)] ++
+-- Shared by standalone and application projections. The catalog initially
+-- includes dependencies of the state, invariant and command literals.
+private def commandFields (source operation : String) (definition : IR.Transition.Definition)
+    (requiresArithmetic : Bool) : Lower (List (String × Json)) := do
+  let version ← wireVersion definition requiresArithmetic
+  let fields := [("source", Json.str source), ("operation", .str operation)] ++
     (← Wire.transition definition version)
-  if definition.observation.fields.isEmpty && definition.input.fields.isEmpty then return (shared, operation)
+  if definition.observation.fields.isEmpty && definition.input.fields.isEmpty then return fields
   let constraints ← ofExcept (Wire.refinements definition.observation definition.input)
-  return (shared, ("refinements", constraints) :: operation)
+  return ("refinements", constraints) :: fields
 
 /-- Emit registered enums in stable ID order. -/
 def Wire.enumCatalog (catalog : Catalog) : Json :=
   toJson (catalog.toList.map fun (_, e) =>
     Json.mkObj [("id", .str e.id), ("revision", toJson e.revision), ("cases", toJson e.cases)])
 
+/-- Project an operation in its exact enum closure. Proof evidence belongs
+to publication and is never implied by encoding a definition. -/
+def Wire.operation (source id : String) (definition : IR.Transition.Definition)
+    (requiresArithmetic : Bool) (catalog : Std.TreeMap String EnumSchema) :
+    Except String (List (String × Json)) := do
+  let (fields, enums) ← (commandFields source id definition requiresArithmetic).run catalog
+  if enums.isEmpty then return fields
+  return ("enums", enumCatalog enums) :: fields
+
 /-- Project shared entity members and one operation for the existing
 application format. Only this boundary selects the legacy wire version. -/
 def TransitionModel.lowerParts (app : TransitionModel s c e o) :
     Except String (List (String × Json) × List (String × Json)) := do
-  let ((shared, operation), catalog) ← (application app).run {}
-  if catalog.isEmpty then return (shared, operation)
-  return (shared, ("enums", enumCatalog catalog) :: operation)
+  let (entity, enums) ← (IR.entityState app.entity app.invariant app.seeds).run {}
+  let (definition, catalog) ← (IR.Transition.lower app.entity app.input app.action).run enums
+  let (shared, _) ← (Wire.entityState entity app.repository).run catalog
+  let operation ← Wire.operation app.source app.operation definition (Arithmetic.safety app.action).isSome catalog
+  return (shared, operation)
 
 /-- Inspect a complete standalone JSON transition without running the solver.
 Use `Command.lower` for a typed command independent of deployment. -/

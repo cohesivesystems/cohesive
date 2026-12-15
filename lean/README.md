@@ -174,6 +174,47 @@ edge. The [Store fixture](Examples/Store.lean) executes the actual Lean
 decisions, including release after a rejected submit. The query and command
 declarations supply their own keys, argument types and revisions.
 
+### Inspect the linked application
+
+`Application.lower` resolves the full [application IR](Cohesive/Portable/ApplicationIR.lean)
+without invoking a solver, starting a host or encoding JSON. For example,
+both public bindings of the store's fulfillment workflow resolve to revision 2.
+
+```lean
+import Examples.Store
+
+#eval store.lower.map fun app =>
+  app.endpoints.toList.filterMap fun endpoint =>
+    if endpoint.target.id != fulfill.id then none
+    else match endpoint with
+      | .http route => some (route.path, endpoint.target.revision)
+      | .jsonLines method _ => some (method, endpoint.target.revision)
+-- Except.ok [("/fulfill", 2), ("fulfill", 2)]
+```
+
+The [linker](Cohesive/Portable/Link.lean) keeps all commands on their
+owning module. A private command such as `release` appears in
+`app.entities` and has no entry in `app.endpoints`. Each command retains
+its declaration, its enum dependencies (including the shared state) and
+whether it requires arithmetic checks. Shared enum IDs must agree across
+commands and catalog queries. A catalog-only application may omit entity
+modules. Each hosted module currently requires at least one transition.
+
+HTTP routes keep literal, ID and partition segments distinct. Only a full
+decision on a declared entity takes the partition from the URL. The route
+method follows the operation kind. A point read uses GET and all other HTTP
+operations use POST. The same path may serve both methods under distinct
+names. Ambiguous routes within a method fail during linking. JSON Lines
+methods have their own namespace and carry no HTTP response settings.
+
+The [publication step](Cohesive/Portable/ApplicationJson.lean) verifies every
+source transition, including private steps, before encoding the linked IR.
+`Application.verifiedModel` returns the JSON value and `exportVerified`
+prints its compact representation. The evidence covers individual
+transitions. The Rust host checks the artifact and adapter capabilities
+before execution. See the [application checks](Examples/Proofs/PortableApplication.lean)
+for examples of inspecting and testing the linked contract.
+
 ### Author a workflow
 
 Open `Cohesive.WorkflowSyntax` alongside `Cohesive.ExpressionSyntax`. The
@@ -536,8 +577,9 @@ import Examples.OrderService
 
 The first create yields the key in the local partition. Reusing the key returns
 no candidate. The `.projected` endpoint requires a point read over that same
-root and partition. The command uses its projection on success and the declared
-outcome token on rejection. The [host](../rust/README.md#collection-bindings)
+root and partition. Lean checks that every return maps to a 2xx response
+and every guard rejection maps to a 4xx response. The command uses its
+projection on success and the declared outcome token on rejection. The [host](../rust/README.md#collection-bindings)
 checks both the template and each generated row. The example also proves row
 safety for every supplied ID. The SMT check covers transition preservation.
 See the [HTTP walkthrough](Examples/README.md#create-and-submit-an-order).

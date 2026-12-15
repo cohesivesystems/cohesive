@@ -23,11 +23,11 @@ is the first compact codec to evaluate.
 | Queries | [Relations](Cohesive/Relations) defines reference behavior. [Query IR](Cohesive/Portable/QueryIR.lean) retains scoped arguments, ordered projections, joins, groups and child observations | Typed root point reads and [standalone catalog queries](../rust/README.md#run-a-catalog-query) over supplied in-memory snapshots. [Physical planning](../rust/PLACEMENT.md) covers scoped PostgreSQL and SQLite lookups, [joined and correlated aggregate pushdown](../rust/AGGREGATES.md) and bounded mixed joins. [Native SQLx drivers](../rust/DATABASES.md) execute single-statement reads. Live mixed joins and Datalog execution remain open |
 | Workflows | [Workflow.run](Cohesive/Portable/Application.lean) interprets finite linked workflows. [Effect.resumeWait](Cohesive/Portable/Process.lean) selects an edge for an explicit observation | Hosts can [bind and traverse catalog results](../rust/DATABASES.md#use-query-rows-in-a-workflow) and invoke commands across roots. The [Unix journal](../rust/DURABLE.md) resumes keyed batches and acyclic child workflows |
 | Assurance | [Verification](Cohesive/Verification) contains solver translation and compatibility analysis | Rust checks the declared evidence marker, model digest, typed plan and runtime invariants. It trusts the build producer |
-| Transport and adapters | [Application](Cohesive/Portable/Application.lean) links entities, operations, workflows and protocol bindings | [Host](../rust/src/host) dispatches HTTP and JSON Lines with in-memory atomic single-key updates |
+| Transport and adapters | [Application IR](Cohesive/Portable/ApplicationIR.lean) links entities, operations, workflows and protocol bindings before [publication](Cohesive/Portable/ApplicationJson.lean) | [Host](../rust/src/host) dispatches HTTP and JSON Lines with in-memory atomic single-key updates |
 
 Keep the Lean definition executable as a reference. Add syntax only after
 the semantic operation is clear. Lower into typed portable definitions with explicit unsupported cases.
-Project them at the [encoding boundary](Cohesive/Portable/Lower.lean). Keep publication
+Project them at the [application encoding boundary](Cohesive/Portable/ApplicationJson.lean). Keep publication
 checks in [export](Cohesive/Portable/Export.lean). Resolve IDs and capabilities
 once during [plan preparation](../rust/src/plan/mod.rs). Model-specific Rust,
 TypeScript or HTTP handlers would create an additional source of behavior.

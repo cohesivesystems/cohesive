@@ -3,7 +3,7 @@ import Cohesive.Syntax.Shape
 import Cohesive.Syntax.Query
 import Cohesive.Syntax.Transition
 import Cohesive.Syntax.Workflow
-import Cohesive.Portable.Link
+import Cohesive.Portable.ApplicationJson
 
 /-!
 # Authoring an application for the portable runtime

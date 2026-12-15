@@ -1,6 +1,5 @@
-import Cohesive.Portable.Export
-import Cohesive.Portable.Query
-import Cohesive.Portable.WorkflowJson
+import Cohesive.Portable.ApplicationIR
+import Cohesive.Portable.QueryLower
 
 /-!
 # Link a portable application
@@ -10,7 +9,6 @@ verification path, including internal workflow steps. Store state declarations
 once per root and keep protocol paths out of the transition definitions.
 -/
 namespace Cohesive.Portable
-open Lean (Json toJson)
 
 -- Derive a versioned dependency from each linked definition.
 private abbrev Target := IR.Ref
@@ -308,7 +306,8 @@ def Workflow.lowerStandalone (w : Workflow input result) : Except String IR.Proc
 def Workflow.checkStandalone (w : Workflow input result) : Except String Unit :=
   discard w.lowerStandalone
 
-private def handlerTarget (table : Symbols) (handler : Handler) : Except String Target := do
+private def handlerOperation (table : Symbols) (handler : Handler) (options : α) :
+    Except String (IR.Application.Operation α) := do
   let sym ← match handler with
     | .catalog q => catalogSymbol q
     | .query q => querySymbol q
@@ -318,41 +317,37 @@ private def handlerTarget (table : Symbols) (handler : Handler) : Except String 
       let (doc, children) ← lowerWorkflow table w
       checkChildren table children
       pure (workflowSymbol doc)
-  resolve table sym
+  let target ← resolve table sym
+  return match sym.definition with
+    | .query _ => .read target
+    | .catalog _ => .catalog target
+    | .command _ => .command target options
+    | .create _ => .create target
+    | .workflow _ => .workflow target
 
 -- Reject ambiguous bindings before paying for solver calls. An ID segment
 -- can overlap a literal only if that literal is a valid entity key.
-private def overlaps (p q : String) : Bool :=
-  let a := p.splitOn "/"
-  let b := q.splitOn "/"
-  let key := fun x => x == "{id}" || x == "{partition}"
-  a.length == b.length && (a.zip b).all fun (x, y) =>
-    x == y || (key x && (key y || Get.validPartition y)) || (key y && Get.validPartition x)
+private def overlaps : List IR.Application.Segment → List IR.Application.Segment → Bool
+  | [], [] => true
+  | x :: xs, y :: ys =>
+    let compatible := match x, y with
+      | .literal a, .literal b => a == b
+      | .literal value, _ | _, .literal value => Get.validPartition value
+      | _, _ => true
+    compatible && overlaps xs ys
+  | _, _ => false
 
-private def decisionPath (root : Binding s) (path : String) : Bool :=
-  match root with
-  | .external _ => Get.validPath path
-  | .declared .. =>
-    let parts := path.splitOn "/"
-    parts.count "{partition}" == 1 && parts.idxOf "{partition}" < parts.idxOf "{id}" &&
-      Get.validPath (path.replace "{partition}" "partition")
+private def checkStatuses (id : String) (pairs : List (String × Nat)) :
+    Except String (List IR.Application.Status) :=
+  pairs.mapM fun (name, code) => do
+    if h : IR.Application.Status.supported code then return ⟨name, code, h⟩
+    else throw s!"{id}: invalid HTTP status {code} for '{name}'"
 
-private def checkRoute (routes : List (String × String × Bool)) (name path : String)
-    (read valid : Bool) : Except String Unit := do
-  if name.isEmpty || !valid then throw s!"invalid HTTP binding '{name}' at '{path}'"
-  if routes.any (fun (n, p, r) => n == name || (r == read && overlaps p path)) then
-    throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
-
-private def checkStatuses (id : String) (pairs : List (String × Nat)) : Except String Json := do
-  for (name, status) in pairs do
-    if status < 200 || status >= 600 || [204, 205, 304].contains status then
-      throw s!"{id}: invalid HTTP status {status} for '{name}'"
-  return toJson pairs
-
-private def closedStatuses (id : String) (table : ClosedResponses schema) : Except String Json :=
+private def closedStatuses (id : String) (table : ClosedResponses schema) :
+    Except String (List IR.Application.Status) :=
   checkStatuses id (table.entries.map fun (c, n) => (c.id, n))
 
-private def decisionStatuses (sym : Symbol) : (o : Contract) → Responses o → Except String Json
+private def decisionStatuses (sym : Symbol) : (o : Contract) → Responses o → Except String (List IR.Application.Status)
   | .scalar .text, table => do
     let .command model := sym.definition | throw "expected command"
     unless model.outcomeIds == table.map Prod.fst do
@@ -362,57 +357,81 @@ private def decisionStatuses (sym : Symbol) : (o : Contract) → Responses o →
   | .scalar .integer, impossible | .scalar .flag, impossible
   | .object _, impossible | .optional _, impossible | .collection _, impossible => nomatch impossible
 
-private def statuses : (h : Handler) → h.Responses → Except String Json
+private def statuses : (h : Handler) → h.Responses → Except String (List IR.Application.Status)
   | .mutation (.command op), table => closedStatuses op.id table
-  | .catalog _, _ | .query _, _ | .mutation (.create _), _ | .mutation (.workflow _), _ => pure (.arr #[])
+  | .catalog _, _ | .query _, _ | .mutation (.create _), _ | .mutation (.workflow _), _ => pure []
 
-private def bindings (table : Symbols) (entries : List Endpoint) : Except String (Array Json) := do
-  let mut routes : List (String × String × Bool) := []
-  let mut methods : List String := []
+-- Projected commands expose a row only on success. Check all exits, even
+-- the branches that cannot be reached from the example seeds.
+private def checkProjection (sym : Symbol) (codes : List IR.Application.Status) : Except String Unit := do
+  let .command model := sym.definition | throw "expected command"
+  let hasClass := fun id category => codes.any fun s => s.outcome == id && s.code / 100 == category
+  unless model.guards.all (fun (_, outcome) => hasClass outcome.id 4) &&
+      model.body.exits.all (fun id => hasClass id 2) do
+    throw s!"{sym.target.id}: projected commands require 2xx success and 4xx rejection"
+
+private def http (name path : String) (op : IR.Application.Operation IR.Application.HttpCommand)
+    (partitioned : Bool := false) : Except String IR.Application.Endpoint := do
+  let segments := IR.Application.Segment.parse path
+  let valid := match op with
+    | .read _ | .command .. => IR.Application.Segment.validKey segments partitioned
+    | .catalog _ | .create _ | .workflow _ =>
+      segments.head? == some (.literal "") && (segments.drop 1).all fun
+        | .literal value => Get.validPartition value
+        | _ => false
+  if name.isEmpty || !valid then throw s!"invalid HTTP binding '{name}' at '{path}'"
+  return .http ⟨name, segments, op⟩
+
+private def binding (table : Symbols) : Endpoint → Except String IR.Application.Endpoint
+  | .decision (root := root) (outcome := outcome) name path op responses => do
+    let sym ← commandSymbol op
+    let target ← resolve table sym
+    let codes ← decisionStatuses sym outcome responses
+    http name path (.command target ⟨.decision, codes⟩) (partitioned := root matches .declared ..)
+  | .projected name path op responses query => do
+    let sym ← commandSymbol op
+    let target ← resolve table sym
+    let projection ← resolve table (← querySymbol query)
+    let codes ← closedStatuses op.id responses
+    checkProjection sym codes
+    http name path (.command target ⟨.projected projection, codes⟩)
+  | .jsonLines method handler => do
+    if method.isEmpty then throw "empty JSON Lines method"
+    return .jsonLines method (← handlerOperation table handler ())
+  | .http name path handler responses => do
+    let options : IR.Application.HttpCommand := ⟨.standard, ← statuses handler responses⟩
+    let op ← handlerOperation table handler options
+    http name path op
+
+private def bindings (table : Symbols) (entries : List Endpoint) :
+    Except String (Array IR.Application.Endpoint) := do
+  let mut routes : List IR.Application.Http := []
+  let mut methods : Std.TreeSet String := {}
   let mut result := #[]
   for entry in entries do
-    match entry with
-    | .decision (root := root) (outcome := outcome) name path op responses =>
-      checkRoute routes name path false (decisionPath root path)
-      routes := (name, path, false) :: routes
-      let sym ← commandSymbol op
-      let target ← resolve table sym
-      result := result.push (Json.mkObj [("decision", .arr #[.str name, .str path,
-        toJson target, ← decisionStatuses sym outcome responses, .null])])
-    | .projected name path op responses query =>
-      checkRoute routes name path false (Get.validPath path)
-      routes := (name, path, false) :: routes
-      let target ← resolve table (← commandSymbol op)
-      let projection ← resolve table (← querySymbol query)
-      result := result.push (Json.mkObj [("decision", .arr #[.str name, .str path,
-        toJson target, ← closedStatuses op.id responses, toJson projection])])
-    | .jsonLines method handler =>
-      if method.isEmpty then throw "empty JSON Lines method"
+    let endpoint ← binding table entry
+    match endpoint with
+    | .http route =>
+      if routes.any (fun r => r.name == route.name ||
+          (r.method == route.method && overlaps r.segments route.segments)) then
+        throw s!"duplicate name or ambiguous route '{route.name}' at '{route.path}'"
+      routes := route :: routes
+    | .jsonLines method _ =>
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
-      methods := method :: methods
-      let target ← handlerTarget table handler
-      result := result.push (Json.mkObj [("jsonLines", toJson (method, target))])
-    | .http name path handler responses =>
-      let (read, keyed) := match handler with
-        | .query _ => (true, true)
-        | .mutation (.command _) => (false, true)
-        | .catalog _ | .mutation _ => (false, false)
-      checkRoute routes name path read (if keyed then Get.validPath path else
-        path.startsWith "/" && ((path.splitOn "/").drop 1).all Get.validPartition)
-      routes := (name, path, read) :: routes
-      let target ← handlerTarget table handler
-      let codes ← statuses handler responses
-      result := result.push (Json.mkObj [("http", Json.arr #[.str name, .str path, toJson target, codes])])
+      methods := methods.insert method
+    result := result.push endpoint
   return result
 
--- Pair each lowered module with the source needed for transition verification.
-private structure Linked where
-  entities : Array (EntityModule × IR.EntityDefinition)
-  queries : Array IR.Query.Document
-  workflows : Array IR.Process.Document
-  endpoints : Array Json
+-- Check shared enum contracts across independently lowered commands and
+-- catalog queries. Keep each command's own closure for standalone admission.
+private def mergeEnums (catalog localEnums : Std.TreeMap String EnumSchema) :
+    Except String (Std.TreeMap String EnumSchema) := do
+  let (_, merged) ← (localEnums.toList.forM fun (_, e) => IR.useEnum e).run catalog
+  return merged
 
-private def link (app : Application) : Except String Linked := do
+/-- Resolve and validate the complete application without invoking a solver,
+encoding the result or starting a host. Only explicitly bound targets are public. -/
+def Application.lower (app : Application) : Except String IR.Application.Definition := do
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
       (app.entities.isEmpty && app.queries.isEmpty) || app.endpoints.isEmpty then
     throw "expected a named, versioned application with entities or queries and endpoints"
@@ -420,23 +439,31 @@ private def link (app : Application) : Except String Linked := do
   let mut roots : Std.TreeSet String := {}
   let mut contracts : Std.TreeMap String IR.EntityContract := {}
   let mut entities := #[]
+  let mut enums := ({} : Std.TreeMap String EnumSchema)
   let mut refinements := ({} : Std.TreeMap String Refinement)
   for group in app.entities do
     if roots.contains group.root.id then throw s!"duplicate entity '{group.root.id}'"
     roots := roots.insert group.root.id
-    let d ← group.lower app.partition
+    if group.transitions.isEmpty then throw s!"{group.root.id}: expected at least one transition"
+    let (d, stateEnums) ← (group.lowerState app.partition).run {}
+    let mut transitions := #[]
     contracts ← d.register contracts
     refinements ← d.root.schema.register refinements
     for .pack op in group.transitions do
-      let doc ← op.lower
+      if op.source.isEmpty then throw s!"{op.id}: missing transition source"
+      let (doc, localEnums) ← (op.lowerIn.run stateEnums).mapError fun err => s!"{op.source}: {err}"
+      enums ← mergeEnums enums localEnums
+      transitions := transitions.push (⟨doc, localEnums, (Arithmetic.safety op.action).isSome⟩ :
+        IR.Application.LinkedCommand)
       refinements ← doc.definition.input.register refinements
       result ← register result ⟨doc.target, .command doc.definition⟩
     for q in d.queries do result ← register result ⟨q.target, .query q⟩
     for c in d.creates do result ← register result ⟨c.target, .create c⟩
-    entities := entities.push (group, d)
+    entities := entities.push (⟨d, transitions⟩ : IR.Application.Module)
   let mut queries := #[]
   for .pack q in app.queries do
     let doc ← q.lower
+    enums ← mergeEnums enums doc.definition.enums
     for source in doc.definition.sources do
       contracts ← source.register contracts
     result ← register result (queryDocumentSymbol doc)
@@ -450,61 +477,29 @@ private def link (app : Application) : Except String Linked := do
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
-  return ⟨entities, queries, workflows, ← bindings result app.endpoints⟩
-
-private def moduleJson (app : Application) (group : EntityModule) (d : IR.EntityDefinition) : IO Json := do
-  let mut transitions := #[]
-  let mut state := Json.null
-  for .pack op in group.transitions do
-    -- Verify every command, including those with no public binding.
-    let (shared, operation) ← (group.model op app.repository).verifiedParts
-    if transitions.isEmpty then state := Json.mkObj shared
-    transitions := transitions.push (Json.mkObj (("revision", toJson op.revision) :: operation))
-  if transitions.isEmpty then throw (IO.userError s!"{group.root.id}: expected at least one transition")
-  let queries ← IO.ofExcept (d.queries.mapM Wire.readDefinition)
-  let creates := d.creates.map Wire.initializerJson
-  return Json.mkObj [("state", state), ("transitions", .arr transitions),
-    ("queries", toJson queries), ("creates", toJson creates)]
+  return ⟨⟨app.id, app.revision⟩, app.partition, app.repository, entities, queries, workflows,
+    ← bindings result app.endpoints⟩
 
 /-- Check exact declarations, seeds, initializers, workflow contracts and
 route conflicts without a solver. Export additionally verifies transitions.
 The host still admits the resulting artifact. -/
 def Application.checkLinks (app : Application) : Except String Unit := do
-  let _ ← link app
+  let _ ← app.lower
   return ()
 
 /-- Inspect linked entity definitions in application order. Every shared
 entity ID resolves to one exact contract across roots, links and query sources. -/
 def Application.entityDefinitions (app : Application) : Except String (Array IR.EntityDefinition) := do
-  return (← link app).entities.map Prod.snd
+  return (← app.lower).entities.map (·.state)
 
 /-- Inspect catalog queries in application order with their declaration
 locations. Endpoint and workflow references compare semantic definitions. -/
 def Application.queryDefinitions (app : Application) : Except String (Array IR.Query.Document) := do
-  return (← link app).queries
+  return (← app.lower).queries
 
 /-- Inspect linked process definitions in application order, before encoding.
 This performs the same local contract, link and route checks as export. -/
 def Application.processDefinitions (app : Application) : Except String (Array IR.Process.Document) := do
-  return (← link app).workflows
-
-/-- Inspect derived process bodies as JSON, including scheduler-only instructions.
-This checks local symbols and control transfers without invoking a solver or host.
-External contracts and the availability of recorded bindings require a scheduler. -/
-def Application.processModels (app : Application) : Except String Json := do
-  let workflows ← app.processDefinitions
-  return .arr (← workflows.mapM IR.Process.Document.toJsonPair)
-
-/-- Verify every transition, including private workflow steps, then emit one
-compact application artifact. Linking and solver failures emit no partial model.
-The verification markers cover individual transitions, not workflow atomicity. -/
-def Application.exportVerified (app : Application) : IO Unit := do
-  let ⟨entities, documents, workflows, endpoints⟩ ← IO.ofExcept (link app)
-  let models ← IO.ofExcept (workflows.mapM IR.Process.Document.toJsonPair)
-  let modules ← entities.mapM fun (group, d) => moduleJson app group d
-  let queries ← IO.ofExcept (documents.mapM IR.Query.Document.toJsonModel)
-  IO.println (Json.mkObj [("queries", .arr queries), ("application", toJson (⟨app.id, app.revision⟩ : Target)),
-    ("partition", .str app.partition), ("entities", toJson modules),
-    ("workflows", .arr models), ("endpoints", toJson endpoints)]).compress
+  return (← app.lower).workflows
 
 end Cohesive.Portable
