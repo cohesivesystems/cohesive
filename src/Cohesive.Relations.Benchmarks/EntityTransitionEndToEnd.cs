@@ -72,8 +72,12 @@ internal sealed class EntityTransitionEndToEnd : IDisposable
     readonly Transition<ShipmentEntity, ShipmentEntity.AssignInput, bool> assign;
     CompiledTransitionPlan? plan;
 
-    internal CompiledTransitionPlan Plan => plan ??= assign.Compile().Plan
+    internal CompiledTransitionPlan Plan => plan ??= CompileAssign(assign);
+
+    internal static CompiledTransitionPlan CompileAssign(Transition<ShipmentEntity, ShipmentEntity.AssignInput, bool> transition) =>
+        transition.Compile().Plan
         ?? throw new InvalidOperationException("The benchmark transition must compile.");
+
     internal OperationContext Context { get; }
     internal static EntityDefinition Entity => ShipmentEntity.Instance.Definition;
 
@@ -173,12 +177,12 @@ internal sealed class EntityTransitionEndToEnd : IDisposable
         }
     }
 
-    static ShipmentState InitialState(DateTimeOffset now) => new(
+    internal static ShipmentState InitialState(DateTimeOffset now) => new(
         Id: ShipmentId, Tenant: Tenant, Status: "Booked", Carrier: "unassigned", Origin: "Chicago, IL",
         Destination: "Dallas, TX", Reference: "PO-2026-000123", WeightKg: 1234.5600m, Pieces: 24, Hazmat: false,
         PickupAtUtc: now.AddDays(1), DeliverByUtc: now.AddDays(3), UpdatedAtUtc: now);
 
-    static Transition<ShipmentEntity, ShipmentEntity.AssignInput, bool> AuthorAssign(ShipmentEntity entity) =>
+    internal static Transition<ShipmentEntity, ShipmentEntity.AssignInput, bool> AuthorAssign(ShipmentEntity entity) =>
         TransitionAuthoring.Create<ShipmentEntity, ShipmentEntity.AssignInput, bool>(
             entity.Definition.Shape,
             new(
