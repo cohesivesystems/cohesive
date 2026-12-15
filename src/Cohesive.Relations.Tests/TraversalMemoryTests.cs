@@ -479,6 +479,30 @@ public sealed class TraversalMemoryTests
     }
 
     [Fact]
+    public async Task CachedDefaultsRetainValidationAndAllowLateExplicitBindings()
+    {
+        var author = RelationQuery.Expression();
+        var routes = Routes(author);
+        Load[] roots = [new("a", "c", null)];
+        Customer[] customers = [new("c", "Ada")];
+        Stop[] stops = [new("1", "a", 1)];
+        var first = await routes.EvaluateInMemoryAsync(roots, s => s.Bind(customers).BindChildren(stops));
+        var again = await routes.EvaluateInMemoryAsync(roots, s => s.BindChildren(stops).Bind(customers));
+        Assert.Same(first.PhysicalPlanning, again.PhysicalPlanning);
+        await Assert.ThrowsAsync<ArgumentException>(() => routes.EvaluateInMemoryAsync(roots,
+            s => s.Bind(customers).BindChildren(stops.Concat(stops))).AsTask());
+
+        var early = await routes.EvaluateInMemoryAsync(roots, s => s
+            .Root(author.Clr.Shape<Load>(), row => row.Id).BindChildren(stops).Bind(customers));
+        var late = await routes.EvaluateInMemoryAsync(roots, s => s
+            .BindChildren(stops).Root(author.Clr.Shape<Load>(), row => row.Id).Bind(customers));
+        Assert.Equal(early.Placement!.Fingerprint, late.Placement!.Fingerprint);
+        Assert.True(early.IsSuccessful);
+        Assert.True(late.IsSuccessful);
+        Assert.Equal(1, Assert.Single(Assert.Single(routes.Materialize(late)).Stops).Sequence);
+    }
+
+    [Fact]
     public async Task RowLimitsAndIdentityConventionsSelectFreshPlans()
     {
         var author = RelationQuery.Expression();

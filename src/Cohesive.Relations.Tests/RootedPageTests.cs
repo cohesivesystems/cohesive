@@ -71,6 +71,32 @@ public sealed class RootedPageTests
     }
 
     [Fact]
+    public async Task LargePagesRetainDistinctRootsAndSharedMissingTargets()
+    {
+        var routes = Routes();
+        var roots = Enumerable.Range(0, 257).Select(i => new Load($"r{i:D3}")).ToArray();
+        var sources = new RootedPageSources()
+            .Bind<Stop>((keys, _) =>
+            {
+                Assert.Equal(roots.Select(r => r.Id), keys);
+                return Task.FromResult(keys.Select(id => new Stop("s" + id, id, "shared")).ToArray());
+            })
+            .Bind<Facility>((keys, _) =>
+            {
+                Assert.Equal(["shared"], keys);
+                return Task.FromResult<Facility[]>([]);
+            });
+        var limits = new RootedPageLimits(roots.Length, roots.Length, 2 * roots.Length);
+        var page = await routes.ReadPageAsync(roots, sources, limits);
+        Assert.Equal(roots.Length, page.Rows.Count);
+        Assert.All(page.Rows, row => Assert.Null(Assert.Single(row.Stops).Name));
+        Assert.Equal(roots.Select(r => r.Id),
+            page.Dependencies.Where(d => d.Key == "shared").Select(d => d.Root).Order(StringComparer.Ordinal));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            routes.ReadPageAsync(roots, sources, limits with { Dependencies = limits.Dependencies - 1 }));
+    }
+
+    [Fact]
     public async Task RepeatedVisitsAndSharedMissingTargetsCountOncePerRoot()
     {
         var routes = Routes();

@@ -39,7 +39,7 @@ public sealed class RelationQueryInMemorySources
     readonly CompiledRelationQueryPlan plan;
     readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
     readonly int maximumRows;
-    readonly RelationQueryPlacementBuilder placement;
+    RelationQueryPlacementBuilder? placement;
     readonly Dictionary<RelationQueryInputId, BoundSource> sources = [];
     readonly HashSet<RelationQueryInputId> ownerScopedInputs = [];
     readonly bool prepareScalarReaders;
@@ -101,7 +101,6 @@ public sealed class RelationQueryInMemorySources
         this.sourceTypes = sourceTypes;
         this.maximumRows = maximumRows;
         this.prepareScalarReaders = prepareScalarReaders;
-        placement = RelationQueryPlacement.For(plan);
     }
 
     /// <summary>Sets the policy used by the interpreter when required or optional data is absent.</summary>
@@ -135,7 +134,8 @@ public sealed class RelationQueryInMemorySources
         var input = FindInput(shape.Id, root: true, nameof(shape));
         var field = IdentityField(shape, identity);
         explicitPlacement = true;
-        ConfigurePlacement(placement.Place(input.Source!, DeclareSource(input.Id), shape), field);
+        var builder = EnsurePlacement();
+        ConfigurePlacement(builder.Place(input.Source!, DeclareSource(builder, input.Id), shape), field);
         rootIdentityField = field;
         return this;
     }
@@ -266,15 +266,19 @@ public sealed class RelationQueryInMemorySources
         explicitPlacement |= shape is not null;
         if (ownerScoped)
             ownerScopedInputs.Add(input.Id);
-        var source = DeclareSource(input.Id);
-        if (rowKey is not null)
-            placement.Place(input.Source!, source, shape!).FieldsBySemanticPath().Identity(field);
-        else if (ownerScoped)
-            placement.Place(input.Traversal!, source).FieldsBySemanticPath().Identity("$owner-child/" + field);
-        else if (input.Source is { } set)
-            ConfigurePlacement(shape is null ? placement.Place(set, source) : placement.Place(set, source, shape), field);
-        else
-            ConfigurePlacement(shape is null ? placement.Place(input.Traversal!, source) : placement.Place(input.Traversal!, source, shape), field);
+        if (shape is not null)
+        {
+            var builder = EnsurePlacement();
+            var source = DeclareSource(builder, input.Id);
+            if (rowKey is not null)
+                builder.Place(input.Source!, source, shape).FieldsBySemanticPath().Identity(field);
+            else
+                ConfigurePlacement(input.Source is { } set
+                    ? builder.Place(set, source, shape)
+                    : builder.Place(input.Traversal!, source, shape), field);
+        }
+        else if (placement is not null)
+            PlaceDefault(placement, input, field);
         sources.Add(input.Id, new(snapshot.Finish(), children));
         return this;
     }
@@ -341,8 +345,31 @@ public sealed class RelationQueryInMemorySources
         return field;
     }
 
-    RelationQueryPlacementSourceHandle DeclareSource(RelationQueryInputId id) =>
-        placement.Source(id.Value, Profile,
+    // Admission and identity validation always run. Only a cache miss or the
+    // first explicit binding needs a builder. Include defaults bound before it.
+    RelationQueryPlacementBuilder EnsurePlacement()
+    {
+        if (placement is not null) return placement;
+        var builder = RelationQueryPlacement.For(plan);
+        foreach (var input in Inputs)
+            if (sources.ContainsKey(input.Id))
+                PlaceDefault(builder, input, DefaultIdentityField(input));
+        return placement = builder;
+    }
+
+    void PlaceDefault(RelationQueryPlacementBuilder builder, MemoryInput input, string field)
+    {
+        var source = DeclareSource(builder, input.Id);
+        if (ownerScopedInputs.Contains(input.Id))
+            builder.Place(input.Traversal!, source).FieldsBySemanticPath().Identity("$owner-child/" + field);
+        else
+            ConfigurePlacement(input.Source is { } set
+                ? builder.Place(set, source)
+                : builder.Place(input.Traversal!, source), field);
+    }
+
+    RelationQueryPlacementSourceHandle DeclareSource(RelationQueryPlacementBuilder builder, RelationQueryInputId id) =>
+        builder.Source(id.Value, Profile,
             limits: new(maximumBatchSize: maximumRows, maximumBufferedRows: maximumRows,
                 maximumFanOut: maximumRows, maximumConcurrency: 1));
 
@@ -395,7 +422,6 @@ public sealed class RelationQueryInMemorySources
         {
             var root = Inputs.Single(input => input.Source?.Role == RelationQuerySourceInputRole.RelationRoot);
             field = DefaultIdentityField(root);
-            ConfigurePlacement(placement.Place(root.Source!, DeclareSource(root.Id)), field);
         }
         var prepared = explicitPlacement
             ? Prepare(request)
@@ -434,11 +460,17 @@ public sealed class RelationQueryInMemorySources
 
     RelationQueryEvaluator.InMemoryPlan Prepare(RelationQueryCompilationRequest request)
     {
+        var builder = EnsurePlacement();
+        if (rootIdentityField is null)
+        {
+            var root = Inputs.Single(input => input.Source?.Role == RelationQuerySourceInputRole.RelationRoot);
+            PlaceDefault(builder, root, DefaultIdentityField(root));
+        }
         var policy = new RelationQueryPhysicalPlanningPolicy(
             new($"{Convention}/max-{maximumRows.ToString(CultureInfo.InvariantCulture)}"), Convention,
             maximumBatchSize: maximumRows, maximumBufferedRows: maximumRows, maximumLocalRows: maximumRows,
             maximumFanOut: maximumRows, maximumReferenceKeysPerObservation: maximumRows, maximumConcurrency: 1);
-        return new(request, placement.Build().RequireValue().Placement, policy);
+        return new(request, builder.Build().RequireValue().Placement, policy);
     }
 
     // The exact request fixes every default field and source. Only limits and owner-scoped

@@ -208,9 +208,11 @@ public sealed partial class RootedRelation<TResult>
             var retain = retainDependency?.Invoke(edge.Input.Id) ?? true;
             // One request map per input. Its owners already identify unique (input, key, root)
             // triples, including repeated visits to an absent target.
-            var requests = new Dictionary<string, PageOwners>();
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
             var parents = inputs[edge.From];
+            // One lookup key at most per parent. Bound the reservation for sparse
+            // references and large batches whose parents share just a few keys.
+            var requests = new Dictionary<string, PageOwners>(Math.Min(parents.Rows.Length, 128));
             for (var i = 0; i < parents.Rows.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
