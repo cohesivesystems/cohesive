@@ -118,7 +118,7 @@ public sealed partial class RootedRelation<TResult>
     sealed class TypedPlan(Branch parent, FactoryPlan root, Child[] children, ValueBindingId[] targets)
     {
         internal TResult[]? Project(ImmutableArray<(string Id, ObservationValue Value)> roots,
-            (AdmittedRows Rows, ILookup<string, int> Positions)[] groups,
+            (AdmittedRows Rows, ChildPositions Positions)[] groups,
             ObservationValue[] slots, Dictionary<ValueBindingId, PageInput> inputs, CancellationToken token)
         {
             var indexes = new ForwardIndex[targets.Length];
@@ -138,7 +138,8 @@ public sealed partial class RootedRelation<TResult>
                 {
                     var child = children[i];
                     items.Clear();
-                    foreach (var index in groups[i].Positions[row.Id])
+                    var positions = groups[i].Positions;
+                    for (var index = positions.First(row.Id); index >= 0; index = positions.Next(index))
                     {
                         var input = groups[i].Rows[index];
                         token.ThrowIfCancellationRequested();

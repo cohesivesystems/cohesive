@@ -10,6 +10,29 @@ public sealed partial class RootedRelation<TResult>
 {
     readonly Lazy<IndependentCollections?> independent;
 
+    // One chain per owner, one link per input row. Prepend in reverse so each
+    // chain retains provider order without allocating groups or enumerators.
+    sealed class ChildPositions
+    {
+        readonly Dictionary<string, int> first;
+        readonly int[] next;
+
+        public ChildPositions(PageInput input, int roots)
+        {
+            next = new int[input.Rows.Length];
+            first = new(Math.Min(roots, next.Length), StringComparer.Ordinal);
+            for (var i = next.Length - 1; i >= 0; i--)
+            {
+                var owner = input.Owners(i).Single();
+                next[i] = first.GetValueOrDefault(owner, -1);
+                first[owner] = i;
+            }
+        }
+
+        public int First(string owner) => first.GetValueOrDefault(owner, -1);
+        public int Next(int index) => next[index];
+    }
+
     // A left traversal can multiply the flat relation without changing any sibling's values.
     // Prove that each projected field belongs to exactly one branch before removing that product.
     sealed partial class IndependentCollections(NestedQueryResultAssembly assembly, Branch parent, Branch[] children,
@@ -110,8 +133,7 @@ public sealed partial class RootedRelation<TResult>
             var byOwner = children.Select(c =>
             {
                 var input = inputs[c.Start];
-                var positions = Enumerable.Range(0, input.Rows.Length)
-                    .ToLookup(i => input.Owners(i).Single(), StringComparer.Ordinal);
+                var positions = new ChildPositions(input, roots.Length);
                 return (Input: input, Positions: positions, Fields: new PageFieldRows<Property>(c.Outputs.Count, input.Rows.Length));
             }).ToArray();
             token.ThrowIfCancellationRequested();
@@ -137,7 +159,7 @@ public sealed partial class RootedRelation<TResult>
                 {
                     var branch = children[i];
                     ref var group = ref byOwner[i];
-                    foreach (var child in group.Positions[root.Id])
+                    for (var child = group.Positions.First(root.Id); child >= 0; child = group.Positions.Next(child))
                     {
                         if (!Read(branch, group.Input.Rows[child].Value)) return null;
                         var key = NestedQueryResultAssembler.IdentityKey(slots[branch.Identity]);

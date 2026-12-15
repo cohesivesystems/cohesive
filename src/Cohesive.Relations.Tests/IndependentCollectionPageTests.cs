@@ -192,6 +192,45 @@ public sealed class IndependentCollectionPageTests
             await plan.ReadPageAsync(roots, sources, new(3, 4, 20)));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SourceBackedPagesKeepOwnersAndValidateEachInputIndependently(bool typed)
+    {
+        var plan = Plan();
+        plan.ProbeTypedPages = typed;
+        Root[] roots = [new("b"), new("empty"), new("a")];
+        Visit[] visits = [new("v", "a", 2, "v"), new("b1", "b", 1, "v"), new("a1", "a", 1, "v")];
+        Note[] notes = [new("v", "b", "Note")];
+        Place[] places = [new("v", "Shared")];
+        var sources = new RootedPageSources()
+            .Bind<Visit>((keys, _) =>
+            {
+                Assert.Equal(["a", "b", "empty"], keys);
+                return Task.FromResult(visits);
+            })
+            .Bind<Note>((_, _) => Task.FromResult(notes))
+            .Bind<Place>((_, _) => Task.FromResult(places));
+        var limits = new RootedPageLimits(3, 3, 8, ConcurrentReads: 4);
+        Task<RootedPage<Document>> Read() => plan.ReadPageAsync(roots, sources, limits, _ => false, default);
+        var page = await Read();
+        Assert.Empty(page.Dependencies);
+        Assert.Equal(["a1", "v"], page.Rows[0].Visits.Select(v => v.Id));
+        Assert.Equal("Shared", Assert.Single(page.Rows[1].Visits).Name);
+        Assert.Equal("Note", Assert.Single(page.Rows[1].Notes).Name);
+        Assert.Empty(page.Rows[2].Visits);
+        Assert.Empty(page.Rows[2].Notes);
+
+        // IDs may coincide across inputs. Duplicates within a single input still fail.
+        places = [new("v", "First"), new("v", "Second")];
+        await Assert.ThrowsAsync<ArgumentException>(Read);
+        places = [new("not-requested", "Outside")];
+        await Assert.ThrowsAsync<InvalidOperationException>(Read);
+        places = [new("v", "Shared")];
+        notes = [new("n", "outside", "Wrong owner")];
+        await Assert.ThrowsAsync<InvalidOperationException>(Read);
+    }
+
     [Fact]
     public async Task ReusedBuffersPreserveOrderingAndSeparateOwners()
     {

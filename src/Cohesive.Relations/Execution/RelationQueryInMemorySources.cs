@@ -80,6 +80,7 @@ public sealed class RelationQueryInMemorySources
         return RelationQueryEvaluationBuilder.RequireRootIdentity(key, field);
     }
 
+    HashSet<string>? pageIdentities;
     internal bool CompactSnapshots { get; init; }
     internal bool UsesDefaultPlacement => !explicitPlacement;
     internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input].EvidenceRows();
@@ -231,7 +232,15 @@ public sealed class RelationQueryInMemorySources
         var admit = prepareScalarReaders ? RootedInputAdmission<T>.PrepareValue(graphShape, capacity, CompactSnapshots) : null;
         var snapshot = new AdmittedRows.Builder(capacity,
             CompactSnapshots && !ownerScoped && rowKey is null ? field : null);
-        var keys = children is null ? new HashSet<string>(capacity, StringComparer.Ordinal) : null;
+        // Providers can read concurrently, but each page admits their results
+        // sequentially. Take the set out of circulation until validation succeeds.
+        HashSet<string>? keys = null;
+        if (children is null)
+        {
+            keys = pageIdentities ?? new HashSet<string>(capacity, StringComparer.Ordinal);
+            pageIdentities = null;
+            keys.EnsureCapacity(capacity);
+        }
         foreach (var row in rows)
         {
             if ((children?.Count ?? snapshot.Count) == maximumRows)
@@ -262,6 +271,11 @@ public sealed class RelationQueryInMemorySources
             if (!keys!.Add(id))
                 throw new ArgumentException($"Source '{input.Node}' has duplicate identities.", nameof(rows));
             snapshot.Add(id, value);
+        }
+        if (CompactSnapshots && keys is not null)
+        {
+            keys.Clear();
+            pageIdentities = keys;
         }
         explicitPlacement |= shape is not null;
         if (ownerScoped)

@@ -148,8 +148,8 @@ public sealed partial class RootedRelation<TResult>
             .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull);
         var rootShape = sources.RootShape;
         var identity = sources.DefaultRootIdentity;
-        var identities = new HashSet<string>();
         var capacity = roots switch { TRoot[] array => array.Length, List<TRoot> list => list.Count, _ => 0 };
+        var identities = new HashSet<string>(Math.Min(capacity, 128), StringComparer.Ordinal);
         var admit = RootedInputAdmission<TRoot>.PrepareValue(rootShape, capacity <= limits.Roots ? capacity : 0, typed is not null);
         var rootRows = ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>(
             capacity <= limits.Roots ? capacity : 0);
@@ -202,13 +202,22 @@ public sealed partial class RootedRelation<TResult>
             }
         }
 
-        (RelationQueryTraversalInputContract Edge, RootedPageSources.Lookup Lookup, Dictionary<string, PageOwners> Requests)
+        (RelationQueryTraversalInputContract Edge, RootedPageSources.Lookup Lookup, Dictionary<string, PageOwners>? Requests)
             Prepare(RelationQueryTraversalInputContract edge)
         {
             var retain = retainDependency?.Invoke(edge.Input.Id) ?? true;
-            // One request map per input. Its owners already identify unique (input, key, root)
-            // triples, including repeated visits to an absent target.
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
+            // A direct inverse edge requests each admitted root exactly once, even
+            // when it has no children. Null requests tells Attach to use the root set.
+            if (inverse && edge.From == contract.Sources[0].Binding && !retain)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (identities.Count > limits.Dependencies - dependencyCount)
+                    throw new InvalidOperationException("Page dependency limit exceeded.");
+                dependencyCount += identities.Count;
+                return (edge, new(types[edge.ResultShape], identities.Order(StringComparer.Ordinal).ToArray()), null);
+            }
+
             var parents = inputs[edge.From];
             // One lookup key at most per parent. Bound the reservation for sparse
             // references and large batches whose parents share just a few keys.
@@ -248,19 +257,34 @@ public sealed partial class RootedRelation<TResult>
             return (edge, new(types[edge.ResultShape], requests.Keys.Order(StringComparer.Ordinal).ToArray()), requests);
         }
 
-        void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, PageOwners> requests)
+        void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, PageOwners>? requests)
         {
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
             var rows = sources.PageRows(edge.Input.Id);
-            var owners = new PageOwners[rows.Length];
+            // Inverse rows feed collection grouping. Forward owners are consumed
+            // only by downstream edges, which must still be pending at this point.
+            var needsOwners = inverse;
+            if (!inverse)
+            {
+                foreach (var child in pending)
+                {
+                    if (child.From != edge.Result) continue;
+                    needsOwners = true;
+                    break;
+                }
+            }
+            var owners = needsOwners ? new PageOwners[rows.Length] : Array.Empty<PageOwners>();
             for (var i = 0; i < rows.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var (id, value) = rows[i];
                 var key = inverse ? Reference(value, edge) : id;
-                if (key is null || !requests.TryGetValue(key, out var affected))
+                PageOwners affected;
+                if (requests is null && key is not null && identities.Contains(key))
+                    affected = new(key);
+                else if (requests is null || key is null || !requests.TryGetValue(key, out affected))
                     throw new InvalidOperationException($"Reader for {edge.Input.Id.Value} returned a row outside its requested keys.");
-                owners[i] = affected;
+                if (needsOwners) owners[i] = affected;
             }
             inputs.Add(edge.Result, new(rows, owners));
         }
@@ -294,7 +318,7 @@ public sealed partial class RootedRelation<TResult>
             : throw new InvalidOperationException("A direct child must belong to exactly one root.");
     }
 
-    // Keep the admitted snapshot authoritative. Only traversal owners need parallel storage.
+    // Keep the admitted snapshot authoritative. Only consumers of ownership need parallel storage.
     sealed class PageInput(AdmittedRows rows, PageOwners[]? owners)
     {
         public AdmittedRows Rows => rows;
