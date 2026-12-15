@@ -234,9 +234,21 @@ internal static class PostgresNpgsqlExecution
         {
             var cells = rows.NextRow(types.Length);
             for (var i = 0; i < cells.Length; i++)
-                cells[i] = await reader.IsDBNullAsync(i, cancellation).ConfigureAwait(false) ? default
-                    : await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i, types[i],
+            {
+                if (await reader.IsDBNullAsync(i, cancellation).ConfigureAwait(false))
+                    cells[i] = default;
+                else if (types[i] is PostgresRelationQueryScalarType.Int32 or PostgresRelationQueryScalarType.Int64)
+                    cells[i] = await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i, types[i],
                         budget, cancellation, buffered: false, scalarBytes: rows.IntegerBytes).ConfigureAwait(false);
+                else
+                {
+                    // Only integers use the wire decoder here. Avoid looking up the
+                    // PostgreSQL type of every text field and presence witness.
+                    var value = await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, i, types[i],
+                        budget, cancellation).ConfigureAwait(false);
+                    cells[i] = PostgresArrayCell.FromObject(value);
+                }
+            }
         }
     }
 
