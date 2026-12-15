@@ -224,6 +224,8 @@ public sealed class PostgresNestedProjectionTests
         var buffer = plan.BeginBuffer();
         using var overlapping = plan.BeginBuffer();
         Assert.NotSame(buffer, overlapping);
+        Assert.NotSame(buffer.IntegerBytes, overlapping.IntegerBytes);
+        Array.Fill(buffer.IntegerBytes, (byte)0xff);
         var first = buffer.NextRow(6);
         new object?[] { 7, "a", "one", "open", true, true }.CopyTo(first, 0);
         Assert.True(buffer.TryProject(default, out var result, out _));
@@ -231,6 +233,7 @@ public sealed class PostgresNestedProjectionTests
         Assert.All(first, Assert.Null);
         var reused = plan.BeginBuffer();
         Assert.Same(buffer, reused);
+        Assert.All(reused.IntegerBytes, value => Assert.Equal((byte)0, value));
         Assert.True(reused.TryProject(default, out var empty, out _));
         Assert.Null(empty);
         Assert.Same(first, reused.NextRow(6));
@@ -377,6 +380,35 @@ public sealed class PostgresNestedProjectionTests
         Assert.False(late.TryFinish(default, out _));
         Assert.Equal(4, late.FallbackRows[1][0]);
         Assert.Throws<InvalidOperationException>(() => query.AssembleResult([.. late.FallbackRows.Select(Observe)]));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Buffered_nested_integers_preserve_width_nulls_conversions_and_byte_limits()
+    {
+        await using var db = Npgsql.NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var plan = Prepare(Query(), Names)!;
+        // Two exact integers, then two provider conversions. Charge the projected
+        // widths for non-null values across both rows, including the last Int64.
+        var command = new PostgresNpgsqlCommand("""
+            SELECT a, b, c, d FROM (VALUES
+                (1, '-2147483648'::int, 9223372036854775807::bigint, -37::smallint, NULL::int),
+                (2, 2147483647, '-9223372036854775808'::bigint, NULL::smallint, 123456)
+            ) v(n, a, b, c, d) ORDER BY n
+            """, [], [Scalar.Int32, Scalar.Int64, Scalar.Int32, Scalar.Int64], 36, 2);
+
+        async Task<ImmutableArray<Row>> Read(long limit)
+        {
+            using var buffer = plan.BeginBuffer();
+            await PostgresNpgsqlExecution.ProjectNestedAsync<Detail?>(db, null,
+                new(command with { MaximumResultBytes = limit }), buffer, default, null);
+            return buffer.Detach().Rows;
+        }
+
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => Read(35));
+        var rows = await Read(36);
+        Assert.Equal(2, rows.Length);
+        Assert.Equal(new object?[] { int.MinValue, long.MaxValue, -37, null }, rows[0].ToArray());
+        Assert.Equal(new object?[] { int.MaxValue, long.MinValue, null, 123456L }, rows[1].ToArray());
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]

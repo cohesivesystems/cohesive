@@ -231,7 +231,7 @@ internal static class PostgresNpgsqlExecution
             wholeRow: false, types.Length, Decode);
 
         ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation) =>
-            DecodeValuesAsync(reader, types, budget, rows.NextRow(types.Length), cancellation);
+            DecodeValuesAsync(reader, types, budget, rows.NextRow(types.Length), cancellation, rows.IntegerBytes);
     }
 
     internal static ValueTask ProjectArrayAsync<TResult>(NpgsqlDataSource source, NpgsqlTransaction? transaction,
@@ -336,11 +336,23 @@ internal static class PostgresNpgsqlExecution
     }
 
     static async ValueTask DecodeValuesAsync(NpgsqlDataReader reader, ImmutableArray<PostgresRelationQueryScalarType> types,
-        PostgresNpgsqlResultBudget budget, object?[] values, CancellationToken token)
+        PostgresNpgsqlResultBudget budget, object?[] values, CancellationToken token, byte[]? integerBytes = null)
     {
         for (var i = 0; i < values.Length; i++)
-            values[i] = await reader.IsDBNullAsync(i, token).ConfigureAwait(false) ? null
-                : await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, i, types[i], budget, token).ConfigureAwait(false);
+        {
+            if (await reader.IsDBNullAsync(i, token).ConfigureAwait(false))
+                values[i] = null;
+            else if (integerBytes is not null && types[i] is PostgresRelationQueryScalarType.Int32 or PostgresRelationQueryScalarType.Int64)
+            {
+                // Share the page decoder's bounded wire reads and provider conversions.
+                // Buffered nested rows still need boxed values for canonical fallback.
+                var cell = await PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i, types[i],
+                    budget, token, buffered: false, scalarBytes: integerBytes).ConfigureAwait(false);
+                values[i] = cell.Snapshot();
+            }
+            else
+                values[i] = await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, i, types[i], budget, token).ConfigureAwait(false);
+        }
     }
 
     // As with ProjectAsync, never cache or re-await the returned ValueTask.

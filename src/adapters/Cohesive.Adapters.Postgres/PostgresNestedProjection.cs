@@ -223,6 +223,8 @@ internal sealed partial class PostgresNestedProjection<TResult>
 
     internal sealed class Buffer(PostgresNestedProjection<TResult> owner) : IDisposable
     {
+        // Shared by sequential integer reads within this invocation only.
+        internal byte[] IntegerBytes { get; } = new byte[sizeof(long)];
         readonly List<Row> rows = [];
         readonly ReadOnlyMemory<Row>[] children = new ReadOnlyMemory<Row>[owner.collections.Length];
         Row[] ordered = [];
@@ -258,6 +260,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
 
         public void Dispose()
         {
+            Array.Clear(IntegerBytes);
             Array.Clear(children);
             Array.Clear(ordered);
             for (var i = 0; i < count; i++)
