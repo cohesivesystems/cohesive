@@ -4,20 +4,34 @@ A local stdio MCP server for inspecting and checking Cohesive domain semantics w
 authoring source. It uses the official `ModelContextProtocol.Core` SDK (pinned to 1.3.0) and the shared
 [`Cohesive.Semantics`](../../Cohesive.Semantics/README.md) workspace. It adds no runtime application access or source mutation tools.
 
+Call `learn` with the topic from a workspace entry to open the corresponding guide.
+The provider and external table guides also include runnable code.
+
 The `workspace` result begins with a compact `authoringCapabilities` index. Each entry names
-a semantic kind, counts all exported subjects of that kind across pages, and summarizes SDK
+a semantic kind and counts all exported subjects of that kind across pages. Consider the provider and table
 authoring options. A zero count means there are no such subjects in this export. For an entry
-with a `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
+with a non-null `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
 describes the server's catalog. Check the project's package references and versions before use.
 The index does not establish installation or target support and does not affect snapshot identity.
 
+Use `learn(topic: "capabilities")` for the SDK index or `learn(query: "atomic database transaction")` to find a guide by goal.
+The standalone `cohesive find` and `cohesive learn` commands use the same catalog.
+
+Use `learn(query: "order children by sequence")` to find `rooted-view`. Start with
+`durable-execution` for workflow recovery or `processes` for compensation. Start with
+`transition-admission` for rejection or `caller-authorization` for host policy.
+
+Pass an exact definition `id` to `check` with the expected snapshot to validate just that subject.
+
 For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
-bind keyed lookup and submit, and recover a typed business rejection. Check that Cohesive.Integrations is available.
+bind keyed lookup and submit, and recover a typed business rejection. For persistent work in a mapped PostgreSQL
+entity, `learn(topic: "entity-delivery")` shows how to bind receipt transitions and recover a lost reply.
+An `optional: true` lookup hit requires adding the indicated package at the listed version and restoring.
 
 Use `lookup(symbol: "PostgresPersistenceBindings.ReadTables")` to check a method against
 the SDK version in this export. A type name also lists its public members. Exact names are
 case-sensitive. Use 1–180 characters, an offset starting at zero and a limit of 1–10
-(default 6). Follow `nextOffset` for more exact matches. Pages include package versions,
+(default 6). Follow `nextOffset` for more exact matches. The last page returns `nextOffset: null`. Pages include package versions,
 namespaces and available XML summaries.
 
 For exact method hits, `related` lists up to three public methods on the same declaring type.
@@ -26,18 +40,25 @@ up `ReadTable` can surface `ReadTables` when installed. These are naming hints, 
 representative overload per method. They do not count toward the page limit or total.
 Look up a suggested method by its qualified name to see its overloads.
 
-Only top-level public types in declared Cohesive packages with matching NuGet locks and
-`lib/net10.0/<package>.dll` are indexed. An empty page says nothing about unindexed packages.
+Run the [studio example](../../../eng/examples/entity-delivery/Program.cs) with
+`STUDIO_DB` set to a disposable PostgreSQL database and `dotnet run --project eng/examples/entity-delivery`.
+It creates and drops a unique table and simulates the provider in memory.
+
+Lookup indexes top-level public types from `lib/net10.0/<package>.dll`. Locked packages rank first.
+To include optional libraries, also export the release's root `dependency-manifest.json` with
+`packageVersion` and `packages` entries containing `file` and `sha256`. All Cohesive locks must
+match that version. Only exported packages matching the manifest hash qualify. A manifest entry
+cannot override a NuGet lock. An empty result says nothing about unindexed packages.
 Declare `packages.lock.json` and the corresponding local `.nupkg` files as export inputs.
 The server verifies export and NuGet hashes, uses Roslyn metadata without executing assemblies,
 and neither downloads packages nor reads the global NuGet cache. Application edits still appear
-in `changedInputs`. Lookup describes the exported locked SDK even while source or project files
+in `changedInputs`. Lookup describes the exported SDK even while source or project files
 are dirty. Restore and re-export to inspect a changed dependency set. A changed or missing
-declared lock or Cohesive package blocks lookup even on a cache hit. An explicit
+declared lock, release manifest or Cohesive package blocks lookup even on a cache hit. An explicit
 `expectedSnapshot` still pins the whole export.
 
 Conflicting locks for the same package require separate exports. The package index is keyed
-by producer version and declared lock and Cohesive package digests, with a 64 MiB decoded asset limit and a 16 MiB per-asset limit.
+by producer version and declared lock, manifest and Cohesive package digests, with a 64 MiB decoded asset limit and a 16 MiB per-asset limit.
 
 For a real application workflow with client configuration and an isolated source-change exercise, see
 [Orders development onboarding](../../../eng/examples/aspire-first/Development/README.md).

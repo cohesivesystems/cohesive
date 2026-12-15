@@ -37,6 +37,34 @@ app.MapEntityApiDefinition(api.Build(), new EntityApiEndpointOptions
         Results.Ok(ToResource(snapshot)))));
 ```
 
+## Request operation context
+
+By default, `AddRequestOperationContext()` registers `IHttpContextAccessor` and
+resolves the operation from the active HTTP request. If all consumers resolve
+`OperationContext` through request services, the host can avoid registering
+ambient HTTP access.
+
+```csharp
+builder.Services.AddRequestOperationContext(registerHttpContextAccessor: false);
+// Configure identity resolution and authorization as usual.
+var app = builder.Build();
+app.UseRequestOperationContext();
+app.UseAuthorization();
+```
+
+For example, a typed order endpoint can inject `OperationContext` directly.
+The middleware still creates a fresh context, applies all enrichers, and
+pushes the enriched context for asynchronous work. The scoped service returns
+the request context even inside a nested operation. Resolve it after the
+middleware runs and use a separate service scope per request. Independent
+scopes cannot resolve the request's context in this mode. Outside the request
+use explicit operation inputs.
+
+Passing `false` leaves other registrations intact. If another component
+requires `IHttpContextAccessor`, keep the default or register the accessor
+explicitly. Do not share a request scope, principal or operation context
+between requests.
+
 ## Generic semantic API projection
 
 The root `Cohesive.Adapters.AspNet` namespace owns the direct Minimal API interpretation of `ApiDefinition` and
@@ -517,6 +545,90 @@ policies invoke the same authorization object as runtime admission, with separat
 capability-name collisions. Supplying `authorizationPolicyResolver` explicitly retains native policy ownership.
 Identity acquisition and authentication remain host responsibilities. Custom transport contracts retain the
 explicit `bind`/`project` overloads. No additional encoding or compilation is introduced per request.
+
+### One service for commands and a status read
+
+Use a subject group when several commands select the same route parameter and share a terminal outcome
+contract. Name the service once. Each POST starts its own bounded transaction. The GET uses a point
+read outside the command transactions. Each `Post` or `Get` returns a new builder. Keep the returned
+value or chain the calls. Two branches can reuse a common prefix without sharing later additions.
+
+```csharp
+var orders = Service.Define(new("shop/orders"), new("1"), provenance)
+    .Subjects<Admission>(new("orders.write"), TimeSpan.FromSeconds(5),
+        r => r.Accepted(Admission.Accepted).Conflict(Admission.Conflict).NotFound(Admission.Missing))
+    .Post("confirm", "/orders/{id}/confirm", new ConfirmOrder(domain))
+    .Post("release", "/orders/{id}/release", new ReleaseOrder(domain))
+    .Get("status", "/orders/{id}", domain.Orders, new("orders.read"), OrderView.From)
+    .Build();
+Bindings.BindAtomic(new("shop", "local"), access, orders);
+```
+
+The service document carries the exact Process and entity point-read references. The view projection is
+host code. Service-wide requirements apply to all operations. The command grant applies only to POST.
+The GET checks its own grant and the configured tenant and partition before loading a row, then authorizes
+the resource before calling the projection. Under the fixed-identity host, a denied grant or scope returns
+403 before the lookup. A missing row and an inaccessible row both return an empty 404. The host retains
+control of authentication challenges.
+
+For a single PostgreSQL placement, register the mappings in a `StorageModel` constructor.
+
+```csharp
+Mappings = Storage.Postgres(new("orders"), b =>
+{
+    b.Entity(domain.Orders, mappings.Orders);
+    b.Entity(domain.Stock, mappings.Stock);
+}, "shop");
+```
+
+Expose that model and the API binding as required properties of the same `ApplicationModel`, register the
+`NpgsqlDataSource` keyed by `"orders"`, call `services.AddCohesiveServices(model)`, then
+`await app.MapServicesAsync()`. Each atomic command must have a single transaction owner covering its
+repository dependencies. Other operations can select different stores. A worker can reuse the frozen
+mappings with the same data source. Providers still enforce their own isolation and attachment limits.
+
+### Register atomic subject commands
+
+Group bodyless `PostSubject` commands with the same outcome enum, authority scope and authorization evaluator.
+The declarations retain their own routes, grants, atomic isolation and HTTP outcome rules.
+
+```csharp
+sealed class OrderCommands : ApiBindingModel
+{
+    public OrderCommands(ServiceSubjectApi<Admission> reserve, ServiceSubjectApi<Admission> release)
+    {
+        Bindings.BindAtomic(new("shop", "local"),
+            new IdentityServiceInvocationAuthorization("tenant", new("Tenant")),
+            reserve, release);
+    }
+}
+```
+
+Register with the existing service host. This example obtains an already configured atomic persistence
+target through DI. The host also configures authentication and a trusted request identity.
+
+```csharp
+builder.Services.AddRequestOperationContext();
+builder.Services.AddCohesiveServices(new OrderCommands(reserve, release),
+    (provider, _) => new(provider.GetRequiredService<IServicePersistence>()));
+
+var app = builder.Build();
+app.UseRequestOperationContext();
+app.UseAuthorization();
+await app.MapServicesAsync<OrderCommands>();
+```
+
+Each request gets its own transaction. The implementation plan includes the command's process and repository
+requirements. A non-atomic command fails registration. A persistence target that cannot bind it fails before
+mapping publishes the routes. Use another `BindAtomic` call for a different outcome type or authority.
+
+Each protected route evaluates its exact service operation against the request's `OperationContext` before
+execution. The runtime still checks scope and resource ownership. Keep the evaluator safe for repeated checks.
+For local hosts using `AddFixedRequestIdentity`, a denied generated policy returns 403 when no challenge
+scheme exists. Configured challenge schemes and custom middleware result handlers retain control.
+Direct `MapServiceSubjectProcess` remains available for hosts supplying their own policy resolver.
+
+### Composing service bindings
 
 `ApiBindingModel` is an optional constructor-authoring shell over `ServiceApiBindingsBuilder`. Contribute
 through protected `Bindings`; activation freezes recipes and validates their complete API coverage before

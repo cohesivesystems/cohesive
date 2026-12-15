@@ -1,0 +1,157 @@
+import Cohesive.Portable.Application
+
+/-!
+# Monadic authoring of scheduled workflows
+
+Lean's `do` elaborator sequences the authoring operations. A bind passes a
+symbolic result into the rest of the declaration. Materialization consumes
+those functions immediately. Only ordinary workflow bodies, named edges
+and binding paths reach the linker, reference interpreter and schedulers.
+-/
+
+namespace Cohesive.Portable.Workflow
+open IR.Process
+
+/-- Symbolic access to the one immutable workflow input. Helpers can pass
+this handle around without observing a runtime row during elaboration. -/
+structure Input (i : Shape) where
+  private mk ::
+
+/-- Resolve a selector against the shape of its lexical receiver. Only
+the checked path survives in the workflow body. -/
+def Input.field (_ : Input i) (path : Path i k) : Path i k := path
+
+/-- Supply the symbolic input once when materializing either workflow syntax.
+The expected workflow type determines both schemas. -/
+def bindInput (build : Input i → Workflow i r) : Workflow i r := build ⟨⟩
+
+/-- A scoped two-outcome request for the whole workflow input. The receipt
+schema identifies the value available on the accepted edge. -/
+structure Request where
+  /-- Exact external request contract. -/
+  contract : Ref
+  /-- Type of the settled receipt. -/
+  receipt : Ref
+  /-- Scope used to reconcile a confirmed request. -/
+  scope : String
+  /-- Contract case that produces a receipt. -/
+  accepted : String
+  /-- Contract case that exits without a receipt. -/
+  refused : String
+
+/-- A symbolic receipt. It can be forwarded to another instruction, while
+its runtime value is unavailable at authoring time. -/
+structure Receipt (schema : Ref) where
+  private mk ::
+  private name : String
+
+-- A block chooses its entry and accumulates the remaining labeled nodes.
+-- All successful paths out of a branch share the same named join. Labels
+-- depend on lexical edges and length-delimited branch IDs, never locations,
+-- elaborator name supplies, binder spellings or sibling traversal order.
+private abbrev Blocks (i : Shape) (r : EnumSchema) := Std.TreeMap String (Body i r)
+private abbrev Block (i : Shape) (r : EnumSchema) :=
+  String → StateM (Blocks i r) (String × Body i r)
+
+/-- A pure authoring program with request layout `i`, outcome schema `r`
+and symbolic intermediate value `α`. Use ordinary Lean `do` and `let ←`. -/
+structure Script (i : Shape) (r : EnumSchema) (α : Type) where
+  private mk ::
+  private lower : (α → Block i r) → Block i r
+
+instance : Monad (Script i r) where
+  pure a := ⟨fun k => k a⟩
+  bind a f := ⟨fun k => a.lower fun value => (f value).lower k⟩
+
+namespace Script
+
+private def edge (block : Block i r) (label : String) :
+    StateM (Blocks i r) Continuation := do
+  let (target, body) ← block label
+  modify (·.insert target body)
+  return { target }
+
+private def rejected (outcome : Case r) : Block i r :=
+  fun label => pure (label, .fail outcome)
+
+private def finish (value : Case r) : Block i r :=
+  fun label => pure (label, .done value)
+
+/-- Materialize a complete program. Its final value is the successful result.
+The entry body stays inline, as in a handwritten workflow. -/
+def workflowOf (id : String) (revision : Nat) (source : String) (program : Script i r (Case r)) :
+    Workflow i r :=
+  let ((_, body), blocks) := (program.lower finish "entry").run {}
+  {id, revision, source, body, continuations := blocks.toList}
+
+/-- Issue a request. Only acceptance supplies a receipt to the next statement. -/
+def issue (spec : Request) (refusal : Case r) : Script i r (Receipt spec.receipt) :=
+  ⟨fun k label => do
+    let name := label ++ "_receipt"
+    let yes ← edge (k ⟨name⟩) (label ++ "_accepted")
+    let no ← edge (rejected refusal) (label ++ "_refused")
+    return (label, .effect (.request spec.contract {} (some ⟨name, spec.receipt⟩)
+      (some {scope := spec.scope}) [
+        {caseId := spec.accepted, next := yes},
+        {caseId := spec.refused, next := no}]))⟩
+
+/-- A missing row or rejected command runs a separate terminal program.
+Only success continues with the next statement of the enclosing script. -/
+def requireOr (task : Task i) (fallback : Script i r (Case r)) : Script i r Unit :=
+  ⟨fun k label => do
+    let (_, next) ← k () (label ++ "_next")
+    let (_, recovery) ← fallback.lower finish (label ++ "_rejected")
+    return (label, .perform task next recovery)⟩
+
+/-- End with the given outcome on absence or rejection. -/
+def requireTask (task : Task i) (otherwise : Case r) : Script i r Unit :=
+  requireOr task (pure otherwise)
+
+private def step (instruction : Continuation → IR.Process.Effect) : Script i r Unit :=
+  ⟨fun k label => do
+    let next ← edge (k ()) (label ++ "_next")
+    return (label, .effect (instruction next))⟩
+
+/-- Record a durable cut before the next statement. -/
+def checkpoint : Script i r Unit := step .durableCut
+
+/-- Suspend until an absolute deadline supplied in the workflow input. -/
+def sleepUntil (due : Path i integer) (direct : due.directName.isSome := by rfl) :
+    Script i r Unit :=
+  step (.timer {fields := [due.directName.get direct]})
+
+/-- Publish a previously bound receipt and continue on acknowledgement. -/
+def publish (event : Ref) (value : Receipt schema) : Script i r Unit :=
+  step (.emitEvent event {binding := value.name})
+
+/-- Select a notice or an absolute deadline. Notice wins an equal-time tie.
+The retention period is in milliseconds. Time comes from the adapter. -/
+def waitFor (signal : Ref) (due : Path i integer) (retentionMs : Nat) (timeout : Case r)
+    (direct : due.directName.isSome := by rfl) : Script i r Unit :=
+  ⟨fun k label => do
+    let yes ← edge (k ()) (label ++ "_received")
+    let no ← edge (rejected timeout) (label ++ "_expired")
+    return (label, .effect (.awaitMatch [
+      { id := "delivery", priority := 0, next := yes,
+        source := .interaction signal ⟨label ++ "_notice", signal⟩ none none },
+      { id := "deadline", priority := 1, next := no,
+        source := .timer {fields := [due.directName.get direct]} }
+    ] {retentionMs}))⟩
+
+/-- Start named branches under an all-join. Each successful branch points to
+one shared join. A failure exits through its own edge. The default permits
+all branches to start at once. -/
+def parallelAll (branches : List (String × Script i r Unit)) : Script i r Unit :=
+  ⟨fun k label => do
+    let next ← edge (k ()) (label ++ "_next")
+    let joinId := label ++ "_join"
+    let arrive : Unit → Block i r := fun _ _ => pure (joinId, .effect (.join {} next))
+    let mut entries := []
+    for (name, branch) in branches do
+      let entry ← edge (branch.lower arrive) (label ++ s!"_b{name.length}_{name}")
+      entries := {id := name, entry : ScheduledBranch} :: entries
+    let n := branches.length
+    return (label, .effect (.fork entries.reverse ⟨n, n, n, 1, []⟩ joinId))⟩
+
+end Script
+end Cohesive.Portable.Workflow

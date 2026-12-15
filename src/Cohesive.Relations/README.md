@@ -1,5 +1,9 @@
 # Cohesive.Relations
 
+[Order nested children and move them between roots](rooted-view.md)
+
+[Discover and export typed queries](query-export.md)
+
 ## Maintaining a nested document index
 
 Start with [the Load Search binding](../../eng/examples/load-search/LoadSearch.cs) for paginated backfill and incremental changes across stores. Declare a `RootedRelation<T>`, bind batched readers with `RootedPageSources`, and use the PostgreSQL adapter's `PostgresRootedView<TRoot, TDocument>`. Call `InitializeAsync` and `BackfillAsync` before `GetAsync` or `ApplyAsync(before, after)`. The [example and recovery guide](../../eng/examples/load-search/README.md) covers page limits, safe reader concurrency, recovery and plan changes.
@@ -12,6 +16,13 @@ Forward lookups can extend a branch. A missing forward target, a field that read
 a filter, tight execution bounds or active evaluation telemetry can require the general evaluator.
 Both paths use the same reads, dependency keys, identity checks and collection ordering.
 `EvaluateInMemoryAsync` continues to return the full flat result and evidence.
+
+## Try a projection locally
+
+In a .NET 10 console project with `Cohesive.Relations` installed, replace `Program.cs` with
+the first [DTO projection](docs/GETTING_STARTED.md#common-local-dto-projection) and run
+`dotnet run`. The guide ships in the package. It maps one load without a database
+and prints the summary for `load-42`.
 
 ## Instance composition
 

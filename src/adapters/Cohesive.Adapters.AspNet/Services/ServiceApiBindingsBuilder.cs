@@ -81,6 +81,102 @@ public sealed class ServiceApiBindingsBuilder
         });
     }
 
+    /// <summary>Registers subject commands sharing a transaction authority and an admission policy.</summary>
+    /// <typeparam name="T">Terminal outcomes declared by the commands.</typeparam>
+    /// <param name="scope">Trusted authority and partition for each independent transaction.</param>
+    /// <param name="authorization">Checks the selected operation and each accessed resource.</param>
+    /// <param name="commands">One or more PostSubject declarations. The batch is admitted as a unit.</param>
+    /// <returns>This builder for subsequent contributions.</returns>
+    public ServiceApiBindingsBuilder BindAtomic<T>(InteractionAuthorityScope scope,
+        IServiceInvocationAuthorization authorization, params ServiceSubjectApi<T>[] commands) where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(authorization);
+        ArgumentNullException.ThrowIfNull(commands);
+        if (commands.Length == 0 || Array.Exists(commands, command => command is null))
+            throw new ArgumentException("Provide at least one command and no null entries.", nameof(commands));
+
+        var definition = new ApiDefinition(commands.Select(command => command.Responses.Endpoint).ToArray());
+        return Implement(commands, definition, _ =>
+        {
+            foreach (var command in commands)
+            {
+                Plan.ImplementProcess(definition, command);
+                var endpoint = command.Responses.Endpoint;
+                AspNetAuthorizationPolicyResolver? policies = null;
+                ConfigureServices(services => policies = ServiceProcessHttpAuthorization.Register(
+                    services, endpoint, command.Operation, authorization));
+                Add(storage =>
+                {
+                    var runtime = command.BindAtomic(storage, scope, authorization);
+                    return new([endpoint], routes => routes.MapServiceSubjectProcess(command, runtime, policies)
+                        .WithMetadata(command.Operation), []);
+                });
+            }
+        });
+    }
+
+    /// <summary>Register one service with independent atomic commands and authorized point reads.</summary>
+    public ServiceApiBindingsBuilder BindAtomic<T>(InteractionAuthorityScope scope,
+        IServiceInvocationAuthorization authorization, ServiceSubjectGroup<T> group) where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(authorization);
+        ArgumentNullException.ThrowIfNull(group);
+        var endpoints = group.Commands.Select(command => command.Responses.Endpoint)
+            .Concat(group.Reads.Select(read => read.Endpoint)).ToArray();
+        var definition = new ApiDefinition(endpoints);
+        return Implement(group, definition, _ =>
+        {
+            var policies = new Dictionary<ApiEndpoint, AspNetAuthorizationPolicyResolver>();
+            void Register(ApiEndpoint endpoint, ServiceOperation operation)
+            {
+                var http = endpoint.Operation.Http!;
+                ServiceEndpointRouteBuilderExtensions.ValidateSubjectRoute(http.Route, http.Parameters.Single().Name);
+                ConfigureServices(services => policies.Add(endpoint, ServiceProcessHttpAuthorization.Register(
+                    services, endpoint, operation, authorization)));
+            }
+
+            foreach (var command in group.Commands)
+            {
+                Plan.ImplementProcess(definition, command);
+                Register(command.Responses.Endpoint, command.Operation);
+            }
+            foreach (var read in group.Reads)
+            {
+                Plan.ImplementRead(definition, read);
+                Register(read.Endpoint, read.Operation);
+            }
+            Add(storage =>
+            {
+                var runtime = group.BindAtomic(storage, scope, authorization);
+                return new(endpoints, routes =>
+                {
+                    foreach (var command in group.Commands)
+                        routes.MapServiceSubjectProcess(command, runtime, policies[command.Responses.Endpoint])
+                            .WithMetadata(command.Operation);
+                    foreach (var read in group.Reads)
+                    {
+                        var parameter = read.Endpoint.Operation.Http!.Parameters.Single().Name;
+                        routes.MapApiEndpoint(read.Endpoint, async (OperationContext context, HttpContext http) =>
+                        {
+                            var subject = http.Request.RouteValues[parameter]?.ToString();
+                            if (string.IsNullOrWhiteSpace(subject)) return Results.NotFound();
+                            var result = await runtime.ReadSubjectAsync(context, read.Operation.Id, subject).ConfigureAwait(false);
+                            return result.Kind switch
+                            {
+                                ApiResultKind.Success => Results.Ok(result.Value),
+                                ApiResultKind.NotFound => Results.NotFound(),
+                                ApiResultKind.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                                _ => throw new InvalidOperationException("Unexpected service read outcome.")
+                            };
+                        }, authorizationPolicyResolver: policies[read.Endpoint]).WithMetadata(group.Declaration, read.Operation);
+                    }
+                }, []);
+            });
+        });
+    }
+
     internal void Add(Func<IServicePersistence, PreparedApiContribution> prepare) => state.Edit(() => { contributions.Add((_, persistence) => prepare(persistence)); return this; });
     internal void Add(Func<IServiceProcessLifetime, IServicePersistence, PreparedApiContribution> prepare) =>
         state.Edit(() => { contributions.Add(prepare); return this; });

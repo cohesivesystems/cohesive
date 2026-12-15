@@ -125,6 +125,24 @@ public sealed class ServiceImplementationPlan
         });
     }
 
+    /// <summary>Admits an atomic subject command and the repositories selected by its generated dependencies.</summary>
+    /// <typeparam name="T">The finite command outcomes.</typeparam>
+    /// <param name="definition">Owning API.</param>
+    /// <param name="command">Subject projection retaining the exact atomic process.</param>
+    public void ImplementProcess<T>(ApiDefinition definition, ServiceSubjectApi<T> command) where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        var process = command.AtomicModel;
+        var dependencies = new ServiceDependencies().Process(process);
+        Contribute(definition, () =>
+        {
+            var required = dependencies.RepositoryRequirements(process.Definition.Definition);
+            RequireRepositories(required);
+            RequireQueries(dependencies);
+            ImplementServiceOperation(definition, command.Responses.Endpoint, command.Declaration, command.OperationId, required);
+        });
+    }
+
     /// <summary>Admits a typed terminal process endpoint against its exact service authority.</summary>
     /// <typeparam name="TRequest">Command input.</typeparam><typeparam name="TResult">Terminal result.</typeparam>
     /// <param name="definition">Owning API.</param><param name="endpoint">Original typed process endpoint.</param>
@@ -138,7 +156,19 @@ public sealed class ServiceImplementationPlan
         ImplementServiceOperation(definition, endpoint, service, endpoint.OperationId);
     }
 
-    void ImplementServiceOperation(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionDocument service, string operationId)
+    /// <summary>Admit the exact entity repository for a protected subject read.</summary>
+    public void ImplementRead(ApiDefinition definition, ServiceSubjectRead read)
+    {
+        ArgumentNullException.ThrowIfNull(read);
+        Contribute(definition, () =>
+        {
+            RequireRepositories([read.Observation]);
+            ImplementCore(definition, read.Endpoint, read.Operation.Query, read.Observation, new(read.Declaration, read.Operation));
+        });
+    }
+
+    void ImplementServiceOperation(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionDocument service, string operationId,
+        ImmutableArray<ValueContract> atomicRepositories = default)
     {
         ArgumentNullException.ThrowIfNull(endpoint); ArgumentNullException.ThrowIfNull(service);
         var operation = service.GetDefinition<ServiceDefinition>().Operations.SingleOrDefault(item => item.Id == operationId);
@@ -150,10 +180,11 @@ public sealed class ServiceImplementationPlan
         };
         if (endpoint.Id.Value != ServiceApiProjection.OperationIdentity(service.Reference, operationId))
             throw Error("services.api.operationMismatch", $"Endpoint '{endpoint.Id}' does not project service operation '{operationId}'.");
-        ImplementCore(definition, endpoint, execution, null, new(service, operation!));
+        ImplementCore(definition, endpoint, execution, null, new(service, operation!), atomicRepositories);
     }
 
-    void ImplementCore(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionReference? execution, ValueContract? repository, ServiceEndpointOperation? service = null)
+    void ImplementCore(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionReference? execution, ValueContract? repository, ServiceEndpointOperation? service = null,
+        ImmutableArray<ValueContract> atomicRepositories = default)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         state.Edit(() =>
@@ -162,7 +193,7 @@ public sealed class ServiceImplementationPlan
                 throw Error("services.api.foreignEndpoint", $"Endpoint '{endpoint.Id}' is not from the declared API.");
             if (!supplied.Add(endpoint.Id))
                 throw Error("services.api.duplicateImplementation", $"Endpoint '{endpoint.Id}' has competing implementations.");
-            implementations.Add(new(endpoint.Operation, execution, repository) { Service = service });
+            implementations.Add(new(endpoint.Operation, execution, repository) { Service = service, AtomicRepositories = atomicRepositories });
             return this;
         });
     }

@@ -9,7 +9,10 @@ using Cohesive.Processes.IR;
 using Cohesive.Relations.Serialization;
 using Cohesive.Semantics;
 using Cohesive.Transitions.IR;
+using ModelContextProtocol;
 using ModelContextProtocol.Server;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Cohesive.Adapters.Mcp.Development;
 
@@ -22,23 +25,10 @@ public sealed record DevelopmentGuide(string Version, string Content);
 public static class DevelopmentMcpServer
 {
     static readonly string Version = typeof(DevelopmentMcpServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
-    internal const string ExternalPostgresTopic = "external-postgres";
-    internal const string ProviderTopic = "provider-requests";
-    internal static readonly DevelopmentGuide ProviderGuide = new(Version,
-        "Use Cohesive.Integrations for external keyed JSON commands. BindIdempotentJson checks the original key " +
-        "before submitting. Declare Failure<T> for a terminal business rejection on both submit and lookup. " +
-        "Transport errors, unmapped statuses and unreadable replies propagate. Keep the same key and payload " +
-        "for recovery. The host owns durable admission, scheduling and committing the local decision.\\n\\n" +
-        "Run this .NET 10 console program with Cohesive.Integrations installed. It prints Unsupported format twice " +
-        "with one POST. The second call recovers the rejection by key.\\n```csharp\\n" + ReadResource("ProviderRequests.cs") + "```");
     static readonly DevelopmentGuide DefaultGuide = new(Version, ReadResource("AuthoringGuide.md"));
-    internal static readonly DevelopmentGuide ExternalPostgresGuide = new(Version,
-        "Typed relation over externally owned PostgreSQL tables. The writer owns the DDL. " +
-        "ReadTable binds existing rows without creating or migrating tables. Set bounds for your actual workload.\n\n" +
-        "On a disposable PostgreSQL database, have its owner run:\n```sql\n" + ReadResource("writer.sql") + "```\n" +
-        "In a .NET 10 console project referencing Cohesive.Adapters.Postgres, use this Program.cs. " +
-        "Set METER_DATABASE to its Npgsql connection string and run dotnet run -- 7. " +
-        "Expected: [{\"MeterId\":1}].\n```csharp\n" + ReadResource("ExternalPostgres.cs") + "```");
+
+    internal static DevelopmentGuide Learn(string topic, string? query) =>
+        new(Version, Sdk.Discovery.SdkCatalog.Learn(topic, query));
 
     /// <summary>Creates the standalone server's conventional validator configuration.</summary>
     /// <param name="root">Repository root.</param>
@@ -84,15 +74,23 @@ public static class DevelopmentMcpServer
         ArgumentException.ThrowIfNullOrWhiteSpace(guide.Version);
         ArgumentException.ThrowIfNullOrWhiteSpace(guide.Content);
         var tools = new DevelopmentTools(workspace, guide);
+        // Positional record fields are required by the advertised schema even when nullable.
+        // Keep nulls on the wire, including the last page's nextOffset.
+        var serializer = new JsonSerializerOptions(McpJsonUtilities.DefaultOptions)
+        {
+            DefaultIgnoreCondition = JsonIgnoreCondition.Never
+        };
+        McpServerTool Tool(Delegate method) => McpServerTool.Create(method, new() { SerializerOptions = serializer });
+
         return new()
         {
             ServerInfo = new() { Name = "cohesive-development", Version = Version },
             ServerInstructions = "Use learn for host guidance and runnable authoring examples without a snapshot. Call workspace for exported semantics and retain snapshotId. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
             ToolCollection =
             [
-                McpServerTool.Create(tools.Workspace), McpServerTool.Create(tools.Lookup), McpServerTool.Create(tools.Resolve),
-                McpServerTool.Create(tools.Inspect), McpServerTool.Create(tools.Check),
-                McpServerTool.Create(tools.Compare), McpServerTool.Create(tools.Learn), McpServerTool.Create(tools.References), McpServerTool.Create(tools.Impact), McpServerTool.Create(tools.Compatibility)
+                Tool(tools.Workspace), Tool(tools.Lookup), Tool(tools.Resolve),
+                Tool(tools.Inspect), Tool(tools.Check),
+                Tool(tools.Compare), Tool(tools.Learn), Tool(tools.References), Tool(tools.Impact), Tool(tools.Compatibility)
             ]
         };
     }
