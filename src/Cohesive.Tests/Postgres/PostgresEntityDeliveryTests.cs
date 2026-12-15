@@ -205,6 +205,7 @@ public sealed class PostgresEntityDeliveryTests
         Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, new() { RetryAfter = TimeSpan.Zero }));
         Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, new() { RetryAfter = TimeSpan.FromSeconds(1.2) }));
         Assert.Throws<ArgumentException>(() => fixture.Worker(client, new() { DueColumn = "delivery_key" }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, new() { MaximumRetryDelay = TimeSpan.FromSeconds(1) }));
         Assert.Throws<ArgumentException>(() => fixture.Worker(client, wrongContract: true));
         using var worker = fixture.Worker(client);
         using var tx = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
@@ -990,6 +991,109 @@ public sealed class PostgresEntityDeliveryTests
         {
             await using var drop = database.CreateCommand($"DROP TABLE IF EXISTS {table}");
             await drop.ExecuteNonQueryAsync();
+        }
+    }
+    public sealed record Resolution(string Key, string Original, DecisionState State, string Reference);
+
+    static EntityDecisionEffect<Review,Input,Receipt,Resolution,bool> Consume(
+        DomainEntity<Review> jobs, RequestHandle<Input,Receipt> request)
+    {
+        var complete = jobs.Transition<Resolution,bool>(new("studio/consume"), new("1"), t => t
+            .Requires((j, d) => j.State == DecisionState.Pending && j.Key == d.Key && j.Reference == d.Original, (_, _) => false)
+            .Set(new("save-state"), j => j.State, (_, d) => d.State)
+            .Set(new("save-result"), j => j.Reference, (_, d) => d.Reference)
+            .Set(j => j.Key, "")
+            .Return(true));
+        return jobs.DecisionEffect(request, j => j.Key, j => new Input(j.Reference), complete,
+            consumed: (j, key, input) => new Resolution(key, input.Source, j.State, j.Reference));
+    }
+
+    [Fact]
+    public void ConsumptionRequiresClearedKeyAndExactTerminalReadback()
+    {
+        var effect = Consume(new DomainModelBuilder().Entity<Review>("studio/review"),
+            new Exports().Render.Failure<Refusal>("refused"));
+        var done = new Review("a", "one", "", DecisionState.Accepted, "done");
+        var resolution = new Resolution("k", "old", done.State, done.Reference);
+        Assert.True(effect.ConsumesKey);
+        Assert.Throws<InvalidOperationException>(() => effect.Retains(done, "k", resolution));
+        Assert.True(effect.Retains(done, "k", new("old"), resolution));
+        Assert.False(effect.Retains(done, "other", new("old"), resolution));
+        Assert.False(effect.Retains(done, "k", new("other"), resolution));
+        Assert.False(effect.Retains(done with { Reference = "wrong" }, "k", new("old"), resolution));
+        Assert.False(effect.Retains(done with { Key = "k" }, "k", new("old"), resolution));
+        Assert.False(effect.Retains(done with { Key = "next" }, "k", new("old"), resolution));
+        Assert.False(effect.Retains(done with { State = DecisionState.Pending }, "k", new("old"),
+            resolution with { State = DecisionState.Pending }));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ConsumedPostReplaysWithCappedLeaseAndFencesEarlierReplies()
+    {
+        await using var database = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = $"consume_{Guid.NewGuid():N}";
+        var jobs = new DomainModelBuilder().Entity<Review>("studio/review");
+        var storage = PostgresPersistenceBindings.Define(new("studio"), b =>
+            b.Entity(jobs, PostgresEntityRepositoryMapping.For(jobs).Table("public", table)
+                .Identity(j => j.Id, "id").Partition(j => j.Tenant, "tenant").Column(j => j.Key, "key")
+                .Column(j => j.State, "state").Column(j => j.Reference, "reference").Build())).Bind(database, "studio");
+        var request = new Exports().Render.Failure<Refusal>("refused");
+        var effect = Consume(jobs, request);
+        var posts = new List<(string Key, string Source)>();
+        using var client = Client(async (message, ct) =>
+        {
+            var key = message.Headers.GetValues("Idempotency-Key").Single();
+            var input = await message.Content!.ReadFromJsonAsync<Input>(ct);
+            posts.Add((key, input!.Source));
+            if (posts.Count == 1) throw new HttpRequestException("lost after commit");
+            if (key == "late")
+                await Sql($"UPDATE {table} SET key='next', delivery_key=NULL, observation_version=10, next_attempt=now()");
+            return key == "next" ? new HttpResponseMessage(HttpStatusCode.UnprocessableEntity) : Accepted("new");
+        });
+        var provider = request.BindIdempotentPost(client, "render", "refused", HttpStatusCode.UnprocessableEntity, new Refusal("declined"));
+        PostgresDeliveryWorker Worker() => storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
+            routes.Bind(effect, provider, (key, input, result) => result switch
+            {
+                ProviderDecision<Receipt,Refusal>.Accepted ok => new Resolution(key, input.Source, DecisionState.Accepted, ok.Receipt.Reference),
+                ProviderDecision<Receipt,Refusal>.Rejected => new Resolution(key, input.Source, DecisionState.Refused, input.Source),
+                _ => throw new JsonException()
+            }), new() { MaximumRetryDelay = TimeSpan.FromSeconds(3) });
+
+        async Task Sql(string sql)
+        {
+            await using var command = database.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+        async Task<object?> Scalar(string sql)
+        {
+            await using var command = database.CreateCommand(sql);
+            return await command.ExecuteScalarAsync();
+        }
+        try
+        {
+            await Sql($"""
+                CREATE TABLE {table}(id text, tenant text, key text NOT NULL, state text NOT NULL,
+                    reference text NOT NULL, observation_version bigint NOT NULL, next_attempt timestamptz NOT NULL DEFAULT now(),
+                    delivery_key text, delivery_attempts integer NOT NULL DEFAULT 0, PRIMARY KEY(tenant,id));
+                INSERT INTO {table} VALUES ('a','one','k','Pending','old',7,now(),NULL,10);
+                """);
+            using (var first = Worker())
+                Assert.Equal(1, (await first.RunBatchAsync()).Deferred);
+            Assert.Equal(true, await Scalar($"SELECT delivery_key='k' AND next_attempt <= clock_timestamp()+interval '3 seconds' FROM {table}"));
+            await Sql($"UPDATE {table} SET next_attempt=now()");
+            using var restarted = Worker();
+            Assert.Equal(1, (await restarted.RunBatchAsync()).Recorded);
+            Assert.Equal(true, await Scalar($"SELECT key='' AND delivery_key IS NULL AND delivery_attempts=0 AND state='Accepted' AND reference='new' AND observation_version=8 FROM {table}"));
+            Assert.Equal(0, await restarted.RunOnceAsync());
+            await Sql($"UPDATE {table} SET key='late', state='Pending', observation_version=9");
+            Assert.Equal(1, (await restarted.RunBatchAsync()).Superseded);
+            Assert.Equal(1, (await restarted.RunBatchAsync()).Recorded);
+            Assert.Equal(true, await Scalar($"SELECT key='' AND delivery_key IS NULL AND state='Refused' AND reference='new' AND observation_version=11 FROM {table}"));
+            Assert.Equal([("k","old"), ("k","old"), ("late","new"), ("next","new")], posts);
+        }
+        finally
+        {
+            await Sql($"DROP TABLE IF EXISTS {table}");
         }
     }
 }

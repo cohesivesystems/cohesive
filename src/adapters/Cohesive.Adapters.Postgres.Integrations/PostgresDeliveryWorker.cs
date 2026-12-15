@@ -92,7 +92,8 @@ public sealed class PostgresDeliveryWorker : BackgroundService
             UPDATE {table} e SET
                 delivery_key = COALESCE(e.delivery_key, CASE due.route {keys} END),
                 delivery_attempts = e.delivery_attempts + 1,
-                {due} = clock_timestamp() + $3::interval * (1 << LEAST(5, GREATEST(0, e.delivery_attempts - 1)))
+                {due} = clock_timestamp() + LEAST($4::interval,
+                    $3::interval * (1 << LEAST(5, GREATEST(0, e.delivery_attempts - 1))))
             FROM due WHERE e.{scope} = $1 AND e.{id} = due.subject
             RETURNING {columns}, e.{mapping.VersionColumn.ToSql(dialect)}, e.xmin, due.route, e.{id}, e.delivery_key, e.delivery_attempts
             """;
@@ -167,6 +168,8 @@ public sealed class PostgresDeliveryWorker : BackgroundService
             command.Parameters.AddWithValue(partition);
             command.Parameters.AddWithValue(options.Parallelism);
             command.Parameters.AddWithValue(options.RetryAfter);
+            // PostgreSQL LEAST ignores a null bound, preserving the existing exponential schedule.
+            command.Parameters.AddWithValue((object?)options.MaximumRetryDelay ?? DBNull.Value);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {

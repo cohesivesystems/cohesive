@@ -48,8 +48,8 @@ services.AddHostedService(_ => storage.DeliverFrom(jobs, "studio-a", logger, rou
 - Store non-null text keys and receipts, using the empty string for a missing receipt. Add the three unmapped columns below to the same table. Choose another column with `PostgresDeliveryOptions.DueColumn`. No extra intent table or admission call is needed.
 - Selectors name direct mapped fields. The first eligible request in declaration order wins for each due row. Bind each [portable request effect](../../Cohesive.Integrations/README.md#entity-request-effects) to its exact provider contract. The claim query uses the same field tests as offline inspection. The full transition runs under lock with the actual receipt. Supply a trusted worker identity through `context` when required.
 - Each pass claims up to `Parallelism` rows (default 32) in the specified partition, skipping locked rows. Startup and the first manual pass validate mapped columns, scheduling metadata and partition plus identity uniqueness. A partition can be empty.
-- The first claim pins the provider key before HTTP. A changed selector or stored key that disagrees with the pin parks the row before lookup. A successful transition must retain the exact receipt and key. That same transaction clears the pin and resets the schedule so the next step can run immediately.
-- Lookup precedes submission. The lease defaults to two seconds and must exceed the combined lookup and submission timeout (one second by default) by at least 250 ms. Allow additional time for database latency. The first two claims use the base lease. Further claims double it up to 32 times the base. Attempts persist across restarts.
+- The first claim pins the provider key before HTTP. A changed selector or stored key that disagrees with the pin parks the row before lookup. By default a successful transition must retain the exact receipt and key. A decision can explicitly consume its key as described below. That same transaction clears the pin and resets the schedule so the next step can run immediately.
+- Lookup precedes submission for providers with a lookup route. POST-only bindings repeat the original submission. The lease defaults to two seconds and must exceed the combined lookup and submission timeout (one second by default) by at least 250 ms. Allow additional time for database latency. The first two claims use the base lease. Further claims double it up to 32 times the base. Set `MaximumRetryDelay` to cap the delay further, or set it equal to `RetryAfter` for a fixed lease. A smaller cap fails registration. This limits time to eligibility, not end-to-end latency. Attempts persist across restarts.
 - `RunOnceAsync` counts claims. Use `RunBatchAsync` to distinguish recorded, deferred, parked and superseded work. Invalid rows are parked with `next_attempt = 'infinity'`. After reconciliation, reset both the due time and the attempt count as shown below. Preserve the pin. Late replies and parking operations are fenced by the claim version.
 - Keep input, obligation, provider and meaning stable. The pin starts at first claim and covers only the outstanding key. Retain pending rows. Providers must deduplicate concurrent attempts and retain results throughout recovery. A lease reduces overlap but cannot guarantee one HTTP request.
 
@@ -130,3 +130,34 @@ the transition the worker checks that the key is unchanged, the row left the pen
 and the retained projection equals the entire decision by value. Use a record with value
 equality and validate provider fields in the projection. Unknown replies must never be
 translated to a refusal. The same leases, lookup, key pinning and version fencing apply.
+
+### Consuming an outstanding key
+
+A repeatable operation may clear its outstanding key as part of the completion transition.
+Use a fresh identity for the next operation, even after a refusal. For a renderer that replaces
+a document reference, the provider returns only the new reference. The transition can also
+require the original reference and the pinned key.
+
+```csharp
+var effect = jobs.DecisionEffect(render,
+    key: j => j.Key, input: j => new Input(j.Reference), record: complete,
+    consumed: (j, key, input) => new Resolution(key, input.Source, j.State, j.Reference));
+var provider = render.BindIdempotentPost(client, "render", "refused",
+    HttpStatusCode.UnprocessableEntity, new Refusal("declined"));
+routes.Bind(effect, provider, (key, input, decision) => decision switch
+{
+    ProviderDecision<Receipt, Refusal>.Accepted ok =>
+        new Resolution(key, input.Source, DecisionState.Accepted, ok.Receipt.Reference),
+    ProviderDecision<Receipt, Refusal>.Rejected =>
+        new Resolution(key, input.Source, DecisionState.Refused, input.Source),
+    _ => throw new JsonException()
+});
+```
+
+The key and typed input come from the versioned claim. Treat the input as immutable.
+The worker fences late replies before applying the transition. Under the same lock it checks
+that the key became the empty string, the pending guard no longer holds and the reconstructed
+decision equals the projected one. Read outcome fields from the resulting entity. Use the
+original key and input only for correlation. A mismatch rolls back completion and triggers
+a fenced parking attempt. The reconstruction function is application code and is trusted
+to represent persisted state accurately. The provider still needs to deduplicate submissions.

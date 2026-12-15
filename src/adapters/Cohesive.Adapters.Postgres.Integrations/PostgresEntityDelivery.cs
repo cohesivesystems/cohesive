@@ -18,6 +18,8 @@ public sealed record PostgresDeliveryOptions
     public int Parallelism { get; init; } = 32;
     /// <summary>Time from claim until the same row can be claimed again.</summary>
     public TimeSpan RetryAfter { get; init; } = TimeSpan.FromSeconds(2);
+    /// <summary>Optional upper bound on the claim delay, at least RetryAfter. Equal values disable backoff.</summary>
+    public TimeSpan? MaximumRetryDelay { get; init; }
     /// <summary>Combined timeout for provider lookup and submission.</summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(1);
     /// <summary>Time between scans when idle or recovering from a transient database error.</summary>
@@ -33,6 +35,8 @@ public sealed record PostgresDeliveryOptions
                 throw new ArgumentOutOfRangeException(name, "Use a positive duration in milliseconds within Int32 range.");
         if (RetryAfter - RequestTimeout < TimeSpan.FromMilliseconds(250))
             throw new ArgumentOutOfRangeException(nameof(RetryAfter), "Allow at least 250 ms beyond RequestTimeout for recording.");
+        if (MaximumRetryDelay is { } maximum && maximum < RetryAfter)
+            throw new ArgumentOutOfRangeException(nameof(MaximumRetryDelay), "The cap must cover the initial claim lease.");
         var due = PostgresSqlDialect.Identifier(DueColumn);
         if (due.Value is "delivery_key" or "delivery_attempts" ||
             mapping.VersionColumn.Value is "delivery_key" or "delivery_attempts" ||
@@ -122,13 +126,13 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         if (entity != effect.Entity || plan.Request != request.Definition)
             throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(request));
         var target = Column(plan.Receipt, PostgresRelationQueryScalarType.Text);
-        BindCore(target, plan.Key, plan.Input, plan.Conditions, effect.Record, effect.Prepare, request, receipt =>
+        BindCore(target, plan.Key, plan.Input, plan.Conditions, effect.Record, effect.Prepare, request, (_, _, receipt) =>
         {
             var expected = effect.Reference(receipt);
             if (string.IsNullOrWhiteSpace(expected))
                 throw new JsonException("Missing provider receipt reference.");
             return (receipt, expected);
-        }, effect.Retains);
+        }, (state, key, _, expected) => effect.Retains(state, key, expected));
     }
 
     /// <summary>Bind a typed terminal success or refusal to one fenced completion transition.</summary>
@@ -138,6 +142,16 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         IdempotentJsonRequest<TInput,ProviderDecision<TResult,TFailure>> request,
         Func<ProviderDecision<TResult,TFailure>,TDisposition> project)
     {
+        ArgumentNullException.ThrowIfNull(project);
+        Bind(effect, request, (_, _, decision) => project(decision));
+    }
+
+    /// <summary>Project a decision with the same pinned key and typed input used for the provider call.</summary>
+    public void Bind<TInput,TResult,TFailure,TDisposition,TOutcome>(
+        EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome> effect,
+        IdempotentJsonRequest<TInput,ProviderDecision<TResult,TFailure>> request,
+        Func<string,TInput,ProviderDecision<TResult,TFailure>,TDisposition> project)
+    {
         ArgumentNullException.ThrowIfNull(effect);
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(project);
@@ -145,9 +159,9 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
             throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(request));
         var key = Column(effect.Key, PostgresRelationQueryScalarType.Text);
         BindCore("decision:" + key, effect.Key, effect.Input, effect.Conditions, effect.Record, effect.Prepare,
-            request, decision =>
+            request, (providerKey, input, decision) =>
             {
-                var value = project(decision) ?? throw new JsonException("Missing provider disposition.");
+                var value = project(providerKey, input, decision) ?? throw new JsonException("Missing provider disposition.");
                 return (value, value);
             }, effect.Retains);
     }
@@ -156,7 +170,8 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         IEnumerable<EffectInputField> fields, IEnumerable<EffectCondition> conditions,
         Transition<TEntity,TCompletion,TOutcome> record,
         Func<ObservationValue,(string Key, TInput Input)> prepare, IdempotentJsonRequest<TInput,TResponse> request,
-        Func<TResponse,(TCompletion Input, TExpected Expected)> project, Func<TEntity,string,TExpected,bool> retains)
+        Func<string,TInput,TResponse,(TCompletion Input, TExpected Expected)> project,
+        Func<TEntity,string,TInput,TExpected,bool> retains)
     {
         var key = Column(identity, PostgresRelationQueryScalarType.Text);
         foreach (var field in fields)
@@ -176,15 +191,15 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(requestTimeout);
             var response = await request.ExecuteAsync(providerKey, payload, timeout.Token).ConfigureAwait(false);
-            var (result, expected) = project(response);
+            var (result, expected) = project(providerKey, payload, response);
 
             return await storage.InTransactionAsync(async tx =>
             {
                 var applied = await transition.ApplyIfCurrentAsync(tx, context(ct), claim.PartitionKey,
                     claim.Entity.EntityId.Value, result, new(providerKey), claim.ConcurrencyToken).ConfigureAwait(false);
                 if (applied == null) return false;
-                if (!retains(applied.State, providerKey, expected))
-                    throw new InvalidOperationException($"Transition did not retain the exact receipt and key for {target}.");
+                if (!retains(applied.State, providerKey, payload, expected))
+                    throw new InvalidOperationException($"Transition failed the completion or key check for {target}.");
                 // We still hold the row lock. Make a dependent effect immediately eligible on commit.
                 var transaction = tx.Borrow(storage);
                 await using var clear = new NpgsqlCommand(release, transaction.Connection, transaction);
