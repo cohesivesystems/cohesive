@@ -54,6 +54,8 @@ jobs:
           diff -u ../rust/src/plan/codec.rs "$generated"
           lake env lean --run Tests/SchemaCodecs.lean > "$generated"
           diff -u ../rust/src/plan/codec_vectors.json "$generated"
+          lake env lean Tests/TransitionCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/transition_vectors.json "$generated"
           lake env lean --run Tests/SMT.lean
       - name: Check Lean SDK and Rust library documentation
         run: |

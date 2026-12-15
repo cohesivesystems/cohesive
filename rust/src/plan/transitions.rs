@@ -1,15 +1,9 @@
 //! Admission, ordered execution over a snapshot, and candidate decisions.
-use super::{Bindings, Catalog, Check, Expr, Kind, Plan, Row, Shape, Value};
-use serde::{Deserialize, Serialize};
+use super::{Bindings, Catalog, Check, Kind, Plan, Row, Value};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
-/// Command fields use the existing input contract. These are the v6+ output contracts.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Outputs {
-    pub(super) event: Shape,
-    pub(super) outcome: String,
-}
+pub(super) use super::codec::{Body, Emission, Outputs};
 
 // An ordinal belongs to this plan only. Endpoints bind status codes to it
 // once at admission. Workflows and JSON Lines use the domain decision directly.
@@ -84,22 +78,6 @@ pub(super) fn statuses(
         codes.push(code);
     }
     Ok(codes)
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(super) enum Emission<F> {
-    Text(Expr<F>),
-    Record(Vec<(String, Expr<F>)>),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Body<F> {
-    Set(F, Expr<F>, Box<Self>),
-    Emit(Emission<F>, Box<Self>),
-    Branch(Expr<F>, Box<Self>, Box<Self>),
-    Ret(String),
 }
 
 impl Bindings<'_> {

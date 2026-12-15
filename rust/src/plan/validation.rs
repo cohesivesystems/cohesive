@@ -1,42 +1,10 @@
 //! Compile refinement and command rules once. Admission is independent of storage and transport.
 use super::{Bindings, Catalog, Check, Expr, Kind, Object, Plan, Row, Shape, Value, expect};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value as Json;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Trigger {
-    Missing,
-    Null,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Test<F> {
-    Predicate(Expr<F>),
-    #[serde(skip)]
-    Range(i64, i64),
-    Length(u32, u32),
-    Count(u32, u32),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Rule<F> {
-    field: F,
-    pub(super) code: String,
-    message: String,
-    test: Test<F>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Contract {
-    defaults: Vec<(String, Trigger, Json)>,
-    rules: Vec<Rule<String>>,
-}
-
-pub(super) use super::codec::{Bounds, Refinement, Refinements};
+pub(super) use super::codec::{Bounds, Refinement, Refinements, Rule, Validation as Contract};
+use super::codec::{Substitution, Test, Trigger};
 
 // The generated representation preserves declaration order. Check catalog
 // identity and binding order before selecting field slots for execution.
@@ -130,9 +98,9 @@ impl Contract {
         refinements: &Refinements,
     ) -> Check<Prepared> {
         let mut defaults = vec![Defaults::default(); command.0.len()];
-        for (field, trigger, raw) in self.defaults {
+        for Substitution(field, trigger, raw) in self.defaults {
             let (i, k) = command.resolve(&field)?;
-            let value = scalar(raw, &k, enums)
+            let value = check_scalar(raw, &k, enums)
                 .map_err(|(_, msg)| format!("{field}: invalid default, {msg}"))?;
             let slot = match trigger {
                 Trigger::Missing => &mut defaults[i].missing,
@@ -228,18 +196,33 @@ pub(super) fn scalar(
     if raw.is_null() {
         return Err(("null", "Null is not allowed.".into()));
     }
+    let value = match raw {
+        Json::String(token) => Value::Text(token),
+        _ => serde_json::from_value(raw).map_err(|_| {
+            let message = match k {
+                Kind::Enum(id) => format!("expected {id} string"),
+                _ => format!("expected {k:?} (integers must fit i64)"),
+            };
+            ("type", message)
+        })?,
+    };
+    check_scalar(value, k, enums)
+}
+
+// Defaults are already decoded by the generated codec. Apply the same
+// kind and token checks to them as to scalars supplied by the caller.
+fn check_scalar(value: Value, k: &Kind, enums: &Catalog) -> Result<Value, (&'static str, String)> {
     if let Kind::Enum(id) = k {
-        let Json::String(token) = raw else {
+        let Value::Text(token) = &value else {
             return Err(("type", format!("expected {id} string")));
         };
-        if !enums[id].cases.iter().any(|(_, wire)| wire == &token) {
+        if !enums[id].cases.iter().any(|(_, wire)| wire == token) {
             return Err(("enum", format!("unknown {id} value")));
         }
-        return Ok(Value::Text(token));
+    } else {
+        let actual = value.kind().map_err(|e| ("type", e))?;
+        expect(actual, k.clone()).map_err(|e| ("type", e))?;
     }
-    let value: Value = serde_json::from_value(raw)
-        .map_err(|_| ("type", format!("expected {k:?} (integers must fit i64)")))?;
-    expect(value.kind().unwrap(), k.clone()).map_err(|e| ("type", e))?;
     Ok(value)
 }
 

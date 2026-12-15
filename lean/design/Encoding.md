@@ -36,8 +36,8 @@ they separate expression scope and result contracts from execution placement.
 Lean's current profile is an ordered tree with explicit child arguments. It has
 no shared node IDs or general DAG, temporal joins, paging or Datalog transport.
 Preserve snapshot order, argument order, projection order and duplicates across
-codecs. [Query JSON](../Cohesive/Portable/Query.lean) alone selects transport
-tags and positional operands.
+codecs. [Query JSON](../Cohesive/Portable/Query.lean) selects relational
+operator tags and uses the shared expression codec for its operands.
 
 [Application IR](../Cohesive/Portable/ApplicationIR.lean) completes the
 typed model for the current executable profile. Like C# [offline composition](../../src/Cohesive.Application/ApplicationModelBuilder.cs)
@@ -229,6 +229,9 @@ checked-in module without running Lean.
 | [EnumSchema](../Cohesive/Model/Enum.lean) | Ordered ID/token pairs and a `u64` revision | Positive revision, nonempty unique IDs and tokens |
 | [Refinement and Bounds](../Cohesive/Model/Validation.lean) plus wire bindings | Inclusive `i64` ranges and `u32` UTF-16 lengths | Ordered bounds, field type, catalog membership and binding order |
 | Wire entity, reference, domain and read | Declared rows and exact selectors, reference edges and projected columns | Key types, distinct identity and partition, target revisions and projection slots |
+| [Wire expressions](../Cohesive/Portable/TransitionWire.lean) | `Expr<F>` with boxed recursive operands | Lexical scope, scalar type, exact case ID and arithmetic permission |
+| Wire outputs, emission and body | Ordered event columns or text, branches and continuations | Key immutability, event layout and declared outcomes on every path |
+| Wire validation and [semantic triggers](../Cohesive/Portable/TransitionIR.lean) | Positional defaults, predicates, length and count | Trigger uniqueness, field type, enum token, bounds and rule identity |
 
 The [schema projection](../Cohesive/Portable/SchemaWire.lean) flattens the
 recursive field list and changes a full enum to a catalog ID. The linked
@@ -238,12 +241,49 @@ types. Rust [checks the catalog](../../rust/src/plan/model.rs) again at
 admission. Generated records deny unknown properties. The `object` and
 `optional` variants serialize inferred query results, but a declared input
 cannot deserialize either variant. The query reader infers the result shape
-and compares it with the submitted result. Runtime rows, expression and
-workflow nodes, validation rules, evaluators and physical query plans still
-use handwritten Rust.
+and compares it with the submitted result. The outer application and operation
+envelopes, runtime rows, workflow and relational operators, admission checks
+and evaluators still use handwritten Rust.
+
+#### Expression and transition projection
+
+[Lowering](../Cohesive/Portable/TransitionLower.lean) checks the indexed IR.
+[Projection](../Cohesive/Portable/TransitionJson.lean) erases result indices
+and maps each field to a lexical root. Transition names, query paths and
+workflow names share one expression tree. Rust resolves them to slots in the
+corresponding row. For example, the Inventory test `cmd.change == .reserve`
+travels as
+
+```json
+{"eq":[{"command":"change"},{"case":["inventory/change","reserve"]}]}
+```
+
+The case ID is `reserve`. A supplied command or default uses the external
+token `Reserve`. The generated decoder accepts only scalar literals and
+defaults. A malformed non-scalar default now fails during decoding. Rust
+still checks the field's kind and enum membership at admission.
+
+Constructor names in the wire declarations are persisted tags. Anonymous
+constructor arguments give Lean's derived JSON writer positional payloads,
+which the generator reflects into Serde variants. A direct recursive edge
+uses `Box<Self>`. The event payload is untagged for compatibility, so a text
+expression is an object and a record event is an ordered array of pairs.
+A prepared rule can carry a range from the catalog. Serde skips this
+runtime variant in both directions.
 
 #### C# contracts and differences
 
+- C# [transition nodes](../../src/Cohesive.Transitions/IR/TransitionNodes.cs)
+  have stable [discriminators](../../src/Cohesive.Transitions/IR/TransitionWireNames.cs)
+  and [separate validation](../../src/Cohesive.Transitions/IR/TransitionDefinitionDocuments.cs).
+  Lean's portable profile uses a smaller tree of assignments, emission intents,
+  branches and terminal outcomes. C# lexical lets, sparse collection patches,
+  machine movement and per-node trace IDs remain outside this profile.
+- The C# [capability tests](../../src/Cohesive.Tests/ExecutionKernel/TransitionExpressionLanguageClosureTests.cs)
+  check the admitted operators against the reference executor. The Lean vectors
+  exercise each current expression tag. Rust checks both branches even if one
+  is unreachable. Evaluation reads the original snapshot and follows only the
+  selected path. Arithmetic requires the verified transition profile.
 - The C# [wire equivalence tests](../../src/Cohesive.Tests/Model/EnumWireSemanticsTests.cs)
   distinguish matching serialized tokens from definition identity. Lean and
   Rust preserve case IDs, tokens and their order. Admission requires exact
@@ -261,21 +301,25 @@ use handwritten Rust.
 
 #### Regenerate and verify
 
-From `lean/`, run
+From `lean/` with Z3 on `PATH`, run
 
 ```sh
-lake build Cohesive.Portable
+lake build
 lake env lean --run Codegen/Codecs.lean > ../rust/src/plan/codec.rs
 rustfmt --edition 2024 ../rust/src/plan/codec.rs
 lake env lean --run Tests/SchemaCodecs.lean > ../rust/src/plan/codec_vectors.json
+lake env lean Tests/TransitionCodecs.lean > ../rust/src/plan/transition_vectors.json
 cargo test --manifest-path ../rust/Cargo.toml --locked codec_tests
 ```
 
-CI compares both generated files against a fresh export. The
-[Lean fixture](../Tests/SchemaCodecs.lean) covers integer limits, a Unicode
-token, nested query output, selectors and a renamed read column.
-[Rust tests](../../rust/src/plan/codec_tests.rs) round-trip that fixture and
-exercise invalid inputs. The [pin test](../Tests/DefinitionPins.lean) checks
+CI regenerates the Rust source and both fixtures and checks for drift.
+The [schema fixture](../Tests/SchemaCodecs.lean) covers integer limits, a
+Unicode token, nested query output, selectors and a renamed read column.
+The [transition fixture](../Tests/TransitionCodecs.lean) verifies two models
+and records Lean decisions for stock changes, rejections, missing fields and
+explicit nulls. [Rust tests](../../rust/src/plan/codec_tests.rs) round-trip
+the contracts, compare complete decisions and reject malformed inputs.
+The [pin test](../Tests/DefinitionPins.lean) checks
 the reverse direction with Rust-produced references.
 
 ## Codec rollout and acceptance

@@ -11,7 +11,7 @@ adds a custom HTTP adapter and PostgreSQL process-step receipts.
 | Module | Responsibility |
 | --- | --- |
 | [plan](src/plan/mod.rs) | Decode the envelope, check its digest and prepare one immutable revision |
-| [codec](src/plan/codec.rs) | Generated Serde types for exact references, shapes, enums, refinements, entity catalogs and reads |
+| [codec](src/plan/codec.rs) | Generated Serde types for references, schemas, entity catalogs, reads, expressions, validation and transition programs |
 | [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
 | [entities](src/plan/entities.rs) and [reads](src/plan/reads.rs) | Resolve partitioned identities, link references and prepare the projected GET result |
 | [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
@@ -350,7 +350,7 @@ The workflow depends on the order summary, reservation, submit and
 compensation operations, the result enum and quantity refinement. Editing
 the submit guard changes the submit and fulfillment fingerprints. Moving
 a route changes only application identity. The [codec generator](../lean/Codegen/Codecs.lean)
-projects reference and schema declarations into Rust. See the
+projects reference, schema and transition declarations into Rust. See the
 [regeneration and verification steps](../lean/design/Encoding.md#regenerate-and-verify)
 when extending the contracts.
 
@@ -853,7 +853,8 @@ failed checks stop publication. A satisfying model is replayed through Lean's
 Run `python3 Tests/Runtime.py` from `lean/` with the release binaries on PATH.
 The suite compares Lean decisions to HTTP, tests malformed artifacts, checks
 concurrent activation and exercises reload failures in a disposable directory.
-[Generated codecs](src/plan/codec.rs) decode schema records and references.
+[Generated codecs](src/plan/codec.rs) decode schemas, references, validation,
+expression trees and transition programs on both native and Wasm targets.
 [Admission](src/plan/mod.rs) still links and validates the model in Rust.
 These conformance examples provide evidence for the tested subset without
 establishing formal equivalence.

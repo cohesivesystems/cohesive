@@ -15,11 +15,11 @@ open Lean (Json toJson)
 private def node (tag : String) (children : Array Json) :=
   Json.mkObj [(tag, .arr children)]
 
-private def term (e : Term k) := Wire.expression (Wire.selection toJson) e
+private def term (e : Term k) := toJson (Wire.expression Wire.selection e)
 
 private def column : {k : Contract} → Column k → Json
   | .scalar _, e => term e
-  | .object _, field | .optional _, field | .collection _, field => Wire.selection toJson field
+  | .object _, field | .optional _, field | .collection _, field => toJson (Wire.selection field)
 
 private def projection (encode : ∀ {k}, f k → Json) :
     Projection f s → List (String × Json)

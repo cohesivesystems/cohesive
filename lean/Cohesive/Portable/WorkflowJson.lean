@@ -12,12 +12,14 @@ open Lean (Json toJson)
 
 private def node (tag : String) (value : Json) := Json.mkObj [(tag, value)]
 
-private def field : Field → Json
-  | .request name => .str name
-  | .row name => .str ("$row." ++ name)
+private def fieldName : Field → String
+  | .request name => name
+  | .row name => "$row." ++ name
+
+private def field (f : Field) : Json := .str (fieldName f)
 
 private def test (p : Test .flag) : Json :=
-  Wire.expression (fun f => node "entity" (field f)) p
+  toJson (Wire.expression (fun f => .entity (fieldName f)) p)
 
 private def arguments (args : Arguments) : Json :=
   Json.mkObj <| args.map fun (name, arg) => (name, match arg with

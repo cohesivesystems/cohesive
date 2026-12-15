@@ -1,23 +1,10 @@
 //! Resolve field references once and evaluate expressions against two immutable rows.
 use super::{Catalog, Check, Kind, Shape, Value, expect};
-use serde::Deserialize;
 
-/// A field operand starts as a wire name and becomes a slot after type checking.
-/// The two bindings keep independent layouts, even when field names coincide.
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Expr<F> {
-    Lit(Value),
-    Case(String, String),
-    Entity(F),
-    Command(F),
-    Eq(Box<Self>, Box<Self>),
-    Le(Box<Self>, Box<Self>),
-    Add(Box<Self>, Box<Self>),
-    Sub(Box<Self>, Box<Self>),
-    Both(Box<Self>, Box<Self>),
-    Choose(Box<Self>, Box<Self>, Box<Self>),
-}
+// The field operand starts as a name or query path. Binding resolves it to
+// a slot relative to the selected row, even when both rows share names.
+pub(super) use super::codec::Expr;
+
 pub(super) struct Bindings<'a> {
     // Only v7 transition expressions carry overflow verification.
     pub(super) arithmetic: bool,

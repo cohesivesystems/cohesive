@@ -1,4 +1,4 @@
-//! Cross-language contract vectors emitted by lean/Tests/SchemaCodecs.lean.
+//! Cross-language vectors from lean/Tests/{Schema,Transition}Codecs.lean.
 //! CI checks the fixture against Lean. Cargo tests need only the checked-in bytes.
 use super::{codec::*, model::enum_catalog};
 use serde::{Serialize, de::DeserializeOwned};
@@ -86,4 +86,98 @@ fn malformed_inputs_fail_at_decode_or_admission() {
     data["checks"]["schemas"][0]["bounds"] = json!({"range":[2,1]});
     let checks: Refinements = round_trip(&data["checks"]);
     assert!(checks.rules(&command, &checks.command).is_err());
+}
+
+fn transitions() -> Value {
+    serde_json::from_str(include_str!("transition_vectors.json")).unwrap()
+}
+
+#[test]
+fn generated_programs_match_lean_decisions() {
+    let data = transitions();
+    let _: Outputs = round_trip(&data["inventory"]["outputs"]);
+    for (name, cases) in [("inventory", "stock"), ("label", "labels")] {
+        let model = &data[name];
+        let _: Expr<String> = round_trip(&model["invariant"]);
+        let _: Vec<(Expr<String>, String)> = round_trip(&model["guards"]);
+        let _: Body<String> = round_trip(&model["body"]);
+        let _: Validation = round_trip(&model["validation"]);
+
+        let decoded: super::Model = serde_json::from_value(model.clone()).unwrap();
+        let plan = decoded
+            .prepare(super::RepositoryKind::AtomicEntity)
+            .unwrap();
+        let decisions = data[cases].as_array().unwrap();
+        assert!(!decisions.is_empty());
+        for case in decisions {
+            let mut expected = case.as_object().unwrap().clone();
+            let Value::Object(snapshot) = expected.remove("before").unwrap() else {
+                panic!("expected a Lean snapshot")
+            };
+            let before = plan.snapshot(snapshot).unwrap();
+            let cmd = plan
+                .command_row(expected.remove("command").unwrap())
+                .map_err(|e| e.first())
+                .unwrap();
+            let decision = plan.decide(&before, &cmd).unwrap();
+            assert_eq!(
+                serde_json::to_value(decision.response(&plan)).unwrap(),
+                Value::Object(expected)
+            );
+        }
+    }
+}
+
+#[test]
+fn reject_unknown_tags_bad_arities_and_runtime_only_values() {
+    for invalid in [
+        json!({"mul":[{"lit":1},{"lit":2}]}),
+        json!({"choose":[{"lit":true},{"lit":false}]}),
+        json!({"case":["inventory/change"]}),
+        json!({"lit":null}),
+        json!({"lit":9223372036854775808_u64}),
+        json!({"lit":true,"command":"other"}),
+    ] {
+        assert!(serde_json::from_value::<Expr<String>>(invalid).is_err());
+    }
+    for invalid in [
+        json!({"set":["label",{"lit":"missing continuation"}]}),
+        json!({"emit":[{"text":{"lit":"nested tag"}},{"ret":"ok"}]}),
+        json!({"emit":[[["label"]],{"ret":"ok"}]}),
+    ] {
+        assert!(serde_json::from_value::<Body<String>>(invalid).is_err());
+    }
+    assert!(serde_json::from_value::<Test<String>>(json!({"range":[1,2]})).is_err());
+    assert!(serde_json::to_value(Test::<usize>::Range(1, 2)).is_err());
+    assert!(serde_json::from_value::<Test<String>>(json!({"count":[0,4294967296_u64]})).is_err());
+    assert!(serde_json::from_value::<Substitution>(json!(["x", "nullValue", "v"])).is_err());
+    assert!(serde_json::from_value::<Substitution>(json!(["x", "null", null])).is_err());
+}
+
+#[test]
+fn admission_checks_even_unselected_branches_and_boundaries() {
+    fn rejects(raw: &Value, reason: &str) {
+        let model: super::Model = serde_json::from_value(raw.clone()).unwrap();
+        let error = model
+            .prepare(super::RepositoryKind::AtomicEntity)
+            .err()
+            .unwrap();
+        assert!(error.contains(reason), "{error}");
+    }
+    let data = transitions();
+    let mut label = data["label"].clone();
+    label["body"] = json!({"branch":[{"lit":true},{"ret":"ok"},{"ret":"other"}]});
+    rejects(&label, "undeclared outcome");
+    label["body"]["branch"][2] =
+        json!({"set":["label",{"add":[{"lit":1},{"lit":2}]},{"ret":"ok"}]});
+    rejects(&label, "arithmetic requires");
+    let mut inventory = data["inventory"].clone();
+    inventory["body"]["emit"][1]["branch"][0]["eq"][1]["case"][1] = json!("Reserve");
+    rejects(&inventory, "unknown case");
+    let mut inventory = data["inventory"].clone();
+    inventory["body"]["emit"][0]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    rejects(&inventory, "event: expected field");
 }

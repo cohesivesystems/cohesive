@@ -134,3 +134,96 @@ pub(crate) struct Read {
     pub(in crate::plan) target_revision: u64,
     pub(in crate::plan) columns: Vec<(String, String)>,
 }
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Expr<F> {
+    #[serde(rename = "add")]
+    Add(Box<Self>, Box<Self>),
+    #[serde(rename = "both")]
+    Both(Box<Self>, Box<Self>),
+    #[serde(rename = "case")]
+    Case(String, String),
+    #[serde(rename = "choose")]
+    Choose(Box<Self>, Box<Self>, Box<Self>),
+    #[serde(rename = "command")]
+    Command(F),
+    #[serde(rename = "entity")]
+    Entity(F),
+    #[serde(rename = "eq")]
+    Eq(Box<Self>, Box<Self>),
+    #[serde(rename = "le")]
+    Le(Box<Self>, Box<Self>),
+    #[serde(rename = "lit")]
+    Lit(super::model::Value),
+    #[serde(rename = "sub")]
+    Sub(Box<Self>, Box<Self>),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Outputs {
+    pub(in crate::plan) event: Shape,
+    pub(in crate::plan) outcome: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Emission<F> {
+    Text(Expr<F>),
+    Record(Vec<(String, Expr<F>)>),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Body<F> {
+    #[serde(rename = "branch")]
+    Branch(Expr<F>, Box<Self>, Box<Self>),
+    #[serde(rename = "emit")]
+    Emit(Emission<F>, Box<Self>),
+    #[serde(rename = "ret")]
+    Ret(String),
+    #[serde(rename = "set")]
+    Set(F, Expr<F>, Box<Self>),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Trigger {
+    #[serde(rename = "missing")]
+    Missing,
+    #[serde(rename = "null")]
+    Null,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct Substitution(
+    pub(in crate::plan) String,
+    pub(in crate::plan) Trigger,
+    pub(in crate::plan) super::model::Value,
+);
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Test<F> {
+    #[serde(rename = "count")]
+    Count(u32, u32),
+    #[serde(rename = "length")]
+    Length(u32, u32),
+    #[serde(rename = "predicate")]
+    Predicate(Expr<F>),
+    #[serde(skip)]
+    Range(i64, i64),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rule<F> {
+    pub(in crate::plan) field: F,
+    pub(in crate::plan) test: Test<F>,
+    pub(in crate::plan) code: String,
+    pub(in crate::plan) message: String,
+}
+
+#[derive(Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Validation {
+    pub(in crate::plan) defaults: Vec<Substitution>,
+    pub(in crate::plan) rules: Vec<Rule<String>>,
+}

@@ -85,8 +85,9 @@ and scored evaluation remain open under #725.
    [Store](Examples/Store.lean) now links separate operations, projections
    and workflows across two roots. Rust verifies the [definition index](design/Encoding.md#definition-index-1)
    and application manifest during admission. Lean generates [Rust codecs](design/Encoding.md#generated-rust-codecs)
-   for references, schemas, enums, refinements, entity catalogs and point
-   reads. Expressions and transition bodies still use handwritten Rust codecs.
+   for references, schemas, enums, refinements, entity catalogs, point reads,
+   expressions, validation and transition bodies. Workflow and relational
+   operators still use handwritten Rust codecs.
 2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
    Store validates a caller-supplied quantity and reuses it for compensation.
    Benchmark adds dynamic typed inputs and reservation creation. Resolve the order and existing reservation,

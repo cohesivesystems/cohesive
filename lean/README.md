@@ -513,6 +513,12 @@ field order, case identities and reference revisions to JSON export and
 the Lean declarations to change the contract. The Rust reader rechecks
 the structural and semantic constraints before a host can use it.
 
+[Transition wire types](Cohesive/Portable/TransitionWire.lean) use the same
+generator for expressions, ordered writes, emissions, outcomes and command
+validation. The [Inventory vectors](Tests/TransitionCodecs.lean) illustrate
+the difference between the case ID in a guard and the token in an input.
+Query paths and workflow predicates use the same expression codec.
+
 A seed has a complete key. Local IDs may repeat across partitions. A creation
 template leaves its identity vacant and fixes the application partition.
 Lean checks both kinds of rows against the invariant, field refinements and
