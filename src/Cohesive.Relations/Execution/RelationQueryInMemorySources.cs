@@ -230,6 +230,10 @@ public sealed class RelationQueryInMemorySources
         var count = rows switch { T[] array => array.Length, List<T> list => list.Count, _ => 0 };
         var capacity = count <= maximumRows ? count : 0;
         var admit = prepareScalarReaders ? RootedInputAdmission<T>.PrepareValue(graphShape, capacity, CompactSnapshots) : null;
+        var layout = CompactSnapshots ? ObservationLayout.Create(graphShape) : null;
+        var identityKey = rowKey is null ? new SnapshotKey(layout, field) : default;
+        var inverse = input.Traversal is { Input.Direction: RelationshipTraversalDirection.Inverse } edge ? edge : null;
+        var ownerKey = inverse is null ? default : SnapshotKey.ForPath(layout, inverse.Definition.SourceReference);
         var snapshot = new AdmittedRows.Builder(capacity,
             CompactSnapshots && !ownerScoped && rowKey is null ? field : null);
         // Providers can read concurrently, but each page admits their results
@@ -250,13 +254,13 @@ public sealed class RelationQueryInMemorySources
             string id;
             if (rowKey is not null)
                 id = rowKey(value);
-            else if (!value.TryGetProperty(field, out var key) || key.Kind != ObservationValueKind.String
+            else if (!identityKey.TryRead(value, out var key) || key.Kind != ObservationValueKind.String
                 || string.IsNullOrWhiteSpace(key.String))
                 throw new ArgumentException($"Source '{input.Node}' requires unique, nonempty string identities.", nameof(rows));
             else id = key.String;
-            if (input.Traversal is { Input.Direction: RelationshipTraversalDirection.Inverse } inverse)
+            if (inverse is not null)
             {
-                if (!value.TryGetField(inverse.Definition.SourceReference, out var owner)
+                if (!ownerKey.TryRead(value, inverse.Definition.SourceReference, out var owner)
                     || owner.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(owner.String))
                     throw new ArgumentException($"Inverse source '{input.Node}' requires a scalar string reference.", nameof(rows));
                 if (children is not null)

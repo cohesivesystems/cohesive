@@ -47,7 +47,7 @@ public sealed class RootedViewOperatorMismatchException : InvalidOperationExcept
 /// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
 public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class where TDocument : class
 {
-    enum WriteMode { Scan, Replay, Atomic }
+    enum WriteMode { FreshScan, Scan, Replay, Atomic }
 
     /// <summary>Use the schema-wide grouped layout. Defaults to individual dependency rows.</summary>
     public bool GroupDependenciesByRoot { get; init; }
@@ -361,8 +361,12 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     async Task<long> Build(CancellationToken ct)
     {
-        var (generation, cursor) = await BeginBuild(ct);
-        var count = await Scan(generation, cursor, WriteMode.Scan, ct);
+        // Registration returns the existing ID on resume. A cursor alone cannot
+        // prove freshness because replay may already have written beyond it.
+        var proposed = Guid.NewGuid();
+        var (generation, cursor) = await BeginBuild(proposed, ct);
+        var mode = sourceOnlyStore && generation == proposed ? WriteMode.FreshScan : WriteMode.Scan;
+        var count = await Scan(generation, cursor, mode, ct);
         for (var round = 0; round < maxReplayRounds; round++)
         {
             await ReplayRound(generation, WriteMode.Replay, ct);
@@ -401,7 +405,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         }
     }
 
-    async Task<(Guid Id, string Cursor)> BeginBuild(CancellationToken ct)
+    async Task<(Guid Id, string Cursor)> BeginBuild(Guid proposed, CancellationToken ct)
     {
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await Gate(ct);
@@ -413,7 +417,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             values ($1,$2,$3,'',$4::jsonb)
             on conflict (name, (last_root is null)) do update set lookup_routes=excluded.lookup_routes
             where g.revision=excluded.revision returning id,last_root
-            """, Guid.NewGuid(), view, revision, JsonSerializer.Serialize(lookupRoutes));
+            """, proposed, view, revision, JsonSerializer.Serialize(lookupRoutes));
         (Guid, string) build;
         await using (var reader = await begin.ExecuteReaderAsync(ct))
         {
@@ -770,15 +774,17 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (present.Count != ids.Count)
             Add(batch, $"delete from {store}.{Documents} where scope=$1 and root=any($2)",
                 generation, ids.Except(present, StringComparer.Ordinal).ToArray());
+        // Only a new source-only generation scans keys exactly once before replay.
+        var conflict = mode == WriteMode.FreshScan ? "" : "on conflict (scope, root) do update set body=excluded.body";
         Add(batch, $"""
             insert into {store}.{Documents}
             select $1, root, body from jsonb_to_recordset($2::jsonb) d(root text, body jsonb)
-            on conflict (scope, root) do update set body=excluded.body
+            {conflict}
             """, generation, JsonSerializer.Serialize(present.Select(root => new { root, body = bodies.GetValueOrDefault(root) })));
 
         if (StoresDependencies)
             AddDependencies(batch, mode, generation, present, dependencies);
-        var advance = mode == WriteMode.Scan ? Add(batch, $"""
+        var advance = mode is WriteMode.Scan or WriteMode.FreshScan ? Add(batch, $"""
             update {store}.cohesive_root_generations set last_root=$2 where id=$1 and last_root is not null
             """, generation, ids[^1]) : null;
         await batch.ExecuteNonQueryAsync(ct);

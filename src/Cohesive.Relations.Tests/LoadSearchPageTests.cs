@@ -24,6 +24,52 @@ public sealed class LoadSearchPageTests
         IReadOnlyList<Item> Events, IReadOnlyList<Item> Notes);
 
     [Fact]
+    public void CompiledSlotsKeepScalarBoundsPresenceAndConstraints()
+    {
+        ValueContract[] contracts =
+        [
+            new(new ScalarTypeRef(ScalarTypeKind.String)),
+            new(new ScalarTypeRef(ScalarTypeKind.String), constraints: [new MaxLengthConstraint(2)]),
+            new(new ScalarTypeRef(ScalarTypeKind.String), cardinality: FieldCardinality.Many),
+            new(new ScalarTypeRef(ScalarTypeKind.Guid)),
+            new(new ScalarTypeRef(ScalarTypeKind.Int32)),
+            new(new ScalarTypeRef(ScalarTypeKind.Int64), presence: FieldPresence.Optional, nullability: FieldNullability.Nullable)
+        ];
+        ObservationValue[] values =
+        [
+            ObservationValue.Null, ObservationValue.Undefined, ObservationValue.FromString("ok"),
+            ObservationValue.FromString("long"), ObservationValue.FromString(Guid.Empty.ToString()),
+            ObservationValue.FromInt64(int.MaxValue), ObservationValue.FromInt64(1L + int.MaxValue),
+            ObservationValue.FromDouble(1.5), ObservationValue.FromDouble(1),
+            ObservationValue.FromObject(new[] { "a", "b" })
+        ];
+        foreach (var contract in contracts)
+        {
+            var slot = new RootedRelation<Document>.SlotCheck(contract);
+            foreach (var value in values)
+                Assert.Equal(contract.IsSatisfiedByConstant(value), slot.Accepts(value));
+        }
+    }
+
+    [Fact]
+    public void SnapshotKeysRetainNestedOwnerPathsAndNamedFallback()
+    {
+        var shape = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
+            .AddShape<Customer>().BuildResult().GetShape<Customer>();
+        var layout = ObservationLayout.Create(shape);
+        var nested = FieldPath.Capture<ShipmentOwner>(x => x.Customer.Id);
+        var owner = SnapshotKey.ForPath(layout, nested);
+        var row = ObservationValue.FromObject(new ShipmentOwner(new("c", "Customer")));
+        Assert.True(owner.TryRead(row, nested, out var key));
+        Assert.Equal("c", key.String);
+        var identity = new SnapshotKey(layout, "Id");
+        Assert.True(identity.TryRead(ObservationValue.FromObject(new Customer("other", "Name")), out key));
+        Assert.Equal("other", key.String);
+    }
+
+    sealed record ShipmentOwner(Customer Customer);
+
+    [Fact]
     public void SnapshotFieldOrdinalsAreScopedToTheirLayout()
     {
         var graph = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)

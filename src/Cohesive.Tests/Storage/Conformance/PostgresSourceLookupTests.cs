@@ -7,6 +7,44 @@ namespace Cohesive.Tests.Storage.Conformance;
 public sealed partial class PostgresRepositoryConformanceTests
 {
     [PostgresFact]
+    public async Task SourceOnlyScanResumesWithRowsBeyondItsCheckpoint()
+    {
+        var schema = "resume_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        await CreatePairs(sql, schema);
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        try
+        {
+            var view = Pairs(sql, schema, grouped: false, sourceOnly: true);
+            await view.InitializeAsync();
+            await Execute($"""
+                create index on {schema}.pairs(left_id,id);
+                create index on {schema}.pairs(right_id,id);
+                alter table {schema}.cohesive_root_source_documents add constraint fail_second check (root <> 'c');
+                """);
+            var error = await Assert.ThrowsAsync<PostgresException>(() => view.BackfillAsync());
+            Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
+            // A replay before interruption can leave a row beyond the last scan key.
+            await Execute($"alter table {schema}.cohesive_root_source_documents drop constraint fail_second");
+            await using var seed = new NpgsqlCommand($"""
+                insert into {schema}.cohesive_root_source_documents(scope,root,body)
+                select id,'d',null from {schema}.cohesive_root_generations where last_root='b'
+                """, sql);
+            Assert.Equal(1, await seed.ExecuteNonQueryAsync());
+            Assert.Equal(3, await view.BackfillAsync());
+            Assert.Equal("Left", (await view.GetAsync("d"))!.Left);
+            // Retry after a successful publication whose acknowledgement was lost.
+            Assert.Equal(5, await view.BackfillAsync());
+            Assert.Equal("Left", (await view.GetAsync("d"))!.Left);
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
+    [PostgresFact]
     public async Task SourceLookupRebuildReplaysOldWriterAndKeepsOpaquePathsStored()
     {
         var schema = "routes_" + Guid.NewGuid().ToString("N");

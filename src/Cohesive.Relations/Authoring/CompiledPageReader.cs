@@ -59,7 +59,7 @@ public sealed partial class RootedRelation<TResult>
             for (var i = 0; i < branch.Slots.Count; i++)
             {
                 var slot = branch.Slots[i];
-                Require(slot.Binding, slot.Path, nameof(SnapshotField.Copy), Expression.Constant(slot.Contract),
+                Require(slot.Binding, slot.Path, nameof(SnapshotField.Copy), Expression.Constant(new SlotCheck(slot.Contract)),
                     Expression.ArrayAccess(slots, Expression.Constant(i)));
             }
             body.Add(Expression.Label(failure, Expression.Constant(true)));
@@ -67,12 +67,25 @@ public sealed partial class RootedRelation<TResult>
         }
     }
 
+    // Resolve the effective type once per compiled slot. Presence, nullability
+    // and constrained values still go through the full contract.
+    internal readonly struct SlotCheck(ValueContract contract)
+    {
+        readonly ScalarTypeKind? scalar = contract is { Constraints: null, Cardinality: FieldCardinality.Single, Type: ScalarTypeRef type }
+            ? type.Kind : null;
+
+        internal bool Accepts(ObservationValue value) =>
+            scalar is { } kind && value.Kind is not (ObservationValueKind.Null or ObservationValueKind.Undefined)
+                ? ValueContractSemantics.MatchesScalar(kind, value)
+                : contract.IsSatisfiedByConstant(value);
+    }
+
     sealed class SnapshotField(ObservationLayout layout, string name)
     {
         readonly int ordinal = layout.TryGetOrdinal(name, out var index) ? index : -1;
 
-        internal bool Copy(ObservationValue source, ValueContract contract, out ObservationValue value) =>
-            source.TryReadSnapshot(layout, ordinal, name, out value) && contract.IsSatisfiedByConstant(value);
+        internal bool Copy(ObservationValue source, SlotCheck check, out ObservationValue value) =>
+            source.TryReadSnapshot(layout, ordinal, name, out value) && check.Accepts(value);
 
         internal bool Follow(ObservationValue source, ForwardIndex target, out ObservationValue value)
         {

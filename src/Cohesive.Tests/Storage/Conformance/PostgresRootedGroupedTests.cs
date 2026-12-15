@@ -8,7 +8,7 @@ public sealed partial class PostgresRepositoryConformanceTests
 {
     public sealed record GroupedPair(string Id, string? Left, string? Right);
 
-    static PostgresRootedView<PairRow, GroupedPair> Pairs(NpgsqlConnection sql, string schema, bool grouped, int size = 2)
+    static PostgresRootedView<PairRow, GroupedPair> Pairs(NpgsqlConnection sql, string schema, bool grouped, int size = 2, bool sourceOnly = false)
     {
         var roots = RelationQuery.Expression().Rooted<PairRow>(r => r.Id);
         var left = roots.Optional<LeftRow>(r => r.LeftId);
@@ -21,6 +21,7 @@ public sealed partial class PostgresRepositoryConformanceTests
             .Table<LeftRow>("lefts", p => p.Id)
             .Table<RightRow>("rights", p => p.Id);
         if (grouped) tables.GroupDependenciesByRoot();
+        if (sourceOnly) tables.UseSourceLookups(separateDocuments: true);
         return tables.Open("pairs", plan, d => d.Id);
     }
 

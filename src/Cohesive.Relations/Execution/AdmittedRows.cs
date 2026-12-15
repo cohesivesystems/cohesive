@@ -23,6 +23,8 @@ internal readonly struct AdmittedRows
         Length = count;
     }
 
+    internal ObservationLayout? Layout => page?.Layout ?? (Length == 0 ? null : rows[0].Value.PageAt(0)?.Layout);
+
     internal int Length { get; }
     internal (string Id, ObservationValue Value) this[int position] =>
         page is null ? rows[position] : (uint)position < (uint)Length

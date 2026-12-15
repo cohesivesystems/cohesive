@@ -148,6 +148,7 @@ public sealed partial class RootedRelation<TResult>
             .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull);
         var rootShape = sources.RootShape;
         var identity = sources.DefaultRootIdentity;
+        var identityKey = new SnapshotKey(typed is null ? null : ObservationLayout.Create(rootShape), identity);
         var capacity = roots switch { TRoot[] array => array.Length, List<TRoot> list => list.Count, _ => 0 };
         var identities = new HashSet<string>(Math.Min(capacity, 128), StringComparer.Ordinal);
         var admit = RootedInputAdmission<TRoot>.PrepareValue(rootShape, capacity <= limits.Roots ? capacity : 0, typed is not null);
@@ -159,7 +160,7 @@ public sealed partial class RootedRelation<TResult>
             if (rootRows.Count == limits.Roots)
                 throw new ArgumentException("Root page exceeds its row limit.", nameof(roots));
             var row = admit(root);
-            row.TryGetProperty(identity, out var key);
+            identityKey.TryRead(row, out var key);
             var id = RelationQueryEvaluationBuilder.RequireRootIdentity(key, identity);
             if (!identities.Add(id))
                 throw new ArgumentException("Duplicate root identity.", nameof(roots));
@@ -219,6 +220,7 @@ public sealed partial class RootedRelation<TResult>
             }
 
             var parents = inputs[edge.From];
+            var reference = inverse ? default : SnapshotKey.ForPath(parents.Rows.Layout, edge.Definition.SourceReference);
             // One lookup key at most per parent. Bound the reservation for sparse
             // references and large batches whose parents share just a few keys.
             var requests = new Dictionary<string, PageOwners>(Math.Min(parents.Rows.Length, 128));
@@ -226,7 +228,7 @@ public sealed partial class RootedRelation<TResult>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var parent = parents.Rows[i];
-                var key = inverse ? parent.Id : Reference(parent.Value, edge);
+                var key = inverse ? parent.Id : Reference(parent.Value, edge, reference);
                 if (key is null)
                     continue;
                 var owners = parents.Owners(i);
@@ -261,6 +263,7 @@ public sealed partial class RootedRelation<TResult>
         {
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
             var rows = sources.PageRows(edge.Input.Id);
+            var reference = inverse ? SnapshotKey.ForPath(rows.Layout, edge.Definition.SourceReference) : default;
             // Inverse rows feed collection grouping. Forward owners are consumed
             // only by downstream edges, which must still be pending at this point.
             var needsOwners = inverse;
@@ -278,7 +281,7 @@ public sealed partial class RootedRelation<TResult>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var (id, value) = rows[i];
-                var key = inverse ? Reference(value, edge) : id;
+                var key = inverse ? Reference(value, edge, reference) : id;
                 PageOwners affected;
                 if (requests is null && key is not null && identities.Contains(key))
                     affected = new(key);
@@ -325,8 +328,8 @@ public sealed partial class RootedRelation<TResult>
         public PageOwners Owners(int index) => owners is null ? new(rows[index].Id) : owners[index];
     }
 
-    static string? Reference(ObservationValue value, RelationQueryTraversalInputContract edge) =>
-        value.TryGetField(edge.Definition.SourceReference, out var key) ? ReferenceKey(key) : null;
+    static string? Reference(ObservationValue value, RelationQueryTraversalInputContract edge, SnapshotKey reference = default) =>
+        reference.TryRead(value, edge.Definition.SourceReference, out var key) ? ReferenceKey(key) : null;
 
     static string? ReferenceKey(ObservationValue key)
     {

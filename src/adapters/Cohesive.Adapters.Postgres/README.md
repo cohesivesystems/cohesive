@@ -1103,6 +1103,12 @@ can delete the generation's documents without probing the dependency table
 for each root. Any stored traversal keeps the whole view on the standard
 tables with the existing document and dependency foreign keys.
 
+A newly registered source-only generation inserts its first scan pages
+directly. Registration must return the proposed generation ID. A resumed
+scan, replay or live update can revisit a root and still uses an upsert.
+Page writes and checkpoint advancement commit together. A duplicate on a
+fresh scan fails the page and leaves the previous checkpoint intact.
+
 The parameterless call retains existing storage. To switch, run
 `InitializeAsync` on the new binding to install the additional table, then
 `BackfillAsync`. Keep serving the published revision until cutover and rebind
