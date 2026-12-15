@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Linq.Expressions;
 using Cohesive.Api.Services;
 using Cohesive.Execution;
 using Cohesive.Identity;
@@ -89,6 +90,30 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         var next = service.ReadSubject(id, query.Reference, read);
         return new(this, next, commands, reads.Add(document => new(document, id, http, ValueContract.FromShape(entity.Definition.Shape), typeof(TView),
             snapshot => project(materializer.Materialize(snapshot.Entity.Observation)))));
+    }
+
+    /// <summary>Expose a filtered entity list in the authorized scope with a typed projection.</summary>
+    /// <remarks>Pass the identity policy used for binding. Its logical ownership field supplies the
+    /// mandatory scope predicate independently of the business filter. Binding checks the resulting query
+    /// against the actual policy. The same collection revision and complete-result limits apply as for
+    /// an explicitly authored query.</remarks>
+    public ServiceSubjectBuilder<T> GetMany<TEntity, TRow>(string id, string route, DomainEntity<TEntity> entity,
+        ApiAuthorizationRequirement read, IdentityServiceInvocationAuthorization access,
+        Expression<Func<TEntity, bool>> where, Expression<Func<TEntity, TRow>> select,
+        ExecutionRevisionId? revision = null, int? maximumRows = null, long? maximumBytes = null)
+        where TEntity : notnull where TRow : notnull
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        ArgumentNullException.ThrowIfNull(entity);
+        ArgumentNullException.ThrowIfNull(access);
+        ArgumentNullException.ThrowIfNull(where);
+        ArgumentNullException.ThrowIfNull(select);
+        var query = new QueryModelBuilder().WithInput<string>("scope")
+            .Array($"{service.Id.Value}/collections/{id}", (q, scope) => q.Source(entity)
+                .WhereEqual(access.OwnershipField, scope)
+                .Where(where)
+                .Select(select));
+        return GetMany(id, route, query, read, revision, maximumRows, maximumBytes);
     }
 
     /// <summary>Expose a scoped, single-source row projection. Only the admitted logical scope supplies query input.</summary>

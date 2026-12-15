@@ -120,6 +120,24 @@ public sealed class ServiceSubjectRegistrationTests
     }
 
     [Fact]
+    public void EntityCollectionsKeepIndependentIdentitiesAndLimits()
+    {
+        var service = Service.Define(new("shop/orders"), new("7"), AtomicOrder.Source)
+            .WithQueryDefaults(new("8"), new(20, 1024));
+        var prefix = Group(service).GetMany("reserved", "/reserved", AtomicOrder.Orders, new("read"), Access,
+            o => o.Reserved, o => new OrderRow(o.Id), revision: new("9"), maximumRows: 2);
+        var group = prefix.GetMany("available", "/available", AtomicOrder.Orders, new("read"), Access,
+            o => !o.Reserved, o => new OrderRow(o.Id), maximumBytes: 512).Build();
+        var queries = new ShopApi(group).Plan.QueryDependencies.Queries;
+        var local = Assert.Single(queries, q => q.Reference.RevisionId.Value == "9");
+        var inherited = Assert.Single(queries, q => q.Reference.RevisionId.Value == "8");
+        Assert.NotEqual(local.Reference.DefinitionId, inherited.Reference.DefinitionId);
+        Assert.Equal((2, 1024L), (local.MaximumRows, local.MaximumBytes));
+        Assert.Equal((20, 512L), (inherited.MaximumRows, inherited.MaximumBytes));
+        Assert.Equal(Assert.Single(prefix.Build().Collections).Operation.Query, local.Reference);
+    }
+
+    [Fact]
     public void CollectionOverrideDoesNotChangeTheNextOperation()
     {
         var lists = new Lists();
@@ -294,12 +312,31 @@ public sealed class ServiceSubjectRegistrationTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
-    public async Task CollectionUsesOnlyAuthorizedScopeAndPreservesTypedArrays()
+    public Task CollectionUsesOnlyAuthorizedScopeAndPreservesTypedArrays() =>
+        CheckCollection(Collection(new Lists().Reserved));
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task EntityCollectionAppliesScopeBeforeBusinessPredicateAndProjection() =>
+        CheckCollection(Group().GetMany("reserved", "/reserved", AtomicOrder.Orders, new("read"), Access,
+            where: o => o.Reserved || o.Id == "other", select: o => new OrderRow(o.Id)).Build());
+
+    [Fact]
+    public void EntityCollectionUsesLogicalOwnerAndRejectsMismatchedPolicy()
+    {
+        var scoped = new DomainModelBuilder().Entity<ScopedRow>("shop/scoped");
+        var access = new IdentityServiceInvocationAuthorization("tenant", new("tenant"));
+        var group = Group().GetMany("list", "/list", scoped, new("read"), access,
+            where: o => o.Id != "", select: o => new OrderRow(o.Id)).Build();
+        _ = new ShopApi(group, access);
+        Assert.Throws<ServiceBindingValidationException>(() => new ShopApi(group));
+        Assert.Throws<ServiceBindingValidationException>(() => new ShopApi(group, new DenyRead("local", "local")));
+    }
+
+    static async Task CheckCollection(ServiceSubjectGroup<Admission> group)
     {
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
         var orders = "collection_orders_" + Guid.NewGuid().ToString("N");
         var storage = new ShopStorage(orders);
-        var group = Collection(new Lists().Reserved);
         try
         {
             await using var setup = db.CreateCommand($"""

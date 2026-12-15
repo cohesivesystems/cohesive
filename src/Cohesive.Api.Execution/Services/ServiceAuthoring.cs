@@ -104,6 +104,7 @@ public sealed class ServiceBuilder
     /// <summary>Host-composition selections shared by runtime and infrastructure preparation.</summary>
     public ServiceDependencies Dependencies { get; }
 
+    internal ExecutionDefinitionId Id => id;
     internal ExecutionRevisionId QueryRevision { get; }
     internal ServiceQueryLimits QueryLimits { get; }
 

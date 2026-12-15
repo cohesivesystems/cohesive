@@ -73,7 +73,7 @@ internal static class SdkCatalog
             "Issue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. " +
             "Use Transition when rejection must abort. In an atomic Process, assign the result of TryTransition to a local even when both outcomes share a response. A rejection requiring a commit still aborts. " +
             "Suspend returns false for an inactive card. A repeat still succeeds without a second write. Missing subjects and storage errors still abort, so check existence separately.\n\n" +
-            "GetMany binds a typed collection query. Filter on the authorized partition and grant read access separately. " +
+            "GetMany binds an entity filter and projection or a typed collection query. Pass the binding policy for automatic scope filtering. " +
             "Results inherit the service revision and limits (10,000 rows and 16 MiB by default). Override maximumRows or maximumBytes per operation. Exceeding a limit returns HTTP 422 without partial results.\n\n" +
             "For external work after commit see entity-delivery. For individual existing-row updates see postgres-transactions.\n\n" +
             "Use a .NET 10 Web project with Cohesive.Adapters.Postgres.Services, Cohesive.Adapters.AspNet and Cohesive.Analyzers (process generator) at matching versions. " +
@@ -137,7 +137,7 @@ internal static class SdkCatalog
     [
         new(AtomicService, "Subjects", "BindAtomic serves two commands and protected reads."),
         new(AtomicService, "TryTransition", "Assign the result to a local in an atomic Process. Suspend returns false on replay. Transition would abort on rejection. Earlier writes can commit when the Process succeeds."),
-        new(AtomicService, "GetMany", "Bind a typed array query with a read grant. The authorized partition supplies the campus parameter. Filter on it before projecting rows."),
+        new(AtomicService, "GetMany", "List entities with a read grant. GetMany adds the scope filter from the same access policy passed to BindAtomic. Supply the business filter and projection."),
         new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. After building the host, await app.MapServicesAsync<CardApi>()."),
         new(AtomicService, "PointRead", "An atomic Process locks the existing parent before checking for a previously issued card."),
         new(AtomicService, "CreatesFrom", "Create the card from a member. The Issue transition returns a bool."),
