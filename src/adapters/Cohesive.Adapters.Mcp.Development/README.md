@@ -21,6 +21,14 @@ with a non-null `learnTopic`, call `learn` with that `topic` for an overview. Gu
 describes the server's catalog. Check the project's package references and versions before use.
 The index does not establish installation or target support and does not affect snapshot identity.
 
+Use `learn(example: "Subjects")` for just the service binding or `learn(example: "AddCohesiveServices")`
+for the registration. Example names are case-insensitive. A topic preview lists its available snippets.
+An optional topic must match the example. Use search and full-guide requests separately.
+
+Use `workspace(kind: "transition")` to see only transitions. Match the exported kind exactly.
+Follow `nextOffset` with the same kind. The page total counts matches, while capability counts
+still cover the entire export. An absent kind returns an empty page.
+
 Use `learn(topic: "capabilities")` for the SDK index or `learn(query: "atomic database transaction")` to find a guide by goal.
 The standalone `cohesive find` and `cohesive learn` commands use the same catalog.
 
@@ -30,9 +38,10 @@ Use `learn(query: "order children by sequence")` to find `rooted-view`. Start wi
 
 Pass an exact definition `id` to `check` with the expected snapshot to validate just that subject.
 
-For an external JSON provider, `learn(topic: "provider-requests", full: true)` shows how to declare an integration,
-bind keyed lookup and submit, and recover a typed business rejection. For persistent work in a mapped PostgreSQL
-entity, `learn(topic: "entity-delivery", full: true)` shows how to bind receipt transitions and recover a lost reply.
+For an HTTP provider, use `learn(example: "Request")` for typed outcomes and
+`learn(example: "BindIdempotentJson")` for transport. For durable delivery from an entity,
+use `learn(example: "RequestEffect")` for the declaration and `learn(example: "DeliverFrom")`
+for worker binding. Request the full `entity-delivery` guide to run a lost-reply demo.
 An `optional: true` lookup hit requires adding the indicated package at the listed version and restoring.
 
 Use `lookup(symbol: "PostgresPersistenceBindings.ReadTables")` to check a method against
@@ -162,8 +171,8 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 | Tool | Required arguments | Result / use |
 | --- | --- | --- |
 | `lookup` | symbol | Public SDK signatures and summaries for a type, method, or Type.Method. Optional expectedSnapshot, offset and limit (1–10). |
-| `learn` | optional topic, query, full | Host guidance, search or topic preview. Set full for examples. |
-| `workspace` | optional offset, limit, full | Scope, current snapshot, declared-input freshness and subjects. |
+| `learn` | optional topic, query, full, example | Host guidance, search or topic preview. Set full for examples. |
+| `workspace` | optional offset, limit, full, kind | Scope, current snapshot, declared-input freshness and subjects. |
 | `resolve` | `query`, `expectedSnapshot` | Matching identities; resolve ambiguity before inspecting. |
 | `inspect` | `id`, `expectedSnapshot` | Selected JSON, child pointers and source attribution; `pointer` defaults to the root. |
 | `references` | `id`, `expectedSnapshot` | Direct consumers with reference evidence and incomplete coverage. |
