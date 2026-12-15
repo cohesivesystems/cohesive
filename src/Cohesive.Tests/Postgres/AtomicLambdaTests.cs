@@ -107,7 +107,7 @@ public sealed class AtomicLambdaTests
         var scope = new InteractionAuthorityScope("shop", "local");
         var read = commands.ReserveAndRead;
         Assert.Throws<NotSupportedException>(() => storage.BindAtomic(read.Definition, scope, read.Dependencies,
-            (_, _) => ValueTask.FromResult(true)));
+            (_, _) => ValueTask.FromResult(true), authorizeQuery: (_, _, _) => ValueTask.FromResult(true)));
         Assert.Throws<ArgumentException>(() => storage.BindAtomic(read.Definition, scope, read.Dependencies,
             (_, _) => ValueTask.FromResult(true), receipts: AtomicReceiptPolicy.StateOnly));
         IAtomicProcessBinding BindRead(bool grant) => storage.BindAtomic(read.Definition, scope, read.Dependencies,
