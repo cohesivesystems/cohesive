@@ -33,6 +33,47 @@ public sealed class CanonicalTransitionAuthoringTests
     sealed record Shipped(long Quantity, string Unit);
 
     [Fact]
+    public void UnnamedBranchesAndLocals_ShareOneDeterministicSequence()
+    {
+        var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
+        Transition<Order, Ship, long> Build() => orders.Transition<Ship, long>(
+            new("orders/check"), new("1"), t =>
+            {
+                t.Invariant(o => o.Remaining >= 0);
+                var quantity = t.Let((_, c) => c.Quantity);
+                t.Choose(choice => choice
+                    .Case((o, c) => c.Quantity > o.Remaining,
+                        b => b.Return(TransitionOutcomeDisposition.NoChange, 0L))
+                    .Fallback(b => b.Match(quantity, match => match
+                        .Case(0L, zero => zero.Return((o, _) => o.Remaining))
+                        .Fallback(other => other.Set(o => o.Remaining, quantity).Return(quantity)))));
+            });
+        var first = Build();
+        Assert.True(first.IsValid, Format(first.Validation));
+        Assert.Equal(first.Document.Reference, Build().Document.Reference);
+        var plan = first.Compile().Plan!;
+        var observation = PortableValue.Concrete(plan.Definition.Observation, ObservationValue.FromObject(new Order("a", 3)));
+        TransitionDecision Decide(long amount) => TransitionReferenceInterpreter.DecideFullState(plan, new("check"),
+            PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(new Ship(amount))), observation);
+        Assert.Equal(0L, Decide(4).Outcome!.Value!.Value.GetInt64());
+        Assert.Equal(3L, Decide(0).Outcome!.Value!.Value.GetInt64());
+        Assert.Equal(2L, Decide(2).Outcome!.Value!.Value.GetInt64());
+    }
+
+    [Fact]
+    public void ExplicitAndImplicitNodes_CanBeMixedWithoutRenumberingExplicitSteps()
+    {
+        var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
+        var ship = orders.Transition<Ship, string>(new("orders/ship"), new("1"), t => t
+            .Invariant(o => o.Remaining >= 0)
+            .Set(new("debit"), o => o.Remaining, (o, c) => o.Remaining - c.Quantity)
+            .Return("ok"));
+        Assert.True(ship.IsValid, Format(ship.Validation));
+        Assert.Equal("debit", ship.Definition.Body.Steps[0].Id.Value);
+        Assert.Equal("orders/ship/body/auto/return/2", ship.Definition.Body.Steps[1].Id.Value);
+    }
+
+    [Fact]
     public void ComputedUpdateAndTypedShipment_CompileLikeExplicitNodes()
     {
         var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");

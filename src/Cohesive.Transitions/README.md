@@ -189,6 +189,25 @@ with the entity's exact declared shape and caller attribution; no parallel model
 compilation is introduced. Instance methods retain the entity type without repeating it as a method
 argument; generic extension receivers cannot partially infer explicit method type arguments here.
 
+## Optional transition node IDs
+
+Import `Cohesive.Transitions.Authoring` to omit node IDs, including on nested choices,
+matches, cases, fallbacks, locals, collection edits and invariants. For example, an order
+can reject a shipment above its remaining quantity without naming the branch nodes.
+
+```csharp
+t.Choose(choice => choice
+    .Case((o, c) => c.Quantity > o.Remaining,
+        branch => branch.Return(TransitionOutcomeDisposition.DomainRejected, "too many"))
+    .Fallback(branch => branch.Return("ok")));
+```
+
+The authoring builder assigns IDs before lowering. Order-based IDs use the body ID,
+step kind and a shared ordinal across nested branches. Inserting an implicit step can
+renumber later implicit nodes. Keep an explicit ID for any step referenced across edits.
+Existing field-based conventions stay in effect. Definition IDs, revisions, event contracts
+and referenced machine edges still identify the domain concepts the steps use.
+
 ## Typed domain events
 
 An event with the same revision for its contract and payload needs two stable identifiers.

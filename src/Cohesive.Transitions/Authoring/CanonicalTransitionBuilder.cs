@@ -1139,6 +1139,7 @@ public sealed class TransitionChoiceBuilder<TEntity, TInput, TOutcome>
     where TEntity : notnull
 {
     readonly TransitionAuthoringContext<TEntity, TInput, TOutcome> context;
+    internal TransitionAuthoringContext<TEntity, TInput, TOutcome> Context => context;
     readonly TransitionAuthoringScope parentScope;
     readonly List<TransitionChoiceCase> cases = [];
     TransitionFallback? fallback;
@@ -1250,6 +1251,7 @@ public sealed class TransitionMatchBuilder<TEntity, TInput, TOutcome, TValue>
     where TEntity : notnull
 {
     readonly TransitionAuthoringContext<TEntity, TInput, TOutcome> context;
+    internal TransitionAuthoringContext<TEntity, TInput, TOutcome> Context => context;
     readonly TransitionAuthoringScope parentScope;
     readonly ValueContract contract;
     readonly List<TransitionMatchCase> cases = [];
