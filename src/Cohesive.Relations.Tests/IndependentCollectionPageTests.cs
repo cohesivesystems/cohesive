@@ -67,6 +67,50 @@ public sealed class IndependentCollectionPageTests
         if (missing) Assert.Contains(new("a", plan.TraversalInput<Place>(), "missing"), page.Dependencies);
     }
 
+    public sealed record MutableVisit(string Id, string Owner, string Place)
+    {
+        public int Position { get; set; }
+    }
+
+    // Characterize the unsafe boundary of the experiment. A production path must
+    // snapshot these fields or reject this input shape before invoking any provider.
+    [Fact]
+    public async Task TypedProbeExposesChangesMadeByALaterReader()
+    {
+        var roots = RelationQuery.Expression().Rooted<Root>(r => r.Id);
+        var visits = roots.Children<MutableVisit>(v => v.Owner);
+        var places = roots.Optional<MutableVisit, Place>(visits, v => v.Place);
+        var notes = roots.Children<Note>(n => n.Owner);
+        var plan = roots.Project<Document>().Identity(d => d.Id)
+            .Collection(d => d.Visits, visits, v => v.Id, e => e.Id, child =>
+            {
+                child.Field(e => e.Position, visits, v => v.Position);
+                child.Field(e => e.Name, places, p => p.Name);
+            })
+            .Collection(d => d.Notes, notes, n => n.Id, l => l.Id,
+                child => child.Field(l => l.Name, notes, n => n.Name))
+            .BuildRelation(new("MutableInput"));
+
+        async Task<int> Position(bool typed)
+        {
+            plan.ProbeTypedPages = typed;
+            var visit = new MutableVisit("v", "a", "p") { Position = 1 };
+            var sources = new RootedPageSources()
+                .Bind<MutableVisit>((_, _) => Task.FromResult(new[] { visit }))
+                .Bind<Note>((_, _) => Task.FromResult(Array.Empty<Note>()))
+                .Bind<Place>((_, _) =>
+                {
+                    visit.Position = 99;
+                    return Task.FromResult<Place[]>([new("p", "Depot")]);
+                });
+            var page = await plan.ReadPageAsync<Root>([new("a")], sources, new(1, 1, 10));
+            return Assert.Single(Assert.Single(page.Rows).Visits).Position;
+        }
+
+        Assert.Equal(1, await Position(false));
+        Assert.Equal(99, await Position(true));
+    }
+
     [Fact]
     public async Task TypedProbeMatchesCanonicalOrderGapsAndDependencies()
     {
