@@ -81,7 +81,7 @@ The inline `transition Root "id" 1 { command … returns … }` spelling still
 works. The catalog packs declarations automatically in `transitions := [reserve,
 release]`. Workflows and endpoints reference the typed declarations directly.
 For proofs, `reserve.action` is the underlying `Cohesive.Transition` used by
-the [standalone syntax](#author-a-transition-in-lean). Its `decide` function
+the [transition syntax](#author-a-transition-in-lean). Its `decide` function
 assumes a validated command.
 
 Register `submit` in the order module. Each HTTP command binding must
@@ -284,11 +284,33 @@ JSON encoding.
 Export verifies each transition. Workflow liveness, compensation correctness
 and isolation across commits require separate evidence.
 
-**Migration.** The previous `Application s c e o` is now
-`SingleOperation s c e o`. Its exporter and artifact format are unchanged.
-Use `app.exportVerified` for the new catalog. See the
-[protocol walkthrough](Examples/README.md#run-one-catalog-through-two-protocols)
-and [current limits](../rust/README.md#linked-applications).
+### Migrating a one-command application
+
+Every example now exports an `Application`. To migrate a `SingleOperation`,
+move its action, input contract and source into a named, versioned command.
+Put its invariant, seeds and references on an `EntityModule`. Register the
+module on the application, bind the route and call `app.exportVerified`.
+Rebuild the artifact and regenerate clients. The old flat format is retired.
+
+[OrderService](Examples/OrderService.lean) uses a declared entity.
+[Fleet](Examples/Fleet.lean) keeps the ID outside the state record with
+`driverRoot : Binding Driver := .external "Driver"`. Its module pairs
+each seed with a key. Use `drivers.model fleet fleetApp.repository` to
+check invariants or produce fixtures against the same definitions.
+
+Choose what an HTTP caller can see.
+
+* `.post` returns the applied flag and outcome for a command.
+* `.decision` returns the candidate or unchanged state, emissions, outcome
+  and any reference keys. Declared entities require a `{partition}` before
+  `{id}` in the URL. This exposes caller-selected scope and full state.
+  Use it only where that access is intended.
+* `.projected` binds an empty command to a point read on the same root.
+  The server returns the committed projection or a rejection code.
+
+The [protocol walkthrough](Examples/README.md#run-one-catalog-through-two-protocols)
+shows how to combine endpoints. See the [runtime limits](../rust/README.md#linked-applications)
+before enabling browser preview.
 
 ## Entity schemas and references
 
@@ -322,11 +344,11 @@ source row supplies the partition. `Reference.same_partition` proves that a
 matching target has that partition. A reference denotes a typed key and
 makes no claim about whether the row exists.
 
-Bind an operation using `entity := .declared Reservation [reservationOrder, reservationItem]`.
+Declare the module root using `root := .declared Reservation [reservationOrder, reservationItem]`.
 Its seeds are rows. The exporter derives each ID and collects the root and
 its direct targets in canonical ID order. Both export and runtime admission
 reject key writes, including writes in branches. The portable target currently
-supports one root per artifact and no refinements on reference targets.
+supports one root per module and no refinements on reference targets.
 See the [partitioned HTTP example](../rust/README.md#partitioned-entities).
 Run `lake build Examples.Fulfillment` followed by
 `lake env lean Tests/Entities.lean` for the positive and negative type checks.
@@ -362,8 +384,8 @@ Run `lake build Examples.Inventory` from `lean/`, then try this in a Lean file.
 ```lean
 import Examples.Inventory
 
-#eval inventoryRead.eval inventory.seeds "sku1"
-#eval inventoryRead.eval inventory.seeds "missing"
+#eval inventoryRead.eval items.seeds "sku1"
+#eval inventoryRead.eval items.seeds "missing"
 ```
 
 The first evaluation returns `some ("sku1", 5, ())` and the second returns
@@ -392,7 +414,7 @@ import Examples.OrderService
 ```
 
 The first create yields the key in the local partition. Reusing the key returns
-no candidate. The HTTP `Collection` binding requires a point read over that same
+no candidate. The `.projected` endpoint requires a point read over that same
 root and partition. The command uses its projection on success and the declared
 outcome token on rejection. The [host](../rust/README.md#collection-bindings)
 checks both the template and each generated row. The example also proves row
@@ -407,10 +429,9 @@ shape for ordered emissions and a closed result enum. Each occurrence of
 `ReleaseReason` enum types the input and the emitted reason.
 
 ```lean
-def markReleased : SingleOperation Reservation.schema MarkReleased
-    (object ReservationReleased) (enumeration ReleaseResult) where
-  entity := .declared Reservation [reservationOrder, reservationItem]
-  operation := "MarkReleased"
+def markReleased : Transition Reservation MarkReleased ReleaseResult ReservationReleased where
+  id := "MarkReleased"
+  revision := 1
   source := location%
   action := transition {
     require entity.released == false else .alreadyMarked;
@@ -420,11 +441,23 @@ def markReleased : SingleOperation Reservation.schema MarkReleased
            reason := cmd.reason };
     return .marked
   }
+
+def reservations : EntityModule where
+  schema := Reservation.schema
+  root := .declared Reservation [reservationOrder, reservationItem]
   invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= expr(.lit Int32.maxValue.toInt)
-  post := ⟨"/partitions/{partition}/reservations/{id}/mark-released",
-    respond { marked => 200, alreadyMarked => 409 }⟩
-  repository := .atomicEntity
   seeds := [sample "west", sample "east"]
+  transitions := [markReleased]
+
+def markReleasedApp : Application where
+  id := "examples/fulfillment"
+  revision := 1
+  partition := "west"
+  repository := .atomicEntity
+  entities := [reservations]
+  endpoints := [
+    .decision "markReleased" "/partitions/{partition}/reservations/{id}/mark-released" markReleased
+      (respond { marked => 200, alreadyMarked => 409 })]
 ```
 
 The invariant bounds the quantity copied into the release event. The browser
@@ -433,7 +466,9 @@ generator checks the range before exposing the integer as a JavaScript number.
 Write event fields and response cases in declaration order. Lean checks names,
 types and completeness, even for enum members the current body never returns.
 The portable target accepts flat scalar event fields and literal enum returns
-and rejections. The two-argument `SingleOperation` keeps legacy text outputs.
+and rejections. For text commands such as Fleet, Lean derives the distinct
+outcomes from guards followed by returns in branch order. Supply one HTTP
+status per outcome in that order.
 [HTTP and browser examples](../rust/README.md#partitioned-entities) show
 how the same decisions use enum wire tokens. Run
 `lake env lean --run Examples/Fulfillment.lean fixtures` to inspect them.
@@ -499,7 +534,7 @@ The exporter rejects conflicting definitions for an ID within one artifact.
 A `Schema` pairs an ordered shape with typed paths to its refinements.
 Use `Record SetLimits.shape` for a raw record. A raw record can represent
 an invalid input for diagnosis or testing. Pass the full schema to
-`SingleOperation` and `InputContract` to retain its rules. A plain `shape`
+`Command` and `InputContract` to retain its rules. A plain `shape`
 is accepted as a schema with no refinements. The current authoring surface
 supports named constraints on top-level scalar fields.
 

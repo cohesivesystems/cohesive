@@ -9,12 +9,12 @@ import Cohesive.Portable.Link
 # Authoring an application for the portable runtime
 
 Import this module for entity schemas, transition syntax, HTTP bindings and verified export.
-Use `Application` for a linked catalog or `SingleOperation` for one standalone transition.
+Use `Application` for every catalog, including applications with one command.
 State and command schemas determine which paths resolve in
 guards, assignments and events. Evaluate the transition in Lean with `Cohesive.Transition.decide`,
-or call `fixture` to produce expected decisions for another interpreter.
+or call `TransitionModel.fixture` to produce expected decisions for another interpreter.
 
-Use `Application.exportVerified` or the standalone `exportVerified` as the final action of the entry point. The compiler driver expects
+Use `Application.exportVerified` as the final action of the entry point. The compiler driver expects
 one compact model on stdout. Keep traces and examples behind a separate entry mode.
 -/
 

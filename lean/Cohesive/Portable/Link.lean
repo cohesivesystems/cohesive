@@ -4,8 +4,8 @@ import Cohesive.Portable.Query
 /-!
 # Link a portable application
 
-Resolve public and internal names before publication. Each transition goes through
-the same verification path as a standalone operation. Store state declarations
+Resolve public and internal names before publication. Every command uses the same
+verification path, including internal workflow steps. Store state declarations
 once per root and keep protocol paths out of the transition definitions.
 -/
 namespace Cohesive.Portable
@@ -45,24 +45,13 @@ private def resolve (symbols : Symbols) (sym : Symbol) : Except String Target :=
     throw s!"conflicting definition for '{ref.id}@{ref.revision}'"
   return declared.target
 
-private def transitionModel {root : Entity s} {cmd : Schema} {event : Shape} {result : EnumSchema}
-    (op : Transition root cmd result event) (refs : List (Reference root))
-    (inv : Expr s.shape .nil flag) (seeds : List (Record s.shape)) (repo : Repository) :
-    TransitionModel s cmd (object event) (enumeration result) where
-  entity := .declared root refs
-  operation := op.id
-  source := op.source
-  action := op.action
-  input := op.input
-  invariant := inv
-  seeds := seeds
-  repository := repo
-
-private def commandSymbol (op : Transition root cmd result event) : Except String Symbol := do
-  -- Compare only the operation. Its module supplies invariant, seeds and
-  -- repository once, and verification runs once per registered transition.
-  let model ← (transitionModel op [] (.lit true) [] .atomicEntity).lower
-  return ⟨⟨op.id, op.revision⟩, .command (model.setObjVal! "source" .null)⟩
+private def commandSymbol {s : Schema} {root : Binding s} (op : Command root cmd event result) :
+    Except String Symbol := do
+  -- Compare the command alone. The module owns the invariant, seeds and repository.
+  let model : TransitionModel s cmd event result := {
+    entity := root, operation := op.id, source := op.source, action := op.action, input := op.input,
+    invariant := .lit true, seeds := [], repository := .atomicEntity }
+  return ⟨⟨op.id, op.revision⟩, .command ((← model.lower).setObjVal! "source" .null)⟩
 
 private def querySymbol (q : IR.PointRead root) : Except String Symbol := do
   return ⟨⟨q.id, q.revision⟩, .query (← lowerEntityContract root) (← q.lower)⟩
@@ -320,15 +309,45 @@ private def handlerTarget (table : Symbols) (handler : Handler) : Except String 
 private def overlaps (p q : String) : Bool :=
   let a := p.splitOn "/"
   let b := q.splitOn "/"
+  let key := fun x => x == "{id}" || x == "{partition}"
   a.length == b.length && (a.zip b).all fun (x, y) =>
-    x == y || (x == "{id}" && Get.validPartition y) || (y == "{id}" && Get.validPartition x)
+    x == y || (key x && (key y || Get.validPartition y)) || (key y && Get.validPartition x)
+
+private def decisionPath (root : Binding s) (path : String) : Bool :=
+  match root with
+  | .external _ => Get.validPath path
+  | .declared .. =>
+    let parts := path.splitOn "/"
+    parts.count "{partition}" == 1 && parts.idxOf "{partition}" < parts.idxOf "{id}" &&
+      Get.validPath (path.replace "{partition}" "partition")
+
+private def checkRoute (routes : List (String × String × Bool)) (name path : String)
+    (read valid : Bool) : Except String Unit := do
+  if name.isEmpty || !valid then throw s!"invalid HTTP binding '{name}' at '{path}'"
+  if routes.any (fun (n, p, r) => n == name || (r == read && overlaps p path)) then
+    throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
+
+private def checkStatuses (id : String) (pairs : List (String × Nat)) : Except String Json := do
+  for (name, status) in pairs do
+    if status < 200 || status >= 600 || [204, 205, 304].contains status then
+      throw s!"{id}: invalid HTTP status {status} for '{name}'"
+  return toJson pairs
+
+private def closedStatuses (id : String) (table : ClosedResponses schema) : Except String Json :=
+  checkStatuses id (table.entries.map fun (c, n) => (c.id, n))
+
+private def decisionStatuses (sym : Symbol) : (o : Contract) → Responses o → Except String Json
+  | .scalar .text, table => do
+    let .command model := sym.definition | throw "expected command"
+    unless model.getObjValD "textOutcomes" == toJson (table.map Prod.fst) do
+      throw s!"{sym.target.id}: expected one status per distinct guard and return outcome in order"
+    checkStatuses sym.target.id table
+  | .scalar (.enumeration _), table => closedStatuses sym.target.id table
+  | .scalar .integer, impossible | .scalar .flag, impossible
+  | .object _, impossible | .optional _, impossible | .collection _, impossible => nomatch impossible
 
 private def statuses : (h : Handler) → h.Responses → Except String Json
-  | .mutation (.command op), table => do
-    for (c, status) in table.entries do
-      if status < 200 || status >= 600 || [204, 205, 304].contains status then
-        throw s!"{op.id}: invalid HTTP status {status} for '{c.id}'"
-    return table.lower
+  | .mutation (.command op), table => closedStatuses op.id table
   | .catalog _, _ | .query _, _ | .mutation (.create _), _ | .mutation (.workflow _), _ => pure (.arr #[])
 
 private def bindings (table : Symbols) (entries : List Endpoint) : Except String (Array Json) := do
@@ -337,6 +356,20 @@ private def bindings (table : Symbols) (entries : List Endpoint) : Except String
   let mut result := #[]
   for entry in entries do
     match entry with
+    | .decision (root := root) (outcome := outcome) name path op responses =>
+      checkRoute routes name path false (decisionPath root path)
+      routes := (name, path, false) :: routes
+      let sym ← commandSymbol op
+      let target ← resolve table sym
+      result := result.push (Json.mkObj [("decision", .arr #[.str name, .str path,
+        toJson target, ← decisionStatuses sym outcome responses, .null])])
+    | .projected name path op responses query =>
+      checkRoute routes name path false (Get.validPath path)
+      routes := (name, path, false) :: routes
+      let target ← resolve table (← commandSymbol op)
+      let projection ← resolve table (← querySymbol query)
+      result := result.push (Json.mkObj [("decision", .arr #[.str name, .str path,
+        toJson target, ← closedStatuses op.id responses, toJson projection])])
     | .jsonLines method handler =>
       if method.isEmpty then throw "empty JSON Lines method"
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
@@ -348,16 +381,21 @@ private def bindings (table : Symbols) (entries : List Endpoint) : Except String
         | .query _ => (true, true)
         | .mutation (.command _) => (false, true)
         | .catalog _ | .mutation _ => (false, false)
-      if name.isEmpty || !(if keyed then Get.validPath path else
-          path.startsWith "/" && ((path.splitOn "/").drop 1).all Get.validPartition) then
-        throw s!"invalid HTTP binding '{name}' at '{path}'"
-      if routes.any (fun (n, p, r) => n == name || (r == read && overlaps p path)) then
-        throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
+      checkRoute routes name path read (if keyed then Get.validPath path else
+        path.startsWith "/" && ((path.splitOn "/").drop 1).all Get.validPartition)
       routes := (name, path, read) :: routes
       let target ← handlerTarget table handler
       let codes ← statuses handler responses
       result := result.push (Json.mkObj [("http", Json.arr #[.str name, .str path, toJson target, codes])])
   return result
+
+private def readSymbol : (b : Binding s) → b.Query → Except String Symbol
+  | .declared .., q => querySymbol q
+  | .external _, q => nomatch q
+
+private def initializerSymbol : (b : Binding s) → b.Create → Except String Symbol
+  | .declared .., c => createSymbol c
+  | .external _, c => nomatch c
 
 private def symbols (app : Application) : Except String (Symbols × Array Json) := do
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
@@ -369,8 +407,8 @@ private def symbols (app : Application) : Except String (Symbols × Array Json) 
     if roots.contains group.root.id then throw s!"duplicate entity '{group.root.id}'"
     roots := group.root.id :: roots
     for .pack op in group.transitions do result ← register result (← commandSymbol op)
-    for q in group.queries do result ← register result (← querySymbol q)
-    for c in group.creates do result ← register result (← createSymbol c)
+    for q in group.queries do result ← register result (← readSymbol group.root q)
+    for c in group.creates do result ← register result (← initializerSymbol group.root c)
   for .pack q in app.queries do result ← register result (← catalogSymbol q)
   let mut workflows := #[]
   let mut dependencies := []
@@ -382,24 +420,34 @@ private def symbols (app : Application) : Except String (Symbols × Array Json) 
   checkChildren result dependencies
   return (result, workflows)
 
+private def lowerRead : (b : Binding s) → b.Query → Except String Json
+  | .declared .., q => q.lower
+  | .external _, q => nomatch q
+
+private def lowerCreate (partition : String) (inv : Expr s.shape .nil flag) :
+    (b : Binding s) → b.Create → IO Json
+  | .external _, c => nomatch c
+  | .declared root _, c => do
+    unless root.partition.read c.initial == partition &&
+        inv.eval c.initial () && (({} : InputContract s).violations c.initial).isEmpty do
+      throw (IO.userError s!"{c.id}: unsafe or out-of-scope initializer")
+    pure (toJson (createTarget c, encode s.shape c.initial))
+
 private def moduleJson (app : Application) (group : EntityModule) : IO Json := do
   let mut transitions := #[]
   let mut state := Json.null
   for .pack op in group.transitions do
     -- Verify every command, including those with no public binding.
-    let model ← (transitionModel op group.references group.invariant group.seeds app.repository).verifiedModel
-    let shared := ["entity", "domain", "seeds", "invariant", "repository"]
+    let model ← (group.model op app.repository).verifiedModel
+    let layout := if (model.getObjVal? "domain").isOk then "domain" else "state"
+    let shared := ["entity", layout, "seeds", "invariant", "repository"]
     state := Json.mkObj (shared.map fun k => (k, model.getObjValD k))
     let fields ← IO.ofExcept model.getObj?
     let body := shared.foldl (fun m k => m.erase k) fields
     transitions := transitions.push ((Json.obj body).setObjVal! "revision" (toJson op.revision))
   if transitions.isEmpty then throw (IO.userError s!"{group.root.id}: expected at least one transition")
-  let queries ← IO.ofExcept (group.queries.mapM IR.PointRead.lower)
-  let creates ← group.creates.mapM fun c => do
-    unless group.root.partition.read c.initial == app.partition &&
-        group.invariant.eval c.initial () && (({} : InputContract group.schema).violations c.initial).isEmpty do
-      throw (IO.userError s!"{c.id}: unsafe or out-of-scope initializer")
-    pure (toJson (createTarget c, encode group.schema.shape c.initial))
+  let queries ← IO.ofExcept (group.queries.mapM (lowerRead group.root))
+  let creates ← group.creates.mapM (lowerCreate app.partition group.invariant group.root)
   return Json.mkObj [("state", state), ("transitions", .arr transitions),
     ("queries", toJson queries), ("creates", toJson creates)]
 

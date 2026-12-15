@@ -28,9 +28,11 @@ def limits : InputContract SetLimits where
       .predicate (path% high) (transitionExpr% cmd.low <= cmd.high)⟩,
     ⟨"notify.count", "Supply 1 to 3 recipients.", .count (path% notify) 1 3⟩]
 
-def stock : SingleOperation Stock SetLimits where
-  entity := "Stock"
-  operation := "SetLimits"
+abbrev stockRoot : Binding Stock := .external "Stock"
+
+def stock : Command stockRoot SetLimits where
+  id := "SetLimits"
+  revision := 1
   source := location%
   input := limits
   action := transition {
@@ -41,10 +43,23 @@ def stock : SingleOperation Stock SetLimits where
     emit cmd.note;
     return "ok"
   }
+
+def limitsModule : EntityModule where
+  «schema» := Stock
+  root := stockRoot
   invariant := transitionExpr% entity.low <= entity.high
-  post := ⟨"/stock/{id}/limits", [("locked", 409), ("ok", 200)]⟩
-  repository := .atomicEntity
   seeds := [("ready", (1, 10, "", false, ())), ("locked", (1, 10, "", true, ()))]
+  transitions := [stock]
+
+def stockApp : Application where
+  id := "examples/stock"
+  revision := 1
+  partition := "local"
+  repository := .atomicEntity
+  entities := [limitsModule]
+  endpoints := [
+    .decision "stock" "/stock/{id}/limits" stock
+      [("locked", 409), ("ok", 200)]]
 
 /-- Every admitted command supplies an ordered, positive interval. -/
 theorem admitted_limits (cmd : Record SetLimits.shape) (h : limits.Valid cmd) :
@@ -72,4 +87,4 @@ def main (args : List String) : IO Unit := do
           IO.println (Lean.Json.mkObj [("command", encode SetLimits.shape cmd),
             ("codes", Lean.toJson codes)]).compress
   else
-    exportVerified stock
+    stockApp.exportVerified

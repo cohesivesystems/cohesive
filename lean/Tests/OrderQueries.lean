@@ -269,7 +269,7 @@ private def slotValues (slots : Slots) : Except String Lean.Json := do
 private def tracePacking (id : String) (capacity : Int) : IO Lean.Json := do
   let args := (id, capacity, ())
   let initial : Slots := Std.TreeMap.ofList (picks.seeds.map fun row =>
-    ((picks.root.key row).id, encode picks.schema.shape row))
+    ((picks.root.seed row).1, encode picks.schema.shape row))
   let reader : Workflow.Reader (StateT PackingTrace (Except String)) :=
     fun q partition params => ofExcept (observe q partition params)
   let audit : String → Array Nat → StateT PackingTrace (Except String) Unit := fun _ positions => do

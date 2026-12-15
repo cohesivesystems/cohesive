@@ -10,7 +10,7 @@
 //! A returned diagnostic permits another request. After a trap, discard the
 //! instance because execution may have stopped with a live mutable borrow.
 use crate::{
-    Plan,
+    Application, Plan,
     plan::{Failure, Object},
 };
 use std::cell::RefCell;
@@ -54,8 +54,9 @@ fn exchange(f: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn load_v1() -> i32 {
     exchange(|bytes| {
-        let plan = Plan::load(bytes)?;
-        let revision = serde_json::to_vec(&plan.revision).unwrap();
+        let application = Application::load(bytes)?;
+        let revision = serde_json::to_vec(&application.revision).unwrap();
+        let plan = application.into_preview()?;
         PLAN.set(Some(plan));
         Ok(revision)
     })
@@ -123,17 +124,39 @@ mod tests {
         })
     }
 
+    fn model() -> Value {
+        json!({
+            "application":{"id":"test","revision":1},"partition":"local","workflows":[],
+            "entities":[{"state":{"entity":"Test","repository":"atomicEntity",
+                "state":[["ok","flag"]],"invariant":{"entity":"ok"},"seeds":[]},
+                "transitions":[{"version":3,"operation":"Run","revision":1,"source":"test",
+                  "verification":"z3-unsat","textOutcomes":["ok"],
+                  "command":[["tags",{"collection":[["label","text"]]}],["active","flag"]],
+                  "validation":{"defaults":[["active","missing",true]],"rules":[]},
+                  "guards":[],"body":{"ret":"ok"}}],"queries":[],"creates":[]}],
+            "endpoints":[{"decision":["run","/rows/{id}",{"id":"Run","revision":1},[["ok",200]],null]}]
+        })
+    }
+
+    #[test]
+    fn private_commands_prevent_distribution_of_the_catalog() {
+        let mut mixed = model();
+        let commands = mixed["entities"][0]["transitions"].as_array_mut().unwrap();
+        let mut private = commands[0].clone();
+        private["operation"] = json!("Internal");
+        commands.push(private);
+        let artifact = crate::package(&mixed.to_string());
+        let app = crate::Application::load(artifact.as_bytes()).unwrap();
+        assert!(app.typescript().unwrap_err().contains("fully exposed"));
+        assert!(
+            call(load_v1, artifact.as_bytes())
+                .unwrap_err()
+                .contains("fully exposed")
+        );
+    }
+
     fn load() {
-        let model = json!({
-            "version":3, "entity":"Test", "operation":"Run", "source":"test",
-            "repository":"atomicEntity", "verification":"z3-unsat",
-            "state":[["ok","flag"]], "invariant":{"entity":"ok"},
-            "command":[["tags",{"collection":[["label","text"]]}],["active","flag"]],
-            "validation":{"defaults":[["active","missing",true]],"rules":[]},
-            "guards":[], "body":{"ret":"ok"}, "responses":[["ok",200]],
-            "post":"/rows/{id}", "seeds":[]
-        });
-        let artifact = crate::package(&model.to_string());
+        let artifact = crate::package(&model().to_string());
         let revision = call(load_v1, artifact.as_bytes()).unwrap();
         assert_eq!(revision.as_str().unwrap().len(), 64);
     }

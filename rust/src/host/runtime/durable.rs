@@ -558,10 +558,7 @@ impl Runtime {
     /// incompatible history, concurrent writers, invalid deliveries and
     /// failed reads or writes. Retry the identical delivery after uncertain I/O.
     pub async fn resume(self, dir: &Path, instance: &str, input: &[u8]) -> Result<Json, String> {
-        let Mode::Linked(live) = self.0 else {
-            return Err("expected linked application".into());
-        };
-        let live = Arc::try_unwrap(live)
+        let live = Arc::try_unwrap(self.0)
             .map_err(|_| "shared runtime")?
             .into_inner();
         if !live.app.durable || live.queries.pins.is_empty() {

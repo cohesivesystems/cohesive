@@ -156,11 +156,7 @@ async fn workflow_reuses_one_ordered_bag_across_iteration_policies() {
         }]]
     }))
     .unwrap();
-    let app = Application::prepare(Artifact {
-        model: &model,
-        sha256: "synthetic".into(),
-    })
-    .unwrap();
+    let app = Application::load(crate::package(model.get()).as_bytes()).unwrap();
     let Action::Workflow(w) = &app.ops[app.lines["reuse"]].action else {
         panic!()
     };

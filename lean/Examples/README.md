@@ -1,7 +1,9 @@
 # Lean examples
 
-For the standalone applications below, put the SDK binaries and Z3 on PATH
-and run one example from the Lean project directory.
+Put the SDK binaries and Z3 on PATH and run one example from the Lean
+project directory. [Fleet](Fleet.lean) is the smallest externally keyed
+`Application`. [Fulfillment](Fulfillment.lean) shows a declared entity with
+references. [Store](Store.lean) composes multiple modules and workflows.
 
 For a typed query over the fulfillment entities, build
 [Availability](Availability.lean) with `lake build Examples.Proofs.Availability`.
@@ -208,7 +210,7 @@ Try reserving six in `west` or releasing one in `east`, which starts at
 capacity. Both requests return 409 without changing the row. See the
 [proofs](Proofs/Inventory.lean) and run
 `lake env lean --run Examples/Inventory.lean fixtures` for the full traces.
-This standalone operation uses a typed
+This command uses a typed
 `change` field to select reserve or release. It does not check reservation
 ownership or prevent duplicate releases.
 
@@ -221,7 +223,8 @@ the Rust interpreter currently accepts.
 
 ## Adding an application
 
-Put a standalone `.lean` entry in this directory and keep proof-only modules
+Define an `Application` and call `app.exportVerified` in `main`.
+Put its `.lean` entry in this directory and keep proof-only modules
 under `Proofs/`. Put shared declarations under `Shared/`, such as
 [OrderStatus](Shared/OrderStatus.lean). The CLI builds imported modules
 at startup. Restart the watcher after editing shared files. The package script builds each top-level entry using its

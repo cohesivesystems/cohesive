@@ -129,8 +129,11 @@ runner. An aggregate input probe can also return a `workLimit` error.
 
 ## Linked applications
 
-The [native runtime](src/host/runtime.rs) accepts the original standalone
-artifacts and the [linked catalog](../lean/Examples/Store.lean). A single
+Every application uses the same catalog, from [Fleet](../lean/Examples/Fleet.lean)
+to [Store](../lean/Examples/Store.lean). Use `Application::load` to inspect
+an artifact or generate a client. Use [`Runtime::load`](src/host/runtime.rs)
+to host it with shared state. Rebuild old flat artifacts with the current Lean
+SDK and regenerate any pinned TypeScript or Wasm bundles. A single
 outer digest pins the entire application. The [planner](src/plan/application.rs)
 resolves exact symbols to operation indices, verifies shared entity and enum
 definitions and prepares workflow command templates. Each root
@@ -143,9 +146,13 @@ the existing interpreter and checks layout agreement with the first one.
 | Initializer | POST literal path | method only | Generated `id` |
 | Point query | GET path with `{id}` | method and `id` | Declared projection |
 | Transition | POST path with `{id}`, JSON command | method, `id` and `body` | `applied` and `outcome` |
+| Full decision | POST with `{id}` and, for declared entities, `{partition}` | — | State, applied flag, emissions, outcome and any reference keys |
+| Projected command | Bodyless POST with `{id}` | — | Point read of the committed row |
 | Workflow | POST literal path, JSON input | method and `body` containing input | `outcome` and `failed: true` for an authored failure |
 
-Linked transitions declare their outcome enum independently of HTTP.
+The command owns its outcomes independently of HTTP. Enum outcomes use
+declaration order. For text commands Lean collects distinct literal outcomes
+from guards and terminal returns in order and emits `textOutcomes`.
 During plan admission the interpreter resolves each case ID to a wire
 token and an index local to the plan. Every HTTP command route supplies
 its own table of case IDs and status codes in enum order. The planner
@@ -156,15 +163,17 @@ JSON Lines command returns status 200 for either domain decision. Inspect
 `body.applied` and `body.outcome` to distinguish them. Missing rows and
 invalid input still return adapter errors.
 
-Rebuild previously linked artifacts. The `http` tuple now has a fourth
-element containing the response table, empty for non-command routes.
-A transition with an embedded `responses` field fails admission.
-Standalone artifacts retain their existing route and table encoding.
+The `http` tuple carries a response table, empty for non-command routes.
+The `decision` tuple adds an optional projection target. The linker checks
+the exact revision and root. The runtime rejects embedded HTTP tables on
+transitions, ambiguous routes and unknown targets.
 
 HTTP callers may pin `x-cohesive-revision`. JSON Lines callers may pin
 `revision` and receive a `status`, `body` and `revision` per line. A stale
-pin returns 412 before execution. Requests use the application's fixed
-partition. Rebuild old linked workflow artifacts with the current SDK.
+pin returns 412 before execution. Workflows, point reads and standard
+mutations use the application's fixed partition. A full decision endpoint
+on a declared entity exposes a caller-selected partition and the whole row.
+There is no authorization check in this local adapter.
 
 ### Local workflow execution
 
@@ -325,9 +334,13 @@ no entity row lock across the await. `Runtime::publish` and
 order, schema, seeds, scope or invalid retained row blocks the entire swap.
 
 From the checkout, run `bash rust/browser.sh rust/target/store.cohesive`
-after packaging. The linked archive includes generated TypeScript and ESM.
-Only the HTTP surface is projected. Local Wasm preview currently supports
-standalone operations. A linked workflow needs the host's stores.
+after packaging. Store ships only the generated HTTP client and its
+TypeScript runtime. A decision endpoint opts into the preview bundle,
+which includes the entire artifact and seeds. Preview requires one fully
+exposed module with one decision, no workflows, catalog queries or JSON
+Lines methods, and at most one point read. A projected decision also
+requires a create and the corresponding read. Mixed catalogs fail browser
+generation. The native runtime can still serve them.
 
 ```ts
 import { app } from "./application.js"
@@ -468,8 +481,8 @@ Enum applications without validation or collections use IR v2. Its `enums` catal
 one revision with unique case IDs and JSON strings. Fields reference the ID.
 Literal expressions carry the ID and case ID. Preparation checks both and
 resolves the wire code once. The generated TypeScript `EnumValues` maps IDs
-to unions of accepted JSON strings. Driver now uses v4 signed 32-bit blocker refinements. Native v1 artifacts remain readable.
-The interpreter supports IR versions 1 through 7. Run `bash rust/browser.sh
+to unions of accepted JSON strings. Driver now uses v4 signed 32-bit blocker refinements. Version numbers 1 through 7 describe embedded transition encodings.
+The application catalog is required for all of them. Run `bash rust/browser.sh
 rust/target/orders.cohesive` after packaging to select the order example for
 the static demo. Run the script without arguments to restore the Driver demo
 before running the browser suite.
@@ -544,11 +557,10 @@ concurrent readers. Writers wait for those readers. The read is advisory. The re
 This example exposes adjustment across partitions for testing. It has no IAM.
 
 [PointRead](../lean/Cohesive/Portable/IR.lean) associates a result shape with
-typed source paths. The optional `pointRead` section of an entity artifact
-binds that query to a GET path and partition. The [planner](src/plan/reads.rs)
-checks the exact root revision and resolves the selected columns to slots.
-Older strict decoders reject the extra section. Artifacts without a read keep
-their original encoding. The current codec is handwritten pending #714.
+typed source paths. Each entity module registers its queries once. A GET
+endpoint binds the exact query revision and uses the application's partition.
+The [planner](src/plan/reads.rs) checks the root revision and resolves
+columns to slots. The current codec is handwritten pending #714.
 
 For applications with a read, the generated TypeScript client exposes
 `app.read(origin, id, signal?)`. It returns the projected row or `undefined` for
@@ -760,8 +772,8 @@ the preview page and proxies real commands to the native host.
   equality, integer comparison, conjunction and Boolean choice. Lean checks
   preservation over mathematical integers. IR v7 additionally checks each evaluated
   addition and subtraction for overflow.
-  A command POST has one `/{id}` segment. A domain catalog also requires
-  an earlier `/{partition}` segment unless the collection supplies the scope.
+  A command POST has one `/{id}` segment. A full decision on a declared entity
+  also requires an earlier `/{partition}` segment.
   Collection creates use a separate literal path and both collection POSTs
   have empty bodies. IDs use ASCII
   letters, digits, underscores and hyphens. For other applications the JSON body supplies the command, including all fields without
@@ -797,7 +809,8 @@ concurrent activation and exercises reload failures in a disposable directory.
 [Rust wire decoding](src/plan/mod.rs) is handwritten. Conformance examples provide
 evidence for this subset, with no formal equivalence claim.
 
-Local observations on macOS arm64, release binaries, 1,072-byte sample,
+Historical measurements before the catalog migration used macOS arm64,
+release binaries, a 1,072-byte sample,
 Lean 4.36.0 and Z3 4.13.4. These measurements describe one development machine. The CLI logs phase timings for each revision.
 
 | Measurement | Observed |

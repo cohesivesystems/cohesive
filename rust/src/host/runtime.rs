@@ -1,13 +1,10 @@
 //! One publication lease covers the entire request. Each step drops its row
 //! guard before the next step, so another request can observe prior commits.
-use super::{Host, Repository, http, queries::Queries};
-use crate::{
-    Plan,
-    plan::{
-        Artifact, Row,
-        application::{Action, Application},
-        valid_id,
-    },
+use super::{Repository, http, queries::Queries};
+use crate::plan::{
+    Failure, Row,
+    application::{Action, Application, Projection, Route},
+    valid_id,
 };
 use axum::{
     Router,
@@ -34,16 +31,10 @@ struct Live {
     queries: Queries,
 }
 
+/// Native host for one application catalog. Clones share a publication
+/// lease and repositories, including across HTTP and JSON Lines endpoints.
 #[derive(Clone)]
-enum Mode {
-    Single(Host),
-    Linked(Arc<Lease<Live>>),
-}
-
-/// Native entry point for standalone operations and linked applications.
-/// Clones share one live plan and in-memory state.
-#[derive(Clone)]
-pub struct Runtime(Mode);
+pub struct Runtime(Arc<Lease<Live>>);
 
 const UNAVAILABLE: &str = "repository unavailable";
 
@@ -52,38 +43,22 @@ impl Runtime {
     /// # Errors
     /// Rejects an invalid digest, unsupported model, unsafe seeds or inconsistent links.
     pub fn load(bytes: &[u8]) -> Result<Self, String> {
-        #[derive(Deserialize)]
-        struct Header {
-            application: Option<serde::de::IgnoredAny>,
-        }
-        let start = Instant::now();
-        let artifact = Artifact::decode(bytes)?;
-        let header: Header =
-            serde_json::from_str(artifact.model.get()).map_err(|e| e.to_string())?;
-        if header.application.is_none() {
-            return Ok(Self(Mode::Single(Host::new(Plan::from_artifact(
-                artifact,
-                (bytes.len(), start),
-            )?))));
-        }
-        let app = Application::prepare(artifact)?;
+        let app = Application::load(bytes)?;
         let stores = (0..app.roots.len())
             .map(|i| Repository::new(app.root(i)))
             .collect();
-        Ok(Self(Mode::Linked(Arc::new(Lease::new(Live {
+        Ok(Self(Arc::new(Lease::new(Live {
             queries: Queries::default(),
             app,
             stores,
-        })))))
+        }))))
     }
 
     /// Explain every embedded query against one deployment without opening a pool.
     /// The returned object maps stable operation IDs to full placement reports.
-    /// Rejects standalone artifacts and invalid deployments.
+    /// Rejects catalogs without embedded queries and invalid deployments.
     pub fn explain_queries(&self, deployment: &[u8]) -> Result<Json, String> {
-        let Mode::Linked(live) = &self.0 else {
-            return Err("expected linked application".into());
-        };
+        let live = &self.0;
         let live = live.try_read().map_err(|_| UNAVAILABLE)?;
         let mut reports = serde_json::Map::new();
         for (_, q) in live.app.queries() {
@@ -108,9 +83,7 @@ impl Runtime {
         driver: D,
         limits: crate::QueryLimits,
     ) -> Result<Self, String> {
-        let Mode::Linked(live) = &mut self.0 else {
-            return Err("expected linked application".into());
-        };
+        let live = &mut self.0;
         let live = Arc::get_mut(live)
             .ok_or("cannot bind a shared runtime")?
             .get_mut();
@@ -122,10 +95,7 @@ impl Runtime {
     /// # Errors
     /// Returns a diagnostic for unsafe browser integers or a busy or poisoned publication lock.
     pub fn typescript(&self) -> Result<String, String> {
-        match &self.0 {
-            Mode::Single(host) => host.0.read().map_err(|_| UNAVAILABLE)?.plan.typescript(),
-            Mode::Linked(live) => live.try_read().map_err(|_| UNAVAILABLE)?.app.typescript(),
-        }
+        self.0.try_read().map_err(|_| UNAVAILABLE)?.app.typescript()
     }
 
     /// Atomically replace all definitions, retaining rows and ID counters.
@@ -133,59 +103,45 @@ impl Runtime {
     /// Rejects a shared replacement, a change of profile, identity, scope, root order
     /// or stored contracts, or any invariant violation. No partial swap is visible.
     pub async fn publish(&self, replacement: Self) -> Result<(), String> {
-        match (&self.0, replacement.0) {
-            (Mode::Single(host), Mode::Single(next)) => host.publish(
-                Arc::try_unwrap(next.0)
-                    .map_err(|_| "shared replacement")?
-                    .into_inner()
-                    .map_err(|_| UNAVAILABLE)?
-                    .plan,
-            ),
-            (Mode::Linked(live), Mode::Linked(next)) => {
-                let next = Arc::try_unwrap(next)
-                    .map_err(|_| "shared replacement")?
-                    .into_inner();
-                next.queries.ready(&next.app)?;
-                let queries = next.queries;
-                let next = next.app;
-                let mut live = live.write().await;
-                if live.app.durable {
-                    return Err("journal applications require a pinned revision".into());
-                }
-                if live.app.id != next.id
-                    || live.app.partition != next.partition
-                    || live.stores.len() != next.roots.len()
-                {
-                    return Err("incompatible application identity, partition or roots".into());
-                }
-                for (i, store) in live.stores.iter().enumerate() {
-                    store.validate(live.app.root(i), next.root(i))?;
-                }
-                live.queries = queries;
-                live.app = next;
-                Ok(())
-            }
-            _ => Err("incompatible application profile".into()),
+        let live = &self.0;
+        let next = replacement.0;
+        let next = Arc::try_unwrap(next)
+            .map_err(|_| "shared replacement")?
+            .into_inner();
+        next.queries.ready(&next.app)?;
+        let queries = next.queries;
+        let next = next.app;
+        let mut live = live.write().await;
+        if live.app.durable {
+            return Err("journal applications require a pinned revision".into());
         }
+        if live.app.id != next.id
+            || live.app.partition != next.partition
+            || live.stores.len() != next.roots.len()
+        {
+            return Err("incompatible application identity, partition or roots".into());
+        }
+        for (i, store) in live.stores.iter().enumerate() {
+            store.validate(live.app.root(i), next.root(i))?;
+        }
+        live.queries = queries;
+        live.app = next;
+        Ok(())
     }
 
     /// Serve HTTP at COHESIVE_ADDR. Startup timings are relative to `started`.
     /// # Errors
     /// Fails for a missing HTTP endpoints, unbound catalog queries or listener failure.
     pub async fn serve(self, started: Instant) -> Result<(), String> {
-        match self.0 {
-            Mode::Single(host) => host.serve(started).await,
-            Mode::Linked(live) => {
-                {
-                    let current = live.read().await;
-                    current.queries.ready(&current.app)?;
-                    if current.app.routes.is_empty() {
-                        return Err("no HTTP endpoints".into());
-                    }
-                }
-                http::serve(Router::new().fallback(request).with_state(live), started).await
+        let live = self.0;
+        {
+            let current = live.read().await;
+            current.queries.ready(&current.app)?;
+            if current.app.routes.is_empty() {
+                return Err("no HTTP endpoints".into());
             }
         }
+        http::serve(Router::new().fallback(request).with_state(live), started).await
     }
 
     /// Process JSON Lines serially until EOF, flushing a response after each line.
@@ -193,9 +149,7 @@ impl Runtime {
     /// Fails for missing bindings, I/O failure or a line larger than 2 MiB.
     /// Malformed requests receive an error response and do not terminate the stream.
     pub async fn stdio(&self) -> Result<(), String> {
-        let Mode::Linked(live) = &self.0 else {
-            return Err("no JSON Lines endpoints".into());
-        };
+        let live = &self.0;
         {
             let current = live.read().await;
             current.queries.ready(&current.app)?;
@@ -286,7 +240,7 @@ impl Live {
         i: usize,
         id: Option<String>,
         body: Option<Json>,
-        statuses: Option<&[u16]>,
+        http: Option<(&Route, String)>,
     ) -> Result<Reply, Reply> {
         let op = &self.app.ops[i];
         let keyed = matches!(op.action, Action::Command(_) | Action::Query(_));
@@ -326,18 +280,55 @@ impl Live {
                 Ok((Status::OK, json!(q.project(&row))))
             }
             Action::Command(plan) => {
-                let cmd = plan
-                    .command_row(body.unwrap_or_else(|| json!({})))
-                    .map_err(|issues| (Status::UNPROCESSABLE_ENTITY, json!(issues)))?;
-                let (applied, index, outcome) = self
-                    .commit(i, &id, &cmd)?
+                let projection = http
+                    .as_ref()
+                    .map_or(Projection::Standard, |(route, _)| route.projection);
+                let partition = match (&projection, &http) {
+                    (Projection::Decision, Some((_, partition))) => partition.as_str(),
+                    _ => &self.app.partition,
+                };
+                if matches!(projection, Projection::Row(_)) && body.is_some() {
+                    return Err(bad("expected an empty body"));
+                }
+                let entry = self.stores[op.root]
+                    .lookup(&(plan.scope(partition).to_owned(), id))
+                    .map_err(unavailable)?
                     .ok_or_else(|| error(Status::NOT_FOUND, "unknown entity"))?;
-                // JSON Lines reports a completed decision as 200 even when a guard
-                // rejected it. Only HTTP has a route-specific status table.
-                let status = statuses.map_or(Status::OK, |codes| {
-                    Status::from_u16(codes[index]).expect("admitted status")
+                let (mut row, decision) = plan
+                    .execute(body.unwrap_or_else(|| json!({})), || {
+                        entry.write().map_err(|_| UNAVAILABLE.into())
+                    })
+                    .map_err(|failure| match failure {
+                        Failure::Input(issues) => (Status::UNPROCESSABLE_ENTITY, json!(issues)),
+                        Failure::Malformed(message) => bad(&message),
+                        Failure::Snapshot(message) => unavailable(&message),
+                        Failure::Execution(message) => {
+                            error(Status::INTERNAL_SERVER_ERROR, &message)
+                        }
+                    })?;
+                let status = http.map_or(Status::OK, |(route, _)| {
+                    Status::from_u16(route.statuses[decision.outcome_index()])
+                        .expect("admitted status")
                 });
-                Ok((status, json!({"applied":applied,"outcome":outcome})))
+                // Project the same candidate that commits, including under
+                // concurrent requests. No second read can race the response.
+                let result = match projection {
+                    Projection::Standard => {
+                        json!({"applied": decision.applied, "outcome": decision.outcome()})
+                    }
+                    Projection::Decision => json!(decision.response(plan)),
+                    Projection::Row(query) if decision.applied => {
+                        let Action::Query(read) = &self.app.ops[query].action else {
+                            unreachable!("linked projection")
+                        };
+                        json!(read.project(&decision.after))
+                    }
+                    Projection::Row(_) => json!({"code":decision.outcome()}),
+                };
+                if decision.applied {
+                    *row = decision.after;
+                }
+                Ok((status, result))
             }
             Action::Workflow(program) => {
                 let Some(Json::Object(args)) = body else {
@@ -384,33 +375,32 @@ impl Live {
     fn apply(&self, op: usize, key: &str, command: Option<&Row>) -> Result<bool, Reply> {
         match command {
             None => Ok(self.lookup(self.app.ops[op].root, key)?.is_some()),
-            Some(cmd) => Ok(self.commit(op, key, cmd)?.is_some_and(|r| r.0)),
+            Some(cmd) => Ok(self.commit(op, key, cmd)?),
         }
     }
 
     // None means the key was absent. A poisoned lock or execution error stops
     // the workflow, preserving any previous independent commits.
-    fn commit(&self, i: usize, id: &str, cmd: &Row) -> Result<Option<(bool, usize, &str)>, Reply> {
+    fn commit(&self, i: usize, id: &str, cmd: &Row) -> Result<bool, Reply> {
         let op = &self.app.ops[i];
         let Action::Command(plan) = &op.action else {
             unreachable!("linked command")
         };
-        let Some(entry) = self.lookup(op.root, id)? else {
-            return Ok(None);
+        let Some(entry) = self.stores[op.root]
+            .lookup(&(plan.scope(&self.app.partition).to_owned(), id.to_owned()))
+            .map_err(unavailable)?
+        else {
+            return Ok(false);
         };
         let mut row = entry.write().map_err(|_| unavailable(UNAVAILABLE))?;
         let decision = plan
             .decide(&row, cmd)
             .map_err(|e| error(Status::INTERNAL_SERVER_ERROR, &e))?;
-        let result = (
-            decision.applied,
-            decision.outcome_index(),
-            decision.outcome(),
-        );
+        let result = decision.applied;
         if decision.applied {
             *row = decision.after;
         }
-        Ok(Some(result))
+        Ok(result)
     }
 }
 
@@ -436,7 +426,7 @@ async fn request(
     let mut get = false;
     let mut post = false;
     for route in &live.app.routes {
-        let Some((_, id)) = http::key(&route.path, uri.path()) else {
+        let Some((partition, id)) = http::key(&route.path, uri.path()) else {
             continue;
         };
         get |= route.get;
@@ -457,7 +447,7 @@ async fn request(
                 route.operation,
                 (!id.is_empty()).then_some(id),
                 body,
-                Some(&route.statuses),
+                Some((route, partition)),
             )
             .await
             .unwrap_or_else(|r| r),

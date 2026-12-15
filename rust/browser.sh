@@ -4,10 +4,10 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd)"
 artifact="${1:-$root/target/fleet.cohesive}"
 out="$root/target/browser"
-# A linked catalog has a remote HTTP client. Keep its internal workflow,
-# seeds and private operations out of the public archive.
+# Only explicit decision endpoints opt in to shipping the model. The Rust
+# generator below rejects mixed/private catalogs before we copy any artifact.
 preview=()
-profile=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).model.application ? "http" : "preview")' "$artifact")
+profile=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).model.endpoints.some(e => e.decision) ? "preview" : "http")' "$artifact")
 if [[ "$profile" == "http" ]]; then
   out="$root/target/browser-http"
 else

@@ -1,15 +1,17 @@
 //! Link named operations once. Endpoints and finite workflow edges store indices.
 //! No workflow step dispatches through HTTP or looks up a mutable revision.
+#[cfg(feature = "host")]
 mod process;
 use super::{
     Artifact, Check, Model, Object, Plan, RepositoryKind, collection, reads, valid_id,
     validate_path,
 };
-#[cfg(unix)]
+#[cfg(all(unix, feature = "host"))]
 pub(crate) use process::{ChildRequest, ChildStep, Observation, Request, Wait, Work};
 use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "host")]
 use std::sync::Arc;
 
 pub(super) use super::model::{Target, check_target};
@@ -22,7 +24,10 @@ struct Spec {
     entities: Vec<Module>,
     #[serde(default)]
     queries: Vec<Box<serde_json::value::RawValue>>,
+    #[cfg(feature = "host")]
     workflows: Vec<(Target, process::Process)>,
+    #[cfg(not(feature = "host"))]
+    workflows: Vec<serde::de::IgnoredAny>,
     endpoints: Vec<Endpoint>,
 }
 
@@ -39,14 +44,17 @@ struct Module {
 #[serde(rename_all = "camelCase")]
 enum Endpoint {
     Http(String, String, Target, Vec<(String, u16)>),
+    Decision(String, String, Target, Vec<(String, u16)>, Option<Target>),
     JsonLines(String, Target),
 }
 
 pub(crate) enum Action {
     Command(Box<Plan>),
     Query(reads::Prepared),
+    #[cfg(feature = "host")]
     Catalog(Arc<super::query::QueryPlan>),
     Create(collection::Prepared),
+    #[cfg(feature = "host")]
     Workflow(Box<process::Prepared>),
 }
 
@@ -55,17 +63,31 @@ pub(crate) struct Operation {
     pub(crate) action: Action,
 }
 
+// The projection belongs to the endpoint, never to the transition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Projection {
+    Standard,
+    Decision,
+    Row(usize),
+}
+
 pub(crate) struct Route {
+    pub(crate) projection: Projection,
     pub(crate) name: String,
     pub(crate) path: String,
     pub(crate) operation: usize,
     pub(crate) get: bool,
+    #[cfg(feature = "host")]
     pub(crate) statuses: Vec<u16>,
 }
 
-pub(crate) struct Application {
+/// A verified application catalog with resolved operations and HTTP projections.
+/// Native builds also support workflows and database queries.
+pub struct Application {
+    #[cfg(feature = "host")]
     pub(crate) id: String,
     pub(crate) revision: String,
+    #[cfg(feature = "host")]
     pub(crate) partition: String,
     pub(crate) durable: bool,
     // One representative command per root provides the shared contract and seeds.
@@ -116,16 +138,18 @@ impl Linker {
 fn command(
     state: &Object,
     mut fields: Object,
-    digest: &str,
     repository: RepositoryKind,
 ) -> Check<(Target, Plan)> {
-    const SHARED: [&str; 5] = ["entity", "domain", "seeds", "invariant", "repository"];
-    if state.len() != SHARED.len()
-        || !SHARED.iter().all(|k| state.contains_key(*k))
+    let layout = if state.contains_key("domain") {
+        "domain"
+    } else {
+        "state"
+    };
+    let shared = ["entity", layout, "seeds", "invariant", "repository"];
+    if state.len() != shared.len()
+        || !shared.iter().all(|k| state.contains_key(*k))
         || state.keys().any(|k| fields.contains_key(k))
-        || ["post", "responses", "pointRead", "collection", "state"]
-            .iter()
-            .any(|k| fields.contains_key(*k))
+        || ["state", "domain"].iter().any(|k| fields.contains_key(*k))
     {
         return Err("invalid shared state or operation override".into());
     }
@@ -138,7 +162,7 @@ fn command(
         serde_json::from_value(Json::Object(fields)).map_err(|e| format!("operation: {e}"))?;
     let source = model.source.clone();
     let plan = model
-        .prepare(digest.to_owned(), repository)
+        .prepare(repository)
         .map_err(|e| format!("{source}: {e}"))?;
     Ok((
         Target {
@@ -150,14 +174,20 @@ fn command(
 }
 
 fn overlaps(a: &str, b: &str) -> bool {
+    let key = |s: &str| matches!(s, "{id}" | "{partition}");
     a.split('/').count() == b.split('/').count()
         && a.split('/')
             .zip(b.split('/'))
-            .all(|(a, b)| a == b || (a == "{id}" && valid_id(b)) || (b == "{id}" && valid_id(a)))
+            .all(|(a, b)| a == b || (key(a) && (key(b) || valid_id(b))) || (key(b) && valid_id(a)))
 }
 
 impl Application {
-    pub(crate) fn prepare(artifact: Artifact<'_>) -> Check<Self> {
+    /// Decode the original envelope bytes and link every definition before use.
+    /// # Errors
+    /// Rejects digest mismatches, unsupported capabilities, invalid state,
+    /// unresolved references and incompatible endpoint bindings.
+    pub fn load(bytes: &[u8]) -> Check<Self> {
+        let artifact = Artifact::decode(bytes)?;
         let spec: Spec =
             serde_json::from_str(artifact.model.get()).map_err(|e| format!("application: {e}"))?;
         check_target(&spec.application)?;
@@ -177,6 +207,10 @@ impl Application {
             None => RepositoryKind::AtomicEntity,
         };
         let durable = repository == RepositoryKind::DurableAtomicEntity;
+        #[cfg(not(feature = "host"))]
+        if durable || !spec.queries.is_empty() || !spec.workflows.is_empty() {
+            return Err("workflows, journals and catalog queries require a native host".into());
+        }
         let mut linker = Linker::default();
         let mut roots = Vec::new();
         let mut seen = BTreeSet::new();
@@ -187,7 +221,7 @@ impl Application {
                 return Err("entity requires at least one transition".into());
             }
             for fields in module.transitions {
-                let (target, plan) = command(&module.state, fields, &artifact.sha256, repository)?;
+                let (target, plan) = command(&module.state, fields, repository)?;
                 if linker.ops.len() == first {
                     if !seen.insert(plan.entity.clone()) {
                         return Err(format!("duplicate entity '{}'", plan.entity));
@@ -204,58 +238,53 @@ impl Application {
                     id: q.id.clone(),
                     revision: q.revision,
                 };
-                let query = q.prepare(
-                    &p.entity,
-                    p.domain.as_ref(),
-                    &p.state,
-                    &p.enums,
-                    spec.partition.clone(),
-                    String::new(),
-                )?;
+                let query = q.prepare(&p.entity, p.domain.as_ref(), &p.state, &p.enums)?;
                 linker.add(target, root, Action::Query(query))?;
             }
             for (target, initial) in module.creates {
                 let create = collection::Prepared::initializer(
                     linker.command(first),
                     &spec.partition,
-                    String::new(),
                     initial,
                 )?;
                 linker.add(target, root, Action::Create(create))?;
             }
         }
-        for model in spec.queries {
-            let query = super::query::QueryPlan::embedded(model.get())?;
-            linker.add(query.target.clone(), 0, Action::Catalog(Arc::new(query)))?;
-        }
-        // Journal entry points are declared by the transport bindings. A
-        // malformed coordinator must still be diagnosed as a coordinator.
-        use process::Scope;
-        let exposed: BTreeSet<_> = spec
-            .endpoints
-            .iter()
-            .filter_map(|endpoint| match endpoint {
-                Endpoint::JsonLines(_, target) => Some((target.id.as_str(), target.revision)),
-                Endpoint::Http(..) => None,
-            })
-            .collect();
-        let scope = |target: &Target| {
-            if !durable {
-                Scope::Request
-            } else if exposed.contains(&(target.id.as_str(), target.revision)) {
-                Scope::Coordinator
-            } else {
-                Scope::DurableChild
+        #[cfg(feature = "host")]
+        {
+            for model in spec.queries {
+                let query = super::query::QueryPlan::embedded(model.get())?;
+                linker.add(query.target.clone(), 0, Action::Catalog(Arc::new(query)))?;
             }
-        };
-        // Private children have no child dependencies and must link first.
-        let mut workflows = spec.workflows;
-        workflows.sort_by_key(|(target, _)| scope(target) == Scope::Coordinator);
-        for (target, body) in workflows {
-            let prepared = body
-                .prepare(&linker, scope(&target))
-                .map_err(|e| format!("{}: {e}", target.id))?;
-            linker.add(target, 0, Action::Workflow(Box::new(prepared)))?;
+            // Journal entry points are declared by the transport bindings. A
+            // malformed coordinator must still be diagnosed as a coordinator.
+            use process::Scope;
+            let exposed: BTreeSet<_> = spec
+                .endpoints
+                .iter()
+                .filter_map(|endpoint| match endpoint {
+                    Endpoint::JsonLines(_, target) => Some((target.id.as_str(), target.revision)),
+                    Endpoint::Http(..) | Endpoint::Decision(..) => None,
+                })
+                .collect();
+            let scope = |target: &Target| {
+                if !durable {
+                    Scope::Request
+                } else if exposed.contains(&(target.id.as_str(), target.revision)) {
+                    Scope::Coordinator
+                } else {
+                    Scope::DurableChild
+                }
+            };
+            // Private children have no child dependencies and must link first.
+            let mut workflows = spec.workflows;
+            workflows.sort_by_key(|(target, _)| scope(target) == Scope::Coordinator);
+            for (target, body) in workflows {
+                let prepared = body
+                    .prepare(&linker, scope(&target))
+                    .map_err(|e| format!("{}: {e}", target.id))?;
+                linker.add(target, 0, Action::Workflow(Box::new(prepared)))?;
+            }
         }
         // A referenced entity in one root can also be independently hosted.
         // Identity must mean the same contract in every component.
@@ -267,6 +296,7 @@ impl Application {
             // must have identical revisions and wire cases in both catalogs.
             let catalog = match &op.action {
                 Action::Command(p) => &p.enums,
+                #[cfg(feature = "host")]
                 Action::Catalog(q) => &q.enums,
                 _ => continue,
             };
@@ -278,11 +308,7 @@ impl Application {
             let Action::Command(p) = &op.action else {
                 continue;
             };
-            let domain = p
-                .domain
-                .as_ref()
-                .ok_or("application requires declared roots")?;
-            for entity in &domain.domain.entities {
+            for entity in p.domain.iter().flat_map(|d| &d.domain.entities) {
                 if entities
                     .insert(&entity.id, entity)
                     .is_some_and(|old| old != entity)
@@ -303,6 +329,13 @@ impl Application {
         let mut routes: Vec<Route> = Vec::new();
         let mut lines = BTreeMap::new();
         for endpoint in spec.endpoints {
+            let projection = match &endpoint {
+                Endpoint::Decision(_, _, _, _, Some(q)) => {
+                    Projection::Row(linker.resolve(q.clone())?)
+                }
+                Endpoint::Decision(..) => Projection::Decision,
+                _ => Projection::Standard,
+            };
             match endpoint {
                 Endpoint::JsonLines(name, target) => {
                     if name.is_empty()
@@ -313,7 +346,8 @@ impl Application {
                         return Err(format!("invalid or duplicate JSON Lines method '{name}'"));
                     }
                 }
-                Endpoint::Http(name, path, target, responses) => {
+                Endpoint::Http(name, path, target, responses)
+                | Endpoint::Decision(name, path, target, responses, _) => {
                     let operation = linker.resolve(target)?;
                     let action = &linker.ops[operation].action;
                     let statuses = match action {
@@ -325,8 +359,26 @@ impl Application {
                         _ => return Err(format!("{name}: only commands accept a response table")),
                     };
                     let get = matches!(action, Action::Query(_));
-                    if get || matches!(action, Action::Command(_)) {
-                        validate_path(if get { "GET" } else { "POST" }, &path, false)?;
+                    if let Action::Command(plan) = action {
+                        if let Projection::Row(query) = projection {
+                            if linker.ops[query].root != linker.ops[operation].root
+                                || !matches!(linker.ops[query].action, Action::Query(_))
+                            {
+                                return Err(
+                                    "projected command requires a point read on its root".into()
+                                );
+                            }
+                            collection::check_projection(plan, &statuses)?;
+                        }
+                        validate_path(
+                            "POST",
+                            &path,
+                            projection == Projection::Decision && plan.domain.is_some(),
+                        )?;
+                    } else if projection != Projection::Standard {
+                        return Err("decision endpoint requires a command".into());
+                    } else if get {
+                        validate_path("GET", &path, false)?;
                     } else if !path
                         .strip_prefix('/')
                         .is_some_and(|p| p.split('/').all(valid_id))
@@ -343,15 +395,18 @@ impl Application {
                         ));
                     }
                     routes.push(Route {
+                        projection,
                         name,
                         path,
                         operation,
                         get,
+                        #[cfg(feature = "host")]
                         statuses,
                     });
                 }
             }
         }
+        #[cfg(feature = "host")]
         if durable
             && (!routes.is_empty()
                 || !lines
@@ -367,8 +422,10 @@ impl Application {
         }
         Ok(Self {
             durable,
+            #[cfg(feature = "host")]
             id: spec.application.id,
             revision: artifact.sha256,
+            #[cfg(feature = "host")]
             partition: spec.partition,
             roots,
             ops: linker.ops,
@@ -377,6 +434,7 @@ impl Application {
         })
     }
 
+    #[cfg(feature = "host")]
     pub(crate) fn queries(&self) -> impl Iterator<Item = (usize, &Arc<super::query::QueryPlan>)> {
         self.ops
             .iter()

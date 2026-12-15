@@ -67,7 +67,6 @@ impl Entity {
 
 impl Domain {
     /// Include referenced shapes when checking whether retained rows are compatible.
-    #[cfg(feature = "host")]
     pub(super) fn kinds(&self) -> impl Iterator<Item = &Kind> {
         self.entities
             .iter()

@@ -94,7 +94,6 @@ impl Refinements {
             .ok()
             .map(|i| &self.schemas[i])
     }
-    #[cfg(feature = "host")]
     pub(super) fn same_state(&self, other: &Self) -> bool {
         self.state == other.state
             && self

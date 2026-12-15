@@ -36,10 +36,9 @@ def inventoryRead : Get InventoryItem where
   partition := "west"
   path := "/inventory/{id}"
 
-def inventory : SingleOperation InventoryItem.schema AdjustStock
-    (object StockChanged) (enumeration StockOutcome) where
-  entity := .declared InventoryItem
-  operation := "AdjustStock"
+def inventory : Transition InventoryItem AdjustStock StockOutcome StockChanged where
+  id := "AdjustStock"
+  revision := 1
   source := location%
   action := transition {
     require 1 <= cmd.quantity else .invalidQuantity;
@@ -54,13 +53,28 @@ def inventory : SingleOperation InventoryItem.schema AdjustStock
       return .released
     }
   }
+
+def items : EntityModule where
+  «schema» := InventoryItem.schema
+  root := InventoryItem
   invariant := transitionExpr% 0 <= entity.available && entity.available <= expr(.lit maxStock)
-  post := ⟨"/partitions/{partition}/inventory/{id}/adjust",
-    respond { reserved => 200, released => 200, invalidQuantity => 422,
-              insufficientStock => 409, capacityExceeded => 409 }⟩
-  get := some inventoryRead
-  repository := .atomicEntity
   seeds := [("sku1", "west", 5, ()), ("sku1", "east", maxStock, ())]
+  transitions := [inventory]
+  queries := [inventoryRead.query]
+
+def inventoryApp : Application where
+  id := "examples/inventory"
+  revision := 1
+  partition := inventoryRead.partition
+  repository := .atomicEntity
+  entities := [items]
+  endpoints := [
+    .get "read" inventoryRead.path inventoryRead.query,
+    .decision "inventory" "/partitions/{partition}/inventory/{id}/adjust" inventory
+      (respond { reserved => 200, released => 200, invalidQuantity => 422,
+              insufficientStock => 409, capacityExceeded => 409 })]
+
+private def inventoryModel := items.model inventory inventoryApp.repository
 
 def reserve := StockChange.member "reserve"
 def release := StockChange.member "release"
@@ -72,20 +86,20 @@ private def observed (rows : List (Record InventoryItem.schema.shape)) (id : Str
 def main (args : List String) : IO Unit := do
   if args == ["reads"] then
     for id in ["sku1", "missing"] do
-      IO.println (observed inventory.seeds id).compress
+      IO.println (observed items.seeds id).compress
   else if args == ["fixtures"] then
-    let mut rows := inventory.seeds
-    for seed in inventory.seeds do
+    let mut rows := items.seeds
+    for seed in items.seeds do
       let mut row := seed
       for (change, qty) in [(reserve, 2), (release, 2), (reserve, 6), (reserve, 0),
           (release, -1), (reserve, Int32.minValue.toInt), (release, maxStock),
           (reserve, maxStock), (reserve, 5), (reserve, 1), (release, maxStock),
           (release, 1), (reserve, maxStock), (release, 5)] do
         let cmd : Record AdjustStock.shape := (change, qty, ())
-        let decision := fixture inventory row cmd
+        let decision := inventoryModel.fixture row cmd
         if let .ok result := inventory.action.decide row cmd then
           rows := rows.map fun r => if InventoryItem.key r == InventoryItem.key row then result.after else r
           row := result.after
         IO.println (decision.setObjVal! "read" (observed rows (InventoryItem.key row).id)).compress
   else
-    exportVerified inventory
+    inventoryApp.exportVerified

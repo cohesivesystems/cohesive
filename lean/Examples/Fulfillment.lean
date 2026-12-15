@@ -18,10 +18,9 @@ def ReleaseResult := enum "reservation/result" 1 {
 }
 
 -- This operation only records the release marker on one reservation.
-def markReleased : SingleOperation Reservation.schema MarkReleased
-    (object ReservationReleased) (enumeration ReleaseResult) where
-  entity := .declared Reservation [reservationOrder, reservationItem]
-  operation := "MarkReleased"
+def markReleased : Transition Reservation MarkReleased ReleaseResult ReservationReleased where
+  id := "MarkReleased"
+  revision := 1
   source := location%
   action := transition {
     require entity.released == false else .alreadyMarked;
@@ -31,19 +30,33 @@ def markReleased : SingleOperation Reservation.schema MarkReleased
            reason := cmd.reason };
     return .marked
   }
+
+def reservations : EntityModule where
+  schema := Reservation.schema
+  root := .declared Reservation [reservationOrder, reservationItem]
   invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= expr(.lit Int32.maxValue.toInt)
-  post := ⟨"/partitions/{partition}/reservations/{id}/mark-released",
-    respond { marked => 200, alreadyMarked => 409 }⟩
-  repository := .atomicEntity
   seeds := [sample "west", sample "east"]
+  transitions := [markReleased]
+
+def markReleasedApp : Application where
+  id := "examples/fulfillment"
+  revision := 1
+  partition := "west"
+  repository := .atomicEntity
+  entities := [reservations]
+  endpoints := [
+    .decision "markReleased" "/partitions/{partition}/reservations/{id}/mark-released" markReleased
+      (respond { marked => 200, alreadyMarked => 409 })]
+
+private def markReleasedModel := reservations.model markReleased markReleasedApp.repository
 
 def main (args : List String) : IO Unit := do
   if args == ["fixtures"] then
-    for row in markReleased.seeds do
+    for row in reservations.seeds do
       for i in List.finRange ReleaseReason.cases.length do
         let cmd : Record MarkReleased := (⟨i⟩, ())
-        IO.println (fixture markReleased row cmd).compress
+        IO.println (markReleasedModel.fixture row cmd).compress
         let .ok result := markReleased.action.decide row cmd | throw (IO.userError "expected release")
-        IO.println (fixture markReleased result.after cmd).compress
+        IO.println (markReleasedModel.fixture result.after cmd).compress
   else
-    exportVerified markReleased
+    markReleasedApp.exportVerified

@@ -40,15 +40,18 @@
   try {
     const [wasm, artifact] = await Promise.all([bytes("./cohesive.wasm"), bytes("./application.cohesive")]);
     const runtime = await app.load(wasm, artifact);
-    const { model } = JSON.parse(new TextDecoder().decode(artifact));
+    const { model: catalog } = JSON.parse(new TextDecoder().decode(artifact));
+    const [module] = catalog.entities;
+    const { entity, domain, seeds } = module.state;
+    const [command] = module.transitions;
     document.querySelector("h1").textContent = app.operation;
     el("revision").textContent = "WebAssembly · " + runtime.revision;
-    const root = model.domain?.entities.find(e => e.id === model.entity);
+    const root = domain?.entities.find(e => e.id === entity);
     // An empty collection has no stored snapshot. Supply a local preview ID
     // through the declared selector, without creating anything on the server.
-    const snapshots = model.seeds.length === 0 && model.collection
-      ? [["preview", { ...model.collection.initial, [root.identity]: "preview" }]]
-      : model.seeds;
+    const snapshots = seeds.length === 0 && module.creates.length
+      ? [["preview", { ...module.creates[0][1], [root.identity]: "preview" }]]
+      : seeds;
     for (const [id, row] of snapshots) {
       const label = root ? row[root.partition] + " / " + id : id;
       el("seed").add(new Option(label, label));
@@ -60,11 +63,11 @@
     const example = fields => Object.fromEntries(fields.map(([name, kind]) => {
       const value = typeof kind === "string" ? defaults[kind]
         : kind.collection ? [example(kind.collection)]
-        : model.enums.find(e => e.id === kind.enum).cases[0][1];
+        : command.enums.find(e => e.id === kind.enum).cases[0][1];
       return [name, value];
     }));
     // Named fields edit the same JSON draft. Wasm evaluates all rules, including cross-field rules.
-    const draft = example(model.command);
+    const draft = example(command.command);
     const controls = [];
     for (const [name, id] of refinements.command) {
       const spec = refinements.schemas.find(s => s.id === id);

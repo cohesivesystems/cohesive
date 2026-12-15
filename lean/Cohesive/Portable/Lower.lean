@@ -117,29 +117,30 @@ private def emission : {k : Contract} → Expr s c k → Lower Json
   | .object _, v => do return toJson (← eventFields v)
   | _, v => lowerExpr v
 
-private def lowerBody : Body s c e o → Lower Json
-  | .set p v rest => do return node "set" (.arr #[.str (← field p), ← lowerExpr v, ← lowerBody rest])
-  | .emit v rest => do return node "emit" (.arr #[← emission v, ← lowerBody rest])
-  | .branch p a b => do return node "branch" (.arr #[← lowerExpr p, ← lowerBody a, ← lowerBody b])
-  | .ret v => do return node "ret" (.str (← outcome v))
+-- Collect terminal literals during the same traversal. Text commands need a
+-- stable vocabulary even when private or bound to more than one transport.
+private def lowerBody : Body s c e o → Lower (Json × List String)
+  | .set p v rest => do
+    let (body, cases) ← lowerBody rest
+    return (node "set" (.arr #[.str (← field p), ← lowerExpr v, body]), cases)
+  | .emit v rest => do
+    let (body, cases) ← lowerBody rest
+    return (node "emit" (.arr #[← emission v, body]), cases)
+  | .branch p a b => do
+    let (yes, left) ← lowerBody a
+    let (no, right) ← lowerBody b
+    return (node "branch" (.arr #[← lowerExpr p, yes, no]), left ++ right)
+  | .ret v => do
+    let id ← outcome v
+    return (node "ret" (.str id), [id])
 
-private def outputs : Contract → Contract → Lower (List (String × Json))
-  | .scalar .text, .scalar .text => pure []
+private def outputs (cases : List String) : Contract → Contract → Lower (List (String × Json))
+  | .scalar .text, .scalar .text => pure [("textOutcomes", toJson cases.eraseDups)]
   | .object event, .scalar (.enumeration schema) => do
     let spec := Json.mkObj [("event", toJson (← fields false event)),
       ("outcome", .str (← register schema))]
     return [("outputs", spec)]
-  | _, _ => throw "expected a record event and closed outcome, or legacy text outputs"
-
-/-- Encode stable case IDs in enum order. Wire spellings come from the enum. -/
-def ClosedResponses.lower (table : ClosedResponses schema) : Json :=
-  toJson (table.entries.map fun (c, n) => (c.id, n))
-
-private def responseTable : (o : Contract) → Responses o → Json
-  | .scalar .text, table => toJson table
-  | .scalar (.enumeration _), table => table.lower
-  | .scalar .integer, impossible | .scalar .flag, impossible
-  | .object _, impossible | .optional _, impossible | .collection _, impossible => nomatch impossible
+  | _, _ => throw "expected a record event and closed outcome, or text outputs"
 
 private def lowerRule (rule : InputRule c) : Lower Json := do
   let (name, test) ← match rule.check with
@@ -277,34 +278,6 @@ def IR.PointRead.lower {root : Entity s} (q : IR.PointRead root) : Except String
     ("target", .str root.id), ("targetRevision", toJson root.revision),
     ("columns", toJson cols)]
 
-private def addRead (model : Json) : (b : Binding s) → Option b.Get → Lower Json
-  | _, none => pure model
-  | .external _, some impossible => nomatch impossible
-  | .declared _ _, some get => do
-    let query ← liftM get.query.lower
-    return model.setObjVal! "pointRead" (Json.mkObj [
-      ("query", query), ("partition", .str get.partition), ("path", .str get.path)])
-
-private def addCollection (model : Json) (app : SingleOperation s c e o) : (b : Binding s) → (g : Option b.Get) →
-    Option (b.Collection g) → Lower Json
-  | _, _, none => pure model
-  | .external _, _, some impossible => nomatch impossible
-  | .declared .., none, some impossible => nomatch impossible
-  | .declared root _, some _, some binding => do
-    let op := binding.create
-    unless app.safe op.initial do throw "unsafe collection initializer"
-    if op.id == app.operation then throw "duplicate operation ID"
-    unless c.shape.names.isEmpty && Get.validPath app.post.path do
-      throw "collection command requires an empty shape and a fixed-scope path with one {id}"
-    let create := binding.path.splitOn "/"
-    let post := app.post.path.splitOn "/"
-    if create.length == post.length && (create.zip post).all (fun (a, b) => a == b || b == "{id}") then
-      throw "overlapping POST routes"
-    return model.setObjVal! "collection" (Json.mkObj [
-      ("path", .str binding.path), ("id", .str op.id), ("revision", toJson op.revision),
-      ("target", .str root.id), ("targetRevision", toJson root.revision),
-      ("initial", encode s.shape op.initial)])
-
 private def application (app : TransitionModel s c e o) : Lower Json := do
   if (Arithmetic.expression app.invariant).isSome then throw "invariant: arithmetic requires a transition"
   if app.entity.partitioned || !s.fields.isEmpty then checkWrites s c app.entity app.action.body
@@ -313,17 +286,18 @@ private def application (app : TransitionModel s c e o) : Lower Json := do
     | .declared root refs => do
       pure ("domain", ← domain root refs)
   let guards ← app.action.guards.mapM fun (p, r) => do
-    pure (Json.arr #[← lowerExpr p, .str (← outcome r)])
+    pure (← lowerExpr p, ← outcome r)
+  let (body, returns) ← lowerBody app.action.body
   let repository := match app.repository with
     | .atomicEntity => "atomicEntity"
     | .durableAtomicEntity => "durableAtomicEntity"
-  let result ← outputs e o
+  let result ← outputs (guards.map Prod.snd ++ returns) e o
   let model := Json.mkObj (result ++ [
     ("version", toJson 1), ("source", .str app.source), ("entity", .str app.entity.id),
     ("operation", .str app.operation), ("repository", .str repository),
     state, ("command", toJson (← fields true c.shape)),
     ("invariant", ← lowerExpr app.invariant), ("guards", toJson guards),
-    ("body", ← lowerBody app.action.body),
+    ("body", body),
     ("seeds", toJson ((app.seeds.map app.entity.seed).map fun (id, x) => (id, encode s.shape x)))])
 
   unless needsValidation app do return model
@@ -357,15 +331,5 @@ def TransitionModel.lower (app : TransitionModel s c e o) : Except String Json :
   let model := model.setObjVal! "version" (toJson version)
   if catalog.isEmpty then return model
   return model.setObjVal! "enums" (enumCatalog catalog)
-
-/-- Add the standalone POST, read and collection contracts to the same
-model used for linked applications. Preserve the original standalone format. -/
-def lower (app : SingleOperation s c e o) : Except String Json := do
-  let model ← app.toTransitionModel.lower
-  let model := model.setObjVal! "post" (.str app.post.path)
-  let model := model.setObjVal! "responses" (responseTable o app.post.responses)
-  let (model, _) ← (addRead model app.entity app.get).run {}
-  let (model, _) ← (addCollection model app app.entity app.get app.collection).run {}
-  return model
 
 end Cohesive.Portable

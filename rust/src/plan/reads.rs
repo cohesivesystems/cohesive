@@ -1,5 +1,5 @@
 //! Link a point query to an exact root and compile its disclosure list once.
-use super::{Catalog, Check, Shape, entities, valid_id, validate_path};
+use super::{Catalog, Check, Shape, entities};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -12,41 +12,12 @@ pub(super) struct Query {
     columns: Vec<(String, String)>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Get {
-    query: Query,
-    partition: String,
-    path: String,
-}
-
 /// Output field names and types in projection order. Each native slot indexes
 /// the source row at the matching output position, including renamed fields.
 pub(crate) struct Prepared {
-    pub(crate) partition: String,
-    pub(crate) path: String,
     pub(super) result: Shape,
     #[cfg(feature = "host")]
     slots: Vec<usize>,
-}
-
-impl Get {
-    /// Link the query to the exact root. A referenced entity in the same
-    /// catalog cannot supply rows for this endpoint.
-    pub(super) fn prepare(
-        self,
-        root: &str,
-        domain: Option<&entities::Prepared>,
-        state: &Shape,
-        enums: &Catalog,
-    ) -> Check<Prepared> {
-        if !valid_id(&self.partition) {
-            return Err(format!("{}: invalid GET partition", self.query.id));
-        }
-        validate_path("GET", &self.path, false)?;
-        self.query
-            .prepare(root, domain, state, enums, self.partition, self.path)
-    }
 }
 
 impl Query {
@@ -56,8 +27,6 @@ impl Query {
         domain: Option<&entities::Prepared>,
         state: &Shape,
         enums: &Catalog,
-        partition: String,
-        path: String,
     ) -> Check<Prepared> {
         let q = self;
         if q.id.is_empty() || !(1..=(1 << 53) - 1).contains(&q.revision) || q.columns.is_empty() {
@@ -80,8 +49,6 @@ impl Query {
         }
         result.validate(enums, false)?;
         Ok(Prepared {
-            partition,
-            path,
             result,
             #[cfg(feature = "host")]
             slots,

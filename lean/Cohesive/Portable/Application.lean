@@ -23,28 +23,35 @@ structure ClosedResponses (e : EnumSchema) where
   /-- The case IDs must match the schema exactly once each, in declaration order. -/
   exhaustive : entries.map (·.1.id) = e.cases.map Prod.fst
 
-/-- Text responses are retained for the earlier portable formats. -/
+/-- Text outcomes use the distinct literals in guard and return order. -/
 abbrev Responses : Contract → Type
   | .scalar .text => List (String × Nat)
   | .scalar (.enumeration e) => ClosedResponses e
   | _ => Empty
 
-/-- A command path has one {id}. Declared entities also take {partition}
-unless a collection supplies a fixed scope. -/
-structure Post (o : Contract := text) where
-  /-- Absolute path template. The router matches whole segments and ignores the query string. -/
-  path : String
-  /-- Map domain outcomes to statuses. Input diagnostics are handled before this table. -/
-  responses : Responses o
-
-/-- Legacy examples use external keys. Explicit entities derive keys from their rows. -/
+/-- Either the repository supplies the key or the declared entity owns it. -/
 inductive Binding (s : Schema) where
   /-- Supply keys separately from the state record, as in the Driver example. -/
   | external (id : String)
   /-- Derive keys from the root row and use references to project related keys. -/
   | declared (root : Entity s) (references : List (Reference root) := [])
 
-instance : Coe String (Binding s) := ⟨.external⟩
+instance : Coe (Entity s) (Binding s) := ⟨fun root => .declared root⟩
+
+/-- A command names the root. Its module owns the reference list. -/
+abbrev Binding.owner : Binding s → Binding s
+  | .external name => .external name
+  | .declared root _ => .declared root
+
+/-- A point read requires identity and partition selectors in the row. -/
+abbrev Binding.Query : Binding s → Type
+  | .external _ => Empty
+  | .declared root _ => IR.PointRead root
+
+/-- Only a declared entity can initialize its own identity field. -/
+abbrev Binding.Create : Binding s → Type
+  | .external _ => Empty
+  | .declared root _ => IR.Create root
 
 /-- Entity definition ID used to select the root. Individual rows have their own IDs. -/
 def Binding.id : Binding s → String
@@ -93,32 +100,8 @@ def Get.eval {root : Entity s} (binding : Get root) (rows : List (Record s.shape
     (id : String) : Option (Record binding.query.result) :=
   binding.query.eval rows ⟨binding.partition, id⟩
 
-/-- Only a declared root has the typed partition and identity needed for a point read. -/
-abbrev Binding.Get : Binding s → Type
-  | .external _ => Empty
-  | .declared root _ => Portable.Get root
-
-/-- HTTP profile for a fixed-scope collection with a bodyless create and
-command. Successful commands reuse the point read projection. Rejections return
-the outcome wire token in a code field. -/
-structure Collection {root : Entity s} (get : Get root) where
-  /-- Initializer for the same root as the point read. -/
-  create : IR.Create root
-  /-- Literal POST path accepting no key or command fields. -/
-  path : String
-  /-- Prevent creating records that are unreachable through this binding. -/
-  samePartition : root.partition.read create.initial = get.partition := by decide
-  /-- The collection route contains only nonempty literal segments. -/
-  pathValid : path.toList.head? = some '/' ∧
-    ((path.toList.splitOnP (· == '/')).drop 1).all (fun p => Get.validPartition (String.ofList p)) = true := by decide
-
-/-- Only an application with a point read can reuse its scope and result. -/
-abbrev Binding.Collection : (b : Binding s) → Option b.Get → Type
-  | .declared _ _, some get => Portable.Collection get
-  | _, _ => Empty
-
 /-- A transition with the state, seeds and guarantees required for verification.
-Both linked commands and standalone applications use this same model. -/
+The linker assembles it from a command and the owning entity module. -/
 structure TransitionModel (s c : Schema) (event outcome : Contract) where
   /-- Select the root schema and how the host locates one mutable row. -/
   entity : Binding s
@@ -137,17 +120,6 @@ structure TransitionModel (s c : Schema) (event outcome : Contract) where
   /-- Defaults and command rules applied before the transition. Schema refinements also apply. -/
   input : InputContract c := {}
 
-/-- Standalone HTTP profile. Linked applications place protocol bindings
-on endpoints instead. -/
-structure SingleOperation (s c : Schema) (event outcome : Contract := text)
-    extends TransitionModel s c event outcome where
-  /-- Bind the command to an HTTP route and map outcomes to response statuses. -/
-  post : Post outcome
-  /-- Optional projection over the same root. A read reserves no stock and locks no future write. -/
-  get : Option entity.Get := none
-  /-- Opt in to server-generated IDs and projected command responses in the read scope. -/
-  collection : Option (entity.Collection get) := none
-
 /-- Both schema refinements and the application invariant must hold. -/
 def TransitionModel.safe (app : TransitionModel s c e o) (x : Record s.shape) : Bool :=
   app.invariant.eval x () && (({} : InputContract s).violations x).isEmpty
@@ -155,7 +127,7 @@ def TransitionModel.safe (app : TransitionModel s c e o) (x : Record s.shape) : 
 /-- Search the finite tree of commands from a seed. Return the shortest prefix on
 the first failing path. Rejected commands leave the snapshot unchanged, so their
 suffixes are already covered by the remaining search at this node. -/
-def SingleOperation.counterexample (app : SingleOperation s c e o) (commands : List (Record c.shape)) :
+def TransitionModel.counterexample (app : TransitionModel s c e o) (commands : List (Record c.shape)) :
     Nat → Record s.shape → Option (List (Record c.shape))
   | 0, x => if app.safe x then none else some []
   | depth + 1, x =>
@@ -187,14 +159,9 @@ def TransitionModel.fixture (app : TransitionModel s c e o) (x : Record s.shape)
         ("partition", .str key.partition), ("id", .str key.id)])
     decision.setObjVal! "references" (Json.mkObj links)
 
-/-- Produce the standalone fixture using the underlying transition and state. -/
-def fixture (app : SingleOperation s c e o) := app.toTransitionModel.fixture
-
-/-- A named decision on one entity. The type fixes the full command schema
-(including refinements), result vocabulary and optional emitted record shape.
-The action is the same pure transition used by proofs and verification. -/
-structure Transition (root : Entity s) (command : Schema) (outcome : EnumSchema)
-    (event : Shape := .nil) where
+/-- A named transition with the state owner and command, event and outcome
+contracts required to resolve references before execution. -/
+structure Command (root : Binding s) (command : Schema) (event outcome : Contract := text) where
   /-- Unique application-wide symbol, independent of any route. -/
   id : String
   /-- Exact revision used by endpoint and workflow references. -/
@@ -202,9 +169,14 @@ structure Transition (root : Entity s) (command : Schema) (outcome : EnumSchema)
   /-- Location of the authoring declaration for diagnostics. -/
   source : String
   /-- Guards and writes observe the original row and normalized command. -/
-  action : Cohesive.Transition s.shape command.shape (object event) (enumeration outcome)
+  action : Cohesive.Transition s.shape command.shape event outcome
   /-- Defaults and predicates evaluated before the first guard. -/
   input : InputContract command := {}
+
+/-- The usual command on a declared entity has record events and a closed outcome. -/
+abbrev Transition (root : Entity s) (command : Schema) (outcome : EnumSchema)
+    (event : Shape := .nil) :=
+  Command (.declared root) command (object event) (enumeration outcome)
 
 /-- A selector for one symbolic row in a two-input expression. The source
 shape determines the available paths, even if the two rows share labels. -/
@@ -221,32 +193,41 @@ def Transition.define {root : Entity s} {cmd : Schema} {result : EnumSchema} {ev
   { id, revision, source, action := build (fun ⦃_⦄ p => .left p) (fun ⦃_⦄ p => .right p) }
 
 /-- Keep each command's indices when collecting transitions on a single root. -/
-inductive Transition.Packed (root : Entity s) where
-  /-- Store the original declaration with its exact input, result and event types. -/
-  | pack {cmd : Schema} {result : EnumSchema} {event : Shape}
-      (definition : Transition root cmd result event)
+inductive Command.Packed (root : Binding s) where
+  /-- Carry the exact command contract through heterogeneous lists. -/
+  | pack {cmd : Schema} {event result : Contract} (definition : Command root cmd event result)
 
-instance : CoeOut (Transition root cmd result event) (Transition.Packed root) := ⟨.pack⟩
+instance : CoeOut (Command root cmd event result) (Command.Packed root) := ⟨.pack⟩
 
 /-- Package a root and its typed operations without erasing their relationship.
 All transitions see the same seeds, invariant and repository. -/
 structure EntityModule where
   /-- Schema index of this module's root. -/
   schema : Schema
-  /-- Entity owning the rows, partition and local ID selectors. -/
-  root : Entity schema
+  /-- Row identity and references shared by all commands on this root. -/
+  root : Binding schema
   /-- Invariant checked for every seed and transition. -/
   invariant : Expr schema.shape .nil flag
   /-- Initial rows used only when opening a fresh repository. -/
-  seeds : List (Record schema.shape) := []
-  /-- Same-partition references used by decisions on this root. -/
-  references : List (Reference root) := []
+  seeds : List root.Seed := []
   /-- Independently addressable commands over the same rows. -/
-  transitions : List (Transition.Packed root)
+  transitions : List (Command.Packed root.owner)
   /-- Named projections, including internal existence checks. -/
-  queries : List (IR.PointRead root) := []
+  queries : List root.Query := []
   /-- Optional server-generated identity initializers for this root. -/
-  creates : List (IR.Create root) := []
+  creates : List root.Create := []
+
+/-- Materialize the same model for export, bounded checks and reference fixtures. -/
+def EntityModule.model (group : EntityModule) (op : Command group.root.owner cmd event result)
+    (repository : Repository) : TransitionModel group.schema cmd event result where
+  entity := group.root
+  operation := op.id
+  source := op.source
+  action := op.action
+  input := op.input
+  invariant := group.invariant
+  seeds := group.seeds
+  repository := repository
 
 /-- A typed, versioned catalog operation. Deployment and trusted scope are
 supplied independently. Both workflows and endpoints reference this value. -/
@@ -667,6 +648,14 @@ abbrev Handler.Responses : Handler → Type
 
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
+  /-- Expose a full decision including the resulting state, events and references.
+  Declared entities take the partition from the URL on this explicit binding only. -/
+  | decision {s : Schema} {root : Binding s} {cmd : Schema} {event outcome : Contract}
+      (name path : String) (op : Command root cmd event outcome) (responses : Responses outcome)
+  /-- A bodyless command returning the projected row on success in the application scope. -/
+  | projected {s : Schema} {root : Entity s} {result : EnumSchema} {event : Shape}
+      (name path : String) (op : Transition root Shape.nil result event)
+      (responses : ClosedResponses result) (query : IR.PointRead root)
   /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/
   | http (name path : String) (handler : Handler) (responses : handler.Responses)
   /-- Standard input/output method name and the definition to execute. -/
@@ -694,7 +683,8 @@ structure Application where
   id : String
   /-- Positive semantic revision, distinct from the digest of the artifact. -/
   revision : Nat
-  /-- Trusted local partition shared by all endpoints and workflow steps. -/
+  /-- Fixed scope for workflows, reads and ordinary mutations. A full decision on a declared
+  entity takes its partition explicitly from the HTTP path. -/
   partition : String
   /-- Minimum guarantee required for each individual commit. -/
   repository : Repository

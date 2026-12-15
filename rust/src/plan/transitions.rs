@@ -20,10 +20,13 @@ pub(super) struct Outcome {
 
 pub(super) fn outcomes(
     outputs: Option<&Outputs>,
-    legacy: Option<&[(String, u16)]>,
+    text: Option<&[String]>,
     enums: &Catalog,
 ) -> Check<BTreeMap<String, Outcome>> {
     let mut result = BTreeMap::new();
+    if outputs.is_some() == text.is_some() {
+        return Err("expected exactly one output contract".into());
+    }
     if let Some(spec) = outputs {
         spec.event
             .validate(enums, false)
@@ -40,13 +43,9 @@ pub(super) fn outcomes(
                 },
             );
         }
-    } else {
-        // Early standalone formats used the response keys as their text vocabulary.
-        for (index, (id, _)) in legacy
-            .ok_or("linked command requires typed outputs")?
-            .iter()
-            .enumerate()
-        {
+    } else if let Some(cases) = text {
+        // The command owns its vocabulary even without a public endpoint.
+        for (index, id) in cases.iter().enumerate() {
             if result
                 .insert(
                     id.clone(),
@@ -57,7 +56,7 @@ pub(super) fn outcomes(
                 )
                 .is_some()
             {
-                return Err(format!("invalid or duplicate response '{id}'"));
+                return Err(format!("duplicate text outcome '{id}'"));
             }
         }
     }

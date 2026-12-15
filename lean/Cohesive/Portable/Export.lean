@@ -48,12 +48,4 @@ private def verify (app : TransitionModel s c e o) (encoded : Except String Json
 def TransitionModel.verifiedModel (app : TransitionModel s c e o) : IO Json :=
   verify app app.lower
 
-/-- Verify the standalone HTTP profile, including its route and response table. -/
-def verifiedModel (app : SingleOperation s c e o) : IO Json :=
-  verify app.toTransitionModel (lower app)
-
-/-- Export a standalone operation for the original single-plan host. -/
-def exportVerified (app : SingleOperation s c e o) : IO Unit := do
-  IO.println (← verifiedModel app).compress
-
 end Cohesive.Portable

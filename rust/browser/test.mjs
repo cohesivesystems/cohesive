@@ -141,7 +141,7 @@ async function run() {
   for (const call of [() => limits.preview(snapshot,invalid), () => stock.invoke(location.origin,"ready",invalid)]) {
     try { await call(); throw new Error("invalid decision accepted"); }
     catch (e) {
-      check(e instanceof ValidationError && JSON.stringify(e.issues.errors) === JSON.stringify(errors.errors),
+      check(e instanceof ValidationError && canonical(e.issues.errors) === canonical(errors.errors),
             "native and browser diagnostics diverged: " + e);
     }
   }

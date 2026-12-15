@@ -7,10 +7,6 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-#[cfg(feature = "host")]
-use std::time::Instant;
-
-#[cfg(feature = "host")]
 pub(crate) mod application;
 mod collection;
 mod entities;
@@ -32,7 +28,7 @@ use transitions::{Body, Outcome, Outputs, check_outcome};
 type Check<T> = Result<T, String>;
 
 /// A linked application must provide one consistent repository guarantee
-/// across all entity roots. Standalone hosts only provide volatile state.
+/// across all entity roots. In-memory hosts only provide volatile state.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum RepositoryKind {
@@ -57,14 +53,11 @@ struct Model {
     domain: Option<entities::Domain>,
     command: Shape,
     outputs: Option<Outputs>,
+    #[serde(rename = "textOutcomes")]
+    text_outcomes: Option<Vec<String>>,
     invariant: Expr<String>,
     guards: Vec<(Expr<String>, String)>,
     body: Body<String>,
-    post: Option<String>,
-    #[serde(rename = "pointRead")]
-    read: Option<reads::Get>,
-    collection: Option<collection::Spec>,
-    responses: Option<Vec<(String, u16)>>,
     seeds: Vec<(String, Object)>,
 }
 
@@ -76,13 +69,8 @@ pub(crate) struct Artifact<'a> {
     pub(crate) model: &'a RawValue,
 }
 
-/// An immutable application revision with checked expressions and resolved field slots.
-///
-/// A transition can share its root with a point read and a collection initializer. State
-/// belongs to the host or preview caller. The Wasm build validates seeds during
-/// admission and discards them. Loading a plan never binds a port or commits a row.
-pub struct Plan {
-    pub(crate) revision: String,
+/// An admitted transition. HTTP presentation belongs to its application routes.
+pub(crate) struct Plan {
     enums: Catalog,
     validation: Option<validation::Prepared>,
     refinements: validation::Refinements,
@@ -95,13 +83,8 @@ pub struct Plan {
     domain: Option<entities::Prepared>,
     #[cfg(feature = "host")]
     pub(crate) seeds: BTreeMap<(String, String), Row>,
-    pub(crate) route: String,
-    pub(crate) read: Option<reads::Prepared>,
-    pub(crate) collection: Option<collection::Prepared>,
     outputs: Option<Outputs>,
     outcomes: BTreeMap<String, Outcome>,
-    // Standalone only. Linked applications store the table on each HTTP route.
-    pub(crate) statuses: Vec<u16>,
     invariant: Expr<usize>,
     guards: Vec<(Expr<usize>, String)>,
     body: Body<usize>,
@@ -117,60 +100,10 @@ pub(crate) fn fingerprint(model: &str) -> String {
 /// exporter's trailing newline. Every byte of `model` contributes to the revision,
 /// including the source location and verification marker.
 ///
-/// This function only frames and hashes the input. Use [`Plan::load`] to detect
+/// This function only frames and hashes the input. Use [`application::Application::load`] to detect
 /// malformed or unsupported artifacts before publishing them.
 pub fn package(model: &str) -> String {
     format!(r#"{{"sha256":"{}","model":{}}}"#, fingerprint(model), model)
-}
-
-impl Plan {
-    /// Prepare a complete artifact from the envelope returned by [`package`].
-    ///
-    /// The returned plan owns all decoded data. The digest detects changes to
-    /// the model bytes. A trusted producer must establish the verification claim.
-    ///
-    /// # Errors
-    ///
-    /// Returns a diagnostic for malformed JSON, a digest mismatch, unsupported
-    /// features or repository guarantees, unresolved references, invalid expressions
-    /// or unsafe seeds. Call [`Self::typescript`] separately for browser admission.
-    pub fn load(bytes: &[u8]) -> Check<Self> {
-        #[cfg(feature = "host")]
-        let start = Instant::now();
-        Self::from_artifact(
-            Artifact::decode(bytes)?,
-            #[cfg(feature = "host")]
-            (bytes.len(), start),
-        )
-    }
-
-    pub(crate) fn from_artifact(
-        artifact: Artifact<'_>,
-        #[cfg(feature = "host")] timing: (usize, Instant),
-    ) -> Check<Self> {
-        let raw = artifact.model.get();
-        let model: Model = serde_json::from_str(raw).map_err(|e| format!("model: {e}"))?;
-        #[cfg(feature = "host")]
-        let decoded = Instant::now();
-        let source = model.source.clone();
-        if model.post.is_none() {
-            return Err(format!("{source}: missing POST route"));
-        }
-        let plan = model
-            .prepare(artifact.sha256, RepositoryKind::AtomicEntity)
-            .map_err(|e| format!("{source}: {e}"))?;
-        #[cfg(feature = "host")]
-        eprintln!(
-            "{} {} revision={} bytes={} decode_hash={:?} prepare={:?}",
-            plan.source,
-            plan.operation,
-            plan.revision,
-            timing.0,
-            decoded - timing.1,
-            decoded.elapsed()
-        );
-        Ok(plan)
-    }
 }
 
 impl<'a> Artifact<'a> {
@@ -187,7 +120,7 @@ impl<'a> Artifact<'a> {
 impl Model {
     /// Validate every branch and seed, even if the first request cannot reach them.
     /// Publish the plan only after the full catalog and all slot indices agree.
-    fn prepare(self, revision: String, repository: RepositoryKind) -> Check<Plan> {
+    fn prepare(self, repository: RepositoryKind) -> Check<Plan> {
         let enums = catalog(self.version, self.enums)?;
         if self.verification != "z3-unsat" {
             return Err("pending or unsupported verification".into());
@@ -235,23 +168,11 @@ impl Model {
             .validation
             .map(|v| v.prepare(&self.command, &enums, &refinements))
             .transpose()?;
-        if let Some(path) = &self.post {
-            validate_path("POST", path, domain.is_some() && self.collection.is_none())?;
-        }
-        let read = self
-            .read
-            .map(|g| g.prepare(&self.entity, domain.as_ref(), &state, &enums))
-            .transpose()?;
         if self.version < 7 && (self.version == 6) != self.outputs.is_some() {
             return Err("typed outputs require v6+ and are mandatory for v6".into());
         }
         let outcomes =
-            transitions::outcomes(self.outputs.as_ref(), self.responses.as_deref(), &enums)?;
-        let statuses = match (&self.post, self.responses) {
-            (Some(_), Some(entries)) => transitions::statuses(&outcomes, entries)?,
-            (None, None) => Vec::new(),
-            _ => return Err("HTTP response table must accompany a POST binding".into()),
-        };
+            transitions::outcomes(self.outputs.as_ref(), self.text_outcomes.as_deref(), &enums)?;
         let invariant = Bindings {
             arithmetic: false,
             state: &state,
@@ -297,8 +218,7 @@ impl Model {
                 return Err(format!("invalid, duplicate or unsafe seed '{id}'"));
             }
         }
-        let mut plan = Plan {
-            revision,
+        Ok(Plan {
             enums,
             validation,
             refinements,
@@ -311,18 +231,12 @@ impl Model {
             command: self.command,
             #[cfg(feature = "host")]
             seeds,
-            route: self.post.unwrap_or_default(),
-            read,
-            collection: None,
             outputs: self.outputs,
             outcomes,
-            statuses,
             invariant,
             guards,
             body,
-        };
-        plan.collection = self.collection.map(|c| c.prepare(&plan)).transpose()?;
-        Ok(plan)
+        })
     }
 }
 
@@ -370,6 +284,13 @@ pub(crate) enum Failure {
 }
 
 impl Plan {
+    // A repository-keyed state has no partition selector. Declared entities
+    // always use the partition supplied by the admitted endpoint or workflow.
+    #[cfg(feature = "host")]
+    pub(crate) fn scope<'a>(&self, partition: &'a str) -> &'a str {
+        if self.domain.is_some() { partition } else { "" }
+    }
+
     /// Admit a raw command before requesting its snapshot, then evaluate once.
     ///
     /// The provider returns a borrowed row for preview or an exclusive guard for
@@ -414,7 +335,6 @@ impl Plan {
         Ok(row)
     }
 
-    #[cfg(feature = "host")]
     /// Compare stored layouts and their referenced contracts. Publication separately
     /// checks the entity, seed set and every retained row against the new invariant.
     pub(crate) fn same_state(&self, other: &Self) -> bool {
@@ -427,7 +347,6 @@ impl Plan {
             )
     }
 
-    #[cfg(feature = "host")]
     fn same_kind(&self, k: &Kind, other: &Self) -> bool {
         match k {
             Kind::Enum(id) => self.enums[id] == other.enums[id],
