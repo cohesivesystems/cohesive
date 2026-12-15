@@ -28,6 +28,69 @@ public sealed class CanonicalTransitionAuthoringTests
     ]), constraints: [new RequiredConstraint(FieldPath.FromField(nameof(ReviewEntity.Status))),
         new RequiredConstraint(FieldPath.FromField(nameof(ReviewEntity.Eligible)))]);
 
+    sealed record Order(string Id, long Remaining);
+    sealed record Ship(long Quantity);
+    sealed record Shipped(long Quantity, string Unit);
+
+    [Fact]
+    public void ComputedUpdateAndTypedShipment_CompileLikeExplicitNodes()
+    {
+        var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
+        var shipped = InteractionContractAuthoring.CreateDomainEvent<Shipped>(new("orders/shipped"), new("1"));
+        var ship = orders.Transition<Ship, string>(new("orders/ship"), new("1"), t => t
+            .Requires((o, c) => c.Quantity > 0 && c.Quantity <= o.Remaining, (_, _) => "denied")
+            .Set(o => o.Remaining, (o, c) => o.Remaining - c.Quantity)
+            .Emit(shipped, (_, c) => new Shipped(c.Quantity, "each"))
+            .Return("ok"));
+        var expanded = orders.Transition<Ship, string>(new("orders/ship"), new("1"), t => t
+            .Requires(new("orders/ship/body/auto/requires/1"), (o, c) => c.Quantity > 0 && c.Quantity <= o.Remaining, (_, _) => "denied")
+            .Set(new("orders/ship/body/auto/set/2"), o => o.Remaining, (o, c) => o.Remaining - c.Quantity)
+            .Emit(new("orders/ship/body/auto/emit/3"), shipped.Document.Reference, (_, c) => new Shipped(c.Quantity, "each"))
+            .Return(new("orders/ship/body/auto/return/4"), TransitionOutcomeDisposition.Applied, "ok"));
+        Assert.True(ship.IsValid, Format(ship.Validation));
+        Assert.Equal(expanded.Document.Reference, ship.Document.Reference);
+
+        var plan = ship.Compile().Plan!;
+        TransitionDecision Decide(long quantity) => TransitionReferenceInterpreter.DecideFullState(
+            plan, new("shipping/attempt"),
+            PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(new Ship(quantity))),
+            PortableValue.Concrete(plan.Definition.Observation, ObservationValue.FromObject(new Order("a", 3))));
+        var accepted = Decide(2);
+        Assert.Equal(TransitionDecisionKind.Applied, accepted.Kind);
+        var emitted = Assert.Single(accepted.Emissions);
+        Assert.Equal(shipped.Document.Reference, emitted.Contract);
+        Assert.Equal(ObservationValue.FromObject(new Shipped(2, "each")), emitted.Payload.Value);
+        var denied = Decide(4);
+        Assert.Equal(TransitionDecisionKind.AdmissionRejected, denied.Kind);
+        Assert.Empty(denied.Emissions);
+    }
+
+    [Fact]
+    public void TypedEventDefaults_PreserveExplicitContractAndEmissionIr()
+    {
+        var recorded = InteractionContractAuthoring.CreateDomainEvent<ReviewInput>(new("review/recorded"), new("2"));
+        var explicitEvent = InteractionContractAuthoring.CreateDomainEvent<ReviewInput>(
+            new("review/recorded"), new("2"), new("2"),
+            new(new("cohesive.interactions.csharp/v1"), new("review/recorded"), DocumentOrigin.Generated));
+        Assert.True(recorded.IsValid, Format(recorded.Validation));
+        Assert.Equal(explicitEvent.Document.Reference, recorded.Document.Reference);
+        Assert.Equal(ExecutionDefinitionFingerprinter.GetNormalizedSemanticBytes(explicitEvent.Document),
+            ExecutionDefinitionFingerprinter.GetNormalizedSemanticBytes(recorded.Document));
+
+        var shape = ReviewEntity.Instance.Definition.Shape;
+        var compact = TransitionAuthoring.Create<ReviewEntity, ReviewInput, string>(shape,
+            new("review/record"), new("1"), t => t.Emit(recorded, (_, input) => input).Return("ok"));
+        var expanded = TransitionAuthoring.Create<ReviewEntity, ReviewInput, string>(shape,
+            new("review/record"), new("1"), t => t
+                .Emit(new("review/record/body/auto/emit/1"), explicitEvent.Document.Reference, (_, input) => input)
+                .Return(new("review/record/body/auto/return/2"), TransitionOutcomeDisposition.Applied, "ok"));
+        Assert.True(compact.IsValid, Format(compact.Validation));
+        Assert.NotNull(compact.Compile().Plan);
+        Assert.Equal(expanded.Document.Reference, compact.Document.Reference);
+        Assert.Equal(ExecutionDefinitionFingerprinter.GetNormalizedSemanticBytes(expanded.Document),
+            ExecutionDefinitionFingerprinter.GetNormalizedSemanticBytes(compact.Document));
+    }
+
     [Fact]
     public void TypedCSharpAuthoring_LowersToEquivalentDirectCanonicalIrDeterministically()
     {

@@ -793,6 +793,21 @@ public class TransitionSequenceBuilder<TEntity, TInput, TOutcome>
         return this;
     }
 
+    /// <summary>Emits a typed domain event with an authoring-order node identity.</summary>
+    /// <remarks>Register the event document in the execution catalog. For an edit-stable node identity,
+    /// use the explicit overload with the event document's exact reference.</remarks>
+    public TransitionSequenceBuilder<TEntity, TInput, TOutcome> Emit<TPayload>(
+        AuthoredDomainEventContract<TPayload> contract,
+        Expression<Func<TEntity, TInput, TPayload>> payload,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "")
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        ArgumentNullException.ThrowIfNull(payload);
+        return Emit(Context.NextConventionId("emit"), contract.Document.Reference, payload,
+            sourceFile, sourceLine, sourceMember);
+    }
+
     /// <summary>Adds a pure exact-contract interaction emission intent.</summary>
     /// <typeparam name="TPayload">CLR payload type lowered into a portable expression.</typeparam>
     /// <param name="id">Stable emission-node identity.</param>

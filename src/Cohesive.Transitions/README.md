@@ -189,6 +189,36 @@ with the entity's exact declared shape and caller attribution; no parallel model
 compilation is introduced. Instance methods retain the entity type without repeating it as a method
 argument; generic extension receivers cannot partially infer explicit method type arguments here.
 
+## Typed domain events
+
+An event with the same revision for its contract and payload needs two stable identifiers.
+The shipment command and its event can have different payloads.
+
+```csharp
+using Cohesive.Execution;
+using Cohesive.Transitions.Authoring;
+
+var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
+var shipped = InteractionContractAuthoring.CreateDomainEvent<Shipped>(new("orders/shipped"), new("1"));
+var ship = orders.Transition<Ship, string>(new("orders/ship"), new("1"), t => t
+    .Requires((o, c) => c.Quantity > 0 && c.Quantity <= o.Remaining, (_, _) => "denied")
+    .Set(o => o.Remaining, (o, c) => o.Remaining - c.Quantity)
+    .Emit(shipped, (_, c) => new Shipped(c.Quantity, "each"))
+    .Return("ok"));
+
+record Order(string Id, long Remaining);
+record Ship(long Quantity);
+record Shipped(long Quantity, string Unit);
+```
+
+The event factory in `Cohesive.Execution` generates provenance from the definition ID.
+Use its full overload for independent schema revisions or custom provenance.
+Check `shipped.Validation` and include `shipped.Document` in the interaction catalog.
+The typed emission lowers to the same exact contract reference and portable expression as
+`Emit(new("shipped"), shipped.Document.Reference, (_, c) => new Shipped(c.Quantity, "each"))`, with an order-derived node ID.
+Use an explicit ID when edits must preserve node identity. The host still owns authority,
+durability, publication and subscriber delivery.
+
 ## Scoped entity discovery and explicit-model verification
 
 Discovery is an opt-in authoring producer, not assembly-wide convention-based semantics:
