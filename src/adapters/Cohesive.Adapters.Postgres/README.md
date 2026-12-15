@@ -217,9 +217,11 @@ against the limit. Reuse ends at the page boundary. The reader clears the
 scratch buffer on workspace return. Text above 128 bytes through 8 KiB uses
 a temporary pooled buffer cleared on return. For larger fields, the reader
 checks the entire wire length against the remaining limit before reading.
-It then charges once as the bounded decoder fills pooled character segments
-and verifies that the total matches the wire length. This preserves leading
-U+FEFF. All three paths validate strict UTF-8.
+It reads exactly that many bytes asynchronously in chunks of at most 8 KiB.
+A strict UTF-8 decoder carries partial scalars between chunks and fills
+pooled character segments. The reader charges the length once after decoding,
+builds the result string and clears the temporary arrays on return. A leading
+U+FEFF remains data. All three paths reject malformed UTF-8 and zero bytes.
 
 Other encodings and borrowed transactions keep the positioned Npgsql text
 reader and its cumulative decoded UTF-8 limit. Values spanning provider

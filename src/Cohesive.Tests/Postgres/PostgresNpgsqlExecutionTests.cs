@@ -491,6 +491,66 @@ public sealed class PostgresNpgsqlExecutionTests
         Assert.Equal(0, budget.ConsumedBytes);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task Utf8WireReadsCarryPartialScalarsAcrossChunksAndStopAtTheFieldEnd(int split)
+    {
+        var expected = "\uFEFF" + new string('a', 8192 - 3 - split) + "😀" + new string('π', 8192) + "tail";
+        var bytes = System.Text.Encoding.UTF8.GetBytes(expected);
+        using var stream = new ShortReadStream([.. bytes, 0x5a]);
+        var budget = new PostgresNpgsqlResultBudget(bytes.Length + 5);
+        budget.Consume(5);
+        var value = await PostgresNpgsqlBoundedResult.ReadUtf8Async(stream, bytes.Length, budget, default);
+        Assert.Equal(expected, value);
+        Assert.Equal(budget.MaximumBytes, budget.ConsumedBytes);
+        Assert.Equal(bytes.Length, stream.Position);
+        Assert.Equal(0x5a, stream.ReadByte());
+    }
+
+    [Fact]
+    public async Task Utf8WireReadsRejectBeforeIoAndRejectInvalidOrIncompleteFields()
+    {
+        var budget = new PostgresNpgsqlResultBudget(8194);
+        budget.Consume(1);
+        var bytes = Enumerable.Repeat((byte)'a', 8193).ToArray();
+        using var stream = new MemoryStream(bytes);
+        await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(async () =>
+            await PostgresNpgsqlBoundedResult.ReadUtf8Async(stream, 8194, budget, default));
+        Assert.Equal(0, stream.Position);
+        stream.SetLength(8192);
+        await Assert.ThrowsAsync<EndOfStreamException>(async () =>
+            await PostgresNpgsqlBoundedResult.ReadUtf8Async(stream, 8193, budget, default));
+        stream.SetLength(8193);
+        bytes[^1] = 0;
+        stream.Position = 0;
+        await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await PostgresNpgsqlBoundedResult.ReadUtf8Async(stream, 8193, budget, default));
+        foreach (var last in new byte[] { 0xff, 0xf0 })
+        {
+            stream.Position = 0;
+            bytes[^1] = last;
+            await Assert.ThrowsAsync<System.Text.DecoderFallbackException>(async () =>
+                await PostgresNpgsqlBoundedResult.ReadUtf8Async(stream, 8193, budget, default));
+        }
+        Assert.Equal(1, budget.ConsumedBytes);
+    }
+
+    [Fact]
+    public async Task Utf8WireReadsCancelPendingProviderIo()
+    {
+        using var cancellation = new CancellationTokenSource();
+        using var stream = new CancellationObservingStream();
+        var budget = new PostgresNpgsqlResultBudget(8193);
+        var read = PostgresNpgsqlBoundedResult.ReadUtf8Async(stream, 8193, budget, cancellation.Token).AsTask();
+        await stream.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await read);
+        Assert.True(stream.ReceivedCancelableToken);
+        Assert.Equal(0, budget.ConsumedBytes);
+    }
+
     [Fact]
     public async Task StreamingReadPassesCancellationToTheProviderStream()
     {
@@ -617,6 +677,15 @@ public sealed class PostgresNpgsqlExecutionTests
             value.AsSpan(offset, length).CopyTo(buffer.Span);
             offset += length;
             return ValueTask.FromResult(length);
+        }
+    }
+
+    sealed class ShortReadStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            return await base.ReadAsync(buffer[..Math.Min(503, buffer.Length)], cancellationToken);
         }
     }
 
