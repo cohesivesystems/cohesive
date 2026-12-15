@@ -1,7 +1,8 @@
+using Cohesive.Adapters.Postgres.Services;
 using Cohesive.Adapters.Marten;
 using Marten;
 using JasperFx.Events;
-using Cohesive.Host.Composition;
+using Cohesive.Application;
 using Cohesive.Api.Execution.Services;
 using AspireFirst.Orders;
 using System.Diagnostics;
@@ -25,7 +26,7 @@ namespace Cohesive.Adapters.Aspire.Tests;
 [Collection("Order PostgreSQL schema")]
 public sealed partial class OrderStorageIntegrationTests
 {
-    readonly AspireFirst.Orders.FulfillmentApplication Model = ModelActivator.Create<AspireFirst.Orders.FulfillmentApplication>();
+    readonly AspireFirst.Orders.FulfillmentApplication Model = TestModels.Fulfillment();
     const string ConnectionVariable = "COHESIVE_ORDER_EXAMPLE_TEST_CONNECTION_STRING";
 
     [PostgresFact]
@@ -70,7 +71,7 @@ public sealed partial class OrderStorageIntegrationTests
             .Entity(Model.Domain.Orders, Model.Storage.Bindings.Mapping(Model.Domain.Orders))
             .Entity(Model.Domain.Inventory, Model.Storage.Bindings.Mapping(Model.Domain.Inventory))
             .Entity(Model.Domain.Reservations, Model.Storage.Bindings.Mapping(Model.Domain.Reservations)));
-        var composition = new Cohesive.Adapters.Postgres.Services.PostgresStorageComposition(native, Model.Endpoints.Plan);
+        var composition = new Cohesive.Adapters.Postgres.Services.PostgresStorageComposition(native);
         var registrations = new ServiceCollection();
         registrations.AddKeyedSingleton(FulfillmentStoragePolicy.OrdersDatabaseName, database);
         await using var provider = registrations.BuildServiceProvider();
@@ -93,6 +94,48 @@ public sealed partial class OrderStorageIntegrationTests
             }
         }
         finally { await using var drop = database.CreateCommand($"DROP TABLE public.{table}"); await drop.ExecuteNonQueryAsync(); }
+    }
+
+    [PostgresFact]
+    public async Task Convention_mappings_round_trip_three_related_rows_with_shared_receipts()
+    {
+        await using var database = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable(ConnectionVariable)!);
+        var bindings = Model.Storage.Bindings;
+        await bindings.PrepareSchemaAsync(database);
+        var receipts = await bindings.PrepareReceiptsAsync(database);
+        Assert.NotNull(receipts);
+        var storage = bindings.Bind(database, authority: "test/fulfillment").ForServices(receipts);
+        var orders = storage.Repository(Model.Domain.Orders);
+        var inventory = storage.Repository(Model.Domain.Inventory);
+        var reservations = storage.Repository(Model.Domain.Reservations);
+        var context = OperationContext.Create();
+        var key = Guid.NewGuid().ToString("D");
+        const string partition = FulfillmentStoragePolicy.LocalPartition;
+        var read = new EntityReadOptions(partitionKey: partition);
+        var order = new Order(key, partition);
+        var item = new InventoryItem(key, partition, 7);
+        var reservation = new Reservation(key, partition, key, key, 3);
+        try
+        {
+            await orders.Upsert(context, order);
+            await inventory.Upsert(context, item);
+            await reservations.Upsert(context, reservation);
+            Assert.Equal(order, await orders.TryGetEntity(context, key, read));
+            Assert.Equal(item, await inventory.TryGetEntity(context, key, read));
+            Assert.Equal(reservation, await reservations.TryGetEntity(context, key, read));
+            foreach (var repository in new IEntityRepository[] { orders, inventory, reservations })
+                Assert.True(repository.TransitionOperationCapabilities.SupportsAtomicStateAndReceipt);
+        }
+        finally
+        {
+            await using var cleanup = database.CreateCommand("""
+                DELETE FROM cohesive_reservations WHERE reservation_id = @key;
+                DELETE FROM cohesive_inventory WHERE sku = @key;
+                DELETE FROM cohesive_orders WHERE order_id = @key;
+                """);
+            cleanup.Parameters.AddWithValue("key", key);
+            await cleanup.ExecuteNonQueryAsync();
+        }
     }
 
     [PostgresFact]
@@ -230,6 +273,10 @@ public sealed partial class OrderStorageIntegrationTests
         var start = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         start.ArgumentList.Add(typeof(FulfillmentApplication).Assembly.Location);
         start.Environment["ConnectionStrings__orders"] = connection;
+        start.Environment[$"ConnectionStrings__{FulfillmentExecutionPolicy.SchedulerResource}"] =
+            Environment.GetEnvironmentVariable("COHESIVE_ORDER_EXAMPLE_SCHEDULER_CONNECTION_STRING")
+            ?? Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")
+            ?? throw new InvalidOperationException("The real worker test requires a local Durable Task scheduler connection.");
         start.Environment["EntityState__Authority"] = authority.ToString();
         start.Environment["ASPNETCORE_URLS"] = "http://127.0.0.1:0";
         start.Environment["Logging__LogLevel__Default"] = "Information";
@@ -382,7 +429,7 @@ public sealed partial class OrderStorageIntegrationTests
         }
     }
 
-    sealed class PostgresFactAttribute : FactAttribute
+    internal sealed class PostgresFactAttribute : FactAttribute
     {
         public PostgresFactAttribute()
         {

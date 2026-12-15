@@ -1,8 +1,11 @@
 using Cohesive.Adapters.Sql;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.Data;
 using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text;
 using Cohesive.Model;
 using Npgsql;
 using NpgsqlTypes;
@@ -21,6 +24,28 @@ internal sealed record PostgresNpgsqlCommand(
     long MaximumResultBytes,
     int? MaximumRows = null,
     bool PermitTemporalValues = true);
+
+// Position is one-based, like PostgreSQL placeholders. Zero denotes an
+// already bound command. A prepared scalar invocation never mutates its template.
+internal readonly record struct PostgresNpgsqlArgument(int Position, object Value)
+{
+    internal PostgresNpgsqlParameter Apply(int index, PostgresNpgsqlParameter parameter) =>
+        Position == index + 1 ? parameter with { Value = Value } : parameter;
+}
+
+internal readonly record struct PostgresNpgsqlInvocation(PostgresNpgsqlCommand Command, PostgresNpgsqlArgument Argument = default)
+{
+    // Executors that own a raw command can retain it. Flattened projections
+    // can additionally omit trailing constants.
+    internal PostgresNpgsqlCommand Materialize(int? count = null)
+    {
+        if (Argument.Position == 0) return Command;
+        var slots = Command.Parameters.AsSpan(0, count ?? Command.Parameters.Length).ToArray();
+        var index = Argument.Position - 1;
+        slots[index] = Argument.Apply(index, slots[index]);
+        return Command with { Parameters = System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(slots) };
+    }
+}
 
 internal sealed record PostgresNpgsqlCommandResult(
     ImmutableArray<ImmutableArray<object?>> Rows);
@@ -68,11 +93,246 @@ internal static class PostgresNpgsqlExecution
         }
     }
 
-    static async ValueTask<PostgresNpgsqlCommandResult> ExecuteCommandAsync(
-        NpgsqlCommand command,
+    internal static async ValueTask<ImmutableArray<T>> ExecuteRowsAsync<T>(NpgsqlDataSource dataSource,
         PostgresNpgsqlCommand sourceCommand,
+        Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, CancellationToken, ValueTask<T>> decode,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(dataSource);
+        await using var command = dataSource.CreateCommand(sourceCommand.Text);
+        return await ExecuteCommandRowsAsync(command, sourceCommand, decode, cancellationToken).ConfigureAwait(false);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal static async ValueTask<PostgresNpgsqlCommandResult> ExecuteCommandAsync(NpgsqlCommand command,
+        PostgresNpgsqlCommand sourceCommand, CancellationToken cancellationToken)
+    {
+        return new(await ExecuteCommandRowsAsync(command, sourceCommand, DecodeRaw, cancellationToken).ConfigureAwait(false));
+        ValueTask<ImmutableArray<object?>> DecodeRaw(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken token) => ReadRawRowAsync(reader, sourceCommand.ResultTypes, budget, token);
+    }
+
+    internal static async ValueTask<ImmutableArray<object?>> ReadRawRowAsync(NpgsqlDataReader reader,
+        ImmutableArray<PostgresRelationQueryScalarType> types, PostgresNpgsqlResultBudget budget, CancellationToken token)
+    {
+        var values = new object?[types.Length];
+        await DecodeValuesAsync(reader, types, budget, values, token).ConfigureAwait(false);
+        return System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(values);
+    }
+
+    internal static void ClearInputs(NpgsqlCommand command)
+    {
+        for (var i = 0; i < command.Parameters.Count; i++)
+            command.Parameters[i].Value = null;
+    }
+
+    internal static void BindParameters(NpgsqlCommand command, ImmutableArray<PostgresNpgsqlParameter> parameters,
+        ImmutableArray<PostgresRelationQueryScalarType> resultTypes, bool permitTemporalValues) =>
+        BindParameters(command.Parameters, parameters, resultTypes, permitTemporalValues);
+
+    internal static void BindParameters(NpgsqlParameterCollection destination, ImmutableArray<PostgresNpgsqlParameter> parameters,
+        ImmutableArray<PostgresRelationQueryScalarType> resultTypes, bool permitTemporalValues, bool rebind = false,
+        PostgresNpgsqlArgument argument = default)
+    {
+        if (argument.Position < 0 || argument.Position > parameters.Length || (argument.Position != 0 && argument.Value is null))
+            throw new ArgumentException("Invalid scalar parameter position or value.");
+        PostgresNpgsqlParameter At(int index) => argument.Apply(index, parameters[index]);
+
+        var temporalMetadata = resultTypes.Any(IsTemporal);
+        var temporalValues = temporalMetadata;
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            var parameter = At(i);
+            if (parameter.ScalarType is not { } type || !IsTemporal(type)) continue;
+            temporalMetadata = true;
+            temporalValues |= parameter.Value is not DBNull;
+        }
+        if (temporalValues && !permitTemporalValues)
+            throw new NotSupportedException("This command does not admit temporal values.");
+        if (temporalValues || (temporalMetadata && permitTemporalValues)) RequireExactTemporalSwitch();
+        if (rebind && destination.Count != parameters.Length)
+            throw new InvalidOperationException("The reusable command parameter count changed.");
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            var parameter = At(i);
+            if (parameter.ScalarType is null && (parameter.Value is not DBNull || parameter.IsArray))
+                throw new ArgumentException("An untyped PostgreSQL parameter must be a scalar SQL null.", nameof(parameters));
+            var type = parameter.ScalarType is { } scalar
+                ? PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(scalar, parameter.IsArray)
+                : NpgsqlDbType.Unknown;
+            if (!rebind)
+                destination.Add(new NpgsqlParameter { NpgsqlDbType = type, Value = parameter.Value });
+            else if (destination[i].NpgsqlDbType != type)
+                throw new InvalidOperationException("The reusable command parameter type changed.");
+        }
+        if (rebind)
+            for (var i = 0; i < parameters.Length; i++)
+                destination[i].Value = At(i).Value;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    static async ValueTask<ImmutableArray<T>> ExecuteCommandRowsAsync<T>(
+        NpgsqlCommand command, PostgresNpgsqlCommand sourceCommand,
+        Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, CancellationToken, ValueTask<T>> decode,
+        CancellationToken cancellationToken)
+    {
+        var rows = ImmutableArray.CreateBuilder<T>();
+        await ConsumeRowsAsync(command, new(sourceCommand), Collect, cancellationToken).ConfigureAwait(false);
+        return rows.ToImmutable();
+
+        async ValueTask Collect(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken token) =>
+            rows.Add(await decode(reader, budget, token).ConfigureAwait(false));
+    }
+
+    // These internal I/O operations have a single consumer. Each caller awaits
+    // the returned ValueTask once, so the runtime can recycle its suspended state.
+    // Public readers still return ordinary Tasks and own their results.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    static async ValueTask ConsumeProjectionAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,
+        PostgresNpgsqlInvocation invocation, CancellationToken token, PostgresSingletonProjection? singleton,
+        NpgsqlCommand? reusable, bool wholeRow, int physicalWidth,
+        Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, CancellationToken, ValueTask> decode)
+    {
+        // Use the same physical projection and header checks on either connection.
+        var sql = singleton?.Sql ?? invocation.Command.Text;
+        if (transaction is not null && reusable is not null)
+            throw new ArgumentException("A reusable command cannot borrow a transaction.", nameof(reusable));
+        if (reusable is not null && reusable.CommandText != sql)
+            throw new InvalidOperationException("The reusable command belongs to a different projection.");
+        var native = reusable ?? (transaction is null ? source.CreateCommand(sql) : TransactionCommand(transaction));
+        await using var owned = reusable is null ? native : null;
+        await ConsumeRowsAsync(native, invocation, decode, token,
+            wholeRow ? CommandBehavior.Default : CommandBehavior.SequentialAccess, physicalWidth).ConfigureAwait(false);
+
+        NpgsqlCommand TransactionCommand(NpgsqlTransaction current)
+        {
+            var connection = current.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active.");
+            RequireActiveTransaction(connection, current);
+            return new NpgsqlCommand(sql, connection, current);
+        }
+    }
+
+    // Default mode lets ReadAsync fetch one entire wire row. Never use it
+    // for a finite retention policy that needs early rejection during I/O.
+    static bool CanBufferRow(PostgresNpgsqlCommand command) => command.MaximumResultBytes == long.MaxValue
+        && command.ResultTypes.All(PostgresRelationQueryScalarCatalog.CanReadBuffered);
+
+    internal static ValueTask ProjectArrayAsync<TResult>(NpgsqlDataSource source, NpgsqlTransaction? transaction,
+        PostgresNpgsqlInvocation invocation, PostgresArrayProjection<TResult>.Buffer page, CancellationToken token,
+        NpgsqlCommand? reusable, bool utf8Text)
+    {
+        var command = invocation.Command;
+        var buffered = CanBufferRow(command);
+        return ConsumeProjectionAsync(source, transaction, invocation, token, null, reusable, buffered,
+            command.ResultTypes.Length, Decode);
+
+        ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var row = page.NextRow();
+            if (row.Length != command.ResultTypes.Length)
+                throw new InvalidOperationException("The native row width differs from its compiled projection.");
+            // Most rows are already resident. Only suspend once a header or payload
+            // actually needs I/O, then resume at that exact ordinal.
+            for (var i = 0; i < row.Length; i++)
+            {
+                var cell = ReadCell(reader, budget, cancellation, i);
+                if (!cell.IsCompletedSuccessfully)
+                    return FinishRowAsync(reader, budget, cancellation, row, i, cell);
+                row[i] = cell.Result;
+            }
+            return ValueTask.CompletedTask;
+        }
+
+        async ValueTask FinishRowAsync(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken cancellation, PostgresArrayCell[] row, int i, ValueTask<PostgresArrayCell> pending)
+        {
+            row[i] = await pending.ConfigureAwait(false);
+            for (i++; i < row.Length; i++)
+                row[i] = await ReadCell(reader, budget, cancellation, i).ConfigureAwait(false);
+        }
+
+        ValueTask<PostgresArrayCell> ReadCell(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken cancellation, int i)
+        {
+            if (buffered)
+                return reader.IsDBNull(i) ? default : ReadValue(reader, budget, cancellation, i);
+
+            var header = reader.IsDBNullAsync(i, cancellation);
+            if (!header.IsCompletedSuccessfully)
+                return AfterHeaderAsync(header, reader, budget, cancellation, i);
+            return header.Result ? default : ReadValue(reader, budget, cancellation, i);
+        }
+
+        async ValueTask<PostgresArrayCell> AfterHeaderAsync(Task<bool> header, NpgsqlDataReader reader,
+            PostgresNpgsqlResultBudget budget, CancellationToken cancellation, int i) =>
+            await header.ConfigureAwait(false)
+                ? default
+                : await ReadValue(reader, budget, cancellation, i).ConfigureAwait(false);
+
+        ValueTask<PostgresArrayCell> ReadValue(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken cancellation, int i) =>
+            PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i,
+                command.ResultTypes[i], budget, cancellation, buffered, page.ScalarBytes, utf8Text, page.Modes, page.PreviousRow);
+    }
+
+    internal static ValueTask ProjectAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,
+        PostgresNpgsqlCommand command, Action<object?[]> accept, CancellationToken token,
+        Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, bool>? tryBuffered = null,
+        PostgresSingletonProjection? singleton = null, NpgsqlCommand? session = null)
+    {
+        var values = new object?[command.ResultTypes.Length];
+        var seenParent = false;
+        var physicalWidth = values.Length - (singleton?.PresenceSources.Length ?? 0);
+        var wholeRow = CanBufferRow(command);
+        if (singleton is not null && !wholeRow)
+            throw new InvalidOperationException("Singleton decoding requires a fully buffered provider row.");
+        return ConsumeProjectionAsync(source, transaction, new(command), token, singleton, session, wholeRow, physicalWidth, Decode);
+
+        // A buffered row is already resident after ReadAsync. Keep the per-row
+        // callback synchronous and enter the async decoder only for sequential IO.
+        ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
+        {
+            if (!wholeRow) return DecodeSequentialAsync(reader, budget, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            if (singleton is { HasHeader: true } && reader.IsDBNull(singleton.Identity) != seenParent)
+                throw new InvalidOperationException("Unexpected singleton parent header.");
+            if (tryBuffered?.Invoke(reader, budget) == true) return ValueTask.CompletedTask;
+            for (var i = 0; i < physicalWidth; i++)
+            {
+                if (seenParent && singleton is not null && singleton.ParentSlots[i]) continue;
+                values[i] = reader.IsDBNull(i) ? null
+                    : PostgresRelationQueryScalarCatalog.ReadBuffered(reader, i, command.ResultTypes[i], budget);
+            }
+            singleton?.RestorePresence(values);
+            seenParent = singleton is not null;
+            accept(values);
+            return ValueTask.CompletedTask;
+        }
+
+        async ValueTask DecodeSequentialAsync(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken cancellation)
+        {
+            await DecodeValuesAsync(reader, command.ResultTypes, budget, values, cancellation).ConfigureAwait(false);
+            accept(values);
+        }
+    }
+
+    static async ValueTask DecodeValuesAsync(NpgsqlDataReader reader, ImmutableArray<PostgresRelationQueryScalarType> types,
+        PostgresNpgsqlResultBudget budget, object?[] values, CancellationToken token)
+    {
+        for (var i = 0; i < values.Length; i++)
+            values[i] = await reader.IsDBNullAsync(i, token).ConfigureAwait(false) ? null
+                : await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, i, types[i], budget, token).ConfigureAwait(false);
+    }
+
+    // As with ProjectAsync, never cache or re-await the returned ValueTask.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal static async ValueTask ConsumeRowsAsync(NpgsqlCommand command, PostgresNpgsqlInvocation invocation,
+        Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, CancellationToken, ValueTask> consume,
+        CancellationToken cancellationToken, CommandBehavior behavior = CommandBehavior.SequentialAccess, int? physicalWidth = null)
+    {
+        var sourceCommand = invocation.Command;
         ArgumentNullException.ThrowIfNull(command);
         ArgumentNullException.ThrowIfNull(sourceCommand);
         cancellationToken.ThrowIfCancellationRequested();
@@ -84,61 +344,29 @@ internal static class PostgresNpgsqlExecution
                 "A PostgreSQL command result byte bound must be positive.");
         }
         if (sourceCommand.MaximumRows is <= 0) throw new ArgumentOutOfRangeException(nameof(sourceCommand));
-        var temporalMetadata = sourceCommand.ResultTypes.Any(IsTemporal);
-        var temporalValues = temporalMetadata;
-        foreach (var parameter in sourceCommand.Parameters)
-        {
-            if (parameter.ScalarType is not { } type || !IsTemporal(type)) continue;
-            temporalMetadata = true;
-            temporalValues |= parameter.Value is not DBNull;
-        }
-        if (temporalValues && !sourceCommand.PermitTemporalValues)
-            throw new NotSupportedException("This command does not admit temporal values.");
-        if (temporalValues || (temporalMetadata && sourceCommand.PermitTemporalValues)) RequireExactTemporalSwitch();
-        foreach (var parameter in sourceCommand.Parameters)
-        {
-            if (parameter.ScalarType is null && (parameter.Value is not DBNull || parameter.IsArray))
-                throw new ArgumentException("An untyped PostgreSQL parameter must be a scalar SQL null.", nameof(sourceCommand));
-            command.Parameters.Add(new NpgsqlParameter
-            {
-                NpgsqlDbType = parameter.ScalarType is { } type
-                    ? PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(type, parameter.IsArray)
-                    : NpgsqlDbType.Unknown,
-                Value = parameter.Value
-            });
-        }
+        // Validate the complete parameter shape before rebinding a reused command.
+        BindParameters(command.Parameters, sourceCommand.Parameters, sourceCommand.ResultTypes,
+            sourceCommand.PermitTemporalValues, command.Parameters.Count != 0, invocation.Argument);
 
         await using var reader = await command
-            .ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken)
+            .ExecuteReaderAsync(behavior, cancellationToken)
             .ConfigureAwait(false);
-        if (reader.FieldCount != sourceCommand.ResultTypes.Length)
+        var expected = physicalWidth ?? sourceCommand.ResultTypes.Length;
+        if (reader.FieldCount != expected)
         {
             throw new InvalidOperationException(
-                $"PostgreSQL returned {reader.FieldCount} columns for a projection of {sourceCommand.ResultTypes.Length} columns.");
+                $"PostgreSQL returned {reader.FieldCount} columns for a projection of {expected} columns.");
         }
 
         var budget = new PostgresNpgsqlResultBudget(sourceCommand.MaximumResultBytes);
-        var rows = ImmutableArray.CreateBuilder<ImmutableArray<object?>>();
+        var count = 0;
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            if (sourceCommand.MaximumRows is { } maximumRows && rows.Count == maximumRows)
-                throw new InvalidOperationException("Native query exceeded its complete-result row bound.");
-            var row = ImmutableArray.CreateBuilder<object?>(sourceCommand.ResultTypes.Length);
-            for (var ordinal = 0; ordinal < sourceCommand.ResultTypes.Length; ordinal++)
-            {
-                row.Add(await reader.IsDBNullAsync(ordinal, cancellationToken).ConfigureAwait(false)
-                    ? null
-                    : await PostgresRelationQueryScalarCatalog.ReadAsync(
-                        reader,
-                        ordinal,
-                        sourceCommand.ResultTypes[ordinal],
-                        budget,
-                        cancellationToken).ConfigureAwait(false));
-            }
-            rows.Add(row.MoveToImmutable());
+            if (sourceCommand.MaximumRows is { } maximumRows && count == maximumRows)
+                throw new PostgresNpgsqlResultRowLimitExceededException(maximumRows);
+            await consume(reader, budget, cancellationToken).ConfigureAwait(false);
+            count++;
         }
-
-        return new(rows.ToImmutable());
     }
 
     static void RequireActiveTransaction(
@@ -185,7 +413,18 @@ internal static class PostgresNpgsqlExecution
         or PostgresRelationQueryScalarType.TimestampWithTimeZone;
 }
 
-internal sealed class PostgresNpgsqlResultByteLimitExceededException : InvalidOperationException
+/// <summary>The complete PostgreSQL result would exceed the configured row bound.</summary>
+public sealed class PostgresNpgsqlResultRowLimitExceededException : InvalidOperationException
+{
+    internal PostgresNpgsqlResultRowLimitExceededException(int maximumRows)
+        : base("Native query exceeded its complete-result row bound.") => MaximumRows = maximumRows;
+
+    /// <summary>The largest permitted number of rows in the complete result.</summary>
+    public int MaximumRows { get; }
+}
+
+/// <summary>The complete PostgreSQL result would exceed the decoded byte budget.</summary>
+public sealed class PostgresNpgsqlResultByteLimitExceededException : InvalidOperationException
 {
     internal PostgresNpgsqlResultByteLimitExceededException(long maximumBytes)
         : base($"The PostgreSQL provider result exceeds its physical {maximumBytes.ToString(CultureInfo.InvariantCulture)}-byte retention bound.")
@@ -193,7 +432,8 @@ internal sealed class PostgresNpgsqlResultByteLimitExceededException : InvalidOp
         MaximumBytes = maximumBytes;
     }
 
-    internal long MaximumBytes { get; }
+    /// <summary>The configured byte budget for the complete result.</summary>
+    public long MaximumBytes { get; }
 }
 
 internal sealed class PostgresNpgsqlResultBudget
@@ -211,18 +451,24 @@ internal sealed class PostgresNpgsqlResultBudget
 
     internal void Consume(int byteCount)
     {
+        EnsureAvailable(byteCount);
+        ConsumedBytes += byteCount;
+    }
+
+    internal void EnsureAvailable(int byteCount)
+    {
         if (byteCount < 0)
             throw new ArgumentOutOfRangeException(nameof(byteCount), byteCount, "A retained byte count cannot be negative.");
         if (byteCount > MaximumBytes - ConsumedBytes)
             throw new PostgresNpgsqlResultByteLimitExceededException(MaximumBytes);
-        ConsumedBytes += byteCount;
     }
 }
 
 internal static class PostgresNpgsqlBoundedResult
 {
-    const int ByteSegmentLength = 8 * 1024;
+    internal const int ByteSegmentLength = 8 * 1024;
     const int CharacterSegmentLength = 4 * 1024;
+    static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     internal static async ValueTask<byte[]> ReadBytesAsync(
         Stream source,
@@ -293,13 +539,12 @@ internal static class PostgresNpgsqlBoundedResult
         ArgumentNullException.ThrowIfNull(budget);
         cancellationToken.ThrowIfCancellationRequested();
 
-        List<CharacterSegment> segments = [];
+        List<CharacterSegment>? segments = null;
         char[]? current = null;
-        var encoded = ArrayPool<byte>.Shared.Rent(
-            SqlUtf8.GetMaximumByteCount(CharacterSegmentLength));
+        byte[]? encoded = null;
         var currentLength = 0;
         var totalLength = 0;
-        var encoder = SqlUtf8.CreateEncoder();
+        Encoder? encoder = null;
         try
         {
             while (true)
@@ -308,18 +553,26 @@ internal static class PostgresNpgsqlBoundedResult
                 var read = await source.ReadAsync(
                     current.AsMemory(currentLength, CharacterSegmentLength - currentLength),
                     cancellationToken).ConfigureAwait(false);
+                // ASCII has one byte per character. After the first non-ASCII
+                // chunk the encoder must see every chunk, including a possible
+                // low surrogate at the start of the next provider read.
+                var chunk = current.AsSpan(currentLength, read);
+                if (encoder is null && Ascii.IsValid(chunk))
+                    budget.Consume(read);
+                else
+                {
+                    encoder ??= SqlUtf8.CreateEncoder();
+                    encoded ??= ArrayPool<byte>.Shared.Rent(SqlUtf8.GetMaximumByteCount(CharacterSegmentLength));
+                    encoder.Convert(chunk, encoded, flush: read == 0, out var chars, out var bytes, out var complete);
+                    if (!complete || chars != chunk.Length)
+                        throw new InvalidOperationException("The bounded UTF-8 encoder did not consume its maximum-sized input buffer.");
+                    budget.Consume(bytes);
+                }
+
                 if (read == 0)
                 {
-                    encoder.Convert(
-                        ReadOnlySpan<char>.Empty,
-                        encoded,
-                        flush: true,
-                        out _,
-                        out var terminalBytes,
-                        out var terminalComplete);
-                    if (!terminalComplete)
-                        throw new InvalidOperationException("The bounded UTF-8 encoder did not flush into its maximum-sized buffer.");
-                    budget.Consume(terminalBytes);
+                    if (segments is null)
+                        return SqlUtf8.RequireText(new string(current, 0, currentLength), nameof(source));
                     if (currentLength > 0)
                     {
                         segments.Add(new(current, currentLength));
@@ -328,51 +581,119 @@ internal static class PostgresNpgsqlBoundedResult
                     break;
                 }
 
-                encoder.Convert(
-                    current.AsSpan(currentLength, read),
-                    encoded,
-                    flush: false,
-                    out var charactersEncoded,
-                    out var encodedBytes,
-                    out var encodingComplete);
-                if (charactersEncoded != read || !encodingComplete)
-                    throw new InvalidOperationException("The bounded UTF-8 encoder did not consume its maximum-sized input buffer.");
-                budget.Consume(encodedBytes);
                 currentLength = checked(currentLength + read);
                 totalLength = checked(totalLength + read);
                 if (currentLength == CharacterSegmentLength)
                 {
+                    segments ??= [];
                     segments.Add(new(current, currentLength));
                     current = null;
                     currentLength = 0;
                 }
             }
 
-            return SqlUtf8.RequireText(
-                string.Create(totalLength, segments, static (destination, sourceSegments) =>
-                {
-                    var offset = 0;
-                    foreach (var segment in sourceSegments)
-                    {
-                        segment.Buffer.AsSpan(0, segment.Length).CopyTo(destination[offset..]);
-                        offset += segment.Length;
-                    }
-                }),
-                nameof(source));
+            return SqlUtf8.RequireText(Join(segments, totalLength), nameof(source));
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(encoded);
+            if (encoded is not null)
+                ArrayPool<byte>.Shared.Return(encoded);
             if (current is not null)
                 ArrayPool<char>.Shared.Return(current);
+            if (segments is not null)
+                foreach (var segment in segments)
+                    ArrayPool<char>.Shared.Return(segment.Buffer);
+        }
+    }
+
+    static string Join(List<CharacterSegment> segments, int length) =>
+        string.Create(length, segments, static (destination, parts) =>
+        {
+            foreach (var part in parts)
+            {
+                part.Buffer.AsSpan(0, part.Length).CopyTo(destination);
+                destination = destination[part.Length..];
+            }
+        });
+
+    internal static string DecodeUtf8(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Contains((byte)0))
+            throw new ArgumentException("A SQL text value cannot contain a zero character.");
+        return StrictUtf8.GetString(bytes);
+    }
+
+    // The caller owns the positioned column stream. Strict decoding makes its
+    // wire length the exact UTF-8 charge, including a leading U+FEFF.
+    internal static async ValueTask<string> ReadUtf8Async(Stream source, int length,
+        PostgresNpgsqlResultBudget budget, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        budget.EnsureAvailable(length);
+        var decoder = StrictUtf8.GetDecoder();
+        List<CharacterSegment> segments = [];
+        var bytes = ArrayPool<byte>.Shared.Rent(ByteSegmentLength);
+        char[]? current = null;
+        var used = 0;
+        var total = 0;
+        try
+        {
+            for (int remaining = length; remaining > 0;)
+            {
+                token.ThrowIfCancellationRequested();
+                int count = Math.Min(remaining, ByteSegmentLength);
+                await source.ReadExactlyAsync(bytes.AsMemory(0, count), token).ConfigureAwait(false);
+                remaining -= count;
+                var input = bytes.AsSpan(0, count);
+                if (input.Contains((byte)0))
+                    throw new ArgumentException("A SQL text value cannot contain a zero character.");
+                while (!input.IsEmpty)
+                {
+                    current ??= ArrayPool<char>.Shared.Rent(CharacterSegmentLength);
+                    decoder.Convert(input, current.AsSpan(used), flush: remaining == 0,
+                        out int consumed, out int written, out _);
+                    input = input[consumed..];
+                    used += written;
+                    total = checked(total + written);
+                    // The next scalar may need a UTF-16 surrogate pair.
+                    if (current.Length - used < 2)
+                    {
+                        segments.Add(new(current, used));
+                        current = null;
+                        used = 0;
+                    }
+                }
+            }
+            if (current is not null)
+            {
+                segments.Add(new(current, used));
+                current = null;
+            }
+            budget.Consume(length);
+            return Join(segments, total);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(bytes, clearArray: true);
+            if (current is not null)
+                ArrayPool<char>.Shared.Return(current, clearArray: true);
             foreach (var segment in segments)
-                ArrayPool<char>.Shared.Return(segment.Buffer);
+                ArrayPool<char>.Shared.Return(segment.Buffer, clearArray: true);
         }
     }
 
     readonly record struct ByteSegment(byte[] Buffer, int Length);
 
     readonly record struct CharacterSegment(char[] Buffer, int Length);
+}
+
+internal enum PostgresArrayReadMode : byte
+{
+    Unknown,
+    Provider,
+    Utf8,
+    Int32,
+    Int64
 }
 
 internal static class PostgresRelationQueryScalarCatalog
@@ -740,7 +1061,221 @@ internal static class PostgresRelationQueryScalarCatalog
         PostgresRelationQueryScalarType scalarType) => new(
         $"pgoutput text is not canonical for PostgreSQL scalar '{scalarType}'.");
 
-    internal static async ValueTask<object> ReadAsync(
+    internal static bool CanReadBuffered(PostgresRelationQueryScalarType type) =>
+        type is PostgresRelationQueryScalarType.Text or PostgresRelationQueryScalarType.Boolean
+            or PostgresRelationQueryScalarType.Int32 or PostgresRelationQueryScalarType.Int64;
+
+    static readonly object TrueValue = true;
+    static readonly object FalseValue = false;
+
+    // Only for a row already read asynchronously in full. Charge the same
+    // physical scalar sizes as the incremental reader, including hidden flags.
+    internal static object ReadBuffered(NpgsqlDataReader reader, int ordinal,
+        PostgresRelationQueryScalarType type, PostgresNpgsqlResultBudget budget)
+    {
+        switch (type)
+        {
+            case PostgresRelationQueryScalarType.Text:
+                var text = reader.GetString(ordinal);
+                budget.Consume(SqlUtf8.GetByteCount(text, nameof(text)));
+                return text;
+            case PostgresRelationQueryScalarType.Boolean:
+                budget.Consume(sizeof(bool));
+                return reader.GetBoolean(ordinal) ? TrueValue : FalseValue;
+            case PostgresRelationQueryScalarType.Int32:
+                budget.Consume(sizeof(int));
+                return reader.GetInt32(ordinal);
+            case PostgresRelationQueryScalarType.Int64:
+                budget.Consume(sizeof(long));
+                return reader.GetInt64(ordinal);
+            default:
+                throw new ArgumentOutOfRangeException(nameof(type));
+        }
+    }
+
+    // Npgsql fixes the physical type for an ordinal across the entire result.
+    // Resolve it on the first non-null value, never across executions.
+    static PostgresArrayReadMode ArrayMode(NpgsqlDataReader reader, int ordinal,
+        PostgresRelationQueryScalarType type, bool utf8Text)
+    {
+        if (!AcceptsPostgresType(type, reader.GetDataTypeOID(ordinal))) return PostgresArrayReadMode.Provider;
+        return type switch
+        {
+            PostgresRelationQueryScalarType.Text when utf8Text && reader.GetFieldType(ordinal) == typeof(string) => PostgresArrayReadMode.Utf8,
+            PostgresRelationQueryScalarType.Int32 when reader.GetFieldType(ordinal) == typeof(int) => PostgresArrayReadMode.Int32,
+            PostgresRelationQueryScalarType.Int64 when reader.GetFieldType(ordinal) == typeof(long) => PostgresArrayReadMode.Int64,
+            _ => PostgresArrayReadMode.Provider
+        };
+    }
+
+    // The ordinal is non-null and positioned. Keep integer values typed until
+    // construction, including provider conversions from other physical widths.
+    internal static ValueTask<PostgresArrayCell> ReadArrayCellAsync(NpgsqlDataReader reader, int ordinal,
+        PostgresRelationQueryScalarType type, PostgresNpgsqlResultBudget budget, CancellationToken token,
+        bool buffered, byte[] scalarBytes, bool utf8Text = false, PostgresArrayReadMode[]? modes = null,
+        PostgresArrayCell[]? previousRow = null)
+    {
+        token.ThrowIfCancellationRequested();
+        if (buffered)
+            return new(ReadBufferedCell(reader, ordinal, type, budget));
+
+        var mode = modes?[ordinal] ?? PostgresArrayReadMode.Unknown;
+        if (mode == PostgresArrayReadMode.Unknown)
+        {
+            mode = ArrayMode(reader, ordinal, type, utf8Text);
+            if (modes is not null) modes[ordinal] = mode;
+        }
+
+        // Keep the positioned read and the completed transfer in the same
+        // frame. Only construct a Memory slice for the actual wire length.
+        int expectedWidth = 0;
+        string? previous = null;
+        if (mode == PostgresArrayReadMode.Utf8)
+        {
+            // A rejected short field must still be readable at this ordinal.
+            if (budget.MaximumBytes - budget.ConsumedBytes < scalarBytes.Length)
+                budget.EnsureAvailable(checked((int)reader.GetBytes(ordinal, 0, null, 0, 0)));
+            previous = previousRow?[ordinal].Reference as string;
+        }
+        else if (mode is PostgresArrayReadMode.Int32 or PostgresArrayReadMode.Int64)
+        {
+            expectedWidth = mode == PostgresArrayReadMode.Int32 ? sizeof(int) : sizeof(long);
+            if (expectedWidth > scalarBytes.Length)
+                return ReadConvertedIntegerAsync(reader, ordinal, type, budget, token);
+            budget.Consume(expectedWidth);
+        }
+        else
+            return ReadProviderCellAsync(reader, ordinal, type, budget, token);
+
+        var stream = reader.GetStream(ordinal);
+        ValueTask<int> read;
+        int length;
+        try
+        {
+            length = checked((int)stream.Length);
+            if (mode == PostgresArrayReadMode.Utf8)
+            {
+                if (length > scalarBytes.Length)
+                    return ReadLongTextAsync(stream, length, budget, token);
+                budget.Consume(length);
+            }
+            else if (length != expectedWidth)
+                throw new InvalidDataException("The PostgreSQL field length differs from the expected wire width.");
+            read = stream.ReadAsync(scalarBytes.AsMemory(0, length), token);
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+        // Never inspect a ValueTask result twice. A partial or pending read
+        // transfers stream ownership and the exact remaining range to FinishAsync.
+        if (!read.IsCompletedSuccessfully)
+            return FinishAsync(stream, scalarBytes.AsMemory(0, length), read, mode, token, previous);
+        var count = read.Result;
+        if (count != length)
+            return FinishAsync(stream, scalarBytes.AsMemory(0, length), new(count), mode, token, previous);
+        stream.Dispose();
+        return new(Decode(scalarBytes.AsSpan(0, length), mode, previous));
+
+        static async ValueTask<PostgresArrayCell> ReadLongTextAsync(Stream stream, int length,
+            PostgresNpgsqlResultBudget budget, CancellationToken token)
+        {
+            await using (stream.ConfigureAwait(false))
+            {
+                if (length > PostgresNpgsqlBoundedResult.ByteSegmentLength)
+                {
+                    var value = await PostgresNpgsqlBoundedResult.ReadUtf8Async(stream, length, budget, token)
+                        .ConfigureAwait(false);
+                    return PostgresArrayCell.FromText(value);
+                }
+
+                budget.Consume(length);
+                var rented = ArrayPool<byte>.Shared.Rent(length);
+                try
+                {
+                    await stream.ReadExactlyAsync(rented.AsMemory(0, length), token).ConfigureAwait(false);
+                    return Decode(rented.AsSpan(0, length), PostgresArrayReadMode.Utf8, null);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+                }
+            }
+        }
+
+        static async ValueTask<PostgresArrayCell> FinishAsync(Stream stream, Memory<byte> bytes,
+            ValueTask<int> pending, PostgresArrayReadMode mode, CancellationToken token, string? previous)
+        {
+            await using (stream.ConfigureAwait(false))
+            {
+                var count = await pending.ConfigureAwait(false);
+                await stream.ReadExactlyAsync(bytes[count..], token).ConfigureAwait(false);
+                return Decode(bytes.Span, mode, previous);
+            }
+        }
+
+        static PostgresArrayCell Decode(ReadOnlySpan<byte> bytes, PostgresArrayReadMode mode, string? previous)
+        {
+            if (mode == PostgresArrayReadMode.Int32)
+                return PostgresArrayCell.FromInt32(BinaryPrimitives.ReadInt32BigEndian(bytes));
+            if (mode == PostgresArrayReadMode.Int64)
+                return PostgresArrayCell.FromInt64(BinaryPrimitives.ReadInt64BigEndian(bytes));
+            // ASCII equality proves an exact match with already decoded text.
+            // Always charge and read the entire field, including on a match.
+            if (previous is not null && Ascii.Equals(bytes, previous.AsSpan()))
+                return PostgresArrayCell.FromText(previous);
+            return PostgresArrayCell.FromText(PostgresNpgsqlBoundedResult.DecodeUtf8(bytes));
+        }
+    }
+
+    static PostgresArrayCell ReadBufferedCell(NpgsqlDataReader reader, int ordinal,
+        PostgresRelationQueryScalarType type, PostgresNpgsqlResultBudget budget)
+    {
+        if (type == PostgresRelationQueryScalarType.Int32)
+        {
+            budget.Consume(sizeof(int));
+            return PostgresArrayCell.FromInt32(reader.GetInt32(ordinal));
+        }
+        if (type == PostgresRelationQueryScalarType.Int64)
+        {
+            budget.Consume(sizeof(long));
+            return PostgresArrayCell.FromInt64(reader.GetInt64(ordinal));
+        }
+        return PostgresArrayCell.FromObject(ReadBuffered(reader, ordinal, type, budget));
+    }
+
+    static ValueTask<PostgresArrayCell> ReadProviderCellAsync(NpgsqlDataReader reader, int ordinal,
+        PostgresRelationQueryScalarType type, PostgresNpgsqlResultBudget budget, CancellationToken token)
+    {
+        if (type is PostgresRelationQueryScalarType.Int32 or PostgresRelationQueryScalarType.Int64)
+            return ReadConvertedIntegerAsync(reader, ordinal, type, budget, token);
+
+        // A pending read must still be awaited exactly once.
+        var read = ReadPositionedAsync(reader, ordinal, type, budget, token);
+        return read.IsCompletedSuccessfully
+            ? new(PostgresArrayCell.FromObject(read.Result))
+            : FinishAsync(read);
+
+        static async ValueTask<PostgresArrayCell> FinishAsync(ValueTask<object> pending) =>
+            PostgresArrayCell.FromObject(await pending.ConfigureAwait(false));
+    }
+
+    static async ValueTask<PostgresArrayCell> ReadConvertedIntegerAsync(NpgsqlDataReader reader, int ordinal,
+        PostgresRelationQueryScalarType type, PostgresNpgsqlResultBudget budget, CancellationToken token)
+    {
+        if (type == PostgresRelationQueryScalarType.Int64)
+        {
+            budget.Consume(sizeof(long));
+            return PostgresArrayCell.FromInt64(await reader.GetFieldValueAsync<long>(ordinal, token).ConfigureAwait(false));
+        }
+        budget.Consume(sizeof(int));
+        return PostgresArrayCell.FromInt32(await reader.GetFieldValueAsync<int>(ordinal, token).ConfigureAwait(false));
+    }
+
+    // The caller must first await IsDBNullAsync on this ordinal. That advances
+    // the sequential reader through the field header without consuming its value.
+    internal static ValueTask<object> ReadPositionedAsync(
         NpgsqlDataReader reader,
         int ordinal,
         PostgresRelationQueryScalarType scalarType,
@@ -750,15 +1285,41 @@ internal static class PostgresRelationQueryScalarCatalog
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(budget);
         cancellationToken.ThrowIfCancellationRequested();
+        if (scalarType != PostgresRelationQueryScalarType.Text ||
+            budget.MaximumBytes - budget.ConsumedBytes >= int.MaxValue)
+            return ReadScalarAsync(reader, ordinal, scalarType, budget, cancellationToken);
+
+        // Npgsql 10.0.3 gives us either a StreamReader over the column or a
+        // prepared reader over an already decoded string. The latter never
+        // needs I/O or a wire-length probe. Charge the actual UTF-8 size once.
+        var text = reader.GetTextReader(ordinal);
+        if (text is StreamReader stream)
+            return ReadStreamAsync(stream, budget, cancellationToken);
+        using (text)
+        {
+            var value = text.ReadToEnd();
+            budget.Consume(SqlUtf8.GetTextByteCount(value, nameof(value)));
+            return new(value);
+        }
+
+        static async ValueTask<object> ReadStreamAsync(StreamReader stream,
+            PostgresNpgsqlResultBudget budget, CancellationToken token)
+        {
+            using (stream)
+                return await PostgresNpgsqlBoundedResult.ReadTextAsync(stream, budget, token).ConfigureAwait(false);
+        }
+    }
+
+    static async ValueTask<object> ReadScalarAsync(NpgsqlDataReader reader, int ordinal,
+        PostgresRelationQueryScalarType scalarType, PostgresNpgsqlResultBudget budget, CancellationToken cancellationToken)
+    {
         switch (scalarType)
         {
             case PostgresRelationQueryScalarType.Text:
-                using (var text = await reader.GetTextReaderAsync(ordinal, cancellationToken).ConfigureAwait(false))
-                {
-                    return await PostgresNpgsqlBoundedResult
-                        .ReadTextAsync(text, budget, cancellationToken)
-                        .ConfigureAwait(false);
-                }
+                // The remaining budget covers even the signed 32-bit wire length limit.
+                var value = await reader.GetFieldValueAsync<string>(ordinal, cancellationToken).ConfigureAwait(false);
+                budget.Consume(SqlUtf8.GetByteCount(value, nameof(value)));
+                return value;
             case PostgresRelationQueryScalarType.Bytea:
                 await using (var bytes = await reader.GetStreamAsync(ordinal, cancellationToken).ConfigureAwait(false))
                 {
@@ -914,8 +1475,7 @@ internal static class PostgresRelationQueryScalarCatalog
         {
             ScalarType: PostgresRelationQueryScalarType.Text,
             TextSemantics.Equality: PostgresRelationQueryTextEqualitySemantics.Ordinal,
-            TextSemantics.Ordering: PostgresRelationQueryTextOrderingSemantics.Ordinal,
-            TextSemantics.OrderingDomain: not null
+            TextSemantics.Collation: "C" or "POSIX"
         };
 
     static DateTime RequireCivilTimestamp(DateTime value)

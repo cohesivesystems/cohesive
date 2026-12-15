@@ -42,7 +42,10 @@ public sealed partial class PostgresPersistenceRegistration
         PostgresComposedQueryPreparation prepared, EntityRelationQuerySourceCatalog remote)
     {
         ArgumentNullException.ThrowIfNull(prepared);
-        if (!ReferenceEquals(query.CompilationRequest, prepared.Request))
+        var compiled = RelationQueryStaticCompiler.Compile(query.CompilationRequest);
+        if (!compiled.IsSuccessful) throw new RelationQueryPreparationException("composed binding", compiled);
+        if (RelationQueryCompilationRequestReference.From(RelationQueryCompiledPlanReference.From(compiled.Plan!))
+            != RelationQueryCompilationRequestReference.From(RelationQueryCompiledPlanReference.From(RelationQueryStaticCompiler.Compile(prepared.Request).Plan!)))
             throw new ArgumentException("The prepared query authority must match exactly.", nameof(query));
         var readers = prepared.Sources.Select(binding =>
         {
@@ -84,7 +87,9 @@ public sealed partial class PostgresPersistenceRegistration
         public async Task<TResult> ReadAsync(TInput input, CancellationToken cancellationToken = default)
         {
             var id = new RelationQueryEvaluationId(Guid.NewGuid().ToString("N"));
-            var evaluation = query.CompilationRequest.Evaluate(id).Set(query.Parameter, ObservationValue.FromObject(input)).Build();
+            var invocation = query.CompilationRequest.Evaluate(id);
+            foreach (var argument in query.BindParameters(input)) invocation.Set(argument.Key, argument.Value);
+            var evaluation = invocation.Build();
             var execution = await executor.ExecuteAsync(new(compilation.Plan!, physical.Plan!, realization, id,
                 parameters: evaluation.Parameters, capabilities: capabilities),
                 cancellationToken).ConfigureAwait(false);

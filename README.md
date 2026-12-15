@@ -3,6 +3,8 @@
 Cohesive is a library suite for semantic system definition and orchestration of existing infrastructure. It favors defining the meaning of a system first, then attaching interpretations for storage, APIs, presentation, workflows, AI, training, and provider-specific infrastructure.
 
 System-wide architectural documentation starts at the [Cohesive documentation index](docs/index.md).
+For coding agents, start with the [development MCP quickstart](src/adapters/Cohesive.Adapters.Mcp.Development/README.md): connect a client, inspect exported models, edit source and validate a rebuilt revision.
+
 Detailed package docs live beside each package under `src/*/README.md` and are included in the corresponding NuGet package.
 
 For a concise account of the adoption cost, incremental entry points, and compounding benefits across blocks, see [Why Use Cohesive Blocks?](docs/WHY_COHESIVE.md).
@@ -39,6 +41,9 @@ The [Execution Kernel adoption and migration guide](docs/EXECUTION_KERNEL_GUIDE.
 | `Cohesive.Simulation.ExternalProcess` | Optional bounded imports of finite generation catalogs from another runtime. |
 | `Cohesive.Identity` | Identity context and scope resolution helpers. |
 | `Cohesive.Cli` | Reusable typed command composition, configuration binding, validation, invocation, and testing helpers. |
+| `Cohesive.Application` | Offline application model composition, activation, validation and typed explanation. |
+| `Cohesive.Application.Cli` | Optional CLI explanation commands, without CLI dependencies in offline models. |
+| `Cohesive.Adapters.Aspire.Application` | One admitted configuration path for Aspire run and explain. |
 | `Cohesive.Host` | Generic-host lifecycle, dependency-injection scope, and runtime binding helpers. |
 | `Cohesive.CodeGen.Cli` | Build-facing code generation for shapes, APIs, OpenAPI, GraphQL, and TypeScript artifacts. |
 | `Cohesive.Analyzers` | Roslyn analyzers and source generators for Cohesive authoring patterns. |
@@ -73,6 +78,7 @@ The [Execution Kernel adoption and migration guide](docs/EXECUTION_KERNEL_GUIDE.
 | [`Cohesive.Adapters.Postgres.Services`](src/adapters/Cohesive.Adapters.Postgres.Services/README.md) | Shared service query selections for native readers and infrastructure evidence. |
 | [`Cohesive.Relations.Infra`](src/Cohesive.Relations.Infra/README.md) | Provider-neutral versioned query snapshot requirements. |
 | [`Cohesive.Adapters.Aspire.Postgres`](src/adapters/Cohesive.Adapters.Aspire.Postgres/README.md) | Native database affinity checks for prepared query evidence. |
+| [`Cohesive.Adapters.Aspire.Cosmos`](src/adapters/Cohesive.Adapters.Aspire.Cosmos/README.md) | Native container and partition affinity checks for prepared Cosmos source evidence. |
 | `Cohesive.Adapters.Postgres` | PostgreSQL relation/query and materialization integrations plus a durable Process distribution ledger. |
 | [`Cohesive.Adapters.SQLite`](src/adapters/Cohesive.Adapters.SQLite/README.md) | SQLite entity repositories with optimistic concurrency and atomic batches, exact scalar encodings, and module migrations. |
 | `Cohesive.Adapters.TypeScript` | TypeScript emitters for shapes, API clients, constants, and test mocks. |

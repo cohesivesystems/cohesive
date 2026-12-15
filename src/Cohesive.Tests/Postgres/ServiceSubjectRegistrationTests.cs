@@ -1,0 +1,466 @@
+using System.Net;
+using Cohesive.Adapters.Postgres;
+using Cohesive.Application;
+using Cohesive.Storage;
+using Cohesive.Api;
+using Cohesive.Model;
+using Cohesive.Adapters.AspNet;
+using Cohesive.Adapters.AspNet.Services;
+using Cohesive.Adapters.Postgres.Services;
+using Cohesive.Api.Execution.Services;
+using Cohesive.Api.Services;
+using Cohesive.Execution;
+using Cohesive.Identity;
+using Cohesive.Processes.Authoring;
+using Cohesive.Processes.IR;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authorization.Policy;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+
+namespace Cohesive.Tests.Postgres;
+
+public sealed class ServiceSubjectRegistrationTests
+{
+    static readonly InteractionAuthorityScope Scope = new("shop", "local");
+    static readonly IdentityServiceInvocationAuthorization Access = new("tenant", new("Tenant"));
+
+    static ServiceSubjectApi<Admission> Command(string name, ProcessModel<string, Admission> model, string grant) =>
+        Service.Define(new($"shop/{name}"), new("1"), model.Provenance)
+            .Operation(name).Require(new(grant)).RunEphemerally(model, TimeSpan.FromSeconds(5))
+            .PostSubject($"/orders/{{key}}/{name}", r => r.Accepted(Admission.Accepted)
+                .Conflict(Admission.Conflict).NotFound(Admission.Missing), subject: "key");
+
+    sealed class OrderApi : ApiBindingModel
+    {
+        public OrderApi(params ServiceSubjectApi<Admission>[] commands) =>
+            Bindings.BindAtomic(Scope, Access, commands);
+    }
+
+    static IdentityContext Identity(string grant)
+    {
+        var actor = new PrincipalRef("alice", PrincipalKind.User);
+        var tenant = new ScopeRef("local", "tenant", PartitionKey: "local");
+        return new(actor, EffectiveScope: new([tenant], ScopeSelectionMode.Single, ScopeSelectionSource.Ambient),
+            Grants: [new(actor, tenant, [grant], "tests")]);
+    }
+
+    static ServiceSubjectBuilder<Admission> Group() =>
+        Service.Define(new("shop/orders"), new("1"), AtomicOrder.Source)
+            .Subjects<Admission>(new("write"), TimeSpan.FromSeconds(5),
+                r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict))
+            .Post("confirm", "/orders/{id}/confirm", new AdmitOrder())
+            .Post("create", "/orders/{id}/create", new CreateOrder());
+
+    sealed class ShopApi : ApiBindingModel
+    {
+        public ShopApi(ServiceSubjectGroup<Admission> group, IServiceInvocationAuthorization? authorization = null) =>
+            Bindings.BindAtomic(Scope, authorization ?? Access, group);
+    }
+
+    sealed class ShopStorage : StorageModel
+    {
+        public ShopStorage(string orders) =>
+            Mappings = Storage.Postgres(new("shop"), b =>
+            {
+                b.Entity(AtomicOrder.Stocks, PostgresEntityRepositoryMapping.For(AtomicOrder.Stocks).Table("public", "stock")
+                    .Identity(s => s.Id, "id").Partition(s => s.Tenant, "tenant").Column(s => s.Units, "units").Build());
+                b.Entity(AtomicOrder.Orders, PostgresEntityRepositoryMapping.For(AtomicOrder.Orders).Table("public", orders)
+                    .Identity(o => o.Id, "id").Partition(o => o.Tenant, "tenant").Column(o => o.Reserved, "reserved").Build());
+            }, "shop");
+
+        public PostgresPersistenceBindings Mappings { get; }
+    }
+
+    sealed class ShopApplication : ApplicationModel
+    {
+        public required ShopApi Api { get; init; }
+        public required ShopStorage Storage { get; init; }
+    }
+
+    [Theory]
+    [InlineData("tenant")]
+    [InlineData("Missing")]
+    [InlineData("Reserved")]
+    public void AtomicBindingRequiresTheExactStringOwnerBeforeOpeningStorage(string field)
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var persistence = new ShopStorage("orders").Mappings.Bind(db, "shop").ForServices();
+        var command = Command("confirm", new AdmitOrder(), "write");
+        var error = Assert.Throws<ServiceBindingValidationException>(() =>
+            command.BindAtomic(persistence, Scope, new IdentityServiceInvocationAuthorization("tenant", new(field))));
+        var diagnostic = Assert.Single(error.Validation.Diagnostics);
+        Assert.Equal(ServiceBindingDiagnosticCodes.OwnershipFieldInvalid, diagnostic.Code);
+        Assert.Contains(field, diagnostic.Message);
+        Assert.Contains("confirm", diagnostic.Message);
+        Assert.Contains(AtomicOrder.Orders.Definition.Name.Value, diagnostic.Message);
+        command.BindAtomic(persistence, Scope, Access);
+    }
+
+    [Fact]
+    public void CreationOnlyOperationChecksOwnershipWithoutAnyPointRead()
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var storage = new ShopStorage("orders").Mappings.Bind(db, "shop");
+        var model = new OpenOrder();
+        var declaration = Service.Define(new("shop/open"), new("1"), model.Provenance)
+            .Operation("open").Run(model.Definition).ExecuteEphemerally(TimeSpan.FromSeconds(5)).Build();
+        var policy = new IdentityServiceInvocationAuthorization("tenant", new("tenant"));
+        var error = Assert.Throws<ServiceBindingValidationException>(() =>
+            storage.BindAtomicService(declaration, model.Definition, Scope, model.Dependencies, policy));
+        Assert.Equal(ServiceBindingDiagnosticCodes.OwnershipFieldInvalid, Assert.Single(error.Validation.Diagnostics).Code);
+        storage.BindAtomicService(declaration, model.Definition, Scope, model.Dependencies, Access);
+    }
+
+    sealed record Summary(string Id, string Owner);
+
+    [Fact]
+    public void ProtectedReadChecksItsOwnLogicalOwnerEvenWithMatchingPhysicalPartitionColumns()
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var summary = new Cohesive.Transitions.Authoring.DomainModelBuilder().Entity<Summary>("shop/summary");
+        var mappings = PostgresPersistenceBindings.Define(new("shop"), b =>
+        {
+            b.Entity(AtomicOrder.Orders, PostgresEntityRepositoryMapping.For(AtomicOrder.Orders).Table("public", "orders")
+                .Identity(o => o.Id, "id").Partition(o => o.Tenant, "tenant").Column(o => o.Reserved, "reserved").Build());
+            b.Entity(summary, PostgresEntityRepositoryMapping.For(summary).Table("public", "summaries")
+                .Identity(s => s.Id, "id").Partition(s => s.Owner, "tenant").Build());
+        });
+        var service = Service.Define(new("shop/summary-api"), new("1"), AtomicOrder.Source)
+            .Subjects<Admission>(new("write"), TimeSpan.FromSeconds(5),
+                r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict))
+            .Post("confirm", "/orders/{id}/confirm", new AdmitOrder())
+            .Get("summary", "/orders/{id}", summary, new("read"), s => s.Id).Build();
+        var persistence = mappings.Bind(db, "shop").ForServices();
+        var error = Assert.Throws<ServiceBindingValidationException>(() => service.BindAtomic(persistence, Scope, Access));
+        var diagnostic = Assert.Single(error.Validation.Diagnostics);
+        Assert.Equal(ServiceBindingDiagnosticCodes.OwnershipFieldInvalid, diagnostic.Code);
+        Assert.Contains("summary", diagnostic.Message);
+        Assert.Contains("Tenant", diagnostic.Message);
+        service.BindAtomic(persistence, Scope, new DenyRead("local", "local"));
+    }
+
+    [Fact]
+    public void SubjectGroupFreezesRoutesAndRejectsInvalidRoutesOrNonAtomicCommands()
+    {
+        var builder = Group();
+        var commands = builder.Build();
+        var all = builder.Get("status", "/orders/{id}", AtomicOrder.Orders, new("read"), o => o.Reserved).Build();
+        Assert.Empty(commands.Reads);
+        var api = new ShopApi(all);
+        Assert.Equal(3, api.Plan.Implementations.Length);
+        Assert.All(api.Plan.Implementations, item => Assert.Same(all.Declaration, item.Service!.Declaration));
+        Assert.Equal("read", Assert.Single(Assert.Single(all.Reads).Operation.AuthorizationRequirements).Id);
+        Assert.All(all.Commands, c => Assert.Equal("write", Assert.Single(c.Operation.AuthorizationRequirements).Id));
+        Assert.Throws<ArgumentException>(() => new ShopApi(Group().Get("status", "/orders/{wrong}",
+            AtomicOrder.Orders, new("read"), o => o.Reserved).Build()));
+        Assert.Throws<ServiceBindingValidationException>(() => new ShopApi(
+            Group().Post("inspect", "/orders/{id}/inspect", new InspectOrder()).Build()));
+    }
+
+    [Fact]
+    public void SharedPrefixKeepsCommandAndReadBranchesIndependent()
+    {
+        var prefix = Group();
+        var read = prefix.Get("status", "/orders/{id}", AtomicOrder.Orders, new("read"), o => o.Reserved);
+        var write = prefix.Post("retry", "/orders/{id}/retry", new AdmitOrder());
+        var withRead = read.Build();
+        Assert.Equal(2, withRead.Commands.Length);
+        Assert.Equal("status", Assert.Single(withRead.Reads).Operation.Id);
+        var withWrite = write.Build();
+        Assert.Equal(new[] { "confirm", "create", "retry" }, withWrite.Commands.Select(c => c.OperationId));
+        Assert.Empty(withWrite.Reads);
+        Assert.Equal(Group().Build().Declaration.Reference, prefix.Build().Declaration.Reference);
+    }
+
+    [Fact]
+    public void StandaloneReadRollsBackForeignContributionAndCanBeRegisteredFirst()
+    {
+        var group = Group().Get("status", "/orders/{id}", AtomicOrder.Orders, new("read"), o => o.Reserved).Build();
+        var read = Assert.Single(group.Reads);
+        var plan = new ServiceImplementationPlan();
+        var foreign = new ApiDefinition(new[] { group.Commands[0].Responses.Endpoint });
+        Assert.Throws<ServiceBindingValidationException>(() => plan.ImplementRead(foreign, read));
+        plan.ImplementRead(new ApiDefinition(new[] { read.Endpoint }), read);
+        Assert.Same(read.Endpoint.Operation, Assert.Single(plan.Definition.Endpoints).Operation);
+        Assert.Equal(read.Observation, Assert.Single(plan.RepositoryRequirements));
+    }
+
+    sealed class NoStore : ProcessModel<string, Admission>
+    {
+        protected override ProcessAuthoringMetadata Metadata =>
+            new ProcessAuthoringMetadata(new("shop/no-store"), new("1"), new("return"),
+                ProcessRecoveryPolicy.ContinueAttempt, AtomicOrder.Source).RequireAtomicity();
+        protected override Process<string, Admission> CreateDefinition() =>
+            ProcessAuthoring.Create<string, Admission>(Metadata, p => p.Return(new("return"), p.Constant(Admission.Accepted)));
+        protected override ProcessTask<Admission> Execute(ProcessContext process, string input) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task RepositoryFreeCommandHasTheSamePlacementDiagnosticAtAdmissionAndBinding()
+    {
+        var command = Command("empty", new NoStore(), "write");
+        var storage = new ServiceStorageComposition(Array.Empty<IServiceStorageComposition>());
+        var api = new OrderApi(command);
+        var offline = Assert.Throws<ServiceBindingValidationException>(() => storage.Validate([api.Plan]));
+        Assert.Equal("services.storage.atomicPlacement", Assert.Single(offline.Validation.Diagnostics).Code);
+
+        // Direct binding can introduce a command that was absent from the validated plans.
+        storage.Validate([]);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var persistence = await storage.BindAsync(services);
+        var runtime = Assert.Throws<ServiceBindingValidationException>(() => command.BindAtomic(persistence, Scope, Access));
+        Assert.Equal(Assert.Single(offline.Validation.Diagnostics), Assert.Single(runtime.Validation.Diagnostics));
+    }
+
+    [Fact]
+    public void AtomicDependenciesCannotSpanStoresEvenWhenBothRepositoriesExist()
+    {
+        var orders = PostgresPersistenceBindings.Define(new("shop"), b => b.Entity(AtomicOrder.Orders,
+            PostgresEntityRepositoryMapping.For(AtomicOrder.Orders).Table("public", "orders")
+                .Identity(o => o.Id, "id").Partition(o => o.Tenant, "tenant").Column(o => o.Reserved, "reserved").Build()));
+        var stock = PostgresPersistenceBindings.Define(new("warehouse"), b => b.Entity(AtomicOrder.Stocks,
+            PostgresEntityRepositoryMapping.For(AtomicOrder.Stocks).Table("public", "stock")
+                .Identity(o => o.Id, "id").Partition(o => o.Tenant, "tenant").Column(o => o.Units, "units").Build()));
+        var storage = new ServiceStorageComposition([new PostgresStorageComposition(orders), new PostgresStorageComposition(stock)]);
+        var api = new ShopApi(Group().Build());
+        var error = Assert.Throws<ServiceBindingValidationException>(() => storage.Validate([api.Plan]));
+        Assert.Equal("services.storage.atomicPlacement", Assert.Single(error.Validation.Diagnostics).Code);
+    }
+
+    sealed class DenyRead(string logical, string partition) : IServiceInvocationAuthorization
+    {
+        public int ResourceChecks { get; private set; }
+
+        public ValueTask<ScopeRef?> AdmitAsync(OperationContext context, ServiceOperation operation) =>
+            ValueTask.FromResult<ScopeRef?>(new(logical, "tenant", PartitionKey: partition));
+
+        public ValueTask<bool> AuthorizeResourceAsync(OperationContext context, ServiceOperation operation, EntitySnapshot snapshot)
+        {
+            ResourceChecks++;
+            return ValueTask.FromResult(false);
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ApplicationCompositionSharesTheStoreAndProtectsStatusIndependently()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var orders = "subject_orders_" + Guid.NewGuid().ToString("N");
+        var storage = new ShopStorage(orders);
+        Assert.Same(storage.Mappings, Assert.Single(storage.Definition));
+        var projections = 0;
+        var group = Group().Get("status", "/orders/{id}", AtomicOrder.Orders, new("read"),
+            order => { projections++; return order.Reserved; }).Build();
+        try
+        {
+            await using var setup = db.CreateCommand($"""
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {orders} VALUES ('ready','local',false,0),('other','elsewhere',false,0);
+                """);
+            await setup.ExecuteNonQueryAsync();
+            foreach (var (logical, physical, checks) in new[] { ("local", "local", 1), ("other", "local", 0), ("local", "other", 0) })
+            {
+                var deny = new DenyRead(logical, physical);
+                var runtime = group.BindAtomic(storage.Mappings.Bind(db, "shop").ForServices(), Scope, deny);
+                var result = await runtime.ReadSubjectAsync(OperationContext.Create(), "status", "ready");
+                Assert.Equal(checks == 1 ? ApiResultKind.NotFound : ApiResultKind.Forbidden, result.Kind);
+                Assert.Null(result.Value);
+                Assert.Equal(checks, deny.ResourceChecks);
+                Assert.Equal(0, projections);
+            }
+            var denied = new DenyRead("local", "local");
+            foreach (var (grant, access) in new (string Grant, IServiceInvocationAuthorization Access)[]
+                     { ("write", Access), ("read", denied), ("read", Access) })
+            {
+                var builder = WebApplication.CreateSlimBuilder();
+                builder.Services.AddRequestOperationContext();
+                builder.Services.AddFixedRequestIdentity(Identity(grant));
+                builder.Services.AddKeyedSingleton("shop", db);
+                builder.Services.AddCohesiveServices(ModelActivator.Create<ShopApplication>(services => services
+                    .AddSingleton(new ShopApi(group, access)).AddSingleton(storage)));
+                await using var app = builder.Build();
+                app.UseRequestOperationContext();
+                app.UseAuthorization();
+                await app.MapServicesAsync();
+                app.Urls.Add("http://127.0.0.1:0");
+                await app.StartAsync();
+                using var http = new HttpClient { BaseAddress = new(app.Urls.Single()) };
+                if (access == denied)
+                {
+                    foreach (var subject in new[] { "ready", "missing" })
+                    {
+                        using var hidden = await http.GetAsync("/orders/" + subject);
+                        Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+                        Assert.Empty(await hidden.Content.ReadAsByteArrayAsync());
+                    }
+                    Assert.Equal(1, denied.ResourceChecks);
+                    Assert.Equal(0, projections);
+                    continue;
+                }
+                using var command = await http.PostAsync("/orders/ready/confirm", null);
+                Assert.Equal(grant == "write" ? HttpStatusCode.Accepted : HttpStatusCode.Forbidden, command.StatusCode);
+                using var status = await http.GetAsync("/orders/ready");
+                Assert.Equal(grant == "read" ? HttpStatusCode.OK : HttpStatusCode.Forbidden, status.StatusCode);
+                if (grant == "read")
+                {
+                    Assert.Equal("true", await status.Content.ReadAsStringAsync());
+                    using var other = await http.GetAsync("/orders/other");
+                    Assert.Equal(HttpStatusCode.NotFound, other.StatusCode);
+                }
+                Assert.Equal(grant == "read" ? 1 : 0, projections);
+            }
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {orders}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [Fact]
+    public void BatchIsFrozenAndIncludesTheGeneratedStorageRequirements()
+    {
+        var admit = Command("confirm", new AdmitOrder(), "write");
+        var create = Command("create", new CreateOrder(), "write");
+        var commands = new[] { admit, create };
+        var api = new OrderApi(commands);
+        commands[1] = admit;
+        Assert.Equal(2, api.Plan.Definition.Endpoints.Count);
+        Assert.Equal(2, api.Plan.RepositoryRequirements.Count);
+        Assert.Contains(api.Plan.Implementations, item => item.Execution == create.Operation.Process);
+        Assert.Contains(api.Plan.Implementations, item => item.Execution == admit.Operation.Process);
+    }
+
+    [Fact]
+    public void InvalidCommandDoesNotPartiallyRegisterItsSiblings()
+    {
+        var builder = new ServiceApiBindingsBuilder();
+        var valid = Command("confirm", new AdmitOrder(), "write");
+        var invalid = Command("inspect", new InspectOrder(), "read");
+        Assert.Throws<ArgumentException>(() => builder.BindAtomic<Admission>(Scope, Access));
+        Assert.Throws<ServiceBindingValidationException>(() => builder.BindAtomic(Scope, Access, valid, invalid));
+        builder.BindAtomic(Scope, Access, valid);
+        Assert.Throws<ServiceBindingValidationException>(() => builder.BindAtomic(Scope, Access, valid));
+        Assert.Single(builder.Plan.Definition.Endpoints);
+    }
+
+    [Fact]
+    public async Task NonTransactionalStorageIsRejectedBeforePublishingRoutes()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        var api = new OrderApi(Command("confirm", new AdmitOrder(), "write"));
+        builder.Services.AddCohesiveServices(api, (_, _) => new(new ServicePersistenceBuilder().Build()));
+        await using var app = builder.Build();
+        var error = await Assert.ThrowsAsync<ServiceBindingValidationException>(() => app.MapServicesAsync<OrderApi>());
+        Assert.Equal("services.binding.atomicityUnsupported", Assert.Single(error.Validation.Diagnostics).Code);
+        Assert.Empty(((IEndpointRouteBuilder)app).DataSources);
+    }
+
+    [Theory]
+    [InlineData(true, false, HttpStatusCode.Forbidden)]
+    [InlineData(false, false, HttpStatusCode.Forbidden)]
+    [InlineData(true, true, HttpStatusCode.Unauthorized)]
+    public async Task DenialPrecedesDatabaseAccessAndPreservesHostChallenges(
+        bool identityFirst, bool challenge, HttpStatusCode expected)
+    {
+        using var db = NpgsqlDataSource.Create("Host=127.0.0.1;Port=1;Database=unreachable;Timeout=1");
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddRequestOperationContext();
+        if (challenge)
+            builder.Services.AddAuthentication("host").AddCookie("host", options =>
+                options.Events.OnRedirectToLogin = context =>
+                {
+                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    return Task.CompletedTask;
+                });
+        if (identityFirst)
+            builder.Services.AddFixedRequestIdentity(Identity("read"));
+        var api = new OrderApi(Command("confirm", new AdmitOrder(), "write"), Command("create", new CreateOrder(), "write"));
+        builder.Services.AddCohesiveServices(api, (_, _) => new(PostgresAtomicProcessTests.Storage(db, "stock", "orders").ForServices()));
+        if (!identityFirst)
+            builder.Services.AddFixedRequestIdentity(Identity("read"));
+        await using var app = builder.Build();
+        app.UseRequestOperationContext();
+        app.UseAuthorization();
+        await app.MapServicesAsync<OrderApi>();
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        using var http = new HttpClient { BaseAddress = new(app.Urls.Single()) };
+        foreach (var name in new[] { "confirm", "create" })
+        {
+            using var denied = await http.PostAsync($"/orders/any/{name}", null);
+            Assert.Equal(expected, denied.StatusCode);
+            Assert.Empty(await denied.Content.ReadAsByteArrayAsync());
+        }
+    }
+
+    [Fact]
+    public void FixedIdentityKeepsAnExplicitHostResultHandler()
+    {
+        var services = new ServiceCollection();
+        var handler = new AuthorizationMiddlewareResultHandler();
+        services.AddSingleton<IAuthorizationMiddlewareResultHandler>(handler);
+        services.AddFixedRequestIdentity(Identity("read"));
+        services.AddCohesiveServices(new OrderApi(Command("confirm", new AdmitOrder(), "write")),
+            (_, _) => throw new InvalidOperationException("Registration must not prepare storage."));
+        using var provider = services.BuildServiceProvider();
+        Assert.Same(handler, provider.GetRequiredService<IAuthorizationMiddlewareResultHandler>());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task CommandsSelectTheirOwnGrantsAndBindStorageOnce()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var orders = "orders_" + Guid.NewGuid().ToString("N");
+        var storage = PostgresAtomicProcessTests.Storage(db, "unused_stock", orders);
+        var confirm = Command("confirm", new AdmitOrder(), "confirm");
+        var create = Command("create", new CreateOrder(), "create");
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddRequestOperationContext();
+        builder.Services.AddFixedRequestIdentity(Identity("confirm"));
+        var preparations = 0;
+        builder.Services.AddCohesiveServices(new OrderApi(confirm, create), (_, _) =>
+        {
+            preparations++;
+            return new(storage.ForServices());
+        });
+        Assert.Equal(0, preparations);
+        await using var app = builder.Build();
+        app.UseRequestOperationContext();
+        app.UseAuthorization();
+        await app.MapServicesAsync<OrderApi>();
+        var routes = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints).ToArray();
+        Assert.Equal(2, routes.Length);
+        Assert.Contains(routes, route => ReferenceEquals(route.Metadata.GetMetadata<ServiceOperation>(), confirm.Operation));
+        Assert.Contains(routes, route => ReferenceEquals(route.Metadata.GetMetadata<ServiceOperation>(), create.Operation));
+        try
+        {
+            await using var setup = db.CreateCommand($"""
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {orders} VALUES ('ready','local',false,0);
+                """);
+            await setup.ExecuteNonQueryAsync();
+            app.Urls.Add("http://127.0.0.1:0");
+            await app.StartAsync();
+            using var http = new HttpClient { BaseAddress = new(app.Urls.Single()) };
+            foreach (var (route, status) in new[] { ("ready/create", HttpStatusCode.Forbidden),
+                ("missing/confirm", HttpStatusCode.NotFound), ("ready/confirm", HttpStatusCode.Accepted),
+                ("ready/confirm", HttpStatusCode.Conflict) })
+            {
+                using var response = await http.PostAsync("/orders/" + route, null);
+                Assert.Equal(status, response.StatusCode);
+                Assert.Empty(await response.Content.ReadAsByteArrayAsync());
+            }
+            Assert.Equal(1, preparations);
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {orders}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+}

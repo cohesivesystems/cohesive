@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Immutable;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Serialization;
@@ -151,6 +152,60 @@ public sealed class Observation : IEquatable<Observation>, IObservationFieldRead
     /// <exception cref="ArgumentException">Lengths or shape identities differ, or fields violate the shape.</exception>
     public static Observation Create(GraphShapeId shape, ObservationLayout layout, ReadOnlySpan<ObservationValue> valuesByOrdinal) =>
         Create(shape, layout, ImmutableArray.Create(valuesByOrdinal));
+
+    // Compiled property projections supply a concrete value (possibly Null) for every slot.
+    // Bind the complete root layout once and retain the exact graph snapshot for diagnostics.
+    internal sealed class CompleteProjectionAdmission
+    {
+        readonly Func<ObservationValue[], int, bool>? scalarGuard;
+
+        internal CompleteProjectionAdmission(ObservationLayout layout)
+        {
+            var fields = layout.Graph.GetShape(layout.ShapeId).Fields;
+            var ordinals = layout.OrdinalsByShapeFieldIndex;
+            if (layout.Count != fields.Length || ordinals.Length != fields.Length)
+                throw new ArgumentException("A complete projection requires the exact root field layout.", nameof(layout));
+
+            for (var index = 0; index < fields.Length; index++)
+            {
+                var ordinal = ordinals[index];
+                if (ordinal < 0 || !ReferenceEquals(layout.GetFieldDefinition(ordinal), fields[index]))
+                    throw new ArgumentException("A complete projection requires the exact root field layout.", nameof(layout));
+            }
+
+            Layout = layout;
+            scalarGuard = ObservationValidator.CompileCompleteProjectionGuard(layout);
+        }
+
+        internal ObservationLayout Layout { get; }
+
+        internal Observation Admit(ImmutableArray<ObservationValue> values) =>
+            new(Layout.ShapeId, AdmitValue(values));
+
+        internal ObservationValue AdmitValue(ImmutableArray<ObservationValue> values)
+        {
+            if (scalarGuard is null || ImmutableCollectionsMarshal.AsArray(values) is not { } slots || slots.Length != Layout.Count || !scalarGuard(slots, 0))
+                Validate(values.AsSpan());
+            return ObservationValue.FromOrdinalFields(new(Layout, values, values.Length));
+        }
+
+        // Only this complete row is initialized. Neighboring ranges belong to other rows.
+        internal void ValidateRow(ObservationValue[] slots, int offset)
+        {
+            if (scalarGuard is null || !scalarGuard(slots, offset))
+                Validate(slots.AsSpan(offset, Layout.Count));
+        }
+
+        internal void Validate(ReadOnlySpan<ObservationValue> values)
+        {
+            if (ObservationValidator.TryValidateCompleteProjection(this, values))
+                return;
+
+            // The detailed validator owns diagnostic text and precedence.
+            _ = Create(Layout.Graph, Layout.ShapeId,
+                ObservationValue.FromOrdinalFields(new(Layout, ImmutableArray.Create(values), values.Length)));
+        }
+    }
 
     /// <summary>Creates and validates an observation from canonical field values.</summary>
     /// <param name="shape">Exact graph and shape that govern the fields.</param>

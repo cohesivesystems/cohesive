@@ -5,10 +5,16 @@ namespace Cohesive.Model;
 
 // One owned value vector; names and ordinals are shared by all observations with this layout.
 // The dictionary interface is a view, not another field-value store.
-internal sealed class OrdinalObservationFields(ObservationLayout layout, ImmutableArray<ObservationValue> values, int count)
-    : IReadOnlyDictionary<string, ObservationValue>, IOrdinalObservationFieldReader
+internal sealed class OrdinalObservationFields(ObservationLayout layout, ImmutableArray<ObservationValue> values, int count, int offset = 0)
+    : IOrdinalObservationStorage
 {
     public ObservationLayout Layout => layout;
+    public int NextPresentOrdinal(int after)
+    {
+        for (var ordinal = after + 1; ordinal < layout.Count; ordinal++)
+            if (values[offset + ordinal].Kind != ObservationValueKind.Undefined) return ordinal;
+        return -1;
+    }
     public QualifiedShapeId ShapeId => layout.ShapeId;
     public int Count => count;
     public ObservationValue this[string key] => TryGetValue(key, out var value) ? value : throw new KeyNotFoundException(key);
@@ -24,7 +30,7 @@ internal sealed class OrdinalObservationFields(ObservationLayout layout, Immutab
     }
     public bool TryGetField(int ordinal, out ObservationValue field)
     {
-        field = (uint)ordinal < (uint)values.Length ? values[ordinal] : default;
+        field = (uint)ordinal < (uint)layout.Count ? values[offset + ordinal] : default;
         return field.Kind != ObservationValueKind.Undefined;
     }
     public Enumerator GetEnumerator() => new(this);

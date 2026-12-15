@@ -171,7 +171,7 @@ public sealed partial class OrderStorageIntegrationTests
             .Entity(Model.Domain.Reservations, Relocate(Model.Domain.Reservations))
             .Schema(initialization)
             .SchemaPreparation((_, _) => { callbacks++; return Task.CompletedTask; })
-            .History(new MartenEntityHistoryConfiguration(initialization: PostgresSchemaInitialization.CreateIfMissing)));
+            .History(new MartenEntityHistoryConfiguration(initialization: PostgresSchemaInitialization.CreateIfMissing, schemaName: historySchema)));
         using var store = DocumentStore.For(options =>
         {
             options.AutoCreateSchemaObjects = JasperFx.AutoCreate.None;
@@ -195,7 +195,7 @@ public sealed partial class OrderStorageIntegrationTests
                 await using var remove = database.CreateCommand($"DROP TABLE {productSchema}.cohesive_orders");
                 await remove.ExecuteNonQueryAsync();
             }
-            var composition = new Cohesive.Adapters.Postgres.Services.PostgresStorageComposition(bindings, Model.Endpoints.Plan);
+            var composition = new Cohesive.Adapters.Postgres.Services.PostgresStorageComposition(bindings);
             var failure = await Assert.ThrowsAsync<PostgresSchemaValidationException>(async () =>
             {
                 if (direct) await bindings.PrepareAsync(provider, database, "test");
@@ -275,7 +275,12 @@ public sealed partial class OrderStorageIntegrationTests
             using var resource = new StreamReader(typeof(OrderStorageIntegrationTests).Assembly.GetManifestResourceStream("Migration001.sql")!);
             await using (var migrate = database.CreateCommand((await resource.ReadToEndAsync()).Replace("public.", schema + ".", StringComparison.Ordinal)))
                 await migrate.ExecuteNonQueryAsync();
+            using var cancellationMigration = new StreamReader(typeof(OrderStorageIntegrationTests).Assembly.GetManifestResourceStream("Migration002.sql")!);
+            await using (var migrate = database.CreateCommand((await cancellationMigration.ReadToEndAsync()).Replace("public.", schema + ".", StringComparison.Ordinal)))
+                await migrate.ExecuteNonQueryAsync();
             await desired.PrepareSchemaAsync(database);
+            await using var released = database.CreateCommand($"SELECT released FROM {schema}.cohesive_reservations WHERE reservation_id='reservation'");
+            Assert.Equal(false, await released.ExecuteScalarAsync());
             await using var row = database.CreateCommand($"SELECT quantity FROM {schema}.cohesive_reservations WHERE reservation_id='reservation'");
             Assert.Equal(2, await row.ExecuteScalarAsync());
         }
@@ -338,6 +343,41 @@ public sealed partial class OrderStorageIntegrationTests
             var drift = await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => bindings.ProductSchema!.ValidateAsync(database));
             Assert.Equal(Cohesive.Adapters.Postgres.PostgresSchemaDiagnosticCodes.CheckMismatch, drift.Code);
             Assert.Equal("available", drift.Column);
+        }
+        finally { await using var drop = database.CreateCommand($"DROP TABLE IF EXISTS public.{table}"); await drop.ExecuteNonQueryAsync(); }
+    }
+
+    [PostgresTheory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(int.MinValue)]
+    [InlineData(int.MaxValue)]
+    public async Task Declared_integer_default_is_used_on_insert_and_drift_is_never_repaired(int value)
+    {
+        await using var database = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable(ConnectionVariable)!);
+        var table = "defaults_" + Guid.NewGuid().ToString("N");
+        var entity = Model.Domain.Inventory;
+        var source = Model.Storage.Bindings.Mapping(entity);
+        var mapping = new PostgresEntityRepositoryMapping(new Cohesive.Adapters.Sql.SqlQualifiedTable("public", table),
+            source.Fields, source.IdentityField, source.PartitionField, source.VersionColumn.Value);
+        var bindings = PostgresPersistenceBindings.Define(new("isolated"), b => b.Entity(entity, mapping)
+            .Schema(PostgresSchemaInitialization.CreateIfMissing, s => s.Default(entity, x => x.Available, value)));
+        try
+        {
+            await bindings.PrepareSchemaAsync(database);
+            await using var insert = database.CreateCommand($"INSERT INTO public.{table} (sku, partition_key, observation_version) VALUES ('item','local',7) RETURNING available");
+            Assert.Equal(value, await insert.ExecuteScalarAsync());
+            foreach (var change in new[] { "DROP DEFAULT", "SET DEFAULT 42", "SET DEFAULT (1 - 1)" })
+            {
+                await using var alter = database.CreateCommand($"ALTER TABLE public.{table} ALTER COLUMN available {change}");
+                await alter.ExecuteNonQueryAsync();
+                foreach (var validate in new Func<Task>[] { () => bindings.ProductSchema!.ValidateAsync(database), () => bindings.PrepareSchemaAsync(database) })
+                {
+                    var drift = await Assert.ThrowsAsync<PostgresSchemaValidationException>(validate);
+                    Assert.Equal(PostgresSchemaDiagnosticCodes.DefaultMismatch, drift.Code);
+                    Assert.Equal("available", drift.Column);
+                }
+            }
         }
         finally { await using var drop = database.CreateCommand($"DROP TABLE IF EXISTS public.{table}"); await drop.ExecuteNonQueryAsync(); }
     }
@@ -470,7 +510,7 @@ public sealed partial class OrderStorageIntegrationTests
             recording = false;
             Assert.Equal(1, batches);
             Assert.Equal(0, commands);
-            var composition = new Cohesive.Adapters.Postgres.Services.PostgresStorageComposition(validate, Model.Endpoints.Plan);
+            var composition = new Cohesive.Adapters.Postgres.Services.PostgresStorageComposition(validate);
             batches = commands = 0;
             recording = true;
             await composition.BindAsync(provider);
@@ -557,8 +597,8 @@ public sealed partial class OrderStorageIntegrationTests
         });
         var services = new ServiceCollection().AddKeyedSingleton<IDocumentStore>("orders", store);
         await using var provider = services.BuildServiceProvider();
-        var validate = new MartenEntityHistoryConfiguration();
-        var create = new MartenEntityHistoryConfiguration(initialization: PostgresSchemaInitialization.CreateIfMissing);
+        var validate = new MartenEntityHistoryConfiguration(schemaName: schema);
+        var create = new MartenEntityHistoryConfiguration(initialization: PostgresSchemaInitialization.CreateIfMissing, schemaName: schema);
         await Assert.ThrowsAsync<Weasel.Core.Migrations.DatabaseValidationException>(() => validate.PrepareAsync(provider, "orders", database).AsTask());
         await Assert.ThrowsAsync<ArgumentException>(() => create.PrepareAsync(provider, "orders", other).AsTask());
         using var canceled = new CancellationTokenSource();

@@ -17,12 +17,14 @@
     <Using Include="Xunit" />
     <EmbeddedResource Include="Fixtures/ConcurrentSchema.sql" LogicalName="ConcurrentSchema.sql" />
     <EmbeddedResource Include="Fixtures/FailingSchema.sql" LogicalName="FailingSchema.sql" />
+    <EmbeddedResource Include="../../eng/examples/aspire-first/migrations/002-reservation-cancellation.sql" LogicalName="Migration002.sql" />
     <EmbeddedResource Include="../../eng/examples/aspire-first/migrations/001-explicit-collations.sql" LogicalName="Migration001.sql" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../eng/examples/aspire-first/AppHost/AppHost.csproj" />
     <ProjectReference Include="../../eng/examples/aspire-first/PostgresCosmosAppHost/PostgresCosmosAppHost.csproj" />
     <ProjectReference Include="../../eng/examples/aspire-first/PostgresCosmosWorker/PostgresCosmosWorker.csproj" />
+    <ProjectReference Include="../../eng/examples/aspire-first/OrderMaterialization/OrderMaterialization.csproj" />
     <ProjectReference Include="../../eng/examples/aspire-first/OrderWorker/OrderWorker.csproj" />
     <ProjectReference Include="../adapters/Cohesive.Adapters.Aspire/Cohesive.Adapters.Aspire.csproj" />
     <ProjectReference Include="../adapters/Cohesive.Adapters.DockerCompose/Cohesive.Adapters.DockerCompose.csproj" />
@@ -30,5 +32,8 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../adapters/Cohesive.Adapters.Marten/Cohesive.Adapters.Marten.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Cohesive.Application/Cohesive.Application.csproj" />
   </ItemGroup>
 </Project>

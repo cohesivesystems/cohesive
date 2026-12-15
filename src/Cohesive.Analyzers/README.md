@@ -50,3 +50,5 @@ authority and the IR is derived from it, so other code obtains these types from 
 Lowering pipelines, serializers, and test, fixture, or benchmark assemblies declare `[assembly: IrProducer(reason)]`;
 in this repository each such project sets `<CohesiveIrProducer>reason</CohesiveIrProducer>` explicitly. The rule
 covers `new` and `with`, not reflection or generic `new T()`. See [COHIR001](docs/COHIR001.md).
+
+[COHINT001](docs/COHINT001.md) warns when a call to `RequestEffect` discards its return value.

@@ -25,6 +25,8 @@ public sealed class ServiceApiBindingsBuilder
 {
     /// <summary>Portable admission and query evidence; can be inspected without persistence.</summary>
     public ServiceImplementationPlan Plan { get; } = new();
+    internal bool RequiresDurableProvider { get; private set; }
+    internal void RequireDurableProvider() => RequiresDurableProvider = true;
     readonly object buildGate = new();
     ServiceApiBindings? built;
     IServiceCollection? builtServices;
@@ -72,9 +74,106 @@ public sealed class ServiceApiBindingsBuilder
         {
             var count = contributions.Count;
             var registrationCount = registrations.Count;
+            var previousDurableRequirement = RequiresDurableProvider;
             try { Plan.Contribute(definition, () => configure(new(this, api, definition))); }
-            catch { contributions.RemoveRange(count, contributions.Count - count); registrations.RemoveRange(registrationCount, registrations.Count - registrationCount); throw; }
+            catch { RequiresDurableProvider = previousDurableRequirement; contributions.RemoveRange(count, contributions.Count - count); registrations.RemoveRange(registrationCount, registrations.Count - registrationCount); throw; }
             return this;
+        });
+    }
+
+    /// <summary>Registers subject commands sharing a transaction authority and an admission policy.</summary>
+    /// <typeparam name="T">Terminal outcomes declared by the commands.</typeparam>
+    /// <param name="scope">Trusted authority and partition for each independent transaction.</param>
+    /// <param name="authorization">Checks the selected operation and each accessed resource.</param>
+    /// <param name="commands">One or more PostSubject declarations. The batch is admitted as a unit.</param>
+    /// <returns>This builder for subsequent contributions.</returns>
+    public ServiceApiBindingsBuilder BindAtomic<T>(InteractionAuthorityScope scope,
+        IServiceInvocationAuthorization authorization, params ServiceSubjectApi<T>[] commands) where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(authorization);
+        ArgumentNullException.ThrowIfNull(commands);
+        if (commands.Length == 0 || Array.Exists(commands, command => command is null))
+            throw new ArgumentException("Provide at least one command and no null entries.", nameof(commands));
+
+        var definition = new ApiDefinition(commands.Select(command => command.Responses.Endpoint).ToArray());
+        return Implement(commands, definition, _ =>
+        {
+            foreach (var command in commands)
+            {
+                Plan.ImplementProcess(definition, command);
+                var endpoint = command.Responses.Endpoint;
+                AspNetAuthorizationPolicyResolver? policies = null;
+                ConfigureServices(services => policies = ServiceProcessHttpAuthorization.Register(
+                    services, endpoint, command.Operation, authorization));
+                Add(storage =>
+                {
+                    var runtime = command.BindAtomic(storage, scope, authorization);
+                    return new([endpoint], routes => routes.MapServiceSubjectProcess(command, runtime, policies)
+                        .WithMetadata(command.Operation), []);
+                });
+            }
+        });
+    }
+
+    /// <summary>Register one service with independent atomic commands and authorized point reads.</summary>
+    public ServiceApiBindingsBuilder BindAtomic<T>(InteractionAuthorityScope scope,
+        IServiceInvocationAuthorization authorization, ServiceSubjectGroup<T> group) where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(authorization);
+        ArgumentNullException.ThrowIfNull(group);
+        var endpoints = group.Commands.Select(command => command.Responses.Endpoint)
+            .Concat(group.Reads.Select(read => read.Endpoint)).ToArray();
+        var definition = new ApiDefinition(endpoints);
+        return Implement(group, definition, _ =>
+        {
+            var policies = new Dictionary<ApiEndpoint, AspNetAuthorizationPolicyResolver>();
+            void Register(ApiEndpoint endpoint, ServiceOperation operation)
+            {
+                var http = endpoint.Operation.Http!;
+                ServiceEndpointRouteBuilderExtensions.ValidateSubjectRoute(http.Route, http.Parameters.Single().Name);
+                ConfigureServices(services => policies.Add(endpoint, ServiceProcessHttpAuthorization.Register(
+                    services, endpoint, operation, authorization)));
+            }
+
+            foreach (var command in group.Commands)
+            {
+                Plan.ImplementProcess(definition, command);
+                Register(command.Responses.Endpoint, command.Operation);
+            }
+            foreach (var read in group.Reads)
+            {
+                Plan.ImplementRead(definition, read);
+                Register(read.Endpoint, read.Operation);
+            }
+            Add(storage =>
+            {
+                var runtime = group.BindAtomic(storage, scope, authorization);
+                return new(endpoints, routes =>
+                {
+                    foreach (var command in group.Commands)
+                        routes.MapServiceSubjectProcess(command, runtime, policies[command.Responses.Endpoint])
+                            .WithMetadata(command.Operation);
+                    foreach (var read in group.Reads)
+                    {
+                        var parameter = read.Endpoint.Operation.Http!.Parameters.Single().Name;
+                        routes.MapApiEndpoint(read.Endpoint, async (OperationContext context, HttpContext http) =>
+                        {
+                            var subject = http.Request.RouteValues[parameter]?.ToString();
+                            if (string.IsNullOrWhiteSpace(subject)) return Results.NotFound();
+                            var result = await runtime.ReadSubjectAsync(context, read.Operation.Id, subject).ConfigureAwait(false);
+                            return result.Kind switch
+                            {
+                                ApiResultKind.Success => Results.Ok(result.Value),
+                                ApiResultKind.NotFound => Results.NotFound(),
+                                ApiResultKind.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                                _ => throw new InvalidOperationException("Unexpected service read outcome.")
+                            };
+                        }, authorizationPolicyResolver: policies[read.Endpoint]).WithMetadata(group.Declaration, read.Operation);
+                    }
+                }, []);
+            });
         });
     }
 
@@ -92,13 +191,16 @@ public sealed class ServiceApiBindingsBuilder
     /// <summary>Freezes all contributions, resolves storage once and checks complete, unique implementation coverage.</summary>
     /// <param name="services">Host services owning optional logging subscriptions.</param>
     /// <param name="persistence">Native storage resolution; resources remain caller-owned.</param>
+    /// <param name="durableProvider">Optional native durable provider for explicit preparation before host construction.</param>
     /// <returns>A prepared HTTP model. Mapping performs no storage resolution.</returns>
     /// <exception cref="ServiceBindingValidationException">Contract coverage or implementation ownership is invalid.</exception>
-    public ServiceApiBindings Build(IServiceCollection services, IServicePersistence persistence)
+    public ServiceApiBindings Build(IServiceCollection services, IServicePersistence persistence, IDurableServiceProcessProvider? durableProvider = null)
     {
         ArgumentNullException.ThrowIfNull(services);
+        if (RequiresDurableProvider && durableProvider is null)
+            throw ServiceImplementationPlan.Error("services.binding.durableProviderMissing", "Supply a durable process provider before preparing this API.");
         Register(services);
-        return Build(new ServiceCollectionProcessLifetime(services), persistence);
+        return Build(new ServiceCollectionProcessLifetime(services, durableProvider), persistence);
     }
 
     internal ServiceApiBindings Build(IServiceProcessLifetime lifetime, IServicePersistence persistence)
@@ -157,8 +259,8 @@ public sealed class ServiceApiImplementation<TApi>
     {
         ArgumentNullException.ThrowIfNull(configure);
         var endpoint = Select(select);
-        model.Plan.Query(query, revision, maximumRows, maximumBytes, consistency);
-        model.Plan.Implement(definition, endpoint);
+        var reference = model.Plan.Query(query, revision, maximumRows, maximumBytes, consistency);
+        model.Plan.Implement(definition, endpoint, reference);
         model.Add(persistence =>
         {
             var reader = ServiceQueryConsistencyValidation.Require(persistence.Query(query, maximumRows, maximumBytes, consistency), consistency);
@@ -178,7 +280,9 @@ public sealed class ServiceApiImplementation<TApi>
         ArgumentNullException.ThrowIfNull(entity); ArgumentNullException.ThrowIfNull(configure);
         var binding = new TypedEntityApiBindings<TEntity>(entity.Definition, partition);
         configure(api, binding);
-        foreach (var endpoint in binding.BoundEndpoints) model.Plan.Implement(definition, endpoint);
+        var observation = ValueContract.FromShape(entity.Definition.Shape);
+        model.Plan.RequireRepositories([observation]);
+        foreach (var endpoint in binding.BoundEndpoints) model.Plan.Implement(definition, endpoint, repository: observation);
         model.Add(persistence =>
         {
             binding.Attach(persistence.Repository(ValueContract.FromShape(entity.Definition.Shape)));
@@ -194,7 +298,8 @@ public sealed class ServiceApiImplementation<TApi>
     /// <param name="bind">Pure input and retry-identity projection.</param><param name="project">Pure authorized terminal projection.</param>
     /// <returns>This contribution.</returns>
     /// <exception cref="ServiceBindingValidationException">Endpoints are foreign, duplicated, or reference a different service.</exception>
-    public ServiceApiImplementation<TApi> Bind<TRequest, TResult>(Func<TApi, ServiceAcceptedProcessApi<TRequest, TResult>> select,
+    /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
+    public ServiceApiImplementation<TApi> Bind<TRequest, TResult, TReceipt>(Func<TApi, ServiceAcceptedProcessApi<TRequest, TResult, TReceipt>> select,
         ServiceRuntime runtime,
         Func<HttpContext, TRequest, (ProcessControlCommandId Command, ProcessControlIdempotencyKey Idempotency,
             ProcessContinuationIdentity Continuation, ObservationValue Input)> bind, Func<PortableValue, TResult> project)
@@ -209,8 +314,7 @@ public sealed class ServiceApiImplementation<TApi>
             throw ServiceImplementationPlan.Error("services.api.processMismatch", "The linked API and runtime require the same exact service.");
         model.Plan.Contribute(definition, () =>
         {
-            model.Plan.Implement(definition, start);
-            model.Plan.Implement(definition, result);
+            model.Plan.ImplementProcess(definition, pair);
             model.Add(_ => new([start, result], routes => routes.MapServiceAcceptedProcess(pair, runtime, bind, project), []));
         });
         return this;
@@ -224,15 +328,36 @@ public sealed class ServiceApiImplementation<TApi>
     /// <param name="logPrivateFailures">Opt in to scoped private operator diagnostics.</param>
     /// <param name="authorizationPolicyResolver">Optional existing native policies; otherwise scoped policies use authorization.</param>
     /// <returns>This contribution; preparation remains host-scoped.</returns>
-    public ServiceApiImplementation<TApi> BindHosted<TInput, TResult>(
-        Func<TApi, ColocatedProcessApi<ServiceProcessCommand<TInput>, TInput, TResult>> select,
+    /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
+    public ServiceApiImplementation<TApi> BindHosted<TInput, TResult, TReceipt>(
+        Func<TApi, ColocatedProcessApi<ServiceProcessCommand<TInput>, TInput, TResult, TReceipt>> select,
         string authority, IServiceInvocationAuthorization authorization, int maximumExecutions,
-        bool logPrivateFailures = false, AspNetAuthorizationPolicyResolver? authorizationPolicyResolver = null) where TResult : notnull
+        bool logPrivateFailures = false, AspNetAuthorizationPolicyResolver? authorizationPolicyResolver = null) where TResult : notnull =>
+        BindProcess(select, authority, authorization, maximumExecutions, ProcessExecutionLifetime.Host, logPrivateFailures, authorizationPolicyResolver);
+
+    /// <summary>Binds a standard command envelope to persistent admission and linked protected result polling.</summary>
+    /// <typeparam name="TInput">Process input.</typeparam><typeparam name="TResult">Process result.</typeparam>
+    /// <param name="select">Colocated start/result pair owned by this API.</param>
+    /// <param name="authority">Logical execution authority.</param><param name="authorization">Per-invocation authorization.</param>
+    /// <param name="logPrivateFailures">Opt in to scoped operator diagnostics.</param>
+    /// <param name="authorizationPolicyResolver">Optional native authorization policy mapping.</param>
+    /// <returns>This contribution; the registered durable provider is admitted during host preparation.</returns>
+    /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
+    public ServiceApiImplementation<TApi> BindDurable<TInput, TResult, TReceipt>(
+        Func<TApi, ColocatedProcessApi<ServiceProcessCommand<TInput>, TInput, TResult, TReceipt>> select,
+        string authority, IServiceInvocationAuthorization authorization, bool logPrivateFailures = false,
+        AspNetAuthorizationPolicyResolver? authorizationPolicyResolver = null) where TResult : notnull =>
+        BindProcess(select, authority, authorization, 0, ProcessExecutionLifetime.Durable, logPrivateFailures, authorizationPolicyResolver);
+
+    ServiceApiImplementation<TApi> BindProcess<TInput, TResult, TReceipt>(
+        Func<TApi, ColocatedProcessApi<ServiceProcessCommand<TInput>, TInput, TResult, TReceipt>> select,
+        string authority, IServiceInvocationAuthorization authorization, int maximumExecutions, ProcessExecutionLifetime executionLifetime,
+        bool logPrivateFailures, AspNetAuthorizationPolicyResolver? authorizationPolicyResolver) where TResult : notnull
     {
         ArgumentNullException.ThrowIfNull(select);
         var pair = select(api) ?? throw ServiceImplementationPlan.Error("services.api.foreignEndpoint", "Select a linked API contract.");
         var resultContract = pair.Process.Definition.Definition.Result;
-        return BindHosted(_ => pair, authority, authorization, maximumExecutions,
+        return BindProcess(_ => pair, pair.Service, pair.Process, authority, authorization, maximumExecutions, executionLifetime,
             bind: (_, command) =>
             {
                 if (string.IsNullOrWhiteSpace(command.CommandId) || string.IsNullOrWhiteSpace(command.IdempotencyKey)
@@ -256,8 +381,9 @@ public sealed class ServiceApiImplementation<TApi>
     /// <param name="bind">Retry identities and input projection.</param><param name="project">Authorized result projection.</param>
     /// <param name="logPrivateFailures">Opt in to scoped operator diagnostics.</param>
     /// <param name="authorizationPolicyResolver">HTTP policy mapping.</param><returns>This contribution.</returns>
-    public ServiceApiImplementation<TApi> BindHosted<TRequest, TInput, TResult>(
-        Func<TApi, ColocatedProcessApi<TRequest, TInput, TResult>> select,
+    /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
+    public ServiceApiImplementation<TApi> BindHosted<TRequest, TInput, TResult, TReceipt>(
+        Func<TApi, ColocatedProcessApi<TRequest, TInput, TResult, TReceipt>> select,
         string authority, IServiceInvocationAuthorization authorization, int maximumExecutions,
         Func<HttpContext, TRequest, (ProcessControlCommandId Command, ProcessControlIdempotencyKey Idempotency,
             ProcessContinuationIdentity Continuation, ObservationValue Input)> bind, Func<PortableValue, TResult> project,
@@ -279,16 +405,27 @@ public sealed class ServiceApiImplementation<TApi>
     /// <param name="logPrivateFailures">Opt in to scoped private operator diagnostics.</param>
     /// <param name="authorizationPolicyResolver">Native HTTP policy mapping for declared authorization requirements.</param>
     /// <returns>This contribution; no worker or storage is resolved during authoring.</returns>
-    public ServiceApiImplementation<TApi> BindHosted<TRequest, TInput, TResult>(
-        Func<TApi, ServiceAcceptedProcessApi<TRequest, TResult>> select, ServiceBuilder service,
+    /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
+    public ServiceApiImplementation<TApi> BindHosted<TRequest, TInput, TResult, TReceipt>(
+        Func<TApi, ServiceAcceptedProcessApi<TRequest, TResult, TReceipt>> select, ServiceBuilder service,
         ProcessModel<TInput, TResult> process, string authority, IServiceInvocationAuthorization authorization, int maximumExecutions,
         Func<HttpContext, TRequest, (ProcessControlCommandId Command, ProcessControlIdempotencyKey Idempotency,
             ProcessContinuationIdentity Continuation, ObservationValue Input)> bind, Func<PortableValue, TResult> project,
-        bool logPrivateFailures = false, AspNetAuthorizationPolicyResolver? authorizationPolicyResolver = null) where TRequest : class
+        bool logPrivateFailures = false, AspNetAuthorizationPolicyResolver? authorizationPolicyResolver = null) where TRequest : class =>
+        BindProcess(select, service, process, authority, authorization, maximumExecutions, ProcessExecutionLifetime.Host,
+            bind, project, logPrivateFailures, authorizationPolicyResolver);
+
+    ServiceApiImplementation<TApi> BindProcess<TRequest, TInput, TResult, TReceipt>(
+        Func<TApi, ServiceAcceptedProcessApi<TRequest, TResult, TReceipt>> select, ServiceBuilder service,
+        ProcessModel<TInput, TResult> process, string authority, IServiceInvocationAuthorization authorization, int maximumExecutions,
+        ProcessExecutionLifetime executionLifetime,
+        Func<HttpContext, TRequest, (ProcessControlCommandId Command, ProcessControlIdempotencyKey Idempotency,
+            ProcessContinuationIdentity Continuation, ObservationValue Input)> bind, Func<PortableValue, TResult> project,
+        bool logPrivateFailures, AspNetAuthorizationPolicyResolver? authorizationPolicyResolver) where TRequest : class
     {
         ArgumentNullException.ThrowIfNull(select); ArgumentNullException.ThrowIfNull(service); ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(authorization); ArgumentNullException.ThrowIfNull(bind); ArgumentNullException.ThrowIfNull(project);
-        if (maximumExecutions <= 0) throw new ArgumentOutOfRangeException(nameof(maximumExecutions));
+        if (executionLifetime == ProcessExecutionLifetime.Host && maximumExecutions <= 0) throw new ArgumentOutOfRangeException(nameof(maximumExecutions));
         var pair = select(api) ?? throw ServiceImplementationPlan.Error("services.api.foreignEndpoint", "Select a linked API contract.");
         var start = Select(_ => pair.Start);
         var result = Select(_ => pair.Result);
@@ -297,23 +434,26 @@ public sealed class ServiceApiImplementation<TApi>
             || declaration.GetDefinition<ServiceDefinition>().Operations.Any(operation => operation switch
             {
                 ServiceProcessOperation entry => entry.Process != process.Definition.Reference
-                    || entry.Execution is not { Lifetime: ProcessExecutionLifetime.Host, Completion: ServiceProcessCompletion.Admission },
+                    || entry.Execution is not { Completion: ServiceProcessCompletion.Admission } || entry.Execution.Lifetime != executionLifetime,
                 ServiceProcessResultOperation read => read.Process != process.Definition.Reference,
                 _ => true
             }))
-            throw ServiceImplementationPlan.Error("services.api.processMismatch", "Host binding requires exact process references and host-owned admission.");
+            throw ServiceImplementationPlan.Error("services.api.processMismatch", "Process binding requires exact references and the declared admission lifetime.");
         model.Plan.Contribute(definition, () =>
         {
-            model.Plan.Implement(definition, start);
-            model.Plan.Implement(definition, result);
+            if (executionLifetime == ProcessExecutionLifetime.Durable) model.RequireDurableProvider();
+            model.Plan.RequireRepositories(service.Dependencies.RepositoryRequirements(process.Definition.Definition));
+            model.Plan.RequireQueries(service.Dependencies);
+            model.Plan.ImplementProcess(definition, pair);
             var policies = authorizationPolicyResolver;
             model.ConfigureServices(services => policies ??= ServiceProcessHttpAuthorization.Register(services, pair, authorization));
             model.Add((lifetime, persistence) =>
             {
-                var prepared = service.PrepareProcess(process.Definition, persistence.Repository);
+                var prepared = service.PrepareProcess(process.Definition, persistence.Repository, persistence: persistence);
                 if (logPrivateFailures) lifetime.Log(prepared);
-                var worker = lifetime.Worker(prepared, maximumExecutions);
-                var runtime = worker.Bind(declaration, authority, authorization);
+                var runtime = executionLifetime == ProcessExecutionLifetime.Host
+                    ? lifetime.Worker(prepared, maximumExecutions).Bind(declaration, authority, authorization)
+                    : lifetime.Durable(prepared, declaration, authority, authorization);
                 return new([start, result], routes => routes.MapServiceAcceptedProcess(pair, runtime, bind, project, policies), []);
             });
         });
@@ -341,10 +481,12 @@ public sealed class ServiceApiImplementation<TApi>
         if (operations.Length != 1 || operations[0].Id != endpoint.OperationId)
             throw ServiceImplementationPlan.Error("services.api.operationMismatch", "This finite host requires the endpoint's single declared service operation.");
         var http = endpoint.Operation.Http ?? throw ServiceImplementationPlan.Error("services.api.httpMissing", "Process endpoint requires HTTP binding.");
-        model.Plan.Implement(definition, endpoint);
+        model.Plan.RequireRepositories(service.Dependencies.RepositoryRequirements(process.Definition.Definition));
+        model.Plan.RequireQueries(service.Dependencies);
+        model.Plan.ImplementProcess(definition, endpoint, declaration);
         model.Add(persistence =>
         {
-            var hosted = service.Bind(process.Definition, persistence.Repository).Build(authority, authorization);
+            var hosted = service.Bind(process.Definition, persistence).Build(authority, authorization);
             if (hosted.OperationId != endpoint.OperationId)
                 throw ServiceImplementationPlan.Error("services.api.operationMismatch", "The endpoint and hosted service select different operations.");
             return new([endpoint], routes => routes.MapServiceEphemeralProcess(hosted, http,

@@ -1,5 +1,29 @@
 # Cohesive.Relations
 
+[Order nested children and move them between roots](rooted-view.md)
+
+[Discover and export typed queries](query-export.md)
+
+## Maintaining a nested document index
+
+Start with [the Load Search binding](../../eng/examples/load-search/LoadSearch.cs) for paginated backfill and incremental changes across stores. Declare a `RootedRelation<T>`, bind batched readers with `RootedPageSources`, and use the PostgreSQL adapter's `PostgresRootedView<TRoot, TDocument>`. Call `InitializeAsync` and `BackfillAsync` before `GetAsync` or `ApplyAsync(before, after)`. The [example and recovery guide](../../eng/examples/load-search/README.md) covers page limits, safe reader concurrency, recovery and plan changes.
+
+For a page with several independent child collections, `ReadPageAsync` can assemble each
+collection directly from admitted rows. For example, two stops and three notes require five
+child projections instead of six combinations with two projections each. This applies to
+optional left traversals with direct field mappings and one root-owned inverse per collection.
+Forward lookups can extend a branch. A missing forward target, a field that reads a sibling,
+a filter, tight execution bounds or active evaluation telemetry can require the general evaluator.
+Both paths use the same reads, dependency keys, identity checks and collection ordering.
+`EvaluateInMemoryAsync` continues to return the full flat result and evidence.
+
+## Try a projection locally
+
+In a .NET 10 console project with `Cohesive.Relations` installed, replace `Program.cs` with
+the first [DTO projection](docs/GETTING_STARTED.md#common-local-dto-projection) and run
+`dotnet run`. The guide ships in the package. It maps one load without a database
+and prints the summary for `load-42`.
+
 ## Instance composition
 
 `QueryModel` optionally groups instance-owned typed queries. Its `Queries` property exposes the same
@@ -113,6 +137,24 @@ var loadSearch = searchDocuments.BuildRelation(dto => dto.Id);
 The same traversal may become an in-memory lookup, a PostgreSQL join, bounded source reads followed by local
 correlation, or another capability-compatible realization. The relation itself does not change.
 
+## Author a single-extent schema mapping
+
+`Cohesive.Relations.Migrations.SchemaMapping` interprets a summary extent over an operational schema. Supply two exact `ClrShapeGraphBuildResult` snapshots and the operational `RelationshipCatalog`. Each mapped extent declares one required string field with `FieldRole.Identity`. The mapping derives its identity assignment from these fields.
+
+```csharp
+var mapping = SchemaMapping.Define<OrderSummary, Order>(
+    new RelationId("order-summary-over-sales"), summarySchema, salesSchema, relationships,
+    (summary, order) =>
+    {
+        var region = order.Via(orderCustomer).Via(customerRegion);
+        summary.Field(s => s.RegionCode, region, r => r.Code);
+    });
+
+var relation = mapping.Pullback();
+```
+
+The mapping document embeds the exact graphs and catalog and fingerprints their canonical JSON with the field clauses. The pullback produces an ordinary `RelationDefinition` through the structural core. Each distinct path prefix contributes one required forward traversal. This first profile admits direct, exact scalar assignments reached through required, non-null, single-valued acyclic paths. Runtime evidence of reference resolution, source-cut coverage, and destination parity belongs to migration execution. [Design and qualification plan](../../docs/design/relation-data-migrations.md)
+
 ## Use it for
 
 - DTO mapping and enrichment.
@@ -136,9 +178,12 @@ definition, and `author.Structural` exposes the core underneath an expression se
 resume over structural nodes. Both are source:
 they are what people and agents edit and review, and both lower to the same canonical document, which is never edited
 by hand. Constructing the document directly is reserved for the lowering pipeline, document serialization and
-persistence (`RelationQueryJsonSerializer`), and compiler tests; the `COHIR001` analyzer reports direct
-construction anywhere else. Importers and generators emit source through either
-API, so their output is reviewed like any other change. `CanonicalEnrichedRelationConformanceTests` checks that
+persistence (`RelationQueryJsonSerializer`), and compiler tests.
+The COHIR001 analyzer reports direct construction of marked types outside their declaring assembly and
+explicitly declared producer assemblies. Importers and generators emit source through either
+API, so their output is reviewed like any other change. Draft producers, such as inference, author a draft through the
+structural core and finish with `BuildDraft`, which derives the draft's projection, slot, and candidate identities and
+returns a `RelationDraft` for review and later acceptance. `CanonicalEnrichedRelationConformanceTests` checks that
 expression and structural authoring of the same relation produce identical serialized documents and fingerprints.
 A canonical projection from the document back to C#, and a dedicated Cohesive syntax, do not exist yet.
 
@@ -212,6 +257,11 @@ var definition = demand
     .BuildArrayQuery(id: new("availability"), name: new("Availability"), parameter: orderId);
 ```
 
+Use `orders.Join(ticketTotals, (o, t) => o.Id == t.OrderId && o.Remaining == t.Units).Left`
+when the next operation needs the existing order row. The left row appears once per matching
+pair. A left outer join also retains an unmatched left row.
+
+
 This is expression authoring, not `IQueryable` or deferred backend execution. `BuildArrayQuery` captures a
 `RelationQuery<TInput, TRow[]>`; adapters still own compilation and execution. It returns an empty array
 for no complete rows and preserves declared ordering only. No allocation or throughput guarantee is
@@ -244,6 +294,11 @@ not an automatic downgrade based on the number of databases.
 at runtime binding. Affinity checks preserve the exact semantic compilation, placement and policy; this
 never caches parameters, source observations or results.
 
+Evaluator-owned preparation must not retain the evaluator through a cache value: a shared request can
+outlive tenant-scoped evaluators and their source readers. Static compilation remains request-scoped;
+discarding an evaluator releases its physical context. The [lifetime qualification](../../docs/performance/relation-evaluator-lifetime/README.md)
+records the retaining cycle, collectability regressions and matched X12 heap measurements.
+
 ### Hosted typed query admission
 
 Hosted typed Query admission prepares the framework CLR contract once and reads ordinary envelopes directly
@@ -251,3 +306,159 @@ from observation fields. Customized members retain their owning JSON converters;
 projections can be reused without rebuilding their graph. Portable contract admission still runs per decode.
 See [prepared observation projections](../../docs/performance/prepared-observation-projections.md) for scope
 and qualification.
+
+## One rooted nested relation for live reads and materialization
+
+Finish a parameter-free nested mapping with `BuildRelation(new("orders/details/relation"))`.
+The returned `RootedRelation<OrderDetails>` retains one canonical relation request, including its
+field and child-collection assembly. `relation.ReadById(new("orders/details"))` derives a typed
+live query by inserting a string identity predicate at the root source. Joins, partition filters,
+result mappings and child ordering are retained; the generated query cites the exact relation
+fingerprint in its provenance. No provider is chosen or query compiled during authoring.
+
+The first supported rooted nested form is one root source, filters, relationship traversals and
+projections. Parameters and cross-root operators (paging, aggregation, distinct selection and
+independent source joins) are rejected at definition validation. Supporting those requires an
+explicit per-root interpretation rather than silently changing their meaning during keyed reads.
+The identity mapping must be a direct root string field and must match the supplied root identity
+when materialization executes.
+
+The raw relation still returns flat rows (`ManyPerRoot`). Its optional canonical `Assembly` describes
+the nested value independently of that raw shape. Both live reads and the existing materialization
+hydration pipeline apply the same assembly. Materialization groups complete rows by root, preserves
+contributing occurrences, emits at most one nested object per root, and rejects conflicting copies
+or incomplete evidence. `MaterializationRelationReference.ValueShape` identifies the assembled
+value; `Output.Shape` continues to describe the raw Relations output. Existing relations without an
+assembly keep their previous behavior and fingerprints.
+
+Grouping and child dictionaries consume memory proportional to the bounded hydrated row batch;
+this is not a streaming or zero-allocation claim. Existing physical read/row limits still apply,
+and target write limits must also account for the assembled object's size. The mechanism does not
+add snapshot isolation across stores, activate a feed, choose a target, or publish a generation.
+
+### Live and materialized read selection
+
+`RelationQueryReadPolicy` is a per-query host selection, not part of the portable API
+contract. Its default `Source` is `Live`; `ConsistencyFor(liveRequirement)` preserves
+the caller's explicit live guarantee. Selecting `Materialized` requires
+`AcceptEventualConsistency=true` and yields `Eventual`. Unknown source/consistency
+values fail at admission. It does not assume PostgreSQL, a particular API endpoint,
+a configuration section name, or a default live snapshot guarantee. Applications can
+bind the record with ordinary `IConfiguration` and share that selection between
+infrastructure admission, endpoint binding and storage composition. It is neither
+generation-readiness evidence nor automatic fallback policy.
+
+### Reusable local DTO mapping
+
+```csharp
+var mapping = RelationDtoMapping.Create(
+    (Load load) => new LoadSummaryDto(load.Id, load.Status, load.Amount));
+var dto = await mapping.MapAsync(load);
+var batch = await mapping.MapManyAsync(loads);
+```
+
+Import `Cohesive.Relations.Mapping`. This prepares one canonical supplied-only relation and DTO mapper;
+source admission, semantic execution and validation remain the existing authorities. Batches preserve order
+and repeated inputs, with an explicit complete-input bound. DTOs need no identity member. The facade retains
+inspectable compilation artifacts and an explicitly identified `EvaluateAsync` path for detailed outcomes.
+It inherits the scalar DTO mapper boundary and does not execute the projection as a direct CLR delegate.
+See [the complete quickstart](docs/GETTING_STARTED.md#common-local-dto-projection) for the example, provenance,
+ownership, bounds, failures and the expanded authoring path.
+
+### Composed DTO relations
+
+Focused branches support `Aggregate<TDto>(g => g.Group(...).Sum(...))` and
+`Join(right, predicate, projection)` / `LeftJoin(right, predicate, projection)`. These delegate to the existing
+canonical aggregate, join and projection operations. Prepare a composed mapping with
+`RelationDtoMapping.Create(root, output, mode: RelationOutputMode.ZeroOrOnePerRoot)` and pass an explicitly
+configured evaluator and invocation to `MapAsync`. Source acquisition, unique-key evidence, completeness,
+missing values, cardinality, numeric rules and provenance retain their existing authorities.
+See the [three-source example](docs/GETTING_STARTED.md#compact-joins-and-grouped-totals) for the complete
+load/customer/line-item declaration, result, binding requirements and exact equivalence to expanded authoring.
+
+For a composed mapping's common complete-root invocation, use
+`await mapping.MapAsync(evaluator, loadValues, load => load.Id)`. Optional `evaluation:` supplies a caller-owned
+invocation identity; the default is operation-local. `EvaluateAsync` accepts the same inputs for retained phase
+results. These overloads delegate to the existing evaluation builder and Supply admission; parameters, partial
+root evidence and explicit partitions use the full builder. Source identities, evaluator binding and resource
+limits are explicit, with cancellation checked before enumeration and between roots.
+
+### Reading a relation with no input
+
+For a whole collection, capture the rows with `rows.BuildArrayQuery(id, name)`.
+Prepare the query with the same row and byte bounds as a parameterized query.
+With `Cohesive.Relations.Execution` in scope, `await reader.ReadAsync(ct)` returns
+the complete typed array. An empty collection returns an empty array. Capture
+rejects a query that declares an invocation parameter when this overload is used.
+
+## Grouped sums
+
+Project scalar or composite grouping keys and one or more exact sums into records or anonymous rows:
+
+```csharp
+var demand = lines.GroupBy(line => new { line.OrderId, line.Sku })
+    .Select(g => new { g.Key.OrderId, g.Key.Sku, Units = g.Sum(line => line.Quantity) });
+```
+
+Include every key component in the constructor (or project the entire key). Aliases and reordered
+fields are supported. Use a subsequent row projection to hide keys. The selector lowers to the
+same aggregate as explicit `Aggregate` authoring, with the same numeric and placement checks.
+
+### Integer totals and grouped predicates
+
+Widen the selector to sum Int32 fields into Int64. The next group can sum those
+totals directly. For example, given a quota per device and channel, keep devices
+whose total matches the expected reading and whose channels all stay within quota.
+
+```csharp
+var channels = readings.GroupBy(r => new { r.Device, r.Channel, r.Expected, r.Quota })
+    .Select(g => new { g.Key.Device, g.Key.Channel, g.Key.Expected, g.Key.Quota,
+        Units = g.Sum(r => (long)r.Units) });
+var devices = channels.GroupBy(c => new { c.Device, c.Expected })
+    .Where(g => g.Sum(c => c.Units) == g.Key.Expected && g.All(c => c.Units <= c.Quota))
+    .Select(g => new { g.Key.Device });
+```
+
+Built-in integer widening also works in projections and guarded left joins.
+For example, `required <= (stock == null ? 0L : (long)stock.Units)` keeps the
+comparison in the relation. Byte and Int16 values use the portable Int32 domain.
+Widening into Int64 uses the explicit `widenInt64` capability, including inside
+a conditional. Both checked and unchecked widening preserve the value. Narrowing,
+lifted numeric conversions and user-defined conversions remain unsupported.
+
+In memory and on PostgreSQL, Int32 and Int64 sums accumulate exactly and check
+the result width at each group boundary. A total outside the declared range fails.
+Since groups are unordered, an intermediate prefix can exceed that width if the
+group total fits. An empty sum is zero. Integer sums need no decimal range
+declaration. Decimal aggregates retain their existing evidence requirements.
+
+A grouped filter and the following projection share one distinct `Sum` and
+one distinct `All`. The projection can request a total the filter did not use.
+
+```csharp
+var usage = channels.GroupBy(c => c.Device)
+    .Where(g => g.All(c => c.Units <= c.Quota))
+    .Select(g => new { Device = g.Key, Total = g.Sum(c => c.Units) });
+```
+
+Both measures belong to one aggregate node before the filter. Repeating
+a selector in both clauses reuses its value. The declared numeric width
+still applies at that node, so choose a width that also fits rejected groups.
+For multiple distinct sums or checks, use grouped `Select` first and filter
+the projected fields.
+
+### Grouped stock coverage
+
+A grouped projection can return the key, `g.Sum(x => x.Quantity)` and
+`g.All(x => x.Covered)` together. To preserve an unmatched right row, use a
+left join and project a fallback such as `stock == null ? 0 : stock.Units`.
+The right shape needs a required, non-null scalar member to prove row presence.
+A matched row can still carry null in its other fields.
+
+For direct PostgreSQL reads, declare a compound primary key with
+`table.Identity(s => new { s.Location, s.Sku })`. Neither component is
+individually unique. For offline execution, bind the writer rows with
+`sources.BindRows(shape, stocks, s => new { s.Location, s.Sku })`.
+The offline key encoding accepts integer and text components and rejects
+duplicate tuples. Operations that require scalar observation-identity
+evidence still require a scalar identity mapping.

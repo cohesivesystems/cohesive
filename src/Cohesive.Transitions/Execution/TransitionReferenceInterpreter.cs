@@ -31,6 +31,14 @@ public static class TransitionExecutionDiagnosticCodes
     /// <summary>An authored NoChange path changed candidate aggregate state.</summary>
     public const string NoChangeModifiedState = "transitions.execution.noChange.modifiedState";
 
+    /// <summary>The entity matches zero or multiple machine states.</summary>
+    public const string MachineClassificationInvalid = "transitions.execution.machine.classificationInvalid";
+    /// <summary>An operation declared preservation but changed its machine state.</summary>
+    public const string MachinePreservationViolated = "transitions.execution.machine.preservationViolated";
+
+    /// <summary>Multiple sibling edges are enabled for the requested Machine action.</summary>
+    public const string MachineAdmissionAmbiguous = "transitions.execution.machine.admissionAmbiguous";
+
     /// <summary>A linked Machine edge failed to establish its target configuration.</summary>
     public const string MachineTargetViolated = "transitions.execution.machine.targetViolated";
 
@@ -165,6 +173,7 @@ public static class TransitionReferenceInterpreter
         readonly List<TransitionExecutedPatch> executedPatches = [];
         readonly List<TransitionEmissionIntent> emissions = [];
         readonly List<TransitionMachineMovement> movements = [];
+        readonly List<(ExecutionNodeId Node, TransitionMachineEdgeLink Link, Dictionary<ValueBindingId, PortableExpressionValue> Scope)> machineTargets = [];
         readonly Dictionary<FieldPath, ValueContract> observationContracts = [];
         readonly Dictionary<string, ValueContract> inputContracts = new(StringComparer.Ordinal);
         TransitionObservationFrame observation;
@@ -191,6 +200,8 @@ public static class TransitionReferenceInterpreter
                 bindings[TransitionBindingIds.Input] = PortableExpressionValue.FromPortable(activation.Input);
                 if (subjectAbsent)
                     InitializeSubject();
+
+                var initialMachineState = ClassifyMachine(candidateState: false);
 
                 foreach (var precondition in plan.Definition.Preconditions)
                 {
@@ -254,6 +265,11 @@ public static class TransitionReferenceInterpreter
 
                 RecomputeAffectedDerivedFields();
                 ValidateInvariants();
+                ValidateMachineTargets();
+                var finalMachineState = ClassifyMachine(candidateState: true);
+                if (plan.Definition.MachineEffect == EntityMachineEffect.Preserve && initialMachineState != finalMachineState)
+                    throw Invalid(TransitionExecutionDiagnosticCodes.MachinePreservationViolated,
+                        "The operation declared preservation but changed the entity machine classification.", plan.Definition.Body.Id);
 
                 var changed = executedPatches.Where(static patch => patch.Changed).ToImmutableArray();
                 var kind = terminal.Kind;
@@ -268,7 +284,14 @@ public static class TransitionReferenceInterpreter
                     && changed.IsDefaultOrEmpty
                     && movements.Count == 0
                     && !subjectAbsent)
+                {
                     kind = TransitionDecisionKind.NoChange;
+                    // Receipt evidence describes the realized decision, including no-op normalization,
+                    // rather than retaining the authored Applied category after it has changed.
+                    var outcomeIndex = trace.FindLastIndex(static item => item.Kind == TransitionTraceEventKind.OutcomeReturned);
+                    trace[outcomeIndex] = new(trace[outcomeIndex].Sequence, TransitionTraceEventKind.OutcomeReturned,
+                        terminal.Node, detail: kind.ToString());
+                }
 
                 return Complete(
                     kind,
@@ -726,12 +749,26 @@ public static class TransitionReferenceInterpreter
                     $"Compiled Machine edge '{movement.Edge.Value}' is unavailable.",
                     movement.Id);
 
-            if (!EvaluateBoolean(
-                    link.SourceConfiguration,
-                    movement.Id,
-                    candidateState: false,
-                    operation: "Machine source configuration",
-                    scope))
+            var evaluation = CreateEvaluationContext(movement.Id, candidateState: false, scope);
+            var admitted = PortableExpressionReferenceEvaluator.RequireBoolean(
+                evaluator.Evaluate(link.SourceConfiguration, evaluation), "Machine source configuration");
+            if (admitted && !link.AdmissionGuards.IsEmpty)
+            {
+                var enabled = 0;
+                var selected = false;
+                for (var index = 0; index < link.AdmissionGuards.Length; index++)
+                {
+                    if (!PortableExpressionReferenceEvaluator.RequireBoolean(
+                            evaluator.Evaluate(link.AdmissionGuards[index], evaluation), "Machine admission guard")) continue;
+                    if (++enabled > 1)
+                        throw Invalid(TransitionExecutionDiagnosticCodes.MachineAdmissionAmbiguous,
+                            $"Machine '{movement.Machine.DefinitionId.Value}' has multiple enabled edges for the action of '{movement.Edge.Value}'.",
+                            movement.Id);
+                    selected = index == link.SelectedGuardIndex;
+                }
+                admitted = selected;
+            }
+            if (!admitted)
             {
                 var rejection = EvaluateTyped(
                     movement.Rejection,
@@ -764,19 +801,7 @@ public static class TransitionReferenceInterpreter
                 TracePatch(executed, TransitionTraceEventKind.PatchExecuted);
             }
 
-            if (!EvaluateBoolean(
-                    link.TargetConfiguration,
-                    movement.Id,
-                    candidateState: true,
-                    operation: "Machine target configuration",
-                    scope))
-            {
-                throw Invalid(
-                    TransitionExecutionDiagnosticCodes.MachineTargetViolated,
-                    $"Machine edge '{movement.Edge.Value}' did not establish its declared target configuration.",
-                    movement.Id);
-            }
-
+            machineTargets.Add((movement.Id, link, scope));
             movements.Add(new(
                 movement.Id,
                 movement.Machine,
@@ -844,6 +869,32 @@ public static class TransitionReferenceInterpreter
             }
         }
 
+        string? ClassifyMachine(bool candidateState)
+        {
+            if (plan.Definition.MachineBinding is not { } binding) return null;
+            try
+            {
+                return binding.Classify(evaluator, CreateEvaluationContext(plan.Definition.Body.Id, candidateState, scope: null));
+            }
+            catch (InvalidOperationException error) when (error is not TransitionRuntimeDecisionException)
+            {
+                throw Invalid(TransitionExecutionDiagnosticCodes.MachineClassificationInvalid, error.Message, plan.Definition.Body.Id);
+            }
+        }
+
+        void ValidateMachineTargets()
+        {
+            foreach (var target in machineTargets)
+            {
+                if (!EvaluateBoolean(target.Link.TargetConfiguration, target.Node, candidateState: true,
+                        operation: "Machine final target", target.Scope))
+                {
+                    throw Invalid(TransitionExecutionDiagnosticCodes.MachineTargetViolated,
+                        $"Machine edge '{target.Link.Edge.Value}' did not establish its target in the final candidate.", target.Node);
+                }
+            }
+        }
+
         void ValidateInvariants()
         {
             foreach (var invariant in plan.Definition.Invariants)
@@ -872,15 +923,19 @@ public static class TransitionReferenceInterpreter
             Expr expression,
             ExecutionNodeId node,
             bool candidateState,
-            Dictionary<ValueBindingId, PortableExpressionValue>? scope = null)
+            Dictionary<ValueBindingId, PortableExpressionValue>? scope = null) =>
+            evaluator.Evaluate(expression, CreateEvaluationContext(node, candidateState, scope));
+
+        PortableExpressionEvaluationContext CreateEvaluationContext(ExecutionNodeId node, bool candidateState,
+            Dictionary<ValueBindingId, PortableExpressionValue>? scope)
         {
             var visible = scope ?? bindings;
-            return evaluator.Evaluate(expression, new()
+            return new()
             {
                 ResolveBinding = binding => ResolveBinding(binding, node, candidateState, visible),
                 ResolveField = (binding, path) => ResolveField(binding, path, node, candidateState, visible),
                 ResolveParameter = parameter => ResolveParameter(parameter)
-            });
+            };
         }
 
         bool EvaluateBoolean(
@@ -979,24 +1034,31 @@ public static class TransitionReferenceInterpreter
             if (candidate.TryGetValue(path, out var exact))
                 return exact;
 
-            var ancestors = candidate
-                .Where(entry => IsPrefix(entry.Key, path))
-                .OrderByDescending(static entry => entry.Key.Segments.Length)
-                .ToArray();
-            if (ancestors.Length > 0)
+            // One pass finds the nearest written ancestor (keys are unique, so lengths cannot tie) and
+            // whether any descendant was written; only descendant reconstruction needs ordering.
+            KeyValuePair<FieldPath, PortableExpressionValue>? ancestor = null;
+            var hasDescendant = false;
+            foreach (var entry in candidate)
             {
-                var ancestor = ancestors[0];
-                return ancestor.Value.Project(Suffix(path, ancestor.Key.Segments.Length));
+                if (IsPrefix(entry.Key, path))
+                {
+                    if (ancestor is not { } nearest || entry.Key.Segments.Length > nearest.Key.Segments.Length)
+                        ancestor = entry;
+                }
+                else if (IsPrefix(path, entry.Key))
+                    hasDescendant = true;
             }
+            if (ancestor is { } written)
+                return written.Value.Project(Suffix(path, written.Key.Segments.Length));
 
             var original = ReadOriginal(TransitionObservationAccess.At(path), node);
+            if (!hasDescendant)
+                return original;
+
             var descendants = candidate
                 .Where(entry => IsPrefix(path, entry.Key))
                 .OrderBy(static entry => entry.Key, TransitionStructuralOrdering.FieldPaths)
                 .ToArray();
-            if (descendants.Length == 0)
-                return original;
-
             var aggregate = original.RequireObservation("candidate-state reconstruction");
             foreach (var descendant in descendants)
             {
@@ -1187,7 +1249,7 @@ public static class TransitionReferenceInterpreter
         TransitionExecutionEvidence Evidence() => new(
             plan.DefinitionReference,
             activation.Id,
-            [.. trace]);
+            [.. trace], plan.Definition.MachineBinding);
 
         DocumentValidationDiagnostic? ValidateActivation()
         {

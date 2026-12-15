@@ -1,5 +1,12 @@
 using BenchmarkDotNet.Running;
 
+if (args is ["--relation-dto-profile", .. var dtoArgs]) return Cohesive.Relations.Benchmarks.RelationDtoWarmProfile.Run(dtoArgs);
+
+if (args is ["--nested-layout-profile", .. var profileArgs]) return Cohesive.Relations.Benchmarks.NestedLayoutProfile.Run(profileArgs);
+if (args is ["--nested-layout-conformance"]) return Cohesive.Relations.Benchmarks.ObservationNestedLayoutBenchmarks.RunConformance();
+if (args is ["--nested-layout-retained", .. var nestedArgs]) return Cohesive.Relations.Benchmarks.ObservationNestedLayoutBenchmarks.RunRetained(nestedArgs);
+
+
 if (args is ["--shared-layout-retained", .. var sharedRetainedArgs])
     return Cohesive.Relations.Benchmarks.ObservationSharedLayoutBenchmarks.RunRetained(sharedRetainedArgs);
 
@@ -31,6 +38,9 @@ if (args is ["--prepared-result-allocations", .. var resultArgs])
 
 if (args is ["--field-assignment-allocations", .. var assignmentArgs])
     return Cohesive.Relations.Benchmarks.FieldAssignmentAllocationBenchmark.Run(assignmentArgs);
+
+if (args is ["--entity-transition-allocations", .. var transitionArgs])
+    return Cohesive.Relations.Benchmarks.EntityTransitionAllocationBenchmark.Run(transitionArgs);
 
 if (args is ["--strict-read-allocations", .. var strictArgs])
     return Cohesive.Relations.Benchmarks.StrictReadAllocationBenchmark.Run(strictArgs);

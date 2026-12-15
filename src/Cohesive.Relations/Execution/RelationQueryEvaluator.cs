@@ -310,6 +310,9 @@ public sealed class RelationQueryEvaluationOutcome
 /// </summary>
 public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
 {
+    /// <summary>Default complete supplied-root bound for local relation evaluation.</summary>
+    public const long DefaultMaximumRootRows = 10_000;
+
     const string SuppliedOnlyConventionSetVersion = "cohesive.relations/supplied-only-conventions/v1";
     const string SuppliedOnlySourceKey = "cohesive.relations/supplied-only";
 
@@ -322,7 +325,7 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
 
     // Static compilation depends only on the exact immutable request, so evaluators that differ only in placement,
     // source readers or policy share it. Sharing the plan instance also lets an interpreter's per-plan realization
-    // cache apply across evaluators. Placement and physical planning remain evaluator-scoped.
+    // cache apply across evaluators. Custom placement and physical planning remain evaluator-scoped.
     static readonly ConditionalWeakTable<RelationQueryCompilationRequest, PreparationSlot<RelationQueryCompilationResult>>
         SharedCompilations = new();
 
@@ -343,7 +346,7 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
     /// <paramref name="maximumRootRows"/> is not positive or exceeds the portable integer range.
     /// </exception>
     public static RelationQueryEvaluator CreateSuppliedOnly(
-        long maximumRootRows = 10_000,
+        long maximumRootRows = DefaultMaximumRootRows,
         IRelationRequirementGapPolicy? requirementGapPolicy = null)
     {
         RelationQuerySourcePlacementLimits limits = new(
@@ -407,6 +410,29 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
         this.interpreter = interpreter ?? RelationQueryInMemoryInterpreter.Default;
         physicalExecutor = new(sourceReaders, this.interpreter);
         this.requirementGapPolicy = requirementGapPolicy ?? RelationRequirementGapPolicy.Conventional;
+    }
+
+    // The fixed interpreter, placement and policy determine preparation. Never retain a reader,
+    // a source snapshot or a runtime gap policy here, even on the first invocation.
+    internal sealed class InMemoryPlan(RelationQueryCompilationRequest request,
+        RelationQuerySourcePlacement placement, RelationQueryPhysicalPlanningPolicy policy)
+    {
+        static readonly RelationQueryInMemoryInterpreter interpreter = new()
+        {
+            UseCompiledProjection = true,
+            ReuseValidatedEvidence = true
+        };
+        readonly PreparationCacheEntry preparation = new(request);
+        internal RelationQuerySourcePlacement Placement => placement;
+        internal long MaximumRows => policy.MaximumLocalRows;
+
+        internal RelationQueryEvaluator Bind(IEnumerable<IRelationQuerySourceReader> readers,
+            IRelationRequirementGapPolicy? gapPolicy)
+        {
+            var evaluator = new RelationQueryEvaluator(_ => placement, policy, readers, interpreter, requirementGapPolicy: gapPolicy);
+            evaluator.preparations.Add(request, preparation);
+            return evaluator;
+        }
     }
 
     static RelationQuerySourcePlacement CreateSuppliedOnlyPlacement(
@@ -538,7 +564,7 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
     {
         var pending = preparations.GetValue(
             evaluation.Compilation,
-            request => new(this, request));
+            static request => new(request));
         var compilation = pending.Compilation;
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -564,7 +590,7 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
             }
         }
 
-        var preparation = pending.Preparation;
+        var preparation = pending.GetPreparation(this);
 
         cancellationToken.ThrowIfCancellationRequested();
         var realization = preparation.Realization!;
@@ -623,13 +649,20 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
         return new(compilation, realization, placement, physicalPlanning);
     }
 
+    // Shared by convenience preparation and evaluator execution: one exact request owns one static plan.
+    internal static RelationQueryCompilationResult CompileRequest(RelationQueryCompilationRequest request) =>
+        SharedCompilations.GetValue(request, static _ => new()).Get(request,
+            static candidate => RelationQueryStaticCompiler.Compile(candidate));
+
     sealed record EvaluationPreparation(
         RelationQueryCompilationResult Compilation,
         RelationQueryRealizationReport? Realization = null,
         RelationQuerySourcePlacement? Placement = null,
         RelationQueryPhysicalPlanningResult? PhysicalPlanning = null);
 
-    sealed class PreparationCacheEntry(RelationQueryEvaluator evaluator, RelationQueryCompilationRequest request)
+    // The request can outlive this evaluator. A value-to-evaluator back-reference would keep the
+    // owning weak table and its source readers alive through the request's dependent handle.
+    sealed class PreparationCacheEntry(RelationQueryCompilationRequest request)
     {
         readonly PreparationSlot<RelationQueryCompilationResult> compilation =
             SharedCompilations.GetValue(request, static _ => new());
@@ -637,7 +670,7 @@ public sealed class RelationQueryEvaluator : IRelationQueryEvaluator
         internal bool IsCompiled => compilation.IsPrepared;
         public RelationQueryCompilationResult Compilation => compilation.Get(request,
             static candidate => RelationQueryStaticCompiler.Compile(candidate));
-        public EvaluationPreparation Preparation => preparation.Get((evaluator, Compilation),
+        public EvaluationPreparation GetPreparation(RelationQueryEvaluator evaluator) => preparation.Get((evaluator, Compilation),
             static context => context.evaluator.Prepare(context.Compilation));
     }
 

@@ -1,3 +1,6 @@
+using AspireFirst.Materialization;
+using Cohesive.Api.Execution.Services;
+using Cohesive.Relations.Execution;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Storage;
 using Cohesive.Adapters.Sql;
@@ -11,13 +14,17 @@ public sealed class FulfillmentStorage : StorageModel
 {
     /// <summary>Builds immutable offline mappings without opening a connection.</summary>
     /// <param name="domain">Shared canonical entities.</param>
-    /// <param name="endpoints">Shared endpoint selections.</param>
     /// <param name="history">Environment-selected authority and reconstitution, captured by this model.</param>
     /// <param name="mappings">Shared native table mappings.</param>
-    public FulfillmentStorage(FulfillmentDomain domain, FulfillmentPostgresMappings mappings, OrderEndpoints endpoints, FulfillmentHistoryPolicy history)
+    /// <param name="queries">Shared query declarations eligible for serving selection.</param>
+    /// <param name="reads">Explicit live or materialized serving policy.</param>
+    public FulfillmentStorage(FulfillmentDomain domain, FulfillmentPostgresMappings mappings, FulfillmentHistoryPolicy history,
+        FulfillmentQueries queries, RelationQueryReadPolicy? reads = null)
     {
+        reads ??= new();
+        reads.Validate();
         Bindings = Storage.Define(() => PostgresPersistenceBindings.Define(
-            new(FulfillmentStoragePolicy.OrdersDatabaseName), storage =>
+            new(history.DatabaseName), storage =>
             {
                 storage.Schema(PostgresSchemaInitialization.CreateIfMissing, schema =>
                 {
@@ -30,28 +37,31 @@ public sealed class FulfillmentStorage : StorageModel
                 storage.SchemaPreparation(typeof(FulfillmentStorage).Assembly, "Orders.schema.sql");
                 storage.TransitionReceipts(new("public", "cohesive_process_receipts", FulfillmentStoragePolicy.LocalPartition),
                 initialization: PostgresSchemaInitialization.CreateIfMissing);
-                storage.History(new MartenEntityHistoryConfiguration(history.Authority, history.Reconstitution,
-                    initialization: PostgresSchemaInitialization.CreateIfMissing));
+                storage.History(history.History);
                 storage.Outbox(new("public", "cohesive_transition_outbox"),
                     initialization: PostgresSchemaInitialization.CreateIfMissing);
                 storage.Entity(domain.Orders, mappings.Orders);
                 storage.Entity(domain.Reservations, mappings.Reservations);
                 storage.Entity(domain.Inventory, mappings.Inventory);
             }));
-        Storage.Compose(() => new PostgresStorageComposition(Bindings, endpoints.Plan));
+        Native = new PostgresStorageComposition(Bindings);
+        Storage.Compose(() =>
+        {
+            if (reads.Source == RelationQueryReadSource.Live) return Native;
+            var materializations = new FulfillmentMaterializations(queries);
+            var materializationStorage = new FulfillmentMaterializationStorage(this, materializations);
+            return Native.SelectMaterializedQuery(queries.OrderDetails, queries.OrderDetailsRelation,
+                source: materializationStorage.OrderDetails.ForReads(configurationSection: "Shadow"),
+                target: ShadowElastic.Reads,
+                comparisonSection: "OrderReads");
+        });
     }
+
+    /// <summary>Canonical source placement and live rollback interpretation, also used for infrastructure evidence.</summary>
+    public PostgresStorageComposition Native { get; }
 
     /// <summary>Native mappings for the primary database.</summary>
     public PostgresPersistenceBindings Bindings { get; }
 
 
-}
-
-/// <summary>Demo environment selection; switching authority for existing data requires migration.</summary>
-public sealed class FulfillmentHistoryPolicy
-{
-    /// <summary>Authoritative entity representation.</summary>
-    public EntityStateAuthority Authority { get; init; } = EntityStateAuthority.State;
-    /// <summary>History read policy.</summary>
-    public EntityReconstitutionMode Reconstitution { get; init; } = EntityReconstitutionMode.CheckpointAndTail;
 }

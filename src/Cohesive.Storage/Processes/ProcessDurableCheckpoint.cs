@@ -1,7 +1,9 @@
 using System.Collections.Immutable;
 using System.Text.Json.Serialization;
 using Cohesive.Execution;
+using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
+using Cohesive.Processes.IR;
 
 namespace Cohesive.Storage.Processes;
 
@@ -503,7 +505,7 @@ public sealed class ProcessDurableCheckpoint
 {
     /// <summary>Current exact physical checkpoint schema.</summary>
     public static ExecutionIrSchemaVersion CurrentSchemaVersion { get; } =
-        new("cohesive-process-durable-checkpoint/v7");
+        new("cohesive-process-durable-checkpoint/v8");
 
     /// <summary>Creates a complete validated physical Process checkpoint.</summary>
     /// <param name="schemaVersion">Exact physical checkpoint schema.</param>
@@ -517,6 +519,7 @@ public sealed class ProcessDurableCheckpoint
     /// <param name="durableOperations">Durable Request-operation state keyed by Request emission identity.</param>
     /// <param name="createdAtUtc">UTC checkpoint creation time.</param>
     /// <param name="updatedAtUtc">UTC latest atomic update time.</param>
+    /// <param name="compilationOptions">Source-selected compilation policy pinned at initialization; defaults to the framework policy.</param>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="start"/>, <paramref name="continuation"/>, or <paramref name="control"/> is
     /// <see langword="null"/>.
@@ -537,7 +540,8 @@ public sealed class ProcessDurableCheckpoint
         ImmutableArray<ProcessEmissionRecord> emissions = default,
         ImmutableArray<DurableOperationState> durableOperations = default,
         DateTimeOffset createdAtUtc = default,
-        DateTimeOffset updatedAtUtc = default)
+        DateTimeOffset updatedAtUtc = default,
+        ProcessCompilationOptions? compilationOptions = null)
     {
         ProcessCheckpointRequirements.RequireIdentity(schemaVersion.Value, nameof(schemaVersion));
 
@@ -553,6 +557,7 @@ public sealed class ProcessDurableCheckpoint
             throw new ArgumentException("Checkpoint chronology is invalid.", nameof(updatedAtUtc));
         }
 
+        CompilationOptions = compilationOptions ?? ProcessCompilationOptions.Default;
         SchemaVersion = schemaVersion;
         CreatedAtUtc = createdAtUtc;
         UpdatedAtUtc = updatedAtUtc;
@@ -564,6 +569,9 @@ public sealed class ProcessDurableCheckpoint
         ValidateEvidenceChronology();
     }
 
+    /// <summary>Source-selected compilation policy retained across all mutations and required exactly on recovery.</summary>
+    public ProcessCompilationOptions CompilationOptions { get; }
+
     /// <summary>Exact physical checkpoint schema.</summary>
     public ExecutionIrSchemaVersion SchemaVersion { get; }
 
@@ -573,8 +581,42 @@ public sealed class ProcessDurableCheckpoint
     /// <summary>Complete canonical Process continuation.</summary>
     public ProcessContinuationState Continuation { get; }
 
+    /// <summary>Inspect scoped receipts using this checkpoint's own continuation and operation ledger.</summary>
+    public ProcessCompensationEvidence InspectCompensation(CompiledProcessPlan plan) =>
+        plan.InspectCompensation(Continuation, DurableOperations);
+
     /// <summary>Complete canonical lifecycle-control state.</summary>
     public ProcessControlState Control { get; }
+
+    // Runtime dispatch and durable commits must authorize exactly the same pending work.
+    internal bool IsCancellationProtocolOperation(EmissionId operationId)
+    {
+        if (Control.Mode != ProcessControlMode.Cancelling
+            || Continuation.Terminal.Kind != ExecutionTerminalOutcomeKind.None)
+        {
+            return false;
+        }
+
+        var phase = Continuation.CancellationFinalization?.Phase;
+        if (phase == ProcessCancellationFinalizationPhase.Compensating)
+            return Continuation.OutstandingRequests.Any(pending => pending.Emission == operationId);
+
+        var operation = DurableOperations.FirstOrDefault(candidate =>
+            candidate.OperationId == operationId);
+        if (operation?.Request.ChildTarget is not { } target)
+        {
+            return false;
+        }
+        return Continuation.Children.Any(child =>
+            child.RequestEmission == operationId
+            && child.Process == target.Definition
+            && child.Continuation == target.Continuation
+            && (phase == ProcessCancellationFinalizationPhase.FinalizerActive
+                    && child.Purpose == ProcessChildPurpose.Compensation
+                    && child.Disposition == ProcessChildDisposition.Active
+                || phase == ProcessCancellationFinalizationPhase.WaitingForPropagatedChildren
+                    && child.Disposition == ProcessChildDisposition.CancellationRequested));
+    }
 
     /// <summary>Committed activation replay ledger ordered by attempt lineage and attempt-local sequence.</summary>
     public ImmutableArray<ProcessActivationCommitReceipt> Activations { get; }
@@ -619,7 +661,8 @@ public sealed class ProcessDurableCheckpoint
             Emissions,
             DurableOperations,
             CreatedAtUtc,
-            updatedAtUtc);
+            updatedAtUtc,
+            CompilationOptions);
 
     void ValidateEvidenceChronology()
     {

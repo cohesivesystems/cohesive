@@ -62,6 +62,8 @@ public static class PortableExecutionDiagnosticCodes
 /// types may be reused by exact declaration identity. Successful structural evidence may be reused for immutable
 /// observation storage; contract modifiers, type compatibility, names, and shapes remain checked for each invocation
 /// and supplied graph. Newly decoded storage requires fresh structural validation.
+/// Synchronous validation exclusively leases its working context. At most one cleared idle context is
+/// retained per thread; graph, diagnostic and traversal references are released after each call.
 /// </remarks>
 public static class PortableExecutionValidator
 {
@@ -83,7 +85,7 @@ public static class PortableExecutionValidator
         out bool requiresJsonRoundTrip)
     {
         ArgumentNullException.ThrowIfNull(value);
-        var context = new ValidationContext(graph, jsonDepthLimit);
+        using var context = ValidationContext.Rent(graph, jsonDepthLimit);
         context.ValidatePortableValue(value, location: context.Root);
         requiresJsonRoundTrip = context.RequiresJsonRoundTrip;
         return context.ToResult();
@@ -97,7 +99,7 @@ public static class PortableExecutionValidator
     public static DocumentValidationResult Validate(ValueContract contract, ShapeGraph? graph = null)
     {
         ArgumentNullException.ThrowIfNull(contract);
-        var context = new ValidationContext(graph);
+        using var context = ValidationContext.Rent(graph);
         context.ValidateContract(contract, location: context.Root);
         return context.ToResult();
     }
@@ -110,7 +112,7 @@ public static class PortableExecutionValidator
     public static DocumentValidationResult Validate(TypeRef type, ShapeGraph? graph = null)
     {
         ArgumentNullException.ThrowIfNull(type);
-        var context = new ValidationContext(graph);
+        using var context = ValidationContext.Rent(graph);
         context.ValidateType(type, location: context.Root);
         return context.ToResult();
     }
@@ -123,7 +125,7 @@ public static class PortableExecutionValidator
     public static DocumentValidationResult Validate(Expr expression, ShapeGraph? graph = null)
     {
         ArgumentNullException.ThrowIfNull(expression);
-        var context = new ValidationContext(graph);
+        using var context = ValidationContext.Rent(graph);
         context.ValidateExpression(expression, location: context.Root);
         return context.ToResult();
     }
@@ -151,18 +153,68 @@ public static class PortableExecutionValidator
         Unresolved
     }
 
-    sealed class ValidationContext(ShapeGraph? graph, int jsonDepthLimit = 0)
+    sealed class ValidationContext : IDisposable
     {
+        // Only cleared, idle owners are cached. Removing the owner before use makes nested validation
+        // rent independently; no graph, diagnostic or semantic result is thread-local.
+        [ThreadStatic] static ValidationContext? idle;
+        ShapeGraph? graph;
+        int jsonDepthLimit;
+
+        public static ValidationContext Rent(ShapeGraph? graph, int jsonDepthLimit = 0)
+        {
+            var context = idle ?? new ValidationContext();
+            idle = null;
+            context.graph = graph;
+            context.jsonDepthLimit = jsonDepthLimit;
+            return context;
+        }
+
         public bool RequiresJsonRoundTrip { get; private set; }
         const int MaximumValueCompatibilityDepth = 64;
-        public Location Root { get; } = new([], 0);
+        // Locations are synchronous traversal cursors and never escape this owner. Rent on first use;
+        // every validation entry point disposes the owner, including exceptions and invalid input.
+        Segment[]? segments;
+        public Location Root => new(this, 0);
 
-        readonly List<DocumentValidationDiagnostic> diagnostics = [];
-        readonly HashSet<TypeId> activeTypeDefinitions = [];
+        public void Dispose()
+        {
+            if (segments is { } owned)
+            {
+                segments = null;
+                ArrayPool<Segment>.Shared.Return(owned, clearArray: true);
+            }
+            graph = null;
+            jsonDepthLimit = 0;
+            RequiresJsonRoundTrip = false;
+            diagnostics = null;
+            activeTypeDefinitions = null;
+            namedTypeReferences = 0;
+            // A nested validation may have returned another owner first. Keep at most one per thread.
+            idle ??= this;
+        }
+
+        void SetSegment(int depth, Segment value)
+        {
+            if (segments is null) segments = ArrayPool<Segment>.Shared.Rent(8);
+            if (depth == segments.Length)
+            {
+                var expanded = ArrayPool<Segment>.Shared.Rent(checked(depth * 2));
+                segments.CopyTo(expanded, 0);
+                ArrayPool<Segment>.Shared.Return(segments, clearArray: true);
+                segments = expanded;
+            }
+            segments[depth] = value;
+        }
+
+        List<DocumentValidationDiagnostic>? diagnostics;
+        HashSet<TypeId>? activeTypeDefinitions;
         int namedTypeReferences;
 
+        int DiagnosticCount => diagnostics?.Count ?? 0;
+
         public DocumentValidationResult ToResult() =>
-            DocumentValidationResult.FromDiagnostics(diagnostics);
+            diagnostics is null ? DocumentValidationResult.Valid : DocumentValidationResult.FromDiagnostics(diagnostics);
 
         public void ValidatePortableValue(PortableValue value, Location location)
         {
@@ -175,6 +227,11 @@ public static class PortableExecutionValidator
                     Child(location, "state"));
                 return;
             }
+
+            if (value.Contract.Constraints is { } constraints
+                && value.State is PortableValueState.Concrete or PortableValueState.Null or PortableValueState.Missing or PortableValueState.Absent
+                && !ConstraintSemantics.IsSatisfied(value.Value ?? (value.State == PortableValueState.Null ? ObservationValue.Null : default), constraints, objectType: value.Contract.Type as ObjectTypeRef))
+                Error("constraint.violation", "The value violates its portable constraints.", Child(location, "value"));
 
             switch (value.State)
             {
@@ -240,6 +297,8 @@ public static class PortableExecutionValidator
                     Child(location, "nullability"));
             }
 
+            if (contract.Constraints is { } constraints) ValidateConstraints(constraints, Child(location, "constraints"));
+
             if (contract.Type is { } type)
                 ValidateType(type, Child(location, "type"));
 
@@ -280,7 +339,7 @@ public static class PortableExecutionValidator
 
             var reusable = type is ObjectTypeRef or ArrayTypeRef or EnumTypeRef;
             if (reusable && PortableInlineTypes.TryGet(type, out _)) return;
-            var diagnosticStart = diagnostics.Count;
+            var diagnosticStart = DiagnosticCount;
             var namedStart = namedTypeReferences;
 
             switch (type)
@@ -347,7 +406,7 @@ public static class PortableExecutionValidator
                     break;
             }
 
-            if (reusable && diagnostics.Count == diagnosticStart && namedTypeReferences == namedStart)
+            if (reusable && DiagnosticCount == diagnosticStart && namedTypeReferences == namedStart)
                 PortableInlineTypes.Get(type, static _ => true);
         }
 
@@ -620,7 +679,7 @@ public static class PortableExecutionValidator
 
         void ValidateTypeDefinition(TypeDefinition definition, Location location)
         {
-            if (!activeTypeDefinitions.Add(definition.Id))
+            if (!(activeTypeDefinitions ??= []).Add(definition.Id))
                 return;
 
             try
@@ -654,7 +713,7 @@ public static class PortableExecutionValidator
             }
             finally
             {
-                activeTypeDefinitions.Remove(definition.Id);
+                activeTypeDefinitions!.Remove(definition.Id);
             }
         }
 
@@ -963,7 +1022,7 @@ public static class PortableExecutionValidator
                 ApplyJsonRequirements(prepared, depth);
                 return prepared;
             }
-            var start = diagnostics.Count;
+            var start = DiagnosticCount;
             var structure = new ObservationStructure(-1,
                 value.Kind == ObservationValueKind.Bytes
                 || value.Kind == ObservationValueKind.String && RequiresJsonNormalization(value.String), 1);
@@ -1038,7 +1097,7 @@ public static class PortableExecutionValidator
                     break;
             }
             ApplyJsonRequirements(structure, depth);
-            if (owner is not null && structure.Nodes >= MinimumPreparedObservationNodes && diagnostics.Count == start)
+            if (owner is not null && structure.Nodes >= MinimumPreparedObservationNodes && DiagnosticCount == start)
                 ObservationStructures.Publish(owner, structure);
             return structure;
         }
@@ -1069,10 +1128,10 @@ public static class PortableExecutionValidator
                 while (fields.MoveNext())
                 {
                     var field = fields.Current;
-                    var start = diagnostics.Count;
+                    var start = DiagnosticCount;
                     structure = structure.Include(ValidateObservationField(field, location, depth));
-                    if (!canonical && diagnostics.Count != start)
-                        (failures ??= []).Add((field.Key, start, diagnostics.Count - start));
+                    if (!canonical && DiagnosticCount != start)
+                        (failures ??= []).Add((field.Key, start, DiagnosticCount - start));
                 }
                 if (failures is { Count: > 1 })
                     OrderObservationFailures(failures);
@@ -1086,7 +1145,7 @@ public static class PortableExecutionValidator
             // Order only diagnostic groups, never revisit invalid subtrees. Each group's nested
             // diagnostics already have depth-first ordering and rendered, independent locations.
             var start = failures[0].Start;
-            var count = diagnostics.Count - start;
+            var count = DiagnosticCount - start;
             failures.Sort(static (left, right) => StringComparer.Ordinal.Compare(left.Name, right.Name));
             var ordered = ArrayPool<DocumentValidationDiagnostic>.Shared.Rent(count);
             try
@@ -1094,9 +1153,9 @@ public static class PortableExecutionValidator
                 var next = 0;
                 foreach (var group in failures)
                     for (var index = 0; index < group.Count; index++)
-                        ordered[next++] = diagnostics[group.Start + index];
+                        ordered[next++] = diagnostics![group.Start + index];
                 for (var index = 0; index < count; index++)
-                    diagnostics[start + index] = ordered[index];
+                    diagnostics![start + index] = ordered[index];
             }
             finally
             {
@@ -1245,12 +1304,15 @@ public static class PortableExecutionValidator
             if (value.Kind != ObservationValueKind.Object || value.Fields is null)
                 return Compatibility.Incompatible;
 
+            if (!ConstraintSemantics.IsSatisfied(value, structural.Constraints, structural: structural)) return Compatibility.Incompatible;
             var result = Compatibility.Compatible;
             foreach (var field in structural.Fields)
             {
                 if (field is null || field.Type is null)
                     return Compatibility.Unresolved;
-                if (!value.Fields.TryGetValue(field.Name.Value, out var fieldValue))
+                var present = ConstraintSemantics.TryGetField(value.Fields, field.Name.Value, out var fieldValue);
+                if (!ConstraintSemantics.IsSatisfied(fieldValue, field.Constraints, objectType: field.Type as ObjectTypeRef)) return Compatibility.Incompatible;
+                if (!present)
                 {
                     if (field.Presence == FieldPresence.Required)
                         return Compatibility.Incompatible;
@@ -1307,12 +1369,15 @@ public static class PortableExecutionValidator
             if (value.Kind != ObservationValueKind.Object || value.Fields is null)
                 return Compatibility.Incompatible;
 
+            if (!ConstraintSemantics.IsSatisfied(value, shape.Constraints, shape: shape)) return Compatibility.Incompatible;
             var result = Compatibility.Compatible;
             foreach (var field in shape.Fields)
             {
                 if (field is null || field.Type is null)
                     return Compatibility.Unresolved;
-                if (!value.Fields.TryGetValue(field.Name.Value, out var fieldValue))
+                var present = value.Fields.TryGetValue(field.Name.Value, out var fieldValue);
+                if (!ConstraintSemantics.IsSatisfied(fieldValue, field.Constraints, objectType: field.Type as ObjectTypeRef)) return Compatibility.Incompatible;
+                if (!present)
                 {
                     if (field.Presence == FieldPresence.Required)
                         return Compatibility.Incompatible;
@@ -1366,7 +1431,7 @@ public static class PortableExecutionValidator
         };
 
         void Error(string code, string message, Location location) =>
-            diagnostics.Add(new(code, DiagnosticSeverity.Error, message, location.ToString()));
+            (diagnostics ??= []).Add(new(code, DiagnosticSeverity.Error, message, location.ToString()));
 
         static Location Child(Location location, string segment) => location.Append(new(segment, 0));
         static Location Index(Location location, int index) => location.Append(new(null, index));
@@ -1375,17 +1440,17 @@ public static class PortableExecutionValidator
 
         // Locations are traversal-scoped cursors, never retained. A child overwrites only its depth;
         // ancestors remain intact. Error eagerly snapshots a pointer before traversal continues.
-        public readonly struct Location(List<Segment> segments, int depth)
+        public readonly struct Location(ValidationContext owner, int depth)
         {
 #if DEBUG
-            readonly Segment[] expectedPrefix = segments.Take(depth).ToArray();
+            readonly Segment[] expectedPrefix = depth == 0 ? [] : owner.segments!.AsSpan(0, depth).ToArray();
 #endif
             [Conditional("DEBUG")]
             void AssertCurrent()
             {
 #if DEBUG
                 for (var index = 0; index < depth; index++)
-                    Debug.Assert(segments[index] == expectedPrefix[index],
+                    Debug.Assert(owner.segments![index] == expectedPrefix[index],
                         "A validation location was reused after a sibling overwrote its cursor. Build and consume child locations in traversal order.");
 #endif
             }
@@ -1393,11 +1458,8 @@ public static class PortableExecutionValidator
             public Location Append(Segment segment)
             {
                 AssertCurrent();
-                if (segments.Count == depth)
-                    segments.Add(segment);
-                else
-                    segments[depth] = segment;
-                return new(segments, depth + 1);
+                owner.SetSegment(depth, segment);
+                return new(owner, depth + 1);
             }
 
             public override string ToString()
@@ -1409,7 +1471,7 @@ public static class PortableExecutionValidator
                 for (var index = 0; index < depth; index++)
                 {
                     builder.Append('/');
-                    var segment = segments[index];
+                    var segment = owner.segments![index];
                     if (segment.Name is null)
                         builder.Append(segment.Index.ToString(CultureInfo.InvariantCulture));
                     else

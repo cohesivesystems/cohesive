@@ -3,7 +3,9 @@ using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.Buffers;
 using System.Globalization;
+using System.Linq.Expressions;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -52,13 +54,62 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
             return prepared;
         });
 
+    // Binds only exact CLR property bags whose entire projection is known. Keep the regular
+    // projection's property order and exception behavior even when the layout order differs.
+    internal delegate void ScalarProjection(object source, ObservationValue[] values, int offset);
+
+    internal static ScalarProjection? CompileCompleteScalarProjection(Type type, ObservationLayout layout)
+    {
+        if (!RuntimeFeature.IsDynamicCodeSupported || !type.IsClass || type.IsAbstract
+            || type == typeof(string) || typeof(Uri).IsAssignableFrom(type)
+            || typeof(IEnumerable).IsAssignableFrom(type) || typeof(JsonNode).IsAssignableFrom(type)
+            || type == typeof(JsonDocument) || UsesDeclaredJsonConversion(type))
+            return null;
+
+        var properties = GetProjectionProperties(type);
+        if (properties.Length != layout.Count)
+            return null;
+
+        var source = Expression.Parameter(typeof(object), "source");
+        var values = Expression.Parameter(typeof(ObservationValue[]), "values");
+        var offset = Expression.Parameter(typeof(int), "offset");
+        var instance = Expression.Convert(source, type);
+        var exception = Expression.Parameter(typeof(Exception), "exception");
+        var wrapper = typeof(TargetInvocationException).GetConstructor([typeof(Exception)])!;
+        var occupied = new bool[layout.Count];
+        List<Expression> steps = [];
+        foreach (var property in properties)
+        {
+            var propertyType = property.Property.PropertyType;
+            if (property.UseDeclaredJson || property.Property.GetMethod is not { IsPublic: true }
+                || string.IsNullOrWhiteSpace(property.Name)
+                || !layout.TryGetOrdinal(property.Name, out var ordinal) || occupied[ordinal])
+                return null;
+
+            var factory = propertyType == typeof(string) ? nameof(FromString)
+                : propertyType == typeof(decimal) ? nameof(FromDecimal)
+                : propertyType == typeof(int) ? nameof(FromInt64) : null;
+            if (factory is null)
+                return null;
+
+            occupied[ordinal] = true;
+            var get = Expression.TryCatch(Expression.Property(instance, property.Property),
+                Expression.Catch(exception, Expression.Throw(Expression.New(wrapper, exception), propertyType)));
+            steps.Add(Expression.Assign(Expression.ArrayAccess(values, Expression.Add(offset, Expression.Constant(ordinal))),
+                Expression.Call(typeof(ObservationValue), factory, Type.EmptyTypes,
+                    propertyType == typeof(int) ? Expression.Convert(get, typeof(long)) : get)));
+        }
+        return Expression.Lambda<ScalarProjection>(Expression.Block(typeof(void), steps), source, values, offset).Compile();
+    }
+
     readonly ScalarPayload scalar;
     readonly object? reference;
 
     // Composite storage is immutable after construction: public inputs are snapshotted or
     // use framework immutable collections. Identity scopes derived structural evidence only.
+    // A page identifies many rows. Caching evidence under its identity would mix them.
     internal object? CompositeStorage => Kind is ObservationValueKind.Object or ObservationValueKind.Array
-        ? reference : null;
+        && reference is not OrdinalPage ? reference : null;
 
     /// <summary>Creates a value whose active payload is selected by <paramref name="kind"/>.</summary>
     /// <param name="kind">The logical value kind that selects the active payload.</param>
@@ -162,7 +213,8 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     /// Object payload when <see cref="Kind"/> is <see cref="ObservationValueKind.Object"/>.
     /// </summary>
     public IReadOnlyDictionary<string, ObservationValue>? Fields =>
-        reference as IReadOnlyDictionary<string, ObservationValue>;
+        reference is OrdinalPage page ? page.View((int)scalar.Int64)
+            : reference as IReadOnlyDictionary<string, ObservationValue>;
 
     /// <summary>
     /// Immutable array payload when <see cref="Kind"/> is <see cref="ObservationValueKind.Array"/>.
@@ -216,18 +268,84 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     public ObservationValue WithFields(IEnumerable<KeyValuePair<FieldPath, ObservationValue>> assignments)
     {
         ArgumentNullException.ThrowIfNull(assignments);
-        using var enumerator = assignments.GetEnumerator();
-        if (!enumerator.MoveNext()) return this;
+        switch (assignments)
+        {
+            case KeyValuePair<FieldPath, ObservationValue>[] array: return WithFieldSpan(array);
+            case ArraySegment<KeyValuePair<FieldPath, ObservationValue>> segment: return WithFieldSpan(segment);
+            case ImmutableArray<KeyValuePair<FieldPath, ObservationValue>> immutable: return WithFieldSpan(immutable.AsSpan());
+            case List<KeyValuePair<FieldPath, ObservationValue>> list: return WithFieldSpan(CollectionsMarshal.AsSpan(list));
+        }
+        // Other sequences are buffered once into pooled storage, so every form shares one implementation.
+        var buffer = ArrayPool<KeyValuePair<FieldPath, ObservationValue>>.Shared.Rent(
+            assignments.TryGetNonEnumeratedCount(out var known) ? Math.Max(known, 1) : 8);
+        var count = 0;
+        try
+        {
+            foreach (var assignment in assignments)
+            {
+                if (count == buffer.Length)
+                {
+                    var grown = ArrayPool<KeyValuePair<FieldPath, ObservationValue>>.Shared.Rent(buffer.Length * 2);
+                    buffer.AsSpan(0, count).CopyTo(grown);
+                    ArrayPool<KeyValuePair<FieldPath, ObservationValue>>.Shared.Return(buffer, clearArray: true);
+                    buffer = grown;
+                }
+                buffer[count++] = assignment;
+            }
+            return WithFieldSpan(buffer.AsSpan(0, count));
+        }
+        finally
+        {
+            ArrayPool<KeyValuePair<FieldPath, ObservationValue>>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    // The single WithFields implementation. Direct fields need no assignment tree: one owned copy receives the
+    // ordered updates. Nested paths prepare each touched object once. The span is read and never retained.
+    ObservationValue WithFieldSpan(ReadOnlySpan<KeyValuePair<FieldPath, ObservationValue>> assignments)
+    {
+        if (assignments.IsEmpty) return this;
         if (Kind is not (ObservationValueKind.Object or ObservationValueKind.Null or ObservationValueKind.Undefined))
             throw new InvalidOperationException($"Value kind '{Kind}' cannot be updated as an object.");
-        var root = new AssignmentObject(this);
-        do
+        var direct = true;
+        foreach (var assignment in assignments)
+            if (assignment.Key.Segments.IsDefaultOrEmpty || !assignment.Key.TryGetDirectFieldName(out var name)
+                || string.IsNullOrWhiteSpace(name)) { direct = false; break; }
+        if (direct)
         {
-            var assignment = enumerator.Current;
+            var fields = Kind == ObservationValueKind.Object ? Fields : null;
+            var owned = new Dictionary<string, ObservationValue>((fields?.Count ?? 0) + assignments.Length, StringComparer.Ordinal);
+            if (fields is not null)
+            {
+                // The shared storage traversal copies built-in stores through their unboxed enumerators.
+                var copier = new FieldDictionaryCopier(owned);
+                ObservationFieldTraversal.Visit(fields, ref copier);
+            }
+            foreach (var assignment in assignments)
+            {
+                assignment.Key.TryGetDirectFieldName(out var name);
+                if (assignment.Value.Kind == ObservationValueKind.Undefined) owned.Remove(name);
+                else owned[name] = assignment.Value;
+            }
+            return FromOwnedObjectInOrdinalOrder(owned);
+        }
+        var root = new AssignmentObject(this);
+        foreach (var assignment in assignments)
+        {
             if (assignment.Key.Segments.IsDefaultOrEmpty) throw new ArgumentException("An object assignment requires a non-empty field path.", "path");
             root.Set(assignment.Key, 0, assignment.Value);
-        } while (enumerator.MoveNext());
+        }
         return root.Freeze();
+    }
+
+    readonly struct FieldDictionaryCopier(Dictionary<string, ObservationValue> target) : IObservationFieldVisitor
+    {
+        public void Visit<TEnumerator>(TEnumerator fields, bool canonical)
+            where TEnumerator : IEnumerator<KeyValuePair<string, ObservationValue>>
+        {
+            try { while (fields.MoveNext()) target.Add(fields.Current.Key, fields.Current.Value); }
+            finally { fields.Dispose(); }
+        }
     }
 
     sealed class AssignmentObject
@@ -369,7 +487,8 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     {
         if (fields is null)
             return null;
-        if (fields is OrdinalObservationFields or SmallObservationFields or OwnedObservationFields)
+        // Retain owned immutable storage, including nested views over it, exactly as supplied.
+        if (ObservationFieldStorage.Of(fields).IsOwnedImmutable)
             return fields;
         if (fields.Count == 0)
             return EmptyObjectValues;
@@ -585,6 +704,33 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     }
 
     internal static ObservationValue FromOwnedObject(Dictionary<string, ObservationValue> values) => new(values);
+
+    // A complete row uses the otherwise inactive scalar payload for its slot offset.
+    // The writer transfers each range once and may continue filling later ranges.
+    internal sealed class OrdinalPage(Observation.CompleteProjectionAdmission admission, ObservationValue[] slots)
+    {
+        internal ObservationValue Admit(int offset)
+        {
+            admission.ValidateRow(slots, offset);
+            return new(this, offset);
+        }
+
+        internal bool TryRead(int offset, string name, out ObservationValue value)
+        {
+            value = admission.Layout.TryGetOrdinal(name, out var ordinal) ? slots[offset + ordinal] : default;
+            return value.Kind != ObservationValueKind.Undefined;
+        }
+
+        internal OrdinalObservationFields View(int offset) => new(admission.Layout,
+            ImmutableCollectionsMarshal.AsImmutableArray(slots), admission.Layout.Count, offset);
+    }
+
+    ObservationValue(OrdinalPage page, int offset)
+    {
+        Kind = ObservationValueKind.Object;
+        scalar = new((long)offset);
+        reference = page;
+    }
 
     internal static ObservationValue FromOrdinalFields(OrdinalObservationFields fields) => new(fields);
 
@@ -918,11 +1064,18 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         return FromDouble(value);
     }
 
+    // Reflection facts only; every projected value is still converted per call.
+    static readonly WeakPreparationCache<Type, bool> DeclaredJsonConversionByType = new();
+
+    static bool UsesDeclaredJsonConversion(Type type) =>
+        DeclaredJsonConversionByType.Get(type, static owner =>
+            owner.GetCustomAttribute<JsonConverterAttribute>(inherit: true) is not null
+            || PortableJsonValueAttribute.TryGetKind(owner, out _));
+
     static bool TryProjectJsonConvertedValue(object value, out ObservationValue observed)
     {
         var type = value.GetType();
-        if (type.GetCustomAttribute<JsonConverterAttribute>(inherit: true) is null
-            && !PortableJsonValueAttribute.TryGetKind(type, out _))
+        if (!UsesDeclaredJsonConversion(type))
         {
             observed = default;
             return false;
@@ -1597,13 +1750,15 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     public bool TryGetProperty(string propertyName, out ObservationValue value)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(propertyName);
-        if (Kind != ObservationValueKind.Object || Fields is null)
+        if (reference is OrdinalPage page)
+            return page.TryRead((int)scalar.Int64, propertyName, out value);
+        if (reference is not IReadOnlyDictionary<string, ObservationValue> fields)
         {
             value = default;
             return false;
         }
 
-        return Fields.TryGetValue(propertyName, out value);
+        return fields.TryGetValue(propertyName, out value);
     }
 
     /// <summary>

@@ -91,11 +91,29 @@ public sealed class EphemeralProcessExecutorTests
     public void UnsupportedDemandsAreRejectedBeforeAnyExecution()
     {
         var waiting = Plan(cut: true);
-        Assert.Equal("processes.ephemeral.constructUnsupported", Assert.Single(EphemeralProcessExecutor.Validate(waiting).Diagnostics).Code);
+        var diagnostics = EphemeralProcessExecutor.Validate(waiting).Diagnostics;
+        Assert.Contains(diagnostics, d => d.Code == "processes.ephemeral.constructUnsupported");
+        Assert.Contains(diagnostics, d => d.Message.Contains("checkpointPersistence", StringComparison.Ordinal));
+        Assert.Contains(diagnostics, d => d.Message.Contains("continuationRestoration", StringComparison.Ordinal));
         Assert.Throws<ArgumentException>(() => new EphemeralProcessExecutor(waiting));
         var atomic = Plan(atomic: true);
         Assert.Equal("processes.ephemeral.atomicScopeUnsupported", Assert.Single(EphemeralProcessExecutor.Validate(atomic).Diagnostics).Code);
         Assert.Throws<ArgumentException>(() => new EphemeralProcessExecutor(atomic));
+    }
+
+    [Fact]
+    public async Task RawHostCannotBypassAtomicAdmission()
+    {
+        var plan = Plan(atomic: true);
+        var host = new Host();
+        var state = ProcessReferenceInterpreter.Create(plan, new(new("one"), new("attempt")), Value("input"));
+        var activation = new ProcessActivation(new("start"), ProcessActivationCause.Start, DateTimeOffset.UtcNow,
+            new(new("tests", "tenant"), new("one"),
+                new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal), Provenance));
+        var failure = await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await ProcessReferenceInterpreter.ActivateAsync(OperationContext.Create(), plan, state, activation, host));
+        Assert.Contains("atomicBindingRequired", failure.Message);
+        Assert.Equal(0, host.Writes);
     }
 
     [Fact]

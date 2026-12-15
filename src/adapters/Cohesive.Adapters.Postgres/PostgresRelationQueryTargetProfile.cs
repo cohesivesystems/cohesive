@@ -20,15 +20,15 @@ public static class PostgresRelationQueryTargetProfile
     /// <summary>Stable PostgreSQL SQL interpretation-target identity.</summary>
     public static RelationQueryTargetId Target { get; } = new("cohesive.adapters.postgres.sql");
 
-    /// <summary>Stable canonical v2 native-SQL capability-profile identity.</summary>
+    /// <summary>Stable canonical v3 native-SQL capability-profile identity.</summary>
     public static RelationQueryTargetProfileId ProfileId { get; } = new(
-        "cohesive.adapters.postgres.sql/canonical-v2");
+        "cohesive.adapters.postgres.sql/canonical-v3");
 
     /// <summary>Stable convention set used by the default PostgreSQL realization and binding policy.</summary>
     public const string DefaultConventionSetVersion =
         "cohesive.adapters.postgres.sql/semantic-path-conventions/v1";
 
-    /// <summary>Maximum page size accepted by the canonical v2 target profile.</summary>
+    /// <summary>Maximum page size accepted by the canonical v3 target profile.</summary>
     public const int MaximumPageSize = 1_000;
 
     /// <summary>Boundary requiring all participating tables to reside in one PostgreSQL database execution domain.</summary>
@@ -51,7 +51,7 @@ public static class PostgresRelationQueryTargetProfile
     public static RelationQueryOperatingBoundaryId HomogeneousTemporalDomainBoundary { get; } = new(
         "postgres/boundary/homogeneous-temporal-domain");
 
-    /// <summary>Boundary requiring explicit exact numeric aggregate-domain evidence.</summary>
+    /// <summary>Boundary requiring exact accumulation and representable aggregate results.</summary>
     public static RelationQueryOperatingBoundaryId ExactNumericAggregateDomainBoundary { get; } = new(
         "postgres/boundary/exact-numeric-aggregate-domain");
 
@@ -62,6 +62,9 @@ public static class PostgresRelationQueryTargetProfile
     /// <summary>Boundary limiting rooted non-set relation execution to one supplied root per invocation.</summary>
     public static RelationQueryOperatingBoundaryId SuppliedRelationRootBoundary { get; } = new(
         "postgres/boundary/supplied-relation-root");
+
+    /// <summary>Boundary restricting exact contributor columns to row-preserving query topologies.</summary>
+    public static RelationQueryOperatingBoundaryId ContributorRowsBoundary { get; } = new("postgres/boundary/row-preserving-contributors");
 
     /// <summary>Boundary requiring a stable unique final ordering key.</summary>
     public static RelationQueryOperatingBoundaryId StableOrderingBoundary { get; } = new(
@@ -104,6 +107,8 @@ public static class PostgresRelationQueryTargetProfile
     {
         ImmutableArray<RelationQueryOperatingBoundary> boundaries =
         [
+            new(ContributorRowsBoundary, RelationQueryOperatingBoundaryKind.RowPreservingTopology,
+                description: "Exact source identities must survive query-row projection and joins; collapsing operators require a separate contributor-set realization."),
             new(
                 SingleDatabaseBoundary,
                 RelationQueryOperatingBoundaryKind.SingleSource,
@@ -127,7 +132,7 @@ public static class PostgresRelationQueryTargetProfile
             new(
                 ExactNumericAggregateDomainBoundary,
                 RelationQueryOperatingBoundaryKind.ExactNumericAggregateDomain,
-                description: "Persisted binding evidence proves exact canonical decimal aggregate intermediates and results."),
+                description: "Integer sums use exact accumulation and checked results. Decimal aggregates require persisted range evidence."),
             new(
                 ExactTemporalDomainBoundary,
                 RelationQueryOperatingBoundaryKind.ExactTemporalDomain,
@@ -222,7 +227,7 @@ public static class PostgresRelationQueryTargetProfile
             [RelationQueryCompilationProvenance.CurrentCompilerProfile],
             evidence,
             boundaries,
-            "Canonical PostgreSQL SQL v2: exact rows, aggregations, and statement-local source acquisition over co-located tables, including relationship, explicit inner/left, and valid-time joins, within binding-proven boundaries.");
+            "Canonical PostgreSQL SQL v3: exact rows, aggregations, and statement-local source acquisition over co-located tables, including relationship, explicit inner/left, and valid-time joins, within binding-proven boundaries.");
     }
 
     static ImmutableArray<RelationQueryOperatingBoundaryId> LogicalBoundaries(
@@ -256,6 +261,7 @@ public static class PostgresRelationQueryTargetProfile
                     ExactNumericAggregateDomainBoundary
                 ],
             RelationQueryLogicalCapabilityKind.AggregateGrouping
+                or RelationQueryLogicalCapabilityKind.AllAggregate
                 or RelationQueryLogicalCapabilityKind.MinimumAggregate
                 or RelationQueryLogicalCapabilityKind.MaximumAggregate
                 =>
@@ -346,6 +352,8 @@ public static class PostgresRelationQueryTargetProfile
             yield return ExprCapabilities.ForAggregate(aggregate);
         }
 
+        yield return ExprCapabilities.ForFunction(ExprFunctionNames.Coalesce);
+        yield return ExprCapabilities.ForFunction(ExprFunctionNames.WidenInt64);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.EndsWith);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.StartsWith);
         yield return ExprCapabilities.ForFunction(ExprFunctionNames.TextContains);
@@ -372,7 +380,8 @@ public static class PostgresRelationQueryTargetProfile
             ];
         }
 
-        if (expression == ExprCapabilities.ForAggregate(AggregateOperator.Min)
+        if (expression == ExprCapabilities.ForAggregate(AggregateOperator.All)
+            || expression == ExprCapabilities.ForAggregate(AggregateOperator.Min)
             || expression == ExprCapabilities.ForAggregate(AggregateOperator.Max))
         {
             return
@@ -396,6 +405,7 @@ public static class PostgresRelationQueryTargetProfile
         }
         if (expression == ExprCapabilities.ForUnary(UnaryOperator.Not)
             || expression == ExprCapabilities.Conditional
+            || expression == ExprCapabilities.ForFunction(ExprFunctionNames.WidenInt64)
             || expression == ExprCapabilities.ForFunction(ExprFunctionNames.EndsWith)
             || expression == ExprCapabilities.ForFunction(ExprFunctionNames.StartsWith)
             || expression == ExprCapabilities.ForFunction(ExprFunctionNames.TextContains)
@@ -432,6 +442,8 @@ public static class PostgresRelationQueryTargetProfile
     static ImmutableArray<RelationQueryOperatingBoundaryId> GuaranteeBoundaries(
         RelationQueryGuaranteeCapabilityKind guarantee) => guarantee switch
         {
+            RelationQueryGuaranteeCapabilityKind.OccurrenceProvenance =>
+                [SingleDatabaseBoundary, CompleteInputEvidenceBoundary, ContributorRowsBoundary],
             RelationQueryGuaranteeCapabilityKind.MissingNullDistinction =>
                 [
                     SingleDatabaseBoundary,
@@ -526,6 +538,7 @@ public static class PostgresRelationQueryTargetProfile
         RelationQueryLogicalCapabilityKind.AggregateGrouping,
         RelationQueryLogicalCapabilityKind.AggregateFilter,
         RelationQueryLogicalCapabilityKind.CountAggregate,
+        RelationQueryLogicalCapabilityKind.AllAggregate,
         RelationQueryLogicalCapabilityKind.SumAggregate,
         RelationQueryLogicalCapabilityKind.MinimumAggregate,
         RelationQueryLogicalCapabilityKind.MaximumAggregate,
@@ -571,6 +584,8 @@ public static class PostgresRelationQueryTargetProfile
         RelationQueryStructuralCapabilityRole Role,
         RelationQueryStructuralPathKind Path)> StructuralCapabilities =>
     [
+        (RelationQueryStructuralCapabilityRole.OccurrenceEvidenceReconstruction, RelationQueryStructuralPathKind.TopLevelField),
+        (RelationQueryStructuralCapabilityRole.OccurrenceEvidenceReconstruction, RelationQueryStructuralPathKind.NestedField),
         (RelationQueryStructuralCapabilityRole.BindingRead, RelationQueryStructuralPathKind.TopLevelField),
         (RelationQueryStructuralCapabilityRole.BindingRead, RelationQueryStructuralPathKind.NestedField),
         (RelationQueryStructuralCapabilityRole.ProjectionTarget, RelationQueryStructuralPathKind.TopLevelField),
@@ -586,6 +601,7 @@ public static class PostgresRelationQueryTargetProfile
 
     static ImmutableArray<RelationQueryGuaranteeCapabilityKind> GuaranteeCapabilities =>
     [
+        RelationQueryGuaranteeCapabilityKind.OccurrenceProvenance,
         RelationQueryGuaranteeCapabilityKind.MissingNullDistinction,
         RelationQueryGuaranteeCapabilityKind.AbsenceAvailabilityFailureDistinction,
         RelationQueryGuaranteeCapabilityKind.JoinMembership,
@@ -625,6 +641,7 @@ public static class PostgresRelationQueryTargetProfile
     static ImmutableArray<AggregateOperator> SupportedAggregateOperators =>
     [
         AggregateOperator.Count,
+        AggregateOperator.All,
         AggregateOperator.Sum,
         AggregateOperator.Min,
         AggregateOperator.Max,

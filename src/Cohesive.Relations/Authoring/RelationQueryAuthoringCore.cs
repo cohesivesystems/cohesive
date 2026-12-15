@@ -1,3 +1,4 @@
+using Cohesive.Authoring;
 using System.Collections.Immutable;
 using Cohesive.Relations.IR;
 using Cohesive.Relations.Model;
@@ -58,7 +59,7 @@ public sealed partial class RelationQueryAuthoringCore
         FieldPresence presence = FieldPresence.Required,
         ObservationValue? defaultValue = null,
         QueryParameterId? id = null,
-        RelationQueryAuthoringSource? source = null)
+        AuthoringSource? source = null)
     {
         var selected = SelectParameterId(id, source);
         var definition = new QueryParameterDefinition(selected.Id, type, presence, defaultValue);
@@ -86,8 +87,8 @@ public sealed partial class RelationQueryAuthoringCore
         QualifiedShapeId shape,
         QueryNodeId? nodeId = null,
         ValueBindingId? bindingId = null,
-        RelationQueryAuthoringSource? source = null,
-        RelationQueryAuthoringSource? bindingSource = null)
+        AuthoringSource? source = null,
+        AuthoringSource? bindingSource = null)
     {
         var selectedNode = SelectNodeId(RelationQueryWireNames.SourceNode, nodeId, source);
         var selectedBinding = SelectBindingId(selectedNode.Id, "source", bindingId, bindingSource ?? source);
@@ -112,8 +113,8 @@ public sealed partial class RelationQueryAuthoringCore
         RelationQueryNodeHandle<TInput> input,
         Expr predicate,
         QueryNodeId? nodeId = null,
-        RelationQueryAuthoringSource? source = null,
-        RelationQueryAuthoringSource? predicateSource = null)
+        AuthoringSource? source = null,
+        AuthoringSource? predicateSource = null)
         where TInput : LogicalQueryNode
     {
         RequireNode(input, nameof(input));
@@ -152,8 +153,8 @@ public sealed partial class RelationQueryAuthoringCore
         QueryInputRequirement requirement = QueryInputRequirement.Required,
         QueryNodeId? nodeId = null,
         ValueBindingId? resultBindingId = null,
-        RelationQueryAuthoringSource? source = null,
-        RelationQueryAuthoringSource? bindingSource = null)
+        AuthoringSource? source = null,
+        AuthoringSource? bindingSource = null)
         where TInput : LogicalQueryNode
     {
         RequireNode(input, nameof(input));
@@ -195,8 +196,8 @@ public sealed partial class RelationQueryAuthoringCore
         JoinKind kind,
         Expr predicate,
         QueryNodeId? nodeId = null,
-        RelationQueryAuthoringSource? source = null,
-        RelationQueryAuthoringSource? predicateSource = null)
+        AuthoringSource? source = null,
+        AuthoringSource? predicateSource = null)
         where TLeft : LogicalQueryNode
         where TRight : LogicalQueryNode
     {
@@ -236,9 +237,9 @@ public sealed partial class RelationQueryAuthoringCore
         Expr correlation,
         TemporalJoinMatch match,
         QueryNodeId? nodeId = null,
-        RelationQueryAuthoringSource? source = null,
-        RelationQueryAuthoringSource? correlationSource = null,
-        RelationQueryAuthoringSource? matchSource = null)
+        AuthoringSource? source = null,
+        AuthoringSource? correlationSource = null,
+        AuthoringSource? matchSource = null)
         where TLeft : LogicalQueryNode
         where TRight : LogicalQueryNode
     {
@@ -276,9 +277,9 @@ public sealed partial class RelationQueryAuthoringCore
         TypeRef itemType,
         QueryNodeId? nodeId = null,
         ValueBindingId? itemBindingId = null,
-        RelationQueryAuthoringSource? source = null,
-        RelationQueryAuthoringSource? bindingSource = null,
-        RelationQueryAuthoringSource? collectionSource = null,
+        AuthoringSource? source = null,
+        AuthoringSource? bindingSource = null,
+        AuthoringSource? collectionSource = null,
         QualifiedShapeId? itemShape = null)
         where TInput : LogicalQueryNode
     {
@@ -317,8 +318,8 @@ public sealed partial class RelationQueryAuthoringCore
         ImmutableArray<RelationQueryProjectionAssignment> assignments,
         QueryNodeId? nodeId = null,
         ValueBindingId? resultBindingId = null,
-        RelationQueryAuthoringSource? source = null,
-        RelationQueryAuthoringSource? bindingSource = null)
+        AuthoringSource? source = null,
+        AuthoringSource? bindingSource = null)
         where TInput : LogicalQueryNode
     {
         RequireNode(input, nameof(input));
@@ -380,7 +381,7 @@ public sealed partial class RelationQueryAuthoringCore
         RelationQueryNodeHandle<TInput> input,
         ImmutableArray<RelationQueryExpressionInput> keys = default,
         QueryNodeId? nodeId = null,
-        RelationQueryAuthoringSource? source = null)
+        AuthoringSource? source = null)
         where TInput : LogicalQueryNode
     {
         RequireNode(input, nameof(input));
@@ -424,8 +425,8 @@ public sealed partial class RelationQueryAuthoringCore
         ImmutableArray<RelationQueryAggregateAssignment> aggregates = default,
         QueryNodeId? nodeId = null,
         ValueBindingId? resultBindingId = null,
-        RelationQueryAuthoringSource? source = null,
-        RelationQueryAuthoringSource? bindingSource = null)
+        AuthoringSource? source = null,
+        AuthoringSource? bindingSource = null)
         where TInput : LogicalQueryNode
     {
         RequireNode(input, nameof(input));
@@ -536,7 +537,7 @@ public sealed partial class RelationQueryAuthoringCore
         RelationQueryNodeHandle<TInput> input,
         ImmutableArray<RelationQueryOrderingInput> orderings,
         QueryNodeId? nodeId = null,
-        RelationQueryAuthoringSource? source = null)
+        AuthoringSource? source = null)
         where TInput : LogicalQueryNode
     {
         RequireNode(input, nameof(input));
@@ -577,7 +578,7 @@ public sealed partial class RelationQueryAuthoringCore
         RelationQueryNodeHandle<TInput> input,
         QueryPageDefinition page,
         QueryNodeId? nodeId = null,
-        RelationQueryAuthoringSource? source = null)
+        AuthoringSource? source = null)
         where TInput : LogicalQueryNode
     {
         RequireNode(input, nameof(input));
@@ -611,7 +612,7 @@ public sealed partial class RelationQueryAuthoringCore
     public RelationQueryResultHandle<RowsQueryResultDefinition> Rows<TInput>(
         RelationQueryNodeHandle<TInput> input,
         QueryResultId? id = null,
-        RelationQueryAuthoringSource? source = null)
+        AuthoringSource? source = null)
         where TInput : LogicalQueryNode
     {
         RequireNode(input, nameof(input));
@@ -637,7 +638,7 @@ public sealed partial class RelationQueryAuthoringCore
     public RelationQueryResultHandle<AggregationQueryResultDefinition> Aggregation<TInput>(
         RelationQueryNodeHandle<TInput> input,
         QueryResultId? id = null,
-        RelationQueryAuthoringSource? source = null)
+        AuthoringSource? source = null)
         where TInput : LogicalQueryNode
     {
         RequireNode(input, nameof(input));
@@ -665,7 +666,7 @@ public sealed partial class RelationQueryAuthoringCore
         QueryId id,
         QueryName name,
         ImmutableArray<RelationQueryResultHandle> results,
-        RelationQueryAuthoringSource? source = null)
+        AuthoringSource? source = null)
     {
         RequireEntries(results, nameof(results), "Query results");
         foreach (var result in results)
@@ -730,26 +731,16 @@ public sealed partial class RelationQueryAuthoringCore
         RelationOutputMode mode,
         Expr? key = null,
         ImmutableArray<InvariantDefinition> invariants = default,
-        RelationQueryAuthoringSource? source = null,
-        RelationQueryAuthoringSource? keySource = null,
-        ImmutableArray<RelationQueryAuthoringSource?> invariantSources = default)
+        AuthoringSource? source = null,
+        AuthoringSource? keySource = null,
+        ImmutableArray<AuthoringSource?> invariantSources = default)
         where TOutput : LogicalQueryNode
     {
         RequireBinding(root, nameof(root));
         RequireNode(output, nameof(output));
         invariants = NormalizeEntries(invariants, nameof(invariants), "Relation invariants");
-        if (!invariantSources.IsDefault && invariantSources.Length != invariants.Length)
-        {
-            throw new ArgumentException(
-                "Invariant source attribution must contain one entry per relation invariant.",
-                nameof(invariantSources));
-        }
-        var terminalExpressions = ImmutableArray.CreateBuilder<Expr>(invariants.Length + (key is null ? 0 : 1));
-        if (key is not null)
-            terminalExpressions.Add(key);
-        foreach (var invariant in invariants)
-            terminalExpressions.Add(invariant.Expression);
-        var selectedBody = CreateBody([output.Id], terminalExpressions.ToImmutable());
+        RequireInvariantSources(invariants, invariantSources);
+        var selectedBody = CreateBody([output.Id], TerminalExpressions(key, invariants));
         IRRelationDefinition definition = new(
             id,
             name,
@@ -758,32 +749,14 @@ public sealed partial class RelationQueryAuthoringCore
             new RelationOutputDefinition(output.Id, outputShape, mode, key),
             invariants);
         var validation = RelationQueryDefinitionValidator.Validate(definition);
-        List<RelationQueryAuthoringSourceDecision> terminalSources = [];
-        if (TerminalSource(RelationQueryWireNames.RelationDefinition, id.Value, source) is { } terminal)
-            terminalSources.Add(terminal);
-        var effectiveKeySource = keySource ?? source;
-        if (key is not null && effectiveKeySource is not null)
-        {
-            terminalSources.Add(new(
-                RelationQueryAuthoringDecisionKind.Expression,
-                id.Value,
-                effectiveKeySource,
-                "output/key"));
-        }
-        for (var index = 0; index < invariants.Length; index++)
-        {
-            var invariantSource = invariantSources.IsDefault
-                ? source
-                : invariantSources[index] ?? source;
-            if (invariantSource is not null)
-            {
-                terminalSources.Add(new(
-                    RelationQueryAuthoringDecisionKind.Expression,
-                    id.Value,
-                    invariantSource,
-                    $"invariants/{index}/expression"));
-            }
-        }
+        var terminalSources = TerminalSourceDecisions(
+            RelationQueryWireNames.RelationDefinition,
+            id.Value,
+            source,
+            key,
+            keySource,
+            invariants,
+            invariantSources);
 
         return new(
             definition,
@@ -993,6 +966,8 @@ public sealed partial class RelationQueryAuthoringCore
         }
     }
 
+    internal bool HasAggregateAncestry(QueryNodeId id) => RelationQueryDefinitionValidator.HasAggregateAncestry(nodesById, id);
+
     internal bool IsBindingVisible<TNode>(
         RelationQueryNodeHandle<TNode> node,
         RelationQueryBindingHandle binding)
@@ -1054,13 +1029,23 @@ public sealed partial class RelationQueryAuthoringCore
         IReadOnlySet<string> includedResults,
         IReadOnlySet<string> includedBodyTargets,
         params RelationQueryAuthoringSourceDecision?[] additionalSources) =>
+        CreateManifest(includedResults, includedBodyTargets, [], additionalSources);
+
+    // Terminal-owned identities (for example a draft projection that is not a node in this core) are appended to the
+    // identities selected from the authored body.
+    RelationQueryAuthoringManifest CreateManifest(
+        IReadOnlySet<string> includedResults,
+        IReadOnlySet<string> includedBodyTargets,
+        IEnumerable<RelationQueryAuthoringIdentityDecision> terminalIdentities,
+        IEnumerable<RelationQueryAuthoringSourceDecision?> additionalSources) =>
         new(
             [
                 .. identities.Where(decision => decision.Kind switch
                 {
                     RelationQueryAuthoringIdentityKind.Result => includedResults.Contains(decision.Value),
                     _ => includedBodyTargets.Contains(decision.Value)
-                })
+                }),
+                .. terminalIdentities
             ],
             [
                 .. sources.Where(decision => decision.Kind switch
@@ -1071,10 +1056,71 @@ public sealed partial class RelationQueryAuthoringCore
                 .. additionalSources.Where(static decision => decision is not null)!
             ]);
 
+    // Expressions owned by a terminal rather than by a node; their parameters must be carried into the body.
+    static ImmutableArray<Expr> TerminalExpressions(
+        Expr? key,
+        ImmutableArray<InvariantDefinition> invariants,
+        IEnumerable<Expr>? leading = null)
+    {
+        var expressions = ImmutableArray.CreateBuilder<Expr>();
+        if (leading is not null)
+            expressions.AddRange(leading);
+        if (key is not null)
+            expressions.Add(key);
+        foreach (var invariant in invariants)
+            expressions.Add(invariant.Expression);
+        return expressions.ToImmutable();
+    }
+
+    static void RequireInvariantSources(
+        ImmutableArray<InvariantDefinition> invariants,
+        ImmutableArray<AuthoringSource?> invariantSources)
+    {
+        if (!invariantSources.IsDefault && invariantSources.Length != invariants.Length)
+        {
+            throw new ArgumentException(
+                "Invariant source attribution must contain one entry per relation invariant.",
+                nameof(invariantSources));
+        }
+    }
+
+    // Attribution for a terminal, its output key, and each invariant; a missing specific source falls back to the
+    // terminal source.
+    static List<RelationQueryAuthoringSourceDecision> TerminalSourceDecisions(
+        string role,
+        string target,
+        AuthoringSource? source,
+        Expr? key,
+        AuthoringSource? keySource,
+        ImmutableArray<InvariantDefinition> invariants,
+        ImmutableArray<AuthoringSource?> invariantSources)
+    {
+        List<RelationQueryAuthoringSourceDecision> decisions = [];
+        if (TerminalSource(role, target, source) is { } terminal)
+            decisions.Add(terminal);
+        var effectiveKeySource = keySource ?? source;
+        if (key is not null && effectiveKeySource is not null)
+            decisions.Add(new(RelationQueryAuthoringDecisionKind.Expression, target, effectiveKeySource, "output/key"));
+        for (var index = 0; index < invariants.Length; index++)
+        {
+            var invariantSource = invariantSources.IsDefault ? source : invariantSources[index] ?? source;
+            if (invariantSource is not null)
+            {
+                decisions.Add(new(
+                    RelationQueryAuthoringDecisionKind.Expression,
+                    target,
+                    invariantSource,
+                    $"invariants/{index}/expression"));
+            }
+        }
+
+        return decisions;
+    }
+
     static RelationQueryAuthoringSourceDecision? TerminalSource(
         string role,
         string target,
-        RelationQueryAuthoringSource? source) =>
+        AuthoringSource? source) =>
         source is null
             ? null
             : new RelationQueryAuthoringSourceDecision(
@@ -1110,9 +1156,9 @@ public sealed partial class RelationQueryAuthoringCore
     void AddNode(
         LogicalQueryNode node,
         SelectedIdentity<QueryNodeId> selectedNode,
-        RelationQueryAuthoringSource? nodeSource,
+        AuthoringSource? nodeSource,
         SelectedIdentity<ValueBindingId>? selectedBinding = null,
-        RelationQueryAuthoringSource? bindingSource = null)
+        AuthoringSource? bindingSource = null)
     {
         EnsureAvailable(nodesById.Keys, node.Id, nameof(node), "logical node");
         if (selectedBinding is { } binding)
@@ -1133,7 +1179,7 @@ public sealed partial class RelationQueryAuthoringCore
 
     void AddAssignment(
         SelectedIdentity<QueryAssignmentId> selected,
-        RelationQueryAuthoringSource? source)
+        AuthoringSource? source)
     {
         assignmentIds.Add(selected.Id);
         identities.Add(selected.Decision);
@@ -1154,7 +1200,7 @@ public sealed partial class RelationQueryAuthoringCore
     SelectedIdentity<QueryNodeId> SelectNodeId(
         string kind,
         QueryNodeId? explicitId,
-        RelationQueryAuthoringSource? source)
+        AuthoringSource? source)
     {
         var ordinal = PeekOrdinal(nodeOrdinals, kind);
         return explicitId is { } id
@@ -1178,7 +1224,7 @@ public sealed partial class RelationQueryAuthoringCore
         QueryNodeId node,
         string role,
         ValueBindingId? explicitId,
-        RelationQueryAuthoringSource? source) =>
+        AuthoringSource? source) =>
         explicitId is { } id
             ? Explicit(id, RelationQueryAuthoringIdentityKind.Binding, id.Value, source, nameof(explicitId))
             : Convention(
@@ -1188,7 +1234,7 @@ public sealed partial class RelationQueryAuthoringCore
 
     SelectedIdentity<QueryParameterId> SelectParameterId(
         QueryParameterId? explicitId,
-        RelationQueryAuthoringSource? source)
+        AuthoringSource? source)
     {
         var ordinal = parameterOrdinal + 1;
         return explicitId is { } id
@@ -1213,7 +1259,7 @@ public sealed partial class RelationQueryAuthoringCore
         string role,
         int ordinal,
         QueryAssignmentId? explicitId,
-        RelationQueryAuthoringSource? source) =>
+        AuthoringSource? source) =>
         explicitId is { } id
             ? Explicit(id, RelationQueryAuthoringIdentityKind.Assignment, id.Value, source, nameof(explicitId))
             : Convention(
@@ -1224,7 +1270,7 @@ public sealed partial class RelationQueryAuthoringCore
     SelectedIdentity<QueryResultId> SelectResultId(
         string kind,
         QueryResultId? explicitId,
-        RelationQueryAuthoringSource? source)
+        AuthoringSource? source)
     {
         var ordinal = PeekOrdinal(resultOrdinals, kind);
         return explicitId is { } id
@@ -1248,7 +1294,7 @@ public sealed partial class RelationQueryAuthoringCore
         TId id,
         RelationQueryAuthoringIdentityKind kind,
         string? value,
-        RelationQueryAuthoringSource? source,
+        AuthoringSource? source,
         string parameterName,
         string? ordinalScope = null,
         int ordinal = 0)
@@ -1269,7 +1315,7 @@ public sealed partial class RelationQueryAuthoringCore
     static SelectedIdentity<TId> Convention<TId>(
         TId id,
         RelationQueryAuthoringIdentityKind kind,
-        RelationQueryAuthoringSource? source,
+        AuthoringSource? source,
         string? ordinalScope = null,
         int ordinal = 0)
     {
@@ -1334,7 +1380,7 @@ public sealed partial class RelationQueryAuthoringCore
     void Trace(
         RelationQueryAuthoringDecisionKind kind,
         string target,
-        RelationQueryAuthoringSource? source,
+        AuthoringSource? source,
         string? role = null)
     {
         if (source is not null)
@@ -1375,21 +1421,21 @@ public sealed partial class RelationQueryAuthoringCore
     sealed record AuthoredProjectionAssignment(
         ProjectionAssignment Assignment,
         SelectedIdentity<QueryAssignmentId> Identity,
-        RelationQueryAuthoringSource? AssignmentSource,
-        RelationQueryAuthoringSource? ValueSource);
+        AuthoringSource? AssignmentSource,
+        AuthoringSource? ValueSource);
 
     sealed record AuthoredGroupingAssignment(
         QueryGrouping Grouping,
         SelectedIdentity<QueryAssignmentId> Identity,
-        RelationQueryAuthoringSource? AssignmentSource,
-        RelationQueryAuthoringSource? KeySource);
+        AuthoringSource? AssignmentSource,
+        AuthoringSource? KeySource);
 
     sealed record AuthoredAggregateAssignment(
         QueryAggregateAssignment Aggregate,
         SelectedIdentity<QueryAssignmentId> Identity,
-        RelationQueryAuthoringSource? AssignmentSource,
-        RelationQueryAuthoringSource? ValueSource,
-        RelationQueryAuthoringSource? FilterSource);
+        AuthoringSource? AssignmentSource,
+        AuthoringSource? ValueSource,
+        AuthoringSource? FilterSource);
 
     sealed record BodySelection(
         LogicalQueryDefinition Body,

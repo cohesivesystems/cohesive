@@ -10,6 +10,10 @@ Source is the authoring authority in Cohesive, and the canonical IR is derived f
 This diagnostic is an error by default. It is reported when another assembly constructs one of these types with
 `new`, or copies one with `with`.
 
+Projects that reference `Cohesive.Analyzers` receive the rule from that assembly. For other C# projects,
+`Directory.Build.targets` references a build-only analyzer in `eng/ir-analyzer` that compiles this same rule
+without activating the package’s other diagnostics and source generators.
+
 ## How to fix
 
 Author the definition as source, through the expression API (`RelationQuery.Expression()`) or the structural core

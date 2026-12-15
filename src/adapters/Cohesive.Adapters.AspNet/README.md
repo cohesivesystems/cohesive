@@ -37,12 +37,42 @@ app.MapEntityApiDefinition(api.Build(), new EntityApiEndpointOptions
         Results.Ok(ToResource(snapshot)))));
 ```
 
+## Request operation context
+
+By default, `AddRequestOperationContext()` registers `IHttpContextAccessor` and
+resolves the operation from the active HTTP request. If all consumers resolve
+`OperationContext` through request services, the host can avoid registering
+ambient HTTP access.
+
+```csharp
+builder.Services.AddRequestOperationContext(registerHttpContextAccessor: false);
+// Configure identity resolution and authorization as usual.
+var app = builder.Build();
+app.UseRequestOperationContext();
+app.UseAuthorization();
+```
+
+For example, a typed order endpoint can inject `OperationContext` directly.
+The middleware still creates a fresh context, applies all enrichers, and
+pushes the enriched context for asynchronous work. The scoped service returns
+the request context even inside a nested operation. Resolve it after the
+middleware runs and use a separate service scope per request. Independent
+scopes cannot resolve the request's context in this mode. Outside the request
+use explicit operation inputs.
+
+Passing `false` leaves other registrations intact. If another component
+requires `IHttpContextAccessor`, keep the default or register the accessor
+explicitly. Do not share a request scope, principal or operation context
+between requests.
+
 ## Generic semantic API projection
 
 The root `Cohesive.Adapters.AspNet` namespace owns the direct Minimal API interpretation of `ApiDefinition` and
 `ApiEndpoint`. Mapping preserves each original `ApiOperation`, `HttpBinding`, authorization requirement, scope
 policy, and semantic reference as endpoint metadata. Definitions are mapped in stable declaration order, and the
 optional callback can attach additional ASP.NET metadata without changing semantic authority.
+The default ASP.NET endpoint name is the canonical operation ID, so services may reuse local names
+such as `result`. Explicit endpoint-name selectors override that projection.
 
 ```csharp
 using Cohesive.Adapters.AspNet;
@@ -210,6 +240,20 @@ app.MapServiceTransition<ReviseNote, bool>(
     authorizationPolicyResolver: (_, requirement) => requirement.Id);
 ```
 
+A separately projected transition catalog can be mapped as one operation:
+
+```csharp
+app.MapServiceTransitions<ReviseNote, bool>(runtime, commands,
+    authorizationPolicyResolver: (_, requirement) => requirement.Id);
+```
+
+`commands` is the same `ApiDefinition` consumed by client generation. The bulk mapping validates every
+entry against its runtime transition before registering routes, then preserves the supplied endpoint's
+identity, HTTP route, result bindings and authorization metadata. This typed profile requires shared input
+and outcome contracts, POST bodies, a string subject route parameter, and a string expected-token header;
+unsupported or mixed catalogs fail registration. It delegates execution to the same handler as the single
+transition mapping.
+
 The CLR types must match the referenced Transition contracts. The caller sends the opaque reviewed token
 in `X-Expected-Concurrency-Token` and receives the next token in the same response header. The response
 body is the Transition outcome. Routes retain standard API metadata and native ASP.NET authorization
@@ -302,6 +346,18 @@ app.MapEntityApi<Order>(entity, repository, "local", endpoints => endpoints
     .Get(get, order => TypedResults.Ok(new OrderSummary(order.Id, order.Status))));
 ```
 
+When identity lives in entity metadata rather than the POCO, use the identity-aware overload:
+
+```csharp
+app.MapEntityApi<Order>(entity, repository, "local", endpoints => endpoints
+    .Get(get, (id, order) => TypedResults.Ok(new OrderSummary(id, order.Status))));
+```
+
+Both overloads use the same point-read and prepared materializer. Missing entities receive the existing
+empty 404 response; typed enum and other field conversion is owned by the materializer. Only the domain
+response projection remains in the host. The explicit partition selects storage; it is not an authorization
+policy. Response JSON follows the host's ASP.NET JSON profile, which must match client-generation options.
+
 The equivalent combined form creates that same endpoint representation:
 
 ```csharp
@@ -363,6 +419,14 @@ explicit domain body and Problem Details for concurrency. Use the Problem Detail
 (as the order example does) for one HTTP error shape; distinguish conditions by their stable `code`.
 
 ### Prepared rejection cases and no-input transitions
+
+Use `.FromBody()` when the JSON DTO is the transition input. Use
+`.FromBody<TBody>((ctx, body) => ...)` to combine it with route values.
+JSON body bindings declare HTTP 400 (`http.invalidJson`) and 415
+(`http.unsupportedMediaType`) by default. Both use `ApiValidationProblem`
+with the `application/problem+json` media type. The response includes `code` and `status`.
+Explicit response contracts take precedence. Classify a decoded command with
+`.InvalidInput(code, title, detail)` to return the same shape with a domain code.
 
 For a closed outcome discriminator, classify every case at registration:
 
@@ -458,6 +522,18 @@ runtime requires complete binding coverage. The multi-operation hosting follow-u
 
 `ServiceBuilder.AcceptedApi<TRequest, TResult>` declares a 202 native admission receipt and an independently
 authorized polling endpoint. `ServiceApiBindingsBuilder` binds the linked pair to a complete `ServiceRuntime`;
+For a public DTO with one retry key, bind the command with
+`AcceptedProcessIntent.FromRequestId(request.RequestId, input)`. This opt-in convention hashes the
+exact UTF-8 key into the command, idempotency and instance identities and selects the first attempt.
+Use the explicit binder when those identities have independent lifetimes.
+
+Pass a typed `AcceptedProcessResponses.Receipt(...)` declaration to the accepted API declaration to customize its
+HTTP contract. For example, `AcceptedProcessResponses.Receipt(link => new Receipt(link.ResultToken, link.ResultLocation))
+.IdentityConflict(409, new Error("IdConflict")).AtCapacity(503).QuotaPolicyMismatch(503).Pending(202).Missing(404)`
+describes both the HTTP responses and their OpenAPI alternatives. `InvalidRequest` covers POST
+decoding and binding. `ExecutionFailed` projects an unsuccessful process outcome. `EngineFailed` projects a verified provider failure. Both apply to polling and bounded waits.
+The declaration takes a snapshot of the mappings at construction.
+
 `MapServiceAcceptedProcess` supports direct native routing. Execution remains with the qualified native
 dispatcher and retained-value provider, with no implicit worker activation or automatic retry.
 See [the protocol and binding walkthrough](../../../docs/design/accepted-process-api.md) for contracts, examples and limits.
@@ -469,6 +545,90 @@ policies invoke the same authorization object as runtime admission, with separat
 capability-name collisions. Supplying `authorizationPolicyResolver` explicitly retains native policy ownership.
 Identity acquisition and authentication remain host responsibilities. Custom transport contracts retain the
 explicit `bind`/`project` overloads. No additional encoding or compilation is introduced per request.
+
+### One service for commands and a status read
+
+Use a subject group when several commands select the same route parameter and share a terminal outcome
+contract. Name the service once. Each POST starts its own bounded transaction. The GET uses a point
+read outside the command transactions. Each `Post` or `Get` returns a new builder. Keep the returned
+value or chain the calls. Two branches can reuse a common prefix without sharing later additions.
+
+```csharp
+var orders = Service.Define(new("shop/orders"), new("1"), provenance)
+    .Subjects<Admission>(new("orders.write"), TimeSpan.FromSeconds(5),
+        r => r.Accepted(Admission.Accepted).Conflict(Admission.Conflict).NotFound(Admission.Missing))
+    .Post("confirm", "/orders/{id}/confirm", new ConfirmOrder(domain))
+    .Post("release", "/orders/{id}/release", new ReleaseOrder(domain))
+    .Get("status", "/orders/{id}", domain.Orders, new("orders.read"), OrderView.From)
+    .Build();
+Bindings.BindAtomic(new("shop", "local"), access, orders);
+```
+
+The service document carries the exact Process and entity point-read references. The view projection is
+host code. Service-wide requirements apply to all operations. The command grant applies only to POST.
+The GET checks its own grant and the configured tenant and partition before loading a row, then authorizes
+the resource before calling the projection. Under the fixed-identity host, a denied grant or scope returns
+403 before the lookup. A missing row and an inaccessible row both return an empty 404. The host retains
+control of authentication challenges.
+
+For a single PostgreSQL placement, register the mappings in a `StorageModel` constructor.
+
+```csharp
+Mappings = Storage.Postgres(new("orders"), b =>
+{
+    b.Entity(domain.Orders, mappings.Orders);
+    b.Entity(domain.Stock, mappings.Stock);
+}, "shop");
+```
+
+Expose that model and the API binding as required properties of the same `ApplicationModel`, register the
+`NpgsqlDataSource` keyed by `"orders"`, call `services.AddCohesiveServices(model)`, then
+`await app.MapServicesAsync()`. Each atomic command must have a single transaction owner covering its
+repository dependencies. Other operations can select different stores. A worker can reuse the frozen
+mappings with the same data source. Providers still enforce their own isolation and attachment limits.
+
+### Register atomic subject commands
+
+Group bodyless `PostSubject` commands with the same outcome enum, authority scope and authorization evaluator.
+The declarations retain their own routes, grants, atomic isolation and HTTP outcome rules.
+
+```csharp
+sealed class OrderCommands : ApiBindingModel
+{
+    public OrderCommands(ServiceSubjectApi<Admission> reserve, ServiceSubjectApi<Admission> release)
+    {
+        Bindings.BindAtomic(new("shop", "local"),
+            new IdentityServiceInvocationAuthorization("tenant", new("Tenant")),
+            reserve, release);
+    }
+}
+```
+
+Register with the existing service host. This example obtains an already configured atomic persistence
+target through DI. The host also configures authentication and a trusted request identity.
+
+```csharp
+builder.Services.AddRequestOperationContext();
+builder.Services.AddCohesiveServices(new OrderCommands(reserve, release),
+    (provider, _) => new(provider.GetRequiredService<IServicePersistence>()));
+
+var app = builder.Build();
+app.UseRequestOperationContext();
+app.UseAuthorization();
+await app.MapServicesAsync<OrderCommands>();
+```
+
+Each request gets its own transaction. The implementation plan includes the command's process and repository
+requirements. A non-atomic command fails registration. A persistence target that cannot bind it fails before
+mapping publishes the routes. Use another `BindAtomic` call for a different outcome type or authority.
+
+Each protected route evaluates its exact service operation against the request's `OperationContext` before
+execution. The runtime still checks scope and resource ownership. Keep the evaluator safe for repeated checks.
+For local hosts using `AddFixedRequestIdentity`, a denied generated policy returns 403 when no challenge
+scheme exists. Configured challenge schemes and custom middleware result handlers retain control.
+Direct `MapServiceSubjectProcess` remains available for hosts supplying their own policy resolver.
+
+### Composing service bindings
 
 `ApiBindingModel` is an optional constructor-authoring shell over `ServiceApiBindingsBuilder`. Contribute
 through protected `Bindings`; activation freezes recipes and validates their complete API coverage before
@@ -489,3 +649,58 @@ are borrowed from the final host provider and remain under their original DI own
 request/tenant state and transaction lifetimes must not be captured in its singleton result. Use keyed singleton
 SDK registrations under existing infrastructure connection names. The original explicit `Build` and
 `MapServices` APIs remain available for callers that prepare native persistence themselves.
+
+### Application-wide service composition
+
+```csharp
+builder.Services.AddCohesiveServices(model); // activated ApplicationModel
+await using var app = builder.Build();
+await app.MapServicesAsync();
+```
+
+The application overload collects `ApiBindingModel` and `StorageModel` components exposed by
+public properties on the activated root. Incidental transitive dependencies do not contribute.
+Properties are visited in ordinal member-name order, independent of DI factory resolution;
+that order also controls preparation across stores. Expose each contributing module on the root.
+
+Storage owns entity placement, not a list of API queries. Admission compiles each selected
+query offline and routes it to the one composition covering all source and traversal shapes.
+Two independent API modules can add queries over an unchanged Postgres storage model.
+A query spanning stores requires an explicitly composed storage declaration; selection never
+probes providers or weakens a snapshot requirement to independent-source execution.
+
+Repository ownership uses canonical observation contracts. Query ownership uses canonical
+compilation fingerprints (including definition, shapes, relationships and demand), with exact
+query ID/revision and bounds checked across modules. Rebuilt equivalent requests are accepted.
+Missing process dependencies, missing ownership and competing ownership fail before native
+preparation. Ownership diagnostics are collected together and name contracts and contributing
+models. Provider query planning also finishes before any client is resolved. Route attachment
+remains atomic after preparation.
+
+Each distinct storage composition is prepared once per host. Repeated references share it;
+competing compositions cannot claim the same entity or native binding. Native clients retain
+their existing keyed DI ownership; there is no second resource catalog.
+
+The explicit `AddCohesiveServices(bindings, storage)` overload applies the same ownership
+admission across all explicit registrations and shares their preparation. A failed registration
+does not change that set. Its shared storage task uses host-shutdown cancellation; each caller
+can cancel its own wait without canceling another module's preparation. A canceled API mapping
+still fails that binding's retained preparation: rebuild the host to retry it. The callback overload
+is the deliberate escape hatch: caller-owned persistence has no placement metadata to validate.
+
+Application registration cannot overlap explicit registration. Initial application cancellation
+or preparation failure is retained without automatic retry. Schema writes already completed by
+a provider are not rolled back across stores. Disposal releases process lifetimes; native clients
+remain DI-owned. Starting without mapping all registered bindings fails host admission.
+
+### Shared entity command responses
+
+```csharp
+var orders = bindings.Group("/orders/{id}", state => TypedResults.Ok(new OrderSummary(state.Id, state.Status)),
+    code => TypedResults.Conflict(new ErrorResponse(code)));
+orders.Command("Pack", "pack", transitions.Pack, "OrderNotPackable");
+orders.Command("Submit", "submit", transitions.Submit, outcome => ConflictCode(outcome));
+```
+
+Use `group.Transition(...)` for an individual input binding or a different success or rejection projection.
+Both forms use the ordinary transition declarations, preparation, route filters and repository concurrency handling.

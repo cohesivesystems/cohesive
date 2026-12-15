@@ -11,11 +11,13 @@ dotnet add package Cohesive.Adapters.DurableTask
 
 ## Check a Process realization
 
-Planning consumes the exact canonical Process plan and returns either a complete target realization or structured
-diagnostics:
+Use `Compile` to inspect the planning profile. Before deploying, use `CompileExecutable` on the exact
+canonical plan. Inspect the diagnostics for unsupported requirements such as whole-definition atomicity.
+This offline check requires no hub. Execution needs a configured client, worker, operation bindings
+and a reachable Scheduler or emulator.
 
 ```csharp
-var result = DurableTaskProcessRealizationCompiler.Compile(compiledProcessPlan);
+var result = DurableTaskProcessRealizationCompiler.CompileExecutable(compiledProcessPlan);
 
 if (!result.IsSuccessful)
 {
@@ -46,6 +48,21 @@ The adapter also provides:
 - Current standalone-SDK monitoring repositories.
 - A migration-only reader for hubs created by the retired Core adapter.
 - Differential and Scheduler-emulator conformance coverage.
+
+## Prepared service processes
+
+`AddCohesiveDurableTaskServices(configureClient, configureWorker)` registers DI-owned native clients and
+workers. Map the API with `BindDurable` and call `MapServicesAsync` before starting the host. Preparation
+compiles and admits the exact process without starting execution; worker activation freezes the catalog.
+The same provider supplies persistent start admission and independently authorized result polling through
+`DurableTaskProcessExecutionRepository`. HTTP response behavior remains declared on the API pair.
+
+This convenience profile supports repository transitions and queries in finite process graphs. Request,
+child-process, event-publication and signal binding closures that require additional deployment evidence use
+the standalone catalog APIs. Conflicting process revisions and competing query-host authorities fail at
+preparation rather than selecting a host by registration order. Native resources are borrowed and remain
+owned by the generic host. The local [fulfillment example](../../../eng/examples/aspire-first/FULFILLMENT.md)
+qualifies worker replacement under State and Events authority, including lost acknowledgement after a stock commit.
 
 ## Important boundaries
 

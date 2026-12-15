@@ -1,6 +1,8 @@
+extern alias analyzers;
+
 using System.Collections.Immutable;
 using System.Reflection;
-using Cohesive.Analyzers;
+using analyzers::Cohesive.Analyzers;
 using Cohesive.Processes.Authoring;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -10,6 +12,339 @@ namespace Cohesive.Tests.Analyzers;
 /// <summary>Compile-time coverage for C# Process computation-expression generation.</summary>
 public sealed class ProcessComputationGeneratorCompileTimeTests
 {
+    const string OpenScope = """var scope = process.Scope("one", Bindings, "review").CompensateOnFailure();""";
+    const string Register = """var first = await scope.Effect(Call, input, Call, "refused");""";
+    const string Finish = """await scope.Effect(Call, input, "refused");""";
+    const string CloseScope = "await scope.Complete();";
+    const string Cancellable = """var scope = process.Scope("one", Bindings, "review").CompensateOnCancellation("cancelled");""";
+    const string OpenChild = """var child = scope.Nested("payment");""";
+    const string ChildEffect = """var receipt = await child.Effect(Call, input, Call, "refused");""";
+    const string CloseChild = "await child.Complete();";
+    const string OpenExtra = """var extra = child.Nested("add-on");""";
+    const string ExtraEffect = """var item = await extra.Effect(Call, input, Call, "refused");""";
+    const string CloseExtra = "await extra.Complete();";
+    const string ParallelEffects = """await scope.Parallel([scope.Branch("one", Call, input, Call), scope.Branch("two", Call, input, Call)], input);""";
+    const string PlainEffect = "var reply = await process.Effect<string>(Outbound, Completed, input);";
+
+    static string ScopeSource(string body) => $$"""
+        using Cohesive.Execution;
+        using Cohesive.Processes.Authoring;
+        using Cohesive.Processes.IR;
+        [Process("test/scope", revision: "1")]
+        public sealed partial class ScopedProcess : ProcessModel<string, string>
+        {
+            static DurableRequestBindingCatalog Bindings => null!;
+            static RequestProtocol<string, string> Call => null!;
+            static RequestContractReference Outbound => null!;
+            static ExecutionDefinitionReference Transition => null!;
+            static DomainEventContractReference Event => null!;
+            static SignalContractReference Signal => null!;
+            static ReplyContractReference Response => null!;
+            static ProcessRequestObligation Obligation => null!;
+            static string NonPortable(string input) => input;
+            static RequestTerminalOutcomeId Completed => new("completed");
+            static ExecutionDefinitionReference Child => null!;
+            static ProcessChildOutcomeMapping Mapping => new(new("ok"), new("failed"), new("cancelled"), new("terminated"));
+            protected override async ProcessTask<string> Execute(ProcessContext process, string input)
+            {
+                {{body}}
+            }
+        }
+        """;
+
+    [Theory]
+    [InlineData(OpenScope + "var other = process.Scope(\"two\", Bindings, \"review\");", "one compensation scope")]
+    [InlineData("if (input == \"x\") { " + OpenScope + " }", "root Process body")]
+    [InlineData("var scope = process.Scope(\"one\", Bindings, 42);", "intervention result")]
+    [InlineData("var scope = process.Scope(input, Bindings, \"review\");", "stable nonempty name")]
+    [InlineData("var scope = process.Scope(\" \", Bindings, \"review\");", "stable nonempty name")]
+    [InlineData(OpenScope, "register at least one")]
+    [InlineData(OpenScope + "await scope.Parallel([], input);", "at least two inline branches")]
+    [InlineData(OpenScope + "await scope.Parallel([scope.Branch(input, Call, input, Call), scope.Branch(input, Call, input, Call)], input);", "unique, constant")]
+    [InlineData(OpenScope + """await scope.Parallel([scope.Branch("x", Call, input, Call), scope.Branch("x", Call, input, Call)], input);""", "unique, constant")]
+    [InlineData(OpenScope + OpenChild + """await child.Parallel([scope.Branch("x", Call, input, Call), child.Branch("y", Call, input, Call)], input);""", "active scope")]
+    [InlineData(OpenScope + "if (input == default) { " + ParallelEffects + " }", "straight-line")]
+    [InlineData(Cancellable + Register + Finish, "only paired Request effects")]
+    [InlineData(Cancellable + Register + "await process.DurableCut();", "only paired Request effects")]
+    [InlineData("var scope = process.Scope(\"one\", Bindings, input).CompensateOnCancellation(input).CompensateOnCancellation(input);",
+        "duplicate cancellation policy")]
+    [InlineData(OpenScope + Register + "var child = scope.Nested(\"pay\").CompensateOnFailure();", "inherit the root")]
+    [InlineData(OpenScope + OpenChild + Register, "scope 'scope' has active child 'child'")]
+    [InlineData(OpenScope + OpenChild + OpenExtra + ChildEffect, "scope 'child' has active child 'extra'")]
+    [InlineData(OpenScope + OpenChild + OpenExtra + CloseScope, "scope 'scope' has active child 'child'")]
+    [InlineData(OpenScope + OpenChild + OpenExtra + "await child.Compensate();", "scope 'child' has active child 'extra'")]
+    [InlineData(OpenScope + OpenChild + OpenExtra + ExtraEffect + CloseExtra + CloseExtra, "scope 'extra' is already complete")]
+    [InlineData(OpenScope + OpenChild + OpenExtra + ExtraEffect + "await extra.Compensate();" + CloseChild,
+        "nested scope 'child' must own at least one")]
+    [InlineData(OpenScope + OpenChild + OpenExtra + ExtraEffect, "before returning")]
+    [InlineData(OpenScope + OpenChild + CloseScope, "active child")]
+    [InlineData(OpenScope + OpenChild + CloseChild, "must own at least one")]
+    [InlineData(OpenScope + OpenChild + ChildEffect, "before returning")]
+    [InlineData(OpenScope + OpenChild + ChildEffect + CloseChild + CloseChild, "already complete")]
+    [InlineData(OpenScope + OpenChild + ChildEffect + CloseChild + "var next = scope.Nested(\"payment\");", "unique")]
+    [InlineData(OpenScope + "var child = scope.Nested(input);", "constant names")]
+    [InlineData(OpenScope + OpenChild + "await child.Effect(Call, input, input);", "needs a receipt")]
+    [InlineData(OpenScope + "if (input == \"x\") { " + OpenChild + " }", "open a nested scope")]
+    [InlineData(OpenScope + OpenChild + ChildEffect + "if (input == \"x\") { " + CloseChild + " }", "close a nested scope")]
+    [InlineData("var scope = process.Scope(\"one\", Bindings, input);" + OpenChild + ChildEffect,
+        "use CompensateOnFailure", "return process.Fail(input);")]
+    [InlineData(OpenScope + CloseScope, "Complete requires a prior")]
+    [InlineData(OpenScope + Register + "if (input == \"close\") { " + CloseScope + " }", "complete the scope in the straight-line")]
+    [InlineData(OpenScope + Register + CloseScope + CloseScope, "already complete")]
+    [InlineData(OpenScope + Register + CloseScope + Finish, "already complete")]
+    [InlineData(OpenScope + Register + CloseScope + "var other = await scope.Effect(Call, input, Call, input);", "already complete")]
+    [InlineData(OpenScope + Register + CloseScope + "await scope.Compensate();", "already complete")]
+    [InlineData(OpenScope + Register + CloseScope + "if (input == \"fail\") { await scope.Compensate(); return input; }", "already complete")]
+    [InlineData(OpenScope + "if (input == \"yes\") { " + Register + " }", "straight-line")]
+    [InlineData(OpenScope + "await scope.Compensate();", "prior committed")]
+    [InlineData(OpenScope + Register + "await scope.Compensate(); if (input == \"yes\") return first;", "follow Compensate")]
+    [InlineData(OpenScope + Register + Finish, "successful return", "return process.Fail(input);")]
+    [InlineData(OpenScope + Register + Finish + "await scope.Compensate();", "successful return")]
+    [InlineData(OpenScope + "var first = await scope.Effect(Call, input, Call, \"refused\", id: new(\"same\")); " +
+        "await scope.Effect(Call, input, \"refused\", id: new(\"same\"));", "more than once")]
+    [InlineData(OpenScope + "await scope.Effect(Call, input, Call, \"refused\");", "bind a compensable receipt")]
+    [InlineData(OpenScope + "var ignored = scope.Compensate();", "must be awaited")]
+    [InlineData(OpenScope + Register + "if (input == \"x\") await process.ContinueAt(new(\"target\"));", "sequential control flow")]
+    [InlineData(OpenScope + Register + "async ProcessTask A() { await process.DurableCut(); } " +
+        "async ProcessTask B() { await process.DurableCut(); } await process.ForkJoin(new ExecutionNodeId(\"fork\"), A(), B());", "sequential control flow")]
+    [InlineData(OpenScope + Register + "await process.Transition(Transition, input, input);" + Finish, "cannot compensate")]
+    [InlineData(OpenScope + Register + "var outcome = await process.Transition<bool>(Transition, input, input);" + Finish, "cannot compensate")]
+    [InlineData(OpenScope + Register + "var outcome = await process.TransitionWithReceipt<bool, string>(Transition, input, input);" + Finish, "cannot compensate")]
+    [InlineData(OpenScope + Register + "await process.EmitEvent(Event, input);" + Finish, "cannot compensate")]
+    [InlineData(OpenScope + Register + "if (input == \"x\") await process.SendSignal(Signal, input, input);" + Finish, "cannot compensate")]
+    [InlineData(OpenScope + Register + "await process.Reply(Response, Obligation, input);" + Finish, "cannot compensate")]
+    [InlineData(OpenScope + Register + PlainEffect + Finish, "scope.Effect")]
+    [InlineData(OpenScope + Register + "if (input == \"x\") { " + PlainEffect + " }" + Finish, "scope.Effect")]
+    [InlineData(OpenScope + Register + "async ProcessTask Done(string value) {} " +
+        "await process.Effect(Outbound, input, [process.Outcome<string>(Completed, Done)]);" + Finish, "scope.Effect")]
+    [InlineData(OpenScope + Register + """
+        async ProcessTask A(string value) {}
+        async ProcessTask B(string value) {}
+        async ProcessTask C(string value) {}
+        async ProcessTask D(string value) {}
+        await process.InvokeProcess(process: Child, contract: Outbound, outcomeMapping: Mapping, input: input,
+            purpose: ProcessChildPurpose.Work, cancellation: ProcessChildCancellationPolicy.Propagate,
+            outcomes: [process.Outcome<string>(Mapping.Completed, A), process.Outcome<string>(Mapping.Failed, B),
+                process.Outcome<string>(Mapping.Cancelled, C), process.Outcome<string>(Mapping.Terminated, D)]);
+        """, "child Process invocations")]
+    [InlineData(OpenScope + Register + """
+        async ProcessTask Failed() {}
+        await process.ForEachPartition<string, string>(partitions: new[] { input }, progressIdentity: x => x,
+            process: Child, contract: Outbound, outcomeMapping: Mapping, childInput: x => x,
+            limits: new ProcessWorkLimits(10, 2, 2), failure: ProcessPartitionFailurePolicy.FailFast,
+            capacityIdentity: null, capacityDomains: [], cancellation: ProcessChildCancellationPolicy.Propagate,
+            failed: Failed);
+        """, "sequential control flow")]
+    [InlineData(OpenScope + Register + """
+        async ProcessTask<string> Observe() { var observed = await process.Effect<string>(Outbound, Completed, input); return observed; }
+        async ProcessTask Exhausted() {}
+        async ProcessTask Stalled() {}
+        var last = await process.RepeatAcrossActivation(occurrence: Observe(), continueWhen: x => false,
+            progress: x => x, policy: new ProcessRecurrencePolicy(3, 1), exhausted: Exhausted, stalled: Stalled);
+        """, "sequential control flow")]
+    public void CompensationScopesRejectUnsafeControlFlow(string body, string expected, string exit = "return input;")
+    {
+        var result = RunGenerator(CreateCompilation(ScopeSource(body + exit)), out _);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.True(diagnostic.Id is "COHPC003" or "COHPC007");
+        Assert.Contains(expected, diagnostic.GetMessage());
+        Assert.All(result.Results, generator => Assert.Null(generator.Exception));
+    }
+
+    [Theory]
+    [InlineData("outcome", "Request outcome 'Done' has no terminal outcome")]
+    [InlineData("identity", "Request outcome 'Done' has an empty terminal identity")]
+    [InlineData("match", "Match requires a value to select an arm")]
+    [InlineData("constant", "Constant requires a value")]
+    public void IncompleteLoweringInputsKeepTheirSourceDiagnostic(string missing, string expected)
+    {
+        // Supply an invocation with no arguments directly, bypassing the parser's
+        // signature checks. Valid authoring normally cannot reach these guards.
+        var compilation = CreateCompilation("class Sample { void Constant() {} void Run() { Constant(); } }");
+        var tree = compilation.SyntaxTrees.Single();
+        var syntax = tree.GetRoot().DescendantNodes().Single(node => node.IsKind(SyntaxKind.InvocationExpression));
+        var call = Assert.IsAssignableFrom<Microsoft.CodeAnalysis.Operations.IInvocationOperation>(
+            compilation.GetSemanticModel(tree).GetOperation(syntax));
+        var diagnostics = new ProcessComputationSourceGenerator.LoweringDiagnostics("Run", Location.None);
+        var valid = missing switch
+        {
+            "outcome" => diagnostics.TryTerminalOutcome(call, "Done", syntax, out _),
+            "identity" => diagnostics.HasTerminalIdentity(" ", "Done", syntax),
+            "match" => diagnostics.TryMatchValue(null, syntax, out _),
+            "constant" => diagnostics.TryConstantValue(call, out _),
+            _ => throw new ArgumentOutOfRangeException(nameof(missing))
+        };
+        Assert.False(valid);
+        Assert.Equal("COHPC003", diagnostics.Error.Id);
+        Assert.Equal(syntax.GetLocation(), diagnostics.Error.Location);
+        Assert.Contains(expected, diagnostics.Error.GetMessage());
+    }
+
+    [Fact]
+    public void LoweringFailureWithoutSpecificCausePointsToTheProcessMethod()
+    {
+        var method = CSharpSyntaxTree.ParseText("class P { void Run() {} }").GetRoot()
+            .DescendantTokens().Single(token => token.ValueText == "Run");
+        var diagnostics = new ProcessComputationSourceGenerator.LoweringDiagnostics("Run", method.GetLocation());
+        Assert.Equal("COHPC003", diagnostics.Error.Id);
+        Assert.Equal(method.GetLocation(), diagnostics.Error.Location);
+        Assert.Contains("could not lower the Process definition", diagnostics.Error.GetMessage());
+    }
+
+    [Theory]
+    [InlineData("var scope = process.Scope(\"one\", Bindings, NonPortable(input));" + Register + Finish)]
+    [InlineData(OpenScope + "var first = await scope.Effect(Call, NonPortable(input), Call, input);" + Finish)]
+    [InlineData("async ProcessTask Done(string value) { await process.EmitEvent(Event, NonPortable(value)); } " +
+        "await process.Effect(Outbound, input, [process.Outcome<string>(Completed, Done)]);")]
+    public void LoweringReportsOnlyTheOriginalExpressionError(string body)
+    {
+        var result = RunGenerator(CreateCompilation(ScopeSource(body + "return input;")), out _);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("COHPC004", diagnostic.Id);
+        var source = diagnostic.Location.SourceTree!.GetText().GetSubText(diagnostic.Location.SourceSpan);
+        Assert.StartsWith("NonPortable(", source.ToString());
+        Assert.Empty(Assert.Single(result.Results).GeneratedSources);
+    }
+
+    [Fact]
+    public void CompensationScopeRejectsUnscopedTypedEffectEvenWithAnExhaustiveSwitch()
+    {
+        var source = TypedEffectSource("""
+            case Accepted(var accepted):
+                return accepted.SubmissionId;
+            case Rejected(var failure):
+                return process.Fail(failure.Reason);
+            """, beforeEffect: """
+                var scope = process.Scope("submission", Bindings, "review").CompensateOnFailure();
+                var receipt = await scope.Effect(Call, input.DatasetId, Call, "refused");
+                """);
+        var result = RunGenerator(CreateCompilation(source), out _);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("COHPC003", diagnostic.Id);
+        Assert.Contains("scope.Effect", diagnostic.GetMessage());
+    }
+
+    [Fact]
+    public void CompensationScopePermitsRequestsBeforeOpeningInAnExternalAssembly()
+    {
+        var source = ScopeSource(PlainEffect + "await process.EmitEvent(Event, reply);" +
+            OpenScope + Register + "await process.DurableCut();" + Finish + "return reply;");
+        var result = RunGenerator(CreateCompilation(source), out var compilation);
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(Finish)]
+    public void CompensationScopeCompletionRestoresOrdinaryProcessOperations(string finalEffect)
+    {
+        var source = ScopeSource(OpenScope + Register + finalEffect + CloseScope + PlainEffect + """
+            await process.EmitEvent(Event, first);
+            await process.SendSignal(Signal, input, reply);
+            await process.Transition(Transition, input, input);
+            return process.Fail(reply);
+            """);
+        var result = RunGenerator(CreateCompilation(source), out var compilation);
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+    }
+
+    [Fact]
+    public void CompensationScopeCanReplyToAnInboundRequestAfterCompletion()
+    {
+        var source = ScopeSource(OpenScope + Register + Finish + CloseScope + """
+            async ProcessTask OnRequest(string value, ProcessRequestObligation request)
+            {
+                await process.Reply(Response, request, first);
+            }
+
+            await process.AwaitMatch(
+                clauses: [process.Request<string>(Outbound, OnRequest, priority: 10)],
+                arbitration: ProcessAwaitArbitration.ExclusivePriorityThenClauseId,
+                lateInput: ProcessAwaitInputDisposition.Observe,
+                staleInput: ProcessAwaitInputDisposition.Reject,
+                duplicateInput: ProcessAwaitInputDisposition.ReusePriorDisposition,
+                missingTarget: ProcessAwaitMissingTargetDisposition.DeadLetter,
+                retentionHorizon: System.TimeSpan.FromDays(7));
+            return input;
+            """);
+        var result = RunGenerator(CreateCompilation(source), out var compilation);
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+        Assert.Contains(".Reply(", Assert.Single(Assert.Single(result.Results).GeneratedSources).SourceText.ToString());
+    }
+
+    [Fact]
+    public void CompensationScopeCapturesNestedBoundariesWithoutEmittingReceiptCounts()
+    {
+        var source = ScopeSource(OpenScope + Register + OpenChild + ChildEffect + OpenExtra + ExtraEffect +
+            CloseExtra + "await child.Compensate();" + Finish + "return input;");
+        var result = RunGenerator(CreateCompilation(source), out var compilation);
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+        var code = Assert.Single(Assert.Single(result.Results).GeneratedSources).SourceText.ToString();
+        Assert.Contains("""__scope.BeginNested("payment")""", code);
+        Assert.Contains("""__scope.BeginNested("add-on")""", code);
+        Assert.Contains("""__scope.CompleteNested("add-on")""", code);
+        Assert.Contains("""__scope.CompensateNested("payment")""", code);
+    }
+
+    [Theory]
+    [InlineData(OpenScope, 132)]
+    [InlineData(Cancellable, 154)] // One additional cancellation prefix per group.
+    public void ParallelCompensationWarningIncludesEveryMemberAndPartialRefusalPath(string scope, int expected)
+    {
+        // 11 groups of two. Each group adds two conditional reversals and one
+        // pair for every predecessor, giving 2 * (1 + ... + 11) requests.
+        var source = ScopeSource(scope + string.Concat(Enumerable.Repeat(ParallelEffects, 11)) + "return input;");
+        var result = RunGenerator(CreateCompilation(source), out var compilation);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+        var warning = Assert.Single(result.Diagnostics);
+        Assert.Equal("COHPC008", warning.Id);
+        Assert.Contains($"{expected} corrective requests", warning.GetMessage());
+    }
+
+    [Theory]
+    [InlineData("", 134)] // 105 refusal corrections, 15 late receipts and 14 shared prefixes.
+    [InlineData(OpenChild + ChildEffect + OpenExtra + ExtraEffect + CloseExtra + "await child.Compensate();", 168)]
+    public void CompensationScopeIncludesSharedCancellationRequestsInGraphWarning(string nested, int expected)
+    {
+        // With nesting, 134 refusal corrections + 2 detached + 17 late + 15 shared.
+        // The final root effect reuses the prefix already built for the first child.
+        var effects = Enumerable.Range(1, 14).Select(i => $"var r{i} = await scope.Effect(Call, input, Call, input);");
+        var source = ScopeSource(Cancellable + string.Join("\n", effects) + nested + Register + "return input;");
+        var result = RunGenerator(CreateCompilation(source), out var compilation);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("COHPC008", diagnostic.Id);
+        Assert.Contains($"{expected} corrective requests", diagnostic.GetMessage());
+    }
+
+    [Theory]
+    [InlineData(8, false)]
+    [InlineData(9, true)]
+    public void CompensationScopeWarnsOnlyAbove128CorrectiveRequests(int failureAfter, bool warn)
+    {
+        // Sixteen refusal paths contribute 0 + ... + 15 = 120 corrections.
+        // The conditional failure adds just the receipts available at that exit.
+        var effects = Enumerable.Range(1, 16).Select(i =>
+            $"var r{i} = await scope.Effect(Call, input, Call, input);" +
+            (i == failureAfter ? "if (input == \"stop\") return process.Fail(input);" : ""));
+        var source = ScopeSource(OpenScope + string.Join("\n", effects) + "return input;");
+        var result = RunGenerator(CreateCompilation(source), out var compilation);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+        if (!warn)
+        {
+            Assert.Empty(result.Diagnostics);
+            return;
+        }
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("COHPC008", diagnostic.Id);
+        Assert.Equal(Microsoft.CodeAnalysis.DiagnosticSeverity.Warning, diagnostic.Severity);
+        Assert.Contains("129 corrective requests", diagnostic.GetMessage());
+    }
+
     [Fact]
     public void Type_tag_generates_an_instance_definition_using_instance_declarations()
     {
@@ -3095,7 +3430,7 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
                  """;
     }
 
-    static string TypedEffectSource(string switchSections) => $$"""
+    static string TypedEffectSource(string switchSections, string beforeEffect = "") => $$"""
         using Cohesive.Execution;
         using Cohesive.Processes.Authoring;
 
@@ -3114,10 +3449,13 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
         [GenerateProcessDefinition(nameof(Run))]
         public static partial class SubmissionProcess
         {
+            private static DurableRequestBindingCatalog Bindings => null!;
+            private static RequestProtocol<string, string> Call => null!;
             private static RequestProtocol<Submission, SubmissionOutcome, SubmissionCases> Protocol => null!;
 
             private static async ProcessTask<string> Run(ProcessContext process, Submission input)
             {
+                {{beforeEffect}}
                 var outcome = await process.Effect(Protocol, input);
                 switch (outcome)
                 {

@@ -673,7 +673,7 @@ public abstract partial record SqlExpression
 
     internal abstract void WriteTo(SqlRenderContext context, StringBuilder builder);
 
-    sealed record ColumnExpression(
+    internal sealed record ColumnExpression(
         SqlIdentifier? SourceAlias,
         SqlIdentifier ColumnName) : SqlExpression
     {
@@ -1344,7 +1344,7 @@ public sealed class SqlStatement
 }
 
 /// <summary>Immutable SQL SELECT tree that may be rendered directly or used as a derived table.</summary>
-public sealed class SqlSelectQuery
+public sealed partial class SqlSelectQuery
 {
     readonly SqlFromItem? from;
     readonly ImmutableArray<SqlSelectItem> selections;
@@ -1353,8 +1353,72 @@ public sealed class SqlSelectQuery
     readonly ImmutableArray<SqlExpression> groupings;
     readonly ImmutableArray<SqlOrdering> orderings;
     readonly bool distinct;
+    readonly bool forUpdate;
     readonly int? limit;
     readonly int? offset;
+
+    /// <summary>Composes consecutive column-only result projections, retaining the final aliases and order.</summary>
+    /// <returns>The original query when no outer projection can be eliminated.</returns>
+    public SqlSelectQuery FoldResultProjections()
+    {
+        var result = this;
+        while (result.joins.IsEmpty && result.predicates.IsEmpty
+            && result.from is SqlDerivedFromItem { Query: var input } source
+            && result.CanComposeWith(input))
+        {
+            // Never drop or duplicate computed expressions, including parameter slots and presence markers.
+            var columns = new Dictionary<SqlIdentifier, SqlExpression>(input.selections.Length);
+            foreach (var item in input.selections)
+            {
+                if (item.Expression is not SqlExpression.ColumnExpression { SourceAlias: not null }
+                    || !columns.TryAdd(item.Alias, item.Expression))
+                    return result;
+            }
+
+            // A terminal projection may repeat the page's order using hidden
+            // aliases. Keep the original page boundary only if every term maps
+            // back to the same qualified key, direction and null placement.
+            if (result.orderings.Length != input.orderings.Length) return result;
+            for (var i = 0; i < result.orderings.Length; i++)
+            {
+                var outer = result.orderings[i];
+                var inner = input.orderings[i];
+                if (outer.Expression is not SqlExpression.ColumnExpression key || key.SourceAlias != source.Alias
+                    || !columns.TryGetValue(key.ColumnName, out var expression) || expression != inner.Expression
+                    || outer.Direction != inner.Direction || outer.NullPlacement != inner.NullPlacement)
+                    return result;
+            }
+
+            var projected = ImmutableArray.CreateBuilder<SqlSelectItem>(result.selections.Length);
+            foreach (var item in result.selections)
+            {
+                if (item.Expression is not SqlExpression.ColumnExpression column
+                    || column.SourceAlias != source.Alias
+                    || !columns.TryGetValue(column.ColumnName, out var expression))
+                    return result;
+                projected.Add(new(expression, item.Alias));
+            }
+
+            result = new(input.from, projected.MoveToImmutable(), input.joins, input.predicates,
+                [], input.orderings, distinct: false, result.limit ?? input.limit, result.offset ?? input.offset, forUpdate: false);
+        }
+        return result;
+    }
+
+    bool IsPlainSelect => !distinct && !forUpdate && limit is null && offset is null
+        && groupings.IsEmpty && orderings.IsEmpty;
+
+    bool CanComposeWith(SqlSelectQuery input)
+    {
+        if (orderings.IsEmpty) return IsPlainSelect && input.IsPlainSelect;
+        if (distinct || forUpdate || !groupings.IsEmpty || input.distinct || input.forUpdate || !input.groupings.IsEmpty)
+            return false;
+        // Collapse a repeated order on either side of one page. A second
+        // limit or offset can change which rows are returned.
+        return limit is not null
+            ? input.limit is null && input.offset is null
+            : offset is null && input.limit is not null;
+    }
 
     internal void RequireScalarSubquery()
     {
@@ -1371,8 +1435,10 @@ public sealed class SqlSelectQuery
         ImmutableArray<SqlOrdering> orderings,
         bool distinct,
         int? limit,
-        int? offset)
+        int? offset,
+        bool forUpdate)
     {
+        this.forUpdate = forUpdate;
         this.from = from;
         this.selections = selections;
         this.joins = joins;
@@ -1473,6 +1539,11 @@ public sealed class SqlSelectQuery
             if (limit is null) context.Dialect.Require(SqlFeature.OffsetWithoutLimit);
             context.Separator(builder).Append("OFFSET ").Append(pageOffset.ToString(CultureInfo.InvariantCulture));
         }
+        if (forUpdate)
+        {
+            context.Dialect.Require(SqlFeature.SelectForUpdate);
+            context.Separator(builder).Append("FOR UPDATE");
+        }
     }
 
     static void WriteExpressionList(
@@ -1505,6 +1576,7 @@ public sealed class SqlSelectBuilder
     readonly HashSet<SqlIdentifier> aliases = [];
     readonly HashSet<SqlIdentifier> selectionAliases = [];
     bool distinct;
+    bool forUpdate;
     int? limit;
     int? offset;
 
@@ -1734,9 +1806,17 @@ public sealed class SqlSelectBuilder
     public SqlSelectBuilder OffsetLimit(int offset, int limit) =>
         Offset(offset).Limit(limit);
 
+    /// <summary>Locks selected rows for update until the caller's transaction completes.</summary>
+    /// <returns>This builder; supported only for a single base table without joins, grouping, or DISTINCT.</returns>
+    public SqlSelectBuilder ForUpdate()
+    {
+        forUpdate = true;
+        return this;
+    }
+
     /// <summary>Builds an immutable SELECT tree suitable for direct rendering or derived-table composition.</summary>
     /// <returns>An immutable snapshot of the builder.</returns>
-    /// <exception cref="InvalidOperationException">No projection has been configured.</exception>
+    /// <exception cref="InvalidOperationException">No projection is configured, or row locking is combined with an unsupported source, join, grouping, or DISTINCT.</exception>
     public SqlSelectQuery BuildQuery()
     {
         if (selections.Count == 0)
@@ -1744,6 +1824,8 @@ public sealed class SqlSelectBuilder
             throw new InvalidOperationException("A SQL SELECT query requires at least one projected expression.");
         }
 
+        if (forUpdate && (from is not SqlTableFromItem || joins.Count != 0 || groupings.Count != 0 || distinct))
+            throw new InvalidOperationException("FOR UPDATE requires a single base table without joins, grouping, or DISTINCT.");
         return new(
             from,
             [.. selections],
@@ -1753,7 +1835,8 @@ public sealed class SqlSelectBuilder
             [.. orderings],
             distinct,
             limit,
-            offset);
+            offset,
+            forUpdate);
     }
 
     /// <summary>Builds an immutable reusable SQL command template.</summary>

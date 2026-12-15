@@ -107,6 +107,13 @@ decision and conditional commit. API CLR types are checked projections of the Tr
 
 `IdentityServiceInvocationAuthorization` interprets declared requirements as explicit capabilities in
 normalized identity grants and checks logical entity ownership independently of physical placement.
+When binding a protected read or PostgreSQL atomic command, each resource must expose the
+policy's exact logical field as a single string. For example, `Tenant` and `tenant` can map to
+the same database column yet fail binding with `services.binding.ownershipFieldInvalid`.
+Check JSON aliases on every loaded entity and creation target. Binding validates the shape.
+A missing value or a different owner still denies access at invocation.
+See `cohesive learn atomic-service` and run the sample with `--existing-host` to add a
+service to an existing ASP.NET host using `ForServices()`.
 It adds the existing `Cohesive.Identity` dependency to this optional composition package. Generic API
 consumers still do not acquire storage, identity or Process runtime dependencies through `Cohesive.Api`.
 
@@ -398,3 +405,128 @@ authorized polling endpoint. `ServiceApiBindingsBuilder` binds the linked pair t
 `MapServiceAcceptedProcess` supports direct native routing. Execution remains with the qualified native
 dispatcher and retained-value provider, with no implicit worker activation or automatic retry.
 See [the protocol and binding walkthrough](../../docs/design/accepted-process-api.md) for contracts, examples and limits.
+
+`ServiceStorageComposition` admits endpoint selections against model-declared entity placement,
+without native clients or transport dependencies. Adapters derive `Observations` and `Shapes`
+from storage mappings. They do not accept API plans in their storage declarations. Admission
+routes each compiled query to the unique composition covering all source and traversal shapes,
+then calls `PrepareQueries` to validate its bounds and consistency offline. Cross-store queries
+need explicit composed storage; a native snapshot is never silently weakened.
+
+Ownership failures are aggregated as `services.storage.*` diagnostics naming the contracts,
+queries and contributing models. Query routing uses canonical compiled-plan fingerprints,
+including definition, shape, relationship and demand inputs. Exact query ID/revision and bounds
+must agree across modules; rebuilt equivalent requests do not depend on CLR reference identity.
+Repository ownership uses canonical observation contracts. Process repository requirements
+are derived from actual references; every missing transition or lookup is reported by the
+existing dependency validator before native preparation, never filtered out.
+
+## Inspect admitted implementations
+
+`ServiceImplementationPlan.Implementations` retains the original endpoint operation,
+its exact execution reference (query/process/service where the binding supplies one),
+and its entity observation contract. It freezes once with the plan; failed contributions
+roll back the links along with coverage and query selections. Registration requires an execution reference or an entity observation contract; there is no unlinked overload. Entity-only endpoints need not invent an execution document.
+
+After `ServiceStorageComposition.Validate(plans)` succeeds, `Explanation` exposes the
+query references, compiled-plan references, all source/traversal shapes, selected storage
+model labels, declared consistency and bounds, plus repository ownership. It is projected
+from that same admission pass, without another compilation or native preparation.
+Before successful admission the property throws. These records are derived inspection
+views, not new semantic authorities or trusted provider capability evidence. Runtime
+readiness must be established separately.
+
+`Cohesive.Application.ApplicationExplanation.Create` collects root-exposed
+`IServiceImplementationModel`, `StorageModel` and `DomainModel` contributions and
+projects the shared report with explicit environment/source attribution. It rejects
+incomplete or foreign infrastructure compilation before admission. the Application-owned `AddApplicationExplanation` extension on `CliApplication`
+registers the named offline command and writes a report only when requested; both native Aspire
+examples use this entry point. History metadata derives from the storage-owned declaration;
+a composition without a history attachment does not invent a history selection.
+
+### Storage-owned query read selection
+
+A storage composition can select a serving interpretation with
+`source.SelectQuery(query, new ServiceQueryReadBinding(backend, resource, consistency), prepare)`.
+The source retains repository and entity-placement ownership. Selection uses canonical
+query identity, so separately constructed equivalent query declarations resolve identically.
+Admission checks the endpoint's consistency demand before native preparation; binding
+prepares bounded readers once and checks their canonical identity and promised consistency
+before preparing source persistence. A selected reader failure propagates, never falling
+back to a stronger or fresher backend silently. Unused selections require no native target.
+
+`ServiceStorageExplanation.Queries[].Read` reports the chosen backend, existing logical
+resource identity and declared guarantee. This is offline admission evidence, not runtime
+readiness. `PrepareQueries` must complete before `BindAsync`; host-owned clients remain
+owned by the host. The [fulfillment walkthrough](../../eng/examples/aspire-first/OrderMaterialization/README.md#explicit-http-read-selection-and-rollback)
+shows eventual Elasticsearch serving and explicit rollback to PostgreSQL without changing
+the API contract.
+
+Query lookup retains canonical identities in the shared weak preparation cache, keyed
+by immutable compilation requests. Successful preparation is shared concurrently;
+failed preparation is retryable and keys are not strongly retained. No parameters or
+query results are cached. A warmed 100-lookup OrderDetails fixture on .NET 10/macOS
+allocated 104,048,224 bytes before this cache and zero afterwards, including the
+fallback through storage composition. This is a lookup allocation measurement, not
+an end-to-end latency claim; cold compilation is outside that measured boundary.
+
+`IServiceStorageComposition.DescribeRead` is now required (an unreleased interface
+change). Native and composed implementations must describe their reader; admission
+rejects a null description. Backend names remain provider display labels, not
+semantic identities; the existing resource identity and consistency carry the
+binding semantics. Composed PostgreSQL/remote reads report `Composed` and
+`IndependentSources`, never a cross-store snapshot.
+
+For materialized reads, prefer the declarative composition:
+
+```csharp
+return native.SelectMaterializedQuery(queries.Details, queries.DetailsRelation,
+    source: materializationStorage.ForReads(configurationSection: "Replication"),
+    target: elasticReads,
+    comparisonSection: "Reads");
+```
+
+`IMaterializationReadSourceBinding` owns the canonical materialization and deferred
+source configuration/native admission. `IMaterializationReadTargetBinding` owns the
+serving identity and provider interpretation. They are independent Storage ports;
+there is no package for every source/target pair. `SelectMaterializedQuery` reuses
+`SelectQuery` for consistency, ownership and bounded-reader preparation. At startup
+it loads `Reads:ComparisonFile`, checks its definition/freshness, validates source
+configuration, admits target and source ports, and prepares the typed reader. All
+of this is skipped for unused selections; offline explanation needs no configuration
+or native resources. The target's admitted identity must match the declared identity.
+The lower-level callback form remains for custom query interpretations, not as a
+second materialization recipe.
+
+The comparison section contract is exposed by `ServiceMaterializedReadSelection.ComparisonFileKey`.
+PostgreSQL owns its separate source contract through `PostgresMaterializationStorage.PositionKeyConfigurationKey`
+and `SlotGenerationConfigurationKey`; API execution does not read those provider-specific keys.
+Source preparation returns the named `PreparedMaterializationReadSource` delegate, which performs native admission
+only when invoked. Target adapters validate direct binding callers; composition independently validates target
+identity because custom adapter implementations also cross this boundary. Backend labels are presentation metadata,
+not capability or identity evidence (`ElasticMaterializationReadBinding.BackendName` is the Elasticsearch label).
+
+## Entity transition discovery
+
+`ServiceRuntime.InspectTransitionsAsync` exposes actor-specific, snapshot-bound availability of registered
+entity transitions, using the existing authorization policy and canonical Transition interpreter without writes.
+See [transition discovery](Services/TRANSITION_DISCOVERY.md) for capability grants, visibility policy, input
+requirements, result semantics and execution rechecks.
+
+## Typed hosted execution
+
+Pass the same repositories to `declaration.Bind(process, orders, inventory, reservations)` or
+`declaration.PrepareProcess(process, orders, inventory, reservations)`. Both match exact observation
+contracts and reject duplicate or missing authorities during setup. Use the resolver overload for
+additional interaction contracts or native queries.
+
+```csharp
+var execution = await hosted.ExecuteAsync(context, new(new(operationId), new("attempt/1")), input);
+var result = execution.RequireResult();
+```
+
+The host supplies the declared operation. The caller supplies the instance and attempt. Inspect
+`execution.Response` for the original service kind, diagnostics, trace and decision before requiring
+success. Cancellation propagates. A missing, redacted or nonterminal result raises an invalid operation
+error. Incompatible JSON raises a decoding error. Record constructor requirements and enum converters
+apply. Reusing an identity does not itself make ephemeral side effects durable.
