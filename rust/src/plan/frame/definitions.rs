@@ -87,7 +87,7 @@ impl Index {
             // Bound the expanded index too. A large shared catalog can be
             // referenced by many small definitions in a compact payload.
             self.bytes += serde_json::to_vec(&pin).map_err(|e| e.to_string())?.len();
-            if self.bytes > super::LIMIT {
+            if self.bytes > super::FRAME_LIMIT {
                 return Err("definition index too large".into());
             }
             self.entries.insert(key, pin);
@@ -239,14 +239,8 @@ pub(super) fn derive(model: &Value, results: &[(Target, EnumSchema)]) -> Check<V
     Ok(index.entries.into_values().collect())
 }
 
-pub(super) fn diagnose(metadata: &str, expected: &[DefinitionPin]) -> Check<()> {
-    #[derive(serde::Deserialize)]
-    struct Header {
-        definitions: Vec<DefinitionPin>,
-    }
-    let supplied: Header =
-        serde_json::from_str(metadata).map_err(|e| format!("invalid definition index: {e}"))?;
-    if supplied.definitions.len() != expected.len() {
+pub(super) fn diagnose(supplied: &[DefinitionPin], expected: &[DefinitionPin]) -> Check<()> {
+    if supplied.len() != expected.len() {
         return Err("missing or extra definition".into());
     }
     fn compare(actual: &DefinitionRef, wanted: &DefinitionRef) -> Check<()> {
@@ -271,7 +265,7 @@ pub(super) fn diagnose(metadata: &str, expected: &[DefinitionPin]) -> Check<()> 
         }
         Ok(())
     }
-    for (pin, wanted) in supplied.definitions.iter().zip(expected) {
+    for (pin, wanted) in supplied.iter().zip(expected) {
         compare(&pin.reference, &wanted.reference)?;
         let id = &wanted.reference.target.id;
         if pin.dependencies.len() != wanted.dependencies.len() {

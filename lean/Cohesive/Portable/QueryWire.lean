@@ -1,3 +1,4 @@
+import Cohesive.Portable.Requirements
 import Cohesive.Portable.Lower
 
 /-!
@@ -71,7 +72,7 @@ structure QuerySpec where
   /-- Declaration location used in diagnostics. -/
   source : String
   /-- Ordered capabilities required for admission. -/
-  «requires» : List String
+  «requires» : List IR.Capability
   /-- Enum closure in stable ID order, including literal-only dependencies. -/
   enums : List EnumSchema
   /-- Snapshot layout in catalog order. -/

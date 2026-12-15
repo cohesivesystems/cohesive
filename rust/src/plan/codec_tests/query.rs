@@ -17,7 +17,7 @@ fn reencoded_queries_match_the_lean_interpreter() {
     assert!(!queries.is_empty());
     for (name, case) in queries {
         let spec: QuerySpec = round_trip(&case["model"]);
-        let bytes = package(&serde_json::to_string(&spec).unwrap());
+        let bytes = package(&serde_json::to_string(&spec).unwrap()).unwrap();
         let plan = QueryPlan::load(bytes.as_bytes()).unwrap();
         let actual = plan.execute(partition, &request).unwrap();
         assert_eq!(actual, json!({"rows": case["rows"]}), "{name}");
@@ -66,7 +66,7 @@ fn reject_unknown_tags_bad_arities_and_undeclared_members() {
 
 fn reject_at_admission(model: &Value, reason: &str) {
     let spec: QuerySpec = round_trip(model);
-    let bytes = package(&serde_json::to_string(&spec).unwrap());
+    let bytes = package(&serde_json::to_string(&spec).unwrap()).unwrap();
     let error = QueryPlan::load(bytes.as_bytes())
         .err()
         .expect("invalid query");

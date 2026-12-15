@@ -70,6 +70,13 @@ def test(directory):
     assert payload["model"] == json.loads(legacy.read_bytes())["model"]
     assert payload["requires"] == ["atomic-entity", "decision", "http", "refinements", "transitions"]
     assert first["revision"] in run(CLI, "types", path).stdout
+    original = directory / "original.cohesive"
+    unindexed = deepcopy(payload)
+    # Exercise UTF-8 byte count and a valid frame without a definition index.
+    unindexed["model"]["entities"][0]["transitions"][0]["source"] = "λ.lean:1"
+    reissue(original, first["manifest"], unindexed)
+    assert inspect(original)["manifest"]["semanticSha256"] == first["manifest"]["semanticSha256"]
+    run("lake", "env", "lean", "--run", "Tests/FrameCodecs.lean", legacy, original, path)
     with serve(directory, RUNTIME, "run", path) as (_, _, port):
         status, body, pin = post(port, "ready", {"ExpectedBlockers": 0})
         assert status == 200 and body["emissions"] == ["pending", "activated"]
@@ -98,6 +105,7 @@ def test(directory):
         run(CLI, "build", "--framed", f"Examples/{example}.lean", path)
         report, payload = check(path)
         assert "workflows" in payload["requires"] and payload["results"]
+        run("lake", "env", "lean", "--run", "Tests/FrameCodecs.lean", path)
         if example == "Store":
             target, result = payload["results"][0]
             assert target["id"] == "store/check"

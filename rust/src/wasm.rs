@@ -145,7 +145,7 @@ mod tests {
         let mut private = commands[0].clone();
         private["operation"] = json!("Internal");
         commands.push(private);
-        let artifact = crate::package(&mixed.to_string());
+        let artifact = crate::package(&mixed.to_string()).unwrap();
         let app = crate::Application::load(artifact.as_bytes()).unwrap();
         assert!(app.typescript().unwrap_err().contains("fully exposed"));
         assert!(
@@ -156,7 +156,7 @@ mod tests {
     }
 
     fn load() {
-        let artifact = crate::package(&model().to_string());
+        let artifact = crate::package(&model().to_string()).unwrap();
         let revision = call(load_v1, artifact.as_bytes()).unwrap();
         assert_eq!(revision.as_str().unwrap().len(), 64);
     }

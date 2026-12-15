@@ -3,8 +3,8 @@
 //! hold a stable sibling lock across read, validation, replay and replacement.
 //! An adapter receives pending work only after the journal is synchronized.
 use crate::{
-    Schedule, package,
-    plan::{Artifact, schedule::Record, valid_id},
+    Schedule,
+    plan::{Artifact, package_raw, schedule::Record, valid_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -116,12 +116,9 @@ impl<'a> Storage<'a> {
 
     pub(super) fn read<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>, String> {
         match fs::read(&self.path) {
-            Ok(bytes) => {
-                let envelope = Artifact::decode(&bytes)?;
-                serde_json::from_str(envelope.model.get())
-                    .map(Some)
-                    .map_err(|e| e.to_string())
-            }
+            Ok(bytes) => serde_json::from_str(Artifact::verified_model(&bytes)?)
+                .map(Some)
+                .map_err(|e| e.to_string()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.to_string()),
         }
@@ -130,7 +127,8 @@ impl<'a> Storage<'a> {
     pub(super) fn replace(&self, value: &impl Serialize) -> Result<(), String> {
         let dir = self.dir;
         let name = self.name;
-        let body = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        let body = serde_json::value::to_raw_value(value).map_err(|e| e.to_string())?;
+        let envelope = package_raw(&body)?;
         let (tmp, mut file) = (0..)
             .find_map(|n| {
                 let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
@@ -141,7 +139,7 @@ impl<'a> Storage<'a> {
             })
             .expect("unbounded temporary names")
             .map_err(|e| e.to_string())?;
-        file.write_all(package(&body).as_bytes())
+        file.write_all(envelope.as_bytes())
             .and_then(|_| file.sync_all())
             .and_then(|_| fs::rename(&tmp, &self.path))
             .map_err(|e| e.to_string())?;

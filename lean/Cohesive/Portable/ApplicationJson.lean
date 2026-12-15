@@ -1,3 +1,4 @@
+import Cohesive.Portable.FrameWire
 import Cohesive.Portable.ApplicationWire
 import Cohesive.Portable.Link
 import Cohesive.Portable.Export
@@ -86,7 +87,8 @@ def Application.exportVerified (app : Application) : IO Unit := do
   -- and the obligations above are independent of the output format.
   match ← IO.getEnv "COHESIVE_EXPORT_PROFILE" with
   | none => IO.println (← app.verifiedModel).compress
-  | some "application/1" => IO.println (← app.verifiedPayload).compress
-  | some profile => throw (IO.userError s!"unsupported export profile '{profile}'")
+  | some profile =>
+    if profile == Wire.Frame.language then IO.println (← app.verifiedPayload).compress
+    else throw (IO.userError s!"unsupported export profile '{profile}'")
 
 end Cohesive.Portable

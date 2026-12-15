@@ -6,7 +6,7 @@ fn sample() -> Value {
         "requires":["atomic-entity","enums","http","transitions","workflows"],
         "model":{
             "application":{"id":"λ","revision":1},
-            "endpoints":[{"http":[]}],
+            "endpoints":[{"http":["run","/run",{"id":"run","revision":1},[]]}],
             "queries":[],
             "entities":[{
                 "state":{"entity":"Sample","repository":"atomicEntity","seeds":[["id",{"source":i64::MIN}]]},
@@ -65,7 +65,7 @@ fn frame_rejects_header_payload_and_capability_drift() {
         frame.replace("file:1", "file:3"),
         frame[..frame.len() - 1].to_string(),
         format!("{frame} "),
-        "COHESIVE".repeat(LIMIT / 8 + 1),
+        "COHESIVE".repeat(FRAME_LIMIT / 8 + 1),
     ] {
         assert!(decode(bad.as_bytes()).is_err());
     }
@@ -83,4 +83,79 @@ fn frame_rejects_header_payload_and_capability_drift() {
     ] {
         assert!(package_application(&bad).is_err(), "accepted {bad}");
     }
+}
+
+#[test]
+fn digest_envelope_borrows_exact_bytes_and_rejects_ambiguous_inputs() {
+    let model = r#"{ "x" : "\u03bb", "n": -9223372036854775808 }"#;
+    let bytes = crate::package(model).unwrap();
+    let opened = Artifact::decode(bytes.as_bytes()).unwrap();
+    assert_eq!(opened.model.get(), model);
+    assert_eq!(opened.sha256, fingerprint(model));
+    assert_eq!(
+        opened.model.get().as_ptr(),
+        bytes[bytes.find(model).unwrap()..].as_ptr()
+    );
+    assert_eq!(serde_json::to_string(&opened).unwrap(), bytes);
+    for invalid in ["", "{", " {}", "{}\n", "{} {}"] {
+        assert!(crate::package(invalid).is_err());
+    }
+    for invalid in [
+        bytes.replace(r#"\u03bb"#, "λ"),
+        bytes.replacen('{', r#"{"extra":0,"#, 1),
+        bytes.replacen('{', r#"{"model":null,"#, 1),
+        bytes.replacen('{', r#"{"sha256":"","#, 1),
+    ] {
+        assert!(Artifact::decode(invalid.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn manifest_round_trip_does_not_relax_canonical_header_admission() {
+    let payload = sample().to_string();
+    for profile in [Profile::Original, Profile::Indexed] {
+        let (manifest, _, _) = describe(&payload, profile).unwrap();
+        let text = serde_json::to_string(&manifest).unwrap();
+        let restored: Manifest = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored, manifest);
+        let frame = header(&manifest, payload.len()).unwrap() + &payload;
+        assert!(decode(frame.as_bytes()).is_ok());
+        for invalid in [
+            frame.replacen("json ", "json 0", 1),
+            frame.replacen(&text, &format!(" {text}"), 1),
+            frame.replacen('{', r#"{"extra":1,"#, 1),
+            frame.replacen('{', r#"{"language":"application/1","#, 1),
+            frame.replacen('{', r#"{"definitions":null,"#, 1),
+            frame.replacen(r#""http""#, r#""decision""#, 1),
+        ] {
+            assert!(decode(invalid.as_bytes()).is_err(), "accepted {invalid}");
+        }
+    }
+}
+
+#[test]
+fn capabilities_are_string_tokens_and_demands_are_recomputed() {
+    let payload = sample().to_string();
+    for invalid in [r#"{"http":null}"#, r#""grpc""#, "null", "0"] {
+        assert!(serde_json::from_str::<Capability>(invalid).is_err());
+        assert!(package_application(&payload.replacen(r#""http""#, invalid, 1)).is_err());
+    }
+    for invalid in [
+        payload.replace(r#""http","transitions""#, r#""transitions","http""#),
+        payload.replace(r#""enums","http""#, r#""decision","enums","http""#),
+        payload.replace(r#""atomic-entity""#, r#""durable-atomic-entity""#),
+    ] {
+        assert!(
+            package_application(&invalid)
+                .unwrap_err()
+                .contains("capability mismatch")
+        );
+    }
+    let mut typed = sample();
+    typed["model"]["endpoints"][0] = json!({"other":[]});
+    assert!(
+        package_application(&typed.to_string())
+            .unwrap_err()
+            .contains("endpoint")
+    );
 }

@@ -3,9 +3,9 @@
 #[cfg(feature = "host")]
 mod process;
 use super::{
-    Artifact, Check, Plan, Repository,
+    Check, Plan, Repository,
     codec::{ApplicationSpec, Endpoint},
-    collection, reads, valid_id, validate_path,
+    collection, frame, reads, valid_id, validate_path,
 };
 #[cfg(feature = "databases")]
 pub(crate) use process::StepExecutor;
@@ -130,8 +130,7 @@ impl Application {
     /// Rejects digest mismatches, unsupported capabilities, invalid state,
     /// unresolved references and incompatible endpoint bindings.
     pub fn load(bytes: &[u8]) -> Check<Self> {
-        let decoded = super::frame::decode(bytes)?;
-        Self::admit(decoded.artifact, decoded.results)
+        Self::admit(frame::decode(bytes)?)
     }
 
     /// Report the exact deployment pin and verified manifest without starting
@@ -140,11 +139,12 @@ impl Application {
     /// Requires the same full admission as [Self::load].
     #[cfg(feature = "host")]
     pub fn inspect(bytes: &[u8]) -> Check<Json> {
-        let decoded = super::frame::decode(bytes)?;
-        let app = Self::admit(decoded.artifact, decoded.results)?;
+        let mut decoded = frame::decode(bytes)?;
+        let manifest = decoded.manifest.take();
+        let app = Self::admit(decoded)?;
         Ok(serde_json::json!({
             "revision": app.revision,
-            "manifest": decoded.manifest,
+            "manifest": manifest,
             "decisionEndpoints": app.requires_preview()
         }))
     }
@@ -155,9 +155,9 @@ impl Application {
     /// Rejects invalid applications and unsupported browser profiles.
     #[cfg(feature = "host")]
     pub fn preview_data(bytes: &[u8]) -> Check<Json> {
-        let decoded = super::frame::decode(bytes)?;
-        let raw = decoded.artifact.model;
-        let app = Self::admit(decoded.artifact, decoded.results)?;
+        let decoded = frame::decode(bytes)?;
+        let raw = decoded.model;
+        let app = Self::admit(decoded)?;
         if !app.requires_preview() {
             return Err("expected a decision endpoint".into());
         }
@@ -179,8 +179,8 @@ impl Application {
         }))
     }
 
-    fn admit(artifact: Artifact<'_>, results: super::Catalog) -> Check<Self> {
-        let spec = catalog(artifact.model)?;
+    fn admit(decoded: frame::Decoded<'_>) -> Check<Self> {
+        let spec = catalog(decoded.model)?;
         check_target(&spec.application)?;
         let queries = spec.queries.unwrap_or_default();
         if !valid_id(&spec.partition)
@@ -293,7 +293,7 @@ impl Application {
         // A referenced entity in one root can also be independently hosted.
         // Identity must mean the same contract in every component.
         let mut entities = BTreeMap::new();
-        let mut enums: BTreeMap<_, _> = results.iter().collect();
+        let mut enums: BTreeMap<_, _> = decoded.results.iter().collect();
         let mut refinements = BTreeMap::new();
         for op in &linker.ops {
             // A query result may supply a command argument. Equal enum IDs
@@ -434,7 +434,7 @@ impl Application {
             durable,
             #[cfg(feature = "host")]
             id: spec.application.id,
-            revision: artifact.sha256,
+            revision: decoded.revision,
             #[cfg(feature = "host")]
             partition: spec.partition,
             roots,

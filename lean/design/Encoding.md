@@ -236,6 +236,7 @@ running Lean.
 | Wire validation and [semantic triggers](../Cohesive/Portable/TransitionIR.lean) | Positional defaults, predicates, length and count | Trigger uniqueness, field type, enum token, bounds and rule identity |
 | [Relational layout](../Cohesive/Portable/QueryWire.lean) | `QuerySpec`, `Node<F, S>`, `Measure<F>` and `Mode` | Exact scans, binding scope, ordered arguments, inferred output and capability profile |
 | [Operation envelopes](../Cohesive/Portable/OperationWire.lean) | `SharedState`, `Repository` and `OperationSpec` | One layout per root, repository agreement, command version, verification and seeds |
+| [Artifact frames](../Cohesive/Portable/FrameWire.lean) and [requirements](../Cohesive/Portable/Requirements.lean) | Digest envelope, manifest, profile constants and capability tokens | Header boundaries, canonical bytes, derived requirements, hashes and pin diagnostics |
 | [Application envelopes](../Cohesive/Portable/ApplicationWire.lean) | Modules, endpoints, status pairs, application catalog and framed payload | Target resolution, ordered response coverage, route collisions, capability and fingerprint checks |
 | [Workflow layout](../Cohesive/Portable/WorkflowWire.lean) | `Process<Flow>`, tasks, operands, branches and joins | Lexical bindings, exact dependencies, outcomes, continuation reachability and limits |
 | Process policies, effects and [schedule](../Cohesive/Portable/Schedule.lean) | Typed clauses, effects, observations and schedule specification | Adapter support, wait arbitration, replay and cleanup |
@@ -248,9 +249,38 @@ types. Rust [checks the catalog](../../rust/src/plan/model.rs) again at
 admission. Generated records deny unknown properties. The `object` and
 `optional` variants serialize inferred query results, but a declared input
 cannot deserialize either variant. The query reader infers the result shape
-and compares it with the submitted result. Rust owns the outer
-digest wrapper, frame header, definition index construction, runtime rows,
-admission checks and evaluators.
+and compares it with the submitted result. Rust owns definition index
+construction, runtime rows, admission checks and evaluators.
+
+#### Artifact frames and capabilities
+
+[FrameWire](../Cohesive/Portable/FrameWire.lean) defines the digest envelope,
+manifest fields, profile identifiers, index suffix and complete frame limit.
+The Rust reader instantiates `ArtifactEnvelope` with `&RawValue`. Both the
+writer and reader hash the original UTF-8 model. For example, replacing
+an escaped character with the equivalent literal changes the digest.
+Journal writers pass their serialized record directly to the same encoder.
+
+[Requirements](../Cohesive/Portable/Requirements.lean) declares each
+`Capability` once. Its constructor name is the exact token. Generation
+checks declaration order and emits a Rust enum that accepts only strings.
+The application profile is a sorted set represented by a list. The reader
+compares that list directly with the demands it derives from the complete
+catalog, including private commands. Sorting or deduplicating a supplied
+list would hide errors. A standalone or embedded query instead requires
+`catalog-query`, `ordered-bags`, `checked-i64` in that order. Rust opts into
+that ordered profile independently. Adding a token to the grammar alone
+cannot enable execution.
+
+The [frame reader](../../rust/src/plan/frame.rs) checks the byte limit,
+splits the first two LF delimiters, and verifies the profile and payload
+length. It builds the expected manifest from the payload and compares
+the entire encoded header. The successful path avoids decoding a second
+copy of the definition index. On a mismatch, the generated decoder lets
+the reader identify a changed dependency or revision. A structurally
+valid manifest with different whitespace still fails the byte comparison.
+Lean's JSON projection is for structural inspection because its object
+keys are sorted. The Rust encoder preserves the required declaration order.
 
 #### Application and operation projection
 
@@ -417,6 +447,7 @@ lake env lean Tests/ProcessCodecs.lean > ../rust/src/plan/process_vectors.json
 lake env lean Tests/QueryCodecs.lean > ../rust/src/plan/query_vectors.json
 lake env lean Tests/ApplicationCodecs.lean > ../rust/src/plan/application_vectors.json
 cargo test --manifest-path ../rust/Cargo.toml --locked codec_tests
+cargo test --manifest-path ../rust/Cargo.toml --locked plan::frame
 ```
 
 CI regenerates the Rust source and all five fixtures and checks for drift.
@@ -437,8 +468,12 @@ The [application fixture](../Tests/ApplicationCodecs.lean) verifies that
 both publication profiles contain the same model. [Rust application tests](../../rust/src/plan/codec_tests/application.rs)
 check dispatch, status order, state ownership, verification, exact nested
 query bytes and framed loading.
-The [pin test](../Tests/DefinitionPins.lean) checks
-the reverse direction with Rust-produced references.
+The packaged [frame suite](../Tests/Frame.py) checks unframed, original and
+indexed artifacts with [Lean's reader](../Tests/FrameCodecs.lean), including
+a non-ASCII payload. [Rust frame tests](../../rust/src/plan/frame/tests.rs)
+reject malformed tokens, forged claims and noncanonical headers.
+The [pin test](../Tests/DefinitionPins.lean) checks the reverse direction
+with Rust-produced references.
 
 ## Codec rollout and acceptance
 

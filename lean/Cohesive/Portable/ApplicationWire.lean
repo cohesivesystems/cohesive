@@ -1,3 +1,4 @@
+import Cohesive.Portable.Requirements
 import Cohesive.Portable.ApplicationIR
 import Cohesive.Portable.OperationWire
 
@@ -57,7 +58,7 @@ structure ApplicationSpec (Q W : Type) where
 catalog. The driver fingerprints the exact bytes supplied by the producer. -/
 structure ApplicationPayload (M : Type) where
   /-- Ordered capabilities of the linked application. -/
-  «requires» : List String
+  «requires» : List IR.Capability
   /-- Full workflow result enums, including IDs and wire tokens. -/
   results : Array (IR.Ref × EnumSchema)
   /-- Same definition as the original unframed profile. -/

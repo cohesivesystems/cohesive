@@ -155,6 +155,12 @@ a direct dependency of `store/fulfill`, even though only the failure path
 calls it. These pins are derived during publication. Keep authoring calls
 with the typed Lean values.
 
+The same inspection shows `manifest.requires`. The [Lean capability type](Cohesive/Portable/Requirements.lean)
+covers the entire linked application. For example, a private command with
+a refined quantity still requires refinement support. The [frame definitions](Cohesive/Portable/FrameWire.lean)
+drive Rust codec generation. The runtime checks the exact list against
+the payload before executing any operation.
+
 After `lake build Examples.Store`, try this alternate binding.
 It exposes just the summary through two adapters. The other definitions
 remain internal and still undergo verification.

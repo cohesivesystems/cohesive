@@ -31,7 +31,7 @@ fn verified_catalog_round_trips_and_loads_in_both_profiles() {
         let value = serde_json::from_str(&raw).unwrap();
         let _: ApplicationPayload<Catalog> = round_trip(&value);
         let borrowed: ApplicationPayload<&RawValue> = serde_json::from_str(&raw).unwrap();
-        let legacy = package(borrowed.model.get());
+        let legacy = package(borrowed.model.get()).unwrap();
         let framed = frame::package_application(&raw).unwrap();
         let a = Application::load(legacy.as_bytes()).unwrap();
         let b = Application::load(framed.as_bytes()).unwrap();
@@ -46,7 +46,7 @@ fn verified_catalog_round_trips_and_loads_in_both_profiles() {
 #[test]
 fn same_command_has_independent_protocol_bindings() {
     let raw = model("protocols");
-    let app = Application::load(package(&raw.to_string()).as_bytes()).unwrap();
+    let app = Application::load(package(&raw.to_string()).unwrap().as_bytes()).unwrap();
     let submit = app.lines["submit"];
     let [read, projected, direct, full] = app.routes.as_slice() else {
         panic!("expected four routes")
@@ -72,7 +72,7 @@ fn embedded_query_retains_original_bytes() {
     let compact = query.to_string();
     raw["queries"][0] = query;
     let changed = raw.to_string().replacen(&compact, &pretty, 1);
-    let app = Application::load(package(&changed).as_bytes()).unwrap();
+    let app = Application::load(package(&changed).unwrap().as_bytes()).unwrap();
     let (_, plan) = app.queries().next().unwrap();
     assert_eq!(plan.revision(), fingerprint(&pretty));
     assert_ne!(plan.revision(), fingerprint(&compact));
@@ -157,7 +157,7 @@ fn decoded_operations_still_require_semantic_admission() {
         let mut bad = original.clone();
         *bad.pointer_mut(path).unwrap() = replacement;
         let _: Catalog = round_trip(&bad);
-        let err = Application::load(package(&bad.to_string()).as_bytes())
+        let err = Application::load(package(&bad.to_string()).unwrap().as_bytes())
             .err()
             .expect("invalid application");
         assert!(err.contains(reason), "{path}: {err}");
@@ -165,7 +165,21 @@ fn decoded_operations_still_require_semantic_admission() {
     let mut legacy = original;
     legacy.as_object_mut().unwrap().remove("queries").unwrap();
     let _: Catalog = round_trip(&legacy);
-    Application::load(package(&legacy.to_string()).as_bytes()).unwrap();
+    Application::load(package(&legacy.to_string()).unwrap().as_bytes()).unwrap();
     legacy["queries"] = Value::Null;
     assert!(serde_json::from_value::<Catalog>(legacy).is_err());
+}
+
+#[test]
+fn query_profile_order_is_independent_of_manifest_order() {
+    let mut body: Value = serde_json::from_str(&payload("queryOnly")).unwrap();
+    let query = &mut body["model"]["queries"][0]["requires"];
+    assert_eq!(
+        query,
+        &json!(["catalog-query", "ordered-bags", "checked-i64"])
+    );
+    query.as_array_mut().unwrap().swap(1, 2);
+    // The same set in manifest order still violates the query profile.
+    let err = frame::package_application(&body.to_string()).unwrap_err();
+    assert!(err.contains("query capability profile"), "{err}");
 }

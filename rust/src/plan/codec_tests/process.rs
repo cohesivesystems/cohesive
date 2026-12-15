@@ -39,7 +39,7 @@ fn round_trip_workflows_and_schedule() {
     assert_eq!(child, spec.cleanup);
     // A shipping request must go through the scheduler.
     assert!(serde_json::from_value::<Process<Flow>>(data["shipping"][1].clone()).is_err());
-    let bytes = crate::plan::package(&data["schedule"].to_string());
+    let bytes = crate::plan::package(&data["schedule"].to_string()).unwrap();
     crate::plan::schedule::Schedule::load(bytes.as_bytes()).unwrap();
 }
 

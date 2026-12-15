@@ -11,7 +11,7 @@ adds a custom HTTP adapter and PostgreSQL process-step receipts.
 | Module | Responsibility |
 | --- | --- |
 | [plan](src/plan/mod.rs) | Decode the envelope, check its digest and prepare one immutable revision |
-| [codec](src/plan/codec.rs) | Generated Serde types for applications, modules, endpoints, operations, schemas, expressions, queries and host-only workflows and schedules |
+| [codec](src/plan/codec.rs) | Generated Serde types for digest envelopes, manifests, capabilities, applications, modules, endpoints, operations, schemas, expressions, queries and host-only workflows and schedules |
 | [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
 | [entities](src/plan/entities.rs) and [reads](src/plan/reads.rs) | Resolve partitioned identities, link references and prepare the projected GET result |
 | [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
@@ -353,6 +353,17 @@ database deployments and durable execution. The semantic fingerprint helps
 compare builds across source moves. Existing unframed artifacts retain their
 old pins and report a null manifest. Keep using the matching original
 artifact when resuming an existing journal.
+
+The [Lean declarations](../lean/Cohesive/Portable/FrameWire.lean) generate
+the digest wrapper, frame constants and manifest codec. Rust derives the
+required [capabilities](../lean/Cohesive/Portable/Requirements.lean) again
+from the payload. The list must match exactly, including order. An unknown
+token or a missing, duplicate or unnecessary capability fails admission.
+
+For unframed JSON, `cohesive_host::package(model)?` now returns
+`Result<String, String>`. Supply one JSON value without surrounding
+whitespace. The encoder borrows its bytes and preserves internal whitespace
+and escapes. Call `Application::load` or `QueryPlan::load` to check the model.
 
 New framed builds include `manifest.definitions`. To inspect the direct
 dependencies of Store's fulfillment workflow, build Store with `--framed`

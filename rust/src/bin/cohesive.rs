@@ -66,7 +66,7 @@ impl Compiler {
         let artifact = if self.framed {
             package_application(output.trim())?
         } else {
-            package(output.trim())
+            package(output.trim())?
         };
         eprintln!("package={:?}", start.elapsed());
         Ok(artifact)

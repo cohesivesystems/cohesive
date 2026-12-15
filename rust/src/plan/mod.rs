@@ -3,7 +3,6 @@
 //! `Artifact` borrows the model bytes for hashing. Generated codecs decode names and
 //! wire contracts. Only `Plan` reaches the evaluators. Keep errors tied to the
 //! source declaration and resolve names before executing user commands.
-use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -32,13 +31,8 @@ use transitions::{Body, Outcome, Outputs, check_outcome};
 
 type Check<T> = Result<T, String>;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Artifact<'a> {
-    pub(crate) sha256: String,
-    #[serde(borrow)]
-    pub(crate) model: &'a RawValue,
-}
+/// Borrow the original model for digest checks and inner decoding.
+pub(crate) type Artifact<'a> = codec::ArtifactEnvelope<&'a RawValue>;
 
 /// An admitted transition. HTTP presentation belongs to its application routes.
 pub(crate) struct Plan {
@@ -69,17 +63,39 @@ pub(crate) fn fingerprint(model: &str) -> String {
 
 /// Wrap the compact model emitted by Lean in a JSON envelope with a SHA-256 digest.
 ///
-/// Pass one JSON object without surrounding whitespace. The CLI trims the
+/// Pass one JSON value without surrounding whitespace. The CLI trims the
 /// exporter's trailing newline. Every byte of `model` contributes to the revision,
 /// including the source location and verification marker.
 ///
-/// This function only frames and hashes the input. Use [`application::Application::load`] to detect
-/// malformed or unsupported artifacts before publishing them.
-pub fn package(model: &str) -> String {
-    format!(r#"{{"sha256":"{}","model":{}}}"#, fingerprint(model), model)
+/// This checks the JSON boundary. Use [`application::Application::load`] to check
+/// application semantics before publishing.
+///
+/// # Errors
+/// Returns an error for invalid JSON, surrounding whitespace or encoding failure.
+pub fn package(model: &str) -> Check<String> {
+    let raw: &RawValue = serde_json::from_str(model).map_err(|e| format!("artifact model: {e}"))?;
+    if raw.get().len() != model.len() {
+        return Err("expected a model without surrounding whitespace".into());
+    }
+    package_raw(raw)
+}
+
+/// Already serialized journal records can skip parsing their own JSON.
+pub(crate) fn package_raw(model: &RawValue) -> Check<String> {
+    serde_json::to_string(&Artifact {
+        sha256: fingerprint(model.get()),
+        model,
+    })
+    .map_err(|e| format!("artifact: {e}"))
 }
 
 impl<'a> Artifact<'a> {
+    /// Only expose verified inner bytes to the journal reader.
+    #[cfg(feature = "host")]
+    pub(crate) fn verified_model(bytes: &'a [u8]) -> Check<&'a str> {
+        Ok(Self::decode(bytes)?.model.get())
+    }
+
     pub(crate) fn decode(bytes: &'a [u8]) -> Check<Self> {
         let artifact: Artifact =
             serde_json::from_slice(bytes).map_err(|e| format!("artifact: {e}"))?;

@@ -3,7 +3,11 @@
 //! embedded query and its standalone export still share a placement pin.
 mod definitions;
 mod strict;
-use super::codec::{ApplicationPayload, DefinitionPin};
+pub use super::codec::APPLICATION_PROFILE;
+use super::codec::{
+    ApplicationPayload, Capability, Endpoint, FRAME_FORMAT, FRAME_LIMIT, FRAME_MAGIC, INDEX_SUFFIX,
+    Manifest, Repository,
+};
 #[cfg(all(test, feature = "host"))]
 mod tests;
 
@@ -11,31 +15,16 @@ use super::{
     Artifact, Catalog, Check, fingerprint,
     model::{EnumSchema, Target, enum_catalog},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-const INDEX: &str = " definitions/1";
-const MAGIC: &str = "COHESIVE/1 json";
-const LIMIT: usize = 8 * 1024 * 1024;
-/// Language profile selected by the compiler driver at verified export.
-pub const APPLICATION_PROFILE: &str = "application/1";
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Manifest {
-    language: &'static str,
-    root: Target,
-    requires: Vec<String>,
-    semantic_sha256: String,
-    payload_sha256: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    definitions: Option<Vec<DefinitionPin>>,
-}
-
+/// Deployment identity covers the complete frame or the legacy model.
+/// Keep it separate from the digest envelope, which always hashes just the model.
 pub(super) struct Decoded<'a> {
-    pub artifact: Artifact<'a>,
+    pub revision: String,
+    pub model: &'a RawValue,
     pub results: Catalog,
     #[cfg(feature = "host")]
     pub manifest: Option<Manifest>,
@@ -69,33 +58,34 @@ fn catalog(v: &Value) -> Check<()> {
     Ok(())
 }
 
-fn dependencies(v: &Value, tags: &mut BTreeSet<&'static str>) -> Check<()> {
+fn dependencies(v: &Value, tags: &mut BTreeSet<Capability>) -> Check<()> {
     if v["enums"].as_array().is_some_and(|e| !e.is_empty()) {
         catalog(&v["enums"])?;
-        tags.insert("enums");
+        tags.insert(Capability::Enums);
     }
     if !v["refinements"].is_null() {
         catalog(&v["refinements"]["schemas"])?;
-        tags.insert("refinements");
+        tags.insert(Capability::Refinements);
     }
     Ok(())
 }
 
-fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTreeSet<&'static str>> {
+fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTreeSet<Capability>> {
     let mut tags = BTreeSet::new();
     for group in array(model, "entities")? {
-        tags.insert("transitions");
-        tags.insert(match group["state"]["repository"].as_str() {
-            Some("atomicEntity") => "atomic-entity",
-            Some("durableAtomicEntity") => "durable-atomic-entity",
-            _ => return Err("unknown repository requirement".into()),
+        tags.insert(Capability::Transitions);
+        let repository = Repository::deserialize(&group["state"]["repository"])
+            .map_err(|e| format!("unknown repository requirement: {e}"))?;
+        tags.insert(match repository {
+            Repository::AtomicEntity => Capability::AtomicEntity,
+            Repository::DurableAtomicEntity => Capability::DurableAtomicEntity,
         });
         catalog(&group["state"]["domain"]["entities"])?;
         if !array(group, "queries")?.is_empty() {
-            tags.insert("point-reads");
+            tags.insert(Capability::PointReads);
         }
         if !array(group, "creates")?.is_empty() {
-            tags.insert("initializers");
+            tags.insert(Capability::Initializers);
         }
         for op in array(group, "transitions")? {
             definition(op)?;
@@ -104,12 +94,17 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
                 .remove("verification");
             dependencies(op, &mut tags)?;
             if op["version"] == 7 {
-                tags.insert("checked-i64");
+                tags.insert(Capability::CheckedI64);
             }
         }
     }
     for query in array(model, "queries")? {
-        tags.extend(super::query::REQUIREMENTS);
+        let profile = Vec::<Capability>::deserialize(&query["requires"])
+            .map_err(|e| format!("query capability profile: {e}"))?;
+        if profile != super::query::REQUIREMENTS {
+            return Err("unsupported query capability profile".into());
+        }
+        tags.extend(profile);
         definition(query)?;
         dependencies(query, &mut tags)?;
     }
@@ -118,7 +113,7 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
         return Err("missing or extra workflow result contract".into());
     }
     for (pair, (target, schema)) in workflows.iter_mut().zip(results) {
-        tags.extend(["workflows", "enums"]);
+        tags.extend([Capability::Workflows, Capability::Enums]);
         if pair[0] != json!(target)
             || pair[1]["outcomes"] != json!(schema.cases.iter().map(|c| &c.1).collect::<Vec<_>>())
         {
@@ -129,13 +124,16 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
         dependencies(body, &mut tags)?;
     }
     for endpoint in array(model, "endpoints")? {
-        if endpoint.get("jsonLines").is_some() {
-            tags.insert("json-lines");
-        } else {
-            tags.insert("http");
-            if endpoint.get("decision").is_some() {
-                tags.insert("decision");
+        // Match the same variants as the linker. A future transport must
+        // declare its requirements before it can participate in a frame.
+        match Endpoint::deserialize(&*endpoint).map_err(|e| format!("endpoint: {e}"))? {
+            Endpoint::JsonLines(..) => {
+                tags.insert(Capability::JsonLines);
             }
+            Endpoint::Http(..) => {
+                tags.insert(Capability::Http);
+            }
+            Endpoint::Decision(..) => tags.extend([Capability::Http, Capability::Decision]),
         }
     }
     Ok(tags)
@@ -172,9 +170,10 @@ fn describe(payload: &str, profile: Profile) -> Check<(Manifest, &RawValue, Cata
     let root =
         Target::deserialize(&tree["application"]).map_err(|e| format!("application root: {e}"))?;
     let tags = normalize(&mut tree, &results)?;
-    if !requires.iter().map(String::as_str).eq(tags.iter().copied()) {
+    if !requires.iter().eq(&tags) {
         return Err(format!(
-            "application capability mismatch, expected {tags:?}"
+            "application capability mismatch, expected {}",
+            json!(tags)
         ));
     }
     let definitions = match profile {
@@ -184,7 +183,7 @@ fn describe(payload: &str, profile: Profile) -> Check<(Manifest, &RawValue, Cata
     let mut semantic = json!({"requires":requires, "results":results});
     semantic["model"] = tree;
     let manifest = Manifest {
-        language: APPLICATION_PROFILE,
+        language: APPLICATION_PROFILE.into(),
         root,
         requires,
         semantic_sha256: semantic_hash(b"cohesive/application/1/c14n/1\0", semantic)?,
@@ -203,11 +202,11 @@ fn describe(payload: &str, profile: Profile) -> Check<(Manifest, &RawValue, Cata
 fn header(manifest: &Manifest, size: usize) -> Check<String> {
     let metadata = serde_json::to_string(manifest).map_err(|e| e.to_string())?;
     let suffix = if manifest.definitions.is_some() {
-        INDEX
+        INDEX_SUFFIX
     } else {
         ""
     };
-    Ok(format!("{MAGIC} {size}{suffix}\n{metadata}\n"))
+    Ok(format!("{FRAME_FORMAT} {size}{suffix}\n{metadata}\n"))
 }
 
 /// Frame a verified Lean application payload. This computes identities, not
@@ -216,12 +215,12 @@ fn header(manifest: &Manifest, size: usize) -> Check<String> {
 /// Fails on invalid payloads, mismatched requirements or excessive size.
 #[cfg(feature = "host")]
 pub fn package_application(payload: &str) -> Check<String> {
-    if payload.len() > LIMIT {
+    if payload.len() > FRAME_LIMIT {
         return Err("application frame too large".into());
     }
     let (manifest, _, _) = describe(payload, Profile::Indexed)?;
     let mut frame = header(&manifest, payload.len())?;
-    if frame.len() + payload.len() > LIMIT {
+    if frame.len() + payload.len() > FRAME_LIMIT {
         return Err("application frame too large".into());
     }
     frame.push_str(payload);
@@ -229,25 +228,27 @@ pub fn package_application(payload: &str) -> Check<String> {
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Check<Decoded<'_>> {
-    if !bytes.starts_with(b"COHESIVE") {
+    if !bytes.starts_with(FRAME_MAGIC.as_bytes()) {
+        let artifact = Artifact::decode(bytes)?;
         return Ok(Decoded {
-            artifact: Artifact::decode(bytes)?,
+            revision: artifact.sha256,
+            model: artifact.model,
             results: Catalog::new(),
             #[cfg(feature = "host")]
             manifest: None,
         });
     }
-    if bytes.len() > LIMIT {
+    if bytes.len() > FRAME_LIMIT {
         return Err("application frame too large".into());
     }
     let frame = std::str::from_utf8(bytes).map_err(|_| "invalid frame encoding")?;
     let (prefix, rest) = frame.split_once('\n').ok_or("truncated frame")?;
     let (metadata, payload) = rest.split_once('\n').ok_or("truncated manifest")?;
-    let (prefix, profile) = match prefix.strip_suffix(INDEX) {
+    let (prefix, profile) = match prefix.strip_suffix(INDEX_SUFFIX) {
         Some(base) => (base, Profile::Indexed),
         None => (prefix, Profile::Original),
     };
-    if prefix != format!("{MAGIC} {}", payload.len()) {
+    if prefix != format!("{FRAME_FORMAT} {}", payload.len()) {
         return Err("unsupported frame version, codec or payload size".into());
     }
     let (manifest, model, results) = describe(payload, profile)?;
@@ -256,17 +257,21 @@ pub(super) fn decode(bytes: &[u8]) -> Check<Decoded<'_>> {
     if !frame.starts_with(&header(&manifest, payload.len())?) {
         // Keep the success path to one canonical comparison. On failure,
         // explain which exact edge drifted using the generated decoder.
+        let supplied: Manifest = serde_json::from_str(metadata)
+            .map_err(|e| format!("invalid application manifest: {e}"))?;
         if let Some(pins) = &manifest.definitions {
-            definitions::diagnose(metadata, pins)
+            let actual = supplied
+                .definitions
+                .as_deref()
+                .ok_or("invalid definition index: missing definitions")?;
+            definitions::diagnose(actual, pins)
                 .map_err(|e| format!("definition SHA-256 check: {e}"))?;
         }
         return Err("application manifest or SHA-256 fingerprint mismatch".into());
     }
     Ok(Decoded {
-        artifact: Artifact {
-            sha256: fingerprint(frame),
-            model,
-        },
+        revision: fingerprint(frame),
+        model,
         results,
         #[cfg(feature = "host")]
         manifest: Some(manifest),

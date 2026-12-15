@@ -15,7 +15,7 @@ mod wire;
 
 use super::{
     Artifact, Bindings, Catalog, Check, Expr, Kind, Object, Row, Shape, Value,
-    codec::QuerySpec,
+    codec::{Capability, QuerySpec},
     entities::Entity,
     model::{Target, check_target, enum_catalog},
 };
@@ -26,7 +26,11 @@ use wire::{Node, Prepared};
 
 // The runtime opts into a capability profile independently of the wire
 // grammar. A newly generated operator alone cannot expand this guarantee.
-pub(super) const REQUIREMENTS: [&str; 3] = ["catalog-query", "ordered-bags", "checked-i64"];
+pub(super) const REQUIREMENTS: [Capability; 3] = [
+    Capability::CatalogQuery,
+    Capability::OrderedBags,
+    Capability::CheckedI64,
+];
 
 struct Source {
     entity: Entity,
