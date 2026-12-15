@@ -106,16 +106,6 @@ public sealed partial class RootedRelation<TResult>
                 occurrences += (long)inputs[child.Start].Rows.Length * (1 + child.Lookups.Count);
             if (occurrences > limit) return null;
 
-            var targets = new Dictionary<ValueBindingId, (PageInput Input, Dictionary<string, int> Index)>();
-            foreach (var branch in children.Prepend(parent))
-                foreach (var edge in branch.Lookups)
-                {
-                    var input = inputs[edge.Result];
-                    var rows = input.Rows;
-                    var index = new Dictionary<string, int>(rows.Length, StringComparer.Ordinal);
-                    for (var i = 0; i < rows.Length; i++) index.Add(rows[i].Id, i);
-                    targets.Add(edge.Result, (input, index));
-                }
             // Group positions, keeping each admitted value in its original snapshot.
             var byOwner = children.Select(c =>
             {
@@ -164,8 +154,8 @@ public sealed partial class RootedRelation<TResult>
                 foreach (var edge in branch.Lookups)
                 {
                     var key = Reference(bound[edge.From], edge);
-                    var (input, index) = targets[edge.Result];
-                    if (key is null || !index.TryGetValue(key, out var target)) return false;
+                    var input = inputs[edge.Result];
+                    if (key is null || input.Index is not { } index || !index.TryGetValue(key, out var target)) return false;
                     bound[edge.Result] = input.Rows[target].Value;
                 }
                 for (var i = 0; i < branch.Slots.Count; i++)
