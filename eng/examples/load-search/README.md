@@ -82,7 +82,9 @@ This is an example integration with eventual convergence. The MongoDB replica se
 
 ## Typed bindings
 
-`PostgresRootedView.For<T>` maps a flat record with one public constructor. Each constructor parameter must match a property of the same type. Physical columns follow the snake_case CLR property name. Use a unique, C-collated text key for roots. `Table<T>` takes the lookup property (the owner key on an inverse edge) and fetches up to one row beyond the source budget. A custom reader must honor the supplied take value. The built-in page check rejects overflow. The typed builder shares a session and requires sequential reads. Use explicit readers for other mappings or parallel I/O.
+A backfill reads each root page in one ordered query. The cursor comes from the configured key column in the same result as the mapped rows. The reader closes before related lookups start. An incremental refresh still fetches roots by ID so a missing root can remove a stale document. Source tables and external providers can change between reads. Keep delivering changes during a build for replay at cutover.
+
+`PostgresRootedView.For<T>` maps a flat record with one public constructor. Each constructor parameter must match a property of the same type. Physical columns follow the snake_case CLR property name. Use a unique, C-collated text key for roots. `Table<T>` takes the lookup property (the owner key on an inverse edge) and fetches up to one row beyond the source budget. A custom reader must honor the supplied take value. The built-in page check rejects overflow. The typed builder sends ready table lookups together in one Npgsql batch on a single session, consuming each bounded result in order. An empty key set skips that statement. A lookup whose keys depend on another result waits for admission. With the default `ConcurrentReads: 1`, custom readers run sequentially. A higher value allows ready `Bind` readers to overlap one another and the table batch, which counts as one provider. Only enable this when callbacks use independent resources and never access the view connection. For example, set `ConcurrentReads: 4` to overlap three independent MongoDB reads with one SQL batch.
 
 `Rooted<T>` tracks the current rowset. `Children` and `Optional` add left traversals with inferred relationship identities. `Project` always groups by the original root key. To sort a collection, use `child.OrderBy(i => i.Sequence)` in its mapping with a mapped Int32 or Int64 property. Equal ranks keep ordinal child identity order. Each collection can have its own order. Changing the order changes the canonical assembly and requires rebuilding the stored revision.
 
@@ -91,6 +93,8 @@ This is an example integration with eventual convergence. The MongoDB replica se
 * The application binds a PostgreSQL root table, a batched stop query and a MongoDB facility lookup. It declares the route projection, sets bounds and consumes the subscriptions. The providers supply change images.
 * Relations uses the compiled traversal to request distinct keys and keep root ownership even for missing facilities and empty collections. It uses facility identity for a facility change, and both owner keys for a stop move.
 * [The PostgreSQL adapter](../../../src/adapters/Cohesive.Adapters.Postgres/PostgresRootedView.cs) owns root pagination, ordered reverse lookups, authoritative rereads and transactional replacement of JSON documents, dependency rows and backfill progress. A filtered root retains a null body and its dependencies. A deleted root loses both.
+
+A page write batches document changes, dependency changes and any scan checkpoint on the existing transaction. Missing roots cascade through the document foreign key. Surviving roots retain unchanged dependency rows. PostgreSQL compares the requested and stored keys for the page and writes only additions and removals. For tracing, observe both individual Npgsql commands and batches. A batch may contain several SQL statements.
 
 ## Publication and recovery
 
@@ -168,3 +172,57 @@ The adapter trades reverse source queries for indexed writes in PostgreSQL. Stor
 ## Testing recovery
 
 The SDK conformance suite includes [RootedViewTestFaults](../../../src/Cohesive.Tests/Storage/Conformance/RootedViewTestFaults.cs). The [test-only project](../../testing/Cohesive.Adapters.Postgres.Testing/) packages the same source for external scorers. Never use it with live data. With a disposable store it can truncate one published lookup or advance a pending cursor from an expected checkpoint. Both operations reject incompatible storage versions and no-ops. The production adapter has no fault injection API.
+
+### Experimental dependency storage
+
+The default v3 store uses one row per dependency. For a **separate new storage schema** you can opt into v4 on the typed builder before opening the view.
+
+```csharp
+var view = tables.GroupDependenciesByRoot().Open("loads", relation, d => d.Id, operators,
+    storageSchema: "grouped_search");
+await view.InitializeAsync(ct);
+```
+
+V4 stores a sorted array of input and lookup pairs per root and generation. A length prefix separates the input from the key. A GIN index supports reverse lookup. A change to one key rewrites the root's set. The document foreign key, cascade and page checkpoint transaction still apply. Direct bindings can set the GroupDependenciesByRoot init property. Choose the same layout for every worker and view sharing this storage schema.
+
+After grouped publication commits, the operator session runs `ANALYZE` on the shared dependency table. This adds time to backfill outside the write gate and updates planner statistics for every view sharing the table. The operator needs permission to analyze the table for the refresh to take effect. The dedicated operator session waits at most two seconds per lock, respecting a shorter configured lock timeout. A lock timeout or insufficient privileges can prevent the refresh. Cancellation or a database error during this maintenance leaves the publication successful. Normal automatic maintenance remains necessary.
+
+For live updates and replay, the view compares each sorted key array with the stored row before upserting. Renaming a facility can then update its documents without locking unchanged dependency tuples. Missing rows and changed or emptied arrays still go through conflict handling. This relies on writers using the view's write gate or exclusive build lease.
+
+When a change affects one lookup key, v4 passes it directly to PostgreSQL. With up-to-date array statistics, the planner can use GIN for a rare key or walk the ordered primary key for a widely shared one, stopping at the page limit. A move affecting multiple keys still merges ordered pages and removes duplicate roots.
+
+For an existing SDK-managed v3 store, stop all readers and writers, back up the store, and use an owner connection with room for a temporary copy and index build. Call `await view.MigrateDependenciesByRootAsync(ct)` on a grouped binding **instead of** the first InitializeAsync. This offline operation takes an exclusive table lock, rewrites all generations in one transaction and advances the schema version. It preserves pending receipts and scan positions. A failed transaction leaves v3 intact. Retry on v4 is safe. Initialize older stores at v3 before opting in. Resume with only v4 bindings. There is no in-place downgrade. Restore the backup to revert.
+
+### Optional source lookups
+
+By default the PostgreSQL view stores the owners observed during materialization.
+If the application can tolerate temporary disagreement with the published view,
+call `.UseSourceLookup<Facility>()` on the typed table builder before `.Open(...)`.
+Repeat for other indexed inputs, or use `.UseSourceLookups()` for all supported paths.
+This choice is independent of grouped storage. Inspect `view.SourceLookupInputs`
+against `plan.TraversalInput<Facility>().Value` to check the effective strategy.
+
+For example, a facility rename can find current loads through the stops table
+even if facilities live in MongoDB. Index stops on (facility_id, load_id)
+and use C-collated text load IDs. A missing facility can still have referencing
+stops. The query deduplicates loads and pages by root ID. Direct children use
+the owner keys in the change images. Forward references use the root table
+or a single intermediate table bound with Table. Longer paths, opaque intermediate
+readers and unsupported field mappings retain persisted dependencies. Use stable
+string identities, matching ordinal equality and complete, unfiltered source tables
+visible to both sessions. Index the reference and join columns before opting in.
+The builder does not inspect database indexes or create them.
+
+Deliver every committed change, including root deletes and both images of owner moves.
+If a stop moves from A to Z and a facility update arrives first, a source lookup can
+refresh Z while A still contains the stop. Delivering the move refreshes both. A lost
+move can leave A stale until a rebuild. Keep persisted lookup for inputs requiring
+the published owner set. The adapter materializes dependency records only for
+stored routes. The page budget still counts each distinct root, input and key
+combination, including source lookups and missing targets. Calling ReadPageAsync
+directly still returns the full dependency collection.
+
+Changing the effective routes changes the view revision. Backfill the new revision
+while delivering changes through the published binding, then rebind writers at
+cutover and retry deliveries rejected with RootedViewRevisionChangedException.
+Switching back to stored dependencies also requires a rebuild.

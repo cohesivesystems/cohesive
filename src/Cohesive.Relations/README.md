@@ -8,6 +8,15 @@
 
 Start with [the Load Search binding](../../eng/examples/load-search/LoadSearch.cs) for paginated backfill and incremental changes across stores. Declare a `RootedRelation<T>`, bind batched readers with `RootedPageSources`, and use the PostgreSQL adapter's `PostgresRootedView<TRoot, TDocument>`. Call `InitializeAsync` and `BackfillAsync` before `GetAsync` or `ApplyAsync(before, after)`. The [example and recovery guide](../../eng/examples/load-search/README.md) covers page limits, safe reader concurrency, recovery and plan changes.
 
+For a page with several independent child collections, `ReadPageAsync` can assemble each
+collection directly from admitted rows. For example, two stops and three notes require five
+child projections instead of six combinations with two projections each. This applies to
+optional left traversals with direct field mappings and one root-owned inverse per collection.
+Forward lookups can extend a branch. A missing forward target, a field that reads a sibling,
+a filter, tight execution bounds or active evaluation telemetry can require the general evaluator.
+Both paths use the same reads, dependency keys, identity checks and collection ordering.
+`EvaluateInMemoryAsync` continues to return the full flat result and evidence.
+
 ## Try a projection locally
 
 In a .NET 10 console project with `Cohesive.Relations` installed, replace `Program.cs` with

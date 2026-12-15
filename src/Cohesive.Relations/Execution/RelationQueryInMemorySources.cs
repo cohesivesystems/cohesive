@@ -67,7 +67,7 @@ public sealed class RelationQueryInMemorySources
         // the live shape, so resolve that path on the full change image.
         var value = ownerPath is { } candidate && input.Traversal?.Definition.SourceReference != candidate
             ? ObservationValue.FromObject(row)
-            : RootedInputAdmission<T>.Prepare(GetGraphShape(input))(row).Value;
+            : RootedInputAdmission<T>.PrepareValue(GetGraphShape(input))(row);
         if (ownerPath is { } path)
         {
             if (!value.TryGetField(path, out var owner)
@@ -219,18 +219,22 @@ public sealed class RelationQueryInMemorySources
         if (sources.ContainsKey(input.Id))
             throw new InvalidOperationException($"Source '{input.Node}' is already configured.");
         var graphShape = GetGraphShape(input);
-        var admit = prepareScalarReaders ? RootedInputAdmission<T>.Prepare(graphShape) : null;
         var children = ownerScoped && prepareScalarReaders
             ? new OwnerScopedChildIndex(rows.TryGetNonEnumeratedCount(out var size) ? Math.Min(size, maximumRows) : 0)
             : null;
-        var snapshot = children is null ? ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>() : null;
-        var keys = children is null ? new HashSet<string>(StringComparer.Ordinal) : null;
+        // Page providers return arrays or lists. Size the owned snapshot once without
+        // probing arbitrary enumerables or trusting a count beyond the execution limit.
+        var count = rows switch { T[] array => array.Length, List<T> list => list.Count, _ => 0 };
+        var capacity = count <= maximumRows ? count : 0;
+        var admit = prepareScalarReaders ? RootedInputAdmission<T>.PrepareValue(graphShape, capacity) : null;
+        var snapshot = children is null ? ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>(capacity) : null;
+        var keys = children is null ? new HashSet<string>(capacity, StringComparer.Ordinal) : null;
         foreach (var row in rows)
         {
             if ((children?.Count ?? snapshot!.Count) == maximumRows)
                 throw new ArgumentException($"Source '{input.Node}' exceeds its row limit of {maximumRows}.", nameof(rows));
             ArgumentNullException.ThrowIfNull(row);
-            var value = (admit is null ? Observation.Create(graphShape, ObservationValue.FromObject(row)) : admit(row)).Value;
+            var value = admit is null ? Observation.Create(graphShape, ObservationValue.FromObject(row)).Value : admit(row);
             string id;
             if (rowKey is not null)
                 id = rowKey(value);
@@ -268,7 +272,7 @@ public sealed class RelationQueryInMemorySources
             ConfigurePlacement(shape is null ? placement.Place(set, source) : placement.Place(set, source, shape), field);
         else
             ConfigurePlacement(shape is null ? placement.Place(input.Traversal!, source) : placement.Place(input.Traversal!, source, shape), field);
-        sources.Add(input.Id, new(snapshot?.ToImmutable() ?? [], children));
+        sources.Add(input.Id, new(snapshot?.DrainToImmutable() ?? [], children));
         return this;
     }
 
@@ -376,7 +380,9 @@ public sealed class RelationQueryInMemorySources
                     new RelationQueryCapabilityEvidence(input.Id, RelationQueryCapabilityEvidenceState.Available))]);
     }
 
-    internal BoundEvaluator Build(RelationQueryCompilationRequest request)
+    internal BoundEvaluator Build(RelationQueryCompilationRequest request) => PrepareEvaluation(request).Bind();
+
+    internal PreparedEvaluation PrepareEvaluation(RelationQueryCompilationRequest request)
     {
         if (sources.Count != plan.InputContract.Sources.Length + plan.InputContract.Traversals.Length - 1)
             throw new InvalidOperationException("Bind each acquired source before creating the evaluator.");
@@ -390,6 +396,18 @@ public sealed class RelationQueryInMemorySources
         var prepared = explicitPlacement
             ? Prepare(request)
             : DefaultPlacements.GetValue(request, static _ => new()).Get(request, this);
+        return new(this, request, field, prepared);
+    }
+
+    internal readonly struct PreparedEvaluation(RelationQueryInMemorySources sources,
+        RelationQueryCompilationRequest request, string field, RelationQueryEvaluator.InMemoryPlan plan)
+    {
+        internal BoundEvaluator Bind() => sources.BindEvaluator(request, field, plan);
+    }
+
+    BoundEvaluator BindEvaluator(RelationQueryCompilationRequest request, string field,
+        RelationQueryEvaluator.InMemoryPlan prepared)
+    {
         var placed = prepared.Placement;
         var readers = placed.Bindings.Where(binding => sources.ContainsKey(binding.Input))
             .Select(binding =>

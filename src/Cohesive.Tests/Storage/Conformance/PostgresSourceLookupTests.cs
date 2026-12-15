@@ -1,0 +1,176 @@
+using Cohesive.Adapters.Postgres;
+using Cohesive.Relations.Authoring;
+using Npgsql;
+
+namespace Cohesive.Tests.Storage.Conformance;
+
+public sealed partial class PostgresRepositoryConformanceTests
+{
+    [PostgresFact]
+    public async Task SourceLookupRebuildReplaysOldWriterAndKeepsOpaquePathsStored()
+    {
+        var schema = "routes_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        await CreatePairs(sql, schema);
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        try
+        {
+            var roots = RelationQuery.Expression().Rooted<PairRow>(r => r.Id);
+            var left = roots.Optional<LeftRow>(r => r.LeftId);
+            var right = roots.Optional<LeftRow, RightRow>(left, r => r.Id);
+            var plan = roots.Project<GroupedPair>().Identity(d => d.Id)
+                .Field(d => d.Left, left, t => t.Name)
+                .Field(d => d.Right, right, t => t.Name)
+                .BuildRelation(new("Mixed"));
+            var label = "Before";
+            Func<Task>? duringScan = null;
+            PostgresRootedView<PairRow, GroupedPair> Open(bool direct)
+            {
+                var tables = PostgresRootedView.For<PairRow>(sql, "pairs", r => r.Id, new(2, 2, 4), schema)
+                    .GroupDependenciesByRoot()
+                    .Bind<LeftRow>(async (keys, _, _) =>
+                    {
+                        if (direct && duringScan != null) await duringScan();
+                        return keys.Select(id => new LeftRow(id, label)).ToArray();
+                    })
+                    .Table<RightRow>("rights", r => r.Id);
+                if (direct) tables.UseSourceLookups();
+                return tables.Open("mixed", plan, d => d.Id);
+            }
+            await Execute($"create index on {schema}.pairs(left_id,id)");
+            var stored = Open(false);
+            var mixed = Open(true);
+            Assert.NotEqual(stored.Revision, mixed.Revision);
+            Assert.Equal(plan.TraversalInput<LeftRow>().Value, Assert.Single(mixed.SourceLookupInputs));
+            await stored.InitializeAsync();
+            Assert.Equal(5, await stored.BackfillAsync());
+            var reads = 0;
+            duringScan = async () =>
+            {
+                if (++reads != 2) return;
+                label = "After";
+                Assert.Equal(5, await stored.ApplyAsync<LeftRow>(new("é:x", "Before"), new("é:x", label)));
+            };
+            Assert.Equal(5, await mixed.BackfillAsync());
+            Assert.Equal("After", (await mixed.GetAsync("a"))!.Left);
+            await Assert.ThrowsAsync<RootedViewRevisionChangedException>(() =>
+                stored.ApplyAsync<LeftRow>(null, new("é:x", label)));
+            await using var count = new NpgsqlCommand($"""
+                select sum(cardinality(keys))::int from {schema}.cohesive_root_dependencies
+                """, sql);
+            Assert.Equal(5, await count.ExecuteScalarAsync());
+            await Execute($"insert into {schema}.rights values ('é:x','Late')");
+            Assert.Equal(5, await mixed.ApplyAsync<RightRow>(null, new("é:x", "Late")));
+            Assert.Equal("Late", (await mixed.GetAsync("e"))!.Right);
+            Assert.Equal(5, await stored.BackfillAsync());
+            Assert.Equal(10, await count.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
+    [PostgresFact]
+    public async Task SourceLookupUsesBothChangeKeysWithoutStoringMemberships()
+    {
+        var schema = "lookup_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        await CreatePairs(sql, schema);
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        try
+        {
+            var roots = RelationQuery.Expression().Rooted<PairRow>(r => r.Id);
+            var left = roots.Optional<LeftRow>(r => r.LeftId);
+            var right = roots.Optional<RightRow>(r => r.RightId);
+            var plan = roots.Project<GroupedPair>().Identity(d => d.Id)
+                .Field(d => d.Left, left, t => t.Name)
+                .Field(d => d.Right, right, t => t.Name)
+                .BuildRelation(new("Direct"));
+            PostgresRootedTables<PairRow> Tables() => PostgresRootedView.For<PairRow>(sql, "pairs", r => r.Id, new(2, 2, 4), schema)
+                .Table<LeftRow>("lefts", r => r.Id)
+                .Table<RightRow>("rights", r => r.Id);
+            var partialView = Tables().UseSourceLookup<LeftRow>().Open("direct", plan, d => d.Id);
+            var view = Tables().UseSourceLookups().Open("direct", plan, d => d.Id);
+            Assert.NotEqual(partialView.Revision, view.Revision);
+            Assert.Equal(plan.TraversalInput<LeftRow>().Value, Assert.Single(partialView.SourceLookupInputs));
+            await Execute($"""
+                create index on {schema}.pairs(left_id,id);
+                create index on {schema}.pairs(right_id,id);
+                update {schema}.pairs set left_id='new' where id='b';
+                """);
+            await partialView.InitializeAsync();
+            Assert.Equal(5, await partialView.BackfillAsync());
+            await Execute($"insert into {schema}.rights values ('é:x','Stored')");
+            Assert.Equal(1, await partialView.ApplyAsync<RightRow>(null, new("é:x", "Stored")));
+            Assert.Equal("Stored", (await partialView.GetAsync("a"))!.Right);
+            Assert.Equal(5, await view.BackfillAsync());
+            await Execute($"update {schema}.lefts set id='new'");
+            Assert.Equal(5, await view.ApplyAsync<LeftRow>(new("é:x", "Left"), new("new", "Left")));
+            Assert.Null((await view.GetAsync("a"))!.Left);
+            Assert.Equal("Left", (await view.GetAsync("b"))!.Left);
+            await Execute($"delete from {schema}.lefts");
+            Assert.Equal(1, await view.ApplyAsync<LeftRow>(new("new", "Left"), null));
+            Assert.Null((await view.GetAsync("b"))!.Left);
+            await using var count = new NpgsqlCommand($"select count(*) from {schema}.cohesive_root_dependencies", sql);
+            Assert.Equal(0L, await count.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
+    public sealed record RoutedStop(string Id, string LoadId, string FacilityId);
+    public sealed record RoutedVisit(string Id, string? Name);
+    public sealed record RoutedLoad(string Id, IReadOnlyList<RoutedVisit> Visits);
+
+    [PostgresFact]
+    public async Task SourceLookupDeduplicatesCurrentOwnersAndConvergesAfterDelayedMove()
+    {
+        var schema = "visits_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        await Execute($"create schema {schema}");
+        try
+        {
+            await Execute($"""
+                create table {schema}.loads(id text collate "C" primary key, label text);
+                create table {schema}.stops(id text primary key, load_id text collate "C", facility_id text);
+                create index on {schema}.stops(facility_id,load_id);
+                insert into {schema}.loads values ('A'),('B'),('Z');
+                insert into {schema}.stops values ('a','A','f'),('b','B','f'),('c','B','f'),('d','gone','f');
+                """);
+            var roots = RelationQuery.Expression().Rooted<ParentRow>(r => r.Id);
+            var stops = roots.Children<RoutedStop>(s => s.LoadId);
+            var facility = roots.Optional<RoutedStop, LeftRow>(stops, s => s.FacilityId);
+            var plan = roots.Project<RoutedLoad>().Identity(d => d.Id)
+                .Collection(d => d.Visits, stops, s => s.Id, v => v.Id,
+                    child => child.Field(v => v.Name, facility, f => f.Name))
+                .BuildRelation(new("Visits"));
+            var name = "Old";
+            var view = PostgresRootedView.For<ParentRow>(sql, "loads", r => r.Id, new(1, 2, 4), schema)
+                .Table<RoutedStop>("stops", s => s.LoadId)
+                .Bind<LeftRow>((keys, _, _) => Task.FromResult(keys.Select(id => new LeftRow(id, name)).ToArray()))
+                .UseSourceLookups().Open("visits", plan, d => d.Id);
+            Assert.Equal(2, view.SourceLookupInputs.Count());
+            await view.InitializeAsync();
+            await view.BackfillAsync();
+            await Execute($"update {schema}.stops set load_id='Z' where id='a'");
+            name = "New";
+            Assert.Equal(2, await view.ApplyAsync<LeftRow>(new("f", "Old"), new("f", name)));
+            Assert.Equal("Old", Assert.Single((await view.GetAsync("A"))!.Visits).Name);
+            Assert.Equal("New", Assert.Single((await view.GetAsync("Z"))!.Visits).Name);
+            Assert.All((await view.GetAsync("B"))!.Visits, visit => Assert.Equal("New", visit.Name));
+            Assert.Equal(2, await view.ApplyAsync<RoutedStop>(new("a", "A", "f"), new("a", "Z", "f")));
+            Assert.Empty((await view.GetAsync("A"))!.Visits);
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+}

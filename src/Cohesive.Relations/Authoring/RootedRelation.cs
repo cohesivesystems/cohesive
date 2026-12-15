@@ -18,11 +18,15 @@ public sealed partial class RootedRelation<TResult> where TResult : class
     readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
     readonly Lazy<Func<ObservationValue, TResult?>> materializer = new(ObservationMaterializer.PrepareJsonValue<TResult>);
 
+    static bool NeedsEvaluationTelemetry => RelationQueryTelemetryRuntime.IsSourceReadEnabled
+        || RelationQueryTelemetryRuntime.IsInterpretationEnabled || RelationQueryTelemetryRuntime.IsDtoMappingEnabled;
+
     internal RootedRelation(RelationQueryCompilationResult compilation, ImmutableDictionary<Type, QualifiedShapeId> sourceTypes)
     {
         Definition = compilation.Request;
         Plan = compilation.Plan!;
         this.sourceTypes = sourceTypes;
+        independent = new(() => IndependentCollections.Compile(Plan));
         changeAdmission = new(() => new RelationQueryInMemorySources(Plan, sourceTypes, 2));
     }
 
@@ -124,9 +128,7 @@ public sealed partial class RootedRelation<TResult> where TResult : class
 
         if (sources.UsesDefaultPlacement
             && ReferenceEquals(sources.GapPolicy, RelationRequirementGapPolicy.OptionalNull)
-            && !RelationQueryTelemetryRuntime.IsSourceReadEnabled
-            && !RelationQueryTelemetryRuntime.IsInterpretationEnabled
-            && !RelationQueryTelemetryRuntime.IsDtoMappingEnabled
+            && !NeedsEvaluationTelemetry
             && RootedMappingKernel<TResult>.For(Plan) is { } kernel
             && kernel.TryMap(snapshot, sources, maximumRows, cancellationToken, ToDto, out var rows))
         {

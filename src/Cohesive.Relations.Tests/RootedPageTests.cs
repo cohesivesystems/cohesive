@@ -71,6 +71,53 @@ public sealed class RootedPageTests
     }
 
     [Fact]
+    public async Task RepeatedVisitsAndSharedMissingTargetsCountOncePerRoot()
+    {
+        var routes = Routes();
+        Load[] roots = [new("a"), new("b"), new("c")];
+        var sources = new RootedPageSources()
+            .Bind<Stop>((_, _) => Task.FromResult<Stop[]>([
+                new("1", "a", "missing"), new("2", "a", "missing"), new("3", "b", "missing"),
+                new("4", "c", "missing"), new("5", "b", "missing")]))
+            .Bind<Facility>((keys, _) =>
+            {
+                Assert.Equal(["missing"], keys);
+                return Task.FromResult<Facility[]>([]);
+            });
+        var page = await routes.ReadPageAsync(roots, sources, new(3, 5, 6));
+        Assert.Equal(6, page.Dependencies.Count);
+        Assert.Equal(["a", "b", "c"], page.Dependencies.Where(d => d.Key == "missing").Select(d => d.Root).Order());
+        Assert.Equal([2, 2, 1], page.Rows.Select(row => row.Stops.Count));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            routes.ReadPageAsync(roots, sources, new(3, 5, 5)));
+    }
+
+    [Fact]
+    public async Task SourceLookupsRetainOnlyStoredEdgesButCountEveryDistinctOwner()
+    {
+        var routes = Routes();
+        Load[] roots = [new("a"), new("b"), new("c")];
+        var sources = new RootedPageSources()
+            .Bind<Stop>((_, _) => Task.FromResult<Stop[]>([
+                new("1", "a", "missing"), new("2", "b", "missing"), new("3", "b", "missing"),
+                new("4", "a", "missing"), new("5", "c", "missing")]))
+            .Bind<Facility>((_, _) => Task.FromResult<Facility[]>([]));
+        var limits = new RootedPageLimits(3, 5, 6);
+        var facility = routes.TraversalInput<Facility>();
+        var mixed = await routes.ReadPageAsync(roots, sources, limits, id => id == facility, default);
+        Assert.Equal(["a", "b", "c"], mixed.Dependencies.Select(d => d.Root).Order());
+        Assert.All(mixed.Dependencies, d => Assert.Equal(facility, d.Input));
+
+        var direct = await routes.ReadPageAsync(roots, sources, limits, _ => false, default);
+        Assert.Empty(direct.Dependencies);
+        Assert.Equal([2, 2, 1], direct.Rows.Select(row => row.Stops.Count));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            routes.ReadPageAsync(roots, sources, limits with { Dependencies = 5 }, _ => false, default));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            routes.ReadPageAsync(roots, sources, limits with { Dependencies = 5 }, id => id == facility, default));
+    }
+
+    [Fact]
     public async Task PageLimitsFailClosedAndEmptyBranchesSkipReaders()
     {
         var routes = Routes();
@@ -102,6 +149,24 @@ public sealed class RootedPageTests
             routes.ReadPageAsync(roots, sources, limits with { SourceRows = 1 }));
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             routes.ReadPageAsync(roots, sources, limits with { Dependencies = 2 }));
+    }
+
+    [Fact]
+    public async Task CanonicalEvaluationDoesNotEnumerateRootsAgainForEvidence()
+    {
+        var reads = 0;
+        IEnumerable<Load> Roots()
+        {
+            Assert.Equal(1, ++reads);
+            yield return new("a");
+        }
+
+        var sources = new RootedPageSources()
+            .Bind<Stop>((_, _) => Task.FromResult<Stop[]>([new("1", "a", "f")]))
+            .Bind<Facility>((_, _) => Task.FromResult<Facility[]>([new("f", "Dock")]));
+        var page = await Routes().ReadPageAsync(Roots(), sources, new(1, 1, 2));
+        Assert.Equal(new Item("1", "Dock"), Assert.Single(Assert.Single(page.Rows).Stops));
+        Assert.Equal(1, reads);
     }
 
     [Fact]
