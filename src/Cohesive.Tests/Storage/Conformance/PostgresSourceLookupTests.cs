@@ -180,6 +180,13 @@ public sealed partial class PostgresRepositoryConformanceTests
     public sealed record RoutedVisit(string Id, string? Name);
     public sealed record RoutedLoad(string Id, IReadOnlyList<RoutedVisit> Visits);
 
+    [Fact]
+    public void SourceLookupDirectOwnerHintPreservesRevisionPayload()
+    {
+        var query = new SourceQuery("one", "many") { DirectOwner = true };
+        Assert.Equal("""{"Single":"one","Multiple":"many"}""", System.Text.Json.JsonSerializer.Serialize(query));
+    }
+
     [PostgresFact]
     public async Task SourceLookupDeduplicatesCurrentOwnersAndConvergesAfterDelayedMove()
     {
@@ -205,9 +212,14 @@ public sealed partial class PostgresRepositoryConformanceTests
                     child => child.Field(v => v.Name, facility, f => f.Name))
                 .BuildRelation(new("Visits"));
             var name = "Old";
+            Func<Task>? duringScan = null;
             var view = PostgresRootedView.For<ParentRow>(sql, "loads", r => r.Id, new(1, 2, 4), schema)
                 .Table<RoutedStop>("stops", s => s.LoadId)
-                .Bind<LeftRow>((keys, _, _) => Task.FromResult(keys.Select(id => new LeftRow(id, name)).ToArray()))
+                .Bind<LeftRow>(async (keys, _, _) =>
+                {
+                    if (duringScan != null && keys.Contains("last")) await duringScan();
+                    return keys.Select(id => new LeftRow(id, name)).ToArray();
+                })
                 .UseSourceLookups().Open("visits", plan, d => d.Id);
             Assert.Equal(2, view.SourceLookupInputs.Count());
             await view.InitializeAsync();
@@ -224,8 +236,19 @@ public sealed partial class PostgresRepositoryConformanceTests
             name = "Latest";
             Assert.Equal(1, await view.ApplyAsync<RoutedStop>(new("a", "Z", "f"), new("a", "Z", "f")));
             Assert.Equal(name, Assert.Single((await view.GetAsync("Z"))!.Visits).Name);
+            // B is already on disk when the next non-empty page (Z) is read.
+            await Execute($"update {schema}.stops set facility_id='last' where id='a'");
+            duringScan = async () =>
+            {
+                duringScan = null;
+                name = "Replayed";
+                Assert.Equal(1, await view.ApplyAsync<RoutedStop>(new("b", "B", "f"), new("b", "B", "f")));
+            };
+            await view.BackfillAsync();
+            Assert.Equal("Replayed", (await view.GetAsync("B"))!.Visits.First().Name);
+
             await Execute($"delete from {schema}.loads where id='Z'");
-            Assert.Equal(0, await view.ApplyAsync<RoutedStop>(new("a", "Z", "f"), null));
+            Assert.Equal(0, await view.ApplyAsync<RoutedStop>(new("a", "Z", "last"), null));
             Assert.NotNull(await view.GetAsync("Z"));
         }
         finally
