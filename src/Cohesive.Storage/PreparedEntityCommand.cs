@@ -7,13 +7,20 @@ namespace Cohesive.Storage;
 public sealed class PreparedEntityCommand<TEntity, TInput, TOutcome> where TEntity : notnull
 {
     readonly EntityTransitionClient client;
+    readonly ExecutionDefinitionReference? replayFrom;
     readonly EntityCommand<TEntity, TInput, TOutcome> command;
 
     /// <summary>Check compilation, storage capabilities and exact event contracts before serving calls.</summary>
+    /// <remarks>Optionally allow exact, separately authorized receipt reads for one compatible older
+    /// revision of this command. The caller must support both result formats. Old code never executes.</remarks>
     public PreparedEntityCommand(EntityCommand<TEntity, TInput, TOutcome> command, IEntityRepository repository,
-        InteractionAuthorityScope authority, Func<OperationContext, EntityTransitionOperationRequest, ValueTask<bool>> authorize)
+        InteractionAuthorityScope authority, Func<OperationContext, EntityTransitionOperationRequest, ValueTask<bool>> authorize,
+        ExecutionDefinitionReference? replayFrom = null)
     {
         this.command = command ?? throw new ArgumentNullException(nameof(command));
+        if (replayFrom is not null && replayFrom.DefinitionId != command.Transition.Reference.DefinitionId)
+            throw new ArgumentException("Replay requires the same command ID.", nameof(replayFrom));
+        this.replayFrom = replayFrom;
         client = new(repository, authority, authorize, command.Contracts);
         client.Prepare(command.Transition);
     }
@@ -26,6 +33,6 @@ public sealed class PreparedEntityCommand<TEntity, TInput, TOutcome> where TEnti
         ArgumentException.ThrowIfNullOrWhiteSpace(operationId);
         var id = command.Transition.Reference.DefinitionId.Value;
         var activation = FormattableString.Invariant($"command/{id.Length}:{id}/{subjectId.Length}:{subjectId}/{operationId}");
-        return client.ExecuteAsync(command.Transition, subjectId, input, new(activation), context);
+        return client.ExecuteCoreAsync(command.Transition, subjectId, input, new(activation), context, null, replayFrom);
     }
 }

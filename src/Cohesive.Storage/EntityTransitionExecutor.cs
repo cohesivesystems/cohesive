@@ -185,7 +185,7 @@ internal static class EntityTransitionExecutor
         return Retained(committed);
     }
 
-    static EntityTransitionExecutionResult Retained(EntityTransitionOperationResult operation) => new(
+    internal static EntityTransitionExecutionResult Retained(EntityTransitionOperationResult operation) => new(
         operation.Receipt is { } receipt
             ? receipt.Result.WithReceiptReference(EntityTransitionReceiptReferences.Project(receipt.Request.Reference))
             : ProcessOperationResult.Failed(operation.Diagnostics.FirstOrDefault() is { } diagnostic

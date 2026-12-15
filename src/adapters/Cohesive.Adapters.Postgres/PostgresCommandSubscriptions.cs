@@ -51,8 +51,13 @@ public sealed partial class PostgresCommandStore
                         if (row.Sequence <= through) continue;
                         if (!await deliver(row, ct).ConfigureAwait(false))
                         {
-                            failed.Add(group.Key);
-                            break;
+                            // Retry a transient failure without waiting for unrelated slow subjects on this page.
+                            await Task.Delay(250, ct).ConfigureAwait(false);
+                            if (!await deliver(row, ct).ConfigureAwait(false))
+                            {
+                                failed.Add(group.Key);
+                                break;
+                            }
                         }
                         await using var ack = database.CreateCommand($"""
                             INSERT INTO {positions} AS p (subscriber,subject,through) VALUES ($1,$2,$3)

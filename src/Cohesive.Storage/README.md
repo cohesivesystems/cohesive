@@ -550,7 +550,10 @@ await store.SubscribeAsync("carrier", deliver, stoppingToken);
 The transition and its Events are canonical exportable documents. IDs derive from the
 entity shape and kebab-case CLR names. Pin command and typed event IDs before renaming
 types and pin node IDs when changing step order across durable versions. A reused key is
-scoped to the command and subject. A changed revision can conflict with an old receipt.
+scoped to the command and subject. A changed revision conflicts with an old receipt by default.
+Pass replayFrom with an exact prior transition reference only when the input contract and
+response projection are compatible. The old receipt requires separate permission. The
+lookup never executes old logic or writes a new receipt.
 
 Open validates existing tables by default. Opt into CreateIfMissing for a fresh database.
 Reserve a dedicated table prefix for each authority and partition. Use the partition as
