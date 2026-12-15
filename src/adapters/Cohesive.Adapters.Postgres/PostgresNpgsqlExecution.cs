@@ -468,6 +468,7 @@ internal static class PostgresNpgsqlBoundedResult
 {
     internal const int ByteSegmentLength = 8 * 1024;
     const int CharacterSegmentLength = 4 * 1024;
+    static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     internal static async ValueTask<byte[]> ReadBytesAsync(
         Stream source,
@@ -591,17 +592,7 @@ internal static class PostgresNpgsqlBoundedResult
                 }
             }
 
-            return SqlUtf8.RequireText(
-                string.Create(totalLength, segments, static (destination, sourceSegments) =>
-                {
-                    var offset = 0;
-                    foreach (var segment in sourceSegments)
-                    {
-                        segment.Buffer.AsSpan(0, segment.Length).CopyTo(destination[offset..]);
-                        offset += segment.Length;
-                    }
-                }),
-                nameof(source));
+            return SqlUtf8.RequireText(Join(segments, totalLength), nameof(source));
         }
         finally
         {
@@ -612,6 +603,82 @@ internal static class PostgresNpgsqlBoundedResult
             if (segments is not null)
                 foreach (var segment in segments)
                     ArrayPool<char>.Shared.Return(segment.Buffer);
+        }
+    }
+
+    static string Join(List<CharacterSegment> segments, int length) =>
+        string.Create(length, segments, static (destination, parts) =>
+        {
+            foreach (var part in parts)
+            {
+                part.Buffer.AsSpan(0, part.Length).CopyTo(destination);
+                destination = destination[part.Length..];
+            }
+        });
+
+    internal static string DecodeUtf8(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Contains((byte)0))
+            throw new ArgumentException("A SQL text value cannot contain a zero character.");
+        return StrictUtf8.GetString(bytes);
+    }
+
+    // The caller owns the positioned column stream. Strict decoding makes its
+    // wire length the exact UTF-8 charge, including a leading U+FEFF.
+    internal static async ValueTask<string> ReadUtf8Async(Stream source, int length,
+        PostgresNpgsqlResultBudget budget, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        budget.EnsureAvailable(length);
+        var decoder = StrictUtf8.GetDecoder();
+        List<CharacterSegment> segments = [];
+        var bytes = ArrayPool<byte>.Shared.Rent(ByteSegmentLength);
+        char[]? current = null;
+        var used = 0;
+        var total = 0;
+        try
+        {
+            for (int remaining = length; remaining > 0;)
+            {
+                token.ThrowIfCancellationRequested();
+                int count = Math.Min(remaining, ByteSegmentLength);
+                await source.ReadExactlyAsync(bytes.AsMemory(0, count), token).ConfigureAwait(false);
+                remaining -= count;
+                var input = bytes.AsSpan(0, count);
+                if (input.Contains((byte)0))
+                    throw new ArgumentException("A SQL text value cannot contain a zero character.");
+                while (!input.IsEmpty)
+                {
+                    current ??= ArrayPool<char>.Shared.Rent(CharacterSegmentLength);
+                    decoder.Convert(input, current.AsSpan(used), flush: remaining == 0,
+                        out int consumed, out int written, out _);
+                    input = input[consumed..];
+                    used += written;
+                    total = checked(total + written);
+                    // The next scalar may need a UTF-16 surrogate pair.
+                    if (current.Length - used < 2)
+                    {
+                        segments.Add(new(current, used));
+                        current = null;
+                        used = 0;
+                    }
+                }
+            }
+            if (current is not null)
+            {
+                segments.Add(new(current, used));
+                current = null;
+            }
+            budget.Consume(length);
+            return Join(segments, total);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(bytes, clearArray: true);
+            if (current is not null)
+                ArrayPool<char>.Shared.Return(current, clearArray: true);
+            foreach (var segment in segments)
+                ArrayPool<char>.Shared.Return(segment.Buffer, clearArray: true);
         }
     }
 
@@ -1103,8 +1170,6 @@ internal static class PostgresRelationQueryScalarCatalog
             PostgresArrayCell.FromObject(await pending.ConfigureAwait(false));
     }
 
-    static readonly UTF8Encoding StrictUtf8 = new(false, true);
-
     static ValueTask<PostgresArrayCell> ReadWireCellAsync(NpgsqlDataReader reader, int ordinal,
         Memory<byte> bytes, PostgresArrayReadMode mode, CancellationToken token, string? previous,
         PostgresNpgsqlResultBudget budget)
@@ -1150,14 +1215,8 @@ internal static class PostgresRelationQueryScalarCatalog
             {
                 if (length > PostgresNpgsqlBoundedResult.ByteSegmentLength)
                 {
-                    // Reject before any I/O. The bounded decoder charges the actual
-                    // UTF-8 bytes as it fills pooled character segments.
-                    budget.EnsureAvailable(length);
-                    var before = budget.ConsumedBytes;
-                    using var text = new StreamReader(stream, StrictUtf8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
-                    var value = await PostgresNpgsqlBoundedResult.ReadTextAsync(text, budget, token).ConfigureAwait(false);
-                    if (budget.ConsumedBytes - before != length)
-                        throw new EndOfStreamException("Incomplete PostgreSQL text field.");
+                    var value = await PostgresNpgsqlBoundedResult.ReadUtf8Async(stream, length, budget, token)
+                        .ConfigureAwait(false);
                     return PostgresArrayCell.FromText(value);
                 }
 
@@ -1196,9 +1255,7 @@ internal static class PostgresRelationQueryScalarCatalog
             // Always charge and read the entire field, including on a match.
             if (previous is not null && Ascii.Equals(bytes, previous.AsSpan()))
                 return PostgresArrayCell.FromText(previous);
-            if (bytes.Contains((byte)0))
-                throw new ArgumentException("A SQL text value cannot contain a zero character.");
-            return PostgresArrayCell.FromText(StrictUtf8.GetString(bytes));
+            return PostgresArrayCell.FromText(PostgresNpgsqlBoundedResult.DecodeUtf8(bytes));
         }
     }
 
