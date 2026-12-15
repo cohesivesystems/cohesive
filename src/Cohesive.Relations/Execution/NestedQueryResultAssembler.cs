@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Runtime.InteropServices;
 using Cohesive.Relations.IR;
 
 namespace Cohesive.Relations.Execution;
@@ -71,12 +72,12 @@ public static class NestedQueryResultAssembler
             order.Sort(static (a, b) => a.Rank != b.Rank
                 ? a.Rank.CompareTo(b.Rank)
                 : StringComparer.Ordinal.Compare(a.Key, b.Key));
-            var items = ImmutableArray.CreateBuilder<ObservationValue>(order.Count);
-            foreach (var item in order)
-                items.Add(values[item.Key]);
+            var items = new ObservationValue[order.Count];
+            for (var i = 0; i < items.Length; i++)
+                items[i] = values[order[i].Key];
             order.Clear();
             values.Clear();
-            return ObservationValue.FromImmutableArray(items.MoveToImmutable());
+            return ObservationValue.FromImmutableArray(ImmutableCollectionsMarshal.AsImmutableArray(items));
         }
     }
 
