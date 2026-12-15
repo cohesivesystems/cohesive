@@ -120,9 +120,39 @@ internal static class SdkCatalog
 
     internal const string ServiceHint = "For atomic commands and protected reads see atomic-service (Subjects, BindAtomic, ForServices).";
 
-    // Both excerpts are compiled parts of the same library example. Avoid repeating its entire host.
-    static readonly Lazy<string> Declaration = new(() => Excerpt("Service composition"));
-    static readonly Lazy<string> Registration = new(() => Excerpt("Existing host"));
+    // Region names come from the compiled examples. Resolve only this catalog, never a user path.
+    internal sealed record Example(string Topic, string Name, string Guidance)
+    {
+        internal string Code => Excerpt(Read(Get(Topic).Source
+            ?? throw new InvalidOperationException($"No example source for {Topic}.")), Name);
+    }
+
+    internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
+    [
+        new(AtomicService, "Subjects", "BindAtomic serves two commands and a protected GET. Each POST has its own transaction."),
+        new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. After building the host, await app.MapServicesAsync<CardApi>()."),
+        new(AtomicService, "PointRead", "An atomic Process locks the existing parent before checking for a previously issued card."),
+        new(AtomicService, "CreatesFrom", "Create the card from a member. The Issue transition returns a bool."),
+        new(AtomicService, "Storage.Postgres", "Group participating mappings under one transaction owner."),
+        new(Delivery, "Requires", "State guards drive eligibility. Receipt checks run when applying a reply."),
+        new(Delivery, "RequestEffect", "Keep both handles for DeliverFrom. The second request consumes the first receipt."),
+        new(Delivery, "DeliverFrom", "Bind the RequestEffect handles. In a host register the worker as a hosted service instead of disposing it here."),
+        new(Delivery, "PostgresEntityRepositoryMapping", "Bind the job entity to its existing PostgreSQL table."),
+        new(ProviderRequests, "Request", "Declare typed success, terminal rejection and keyed recovery."),
+        new(ProviderRequests, "BindIdempotentJson", "Bind submission and lookup to the same contract, including its rejection code."),
+        new(ProviderRequests, "ExecuteAsync", "Reuse the key and immutable input on retry."),
+        new(ExternalPostgres, "GroupBy", "Group twice and test all members of a left join."),
+        new(ExternalPostgres, "ReadTable", "Map externally owned tables with explicit keys and scalar guarantees."),
+        new(ExternalPostgres, "ReadAsync", "Bind the query once and pass a typed parameter to the reader.")
+    ]);
+
+    internal static Example FindExample(string name, string? topic = null) =>
+        Examples.SingleOrDefault(e => e.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+            && (topic is null || topic == e.Topic))
+        ?? throw new ArgumentException($"No matching example. Available: {string.Join(", ", Examples.Select(e => e.Name))}.");
+
+    static readonly Lazy<string> Declaration = new(() => FindExample("Subjects").Code);
+    static readonly Lazy<string> Registration = new(() => FindExample("AddCohesiveServices").Code);
 
     internal static string ServiceExample(string topic) =>
         topic is Delivery or "postgres-transactions"
@@ -130,15 +160,20 @@ internal static class SdkCatalog
               "MapServicesAsync<CardApi>() maps the routes. See `atomic-service` with `--existing-host`."
             : $"Library example. Each POST has its own transaction. The GET has a separate grant.\n\n{Declaration.Value}\n\n" +
               "Register with AddCohesiveServices and persistence.ForServices(), then MapServicesAsync<CardApi>(). " +
-              "For runnable source, use `cohesive learn atomic-service` or MCP learn(topic=\"atomic-service\") and run with `--existing-host`.";
+              "For runnable source, use `cohesive learn atomic-service` or MCP learn(topic=\"atomic-service\", full=true) and run with `--existing-host`.";
 
-    static string Excerpt(string region)
+    internal static string Excerpt(string source, string region)
     {
-        var source = Read("AtomicService.cs");
-        if (source.Split([$"#region {region}", $"#endregion {region}"], StringSplitOptions.None)
-            is not [_, var binding, _])
-            throw new InvalidOperationException($"Expected one {region} region in the library example.");
-        return "```csharp\n" + binding.TrimEnd().TrimStart('\r', '\n') + "\n```";
+        var lines = source.ReplaceLineEndings("\n").Split('\n');
+        var open = $"#region {region}";
+        var close = $"#endregion {region}";
+        var start = Array.FindIndex(lines, line => line.Trim() == open);
+        var end = Array.FindIndex(lines, line => line.Trim() == close);
+        if (start < 0 || end <= start + 1 ||
+            Array.FindLastIndex(lines, line => line.Trim() == open) != start ||
+            Array.FindLastIndex(lines, line => line.Trim() == close) != end)
+            throw new InvalidOperationException($"Expected one nonempty {region} region in the example.");
+        return "```csharp\n" + string.Join('\n', lines[(start + 1)..end]) + "\n```";
     }
 
     internal static string Read(string name)

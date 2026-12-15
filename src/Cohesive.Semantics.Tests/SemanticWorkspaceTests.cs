@@ -548,6 +548,35 @@ public sealed class SemanticWorkspaceTests : IDisposable
     }
 
     [Fact]
+    public void InventoryFiltersBeforePagingAndKeepsGlobalCountsAndFreshness()
+    {
+        var transition = OrderModel.Create();
+        Export([Document("a", "first"), transition, Document("z", "last")]);
+        var tools = new DevelopmentTools(Open(), new("custom", "help"));
+        var all = tools.Workspace(full: true);
+        var first = tools.Workspace(limit: 1, kind: "test");
+        var last = tools.Workspace(first.Result.NextOffset!.Value, 1, full: true, kind: "test");
+        Assert.Equal(2, first.Result.Total);
+        Assert.Equal(1, first.Result.NextOffset);
+        Assert.Null(last.Result.NextOffset);
+        Assert.Equal(all.SnapshotId, first.SnapshotId);
+        Assert.Equal(all.InputRevision, last.InputRevision);
+        Assert.Equal(all.Result.AuthoringCapabilities.ToArray(), first.Result.AuthoringCapabilities.ToArray());
+        Assert.Equal(all.Result.Items.Where(x => x.Kind == "test").Select(x => x.Id),
+            new[] { Assert.Single(first.Result.Items).Id, Assert.Single(last.Result.Items).Id });
+        Assert.Equal(transition.Kind.Value, Assert.Single(tools.Workspace(limit: 1, kind: transition.Kind.Value).Result.Items).Kind);
+        Assert.Empty(tools.Workspace(offset: 2, kind: "test").Result.Items);
+        var missing = tools.Workspace(kind: "TEST").Result;
+        Assert.Equal(0, missing.Total);
+        Assert.Null(missing.NextOffset);
+        Assert.Empty(missing.Items);
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Workspace(kind: " "));
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Workspace(limit: 0, kind: "test"));
+        File.AppendAllText(Path.Combine(root, "source.cs"), "// changed");
+        Assert.Equal("source.cs", Assert.Single(tools.Workspace(kind: "test").ChangedInputs));
+    }
+
+    [Fact]
     public void AuthoringIndexCountsTheEntireSnapshotAndPreservesPageAndFreshness()
     {
         var transition = OrderModel.Create();
@@ -613,6 +642,12 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Equal(0, lookup.GetProperty("offset").GetProperty("minimum").GetInt32());
         Assert.Equal(180, lookup.GetProperty("symbol").GetProperty("maxLength").GetInt32());
         Assert.Contains(Cohesive.Api.ApiContractCompatibility.Policy, tools.Single(tool => tool.Name == "compatibility").Description);
+        var focused = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["example"] = "DeliverFrom" },
+            cancellationToken: timeout.Token);
+        ValidateOutput("learn", focused.StructuredContent!.Value);
+        var worker = focused.StructuredContent.Value.GetProperty("content").GetString();
+        Assert.Contains("routes.Bind(rendering", worker);
+        Assert.DoesNotContain("CREATE TABLE", worker);
         var preview = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = "entity-delivery" },
             cancellationToken: timeout.Token);
         ValidateOutput("learn", preview.StructuredContent!.Value);
@@ -638,6 +673,12 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Equal(compact.GetProperty("id").GetString(), detailed.GetProperty("id").GetString());
         Assert.True(detailed.TryGetProperty("source", out _));
         Assert.True(detailed.TryGetProperty("fingerprint", out _));
+        var filtered = await client.CallToolAsync("workspace", new Dictionary<string, object?>
+            { ["kind"] = "transition", ["limit"] = 1 }, cancellationToken: timeout.Token);
+        ValidateOutput("workspace", filtered.StructuredContent!.Value);
+        var matches = filtered.StructuredContent.Value.GetProperty("result");
+        Assert.Equal(1, matches.GetProperty("total").GetInt32());
+        Assert.Equal("transition", matches.GetProperty("items")[0].GetProperty("kind").GetString());
         var index = discovery.StructuredContent.Value.GetProperty("result").GetProperty("authoringCapabilities");
         Assert.InRange(index.GetRawText().Length, 1, 900);
         var serviceEntry = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "service");

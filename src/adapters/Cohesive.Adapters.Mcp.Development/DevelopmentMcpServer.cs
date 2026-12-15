@@ -28,8 +28,16 @@ public static class DevelopmentMcpServer
     static readonly string Version = typeof(DevelopmentMcpServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
     static readonly DevelopmentGuide DefaultGuide = new(Version, ReadResource("AuthoringGuide.md"));
 
-    internal static DevelopmentGuide Learn(string topic, string? query, bool full)
+    internal static DevelopmentGuide Learn(string? topic, string? query, bool full, string? example)
     {
+        if (example is not null)
+        {
+            if (full || query is not null)
+                throw new ArgumentException("Use example alone or with its topic. Omit query and full.");
+            var match = SdkCatalog.FindExample(example, topic);
+            return new(Version, $"{SdkCatalog.Get(match.Topic).Card}\n{match.Guidance}\n{match.Code}");
+        }
+        topic ??= "capabilities";
         // Keep index/search validation and full examples identical to the CLI.
         if (full || topic == "capabilities" || query is not null)
             return new(Version, SdkCatalog.Learn(topic, query));
@@ -38,7 +46,11 @@ public static class DevelopmentMcpServer
         var preview = entry.Card;
         // Runnable examples start with an authoring note before their setup instructions.
         if (entry.Source is not null)
+        {
+            var names = SdkCatalog.Examples.Where(e => e.Topic == topic).Select(e => e.Name);
+            preview += $"\nFor one snippet use learn(example: …). Choose from {string.Join(", ", names)}.";
             preview += "\n" + entry.Details.Split("\n\n", 2)[0];
+        }
         if (SdkCatalog.ServiceContext(topic) is { } context)
             preview += $"\n{context} {SdkCatalog.ServiceHint}";
         return new(Version, $"{preview}\nFor the complete guide use learn(topic: \"{topic}\", full: true).");
@@ -99,7 +111,7 @@ public static class DevelopmentMcpServer
         return new()
         {
             ServerInfo = new() { Name = "cohesive-development", Version = Version },
-            ServerInstructions = "Use learn for guidance without a snapshot. Request full=true for a chosen example. Call workspace for exported semantics and retain snapshotId. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
+            ServerInstructions = "Use learn for guidance without a snapshot. Use learn(example: API name) for focused snippets. Filter workspace by kind and retain snapshotId. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
             ToolCollection =
             [
                 Tool(tools.Workspace), Tool(tools.Lookup), Tool(tools.Resolve),

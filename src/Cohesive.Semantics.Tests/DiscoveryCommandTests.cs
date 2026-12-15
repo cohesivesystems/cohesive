@@ -44,6 +44,56 @@ public sealed class DiscoveryCommandTests
         }
     }
 
+    [Fact]
+    public void FocusedExamplesAreUniqueBoundedSlicesOfPublishedSources()
+    {
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        foreach (var entry in SdkCatalog.Topics.Where(t => t.Source is not null))
+        {
+            var names = SdkCatalog.Examples.Where(e => e.Topic == entry.Topic).Select(e => e.Name).ToArray();
+            Assert.NotEmpty(names);
+            var preview = tools.Learn(entry.Topic).Content;
+            var source = SdkCatalog.Read(entry.Source!).ReplaceLineEndings("\n");
+            foreach (var name in names)
+            {
+                Assert.Contains(name, preview);
+                var snippet = tools.Learn(example: name).Content;
+                Assert.Equal(snippet, tools.Learn(entry.Topic, example: name.ToLowerInvariant()).Content);
+                Assert.StartsWith(entry.Card, snippet);
+                Assert.InRange(snippet.Length, 1, 1500);
+                var parts = snippet.Split("```");
+                Assert.Equal(3, parts.Length);
+                Assert.StartsWith("csharp\n", parts[1]);
+                var body = parts[1]["csharp\n".Length..].Trim();
+                Assert.Contains(name, body);
+                Assert.Contains(body, source);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(null, "atomic", false, "Subjects")]
+    [InlineData(null, null, true, "Subjects")]
+    [InlineData(null, null, false, "../AtomicService.cs")]
+    [InlineData("entity-delivery", null, false, "Subjects")]
+    [InlineData("unknown", null, false, "Subjects")]
+    [InlineData(null, null, false, "")]
+    public void InvalidExampleRequestsNeverFallBackToAFullGuide(string? topic, string? query, bool full, string example)
+    {
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn(topic, query, full, example));
+    }
+
+    [Fact]
+    public void RegionNamesMustMatchExactlyOnceInOrder()
+    {
+        const string region = "#region Demo\nvar value = 1;\n#endregion Demo";
+        Assert.Equal("```csharp\nvar value = 1;\n```", SdkCatalog.Excerpt(region, "Demo"));
+        Assert.Throws<InvalidOperationException>(() => SdkCatalog.Excerpt(region, "Dem"));
+        Assert.Throws<InvalidOperationException>(() => SdkCatalog.Excerpt(region + "\n" + region, "Demo"));
+        Assert.Throws<InvalidOperationException>(() => SdkCatalog.Excerpt("#endregion Demo\ndata\n#region Demo", "Demo"));
+    }
+
     [Theory]
     [InlineData("durable external HTTP requests", "entity-delivery")]
     [InlineData("transactional entity creation", "atomic-service")]

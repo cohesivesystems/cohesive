@@ -68,12 +68,13 @@ internal sealed record WorkspaceDiscovery(
 internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentGuide guide)
 {
     [McpServerTool(Name = "workspace", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Discover the exported semantic scope, exact snapshot, declared-source freshness, and definition identities. Start here; page with nextOffset.")]
+    [Description("Discover the exported semantic scope, exact snapshot, declared-source freshness, and definition identities. Use kind to narrow the page, then nextOffset with the same kind.")]
     public WorkspaceResult<WorkspaceDiscovery> Workspace(
         [Range(0, int.MaxValue)] int offset = 0, [Range(1, 100)] int limit = 10,
-        [Description("Include each subject's fingerprint and source. Use resolve for a single identity.")] bool full = false)
+        [Description("Include each subject's fingerprint and source. Use resolve for a single identity.")] bool full = false,
+        [Description("Exact exported kind, e.g. transition, service, interaction, process, entity-state or relation-query. Counts stay global.")] string? kind = null)
     {
-        var inventory = Invoke(() => workspace.DescribeInventory(offset, limit));
+        var inventory = Invoke(() => workspace.DescribeInventory(kind, offset, limit));
         return new(inventory.SnapshotId, inventory.InputRevision, inventory.SemanticFingerprint,
             inventory.ChangedInputs, inventory.Limitations, WorkspaceDiscovery.From(inventory.Result, full));
     }
@@ -122,9 +123,12 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
     [McpServerTool(Name = "learn", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Preview an SDK topic or search by query. Use full=true on a chosen topic for its complete guide and examples. Omit topic and query for host guidance. No snapshot required.")]
-    public DevelopmentGuide Learn(string? topic = null, string? query = null, bool full = false) =>
-        topic is null && query is null ? guide : Invoke(() => DevelopmentMcpServer.Learn(topic ?? "capabilities", query, full));
+    [Description("Use example for a focused SDK snippet. Preview a topic to see its example names, or search by query. Use full=true with a topic for the entire runnable guide. Omit all for host guidance.")]
+    public DevelopmentGuide Learn(string? topic = null, string? query = null, bool full = false,
+        [Description("One API name such as Subjects, PointRead, RequestEffect, DeliverFrom, BindIdempotentJson or GroupBy. Can be used alone.")] string? example = null) =>
+        topic is null && query is null && example is null
+            ? guide
+            : Invoke(() => DevelopmentMcpServer.Learn(topic, query, full, example));
 
     [McpServerTool(Name = "references", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find direct consumers of a definition identity in the expected snapshot. Expected is the authored exact reference; Available null means missing, and IsContentMatch verifies content; IsExactMatch also requires revision equality. Missing revisions are unknown, not stale. Review IncompleteDefinitions; this is not transitive impact or compatibility analysis.")]

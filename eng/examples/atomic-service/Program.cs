@@ -27,10 +27,12 @@ static class Library
     public static readonly DomainEntity<Member> Members = Domain.Entity<Member>("library/member");
     public static readonly DomainEntity<Card> Cards = Domain.Entity<Card>("library/card");
 
+    #region CreatesFrom
     public static readonly Transition<Card, Member, bool> Issue = Cards.Transition<Member, bool>(
         new("library/issue"), new("1"), t => t
             .CreatesFrom(new("initial"), m => new Card(m.Id, m.Campus, true))
             .Requires((_, m) => m.Credits > 0, (_, _) => false).Return(true));
+    #endregion CreatesFrom
 
     public static readonly Transition<Member, Unit, bool> Spend = Members.Transition<bool>(
         new("library/spend"), new("1"), t => t.Requires(m => m.Credits > 0, _ => false)
@@ -40,6 +42,7 @@ static class Library
         new("library/suspend"), new("1"), t => t.Set(c => c.Active, false).Return(true));
 }
 
+#region PointRead
 [Process("library/issue-card", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
 sealed partial class IssueCard : ProcessModel<string, Admission>
 {
@@ -59,6 +62,7 @@ sealed partial class IssueCard : ProcessModel<string, Admission>
         return Admission.Accepted;
     }
 }
+#endregion PointRead
 
 [Process("library/suspend-card", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
 sealed partial class SuspendCard : ProcessModel<string, Admission>
@@ -73,7 +77,7 @@ sealed partial class SuspendCard : ProcessModel<string, Admission>
     }
 }
 
-#region Service composition
+#region Subjects
 sealed class CardApi : ApiBindingModel
 {
     public CardApi()
@@ -90,8 +94,9 @@ sealed class CardApi : ApiBindingModel
             new IdentityServiceInvocationAuthorization("campus", new("Campus")), service);
     }
 }
-#endregion Service composition
+#endregion Subjects
 
+#region Storage.Postgres
 sealed class LibraryStorage : StorageModel
 {
     public PostgresPersistenceBindings Mappings { get; }
@@ -105,6 +110,7 @@ sealed class LibraryStorage : StorageModel
                 .Identity(c => c.Id, "id").Partition(c => c.Campus, "campus").Column(c => c.Active, "active").Build());
         }, "library");
 }
+#endregion Storage.Postgres
 
 sealed class LibraryApp : ApplicationModel
 {
@@ -130,10 +136,10 @@ static class Program
             builder.Services.AddSingleton(db);
             builder.Services.AddSingleton(sp =>
                 storage.Mappings.Bind(sp.GetRequiredService<NpgsqlDataSource>(), "library"));
-            #region Existing host
+            #region AddCohesiveServices
             builder.Services.AddCohesiveServices(new CardApi(), (sp, _) =>
                 new(sp.GetRequiredService<PostgresPersistenceRegistration>().ForServices()));
-            #endregion Existing host
+            #endregion AddCohesiveServices
         }
         else
         {
