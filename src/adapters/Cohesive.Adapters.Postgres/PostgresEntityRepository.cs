@@ -336,11 +336,17 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         return new(snapshots, request.Atomicity);
     }
 
-    async Task<EntitySnapshot> UpsertCore(OperationContext context, NpgsqlConnection connection,
+    Task<EntitySnapshot> UpsertCore(OperationContext context, NpgsqlConnection connection,
         NpgsqlTransaction? transaction, EntityWriteRequest write, bool createOnly = false)
     {
-        if (history is null) return await UpsertMapped(context, connection, transaction, write, createOnly).ConfigureAwait(false);
-        if (transaction is not null) return await UpsertWithHistory(context, connection, transaction, write, createOnly).ConfigureAwait(false);
+        if (history is null) return UpsertMapped(context, connection, transaction, write, createOnly);
+        if (transaction is not null) return UpsertWithHistory(context, connection, transaction, write, createOnly);
+        return UpsertInHistoryTransaction(context, connection, write, createOnly);
+    }
+
+    async Task<EntitySnapshot> UpsertInHistoryTransaction(OperationContext context, NpgsqlConnection connection,
+        EntityWriteRequest write, bool createOnly)
+    {
         await using var owned = await connection.BeginTransactionAsync(context.CancellationToken).ConfigureAwait(false);
         var result = await UpsertWithHistory(context, connection, owned, write, createOnly).ConfigureAwait(false);
         await owned.CommitAsync(context.CancellationToken).ConfigureAwait(false);
