@@ -91,21 +91,27 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
             snapshot => project(materializer.Materialize(snapshot.Entity.Observation)))));
     }
 
+    /// <summary>Expose a collection with all query settings explicit.</summary>
+    public ServiceSubjectBuilder<T> GetMany<TRow>(string id, string route, RelationQuery<string, TRow[]> query,
+        ApiAuthorizationRequirement read, ExecutionRevisionId revision, int maximumRows, long maximumBytes) =>
+        GetMany(id, route, query, read, (ExecutionRevisionId?)revision, maximumRows, maximumBytes);
+
     /// <summary>Expose a scoped, single-source row projection. Only the admitted logical scope supplies query input.</summary>
     /// <remarks>The predicate must require equality between the ownership field and the parameter. The identity
-    /// grant covers the entire scope. Custom per-resource policies require a different realization.</remarks>
+    /// grant covers the entire scope. Custom per-resource policies require a different realization.
+    /// Omitted revision and budgets independently inherit the service defaults for this operation.</remarks>
     public ServiceSubjectBuilder<T> GetMany<TRow>(string id, string route, RelationQuery<string, TRow[]> query,
-        ApiAuthorizationRequirement read, ExecutionRevisionId revision, int maximumRows, long maximumBytes)
+        ApiAuthorizationRequirement read, ExecutionRevisionId? revision = null, int? maximumRows = null, long? maximumBytes = null)
     {
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(read);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRows);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBytes);
+        var selectedRevision = revision ?? service.QueryRevision;
+        var limits = service.QueryLimits.Override(maximumRows, maximumBytes);
         if (query.InvocationParameter is not { } parameter || !query.IsDirectRowArray)
             throw new ArgumentException("A scoped collection requires a parameterized direct row array.", nameof(query));
-        var next = service.Operation(id).Require(read).EvaluateQuery(query.CompilationRequest, revision, parameter);
+        var next = service.Operation(id).Require(read).EvaluateQuery(query.CompilationRequest, selectedRevision, parameter);
         return new(this, next, commands, reads, collections.Add(document =>
-            new ServiceCollectionRead<TRow>(document, id, route, query, revision, maximumRows, maximumBytes)));
+            new ServiceCollectionRead<TRow>(document, id, route, query, limits)));
     }
 
     /// <summary>Freeze all routes against one immutable service revision.</summary>

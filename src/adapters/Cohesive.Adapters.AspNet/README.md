@@ -586,9 +586,27 @@ Reserved = Queries.WithInput<string>("owner").Array("shop/reserved", (q, owner) 
 Before `.Build()`, add a route to the same subject group.
 
 ```csharp
-.GetMany("reserved", "/reserved", queries.Reserved, new("orders.read"),
-    new("1"), maximumRows: 100, maximumBytes: 65536)
+.GetMany("reserved", "/reserved", queries.Reserved, new("orders.read"))
 ```
+
+Queries inherit the service revision. Each collection defaults to 10,000 rows and 16 MiB of
+decoded scalar values, including presence fields. HTTP serialization and CLR object overhead
+are outside this budget. Overflow fails the read without returning a partial array.
+
+To change the defaults, call `.WithQueryDefaults(revision: new("v2"), limits: new(500, 1_048_576))`
+on the service before `.Subjects(...)`. Override only what differs on each operation.
+
+```csharp
+.GetMany("reserved", "/reserved", queries.Reserved, new("orders.read"), maximumRows: 100)
+.GetMany("available", "/available", queries.Available, new("orders.read"),
+    revision: new("v3"), maximumBytes: 65_536)
+```
+
+Here `reserved` retains v2 and the 1 MiB budget. `available` retains the 500-row limit.
+The revision contributes to query identity. Limits belong to the prepared reader. Reuses of the
+same query definition must agree on revision and limits in a plan. For an independently bounded
+workload that needs the largest supported complete array, opt in with
+`.WithQueryDefaults(limits: ServiceQueryLimits.Maximum)`. This removes the practical memory guard.
 
 The service records the query revision and fingerprint. Registration requires a single-snapshot reader,
 a scope-wide `IdentityServiceInvocationAuthorization` grant and the exact configured ownership field

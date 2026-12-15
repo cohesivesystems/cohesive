@@ -51,17 +51,17 @@ public abstract class ServiceCollectionRead
 }
 
 sealed class ServiceCollectionRead<TRow>(ExecutionDefinitionDocument declaration, string id, string route,
-    RelationQuery<string, TRow[]> query, ExecutionRevisionId revision, int rows, long bytes)
+    RelationQuery<string, TRow[]> query, ServiceQueryLimits limits)
     : ServiceCollectionRead(declaration, id, route, typeof(TRow[]))
 {
     const RelationQueryConsistency Consistency = RelationQueryConsistency.SingleSnapshot;
 
     internal override ExecutionDefinitionReference Register(ServiceImplementationPlan plan) =>
-        plan.Query(query, revision, rows, bytes, Consistency);
+        plan.Query(query, Operation.Query.RevisionId, limits.MaximumRows, limits.MaximumBytes, Consistency);
 
     internal override CollectionBinding Prepare(IServicePersistence storage, string tenant)
     {
-        var reader = ServiceQueryConsistencyValidation.Require(storage.Query(query, rows, bytes, Consistency), Consistency);
+        var reader = ServiceQueryConsistencyValidation.Require(storage.Query(query, limits.MaximumRows, limits.MaximumBytes, Consistency), Consistency);
         return new(Operation, tenant, async (scope, ct) => await reader.ReadAsync(scope, ct).ConfigureAwait(false));
     }
 
