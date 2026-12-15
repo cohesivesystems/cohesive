@@ -6,6 +6,7 @@ using Cohesive.Model;
 using Cohesive.Storage;
 using Cohesive.Transitions.Model;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace Cohesive.Adapters.Postgres;
 
@@ -152,6 +153,9 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
     readonly PostgresNpgsqlRuntimeBinding runtime;
     readonly PostgresEntityRepositoryMapping mapping;
     readonly PostgresEntityRepositorySql sql;
+    readonly PostgresEntityWriteCommand upsert;
+    readonly PostgresEntityWriteCommand create;
+    readonly PostgresEntityWriteCommand replace;
     readonly ObservationLayout layout;
     readonly int identityOrdinal;
     readonly int partitionOrdinal;
@@ -189,6 +193,9 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         partitionOrdinal = layout.GetOrdinal(mapping.PartitionField);
         ValidateMapping(entityDefinition, mapping);
         sql = PostgresEntityRepositorySql.Create(mapping);
+        upsert = new(sql.Upsert);
+        create = new(sql.CreateIfAbsent);
+        replace = new(sql.Replace);
         BatchCapabilities = new(
             SupportsNativeBatching: true,
             SupportsSamePartitionAtomicity: true,
@@ -336,11 +343,17 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         return new(snapshots, request.Atomicity);
     }
 
-    async Task<EntitySnapshot> UpsertCore(OperationContext context, NpgsqlConnection connection,
+    Task<EntitySnapshot> UpsertCore(OperationContext context, NpgsqlConnection connection,
         NpgsqlTransaction? transaction, EntityWriteRequest write, bool createOnly = false)
     {
-        if (history is null) return await UpsertMapped(context, connection, transaction, write, createOnly).ConfigureAwait(false);
-        if (transaction is not null) return await UpsertWithHistory(context, connection, transaction, write, createOnly).ConfigureAwait(false);
+        if (history is null) return UpsertMapped(context, connection, transaction, write, createOnly);
+        if (transaction is not null) return UpsertWithHistory(context, connection, transaction, write, createOnly);
+        return UpsertInHistoryTransaction(context, connection, write, createOnly);
+    }
+
+    async Task<EntitySnapshot> UpsertInHistoryTransaction(OperationContext context, NpgsqlConnection connection,
+        EntityWriteRequest write, bool createOnly)
+    {
         await using var owned = await connection.BeginTransactionAsync(context.CancellationToken).ConfigureAwait(false);
         var result = await UpsertWithHistory(context, connection, owned, write, createOnly).ConfigureAwait(false);
         await owned.CommitAsync(context.CancellationToken).ConfigureAwait(false);
@@ -353,25 +366,33 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         NpgsqlTransaction? transaction,
         EntityWriteRequest write, bool createOnly = false)
     {
-        var template = createOnly ? sql.CreateIfAbsent
-            : write.ExpectedConcurrencyToken is null ? sql.Upsert : sql.Replace;
-        await using var command = new NpgsqlCommand(
-            template.Text,
-            connection,
-            transaction);
-        AddWriteParameters(command, template, write);
-
-        var token = await command.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false);
-        if (token is not uint transactionId)
+        var plan = createOnly ? create : write.ExpectedConcurrencyToken is null ? upsert : replace;
+        var command = plan.Take();
+        EntitySnapshot snapshot;
+        try
         {
-            throw new ObservationConcurrencyConflictException(
-                $"Observation '{EntityType}:{write.Entity.EntityId.Value}' failed optimistic concurrency validation.");
-        }
+            command.Connection = connection;
+            command.Transaction = transaction;
+            BindWriteParameters(command.Parameters, plan.Template, write);
+            var token = await command.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false);
+            if (token is not uint transactionId)
+            {
+                throw new ObservationConcurrencyConflictException(
+                    $"Observation '{EntityType}:{write.Entity.EntityId.Value}' failed optimistic concurrency validation.");
+            }
 
-        return new(
-            write.Entity,
-            GetPartitionKey(write.Entity),
-            new(transactionId.ToString(CultureInfo.InvariantCulture)));
+            snapshot = new(
+                write.Entity,
+                GetPartitionKey(write.Entity),
+                new(transactionId.ToString(CultureInfo.InvariantCulture)));
+        }
+        catch
+        {
+            command.Dispose();
+            throw;
+        }
+        plan.Return(command);
+        return snapshot;
     }
 
     static void AddReadParameters(
@@ -397,44 +418,39 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         }
     }
 
-    void AddWriteParameters(
-        NpgsqlCommand command,
+    void BindWriteParameters(
+        NpgsqlParameterCollection parameters,
         SqlCommandTemplate template,
         EntityWriteRequest write)
     {
+        var index = 0;
         foreach (var slot in template.Parameters)
         {
-            var bindingName = slot.Binding
+            var name = slot.Binding
                 ?? throw new InvalidOperationException("PostgreSQL entity write templates cannot contain constant parameters.");
-            if (sql.FieldIndexByBinding.TryGetValue(bindingName, out var fieldIndex))
+            if (sql.FieldIndexByBinding.TryGetValue(name, out var fieldIndex))
             {
-                var binding = mapping.Fields[fieldIndex];
-                var observed = write.Entity.Observation.GetField(binding.FieldName);
-                command.Parameters.Add(new NpgsqlParameter
-                {
-                    NpgsqlDbType = PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(binding.ScalarType, array: false),
-                    Value = ToPostgresValue(observed, binding)
-                });
-                continue;
+                var field = mapping.Fields[fieldIndex];
+                var observed = write.Entity.Observation.GetField(field.FieldName);
+                Bind(PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(field.ScalarType, array: false),
+                    ToPostgresValue(observed, field));
             }
+            else if (name == PostgresEntityRepositorySql.ObservationVersionBinding)
+                Bind(NpgsqlDbType.Bigint, write.Entity.Version);
+            else if (name == PostgresEntityRepositorySql.ExpectedConcurrencyBinding
+                && write.ExpectedConcurrencyToken is { } expected)
+                Bind(NpgsqlDbType.Xid, ParseXid(name, expected.Value));
+            else
+                throw new InvalidOperationException($"PostgreSQL entity write template contains unsupported binding '{name}'.");
+        }
 
-            switch (bindingName)
-            {
-                case PostgresEntityRepositorySql.ObservationVersionBinding:
-                    command.Parameters.Add(new NpgsqlParameter
-                    {
-                        NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Bigint,
-                        Value = write.Entity.Version
-                    });
-                    break;
-                case PostgresEntityRepositorySql.ExpectedConcurrencyBinding
-                    when write.ExpectedConcurrencyToken is { } expected:
-                    AddXidParameter(command, binding: bindingName, value: expected.Value);
-                    break;
-                default:
-                    throw new InvalidOperationException(
-                        $"PostgreSQL entity write template contains unsupported binding '{bindingName}'.");
-            }
+        void Bind(NpgsqlDbType type, object value)
+        {
+            if (index == parameters.Count)
+                parameters.Add(new NpgsqlParameter { NpgsqlDbType = type, Value = value });
+            else
+                parameters[index].Value = value;
+            index++;
         }
     }
 
@@ -626,23 +642,19 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
     {
         command.Parameters.Add(new NpgsqlParameter
         {
-            NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Text,
+            NpgsqlDbType = NpgsqlDbType.Text,
             Value = SqlUtf8.RequireText(value, binding)
         });
     }
 
-    static void AddXidParameter(NpgsqlCommand command, string binding, string value)
+    static uint ParseXid(string binding, string value)
     {
         if (!uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var transactionId))
         {
             throw new ObservationConcurrencyConflictException(
                 $"PostgreSQL concurrency binding '{binding}' contains invalid transaction identifier '{value}'.");
         }
-        command.Parameters.Add(new NpgsqlParameter
-        {
-            NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Xid,
-            Value = transactionId
-        });
+        return transactionId;
     }
 }
 
