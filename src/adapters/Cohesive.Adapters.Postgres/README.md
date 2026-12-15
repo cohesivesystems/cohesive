@@ -273,9 +273,18 @@ owns its parameter values, command and result budget. This reuse is independent
 of Npgsql auto-prepare and does not retain a connection or cache query results.
 
 For a single text, Boolean, Int32 or Int64 parameter, the reader can bind directly
-at its compiled position. It copies the immutable parameter template per invocation,
-applies the canonical default, value and ordering checks, then validates the provider
-encoding. Other inputs, including byte-array constants, retain general binding.
+at its compiled position. It applies the canonical default, value and ordering checks
+and validates the provider encoding. Buffered typed reads and direct arrays can
+supply the scalar override during binding without copying the command template.
+Executors that can retain their inputs receive a fully bound command. Other inputs,
+including byte-array constants, retain general binding.
+
+For ordinary buffered typed reads and direct arrays, each reader keeps at most one
+idle data-source command. It clears parameter values and detaches connector-specific
+preparation state before reuse. Overlapping calls take independent commands and
+failed calls discard their commands. Each execution still acquires and releases
+a connection with the configured reset policy. Sessions and transactions never
+borrow this spare.
 
 ### Construct children while decoding
 

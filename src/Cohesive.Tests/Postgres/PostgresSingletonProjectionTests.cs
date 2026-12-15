@@ -192,6 +192,68 @@ public sealed class PostgresSingletonProjectionTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Buffered_nested_reads_rebind_after_overlap_cancellation_and_budget_failures()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING"))
+            { MaxPoolSize = 1, MaxAutoPrepare = 4, AutoPrepareMinUsages = 2, Timeout = 5 };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        var schema = "buffered_" + Guid.NewGuid().ToString("N");
+        var child = new DomainModelBuilder().Entity<Child>("buffered/child");
+        var storage = PostgresPersistenceBindings.Define(new("db"), b =>
+            b.Entity(child, PostgresEntityRepositoryMapping.For(child).Table(schema, "children")
+                .Identity(c => c.Id, "id").Partition(c => c.Partition, "tenant")
+                .Column(c => c.ParentId, "parent_id").Column(c => c.Quantity, "quantity").Build()));
+        var query = new QueryModelBuilder().WithInput<string>("id").SingleOrDefault<Detail>("buffered", (q, id, output) =>
+        {
+            var rows = q.Source(child).Where(c => c.ParentId == id.Value && c.Partition == "local");
+            return output.From(rows).Key(rows, c => c.ParentId, d => d.Id)
+                .Field(d => d.Note, rows, c => c.Partition)
+                .Collection(d => d.Lines, rows, c => c.Id, line => line.Id,
+                    fields => fields.Field(line => line.Quantity, rows, c => c.Quantity));
+        });
+        var reader = storage.Bind(db, "test").Query(query, 1, 32).RequireCompiledProjection();
+        await using var setup = db.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.children (id text, tenant text, parent_id text, quantity integer);
+            INSERT INTO {schema}.children VALUES ('a','local','one',1), ('b','local','two',2),
+                ('c','other','one',3), ('d','local','many',4), ('e','local','many',5),
+                (repeat('x', 50),'local','large',6);
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var first = await reader.ReadAsync("one");
+            Assert.Null(await reader.ReadAsync("missing"));
+            Assert.Equal("two", (await reader.ReadOnceAsync("two"))!.Id);
+            await using (var blocked = await db.OpenConnectionAsync())
+            {
+                blocked.UnprepareAll();
+                using var stop = new CancellationTokenSource();
+                var cancelled = reader.ReadAsync("missing", stop.Token);
+                var one = reader.ReadAsync("one");
+                var two = reader.ReadAsync("two");
+                Assert.False(two.IsCompleted);
+                stop.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+                await blocked.CloseAsync();
+                Assert.Equal(1, Assert.Single((await one)!.Lines).Quantity);
+                Assert.Equal(2, Assert.Single((await two)!.Lines).Quantity);
+            }
+            await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() => reader.ReadAsync("many"));
+            Assert.Null(await reader.ReadAsync("missing"));
+            await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => reader.ReadAsync("large"));
+            db.Clear();
+            Assert.Equal("two", (await reader.ReadAsync("two"))!.Id);
+            Assert.Equal("a", Assert.Single(first!.Lines).Id);
+        }
+        finally
+        {
+            setup.CommandText = $"DROP SCHEMA {schema} CASCADE";
+            await setup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task Strict_readers_reject_canonical_fallback_without_changing_the_original_reader()
     {
         await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);

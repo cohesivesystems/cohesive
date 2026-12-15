@@ -33,7 +33,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     readonly int[][] presenceOrdinals;
     readonly PostgresNpgsqlCommandExecutor executeCommand;
     readonly bool nativeExecution;
-    NpgsqlCommand? idleArrayCommand;
+    NpgsqlCommand? idleCommand;
     readonly PostgresRelationQueryScalarType[] contributorTypes;
     readonly int[] contributorPresence;
     readonly string[] occurrencePrefixes;
@@ -209,7 +209,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     {
         RequireUnattributed();
         var command = CreateCommand(parameters, cancellationToken);
-        return Observe(await ReadRawAsync(command, execute, cancellationToken).ConfigureAwait(false));
+        return Observe(await ReadRawAsync(new(command), execute, cancellationToken).ConfigureAwait(false));
     }
 
     internal PostgresNestedProjection<TResult>? PrepareProjection<TInput, TResult>(RelationQuery<TInput, TResult> query, bool stream)
@@ -239,50 +239,55 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             if (stream.TryFinish(token, out var value)) return value;
             return reader.AssembleFallback(new(stream.FallbackRows), stream.Rejection);
         }
-        if (reader.ArrayProjection is { } array)
+        // Only data-source commands can return to this reader. A session owns its
+        // connector and a transaction owns its command context. Overlap never waits
+        // for the spare or borrows another invocation's parameters.
+        var pooled = nativeExecution && session is null && transaction is null
+            ? Interlocked.Exchange(ref idleCommand, null) ?? runtime.DataSource.CreateCommand(commandText)
+            : null;
+        try
         {
-            using var page = array.Begin();
-            if (nativeExecution || transaction is not null || session is not null)
+            if (reader.ArrayProjection is { } array)
             {
-                // A data-source command opens on execution and closes with the reader.
-                // Overlapping calls never wait for the spare or share its mutable parameters.
-                var pooled = session is null && transaction is null
-                    ? Interlocked.Exchange(ref idleArrayCommand, null) ?? runtime.DataSource.CreateCommand(commandText)
-                    : null;
-                try
+                using var page = array.Begin();
+                if (nativeExecution || transaction is not null || session is not null)
                 {
                     await PostgresNpgsqlExecution.ProjectArrayAsync<TResult>(runtime.DataSource, transaction, invocation,
                         page, token, session ?? pooled, runtime.UsesUtf8 && transaction is null).ConfigureAwait(false);
                 }
-                catch
+                else
                 {
-                    pooled?.Dispose();
-                    throw;
+                    // Injected executors receive an owned command and supply complete raw rows.
+                    var supplied = await ReadRawAsync(invocation, executeCommand, token).ConfigureAwait(false);
+                    foreach (var row in supplied.Rows) page.Add(row.AsSpan());
                 }
-                if (pooled is not null)
-                {
-                    PostgresNpgsqlExecution.ClearInputs(pooled);
-                    // Detach Npgsql's auto-preparation state from the previous connector.
-                    pooled.CommandText = commandText;
-                    if (Interlocked.CompareExchange(ref idleArrayCommand, pooled, null) is not null)
-                        pooled.Dispose();
-                }
+                if (array.TryProject(page, token, out var values)) return values;
+                return reader.AssembleFallback(page.Snapshot(), PostgresProjectionRejection.InvalidRowField);
             }
-            else
-            {
-                // Injected executors supply complete raw rows instead of a provider cursor.
-                var supplied = await ReadRawAsync(invocation.Materialize(), executeCommand, token).ConfigureAwait(false);
-                foreach (var row in supplied.Rows) page.Add(row.AsSpan());
-            }
-            if (array.TryProject(page, token, out var values)) return values;
-            return reader.AssembleFallback(page.Snapshot(), PostgresProjectionRejection.InvalidRowField);
+            var execute = transaction is null ? executeCommand : PostgresNpgsqlExecution.CreateTransactionExecutor(
+                transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active."), transaction);
+            var raw = await ReadRawAsync(invocation, execute, token, session ?? pooled).ConfigureAwait(false);
+            var reason = PostgresProjectionRejection.Unavailable;
+            if (projection is not null && projection.TryProject(raw.Rows, token, out var result, out reason)) return result;
+            return reader.AssembleFallback(raw, reason);
         }
-        var execute = transaction is null ? executeCommand : PostgresNpgsqlExecution.CreateTransactionExecutor(
-            transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active."), transaction);
-        var raw = await ReadRawAsync(invocation.Materialize(), execute, token, session).ConfigureAwait(false);
-        var reason = PostgresProjectionRejection.Unavailable;
-        if (projection is not null && projection.TryProject(raw.Rows, token, out var result, out reason)) return result;
-        return reader.AssembleFallback(raw, reason);
+        catch
+        {
+            pooled?.Dispose();
+            pooled = null;
+            throw;
+        }
+        finally
+        {
+            if (pooled is not null)
+            {
+                PostgresNpgsqlExecution.ClearInputs(pooled);
+                // Detach auto-preparation state before execution on another connector.
+                pooled.CommandText = commandText;
+                if (Interlocked.CompareExchange(ref idleCommand, pooled, null) is not null)
+                    pooled.Dispose();
+            }
+        }
     }
 
     internal PostgresSingletonProjection? PrepareSingleton(PostgresPersistenceBindings bindings,
@@ -331,14 +336,14 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    async ValueTask<PostgresNpgsqlCommandResult> ReadRawAsync(PostgresNpgsqlCommand command,
-        PostgresNpgsqlCommandExecutor execute, CancellationToken cancellationToken, NpgsqlCommand? session = null)
+    async ValueTask<PostgresNpgsqlCommandResult> ReadRawAsync(PostgresNpgsqlInvocation invocation,
+        PostgresNpgsqlCommandExecutor execute, CancellationToken cancellationToken, NpgsqlCommand? reusable = null)
     {
-        if (session is not null && session.CommandText != command.Text)
-            throw new InvalidOperationException("The session command belongs to a different query.");
-        var raw = session is null
-            ? await execute(command, cancellationToken).ConfigureAwait(false)
-            : await PostgresNpgsqlExecution.ExecuteCommandAsync(session, command, cancellationToken).ConfigureAwait(false);
+        if (reusable is not null && reusable.CommandText != invocation.Command.Text)
+            throw new InvalidOperationException("The reusable command belongs to a different query.");
+        var raw = reusable is null
+            ? await execute(invocation.Materialize(), cancellationToken).ConfigureAwait(false)
+            : await PostgresNpgsqlExecution.ExecuteCommandAsync(reusable, invocation, cancellationToken).ConfigureAwait(false);
         if (raw.Rows.Length > maximumRows) throw new PostgresNpgsqlResultRowLimitExceededException(maximumRows);
         foreach (var row in raw.Rows)
             if (row.Length != resultTypes.Length) throw new InvalidOperationException("The native row width differs from its compiled projection.");
