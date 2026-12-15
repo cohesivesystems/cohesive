@@ -4,13 +4,19 @@ A local stdio MCP server for inspecting and checking Cohesive domain semantics w
 authoring source. It uses the official `ModelContextProtocol.Core` SDK (pinned to 1.3.0) and the shared
 [`Cohesive.Semantics`](../../Cohesive.Semantics/README.md) workspace. It adds no runtime application access or source mutation tools.
 
-Call `learn` with the topic from a workspace entry to open the corresponding guide.
-The provider and external table guides also include runnable code.
+Start with a topic preview such as `learn(topic: "entity-delivery")`. Request
+`learn(topic: "entity-delivery", full: true)` for the complete guide and runnable example.
+Search, the capability index and the host guide still return their original content.
+
+By default `workspace` lists 10 identities with `id`, `kind` and `displayName`. Follow
+`nextOffset` for more. Use `resolve` for a specific identity or `workspace(full: true, limit: 20)`
+for the previous page format with source and fingerprint. Both modes retain snapshot
+identity, freshness, limitations and counts across the whole export.
 
 The `workspace` result begins with a compact `authoringCapabilities` index. Each entry names
 a semantic kind and counts all exported subjects of that kind across pages. Consider the provider and table
 authoring options. A zero count means there are no such subjects in this export. For an entry
-with a non-null `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
+with a non-null `learnTopic`, call `learn` with that `topic` for an overview. Guidance
 describes the server's catalog. Check the project's package references and versions before use.
 The index does not establish installation or target support and does not affect snapshot identity.
 
@@ -23,9 +29,9 @@ Use `learn(query: "order children by sequence")` to find `rooted-view`. Start wi
 
 Pass an exact definition `id` to `check` with the expected snapshot to validate just that subject.
 
-For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
+For an external JSON provider, `learn(topic: "provider-requests", full: true)` shows how to declare an integration,
 bind keyed lookup and submit, and recover a typed business rejection. For persistent work in a mapped PostgreSQL
-entity, `learn(topic: "entity-delivery")` shows how to bind receipt transitions and recover a lost reply.
+entity, `learn(topic: "entity-delivery", full: true)` shows how to bind receipt transitions and recover a lost reply.
 An `optional: true` lookup hit requires adding the indicated package at the listed version and restoring.
 
 Use `lookup(symbol: "PostgresPersistenceBindings.ReadTables")` to check a method against
@@ -40,7 +46,7 @@ up `ReadTable` can surface `ReadTables` when installed. These are naming hints, 
 representative overload per method. They do not count toward the page limit or total.
 Look up a suggested method by its qualified name to see its overloads.
 
-Use `learn(query: "atomic commands")` then `learn(topic: "atomic-service")` for the
+Use `learn(query: "atomic commands")` then `learn(topic: "atomic-service", full: true)` for the
 [library example](../../../eng/examples/atomic-service/Program.cs). It issues a card and debits one credit
 atomically, then checks a protected read on a separate host. Set `LIBRARY_DB` to a disposable
 PostgreSQL database and run `dotnet run --project eng/examples/atomic-service`.
@@ -155,7 +161,7 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 | Tool | Required arguments | Result / use |
 | --- | --- | --- |
 | `lookup` | symbol | Public SDK signatures and summaries for a type, method, or Type.Method. Optional expectedSnapshot, offset and limit (1–10). |
-| `learn` | none | Versioned host guidance; no bundle required. |
+| `learn` | optional topic, query, full | Host guidance, search or topic preview. Set full for examples. |
 | `workspace` | none | Scope, current snapshot, declared-input freshness and subjects. |
 | `resolve` | `query`, `expectedSnapshot` | Matching identities; resolve ambiguity before inspecting. |
 | `inspect` | `id`, `expectedSnapshot` | Selected JSON, child pointers and source attribution; `pointer` defaults to the root. |
@@ -305,7 +311,7 @@ oversized content and reconstruct objects with numeric property names without mi
 callback. Pin the same document and `expectedSnapshot` in that callback; the reader follows all child pages and
 preserves JSON shape. It requires the updated inspection contract rather than guessing the shape of older responses.
 
-Use `learn(topic: "external-postgres")` to retrieve the writer schema and a runnable
+Use `learn(topic: "external-postgres", full: true)` to retrieve the writer schema and a runnable
 .NET example that maps existing tables, sums readings per meter and channel, and
 left-joins rules on the composite key `(site, channel)`. A typed null check
 makes a missing rule fail the meter's all-channel check even for zero units.

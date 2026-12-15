@@ -515,16 +515,16 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Same(guide, tools.Learn());
         Assert.NotEqual(guide.Version, tools.Learn("machine-replay").Version);
         Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("../AuthoringGuide.md"));
-        var provider = tools.Learn("provider-requests");
+        var provider = tools.Learn("provider-requests", full: true);
         Assert.Contains("BindIdempotentJson<RenderError>", provider.Content);
         Assert.Contains(".Failure<RenderError>", provider.Content);
         Assert.Contains("entity-delivery", provider.Content);
-        var delivery = tools.Learn("entity-delivery");
+        var delivery = tools.Learn("entity-delivery", full: true);
         Assert.Contains("jobs.RequestEffect", delivery.Content);
         Assert.Contains("storage.DeliverFrom", delivery.Content);
         Assert.Contains("api.Publish.BindIdempotentJson", delivery.Content);
         Assert.Contains("provider-requests", Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("typo")).Message);
-        var example = tools.Learn("external-postgres");
+        var example = tools.Learn("external-postgres", full: true);
         Assert.Contains("db.ReadTable<Reading>", example.Content);
         Assert.Contains("CREATE TABLE reading", example.Content);
         Assert.Contains("PRIMARY KEY (site, channel)", example.Content);
@@ -549,7 +549,12 @@ public sealed class SemanticWorkspaceTests : IDisposable
         var first = tools.Workspace(limit: 1);
         Assert.Equal(page.SnapshotId, first.SnapshotId);
         Assert.Equal(page.SemanticFingerprint, first.SemanticFingerprint);
-        Assert.Equal(page.Result.Items.Single(), first.Result.Items.Single());
+        var subject = Assert.Single(page.Result.Items);
+        Assert.Equal(new WorkspaceEntry(subject.Id, subject.Kind, subject.DisplayName), Assert.Single(first.Result.Items));
+        var detailed = tools.Workspace(limit: 1, full: true);
+        Assert.Equal(first.Result.NextOffset, detailed.Result.NextOffset);
+        Assert.Equal(subject.Source, Assert.Single(detailed.Result.Items).Source);
+        Assert.Equal(subject.Fingerprint, Assert.Single(detailed.Result.Items).Fingerprint);
         Assert.Equal("test", first.Result.Items.Single().Kind);
         Assert.Equal(2, first.Result.Total);
         Assert.Equal(1, first.Result.NextOffset);
@@ -599,13 +604,31 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Equal(0, lookup.GetProperty("offset").GetProperty("minimum").GetInt32());
         Assert.Equal(180, lookup.GetProperty("symbol").GetProperty("maxLength").GetInt32());
         Assert.Contains(Cohesive.Api.ApiContractCompatibility.Policy, tools.Single(tool => tool.Name == "compatibility").Description);
-        var example = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = "external-postgres" }, cancellationToken: timeout.Token);
+        var preview = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = "entity-delivery" },
+            cancellationToken: timeout.Token);
+        ValidateOutput("learn", preview.StructuredContent!.Value);
+        var summary = preview.StructuredContent.Value.GetProperty("content").GetString();
+        Assert.Contains("DeliverFrom", summary);
+        Assert.Contains("atomic-service", summary);
+        Assert.Contains("full: true", summary);
+        Assert.DoesNotContain("```", summary);
+        var example = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = "external-postgres", ["full"] = true }, cancellationToken: timeout.Token);
         Assert.False(example.IsError ?? false);
         Assert.Contains("reader.ReadAsync", example.StructuredContent!.Value.GetProperty("content").GetString());
         var discovery = await client.CallToolAsync("workspace", cancellationToken: timeout.Token);
         Assert.False(discovery.IsError ?? false);
         var snapshot = discovery.StructuredContent!.Value.GetProperty("snapshotId").GetString()!;
         ValidateOutput("workspace", discovery.StructuredContent.Value);
+        var compact = discovery.StructuredContent.Value.GetProperty("result").GetProperty("items")[0];
+        Assert.False(compact.TryGetProperty("source", out _));
+        Assert.False(compact.TryGetProperty("fingerprint", out _));
+        var expanded = await client.CallToolAsync("workspace", new Dictionary<string, object?> { ["full"] = true },
+            cancellationToken: timeout.Token);
+        ValidateOutput("workspace", expanded.StructuredContent!.Value);
+        var detailed = expanded.StructuredContent.Value.GetProperty("result").GetProperty("items")[0];
+        Assert.Equal(compact.GetProperty("id").GetString(), detailed.GetProperty("id").GetString());
+        Assert.True(detailed.TryGetProperty("source", out _));
+        Assert.True(detailed.TryGetProperty("fingerprint", out _));
         var index = discovery.StructuredContent.Value.GetProperty("result").GetProperty("authoringCapabilities");
         Assert.InRange(index.GetRawText().Length, 1, 900);
         var serviceEntry = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "service");
@@ -614,7 +637,7 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Equal(0, integration.GetProperty("exportedCount").GetInt32());
         var topic = integration.GetProperty("learnTopic").GetString();
         Assert.Equal("provider-requests", topic);
-        var provider = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = topic }, cancellationToken: timeout.Token);
+        var provider = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = topic, ["full"] = true }, cancellationToken: timeout.Token);
         Assert.Contains("Bindings.BindAtomic(", provider.StructuredContent!.Value.GetProperty("content").GetString());
         Assert.Contains("Decision.Rejected", provider.StructuredContent!.Value.GetProperty("content").GetString());
         var relation = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "relation-query");
@@ -629,7 +652,7 @@ public sealed class SemanticWorkspaceTests : IDisposable
             ("query-export", "queries.Definition")
         })
         {
-            var lesson = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = guideTopic },
+            var lesson = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = guideTopic, ["full"] = true },
                 cancellationToken: timeout.Token);
             Assert.False(lesson.IsError ?? false);
             var text = lesson.StructuredContent!.Value.GetProperty("content").GetString()!;
@@ -641,7 +664,7 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.False(search.IsError ?? false);
         Assert.StartsWith("entity-delivery ", search.StructuredContent!.Value.GetProperty("content").GetString());
         var service = await client.CallToolAsync("learn", new Dictionary<string, object?>
-            { ["topic"] = "atomic-service" }, cancellationToken: timeout.Token);
+            { ["topic"] = "atomic-service", ["full"] = true }, cancellationToken: timeout.Token);
         Assert.False(service.IsError ?? false);
         var atomicGuide = service.StructuredContent!.Value.GetProperty("content").GetString()!;
         Assert.Contains(".CreatesFrom(", atomicGuide);
