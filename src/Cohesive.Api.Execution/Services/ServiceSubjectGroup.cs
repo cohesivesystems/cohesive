@@ -1,0 +1,174 @@
+using System.Collections.Immutable;
+using Cohesive.Api.Services;
+using Cohesive.Execution;
+using Cohesive.Identity;
+using Cohesive.Model;
+using Cohesive.Processes.Authoring;
+using Cohesive.Storage;
+using Cohesive.Transitions.Authoring;
+
+namespace Cohesive.Api.Execution.Services;
+
+/// <summary>Authors an atomic command family and separately authorized entity reads on a fresh service.</summary>
+/// <remarks>Post and Get return new builders. A shared prefix can be extended and built independently.</remarks>
+public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
+{
+    readonly ServiceBuilder service;
+    readonly ApiAuthorizationRequirement write;
+    readonly TimeSpan timeout;
+    readonly ImmutableDictionary<T, ApiResultKind> rules;
+    readonly ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectApi<T>>> commands = [];
+    readonly ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectRead>> reads = [];
+
+    internal ServiceSubjectBuilder(ServiceBuilder service, ApiAuthorizationRequirement write,
+        TimeSpan timeout, Action<SubjectOutcomes<T>> respond)
+    {
+        this.service = service ?? throw new ArgumentNullException(nameof(service));
+        this.write = write ?? throw new ArgumentNullException(nameof(write));
+        this.timeout = timeout;
+        ArgumentNullException.ThrowIfNull(respond);
+        var outcomes = new SubjectOutcomes<T>();
+        respond(outcomes);
+        rules = outcomes.Rules.ToImmutableDictionary();
+    }
+
+    ServiceSubjectBuilder(ServiceSubjectBuilder<T> previous, ServiceBuilder service,
+        ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectApi<T>>> commands,
+        ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectRead>> reads)
+    {
+        this.service = service;
+        write = previous.write;
+        timeout = previous.timeout;
+        rules = previous.rules;
+        this.commands = commands;
+        this.reads = reads;
+    }
+
+    /// <summary>Use a required route subject as the input to one independent command transaction.</summary>
+    public ServiceSubjectBuilder<T> Post(string id, string route, ProcessModel<string, T> process, string subject = "id")
+    {
+        ArgumentNullException.ThrowIfNull(process);
+        var http = new HttpBinding("POST", route, [new(subject, HttpParameterSource.Route, typeof(string))], body: null);
+        var next = service.Operation(id).Require(write).Run(process.Definition).ExecuteEphemerally(timeout);
+        var outcomes = rules;
+        return new(this, next, commands.Add(document => new(document, id, process,
+            ServiceApiProjection.ProjectSubjectResponses(document, id, process.Definition, http, outcomes))), reads);
+    }
+
+    /// <summary>Read by route subject. The projection only receives a resource after authorization.</summary>
+    public ServiceSubjectBuilder<T> Get<TEntity, TView>(string id, string route, DomainEntity<TEntity> entity,
+        ApiAuthorizationRequirement read, Func<TEntity, TView> project, string subject = "id")
+        where TEntity : class where TView : notnull
+    {
+        ArgumentNullException.ThrowIfNull(read);
+        ArgumentNullException.ThrowIfNull(project);
+        var query = entity.PointRead();
+        var http = new HttpBinding("GET", route, [new(subject, HttpParameterSource.Route, typeof(string))], body: null);
+        var materializer = ObservationMaterializer.For<TEntity>(entity.Definition.StateShape).Compile();
+        var next = service.ReadSubject(id, query.Reference, read);
+        return new(this, next, commands, reads.Add(document => new(document, id, http, ValueContract.FromShape(entity.Definition.Shape), typeof(TView),
+            snapshot => project(materializer.Materialize(snapshot.Entity.Observation)))));
+    }
+
+    /// <summary>Freeze all routes against one immutable service revision.</summary>
+    public ServiceSubjectGroup<T> Build()
+    {
+        if (commands.IsEmpty) throw new ArgumentException("Declare at least one subject command.");
+        var declaration = service.Build();
+        if (declaration.GetDefinition<ServiceDefinition>().Operations.Length != commands.Length + reads.Length)
+            throw new ArgumentException("Start the subject group before adding individual service operations.");
+        return new(declaration, [.. commands.Select(create => create(declaration))], [.. reads.Select(create => create(declaration))]);
+    }
+}
+
+/// <summary>One canonical service and its immutable route projections.</summary>
+public sealed class ServiceSubjectGroup<T> where T : struct, Enum
+{
+    internal ServiceSubjectGroup(ExecutionDefinitionDocument declaration, ImmutableArray<ServiceSubjectApi<T>> commands,
+        ImmutableArray<ServiceSubjectRead> reads) => (Declaration, Commands, Reads) = (declaration, commands, reads);
+
+    /// <summary>Common service identity for every operation.</summary>
+    public ExecutionDefinitionDocument Declaration { get; }
+    /// <summary>Each command runs in its own storage transaction.</summary>
+    public ImmutableArray<ServiceSubjectApi<T>> Commands { get; }
+    /// <summary>Separately protected reads outside the command transactions.</summary>
+    public ImmutableArray<ServiceSubjectRead> Reads { get; }
+
+    /// <summary>Resolve all dependencies and verify exact operation coverage before serving requests.</summary>
+    public ServiceRuntime BindAtomic(IServicePersistence storage, InteractionAuthorityScope scope,
+        IServiceInvocationAuthorization authorization)
+    {
+        var bindings = Commands.Select(command => (ServiceBinding)command.PrepareAtomic(storage, scope, authorization))
+            .Concat(Reads.Select(read => new SubjectReadBinding(read, storage.Repository(read.Observation), scope)));
+        return new(Declaration, bindings, authorization);
+    }
+}
+
+/// <summary>HTTP projection of a scoped point read with a host-owned public view.</summary>
+public sealed class ServiceSubjectRead
+{
+    internal ServiceSubjectRead(ExecutionDefinitionDocument declaration, string id, HttpBinding http,
+        ValueContract observation, Type view, Func<EntitySnapshot, object> project)
+    {
+        Declaration = declaration;
+        Operation = (ServiceEntityReadOperation)declaration.GetDefinition<ServiceDefinition>().Operations.Single(o => o.Id == id);
+        Observation = observation;
+        Project = project;
+        Endpoint = new(new ApiOperation(id, ApiOperationKind.Query, typeof(string), view,
+            id: new(ServiceApiProjection.OperationIdentity(declaration.Reference, id)),
+            authorizationRequirements: Operation.AuthorizationRequirements,
+            results: [new(ApiResultKind.Success, view, isPrimary: true),
+                new(ApiResultKind.NotFound, typeof(void)), new(ApiResultKind.Forbidden, typeof(void))]).WithHttp(http));
+    }
+
+    internal Func<EntitySnapshot, object> Project { get; }
+    /// <summary>Exact service revision.</summary>
+    public ExecutionDefinitionDocument Declaration { get; }
+    /// <summary>Point read and authorization requirements.</summary>
+    public ServiceEntityReadOperation Operation { get; }
+    /// <summary>Repository requirement derived from the entity.</summary>
+    public ValueContract Observation { get; }
+    /// <summary>Public response type and route.</summary>
+    public ApiEndpoint Endpoint { get; }
+}
+
+sealed class SubjectReadBinding(ServiceSubjectRead read, IEntityRepository repository, InteractionAuthorityScope scope)
+    : ServiceBinding(read.Operation.Id)
+{
+    internal ServiceSubjectRead Read => read;
+    internal IEntityRepository Repository => repository;
+    internal string? Tenant => scope.Tenant;
+
+    internal override void Validate(ServiceOperation operation)
+    {
+        if (operation != read.Operation || ValueContract.FromShape(repository.EntityDefinition.Shape) != read.Observation
+            || scope.Tenant is null)
+            throw ServiceBindingValidationException.Error("services.binding.subjectReadMismatch",
+                "A subject read requires the declared repository, operation and a tenant.", "/bindings/read");
+    }
+}
+
+public sealed partial class ServiceRuntime
+{
+    /// <summary>Authorize the operation, load only the admitted partition, then authorize the row before projection.</summary>
+    /// <remarks>Grant and scope denials return Forbidden. Missing and inaccessible resources both return NotFound.</remarks>
+    public async Task<(ApiResultKind Kind, object? Value)> ReadSubjectAsync(OperationContext context, string operationId, string subject)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentException.ThrowIfNullOrWhiteSpace(subject);
+        context.ThrowIfCancellationRequested();
+        if (!operations.TryGetValue(operationId, out var linked) || linked.Binding is not SubjectReadBinding binding)
+            throw new ArgumentException("Expected a subject read operation.", nameof(operationId));
+        var scope = await authorization.AdmitAsync(context, linked.Operation).ConfigureAwait(false);
+        if (scope is null || scope.Id != binding.Tenant || scope.ResolvePartitionKey() != binding.Tenant)
+            return (ApiResultKind.Forbidden, null);
+        var options = EntityReadOptions.Full.WithPartitionKey(scope.ResolvePartitionKey());
+        var snapshot = await binding.Repository.TryGet(context, subject, options).ConfigureAwait(false);
+        if (snapshot is null) return (ApiResultKind.NotFound, null);
+        ValidateTransitionSnapshot(binding.Repository, snapshot, subject, options.PartitionKey);
+        // An admitted caller must not learn whether an inaccessible subject exists.
+        if (!await authorization.AuthorizeResourceAsync(context, linked.Operation, snapshot).ConfigureAwait(false))
+            return (ApiResultKind.NotFound, null);
+        return (ApiResultKind.Success, binding.Read.Project(snapshot) ?? throw new InvalidOperationException("The read projection returned null."));
+    }
+}

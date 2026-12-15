@@ -10,6 +10,24 @@ namespace Cohesive.Tests.Model;
 
 public sealed class ObservationSharedLayoutConformanceTests
 {
+    [Fact]
+    public void ProjectedRangesSortAndRemoveFieldsIndependently()
+    {
+        KeyValuePair<string, ObservationValue>[] fields =
+        [
+            new("z", ObservationValue.FromInt64(1)), new("a", ObservationValue.FromInt64(2)),
+            new("z", ObservationValue.FromInt64(3)), new("a", ObservationValue.FromInt64(4))
+        ];
+        var first = SmallObservationFields.FromOwnedProperties(fields, 2);
+        var next = SmallObservationFields.FromOwnedProperties(fields, 2, 2);
+        Assert.Equal(["a", "z"], next.Keys);
+        Assert.Equal([4L, 3L], next.Values.Select(v => v.GetInt64()));
+        Assert.Equal(3, next.Without("a")["z"].GetInt64());
+        Assert.Equal(4, next.Without("z")["a"].GetInt64());
+        Assert.Equal(2, first["a"].GetInt64());
+        Assert.Equal(1, first.At(1).Value.GetInt64());
+    }
+
     [Theory]
     [InlineData(4)]
     [InlineData(16)]
@@ -150,6 +168,84 @@ public sealed class ObservationSharedLayoutConformanceTests
         ObservationValue AsObject() => ObservationValue.FromObject(layout.FieldIdentities
             .Select((name, index) => (name, value: values[index])).ToDictionary(
                 static item => item.name, static item => item.value, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void CompiledScalarGuardPreservesBoundariesNullabilityAndCanonicalFallback()
+    {
+        Shape definition = new(new("input"), [
+            new(new("id"), new ScalarTypeRef(ScalarTypeKind.String), nullability: FieldNullability.NonNullable),
+            new(new("count"), new ScalarTypeRef(ScalarTypeKind.Int32), nullability: FieldNullability.Nullable),
+            new(new("total"), new ScalarTypeRef(ScalarTypeKind.Int64), nullability: FieldNullability.NonNullable)]);
+        ShapeGraph graph = new(new("input-validation-test"), [definition]);
+        GraphShapeId shape = new(graph, definition.Id);
+        var layout = ObservationLayout.Create(shape, ["total", "count", "id"]);
+        var admission = new Observation.CompleteProjectionAdmission(layout);
+        var guard = Assert.IsType<Func<ObservationValue[], int, bool>>(ObservationValidator.CompileCompleteProjectionGuard(layout));
+        ObservationValue[] slots = [ObservationValue.FromInt64(long.MinValue), ObservationValue.Null, ObservationValue.FromString("a")];
+        Assert.True(guard(slots, 0));
+        slots[0] = ObservationValue.FromInt64(long.MaxValue);
+        foreach (var number in new[] { int.MinValue, 0, int.MaxValue })
+        {
+            slots[1] = ObservationValue.FromInt64(number);
+            Assert.True(guard(slots, 0));
+            Assert.Equal(CanonicalRow(), admission.Admit([.. slots]));
+            Assert.Equal(CanonicalRow().Value, admission.AdmitValue([.. slots]));
+        }
+
+        ObservationValue[] batch = [.. slots, .. slots];
+        batch[5] = ObservationValue.FromString("b");
+        var page = new ObservationValue.OrdinalPage(admission, batch);
+        var first = page.Admit(0);
+        var second = page.Admit(3);
+        Assert.Null(first.CompositeStorage);
+        Assert.Null(second.CompositeStorage);
+        Assert.NotEqual(first, second);
+        Assert.False(second.TryGetProperty("missing", out _));
+        Assert.Equal("b", second.Fields!["id"].String);
+        Assert.Equal("a", first.GetProperty("id").String);
+        Assert.Equal(second, ObservationValue.FromObject(second.Fields));
+        Assert.Equal(CanonicalRow().Value.GetHashCode(), first.GetHashCode());
+        Assert.Equal(CanonicalRow().Value, first);
+        Assert.Equal("b", second.GetProperty("id").String);
+        Assert.Equal(3, first.Fields!.Count);
+        Assert.False(guard(batch, 4));
+        ObservationValue[] invalid = [.. slots, .. slots, .. slots];
+        invalid[5] = ObservationValue.Null;
+        Assert.False(guard(invalid, 3));
+        Assert.Throws<ArgumentException>(() => new ObservationValue.OrdinalPage(admission, invalid).Admit(3));
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 256; i++)
+            if (!guard(slots, 0) || page.Admit(3).GetProperty("id").String != "b")
+                throw new InvalidOperationException();
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+
+        slots[1] = ObservationValue.FromString("42");
+        Assert.False(guard(slots, 0));
+        Assert.Equal(CanonicalRow(), admission.Admit([.. slots]));
+        foreach (var number in new[] { (long)int.MinValue - 1, (long)int.MaxValue + 1 })
+        {
+            slots[1] = ObservationValue.FromInt64(number);
+            AssertCanonicalFailure();
+        }
+        slots[1] = ObservationValue.Null;
+        slots[2] = ObservationValue.Null;
+        AssertCanonicalFailure();
+        Assert.False(guard([], 0));
+        Assert.Throws<ArgumentException>(() => admission.Admit([]));
+        Assert.Throws<ArgumentException>(() => admission.Admit(default));
+
+        Observation CanonicalRow() => Observation.Create(shape, ObservationValue.FromObject(
+            layout.FieldIdentities.Select((name, i) => KeyValuePair.Create(name, slots[i])).ToDictionary()));
+
+        void AssertCanonicalFailure()
+        {
+            Assert.False(guard(slots, 0));
+            var expected = Assert.Throws<ArgumentException>(() => CanonicalRow());
+            Assert.Equal(expected.Message, Assert.Throws<ArgumentException>(() => admission.Admit([.. slots])).Message);
+            Assert.Equal(expected.Message, Assert.Throws<ArgumentException>(() => admission.AdmitValue([.. slots])).Message);
+        }
     }
 
     sealed class Segment : ReadOnlySequenceSegment<byte>

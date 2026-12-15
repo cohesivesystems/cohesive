@@ -45,6 +45,10 @@ public sealed class ProcessContext
     {
     }
 
+    /// <summary>Open one sequential compensation scope. The intervention result is used when a correction is refused.</summary>
+    public ProcessCompensationScope<TResult> Scope<TResult>(string name, DurableRequestBindingCatalog bindings,
+        TResult intervention) => throw SyntaxOnly();
+
     /// <summary>Requires a present, non-null reference through the canonical require-value expression.</summary>
     /// <typeparam name="TValue">Required reference value type.</typeparam>
     /// <param name="value">Possibly absent or null portable value.</param>
@@ -1276,7 +1280,7 @@ public sealed class ProcessContext
         where TResult : notnull =>
         throw SyntaxOnly();
 
-    static InvalidOperationException SyntaxOnly() => new(
+    internal static InvalidOperationException SyntaxOnly() => new(
         "Process computation-expression members are syntax-only and must be lowered by Cohesive.Analyzers.");
 }
 

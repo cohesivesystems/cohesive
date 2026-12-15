@@ -19,6 +19,9 @@ public sealed partial class RelationQueryExpressionAuthoring
     /// <returns>A registration-local builder; not safe for concurrent mutation.</returns>
     public NestedQueryResultSource<TResult> SingleOrDefault<TResult>() where TResult : class => new(this);
 
+    /// <summary>Starts a flat projection whose rows are maintained together by the selected root identity.</summary>
+    public NestedQueryResultSource<TRow> RowsByRoot<TRow>() where TRow : class => new(this);
+
     internal ClrAuthoringShape<T> ResultShape<T>() where T : notnull
     {
         var shape = Clr.Shape<T>();
@@ -109,6 +112,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
     readonly List<QueryResultCollectionAssembly> collections = [];
     RelationQueryNodeHandle<LogicalQueryNode>? input;
     FieldPath identity;
+    Expression<Func<TResult, string>>? identitySelector;
     RelationQueryBindingHandle root;
     bool built;
 
@@ -138,6 +142,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
     public NestedQueryResultBuilder<TResult> Identity(Expression<Func<TResult, string>> target)
     {
         RequireMutable();
+        identitySelector = target;
         fields.Add(new(identity, Target(shape, target)));
         return this;
     }
@@ -174,7 +179,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         var childKey = AddSlot(source, key);
         var child = new NestedQueryChildBuilder<TResult, TChild>(this, author.ResultShape<TChild>(), childKey);
         configure(child);
-        collections.Add(new(path, childKey, child.Complete()));
+        collections.Add(new(path, childKey, child.Complete()) { OrderBy = child.OrderField });
         return this;
     }
 
@@ -225,13 +230,13 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
             if (!ObservationValidator.TryValidateAgainstShape(result, shape.Document.Graph.GetShape(shape.Id.ShapeId), out _, shape.Document.Graph))
                 throw new InvalidOperationException("Nested result violates its declared output shape.");
             return materialize(result);
-        });
+        }, sourceTypes: author.SnapshotQueryTypes(), nestedResultGraph: shape.Document.Graph);
     }
 
     /// <summary>Declares one parameter-free rooted relation, retaining the same portable nested-result mappings.</summary>
     /// <param name="id">Stable relation identity; its name defaults to this identity.</param>
     /// <returns>A typed relation from which keyed live reads and materialization hydration can be derived.</returns>
-    /// <exception cref="ArgumentException">The key is not a direct root field or the declaration contains parameters.</exception>
+    /// <exception cref="ArgumentException">The key is not a direct root field, differs from the inferred page identity, or the declaration contains parameters.</exception>
     /// <exception cref="InvalidOperationException">This builder is complete.</exception>
     public RootedRelation<TResult> BuildRelation(RelationId id)
     {
@@ -245,12 +250,55 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         if (!validation.IsValid)
             throw new ArgumentException(string.Join("; ", validation.Diagnostics.Select(diagnostic =>
                 $"{diagnostic.Code} at {diagnostic.Location}: {diagnostic.Message}")), nameof(id));
-        var compilation = RelationQueryStaticCompiler.Compile(request);
+        var compilation = RelationQueryEvaluator.CompileRequest(request);
         if (!compilation.IsSuccessful)
             throw new ArgumentException(string.Join("; ", compilation.Diagnostics.Select(diagnostic =>
                 $"{diagnostic.Code} at {diagnostic.Location}: {diagnostic.Message}")), nameof(id));
+        // Check the shared identity convention without requiring in-memory placement for keyed reads.
+        var plan = compilation.Plan!;
+        var rootShape = plan.InputContract.Sources.Single(s => s.Role == RelationQuerySourceInputRole.RelationRoot).Shape;
+        var graphSnapshot = plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == rootShape.GraphId).Graph;
+        var projection = (ProjectQueryNode)definition.Body.Nodes.Single(n => n.Id == definition.Output.Node);
+        if (RelationQueryInMemorySources.DefaultStringIdentity(graphSnapshot.GetShape(rootShape)) is { } pageIdentity
+            && (RootedRelation<TResult>.RootKey(definition, projection) is not FieldExpr key
+                || key.Path != FieldPath.FromField(pageIdentity)))
+            throw new ArgumentException($"The root projection must use the page identity '{pageIdentity}'.", nameof(id));
         built = true;
-        return new(request);
+        return new(compilation, author.SnapshotSourceTypes(plan));
+    }
+
+    /// <summary>Build a flat, parameter-free projection with a single declared root key.
+    /// SQL publication and change-impact compilation use exactly the same nodes and scalar assignments.</summary>
+    public RootedRowProjection<TResult> BuildRows(RelationId id)
+    {
+        RequireMutable();
+        if (identitySelector is null || collections.Count != 0)
+            throw new InvalidOperationException("Flat rows require one mapped root identity and scalar fields.");
+        var mappedTargets = fields.Select(field => field.Target).ToHashSet();
+        if (mappedTargets.Count != fields.Count || !mappedTargets.SetEquals(shape.Document.Graph.GetShape(shape.Id).Fields
+            .Select(field => FieldPath.FromField(field.Name.Value))))
+            throw new ArgumentException("Each flat output field must be mapped exactly once.");
+        var mappings = fields.ToDictionary(field => field.Source, field => field.Target);
+        var projected = author.Structural.Project(input!.Value, shape.Id,
+            [.. assignments.Select(slot => new RelationQueryProjectionAssignment(mappings[slot.Target], slot.Value))]);
+        var definition = author.Structural.BuildRelation(id, new(id.Value), root, projected.Node,
+            shape.Id, RelationOutputMode.ManyPerRoot).Definition;
+        if (definition.Body.Parameters.Length != 0)
+            throw new ArgumentException("A persisted rooted projection must be parameter-free.", nameof(id));
+        var rows = author.Structural.Rows(projected.Node);
+        var query = new QueryDefinition(new(id.Value), new(id.Value), definition.Body,
+            [new RowsQueryResultDefinition(rows.Id, projected.Node.Id)]);
+        // Impact planning consumes a set of root identities; a flat target may publish multiple rows per identity.
+        var rootShape = new QualifiedShapeId(new GraphId(id.Value + "/impact-root/v1"), new ShapeId("Root"));
+        var rootGraph = new ShapeGraph(rootShape.GraphId, [new Shape(rootShape.ShapeId,
+            [new FieldDefinition(new("id"), new ScalarTypeRef(ScalarTypeKind.String))])]);
+        var keyPath = mappings[identity];
+        definition = definition with { Assembly = new(rows.Id, rootShape, keyPath, [new(keyPath, FieldPath.FromField("id"))], []) };
+        RelationQueryCompilationRequest Request(RelationQueryDefinition item) => new(
+            RelationQueryDocument.FromDefinition(item), [.. author.ShapeDocuments, ShapeGraphDocument.FromGraph(rootGraph)],
+            author.CreateRelationshipCatalogDocument());
+        built = true;
+        return new(Request(definition), Request(query), identitySelector, mappings[identity]);
     }
 
     (ShapeGraph Graph, RelationQueryBoundNodeHandle<ProjectQueryNode> Projected, RelationQueryResultHandle<RowsQueryResultDefinition> Rows, NestedQueryResultAssembly Assembly) PrepareRows(string id)
@@ -312,6 +360,22 @@ public sealed class NestedQueryChildBuilder<TResult, TChild> where TResult : cla
     }
     internal NestedQueryChildBuilder(NestedQueryResultBuilder<TResult> owner, ClrAuthoringShape<TChild> shape, FieldPath identity)
     { this.owner = owner; this.shape = shape; this.identity = identity; }
+
+    internal FieldPath? OrderField { get; private set; }
+
+    /// <summary>Sort by a mapped Int32 field ascending, breaking ties by ordinal child identity.</summary>
+    public NestedQueryChildBuilder<TResult, TChild> OrderBy(Expression<Func<TChild, int>> key) => SetOrder(key);
+
+    /// <summary>Sort by a mapped Int64 field ascending, breaking ties by ordinal child identity.</summary>
+    public NestedQueryChildBuilder<TResult, TChild> OrderBy(Expression<Func<TChild, long>> key) => SetOrder(key);
+
+    NestedQueryChildBuilder<TResult, TChild> SetOrder<TKey>(Expression<Func<TChild, TKey>> key)
+    {
+        if (completed || OrderField is not null)
+            throw new InvalidOperationException("Specify child order once during collection configuration.");
+        OrderField = NestedQueryResultBuilder<TResult>.Target(shape, key);
+        return this;
+    }
 
     /// <summary>Maps the collection's selected identity without repeating its expression or projection slot.</summary>
     /// <param name="target">Direct string child property receiving the collection identity.</param>

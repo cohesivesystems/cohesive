@@ -661,6 +661,8 @@ public sealed class ExprSemanticsCatalog
                     resultRule: ExprFunctionResultRule.Fixed,
                     fixedResult: decimalNumber,
                     scoped: [new(1, 0)]),
+                Function(ExprFunctionNames.WidenInt64, 1, 1, [ExprResultCategory.Integer],
+                    resultCategory: ExprResultCategory.Integer, resultRule: ExprFunctionResultRule.Fixed, fixedResult: int64),
                 // Parsing returns a value or fails; unlike an average over an empty collection it cannot be absent.
                 Function(ExprFunctionNames.ParseDecimal, 1, 1, [ExprResultCategory.Text], resultCategory: ExprResultCategory.Numeric, resultRule: ExprFunctionResultRule.Fixed, fixedResult: new(new ScalarTypeRef(ScalarTypeKind.Decimal))),
                 Function(ExprFunctionNames.ParseInt32, 1, 1, [ExprResultCategory.Text], resultCategory: ExprResultCategory.Integer, resultRule: ExprFunctionResultRule.Fixed, fixedResult: new(new ScalarTypeRef(ScalarTypeKind.Int32))),

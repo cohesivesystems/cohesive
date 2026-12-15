@@ -19,6 +19,78 @@ public sealed class EntityMachineBindingTests
     static readonly TenderState Pending = Offered with { Accepted = true, PendingReceipt = true };
 
     [Fact]
+    public void CheckoutLocationsDoNotChangeMachineBoundShapeIdentity()
+    {
+        static EntityDefinition Bind(string file, int line, string target)
+        {
+            var machine = new MachineBuilder("dispatch", "1")
+                .State("ready", file, line).State("packed", file, line + 1).Initial("ready").Final("packed")
+                .Edge("pack", "ready", "packed", action: target, sourceFile: file, sourceLine: line + 2).Build();
+            Assert.NotNull(machine.Document.Metadata.SourceMap);
+            return new MachineDiscriminatorBinding<TenderState, string>(machine, state => state.Note)
+                .Map("ready", "ready").Map("packed", "packed").Bind(ObjectEntityDefinition.For<TenderState>());
+        }
+
+        var first = Bind("/first/Orders.cs", 10, "packed");
+        var second = Bind("/second/Orders.cs", 900, "packed");
+        Assert.Equal(first.StateShape.QualifiedId, second.StateShape.QualifiedId);
+        Assert.Equal(first.Machine!.Machine.Reference, second.Machine!.Machine.Reference);
+        Assert.NotEqual(first.StateShape.QualifiedId, Bind("/first/Orders.cs", 10, "ready").StateShape.QualifiedId);
+    }
+
+    [Theory]
+    [InlineData("ready", "", "pack")]
+    [InlineData("packed", "", "again")]
+    [InlineData("packed", "other", "alternative")]
+    [InlineData("blocked", "", null)]
+    [InlineData("packed", "disabled", null)]
+    [InlineData("packed", "overlap", "ambiguous")]
+    public void Action_dispatch_records_the_admitted_edge(string status, string note, string? expectedEdge)
+    {
+        var source = Machine.Define("warehouse", "1");
+        var action = source.Action("pack");
+        var ready = source.State("ready").Initial();
+        var packed = source.State("packed");
+        var blocked = source.State("blocked").Final();
+        action.Edge().From(ready).To(packed)
+            .When((TenderState state, UpdateNote input) => true);
+        action.Edge("again").From(packed).To(packed)
+            .When((TenderState state, UpdateNote input) => input.Note == "" || input.Note == "overlap");
+        action.Edge("alternative").From(packed).To(packed)
+            .When((TenderState state, UpdateNote input) => input.Note != "" && input.Note != "disabled");
+        source.Edge("block").From(ready).To(blocked);
+        var entity = new MachineDiscriminatorBinding<TenderState, string>(source.Build(), state => state.Note)
+            .Map(ready, "ready").Map(packed, "packed").Map(blocked, "blocked").Bind(ObjectEntityDefinition.For<TenderState>());
+        var transition = Author(entity, t => t.Move(action, (_, _) => "Rejected")
+            .Return(new("result"), TransitionOutcomeDisposition.Applied, "Packed"));
+        var before = Offered with { Note = status };
+        var input = new UpdateNote(note);
+        var decision = Run(transition, before, input);
+        var offline = OfflineTransition.Prepare(transition);
+        if (expectedEdge == "ambiguous")
+        {
+            AssertInvalid(decision, TransitionExecutionDiagnosticCodes.MachineAdmissionAmbiguous);
+            var error = Assert.Throws<InvalidOperationException>(() => offline.Execute(before, input, new("offline")));
+            Assert.Contains(TransitionExecutionDiagnosticCodes.MachineAdmissionAmbiguous, error.Message);
+            var inspection = Assert.Throws<InvalidOperationException>(() => offline.CanApply(before, input));
+            Assert.Contains(TransitionExecutionDiagnosticCodes.MachineAdmissionAmbiguous, inspection.Message);
+            return;
+        }
+        Assert.Equal(expectedEdge is null ? TransitionDecisionKind.AdmissionRejected : TransitionDecisionKind.Applied, decision.Kind);
+        Assert.Equal(expectedEdge, decision.MachineMovements.SingleOrDefault()?.Edge.Value);
+        var result = offline.Execute(before, input, new("offline"));
+        Assert.Equal(result.Decision.IsAccepted, offline.CanApply(before, input));
+        Assert.Equal(decision.Kind, result.Decision.Kind);
+        Assert.Equal(expectedEdge is not null, result.Decision.IsAccepted);
+        Assert.Equal(expectedEdge, result.Decision.MachineMovements.SingleOrDefault()?.Edge.Value);
+        Assert.Equal(expectedEdge is null ? "Rejected" : "Packed", result.Outcome);
+        Assert.Equal(expectedEdge is null ? before : before with { Note = "packed" }, result.State);
+        Assert.Throws<InvalidOperationException>(() => source.Action("typo").Resolve());
+        Assert.Throws<InvalidOperationException>(() => Author(ObjectEntityDefinition.For<TenderState>(),
+            t => t.Move(action, (_, _) => "Rejected")));
+    }
+
+    [Fact]
     public void Tender_realizes_linkage_acceptance_confirmation_and_preservation()
     {
         var model = new TenderEntityModel();

@@ -332,7 +332,8 @@ public sealed partial class MaterializationRebuildProcessConformanceTests
                 new ProcessChildDurableOperationAdapter(
                     runtime: shardRuntime,
                     planResolver: new ProcessChildPlanCatalog([artifacts.Leaf.WorkerPlan]),
-                    supportedRequests: [artifacts.Leaf.WorkerInvocationRequest]),
+                    parent: artifacts.Leaf.CoordinatorPlan,
+                    request: artifacts.Leaf.WorkerInvocationRequest),
                 new MaterializationSynchronizationPreparationDurableOperationAdapter(
                     request: artifacts.Leaf.SynchronizationPreparationRequest,
                     resolver: executionResolver)
@@ -445,7 +446,8 @@ public sealed partial class MaterializationRebuildProcessConformanceTests
                 new ProcessChildDurableOperationAdapter(
                     runtime: leafRuntime,
                     planResolver: new ProcessChildPlanCatalog([artifacts.Leaf.CoordinatorPlan]),
-                    supportedRequests: [artifacts.LeafInvocationRequest]),
+                    parent: artifacts.ParentPlan,
+                    request: artifacts.LeafInvocationRequest),
                 new MaterializationRebuildReadyBarrierDurableOperationAdapter(
                     request: artifacts.ReadinessBarrierRequest,
                     resolver: planSetResolver,
@@ -454,7 +456,8 @@ public sealed partial class MaterializationRebuildProcessConformanceTests
                 new ProcessChildDurableOperationAdapter(
                     runtime: promotionRuntime,
                     planResolver: new ProcessChildPlanCatalog([artifacts.PromotionWorkerPlan]),
-                    supportedRequests: [artifacts.PromotionInvocationRequest]),
+                    parent: artifacts.ParentPlan,
+                    request: artifacts.PromotionInvocationRequest),
                 .. artifacts.CompensationWorkBinding is null
                     ? []
                     : new IDurableOperationAdapter[]
@@ -467,7 +470,8 @@ public sealed partial class MaterializationRebuildProcessConformanceTests
                         new ProcessChildDurableOperationAdapter(
                             runtime: compensationRuntime,
                             planResolver: new ProcessChildPlanCatalog([artifacts.CompensationWorkerPlan]),
-                            supportedRequests: [artifacts.CompensationInvocationRequest])
+                            parent: artifacts.ParentPlan,
+                            request: artifacts.CompensationInvocationRequest)
                     },
                 new MaterializationRebuildPlanSetFinalizationDurableOperationAdapter(
                     request: artifacts.FinalizeRequest,

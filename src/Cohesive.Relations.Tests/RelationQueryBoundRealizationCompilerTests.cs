@@ -24,8 +24,8 @@ public sealed class RelationQueryBoundRealizationCompilerTests
     {
         var request = CreateRequest(LoadCustomerRelationFixture.RepresentativeQueryDocument);
         var report = RelationQueryBoundRealizationCompiler.Compile(request, CreateCompleteProjection(request));
-        // The report includes the target capability inventory, now including elementAt.
-        Assert.Equal("07a9bc8305c908bd626e019536c536c5640c4f0356dd7f76ebc4af918920cc50", RelationQueryBoundRealizationFingerprinter.Compute(report).Value);
+        // The report includes the target capability inventory, now including widenInt64.
+        Assert.Equal("1ba2dd60bb3f9bfe9e06c526c5a990af20669a0da4fd71d4f30f17e3333566b6", RelationQueryBoundRealizationFingerprinter.Compute(report).Value);
     }
 
     [Fact]

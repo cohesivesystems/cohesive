@@ -85,6 +85,19 @@ public abstract class RelationQueryExpressionValueBinding : ExpressionBinding
         Structural = structural;
     }
 
+    // A required non-null member is a portable witness for an outer row, even if its other members are null.
+    internal override FieldPath? RowPresenceWitness
+    {
+        get
+        {
+            if (Shape is not { } id) return null;
+            var member = Owner.Clr.GetShapeDocument(id).Graph.GetShape(id.ShapeId).Fields
+                .FirstOrDefault(f => f.Presence == FieldPresence.Required && f.Nullability == FieldNullability.NonNullable
+                    && f.Cardinality == FieldCardinality.Single && f.Type is ScalarTypeRef);
+            return member is null ? null : FieldPath.FromField(member.Name.Value);
+        }
+    }
+
     internal new RelationQueryExpressionAuthoring Owner => (RelationQueryExpressionAuthoring)base.Owner;
 
     /// <summary>Query-owned structural binding used by the Relations authoring core.</summary>
@@ -187,6 +200,18 @@ public sealed class RelationQueryExpressionBoundNode<TNode, TValue> : RelationQu
     {
         Node = node;
     }
+
+    /// <summary>Groups rows by a scalar or constructor key for grouped projections and aggregate predicates.</summary>
+    public RelationQueryGroups<TNode, TValue, TKey> GroupBy<TKey>(Expression<Func<TValue, TKey>> key)
+        where TKey : notnull => new(this, key);
+
+    /// <summary>Starts a stable ordering using an ascending primary key.</summary>
+    public RelationQueryOrderedRows<TNode, TValue> OrderBy<TKey>(Expression<Func<TValue, TKey>> key) =>
+        new(this, [Binding.Owner.Ordering(key, Binding, QuerySortDirection.Ascending, QueryNullPlacement.First)]);
+
+    /// <summary>Starts a stable ordering using a descending primary key.</summary>
+    public RelationQueryOrderedRows<TNode, TValue> OrderByDescending<TKey>(Expression<Func<TValue, TKey>> key) =>
+        new(this, [Binding.Owner.Ordering(key, Binding, QuerySortDirection.Descending)]);
 
     /// <summary>Filters this focused branch through its owning authoring session.</summary>
     /// <param name="predicate">Canonical expression over the focused row.</param>
@@ -408,6 +433,10 @@ public sealed class RelationQueryExpressionBoundNode<TNode, TValue> : RelationQu
         Binding.Owner.BuildArrayQuery(id, name, this, parameter);
 
 
+    /// <summary>Capture all rows from a query with no invocation parameters.</summary>
+    public RelationQuery<Unit, TValue[]> BuildArrayQuery(QueryId id, QueryName name) =>
+        Binding.Owner.BuildArrayQuery(id, name, this);
+
     /// <summary>Structural handle for the canonical logical node.</summary>
     public RelationQueryNodeHandle<TNode> Node { get; }
 
@@ -581,6 +610,10 @@ public sealed class RelationQueryExpressionJoinedNode<TLeft, TRight> where TLeft
 
     /// <summary>Canonical structural join for explicit graph authoring.</summary>
     public RelationQueryNodeHandle<JoinQueryNode> Node { get; }
+
+    /// <summary>Continues with the existing left row of each matching pair, preserving join multiplicity.</summary>
+    /// <remarks>For a left join this also retains the unmatched left rows. No new projection or CLR shape is introduced.</remarks>
+    public RelationQueryExpressionBoundNode<JoinQueryNode, TLeft> Left => new(Node, left);
 
     /// <summary>Projects both joined rows through their existing authoring session.</summary>
     /// <typeparam name="TResult">Projected row type.</typeparam>

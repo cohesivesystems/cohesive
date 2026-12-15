@@ -41,6 +41,14 @@ public sealed class RelationQueryFocusedAggregateBuilder<TSource, TResult>
         return this;
     }
 
+    /// <summary>Assigns true when every row satisfies a Boolean predicate, including on empty input.</summary>
+    public RelationQueryFocusedAggregateBuilder<TSource, TResult> All(
+        Expression<Func<TResult, bool>> target, Expression<Func<TSource, bool>> predicate)
+    {
+        aggregate.Value(target, AggregateOperator.All, predicate, [binding]);
+        return this;
+    }
+
     /// <summary>Assigns an exact numeric sum with the existing canonical null, missing and overflow rules.</summary>
     /// <typeparam name="TTarget">Output field type.</typeparam>
     /// <typeparam name="TValue">Input numeric type; exact compatibility is checked without adding implicit coercions.</typeparam>
