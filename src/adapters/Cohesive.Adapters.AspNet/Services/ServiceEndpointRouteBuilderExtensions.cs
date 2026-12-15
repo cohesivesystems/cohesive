@@ -393,8 +393,9 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         string operationId, SubjectProcessResponses<TOutcome> projection, string subjectParameter,
         AspNetAuthorizationPolicyResolver? authorizationPolicyResolver) where TOutcome : struct, Enum =>
         MapTerminal<object?, object, TOutcome>(endpoints, runtime.Declaration, _ => runtime, operationId,
-            projection.Endpoint, (request, body) => projection.BindInput(
-                request.Request.RouteValues[subjectParameter]?.ToString() ?? string.Empty, body),
+            projection.Endpoint, (request, body) => projection.TryBindInput(
+                request.Request.RouteValues[subjectParameter]?.ToString() ?? string.Empty, body, out var input)
+                    ? (true, input) : (false, default!),
             outcome => Results.StatusCode(projection.Status(outcome)), authorizationPolicyResolver);
 
     static HttpBinding SubjectRoute(string route, string subjectParameter)
@@ -446,12 +447,13 @@ public static partial class ServiceEndpointRouteBuilderExtensions
             declaration, operationId, process, http, scopePolicies);
         var success = projection.Operation.Results.Single(item => item.Kind == ApiResultKind.Success).Http!.StatusCode;
         return MapTerminal<TRequest, TInput, TOutput>(endpoints, declaration, resolveRuntime, operationId,
-            projection, bind, output => Results.Json(project(output), statusCode: success), authorizationPolicyResolver);
+            projection, (http, body) => (true, bind(http, body)),
+            output => Results.Json(project(output), statusCode: success), authorizationPolicyResolver);
     }
 
     static RouteHandlerBuilder MapTerminal<TRequest, TInput, TOutput>(IEndpointRouteBuilder endpoints,
         ExecutionDefinitionDocument declaration, Func<IServiceProvider, ServiceRuntime> resolveRuntime, string operationId,
-        ApiEndpoint projection, Func<HttpContext, TRequest, TInput> bind, Func<TOutput, IResult> respond,
+        ApiEndpoint projection, Func<HttpContext, TRequest, (bool Valid, TInput Input)> bind, Func<TOutput, IResult> respond,
         AspNetAuthorizationPolicyResolver? authorizationPolicyResolver)
     {
         var readOutput = ObservationMaterializer.PrepareJsonValue<TOutput>(OutcomeJson, ObservationBytesJsonEncoding.Base64String);
@@ -460,7 +462,10 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         {
             var (body, failure) = await reader.ReadAsync(request, context.CancellationToken).ConfigureAwait(false);
             if (failure is not null) return failure;
-            var input = bind(request, (TRequest)body!);
+            var (valid, input) = bind(request, (TRequest)body!);
+            if (!valid)
+                return ProjectServiceProblem(projection, ApiResultKind.ValidationFailed,
+                    [new("services.input.invalid", DiagnosticSeverity.Error, "The request body failed validation.")]);
             var runtime = ResolveRuntime(declaration, resolveRuntime, request.RequestServices);
             try
             {

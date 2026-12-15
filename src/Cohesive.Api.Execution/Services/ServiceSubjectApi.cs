@@ -1,5 +1,6 @@
 using Cohesive.Api.Services;
 using Cohesive.Execution;
+using Cohesive.Model;
 using Cohesive.Processes.Authoring;
 using Cohesive.Processes.Execution;
 
@@ -42,9 +43,12 @@ public sealed class SubjectOutcomes<T> where T : struct, Enum
 public static class ServiceSubjectExtensions
 {
     /// <summary>Share a command grant, timeout and exhaustive response mapping within one service.</summary>
+    /// <remarks>Reads inherit read unless overridden. Access supplies the ownership field for entity lists and
+    /// the policy for binding the group. Inputs prepares typed HTTP body validators when each POST is declared.</remarks>
     public static ServiceSubjectBuilder<T> Subjects<T>(this ServiceBuilder service, ApiAuthorizationRequirement write,
-        TimeSpan timeout, Action<SubjectOutcomes<T>> respond) where T : struct, Enum =>
-        new(service, write, timeout, respond);
+        TimeSpan timeout, Action<SubjectOutcomes<T>> respond, ApiAuthorizationRequirement? read = null,
+        IdentityServiceInvocationAuthorization? access = null, IInputValidator? inputs = null) where T : struct, Enum =>
+        new(service, write, timeout, respond, read, access, inputs);
 
     /// <summary>Use the named route parameter as the sole input. Freeze all terminal outcomes at declaration.</summary>
     public static ServiceSubjectApi<T> PostSubject<T>(this ServiceProcessEndpointBuilder<string, T> operation,

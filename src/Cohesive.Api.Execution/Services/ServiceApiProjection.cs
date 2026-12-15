@@ -198,7 +198,8 @@ public static class ServiceApiProjection
     internal static SubjectProcessResponses<TOutcome> ProjectSubjectResponses<TBody, TInput, TOutcome>(
         ExecutionDefinitionDocument declaration, string operationId,
         Cohesive.Processes.Authoring.Process<TInput, TOutcome> process, HttpBinding http,
-        IReadOnlyDictionary<TOutcome, ApiResultKind> outcomes, Func<string, TBody, TInput>? input)
+        IReadOnlyDictionary<TOutcome, ApiResultKind> outcomes, Func<string, TBody, TInput>? input,
+        Func<TBody, bool>? validate = null)
         where TOutcome : struct, Enum where TBody : notnull where TInput : notnull
     {
         ArgumentNullException.ThrowIfNull(http);
@@ -230,7 +231,8 @@ public static class ServiceApiProjection
             results: [.. empty, .. problems]);
         var statuses = empty.ToDictionary(r => r.Kind, r => r.Http!.StatusCode);
         return new(new ApiEndpoint(operation), frozen.ToDictionary(pair => pair.Key, pair => statuses[pair.Value]),
-            input is null ? static (id, _) => id : (id, body) => input(id, (TBody)body!));
+            input is null ? static (id, _) => id : (id, body) => input(id, (TBody)body!),
+            validate is null ? null : body => body is TBody typed && validate(typed));
     }
 
     static ServiceOperation GetOperation(ExecutionDefinitionDocument declaration, string operationId)
@@ -295,18 +297,37 @@ public sealed class SubjectProcessResponses<TOutcome> where TOutcome : struct, E
 
     readonly Func<string, object?, object> bind;
 
-    internal SubjectProcessResponses(ApiEndpoint endpoint, Dictionary<TOutcome, int> statuses, Func<string, object?, object> bind)
+    readonly Func<object?, bool>? validate;
+
+    internal SubjectProcessResponses(ApiEndpoint endpoint, Dictionary<TOutcome, int> statuses,
+        Func<string, object?, object> bind, Func<object?, bool>? validate)
     {
         Endpoint = endpoint;
         this.statuses = statuses;
         this.bind = bind;
+        this.validate = validate;
     }
 
     /// <summary>Endpoint with the exact declared empty results and standard infrastructure failures.</summary>
     public ApiEndpoint Endpoint { get; }
 
     /// <summary>Prepare the Process input from the route and the declared, already decoded request body.</summary>
-    public object BindInput(string subject, object? body) => bind(subject, body);
+    public object BindInput(string subject, object? body) =>
+        TryBindInput(subject, body, out var input) ? input :
+            throw new ArgumentException("The request body failed validation.", nameof(body));
+
+    /// <summary>Reject invalid decoded bodies before projecting route and body into a Process input.</summary>
+    public bool TryBindInput(string subject, object? body,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? input)
+    {
+        if (validate is not null && !validate(body))
+        {
+            input = null;
+            return false;
+        }
+        input = bind(subject, body) ?? throw new InvalidOperationException("A Process input projection returned null.");
+        return true;
+    }
 
     /// <summary>Get the declared HTTP status or fail closed on an invalid enum value.</summary>
     public int Status(TOutcome value) => statuses.TryGetValue(value, out var status)
