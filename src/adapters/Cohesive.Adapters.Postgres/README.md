@@ -211,6 +211,13 @@ source, the reader checks the column stream's byte length before copying
 any payload. When fewer bytes remain than the scratch capacity, a resumable
 length check first rejects an oversized value without opening the stream.
 
+For short UTF-8 and fixed-width integer fields, the positioned decoder
+reads directly into the exact range of the shared scratch buffer. When the
+asynchronous read completes in full, it disposes the stream and decodes
+that range inline. A pending or partial read transfers the stream to a
+continuation that fills the remaining range before decoding. Neither path
+reads padding left by a longer field.
+
 A short field can reuse the previous row's string at the same ordinal only
 when the bytes match that string exactly as ASCII. Every occurrence counts
 against the limit. Reuse ends at the page boundary. The reader clears the
