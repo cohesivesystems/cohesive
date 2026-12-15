@@ -24,6 +24,51 @@ public sealed partial class PostgresRepositoryConformanceTests(ITestOutputHelper
 {
     const string ConnectionVariable = "COHESIVE_POSTGRES_TEST_CONNECTION_STRING";
 
+    public sealed record WriteItem(string Id, string Tenant, int Units);
+
+    [PostgresFact]
+    public async Task OverlappingWritesRebindAcrossConnectorsAndRollback()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable)!)
+        {
+            MaxPoolSize = 4, MaxAutoPrepare = 16, AutoPrepareMinUsages = 2
+        };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        var table = $"items_{Guid.NewGuid():N}";
+        var item = new DomainModelBuilder().Entity<WriteItem>("write/item");
+        var mapping = PostgresEntityRepositoryMapping.For(item).Table("public", table)
+            .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant").Column(x => x.Units, "units").Build();
+        var bindings = PostgresPersistenceBindings.Define(new("db"), b => b.Entity(item, mapping)
+            .Schema(PostgresSchemaInitialization.CreateIfMissing));
+        var context = OperationContext.Create();
+        try
+        {
+            await bindings.PrepareSchemaAsync(db);
+            var repository = bindings.Bind(db, "writes").Repository(item);
+            var items = Enumerable.Range(1, 32).Select(i => new WriteItem($"id-{i}", $"tenant-{i % 3}", i)).ToArray();
+            var original = await Task.WhenAll(items.Select(row => repository.Upsert(context, row)));
+            var updated = items.Select(row => row with { Units = -row.Units }).ToArray();
+            var current = await Task.WhenAll(updated.Select((row, i) =>
+                repository.Upsert(context, row, original[i].ConcurrencyToken)));
+
+            EntityBatchWriteRequest<WriteItem> stale = new(
+                [new(items[0]), new(items[1], original[1].ConcurrencyToken)], EntityBatchAtomicity.AllOrNothing);
+            await Assert.ThrowsAsync<ObservationConcurrencyConflictException>(() => repository.UpsertBatch(context, stale));
+            foreach (var row in updated)
+                Assert.Equal(row, await repository.TryGetEntity(context, row.Id));
+
+            await repository.Upsert(context, items[0], current[0].ConcurrencyToken);
+            await repository.Upsert(context, items[1]);
+            Assert.Equal(items[0], await repository.TryGetEntity(context, items[0].Id));
+            Assert.Equal(items[1], await repository.TryGetEntity(context, items[1].Id));
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP TABLE IF EXISTS public.{table}");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
     [PostgresTheory]
     [MemberData(nameof(EntityRepositoryConformance.BasicCases), MemberType = typeof(EntityRepositoryConformance))]
     public async Task Conforms(RepositoryProbe probe)
