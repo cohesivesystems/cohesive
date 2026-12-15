@@ -270,7 +270,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
                 await PostgresNpgsqlExecution.ProjectNestedAsync<TResult>(runtime.DataSource, transaction, invocation,
                     buffer, token, session ?? pooled).ConfigureAwait(false);
                 if (buffer.TryProject(token, out var value, out var rejection)) return value;
-                return reader.AssembleFallback(buffer.Detach(), rejection);
+                return reader.AssembleFallback(buffer.Snapshot(), rejection);
             }
             var execute = transaction is null ? executeCommand : PostgresNpgsqlExecution.CreateTransactionExecutor(
                 transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active."), transaction);

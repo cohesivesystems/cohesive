@@ -14,16 +14,27 @@ namespace Cohesive.Adapters.Postgres;
 // Direct arrays and nested DTOs share the same exact, JSON-compatible scalar subset.
 internal static class PostgresDtoScalar
 {
-    internal static Func<object?, bool>? Bind(TypeRef? semantic, Type target, FieldNullability nullability)
+    internal static Func<PostgresArrayCell, bool>? Bind(TypeRef? semantic, Type target, FieldNullability nullability)
     {
         if (semantic is not ScalarTypeRef { Format: PrimitiveFormat.None } scalar
             || !DefaultClrTypeRefMapper.TryMapScalarTypeKind(target, out var kind) || kind != scalar.Kind)
             return null;
         if (target == typeof(string))
-            return nullability == FieldNullability.Nullable ? static v => v is null || ValidText(v) : ValidText;
-        if (target == typeof(int) || target == typeof(long) || target == typeof(bool))
-            return target.IsInstanceOfType;
+            return nullability == FieldNullability.Nullable
+                ? static v => v.Reference is null || ValidText(v.Reference)
+                : static v => ValidText(v.Reference);
+        if (target == typeof(int)) return static v => v.IsInt32;
+        if (target == typeof(long)) return static v => v.IsInt64;
+        if (target == typeof(bool)) return static v => v.Reference is bool;
         return null;
+    }
+
+    // Admission has already verified the exact width, including for nested DTOs.
+    internal static Expression Read(Expression cell, Type target)
+    {
+        if (target == typeof(int)) return Expression.Property(cell, nameof(PostgresArrayCell.Int32));
+        if (target == typeof(long)) return Expression.Property(cell, nameof(PostgresArrayCell.Int64));
+        return Expression.Convert(Expression.Property(cell, nameof(PostgresArrayCell.Reference)), target);
     }
 
     static bool ValidText(object? value) => value is string text && DtoConstructor.IsJsonSafeString(text);
@@ -56,6 +67,16 @@ internal readonly struct PostgresArrayCell
     internal int Int32 => (int)number;
     internal long Int64 => number;
     internal object? Reference => value;
+
+    internal bool SameValue(PostgresArrayCell other) =>
+        number == other.number && Equals(value, other.value);
+
+    internal static ImmutableArray<object?> SnapshotRow(PostgresArrayCell[] cells)
+    {
+        var row = ImmutableArray.CreateBuilder<object?>(cells.Length);
+        foreach (var cell in cells) row.Add(cell.Snapshot());
+        return row.MoveToImmutable();
+    }
 
     internal object? Snapshot()
     {
@@ -104,22 +125,8 @@ internal sealed class PostgresArrayProjection<TResult>
                     field.ValueContract.Nullability) is not { } accept)
                 return null;
             var cell = Expression.ArrayIndex(row, Expression.Constant(index));
-            if (property.PropertyType == typeof(int))
-            {
-                checks[index] = static v => v.IsInt32;
-                bindings.Add(property, Expression.Property(cell, nameof(PostgresArrayCell.Int32)));
-            }
-            else if (property.PropertyType == typeof(long))
-            {
-                checks[index] = static v => v.IsInt64;
-                bindings.Add(property, Expression.Property(cell, nameof(PostgresArrayCell.Int64)));
-            }
-            else
-            {
-                checks[index] = v => accept(v.Reference);
-                var reference = Expression.Property(cell, nameof(PostgresArrayCell.Reference));
-                bindings.Add(property, Expression.Convert(reference, property.PropertyType));
-            }
+            checks[index] = accept;
+            bindings.Add(property, PostgresDtoScalar.Read(cell, property.PropertyType));
         }
 
         if (DtoConstructor.Bind(item, bindings) is not { } body) return null;
@@ -199,11 +206,7 @@ internal sealed class PostgresArrayProjection<TResult>
         {
             var snapshot = ImmutableArray.CreateBuilder<ImmutableArray<object?>>(Count);
             for (var i = 0; i < Count; i++)
-            {
-                var row = ImmutableArray.CreateBuilder<object?>(rows[i].Length);
-                foreach (var cell in rows[i]) row.Add(cell.Snapshot());
-                snapshot.Add(row.MoveToImmutable());
-            }
+                snapshot.Add(PostgresArrayCell.SnapshotRow(rows[i]));
             return new(snapshot.MoveToImmutable());
         }
 
