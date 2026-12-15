@@ -1,0 +1,11 @@
+services:
+  sql:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_PASSWORD: local-example
+    ports: ["127.0.0.1::5432"]
+  documents:
+    image: mongo:8.0
+    command: ["mongod", "--replSet", "loadSearch", "--bind_ip_all"]
+    ports: ["127.0.0.1::27017"]

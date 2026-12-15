@@ -3,6 +3,7 @@ using Cohesive.Execution;
 using Cohesive.Model.Serialization;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
+using Cohesive.Processes.IR;
 
 namespace Cohesive.Storage.Processes;
 
@@ -233,7 +234,7 @@ public sealed partial class ProcessDurableRuntime
         RequireInstance(expectedContinuation.ProcessInstanceId);
         context.ThrowIfCancellationRequested();
 
-        var capabilityDiagnostics = ValidateCapabilities();
+        var capabilityDiagnostics = ValidateCapabilities(plan);
         if (!capabilityDiagnostics.IsEmpty)
         {
             return new(ProcessDurableRuntimeDisposition.Incompatible, diagnostics: capabilityDiagnostics);
@@ -428,7 +429,7 @@ public sealed partial class ProcessDurableRuntime
         ProcessActivationContext activationContext,
         DateTimeOffset preventedAtUtc)
     {
-        var capabilityDiagnostics = ValidateCapabilities();
+        var capabilityDiagnostics = ValidateCapabilities(plan);
         if (!capabilityDiagnostics.IsEmpty)
         {
             return new(ProcessDurableRuntimeDisposition.Incompatible, diagnostics: capabilityDiagnostics);
@@ -441,7 +442,8 @@ public sealed partial class ProcessDurableRuntime
             continuation,
             start.CreateInitialState(),
             createdAtUtc: start.AcceptedAtUtc,
-            updatedAtUtc: start.AcceptedAtUtc);
+            updatedAtUtc: start.AcceptedAtUtc,
+            compilationOptions: plan.Options);
         var controller = ControlExecutor(plan);
         var controlDecision = controller.Apply(
             checkpoint.Control,
@@ -464,7 +466,8 @@ public sealed partial class ProcessDurableRuntime
             activationContext,
             cancellation: cancellation);
         var (activationDecision, observations) = await InterpretAsync(
-            context, plan, checkpoint, activation).ConfigureAwait(false);
+            context, plan, acquiredSnapshot: null, checkpoint, activation).ConfigureAwait(false);
+        if (activationDecision is null) return new(ProcessDurableRuntimeDisposition.Deferred);
         if (activationDecision.Disposition != ProcessActivationDisposition.Cancelled)
         {
             return new(
@@ -563,33 +566,40 @@ public sealed class ProcessChildDurableOperationAdapter :
     IProcessChildCancellationAdapter
 {
     readonly ProcessDurableRuntime runtime;
-    readonly IProcessChildPlanResolver planResolver;
     readonly ProcessChildDurableOperationAdapterOptions options;
+    readonly Dictionary<ExecutionNodeId, ProcessChildTerminal> terminals = [];
 
-    /// <summary>Creates a child Process adapter over an exact plan resolver and durable runtime.</summary>
-    /// <param name="runtime">Durable runtime that owns child checkpoints and child durable operations.</param>
-    /// <param name="planResolver">Resolver for exact pinned compiled child Process plans.</param>
-    /// <param name="supportedRequests">Non-empty exact child-start Request contracts handled by this adapter.</param>
-    /// <param name="options">Optional explicit finite driving limits.</param>
-    /// <exception cref="ArgumentNullException">
-    /// <paramref name="runtime"/> or <paramref name="planResolver"/> is <see langword="null"/>.
-    /// </exception>
-    /// <exception cref="ArgumentException">
-    /// <paramref name="supportedRequests"/> is default, empty, contains null, or contains duplicates.
-    /// </exception>
-    public ProcessChildDurableOperationAdapter(
-        ProcessDurableRuntime runtime,
-        IProcessChildPlanResolver planResolver,
-        ImmutableArray<RequestContractReference> supportedRequests,
-        ProcessChildDurableOperationAdapterOptions? options = null)
+    /// <summary>Bind a parent's exact child protocols, including partitions and cancellation finalizers.</summary>
+    /// <param name="runtime">Runtime for durable child checkpoints and operations.</param>
+    /// <param name="planResolver">Resolver for the exact child revisions used at registration.</param>
+    /// <param name="parent">Compiled parent declaring all request and reply schemas.</param>
+    /// <param name="options">Optional finite driving limits.</param>
+    /// <param name="request">Restrict this runtime to one protocol when the parent uses multiple child stores.</param>
+    /// <exception cref="ArgumentNullException">The runtime, resolver or parent is null.</exception>
+    /// <exception cref="ArgumentException">No matching invocation exists or a child plan or protocol is incompatible.</exception>
+    public ProcessChildDurableOperationAdapter(ProcessDurableRuntime runtime, IProcessChildPlanResolver planResolver,
+        CompiledProcessPlan parent, ProcessChildDurableOperationAdapterOptions? options = null,
+        RequestContractReference? request = null)
     {
         this.runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
-        this.planResolver = planResolver ?? throw new ArgumentNullException(nameof(planResolver));
+        ArgumentNullException.ThrowIfNull(parent);
+        ArgumentNullException.ThrowIfNull(planResolver);
         this.options = options ?? ProcessChildDurableOperationAdapterOptions.Default;
+        foreach (var node in parent.Definition.Nodes)
+        {
+            if (!ProcessRequestSemantics.TryGetChildTarget(node, out var target, out _) ||
+                !ProcessRequestSemantics.TryGetContract(node, out var contract) || (request != null && contract != request))
+                continue;
+            if (!planResolver.TryResolve(target, out var child) || child?.DefinitionReference != target)
+                throw new ArgumentException($"Child '{node.Id.Value}' requires its exact compiled plan.", nameof(planResolver));
+            terminals.Add(node.Id, new(parent, node.Id, child));
+        }
+        if (terminals.Count == 0)
+            throw new ArgumentException("The parent must declare a matching child invocation.", nameof(parent));
         Capabilities = new(
             DurableOperationIdempotencyEvidence.TargetDeduplication,
             DurableOperationReconciliationCapability.Supported,
-            supportedRequests);
+            [.. terminals.Values.Select(binding => binding.Contract).Distinct()]);
     }
 
     /// <inheritdoc />
@@ -614,19 +624,17 @@ public sealed class ProcessChildDurableOperationAdapter :
                 nameof(requestedAtUtc));
         }
         context.ThrowIfCancellationRequested();
-        if (!Capabilities.Supports(request.Contract)
+        if (ResolveInvocation(request) is not { } binding
             || request.ChildTarget is not { } target
             || target.Definition != intent.ChildDefinition
             || target.Continuation != intent.ChildContinuation
-            || request.Context.EmissionId != intent.RequestEmission
-            || !planResolver.TryResolve(target.Definition, out var plan)
-            || plan is null
-            || plan.DefinitionReference != target.Definition)
+            || request.Context.EmissionId != intent.RequestEmission)
         {
             throw new InvalidOperationException(
                 "Propagated child cancellation does not match the exact adapter Request, target, or compiled plan.");
         }
 
+        var plan = binding.Child;
         var commandContext = new ProcessControlCommandContext(
             new(intent.IntentId),
             new(intent.IntentId),
@@ -760,33 +768,28 @@ public sealed class ProcessChildDurableOperationAdapter :
         return new DurableOperationUnresolved();
     }
 
+    // Registration checks the static protocol. Each dispatch must still prove the
+    // occurrence, response token and wait identity supplied by the caller.
+    ProcessChildTerminal? ResolveInvocation(RequestEnvelope request) =>
+        request.Context.Origin is ProcessInteractionOrigin origin &&
+        terminals.TryGetValue(origin.Node, out var binding) && binding.MatchesInvocation(request) ? binding : null;
+
     async Task<ChildDriveResult> DriveAsync(
         OperationContext context,
         RequestEnvelope request,
         bool initializeWhenAbsent)
     {
-        if (!Capabilities.Supports(request.Contract))
-        {
-            return ChildDriveResult.Failed(
-                TerminalFailure(ProcessChildDurableOperationDiagnosticCodes.RequestUnsupported));
-        }
         if (request.ChildTarget is not { } target)
         {
             return ChildDriveResult.Failed(
                 TerminalFailure(ProcessChildDurableOperationDiagnosticCodes.ChildTargetMissing));
         }
-        if (!planResolver.TryResolve(target.Definition, out var resolvedPlan) || resolvedPlan is null)
+        if (ResolveInvocation(request) is not { } binding)
         {
             return ChildDriveResult.Failed(
-                TerminalFailure(ProcessChildDurableOperationDiagnosticCodes.PlanUnavailable));
+                TerminalFailure(ProcessChildDurableOperationDiagnosticCodes.RequestUnsupported));
         }
-        if (resolvedPlan.DefinitionReference != target.Definition)
-        {
-            return ChildDriveResult.Failed(
-                TerminalFailure(ProcessChildDurableOperationDiagnosticCodes.PlanInexact));
-        }
-
-        var plan = resolvedPlan;
+        var plan = binding.Child;
         var inspection = await runtime.InspectAsync(context, plan, target.Continuation)
             .ConfigureAwait(false);
         ProcessDurableStoreSnapshot snapshot;
@@ -851,7 +854,7 @@ public sealed class ProcessChildDurableOperationAdapter :
         while (true)
         {
             context.ThrowIfCancellationRequested();
-            if (TryProjectTerminal(snapshot.Checkpoint, plan, target, out var outcome, out var origin))
+            if (TryProjectTerminal(snapshot.Checkpoint, binding, target, out var outcome, out var origin))
             {
                 return ChildDriveResult.Completed(outcome!, origin!);
             }
@@ -901,19 +904,7 @@ public sealed class ProcessChildDurableOperationAdapter :
                             candidate.OperationId == intent.RequestEmission);
                     }
 
-                    var acknowledgement = childOperation.Acknowledgement
-                        ?? throw new InvalidOperationException(
-                            "A dispositioned propagated-child Request retained no terminal acknowledgement.");
-                    var childTarget = childOperation.Request.ChildTarget
-                        ?? throw new InvalidOperationException(
-                            "A propagated child-cancellation Request retained no exact child target.");
-                    closures.Add(new(
-                        intent.IntentId,
-                        intent.ChildContinuation,
-                        TerminalFor(childTarget.OutcomeMapping, acknowledgement.Outcome.Id),
-                        acknowledgement.AcknowledgedAtUtc < requestedAtUtc
-                            ? requestedAtUtc
-                            : acknowledgement.AcknowledgedAtUtc));
+                    closures.Add(intent.ObserveClosure(childOperation, requestedAtUtc));
                 }
 
                 if (remainingActivations-- <= 0)
@@ -1113,7 +1104,7 @@ public sealed class ProcessChildDurableOperationAdapter :
 
     static bool TryProjectTerminal(
         ProcessDurableCheckpoint checkpoint,
-        CompiledProcessPlan plan,
+        ProcessChildTerminal binding,
         ProcessChildRequestTarget target,
         out RequestTerminalOutcome? outcome,
         out ProcessInteractionOrigin? origin)
@@ -1125,18 +1116,6 @@ public sealed class ProcessChildDurableOperationAdapter :
         {
             return false;
         }
-        if (terminal.Detail is { Disclosure: not ExecutionStatusDisclosure.Disclosed })
-        {
-            return false;
-        }
-
-        var value = terminal.Detail?.Value ?? PortableValue.Missing(plan.Definition.Result);
-        if (value.Contract != plan.Definition.Result
-            || value.State is PortableValueState.Unknown or PortableValueState.Failed)
-        {
-            return false;
-        }
-
         var terminalReceipt = checkpoint.Activations
             .Where(receipt => receipt.Continuation == target.Continuation
                               && TerminalMatches(receipt.Disposition, terminal.Kind))
@@ -1146,15 +1125,10 @@ public sealed class ProcessChildDurableOperationAdapter :
             .LastOrDefault(static trace => trace.Kind is
                 ProcessTraceEventKind.TerminalReached or ProcessTraceEventKind.CancellationApplied)
             ?? terminalReceipt?.Evidence.Trace.LastOrDefault();
-        if (terminalReceipt is null || terminalTrace is null)
-        {
+        if (terminalReceipt is null || terminalTrace is null ||
+            !binding.TryProject(target, checkpoint.Continuation, terminalTrace.Node, out outcome))
             return false;
-        }
 
-        var outcomeId = target.OutcomeMapping.For(terminal.Kind);
-        outcome = terminal.Kind == ExecutionTerminalOutcomeKind.Completed
-            ? new RequestResultOutcome(outcomeId, value)
-            : new RequestFailureOutcome(outcomeId, value);
         origin = new(
             target.Definition,
             terminalTrace.Node,
@@ -1174,16 +1148,6 @@ public sealed class ProcessChildDurableOperationAdapter :
             (ProcessActivationDisposition.Cancelled, ExecutionTerminalOutcomeKind.Cancelled) => true,
             _ => false
         };
-
-    static ExecutionTerminalOutcomeKind TerminalFor(
-        ProcessChildOutcomeMapping mapping,
-        RequestTerminalOutcomeId outcome) =>
-        outcome == mapping.Completed ? ExecutionTerminalOutcomeKind.Completed
-        : outcome == mapping.Failed ? ExecutionTerminalOutcomeKind.Failed
-        : outcome == mapping.Cancelled ? ExecutionTerminalOutcomeKind.Cancelled
-        : outcome == mapping.Terminated ? ExecutionTerminalOutcomeKind.Terminated
-        : throw new InvalidOperationException(
-            $"Child Request outcome '{outcome.Value}' is absent from its exact terminal mapping.");
 
     static DurableOperationFailure AmbiguousFailure(string code) => new(
         DurableOperationFailurePhase.PostCommitPreAcknowledgement,

@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <CohesiveIrProducer>compiler and adapter tests over hand-built relation/query IR</CohesiveIrProducer>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -22,6 +23,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../../eng/examples/tender-acceptance/*.cs" Link="Machines/Distillation/%(Filename)%(Extension)" />
     <Using Include="Xunit" />
   </ItemGroup>
   
@@ -54,7 +56,8 @@
     <ProjectReference Include="..\adapters\Cohesive.Adapters.AspNet\Cohesive.Adapters.AspNet.csproj" />
     <ProjectReference Include="..\Cohesive.Host\Cohesive.Host.csproj" />
     <ProjectReference Include="..\Cohesive.Storage\Cohesive.Storage.csproj" />
-    <ProjectReference Include="..\Cohesive.Analyzers\Cohesive.Analyzers.csproj" OutputItemType="Analyzer" />
+    <!-- Keep the analyzer's internal netstandard IsExternalInit shim out of the test assembly's global namespace. -->
+    <ProjectReference Include="..\Cohesive.Analyzers\Cohesive.Analyzers.csproj" OutputItemType="Analyzer" Aliases="analyzers" />
     <ProjectReference Include="..\adapters\Cohesive.Adapters.Json\Cohesive.Adapters.Json.csproj" />
     <ProjectReference Include="..\..\eng\materialization-harness\model\Cohesive.MaterializationHarness.Model.csproj" />
     <ProjectReference Include="..\..\eng\materialization-harness\control\Cohesive.MaterializationHarness.Control.csproj" />
@@ -75,5 +78,12 @@
   <ItemGroup>
     <ProjectReference Include="../Cohesive.Application/Cohesive.Application.csproj" />
     <ProjectReference Include="../Cohesive.Application.Cli/Cohesive.Application.Cli.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Cohesive.Simulation.Transitions/Cohesive.Simulation.Transitions.csproj" />
+    <ProjectReference Include="..\adapters\Cohesive.Adapters.Postgres.Integrations\Cohesive.Adapters.Postgres.Integrations.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Npgsql.DisableDateTimeInfinityConversions" Value="true" />
   </ItemGroup>
 </Project>

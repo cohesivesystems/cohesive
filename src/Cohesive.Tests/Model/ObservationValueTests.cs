@@ -13,6 +13,58 @@ namespace Cohesive.Tests.Model;
 
 public sealed class ObservationValueTests
 {
+    public sealed record SequencedRow(string Id, [property: JsonPropertyName("sequence")] int Sequence);
+    public sealed record OptionalSequence(int? Sequence);
+    public sealed class UnreadableSequence
+    {
+        public int Sequence => throw new InvalidOperationException("Cannot read sequence.");
+    }
+
+    static ObservationLayout ProjectionLayout<T>() where T : notnull =>
+        ObservationLayout.Create(new ClrShapeGraphBuilder().UsePublicJsonContracts(JsonSerializerOptions.Default)
+            .AddShape<T>().BuildResult().GetShape<T>());
+
+    [Fact]
+    public void CompiledIntReaderMatchesCanonicalSlotsWithoutBoxing()
+    {
+        var layout = ProjectionLayout<SequencedRow>();
+        var project = ObservationValue.CompileCompleteScalarProjection(typeof(SequencedRow), layout);
+        Assert.NotNull(project);
+        var slots = new ObservationValue[layout.Count + 2];
+        foreach (var sequence in new[] { int.MinValue, -1, 0, 1, int.MaxValue })
+        {
+            var row = new SequencedRow("stop", sequence);
+            var canonical = ObservationValue.FromObject(row);
+            project(row, slots, 1);
+            for (var ordinal = 0; ordinal < layout.Count; ordinal++)
+                Assert.Equal(canonical.GetProperty(layout.FieldIdentities[ordinal]), slots[ordinal + 1]);
+        }
+        Assert.Equal(ObservationValueKind.Undefined, slots[0].Kind);
+        Assert.Equal(ObservationValueKind.Undefined, slots[^1].Kind);
+
+        var repeated = new SequencedRow("stop", int.MinValue);
+        project(repeated, slots, 1);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 256; i++)
+            project(repeated, slots, 1);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(0L, allocated);
+    }
+
+    [Fact]
+    public void CompiledIntReaderPreservesGetterExceptionsAndNullableFallback()
+    {
+        var row = new UnreadableSequence();
+        var layout = ProjectionLayout<UnreadableSequence>();
+        var project = ObservationValue.CompileCompleteScalarProjection(typeof(UnreadableSequence), layout);
+        Assert.NotNull(project);
+        var canonical = Assert.Throws<System.Reflection.TargetInvocationException>(() => ObservationValue.FromObject(row));
+        var compiled = Assert.Throws<System.Reflection.TargetInvocationException>(() =>
+            project(row, new ObservationValue[layout.Count], 0));
+        Assert.Equal(canonical.InnerException!.Message, Assert.IsType<InvalidOperationException>(compiled.InnerException).Message);
+        Assert.Null(ObservationValue.CompileCompleteScalarProjection(typeof(OptionalSequence), ProjectionLayout<OptionalSequence>()));
+    }
+
     [Theory]
     [InlineData("0", "0")]
     [InlineData("-0.000", "0")]

@@ -17,6 +17,36 @@ namespace Cohesive.Adapters.Aspire.Tests;
 
 public sealed partial class FulfillmentShadowTests
 {
+    [Fact]
+    public void Storage_rejects_event_sources_for_unknown_inputs_before_io()
+    {
+        var options = StorageOptions();
+        var error = Assert.Throws<ArgumentException>(() => DeclareStorage(options with
+        {
+            EventSources = options.EventSources.Add(new("unknown-input"), _ => throw new InvalidOperationException())
+        }));
+        Assert.Contains("declared relation input", error.Message);
+    }
+
+    [Fact]
+    public void Event_input_skips_slot_declaration_and_defers_native_binding()
+    {
+        var options = StorageOptions();
+        var sources = DeclareStorage(options).Materialization.Document.Definition.Sources;
+        var eventInput = sources.First().Input;
+        var slots = new List<Cohesive.Relations.Compilation.RelationQueryInputId>();
+        DeclareStorage(options with
+        {
+            EventSources = options.EventSources.Add(eventInput, _ => throw new InvalidOperationException()),
+            Slot = input =>
+            {
+                slots.Add(input);
+                return options.Slot(input);
+            }
+        });
+        Assert.Equal(sources.Select(source => source.Input).Where(input => input != eventInput), slots);
+    }
+
     [ShadowFact]
     public async Task Reservation_move_replays_both_event_derived_views_after_target_write_before_checkpoint()
     {

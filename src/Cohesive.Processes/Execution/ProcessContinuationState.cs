@@ -374,14 +374,17 @@ public enum ProcessCancellationFinalizationPhase
     /// <summary>The exact cancellation-finalizer child Request is active.</summary>
     FinalizerActive = 2,
 
-    /// <summary>The exact finalizer acknowledged the cancelled parent attempt.</summary>
+    /// <summary>Cancellation finished immediately, through confirmed corrections, or through a child acknowledgement.</summary>
     Acknowledged = 3,
 
-    /// <summary>The finalizer failed, was cancelled or terminated, or returned invalid acknowledgement evidence.</summary>
-    Failed = 4
+    /// <summary>Receipt correction or child finalization failed and requires intervention.</summary>
+    Failed = 4,
+
+    /// <summary>Settle an emitted scoped Request and follow only its receipt cancellation routes.</summary>
+    Compensating = 5
 }
 
-/// <summary>Portable retained state of one authored cancellation-finalization occurrence.</summary>
+/// <summary>Portable evidence for one cancellation command. The compiled policy selects receipt or child recovery.</summary>
 public sealed record ProcessCancellationFinalizationState
 {
     /// <summary>Creates exact retained cancellation-finalization state.</summary>
@@ -398,7 +401,7 @@ public sealed record ProcessCancellationFinalizationState
     {
         Intent = intent ?? throw new ArgumentNullException(nameof(intent));
         if (intent.CommandId is null)
-            throw new ArgumentException("Authored cancellation finalization requires a causal command identity.", nameof(intent));
+            throw new ArgumentException("Cancellation finalization requires a causal command identity.", nameof(intent));
         if (!Enum.IsDefined(phase) || phase == ProcessCancellationFinalizationPhase.Unspecified)
         {
             throw new ArgumentOutOfRangeException(nameof(phase), phase, "Cancellation-finalization phase must be explicit.");
@@ -428,7 +431,7 @@ public sealed record ProcessCancellationFinalizationState
     /// <summary>Explicit UTC time at which cancellation entered reference interpretation.</summary>
     public DateTimeOffset RequestedAtUtc { get; }
 
-    /// <summary>Structured finalizer failure evidence.</summary>
+    /// <summary>Structured evidence of a failed correction or child finalizer.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DocumentValidationDiagnostic? Failure { get; }
 }
@@ -653,6 +656,11 @@ public sealed record ProcessWaitState
 
     /// <summary>Logical Request emission discharged by this wait, when <see cref="Kind"/> is Request.</summary>
     public EmissionId? ObligationEmission { get; internal init; }
+
+    /// <summary>True for a correction issued after cancellation was accepted. Preserves causality
+    /// when the same partial sweep can be entered on refusal or cancellation.</summary>
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IssuedDuringCancellation { get; internal init; }
 }
 
 /// <summary>Disposition assigned to one presented Process input.</summary>

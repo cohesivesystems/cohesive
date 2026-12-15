@@ -1,0 +1,558 @@
+//! Prepare structured workflows once. All branches, including compensation,
+//! are admitted before execution. A task references one immutable catalog slot.
+use super::{Action, Application, Linker, Target};
+use crate::plan::{
+    Bindings, Catalog, Check, Expr, Kind, Object, Row, Shape, Value, expect, valid_id,
+};
+use serde::Deserialize;
+use serde_json::Value as Json;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Process {
+    source: String,
+    input: Shape,
+    outcomes: Vec<String>,
+    entry: Json,
+    continuations: Vec<(String, Json)>,
+    recovery: String,
+    finalizer: Option<Json>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Task {
+    EvaluateRelation(Target, String, Option<Json>),
+    InvokeTransition(Target, String, BTreeMap<String, Arg>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Arg {
+    Lit(Json),
+    Input(String),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Limits {
+    maximum_items: usize,
+    maximum_starts_per_activation: usize,
+    maximum_parallelism: usize,
+    minimum_parallelism: usize,
+    capacity_domains: Vec<(String, usize)>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+enum Mode {
+    All,
+    Any,
+    RequiredCount { count: usize },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Policy {
+    mode: Mode,
+    failure: String,
+    cancellation: String,
+    order: String,
+    winners: Option<Json>,
+    on_cancellation: Option<Json>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Branch {
+    id: String,
+    tasks: Vec<Task>,
+    capacity: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Join {
+    policy: Policy,
+    yes: Flow,
+    no: Flow,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+enum Flow {
+    Return(String),
+    Fail(String),
+    Perform(Task, Box<Self>, Box<Self>),
+    Choice(Expr<String>, Box<Self>, Box<Self>),
+    Match(String, String, Box<Self>, Box<Self>),
+    Fork {
+        branches: Vec<Branch>,
+        limits: Limits,
+        join: Box<Join>,
+    },
+}
+
+struct Step {
+    operation: usize,
+    key: usize,
+    command: Option<Row>,
+    // (request slot, command slot). Constant fields stay in the prepared row.
+    copies: Vec<(usize, usize)>,
+}
+
+enum Test {
+    Task(usize),
+    Predicate(Expr<usize>),
+    Fork {
+        branches: Vec<Vec<usize>>,
+        width: usize,
+        threshold: usize,
+    },
+}
+
+enum Node {
+    Exit { outcome: String, failed: bool },
+    Decide(Test, Box<Self>, Box<Self>),
+}
+
+pub(crate) struct Prepared {
+    pub(in crate::plan) input: Shape,
+    pub(in crate::plan) outcomes: Vec<String>,
+    pub(in crate::plan) can_fail: bool,
+    steps: Vec<Step>,
+    entry: Node,
+}
+
+struct Compiler<'a> {
+    linker: &'a Linker,
+    input: &'a Shape,
+    steps: Vec<Step>,
+    outcomes: BTreeSet<String>,
+    can_fail: bool,
+}
+
+impl Compiler<'_> {
+    fn key(&self, name: &str) -> Check<usize> {
+        let (slot, kind) = self.input.resolve(name)?;
+        expect(kind, Kind::Text)?;
+        Ok(slot)
+    }
+
+    fn step(&mut self, task: Task) -> Check<usize> {
+        let mut copies = Vec::new();
+        let (operation, key, command) = match task {
+            Task::EvaluateRelation(target, key, policy) => {
+                if policy.is_some() {
+                    return Err("read policy requires a scheduling adapter".into());
+                }
+                let i = self.linker.resolve(target)?;
+                if !matches!(self.linker.ops[i].action, Action::Query(_)) {
+                    return Err("invalid existence step".into());
+                }
+                (i, key, None)
+            }
+            Task::InvokeTransition(target, key, mut args) => {
+                let i = self.linker.resolve(target)?;
+                let Action::Command(plan) = &self.linker.ops[i].action else {
+                    return Err("workflow requires a transition".into());
+                };
+                if args.len() != plan.command.0.len() {
+                    return Err(format!("{}: invalid workflow fields", plan.operation));
+                }
+                let mut row = Vec::with_capacity(args.len());
+                for (name, kind) in &plan.command.0 {
+                    match args
+                        .remove(name)
+                        .ok_or_else(|| format!("missing argument '{name}'"))?
+                    {
+                        Arg::Input(field) => {
+                            let (slot, actual) = self.input.resolve(&field)?;
+                            expect(actual, kind.clone())?;
+                            copies.push((slot, row.len()));
+                            row.push(Value::Invalid);
+                        }
+                        Arg::Lit(v) => {
+                            // Use the ordinary shape decoder for literals, including
+                            // enum tokens and collection items. This runs once at link time.
+                            let field = Shape(vec![(name.clone(), kind.clone())]);
+                            let data = Object::from_iter([(name.clone(), v)]);
+                            row.extend(
+                                field
+                                    .read(data, &plan.enums)
+                                    .map_err(|e| format!("{}.{name}: {e}", plan.operation))?,
+                            );
+                        }
+                    }
+                }
+                if copies.is_empty() {
+                    plan.check_workflow_command(&row)?;
+                }
+                (i, key, Some(row))
+            }
+        };
+        let key = self.key(&key)?;
+        self.steps.push(Step {
+            operation,
+            key,
+            command,
+            copies,
+        });
+        Ok(self.steps.len() - 1)
+    }
+
+    fn group(&mut self, branches: Vec<Branch>, limits: Limits, policy: Policy) -> Check<Test> {
+        let n = branches.len();
+        let threshold = match policy.mode {
+            Mode::All => n,
+            Mode::Any => 1,
+            Mode::RequiredCount { count } => count,
+        };
+        if n < 2
+            || !(1..=n).contains(&threshold)
+            || n > limits.maximum_items
+            || n > limits.maximum_starts_per_activation
+            || limits.maximum_parallelism == 0
+            || limits.minimum_parallelism != 1
+            || !limits.capacity_domains.is_empty()
+        {
+            return Err("unsupported fork limits or join threshold".into());
+        }
+        if policy.cancellation != "awaitRemaining"
+            || policy.failure != "excludeFailed"
+            || policy.order != "branchIdentity"
+            || policy.winners.is_some()
+            || policy.on_cancellation.is_some()
+        {
+            return Err("join requires a scheduling adapter".into());
+        }
+        let mut work = Vec::with_capacity(n);
+        let mut last = String::new();
+        for b in branches {
+            if !valid_id(&b.id) || b.id <= last || b.tasks.is_empty() || b.capacity.is_some() {
+                return Err("expected distinct ordered fork branches with local tasks".into());
+            }
+            last = b.id;
+            work.push(
+                b.tasks
+                    .into_iter()
+                    .map(|t| self.step(t))
+                    .collect::<Check<_>>()?,
+            );
+        }
+        Ok(Test::Fork {
+            branches: work,
+            width: limits.maximum_parallelism,
+            threshold,
+        })
+    }
+
+    fn flow(&mut self, flow: Flow) -> Check<Node> {
+        let failed = matches!(flow, Flow::Fail(_));
+        let (test, yes, no) = match flow {
+            Flow::Return(outcome) | Flow::Fail(outcome) => {
+                self.can_fail |= failed;
+                self.outcomes.insert(outcome.clone());
+                return Ok(Node::Exit { outcome, failed });
+            }
+            Flow::Perform(task, yes, no) => (Test::Task(self.step(task)?), yes, no),
+            Flow::Choice(predicate, yes, no) => {
+                let test = Bindings {
+                    arithmetic: false,
+                    state: self.input,
+                    command: &Shape(vec![]),
+                    enums: &Catalog::new(),
+                }
+                .checked(predicate, Kind::Flag)?;
+                (Test::Predicate(test), yes, no)
+            }
+            Flow::Match(key, pattern, yes, no) => {
+                let eq = Expr::Eq(
+                    Box::new(Expr::Entity(self.key(&key)?)),
+                    Box::new(Expr::Lit(Value::Text(pattern))),
+                );
+                (Test::Predicate(eq), yes, no)
+            }
+            Flow::Fork {
+                branches,
+                limits,
+                join,
+            } => {
+                let Join { policy, yes, no } = *join;
+                (
+                    self.group(branches, limits, policy)?,
+                    Box::new(yes),
+                    Box::new(no),
+                )
+            }
+        };
+        Ok(Node::Decide(
+            test,
+            Box::new(self.flow(*yes)?),
+            Box::new(self.flow(*no)?),
+        ))
+    }
+}
+
+impl Process {
+    pub(super) fn prepare(self, linker: &Linker) -> Check<Prepared> {
+        if self.recovery != "ephemeral"
+            || self.finalizer.is_some()
+            || !self.continuations.is_empty()
+        {
+            return Err(format!(
+                "{}: workflow requires a scheduler for recovery, finalizers or continuations",
+                self.source
+            ));
+        }
+        self.input.validate(&Catalog::new(), false)?;
+        if self.input.0.iter().any(|(name, _)| !valid_id(name)) {
+            return Err("invalid workflow field".into());
+        }
+        let flow = serde_json::from_value(self.entry)
+            .map_err(|e| format!("{}: unsupported or invalid process node: {e}", self.source))?;
+        let mut compiler = Compiler {
+            linker,
+            input: &self.input,
+            steps: vec![],
+            outcomes: BTreeSet::new(),
+            can_fail: false,
+        };
+        let entry = compiler.flow(flow)?;
+        if self.outcomes.len() != compiler.outcomes.len()
+            || self
+                .outcomes
+                .iter()
+                .any(|v| v.is_empty() || !compiler.outcomes.remove(v))
+        {
+            return Err("workflow terminal cases do not match the result contract".into());
+        }
+        let Compiler {
+            steps, can_fail, ..
+        } = compiler;
+        Ok(Prepared {
+            input: self.input,
+            outcomes: self.outcomes,
+            can_fail,
+            steps,
+            entry,
+        })
+    }
+}
+
+// Bounded both per group and across simultaneous HTTP and stdio requests.
+// The local profile allows one worker, so lack of a permit permits inline
+// execution. A scope cannot outlive the application lease or borrowed input.
+const EXTRA_WORKERS: usize = 8;
+static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct Permit;
+impl Permit {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        WORKERS
+            .try_update(Relaxed, Relaxed, |n| (n < EXTRA_WORKERS).then_some(n + 1))
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        WORKERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+// Always drain started work. Observe results in stable identity order, even
+// if a later branch was the first to finish. Never retry a failed mutation.
+fn parallel<E: Send>(
+    branches: &[Vec<usize>],
+    width: usize,
+    task: &(impl Fn(usize) -> Result<bool, E> + Sync),
+) -> Result<usize, E> {
+    let run = |branch: &[usize]| {
+        for i in branch {
+            if !task(*i)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let mut count = 0;
+    for batch in branches.chunks(width.min(EXTRA_WORKERS + 1)) {
+        std::thread::scope(|scope| {
+            let mut work = Vec::with_capacity(batch.len());
+            for branch in &batch[1..] {
+                let worker = Permit::acquire().and_then(|permit| {
+                    let run = &run;
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            let _permit = permit;
+                            run(branch)
+                        })
+                        .ok()
+                });
+                work.push((branch, worker));
+            }
+            let mut result = run(&batch[0]).map(usize::from);
+            for (branch, worker) in work {
+                let done = match worker {
+                    Some(handle) => handle
+                        .join()
+                        .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                    None => run(branch),
+                };
+                result = result.and_then(|n| done.map(|ok| n + usize::from(ok)));
+            }
+            result
+        })
+        .map(|n| count += n)?;
+    }
+    Ok(count)
+}
+
+pub(crate) struct Request<'a> {
+    program: &'a Prepared,
+    input: Row,
+    overrides: BTreeMap<usize, Row>,
+}
+
+impl Prepared {
+    /// Resolve and validate every argument before the first repository call.
+    /// Reject unordered write/read and write/write aliases, including two
+    /// different request fields whose values happen to identify the same row.
+    pub(crate) fn bind<'a>(&'a self, app: &Application, args: Object) -> Check<Request<'a>> {
+        if args.len() != self.input.0.len() {
+            return Err("invalid workflow fields".into());
+        }
+        let input = self.input.read(args, &Catalog::new())?;
+        let mut overrides = BTreeMap::new();
+        for (i, step) in self.steps.iter().enumerate() {
+            if !matches!(&input[step.key], Value::Text(id) if valid_id(id)) {
+                return Err("invalid workflow key".into());
+            }
+            if !step.copies.is_empty() {
+                let mut command = step.command.clone().expect("linked command");
+                for &(src, dest) in &step.copies {
+                    command[dest] = input[src].clone();
+                }
+                let Action::Command(plan) = &app.ops[step.operation].action else {
+                    unreachable!()
+                };
+                plan.check_workflow_command(&command)?;
+                overrides.insert(i, command);
+            }
+        }
+        let request = Request {
+            program: self,
+            input,
+            overrides,
+        };
+        request.check_groups(app, &self.entry)?;
+        Ok(request)
+    }
+}
+
+impl<'a> Request<'a> {
+    fn key(&self, step: &Step) -> &str {
+        let Value::Text(key) = &self.input[step.key] else {
+            unreachable!()
+        };
+        key
+    }
+
+    fn check_groups(&self, app: &Application, node: &Node) -> Check<()> {
+        let Node::Decide(test, yes, no) = node else {
+            return Ok(());
+        };
+        if let Test::Fork { branches, .. } = test {
+            let mut seen = BTreeMap::new();
+            for (branch, tasks) in branches.iter().enumerate() {
+                for &i in tasks {
+                    let step = &self.program.steps[i];
+                    let row = (app.ops[step.operation].root, self.key(step));
+                    let writes = step.command.is_some();
+                    let previous = seen.entry(row).or_insert((branch, false));
+                    if previous.0 != branch && (previous.1 || writes) {
+                        return Err("parallel branches conflict on the same entity key".into());
+                    }
+                    previous.1 |= writes;
+                }
+            }
+        }
+        self.check_groups(app, yes)?;
+        self.check_groups(app, no)
+    }
+
+    /// Typed predicates contain no arithmetic or external operations. All
+    /// adapter faults escape without selecting an authored rejection edge.
+    pub(crate) fn run<E: Send>(
+        &self,
+        apply: impl Fn(usize, &str, Option<&Row>) -> Result<bool, E> + Sync,
+    ) -> Result<(&'a str, bool), E> {
+        let task = |i: usize| {
+            let step = &self.program.steps[i];
+            let command = self.overrides.get(&i).or(step.command.as_ref());
+            apply(step.operation, self.key(step), command)
+        };
+        let mut node = &self.program.entry;
+        loop {
+            match node {
+                Node::Exit { outcome, failed } => return Ok((outcome, *failed)),
+                Node::Decide(test, yes, no) => {
+                    let ok = match test {
+                        Test::Task(i) => task(*i)?,
+                        Test::Predicate(p) => {
+                            p.test(&self.input, &[]).expect("total workflow predicate")
+                        }
+                        Test::Fork {
+                            branches,
+                            width,
+                            threshold,
+                        } => parallel(branches, *width, &task)? >= *threshold,
+                    };
+                    node = if ok { yes } else { no };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parallel;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn branches_overlap_and_rejection_stops_only_its_own_sequence() {
+        let (send, recv) = mpsc::sync_channel(0);
+        let recv = Mutex::new(recv);
+        let result = parallel(&[vec![0, 1], vec![2, 3]], 2, &|i| match i {
+            0 => {
+                recv.lock().unwrap().recv_timeout(Duration::from_secs(5))?;
+                Ok::<_, mpsc::RecvTimeoutError>(false)
+            }
+            1 => panic!("rejected branch advanced"),
+            2 => Ok(true),
+            3 => {
+                send.send(()).unwrap();
+                Ok(true)
+            }
+            _ => unreachable!(),
+        });
+        assert_eq!(result, Ok(1));
+    }
+
+    #[test]
+    fn fault_drains_the_batch_in_identity_order_without_starting_more() {
+        let observed = Mutex::new(vec![]);
+        let result = parallel(&[vec![0], vec![1], vec![2]], 2, &|i| {
+            observed.lock().unwrap().push(i);
+            Err(i)
+        });
+        assert_eq!(result, Err(0));
+        let mut seen = observed.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, [0, 1]);
+    }
+}

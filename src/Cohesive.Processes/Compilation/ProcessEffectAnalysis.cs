@@ -39,8 +39,11 @@ public sealed record ProcessCompilationOptions
     /// <param name="atomicScope">
     /// Atomic-scope demand to preflight structurally and retain for downstream realization proof.
     /// </param>
+    /// <param name="requiredGuarantees">Explicit guarantees demanded by the source-selected realization policy; defaults to none.</param>
+    /// <exception cref="ArgumentException">A guarantee is outside the canonical catalog.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="atomicScope"/> is unsupported.</exception>
-    public ProcessCompilationOptions(ProcessAtomicScopeDemand atomicScope = ProcessAtomicScopeDemand.None)
+    public ProcessCompilationOptions(ProcessAtomicScopeDemand atomicScope = ProcessAtomicScopeDemand.None,
+        ImmutableArray<ProcessInterpreterRequirementKey> requiredGuarantees = default)
     {
         if (!Enum.IsDefined(atomicScope))
         {
@@ -51,12 +54,34 @@ public sealed record ProcessCompilationOptions
         }
 
         AtomicScope = atomicScope;
+        RequiredGuarantees = requiredGuarantees.IsDefault ? [] : [.. requiredGuarantees.Distinct().OrderBy(key => key.Name, StringComparer.Ordinal)];
+        if (RequiredGuarantees.Any(key => !ProcessInterpreterGuarantees.Contains(key)))
+            throw new ArgumentException("Required guarantees must belong to the canonical Process catalog.", nameof(requiredGuarantees));
     }
 
     /// <summary>
     /// Atomic-scope demand checked for known structural blockers and retained for downstream realization proof.
     /// </summary>
     public ProcessAtomicScopeDemand AtomicScope { get; }
+
+    /// <summary>Normalized explicit guarantees; adapter selection must satisfy these without weakening them.</summary>
+    public ImmutableArray<ProcessInterpreterRequirementKey> RequiredGuarantees { get; }
+
+    /// <summary>Compares normalized compiler demands structurally.</summary>
+    /// <param name="other">Other policy, or null.</param>
+    /// <returns>True when atomic scope and requested guarantees are equal.</returns>
+    public bool Equals(ProcessCompilationOptions? other) => other is not null
+        && AtomicScope == other.AtomicScope && RequiredGuarantees.SequenceEqual(other.RequiredGuarantees);
+
+    /// <summary>Hashes the normalized compiler demands.</summary>
+    /// <returns>A structural hash consistent with equality.</returns>
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(AtomicScope);
+        foreach (var guarantee in RequiredGuarantees) hash.Add(guarantee);
+        return hash.ToHashCode();
+    }
 }
 
 /// <summary>Target-independent operational effect derived from one canonical Process node.</summary>
@@ -201,7 +226,8 @@ public sealed record ProcessEffectSummary
 /// <summary>Single compiler authority for deriving Process effect and resource evidence.</summary>
 internal static class ProcessEffectAnalyzer
 {
-    internal static ProcessEffectSummary Analyze(CanonicalProcessDefinition definition)
+    internal static ProcessEffectSummary Analyze(CanonicalProcessDefinition definition,
+        ImmutableHashSet<ExecutionDefinitionReference> nonEmittingOperations)
     {
         var effects = ImmutableArray.CreateBuilder<ProcessEffectSite>();
         var resources = ImmutableArray.CreateBuilder<ProcessResourceRequirement>();
@@ -228,6 +254,9 @@ internal static class ProcessEffectAnalyzer
             {
                 AddEffect(node, ProcessEffectKind.DurableWait);
                 AddEffect(node, ProcessEffectKind.ExternalInteraction);
+                if (node is RequestProcessNode { Compensation.Corrects: not null } ||
+                    request.Outcomes.Any(branch => branch.OnCancellation != null))
+                    AddEffect(node, ProcessEffectKind.Compensation);
                 AddResource(node, request.Contract.Definition, ProcessResourceAccessKind.Coordinate);
                 continue;
             }
@@ -235,15 +264,16 @@ internal static class ProcessEffectAnalyzer
             switch (node)
             {
                 case InvokeTransitionProcessNode invocation:
-                    // ProcessOperationResult currently permits canonical emissions and definition links do not yet
-                    // carry a closed effect summary, so host operations must remain conservative for scope analysis.
+                    // The general host contract permits emissions. Only exact target evidence narrows it.
                     AddEffect(node, ProcessEffectKind.AggregateMutation);
-                    AddEffect(node, ProcessEffectKind.ExternalInteraction);
+                    if (!nonEmittingOperations.Contains(invocation.Transition))
+                        AddEffect(node, ProcessEffectKind.ExternalInteraction);
                     AddResource(node, invocation.Transition, ProcessResourceAccessKind.Mutate);
                     break;
                 case EvaluateRelationProcessNode evaluation:
                     AddEffect(node, ProcessEffectKind.Observation);
-                    AddEffect(node, ProcessEffectKind.ExternalInteraction);
+                    if (!nonEmittingOperations.Contains(evaluation.Relation))
+                        AddEffect(node, ProcessEffectKind.ExternalInteraction);
                     AddResource(node, evaluation.Relation, ProcessResourceAccessKind.Observe);
                     break;
                 case EmitEventProcessNode emission:
@@ -426,5 +456,5 @@ internal static class ProcessScopeAnalyzer
 
     static string Describe(ExecutionDefinitionReference reference) =>
         $"{reference.DefinitionId.Value}@{reference.RevisionId.Value}"
-        + $"#{reference.Fingerprint.Algorithm}:{reference.Fingerprint.Canonicalization}:{reference.Fingerprint.Value}";
+        + $"#{reference.Fingerprint.ToCanonicalString()}";
 }

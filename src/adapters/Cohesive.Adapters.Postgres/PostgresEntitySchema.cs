@@ -18,8 +18,10 @@ public sealed class PostgresEntitySchemaBuilder
 {
     internal readonly List<RelationshipDefinition> References = [];
     internal readonly Dictionary<(QualifiedShapeId, string), string> Collations = [];
+    internal readonly Dictionary<(QualifiedShapeId, string), int> Defaults = [];
     internal sealed record CheckDeclaration(QualifiedShapeId Shape, string Field, SqlBinaryOperator Comparison, object Value);
     internal readonly List<CheckDeclaration> Checks = [];
+    internal readonly Dictionary<string, (QualifiedShapeId Shape, string Field, ImmutableArray<string> Include)> Indexes = new(StringComparer.Ordinal);
     bool frozen;
     internal PostgresEntitySchemaBuilder() { }
     internal void Freeze() => frozen = true;
@@ -38,6 +40,46 @@ public sealed class PostgresEntitySchemaBuilder
         RequireMutable();
         ArgumentNullException.ThrowIfNull(relationship);
         References.Add(relationship.Definition);
+        return this;
+    }
+
+    /// <summary>Requests a non-unique B-tree on one mapped column in the initial DDL.</summary>
+    /// <remarks>Declared indexes participate in catalog validation. Migrate existing tables explicitly.</remarks>
+    /// <typeparam name="T">Entity type.</typeparam>
+    /// <typeparam name="TValue">Mapped field type.</typeparam>
+    /// <param name="entity">Mapped entity.</param>
+    /// <param name="field">Direct field selector.</param>
+    /// <param name="name">Physical index name, unique within this declaration.</param>
+    /// <returns>This builder.</returns>
+    /// <exception cref="ArgumentException">Invalid selector or duplicate index name.</exception>
+    /// <exception cref="InvalidOperationException">The builder is frozen.</exception>
+    public PostgresEntitySchemaBuilder Index<T, TValue>(DomainEntity<T> entity, Expression<Func<T, TValue>> field,
+        string name) where T : notnull
+        => Index(entity, field, name, []);
+
+    /// <summary>Declares a non-unique B-tree with optional payload columns for index-only scans.</summary>
+    /// <remarks>Payload columns do not affect ordering. Existing indexes require a separate migration.</remarks>
+    /// <typeparam name="T">Entity type.</typeparam>
+    /// <typeparam name="TValue">Mapped search field type.</typeparam>
+    /// <param name="entity">Mapped entity.</param>
+    /// <param name="field">Direct search field selector.</param>
+    /// <param name="name">Physical index name, unique within this declaration.</param>
+    /// <param name="include">Distinct direct mapped fields other than the search field.</param>
+    /// <returns>This builder.</returns>
+    /// <exception cref="ArgumentException">Invalid selector, repeated field or duplicate index name.</exception>
+    /// <exception cref="InvalidOperationException">The builder is frozen.</exception>
+    public PostgresEntitySchemaBuilder Index<T, TValue>(DomainEntity<T> entity, Expression<Func<T, TValue>> field,
+        string name, params Expression<Func<T, object?>>[] include) where T : notnull
+    {
+        RequireMutable();
+        ArgumentNullException.ThrowIfNull(entity);
+        ArgumentNullException.ThrowIfNull(include);
+        _ = PostgresSqlDialect.Identifier(name);
+        var key = DirectField(field);
+        var payload = include.Select(selector => DirectField(selector)).ToImmutableArray();
+        if (payload.Contains(key) || payload.Distinct(StringComparer.Ordinal).Count() != payload.Length)
+            throw new ArgumentException("Included fields must be distinct and exclude the index key.", nameof(include));
+        Indexes.Add(name, (entity.Definition.StateShape.QualifiedId, key, payload));
         return this;
     }
 
@@ -60,12 +102,35 @@ public sealed class PostgresEntitySchemaBuilder
         ArgumentNullException.ThrowIfNull(entity);
         if (value is not string and not int || comparison is not (SqlBinaryOperator.Equal or SqlBinaryOperator.NotEqual or SqlBinaryOperator.GreaterThan or SqlBinaryOperator.GreaterThanOrEqual or SqlBinaryOperator.LessThan or SqlBinaryOperator.LessThanOrEqual))
             throw new ArgumentException("Checks require a text or Int32 value and a scalar comparison.");
-        ArgumentNullException.ThrowIfNull(field);
-        var boxed = Expression.Lambda<Func<T, object?>>(Expression.Convert(field.Body, typeof(object)), field.Parameters);
-        if (!FieldPath.Capture(boxed).TryGetDirectFieldName(out var name)) throw new ArgumentException("A direct field is required.", nameof(field));
+        var name = DirectField(field);
         if (value is string text) SqlUtf8.RequireText(text, nameof(value));
         Checks.Add(new(entity.Definition.StateShape.QualifiedId, name, comparison, value));
         return this;
+    }
+
+    /// <summary>Declares the PostgreSQL insert default for a mapped Int32 field.</summary>
+    /// <typeparam name="T">Entity type.</typeparam>
+    /// <param name="entity">Exact mapped entity.</param>
+    /// <param name="field">Direct field selector.</param>
+    /// <param name="value">Constant used when an insert omits the column.</param>
+    /// <returns>This builder.</returns>
+    public PostgresEntitySchemaBuilder Default<T>(DomainEntity<T> entity, Expression<Func<T, int>> field, int value)
+        where T : notnull
+    {
+        RequireMutable();
+        ArgumentNullException.ThrowIfNull(entity);
+        var name = DirectField(field);
+        if (!Defaults.TryAdd((entity.Definition.StateShape.QualifiedId, name), value))
+            throw new ArgumentException($"Default already declared for field {name}.", nameof(field));
+        return this;
+    }
+
+    static string DirectField<T, TValue>(Expression<Func<T, TValue>> field)
+    {
+        ArgumentNullException.ThrowIfNull(field);
+        var boxed = field as Expression<Func<T, object?>> ?? Expression.Lambda<Func<T, object?>>(Expression.Convert(field.Body, typeof(object)), field.Parameters);
+        if (!FieldPath.Capture(boxed).TryGetDirectFieldName(out var name)) throw new ArgumentException("A direct field is required.", nameof(field));
+        return name;
     }
 
     /// <summary>Attaches native collation to a mapped text column without repeating its physical name.</summary>
@@ -89,11 +154,11 @@ public sealed class PostgresEntitySchemaBuilder
 
 /// <summary>Inspectable desired product schema projected from canonical fields and native mappings.</summary>
 /// <remarks>Validates mapped columns, explicit collations, immediate partition/identity uniqueness and selected
-/// foreign keys and scalar checks. Additional native indexes/defaults are outside this contract. Creation never alters
+/// foreign keys and scalar checks. Undeclared native indexes/defaults are outside this contract. Creation never alters
 /// existing tables; incompatible schemas require a reviewed migration. Cyclic FK graphs require native migration.</remarks>
 public sealed class PostgresEntitySchema
 {
-    sealed record Column(string Name, string Type, bool Required, string? Collation);
+    sealed record Column(string Name, string Type, bool Required, string? Collation, int? DefaultValue = null);
     sealed record Table(QualifiedShapeId Shape, string Sql, ImmutableArray<Column> Columns, string Partition, string Identity);
     sealed record Reference(Table Source, string Field, Table Target);
     sealed record Check(Table Table, string Field, string Operator, string Value, bool Text)
@@ -108,6 +173,17 @@ public sealed class PostgresEntitySchema
     readonly ImmutableArray<Check> checks;
     readonly ImmutableArray<Table> tables;
     readonly ImmutableArray<Reference> references;
+    internal bool Covers(QualifiedShapeId shape) => tables.Any(table => table.Shape == shape);
+
+    internal static PostgresCatalogSchema.Column MappedColumn(EntityDefinition entity,
+        PostgresEntityRepositoryMapping mapping, string name)
+    {
+        var field = mapping.FieldByName[name];
+        var semantic = entity.Fields.Single(x => x.Name.Value == name);
+        return new(field.Column.Value, PostgresRelationQueryScalarCatalog.SchemaTypeName(field.ScalarType),
+            semantic.Nullability == FieldNullability.NonNullable);
+    }
+
     internal PostgresEntitySchema(Dictionary<QualifiedShapeId, (EntityDefinition Entity, PostgresEntityRepositoryMapping Mapping)> mappings,
         Action<PostgresEntitySchemaBuilder>? configure)
     {
@@ -123,11 +199,14 @@ public sealed class PostgresEntitySchema
             var columns = ImmutableArray.CreateBuilder<Column>();
             foreach (var field in mapping.Fields.OrderBy(x => x.Column.Value, StringComparer.Ordinal))
             {
-                var semantic = entity.Fields.Single(x => x.Name.Value == field.FieldName);
+                var mapped = MappedColumn(entity, mapping, field.FieldName);
                 builder.Collations.TryGetValue((shape, field.FieldName), out var collation);
                 if (collation is not null && field.ScalarType != PostgresRelationQueryScalarType.Text)
                     throw new ArgumentException($"Collation requires a text field: {field.FieldName}.");
-                columns.Add(new(field.Column.Value, PostgresRelationQueryScalarCatalog.SchemaTypeName(field.ScalarType), semantic.Nullability == FieldNullability.NonNullable, collation));
+                int? defaultValue = builder.Defaults.TryGetValue((shape, field.FieldName), out var value) ? value : null;
+                if (defaultValue.HasValue && field.ScalarType != PostgresRelationQueryScalarType.Int32)
+                    throw new ArgumentException($"Integer default requires an Int32 field: {field.FieldName}.");
+                columns.Add(new(mapped.Name, mapped.Type, mapped.Required, collation, defaultValue));
             }
             columns.Add(new(mapping.VersionColumn.Value, "bigint", true, null));
             if (mapping.PartitionField == mapping.IdentityField)
@@ -138,6 +217,9 @@ public sealed class PostgresEntitySchema
         foreach (var ((shape, field), _) in builder.Collations)
             if (!mappings.TryGetValue(shape, out var mapping) || !mapping.Mapping.FieldByName.ContainsKey(field))
                 throw new ArgumentException($"Collation addresses an unmapped entity field: {field}.");
+        foreach (var (shape, field) in builder.Defaults.Keys)
+            if (!mappings.TryGetValue(shape, out var mapping) || !mapping.Mapping.FieldByName.ContainsKey(field))
+                throw new ArgumentException($"Default addresses an unmapped entity field: {field}.");
         var refs = ImmutableArray.CreateBuilder<Reference>();
         var identities = new HashSet<RelationshipId>();
         foreach (var relationship in builder.References.OrderBy(x => x.Id.Value, StringComparer.Ordinal))
@@ -191,7 +273,8 @@ public sealed class PostgresEntitySchema
         foreach (var table in tables)
         {
             var clauses = table.Columns.Select(column => $"{Quote(column.Name)} {column.Type}" +
-                (column.Collation is { } collation ? $" COLLATE pg_catalog.{Quote(collation)}" : "") + (column.Required ? " NOT NULL" : "")).ToList();
+                (column.Collation is { } collation ? $" COLLATE pg_catalog.{Quote(collation)}" : "") + (column.Required ? " NOT NULL" : "")
+                + (column.DefaultValue is int value ? FormattableString.Invariant($" DEFAULT {value}") : "")).ToList();
             clauses.Add($"PRIMARY KEY ({Quote(table.Partition)}, {Quote(table.Identity)})");
             foreach (var reference in references.Where(x => x.Source == table))
                 clauses.Add($"FOREIGN KEY ({Quote(table.Partition)}, {Quote(reference.Field)}) REFERENCES {reference.Target.Sql} ({Quote(reference.Target.Partition)}, {Quote(reference.Target.Identity)})");
@@ -199,13 +282,31 @@ public sealed class PostgresEntitySchema
                 clauses.Add($"CHECK ({Quote(check.Field)} {check.Operator} {check.Literal})");
             ddl.Append("CREATE TABLE IF NOT EXISTS ").Append(table.Sql).Append(" (\n  ").AppendJoin(",\n  ", clauses).AppendLine("\n);");
         }
+        var indexes = new List<(QualifiedShapeId Shape, PostgresCatalogSchema.Index Definition)>();
+        foreach (var (name, (shape, field, include)) in builder.Indexes.OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            if (!mappings.TryGetValue(shape, out var mapping))
+                throw new ArgumentException($"Index {name} addresses an unmapped entity: {shape}.");
+            string ColumnName(string selector) => mapping.Mapping.FieldByName.TryGetValue(selector, out var column)
+                ? column.Column.Value
+                : throw new ArgumentException($"Index {name} addresses an unmapped field: {selector}.");
+            var index = new PostgresCatalogSchema.Index(name, ColumnName(field), [.. include.Select(ColumnName)]);
+            indexes.Add((shape, index));
+            ddl.Append("CREATE INDEX IF NOT EXISTS ").Append(Quote(name)).Append(" ON ")
+                .Append(selected[shape].Sql).Append(" (").Append(Quote(index.Key)).Append(')');
+            if (!include.IsEmpty)
+                ddl.Append(" INCLUDE (").AppendJoin(", ", index.Include.Select(Quote)).Append(')');
+            ddl.AppendLine(";");
+        }
         CreateSql = ddl.ToString();
         catalog = new([.. tables.Select(table => new PostgresCatalogSchema.Table(table.Sql,
-            [.. table.Columns.Select(column => new PostgresCatalogSchema.Column(column.Name, column.Type, column.Required, column.Collation))],
+            [.. table.Columns.Select(column => new PostgresCatalogSchema.Column(column.Name, column.Type, column.Required, column.Collation, DefaultValue: column.DefaultValue))],
             [new([table.Partition, table.Identity])],
             [.. references.Where(reference => reference.Source == table).Select(reference => new PostgresCatalogSchema.Reference(
                 [table.Partition, reference.Field], reference.Target.Sql, [reference.Target.Partition, reference.Target.Identity], reference.Field))],
-            [.. checks.Where(check => check.Table == table).Select(check => new PostgresCatalogSchema.Check(check.Field, check.Operator, check.DeparsedLiteral))]))]);
+            [.. checks.Where(check => check.Table == table).Select(check => new PostgresCatalogSchema.Check(check.Field, check.Operator, check.DeparsedLiteral))],
+            [.. indexes.Where(index => index.Shape == table.Shape).Select(index => index.Definition)],
+            RequireDeterministicText: true))]);
     }
     /// <summary>Deterministic native initial DDL; contains no ALTER, backfill or destructive migration.</summary>
     public string CreateSql { get; }
@@ -214,7 +315,7 @@ public sealed class PostgresEntitySchema
     /// <param name="database">Borrowed data source.</param>
     /// <param name="cancellationToken">Cancellation of metadata reads.</param>
     /// <returns>Completion after all declared tables, references and checks validate in one native batch.</returns>
-    /// <exception cref="PostgresSchemaValidationException">A table, column, key, foreign key or declared check requires migration.</exception>
+    /// <exception cref="PostgresSchemaValidationException">A table, column, key, index, foreign key or declared check requires migration.</exception>
     /// <exception cref="NpgsqlException">Metadata access fails.</exception>
     public Task ValidateAsync(NpgsqlDataSource database, CancellationToken cancellationToken = default) =>
         ValidateAsync(database, PostgresSchemaInitialization.ValidateOnly, cancellationToken);

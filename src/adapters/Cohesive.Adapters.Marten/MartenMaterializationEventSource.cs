@@ -28,6 +28,7 @@ public sealed class MartenMaterializationEventSource<TEvent> : IMaterializationR
     readonly int maximumItems;
     readonly long maximumBytes;
 
+    /// <summary>Binds a retained stream to a prepared PostgreSQL reader without taking ownership of the store.</summary>
     /// <param name="baseline">Existing PostgreSQL placement, bounded reader and exact input scope.</param>
     /// <param name="store">Borrowed Marten store for the same producer database.</param>
     /// <param name="stream">Dedicated stream for this input and logical partition; never truncate or reuse its key.</param>
@@ -36,6 +37,11 @@ public sealed class MartenMaterializationEventSource<TEvent> : IMaterializationR
     /// <param name="maximumItems">Maximum deliveries per page.</param>
     /// <param name="maximumBytes">Maximum canonical delivery bytes per page.</param>
     /// <param name="images">Projects immutable event content to the relation's before/after observations.</param>
+    /// <exception cref="ArgumentNullException">A required reference is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Either page limit is nonpositive.</exception>
+    /// <exception cref="ArgumentException">A stream or incarnation is blank, the key is shorter than
+    /// <see cref="MaterializationAuthenticatedValueCodec.MinimumAuthenticationKeyBytes"/> bytes, or the store
+    /// lacks the shared pool, registered event type or string stream identities.</exception>
     public MartenMaterializationEventSource(PostgresMaterializationSource baseline, IDocumentStore store,
         string stream, string incarnation, ReadOnlyMemory<byte> key, int maximumItems, long maximumBytes,
         Func<TEvent, (RelationQuerySourceReadObservation? Before, RelationQuerySourceReadObservation? After)> images)
@@ -156,7 +162,7 @@ public sealed class MartenMaterializationEventSource<TEvent> : IMaterializationR
                 anchor = item.Id;
             }
         }
-        return new(deliveries.ToImmutable(), Position(through, anchor), through == head
+        return new(deliveries.DrainToImmutable(), Position(through, anchor), through == head
             ? MaterializationChangePageState.CaughtUp : MaterializationChangePageState.MoreAvailable);
     }
 

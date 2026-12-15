@@ -1,5 +1,15 @@
 # Cohesive.Storage
 
+## Implicit committed machine occurrences
+
+`EntityMachineOccurrence.FromReceipt(receipt)` projects named movements from an authoritative atomic
+entity transition receipt. No machine Emit declaration is needed. Applied/NoChange receipts retain
+named self-loops; rejected operations and successful preservation produce no occurrences. Use
+`occurrence.Matches(typedMovement)` for exact machine-revision and edge matching. The existing
+receipt reference plus movement node identifies the occurrence across replay. The projection does
+not publish, authorize or dispatch anything; trusted receipt resolution remains the host's boundary.
+See [the tender occurrence example and reaction plan](../../docs/research/tender-acceptance/reactions.md).
+
 `Cohesive.Storage` defines provider-neutral durability, source acquisition, aggregate storage realization, and
 relation-derived materialization contracts for Cohesive systems.
 
@@ -15,6 +25,14 @@ require before/after hashes on every receipt. Each receipt declares its policy, 
 rejected during admission. Commit retries still reject changed content; complete checkpoint comparison runs only
 on a commit-ID collision. The small intent digest is prepared before entering the provider. Checkpoint/store wire schemas are intentionally replaced; existing wire
 formats are not admitted. See [the contract and qualification](../../docs/performance/durable-bookkeeping.md).
+
+The activation-host factory overload of `ProcessDurableRuntime` receives the acquired snapshot, so an adapter can
+bind fresh effect commits to the exact physical worker lease. Logical continuation and operation identities stay
+unchanged across replacement workers. The adapter must enforce ownership atomically with each effect; a runtime
+lease alone does not fence external state. `ProcessWorkerFenceException` carries only `StaleFence` or `LeaseExpired`:
+the runtime stops that interpretation without committing a semantic failure checkpoint. Read-only receipt replay
+can still resolve already committed work. Factory hosts are activation-local and must not be reused for another
+acquired snapshot. Atomic prevention of an unstarted child does not acquire a lease or invoke the factory.
 
 ## Install
 
@@ -237,6 +255,95 @@ cases used by memory, SQLite, PostgreSQL and the environment-gated Cosmos suite.
 cases remain with their providers. See `TransitionReceiptValidationBenchmarks` for warm encoding cost; no cache
 bypasses validation of retained or externally modified evidence.
 
+## Direct receipt-backed Transition execution
+
+For C# callers, `EntityTransitionClient` accepts the authored typed transition and a CLR command directly:
+
+```csharp
+var tenders = new EntityTransitionClient(repository, authority, authorize: AuthorizeOperation,
+    partitionKey: tenantPartition);
+tenders.Prepare(model.Accept); // Optional eager validation during host setup.
+
+var execution = await tenders.ExecuteAsync(model.Accept, tenderId, new EpisodeCommand(1),
+    operationId: new ActivationId(idempotencyKey), context: context,
+    expectedConcurrencyToken: observedToken);
+```
+
+The facade owns only preparation and CLR input projection. Each exact immutable document instance is
+compiled once per configured facade; simultaneous preparation shares that result, failed preparation can
+be retried, and weak ownership does not accumulate abandoned revisions. Caches never cross repositories,
+authorities, authorization policies, catalogs or compiler configuration. Equivalent separately reconstructed
+documents may compile separately; names are never cache keys. No input, permission or runtime decision is cached.
+
+`Prepare` performs compilation and native binding validation without IO or authorization. Omit it for
+lazy first-call preparation, or invoke it for each operation during host construction to surface unsupported
+plans before requests arrive. Compilation failures preserve their coded diagnostics through the existing
+`ProcessTransitionBindingException` preparation boundary (also used by the direct executor); the name does
+not imply Process execution. The optional `shapeGraph` is passed to compilation for referenced contracts.
+
+`TInput` is determined by the typed transition handle. Commands use the standard `ObservationValue.FromObject`
+projection and the compiled input contract, not a fresh CLR type mapper or inferred duplicate schema. Null
+commands are allowed only by that contract. Custom CLR encodings must already be supported by the standard
+portable projection; the facade does not introduce an independent serializer. Provide `interactionContracts`
+for emitting transitions and `createRequestTarget` for request response targets. The default empty catalog
+supports transitions without emissions; unresolved emissions fail through the existing lowerer before commit.
+
+The return type remains `EntityTransitionExecutionResult`, retaining canonical typed outcome and durable receipt
+rather than materializing a new CLR outcome DTO. Typed and lower-level calls can replay one another's receipts.
+Authorization, identity conflicts, concurrency, exceptions, diagnostics and delivery ownership are unchanged.
+
+`DirectTransitionExecutor` binds an exact compiled Transition, repository, interaction catalog, trusted
+authority and mandatory authorization callback. Construct it once per binding. It uses the same internal
+`EntityTransitionExecutor` as `EntityTransitionProcessOperationAdapter`: exact receipt lookup, current-state
+read, optional captured-token check, pure decision, emission lowering, state projection and atomic commit.
+It does not invent a Process definition, continuation, token or invocation node.
+
+```csharp
+var executor = new DirectTransitionExecutor(plan, repository, contracts, authority,
+    authorize: AuthorizeOperation, partitionKey: tenantPartition);
+var execution = await executor.ExecuteAsync(context,
+    new DirectTransitionOperation(new ActivationId(idempotencyKey)),
+    subject, typedInput, expectedConcurrencyToken: observedToken);
+```
+
+The host supplies a stable identity unique within the bound repository and reuses it after ambiguous failure.
+Authority, exact Transition revision/fingerprint, subject and typed input participate in the request fingerprint;
+reusing an identity for changed content fails with identity conflict. Exact replay precedes current-state reads
+and the optional concurrency check, preserving the original decision, snapshot and emission identities after
+later entity changes. Exceptions after an uncertain commit propagate; retry the same operation to resolve them.
+The executor does not retry automatically. Rejected admission, domain rejection and no-change decisions on
+existing subjects are retained just like applied decisions. Pre-commit validation errors have no receipt.
+
+Authorization belongs to the host. `authorize(context, request)` runs before **any executor repository access**
+on every call, even replay. It must authorize the trusted authority, requested entity operation, and disclosure
+of retained snapshots. It may perform its own resource-policy reads; identifiers and partition placement are
+not credentials. A false result yields a structured denied result with no receipt. The result's `Operation`
+contains trusted native diagnostics and receipt details; do not serialize it to untrusted callers. Its `Result`
+reuses the existing typed outcome/envelope contract, with safe storage-failure messages. No Process runs.
+
+Direct envelopes use `TransitionInteractionOrigin` and deterministic request/node-derived identities, with
+durable, after-commit delivery demands and the compiled document's provenance. The receipt's publication
+authority is `ReceiptHandoff`: the invoking host owns delivery from the receipt. This is **not** an automatic
+outbox publisher or a background receipt scanner. No second entity/direct-outbox write is performed. Process
+invocations keep `ProcessInteractionOrigin` and their sole `ProcessOutbox` publication authority. Request
+emissions require an explicit response-target policy; missing targets fail lowering before commit.
+
+Binding validates the machine contract, entity shape, atomic-receipt capability and trusted partition before IO.
+Direct subject creation is currently unsupported and fails at construction: a rejected creation has no entity
+whose concurrency fence can retain its outcome. Process creation keeps its existing durable enclosing-ledger
+semantics. Supporting direct creation requires a separately specified operation ledger, not a fabricated Process.
+
+Receipt identity is a validated structural projection, `EntityTransitionOperationIdentity`: activation plus
+all Process coordinates or none. Partial coordinates are rejected when rehydrating. Existing Process request,
+commit and storage-key canonical bytes/fingerprints remain unchanged (the published alpha144 vectors still
+pass). The portable receipt-reference **value contract** evolves to allow absent Process coordinates; persisted
+Process definitions/continuations pinned to the old required-coordinate locator contract need an explicit
+revision/migration and cannot be silently mixed with the new one. No in-flight definition migration is provided.
+
+Tests cover direct application and all retained rejection categories, exact replay after later writes, lost
+acknowledgements, commit races, fresh authorization, emission origin and serialization, and SQLite reopen.
+The tender two-cycle runtime uses this API, including out-of-order reaction delivery and deterministic replay.
+
 ## Optional instance authoring
 
 `StorageModel` groups any number of native offline bindings, including different databases or providers.
@@ -275,6 +382,64 @@ Its `BindAsync` borrows host-registered resources and validates required metadat
 `IServiceStorageComposition` in Api.Execution to return prepared service persistence. The Storage layer does
 not reference API or infrastructure packages. Each provider remains responsible for its native configuration
 and guarantees; composition never upgrades independent sources to a shared snapshot.
+
+### Rooted synchronization plans
+
+`Materialization.Synchronize` compiles the change inputs for a single-root paged
+view. Pass the same `RootedRelation<Route>` used for hydration and a provider
+`MaterializationSourceDescriptor` per feed. The example assumes three descriptors
+obtained from the corresponding sources. The PostgreSQL logical replication
+adapter exposes one as `source.Descriptor`. The facility descriptor in the
+[contract tests](../Cohesive.Tests/RootedSynchronizationTests.cs) is synthetic.
+
+```csharp
+var result = Materialization.Synchronize(new("load-search"), routes)
+    .From<Load>(new("loads"), loads, maximumItems: 32, maximumBytes: 1_000_000)
+    .From<Stop>(new("stops"), stops, maximumItems: 32, maximumBytes: 1_000_000)
+    .From<Facility>(new("facilities"), facilities, maximumItems: 16, maximumBytes: 1_000_000)
+    .Compile();
+
+if (result.Artifact is { } plan)
+    Console.WriteLine(System.Text.Encoding.UTF8.GetString(plan.CanonicalBytes()));
+else
+    foreach (var diagnostic in result.Diagnostics)
+        Console.WriteLine($"{diagnostic.Code} at {diagnostic.Location} {diagnostic.Message}");
+```
+
+The relation supplies the route for each image. A load uses its own identity.
+An inverse stop traversal uses `LoadId` on both images so moving a stop from A
+to B refreshes both loads. A facility uses its identity to find roots through
+the persisted traversal input, including lookups that were missing at backfill.
+When the root shape has a default string identity, `BuildRelation` rejects a
+different projection key. Both `From<T>` and `ChangeKeys<T>` require one input
+per shape across all roles. This excludes a load with a parent-load traversal
+as well as separate pickup and drop facility traversals. A typed change could
+affect both roles. Selecting just one would skip refreshes. A role-specific
+read can still select the parent traversal. Unknown or duplicate bindings fail
+during authoring. Missing feeds and insufficient provider guarantees produce
+diagnostics and no partial plan.
+
+Each source must prove bounded, at-least-once complete mutation delivery with
+before images and baseline catch-up. A provider may support a current resumable
+cut without exposing the start of its retained history. The selected evidence
+preserves that distinction and transaction limits. A settlement decision is
+included only when the source advertises the `ExplicitSettlement` guarantee.
+For transaction-aligned feeds a whole transaction can exceed a
+page target within the provider's hard limits.
+
+The plan references the exact compiled relation revision. Its fingerprint covers
+the canonical input order, routes, feed and source identities, domains, bounds
+and selected evidence. For a fixed profile ID, raising a selected provider limit
+changes the plan fingerprint even if the requested budget stays the same.
+Unselected evidence is excluded. The fingerprint identifies the exact proof
+used to compile the plan. A changed proof calls for revalidation and does
+not by itself invalidate stored positions. Checkpoint compatibility still
+depends on source continuity and dependency routes.
+
+Treat the JSON as a derived artifact. Recompile from source to change it. Compilation performs no I/O and cannot verify a live feed's
+image schema or retention window. Checkpointing, subscription and deployment
+validation still belong to the [Load Search example](../../eng/examples/load-search)
+pending the runtime work in [#698](https://github.com/cohesivesystems/cohesive/issues/698).
 
 ### Partitioned materialization composition
 
@@ -324,3 +489,40 @@ or a guarantee that the generation remains fresh after observation. See the
 Each invocation performs one bounded root/hydration traversal, one candidate scan and
 two position inspections per feed. It performs no comparison polling and no target
 GET per item. Values are retained only for the bounded invocation.
+
+Explicit `ProcessCompilationOptions.RequiredGuarantees` participate in recovery admission. A takeover policy can
+select `ProcessRecoveryRequirements.WorkerTakeover`; the runtime then requires an attributed recovery profile on its
+activation-host composition before creating or advancing checkpoints. Missing guarantees yield the same structured
+realization diagnostics used by tooling. Native PostgreSQL supplies this evidence through `CreateFencedRuntime`.
+Keep the selected policy consistent across restoration; it is explicit compilation configuration, not a new process
+wire identity. Hosts without an explicit policy retain their existing reference/runtime behavior.
+
+Durable checkpoint schema `cohesive-process-durable-checkpoint/v8` retains the complete
+`ProcessCompilationOptions` selected at initialization, including atomic scope and explicit guarantees.
+Every checkpoint mutation preserves this policy; aggregate commits cannot replace it. Recovery compares
+it structurally with the supplied plan before acquiring ownership or invoking a host, including activation
+replays. A mismatch reports `storage.processes.checkpoint.compilationPolicyIncompatible` at
+`/compilationOptions`. Restore the original policy; changing it requires an explicit execution migration,
+which is not implemented. Even adding guarantees requires that explicit decision.
+
+This policy is immutable execution metadata, separate from process-definition identity and logical receipt
+identities. It uses the existing canonical checkpoint serialization and content fingerprints. Older schemas
+are rejected; missing or null policy fields are not canonical v8 checkpoints. No implicit upgrade is provided.
+Target capability admission still runs independently: matching the retained policy does not make an
+unqualified host capable of satisfying it.
+
+### Publish a complete query value per input
+
+`Materialization.DefinePerInput(id, query)` prepares an independently replaceable value for each input of a typed query. An obligatory source-field equality to the invocation parameter supplies a route automatically when that source occurs once and feeds only the filter. Register remaining single-owner source shapes with `Route<TSource>((image, side, ct) => ...)`. Preparation rejects uncovered sources and a reader prepared for a different query.
+
+Bind an input enumerator and an idempotent whole-value replacement with `Prepare(reader, enumerate, replace)`. Rebuild into an empty generation. For each committed change, supply complete before/after images to `ApplyAsync`; a move refreshes both keys, and an empty result replaces the previous value. The host owns the consistent source cut, old/new lookup snapshots, serialization or generation fencing, target writes, retries, and checkpoint advancement. Source changes that may affect arbitrarily many keys require a different routing strategy.
+
+### Hosted per-input indexes
+
+Bind a typed query with `DefinePerInput(...).PrepareIndex(reader, enumerateKeys, target)`. A direct key route such as `.Route<Stock>(s => s.Location)` supplies the field for both in-memory routing and physical capture. An obligatory input-equality filter can supply this route automatically.
+
+The PostgreSQL adapter's `PostgresPerInputIndex<TResult>` is a hosted service. Use `Watch<Stock>(new("public", "stock"))` to capture old and new keys inside the writer's transaction. Column names default to snake case. Use `Fixed<T>()` only for sources that remain unchanged for the workload. Every source needs a policy. This realization supports a non-null text key on a physical table. An indirect route, such as looking up a reservation's parent location, requires input keys captured at the change's before/after cut; direct-column capture rejects such a route.
+
+First startup installs capture before scanning and serves only after first promotion. The initial target namespace must be empty or exclusively owned with its retained PostgreSQL state. The reader and baseline enumerator must use connections independent of the worker transaction. Size the pool for both. `BeginAsync(pagesPerSecond)` starts another generation; `SetRateAsync(0)` pauses baseline work at a committed boundary. Dirty-key publication continues to both generations. `StatusAsync()` reports committed progress. An optional shared index-sync admission gate can reserve downstream capacity for live work across indexes. The pages/s ceiling is specific to this hosted realization.
+
+Replacement is idempotent per generation and key. The worker serializes target writes through a PostgreSQL control row, persists a promotion intent and fences all watched tables before the final queue check and external swap. Lost acknowledgments can repeat a replacement or a promotion. The Elastic target verifies the active alias and treats a repeated successful swap as success. Run cooperating workers against the same source database and keep generation indexes and the alias exclusive to the publication. Independent writers to the target and split-brain database failover are outside the fence.

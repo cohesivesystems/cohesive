@@ -83,7 +83,7 @@ internal readonly record struct PortableExpressionValue(
         _ => throw new ArgumentOutOfRangeException(nameof(State), State, "Unsupported runtime value state.")
     };
 
-    public PortableExpressionValue Project(FieldPath path, int startIndex = 0)
+    public PortableExpressionValue Project(FieldPath path, int startIndex = 0, PortableValueState missingFieldState = PortableValueState.Absent)
     {
         if (State is PortableValueState.Absent or PortableValueState.Null
             or PortableValueState.Unknown or PortableValueState.Failed or PortableValueState.Missing)
@@ -114,7 +114,7 @@ internal readonly record struct PortableExpressionValue(
             }
 
             if (!current.TryGetProperty(segment.Segment, out current))
-                return Absent;
+                return new(missingFieldState, default);
         }
 
         return FromObservation(current);
@@ -174,12 +174,16 @@ internal sealed class PortableExpressionEvaluationContext
 
     public PortableExpressionValue? CurrentItem { get; init; }
 
+    // Execution defaults to authoritative absence; observation interpreters may require missing evidence.
+    public PortableValueState MissingFieldState { get; init; } = PortableValueState.Absent;
+
     public PortableExpressionEvaluationContext WithCurrentItem(PortableExpressionValue item) => new()
     {
         ResolveBinding = ResolveBinding,
         ResolveField = ResolveField,
         ResolveParameter = ResolveParameter,
-        CurrentItem = item
+        CurrentItem = item,
+        MissingFieldState = MissingFieldState
     };
 }
 
@@ -323,7 +327,7 @@ internal sealed class PortableExpressionReferenceEvaluator
             return (context.CurrentItem ?? throw Failure(
                     PortableExpressionEvaluationError.EvaluationContextUnavailable,
                     "The expression requires a current-item scope that is not available."))
-                .Project(path, startIndex: 1);
+                .Project(path, startIndex: 1, missingFieldState: context.MissingFieldState);
         }
 
         return context.ResolveField(explicitBinding, path);
@@ -397,11 +401,15 @@ internal sealed class PortableExpressionReferenceEvaluator
             ExprFunctionNames.RequireValue => PortableExpressionValue.Concrete(
                 Evaluate(call.Arguments[0], context).RequireConcrete(call.Function)),
             ExprFunctionNames.Contains => EvaluateContains(call, context),
+            ExprFunctionNames.WidenInt64 => Evaluate(call.Arguments[0], context).RequireConcrete(call.Function)
+                is { Kind: ObservationValueKind.Int64 } integer
+                    ? PortableExpressionValue.Concrete(integer) : throw InvalidOperand("widenInt64 requires an integer."),
             ExprFunctionNames.Count => EvaluateCount(call, context),
             ExprFunctionNames.EndsWith => EvaluateTextPredicate(call, context, static (value, part) => value.EndsWith(part, StringComparison.Ordinal)),
             ExprFunctionNames.StartsWith => EvaluateTextPredicate(call, context, static (value, part) => value.StartsWith(part, StringComparison.Ordinal)),
             ExprFunctionNames.TextContains => EvaluateTextPredicate(call, context, static (value, part) => value.Contains(part, StringComparison.Ordinal)),
             ExprFunctionNames.Object => EvaluateObject(call, context),
+            ExprFunctionNames.ElementAt => EvaluateElementAt(call, context),
             ExprFunctionNames.Select => EvaluateSelect(call, context),
             ExprFunctionNames.Append => EvaluateAppend(call, context),
             ExprFunctionNames.AppendRange => EvaluateAppendRange(call, context),
@@ -471,6 +479,13 @@ internal sealed class PortableExpressionReferenceEvaluator
             fields.Add(key, Evaluate(call.Arguments[index + 1], context).RequireEmbeddable(call.Function));
         }
         return PortableExpressionValue.Concrete(ObservationValue.FromObject(fields.ToImmutable()));
+    }
+
+    PortableExpressionValue EvaluateElementAt(CallExpr call, PortableExpressionEvaluationContext context)
+    {
+        var source = RequireArray(Evaluate(call.Arguments[0], context), call.Function);
+        var index = RequireIndex(Evaluate(call.Arguments[1], context), source.Count - 1, call.Function);
+        return Evaluate(call.Arguments[2], context.WithCurrentItem(PortableExpressionValue.FromObservation(source[index])));
     }
 
     PortableExpressionValue EvaluateSelect(CallExpr call, PortableExpressionEvaluationContext context)

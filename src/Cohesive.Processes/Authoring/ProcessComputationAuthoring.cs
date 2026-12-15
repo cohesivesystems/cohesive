@@ -45,6 +45,10 @@ public sealed class ProcessContext
     {
     }
 
+    /// <summary>Open one sequential compensation scope. The intervention result is used when a correction is refused.</summary>
+    public ProcessCompensationScope<TResult> Scope<TResult>(string name, DurableRequestBindingCatalog bindings,
+        TResult intervention) => throw SyntaxOnly();
+
     /// <summary>Requires a present, non-null reference through the canonical require-value expression.</summary>
     /// <typeparam name="TValue">Required reference value type.</typeparam>
     /// <param name="value">Possibly absent or null portable value.</param>
@@ -132,6 +136,17 @@ public sealed class ProcessContext
         Cohesive.Transitions.Authoring.DomainEntity<TEntity> entity, string key,
         ProcessReadPolicy? policy = null, ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result")
         where TEntity : class => throw SyntaxOnly();
+
+    /// <summary>Declares a bounded native query through its portable observational contract.</summary>
+    /// <typeparam name="TInput">Invocation projection.</typeparam><typeparam name="TResult">Complete result projection.</typeparam>
+    /// <param name="query">Native query and acquisition policy.</param><param name="input">Portable invocation input.</param>
+    /// <param name="policy">Optional read deadline and retry policy.</param><param name="id">Optional stable node identity.</param>
+    /// <param name="nextRole">Continuation role.</param><param name="outputRole">Result role.</param>
+    /// <returns>Syntax-only result for generated lowering.</returns>
+    /// <exception cref="InvalidOperationException">Always thrown if invoked at runtime.</exception>
+    public ProcessAwaitable<TResult> Query<TInput, TResult>(ProcessQuery<TInput, TResult> query, TInput input,
+        ProcessReadPolicy? policy = null, ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result")
+        where TInput : notnull where TResult : notnull => throw SyntaxOnly();
 
     /// <summary>Declares a point read with its explicit native entity attachment.</summary>
     /// <typeparam name="TEntity">Entity state.</typeparam><typeparam name="TInput">Input.</typeparam><typeparam name="TResult">Result.</typeparam>
@@ -1265,7 +1280,7 @@ public sealed class ProcessContext
         where TResult : notnull =>
         throw SyntaxOnly();
 
-    static InvalidOperationException SyntaxOnly() => new(
+    internal static InvalidOperationException SyntaxOnly() => new(
         "Process computation-expression members are syntax-only and must be lowered by Cohesive.Analyzers.");
 }
 

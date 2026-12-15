@@ -53,13 +53,16 @@ public sealed record ProcessStartRequest
     /// <param name="input">
     /// Optional typed initial Process input, or <see langword="null"/> when the Process has no input boundary.
     /// </param>
+    /// <param name="causation">Optional concrete portable origin evidence retained independently of domain input.
+    /// It is attribution, not an authorization grant. Null preserves the original wire representation.</param>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="definition"/>, <paramref name="context"/>, or <paramref name="initialContinuation"/> is
     /// <see langword="null"/>.
     /// </exception>
     /// <exception cref="ArgumentException">
     /// The schema version is unsupported; context and continuation address different instances; or
-    /// <paramref name="input"/> is unknown or failed rather than materialized start input.
+    /// <paramref name="input"/> is unknown or failed rather than materialized start input; or causation is
+    /// not concrete, valid portable evidence.
     /// </exception>
     [JsonConstructor]
     public ProcessStartRequest(
@@ -67,7 +70,8 @@ public sealed record ProcessStartRequest
         ExecutionDefinitionReference definition,
         ProcessControlCommandContext context,
         ProcessContinuationIdentity initialContinuation,
-        PortableValue? input = null)
+        PortableValue? input = null,
+        PortableValue? causation = null)
     {
         if (schemaVersion != CurrentSchemaVersion)
         {
@@ -93,6 +97,10 @@ public sealed record ProcessStartRequest
 
         SchemaVersion = schemaVersion;
         Input = input;
+        if (causation is not null && (causation.State != PortableValueState.Concrete
+            || !PortableExecutionValidator.Validate(causation).IsValid))
+            throw new ArgumentException("Process start causation must be concrete portable evidence.", nameof(causation));
+        Causation = causation;
     }
 
     /// <summary>Exact Process-start request schema version.</summary>
@@ -109,6 +117,10 @@ public sealed record ProcessStartRequest
 
     /// <summary>Optional typed initial Process input.</summary>
     public PortableValue? Input { get; }
+
+    /// <summary>Immutable portable origin evidence; part of the exact idempotent start intent.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PortableValue? Causation { get; }
 
     /// <summary>Determines whether another request expresses the same logical idempotent start intent.</summary>
     /// <param name="candidate">Candidate retry carrying the same logical idempotency identity.</param>
@@ -130,7 +142,8 @@ public sealed record ProcessStartRequest
             && Context.Authorization == candidate.Context.Authorization
             && Context.Provenance == candidate.Context.Provenance
             && InitialContinuation == candidate.InitialContinuation
-            && Input == candidate.Input;
+            && Input == candidate.Input
+            && Causation == candidate.Causation;
     }
 }
 
@@ -195,7 +208,13 @@ public enum ProcessStartDisposition
     IdempotencyConflict = 4,
 
     /// <summary>The logical Process instance was already admitted by another start request.</summary>
-    InstanceConflict = 5
+    InstanceConflict = 5,
+
+    /// <summary>The retained-instance quota was full before admitting a new identity.</summary>
+    QuotaExceeded = 6,
+
+    /// <summary>The worker policy disagrees with the policy retained for this scope.</summary>
+    QuotaPolicyMismatch = 7
 }
 
 /// <summary>Non-sensitive public admission summary returned for an accepted or replayed start.</summary>
@@ -497,7 +516,7 @@ public sealed class ProcessStartReferenceEvaluator
     /// <paramref name="request"/> or <paramref name="evidence"/> is <see langword="null"/>.
     /// </exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="observedAtUtc"/> is not UTC or precedes trusted request issuance; replay evidence does not
+    /// <paramref name="observedAtUtc"/> is not UTC or precedes issuance for a command without a retained command receipt; replay evidence does not
     /// include the winning instance receipt and state; or indexed evidence does not actually match its lookup key.
     /// </exception>
     public ProcessStartDecision Evaluate(
@@ -508,19 +527,21 @@ public sealed class ProcessStartReferenceEvaluator
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(evidence);
         ExecutionObservationRequirements.RequireUtc(observedAtUtc, nameof(observedAtUtc));
-        if (observedAtUtc < request.Context.IssuedAtUtc)
-        {
-            throw new ArgumentException(
-                "Process-start observation cannot precede trusted request issuance.",
-                nameof(observedAtUtc));
-        }
-
         ValidateLookupEvidence(request, evidence);
+        // Only a retained command rebinds issuance to the winner. A concurrent delivery can have
+        // been observed earlier even though it acquired the registry lock second.
         if (evidence.SameCommandIdentity is { } sameCommand)
         {
             return sameCommand.Request == request
                 ? Replay(evidence, sameCommand)
                 : Conflict(ProcessStartDisposition.CommandIdentityConflict);
+        }
+
+        if (observedAtUtc < request.Context.IssuedAtUtc)
+        {
+            throw new ArgumentException(
+                "Process-start observation cannot precede trusted request issuance.",
+                nameof(observedAtUtc));
         }
 
         if (evidence.SameIdempotencyKey is { } sameIdempotency)

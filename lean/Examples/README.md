@@ -1,0 +1,201 @@
+# Lean examples
+
+Each top-level Lean file here is an independent application. From the Lean
+project directory, put the SDK binaries and Z3 on PATH, then run one example.
+
+| Example | Run | What to inspect |
+| --- | --- | --- |
+| [Fleet](Fleet.lean) | `cohesive dev` | Guards, ordered emissions and compatible live reload |
+| [Orders](Orders.lean) | `cohesive dev Examples/Orders.lean` | Order submission and enum wire tokens |
+| [OrderService](OrderService.lean) | `cohesive dev Examples/OrderService.lean` | Create a draft, read its public fields and submit it in one local scope |
+| [Fulfillment](Fulfillment.lean) | `cohesive dev Examples/Fulfillment.lean` | Typed release commands, events, outcomes and partitioned references |
+| [Inventory](Inventory.lean) | `cohesive dev Examples/Inventory.lean` | Projected reads, reserve, release, stock bounds and compensation on the same row |
+| [Store](Store.lean) | `cohesive dev Examples/Store.lean` | Two roots, multiple commands and queries, parallel checks, compensation, HTTP and JSON Lines |
+| [Stock](Stock.lean) | `cohesive dev Examples/Stock.lean` | Named refinements, validation and invariant preservation |
+
+For a source checkout, first run `bash rust/package.sh` at the repository root,
+then `cd lean` and `export PATH="$PWD/../rust/target/release:$PATH"`.
+For an extracted SDK, run `export PATH="$PWD/bin:$PATH"` from its root.
+
+```sh
+cohesive verify Examples/Stock.lean
+cohesive build --browser Examples/Stock.lean stock.cohesive
+cohesive types stock.cohesive
+cohesive-runtime run stock.cohesive
+```
+
+The service binds to loopback by default. From another terminal, try
+
+```sh
+curl -i -H 'Content-Type: application/json' \
+  -d '{"low":2,"high":5,"notify":[{"name":"Jo"}]}' \
+  http://127.0.0.1:8787/stock/ready/limits
+```
+
+Run `cohesive dev Examples/Fulfillment.lean` for the reservation example.
+Each partition has its own `r1`. Try the same call twice, then change `west` to `east`.
+
+```sh
+curl -i -H 'Content-Type: application/json' \
+  -d '{"reason":"OrderCancelled"}' \
+  http://127.0.0.1:8787/partitions/west/reservations/r1/mark-released
+```
+
+The first call returns HTTP 200 with `Marked` and one event containing the
+partition, reservation ID, order ID, SKU, quantity and reason. A repeat returns HTTP 409
+with `AlreadyMarked` and no events. The other valid reason is `ReservationExpired`.
+An absent or unknown reason returns HTTP 422 at `/reason`. The operation returns
+the order and inventory keys without modifying those entities.
+
+## Run one catalog through two protocols
+
+[Store](Store.lean) declares `fulfill : Workflow FulfillmentRequest FulfillmentResult`.
+Its `else do` block releases stock when submission is rejected. Compile
+once, then run the JSON Lines adapter from the SDK directory.
+
+```sh
+cohesive build --browser Examples/Store.lean store.cohesive
+cohesive-runtime stdio store.cohesive <<'EOF'
+{"method":"create"}
+{"method":"ready","body":{"order":"1","sku":"sku1"}}
+{"method":"fulfill","body":{"order":"1","sku":"sku1"}}
+{"method":"fulfill","body":{"order":"1","sku":"sku1"}}
+{"method":"stock","id":"sku1"}
+EOF
+```
+
+This fresh adapter assigns ID `1`. Each output line contains `revision`,
+`status` and `body`. The `ready` workflow checks order and stock existence
+in parallel. `Present` guarantees neither a reservation nor a consistent
+snapshot across both roots. The first fulfillment submits the order and reduces
+stock from five to three. Repeating it reserves two more, encounters the
+already submitted order, then releases two. The final stock is three.
+This is compensation. No durable request receipt or deduplication is involved.
+
+Start a fresh HTTP instance with `cohesive-runtime run store.cohesive`.
+In another terminal try the same workflow and both point reads.
+
+```sh
+base=http://127.0.0.1:8787
+curl -i -X POST "$base/orders"
+curl -i -H 'Content-Type: application/json' -d '{"order":"1","sku":"sku1"}' "$base/ready"
+curl -i -H 'Content-Type: application/json' -d '{"order":"1","sku":"sku1"}' "$base/fulfill"
+curl -i "$base/orders/1"
+curl -i "$base/inventory/sku1"
+```
+
+The protocols share definitions and the same Rust dispatcher. Each process
+has its own in-memory state. Use `cohesive dev Examples/Store.lean` to
+exercise HTTP reloads. Run `lake env lean --run Examples/Store.lean fixtures`
+to inspect the Lean decisions. This example intentionally exposes a stock
+adjustment for testing and does not implement the full benchmark API.
+
+## Resume a shipment across restarts
+
+The [shipping workflow](Shared/Shipping.lean) declares
+`ship : Workflow ShippingRequest Result`. It requests a shipment, then
+publishes a receipt and waits for a delivery notice in parallel. Its
+[Lean `do` block](../README.md#compose-scheduled-effects-with-lean-do) binds
+the receipt and lets the compiler derive the continuation graph. The
+[entry point](Scheduled/Shipping.lean) compiles the schedule or exports
+reference traces. From the SDK root on Unix, run the following commands.
+Each invocation starts a fresh Rust process. The shell plays the external
+adapter, including recording time in milliseconds.
+
+```sh
+cohesive schedule Examples/Scheduled/Shipping.lean shipping.cohesive
+state=$(mktemp -d)
+resume_shipping() {
+  cohesive-runtime resume shipping.cohesive "$state" shipment42
+}
+
+start=$(echo '{"record":{"id":"begin","action":{"start":{"order":"42","dueAt":100}}}}' | resume_shipping)
+echo "$start"
+revision=$(echo "$start" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')
+
+record_shipping() {
+  printf '{"revision":"%s","record":{"id":"%s","action":%s}}\n' "$revision" "$1" "$2" | resume_shipping
+}
+record_shipping booking '{"settle":{"case":"accepted","receipt":"tracking42"}}'
+record_shipping notice '{"delivered":{"contract":{"id":"shipping/delivered","revision":1},"at":99}}'
+echo null | resume_shipping
+record_shipping sent '"published"'
+```
+
+After booking, `pending` contains a publication and a wait. The notice
+leaves publication outstanding. Reading with `null` recovers that same
+work. The last call returns `Confirmed` and an empty list. Retrying
+`sent` with the same action returns the current state without a new record.
+
+To try timeout, start a fresh instance and use
+`record_shipping timeout '{"clock":100}'` in place of the notice. After
+publication the outcome is `Expired`. To try cancellation after booking,
+send `record_shipping stop '"cancel"'` and then
+`record_shipping done '{"finalize":"cancelled"}'` to report the child result.
+No carrier or child service runs automatically. See the
+[journal contract](../../rust/README.md#scheduled-process-journal) for
+correlation, storage and retry guarantees.
+
+## Create and submit an order
+
+Run `cohesive dev Examples/OrderService.lean`. In another terminal, create a draft
+and use the returned ID for both reads and direct submission.
+
+```sh
+base=http://127.0.0.1:8787
+id=$(curl -fsS -X POST "$base/orders" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -i "$base/orders/$id"
+curl -i -X POST "$base/orders/$id/submit"
+curl -i -X POST "$base/orders/$id/submit"
+```
+
+Creation returns 201. The read shows `Draft`. The first submit returns 200
+with the same ID and `Submitted`. The second returns 409 with
+`{"code":"OrderNotDraft"}`. Unknown IDs return 404. Both POSTs expect an
+empty body. Neither reserves stock. Each create is a new request, including
+a retry after a lost response. Restarting discards this in-memory collection.
+
+## Reserve and compensate
+
+Run `cohesive dev Examples/Inventory.lean`. Both commands use the same in-memory
+inventory row. The `west` seed starts with five units. The first request leaves
+three and the second restores five.
+
+```sh
+for change in Reserve Release; do
+  curl -i -H 'Content-Type: application/json' \
+    -d "{\"change\":\"$change\",\"quantity\":2}" \
+    http://127.0.0.1:8787/partitions/west/inventory/sku1/adjust
+  curl -i http://127.0.0.1:8787/inventory/sku1
+done
+```
+
+The GET projects only `sku` and `available` from the current west row.
+Run `lake env lean --run Examples/Inventory.lean reads` for the initial
+Lean results for a found and a missing key.
+
+Try reserving six in `west` or releasing one in `east`, which starts at
+capacity. Both requests return 409 without changing the row. See the
+[proofs](Proofs/Inventory.lean) and run
+`lake env lean --run Examples/Inventory.lean fixtures` for the full traces.
+This standalone operation uses a typed
+`change` field to select reserve or release. It does not check reservation
+ownership or prevent duplicate releases.
+
+## Lean reference examples
+
+Use `lake build Examples` and `import Examples` to explore [dispatch](Proofs/Dispatch.lean),
+[nested objects](Proofs/Nested.lean), [mappings](Proofs/Mapping.lean) and
+[Datalog](Proofs/Datalog.lean). These proofs cover a wider language than
+the Rust interpreter currently accepts.
+
+## Adding an application
+
+Put a standalone `.lean` entry in this directory and keep proof-only modules
+under `Proofs/`. Put shared declarations under `Shared/`, such as
+[OrderStatus](Shared/OrderStatus.lean). The CLI builds imported modules
+at startup. Restart the watcher after editing shared files. The package script builds each top-level entry using its
+lowercase filename stem. Reserve stdout for the verified model. Supply a
+`fixtures` mode with deterministic Lean results and exercise it against
+the relevant native and browser interpreters. For example, run
+`lake env lean --run Examples/Stock.lean fixtures`.

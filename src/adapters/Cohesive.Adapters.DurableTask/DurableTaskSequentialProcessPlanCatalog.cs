@@ -3,6 +3,7 @@ using Cohesive.Execution;
 using Cohesive.Model.Serialization;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.IR;
+using Cohesive.Processes.Execution;
 
 namespace Cohesive.Adapters.DurableTask;
 
@@ -38,8 +39,23 @@ public sealed class DurableTaskSequentialProcessPlanCatalog
 {
     readonly ImmutableDictionary<ExecutionDefinitionReference, DurableTaskProcessRealizationPlan> plans;
     readonly IDomainEventPublisherResolver domainEventPublisherResolver;
+    readonly Dictionary<(ExecutionDefinitionReference, ExecutionNodeId), ProcessChildTerminal> terminals = [];
+
+    internal ProcessChildTerminal ResolveChild(RequestEnvelope request) =>
+        request.Context.Origin is ProcessInteractionOrigin origin &&
+        terminals.TryGetValue((origin.Definition, origin.Node), out var binding) && binding.MatchesInvocation(request)
+            ? binding
+            : throw new InvalidOperationException("The child invocation does not match its registered parent occurrence.");
+
+    /// <summary>Maximum retained identities per authority, tenant and process definition on this deployment.</summary>
+    public int? MaximumRetainedInstances { get; }
+
+    /// <summary>Optional expected prior finite quota for an explicit in-place increase.</summary>
+    public int? RaiseQuotaFrom { get; }
 
     /// <summary>Creates an immutable catalog from executable-qualified canonical Processes.</summary>
+    /// <param name="raiseQuotaFrom">When set, atomically raise this prior finite quota to the larger maximum as each scope is used.</param>
+    /// <param name="maximumRetainedInstances">Optional fixed deployment limit for distinct retained identities in each scope.</param>
     /// <param name="plans">Exact Durable Task realization plans deployed to this worker.</param>
     /// <param name="requestBindings">
     /// Concrete durable Request bindings deployed to this worker. Every external operation and child Process Request
@@ -56,15 +72,22 @@ public sealed class DurableTaskSequentialProcessPlanCatalog
     /// <exception cref="ArgumentNullException"><paramref name="plans"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
     /// An entry is null, repeats an exact reference, has a conflicting fingerprint, or was not compiled against the
-    /// exact executable profile; a Request lacks one exact compatible binding or external adapter capability; or a
-    /// directly emitted event lacks an exact target-deduplicating publisher.
+    /// exact executable profile. A Request lacks an exact compatible binding or external adapter capability,
+    /// a child has no exact deployed plan or projectable reply schemas, or a directly emitted event lacks
+    /// an exact target-deduplicating publisher.
     /// </exception>
     public DurableTaskSequentialProcessPlanCatalog(
         IEnumerable<DurableTaskProcessRealizationPlan> plans,
         IEnumerable<DurableRequestBinding>? requestBindings = null,
         IDomainEventPublisherResolver? domainEventPublisherResolver = null,
-        IDurableOperationAdapterCapabilityResolver? operationAdapterCapabilities = null)
+        IDurableOperationAdapterCapabilityResolver? operationAdapterCapabilities = null, int? maximumRetainedInstances = null,
+        int? raiseQuotaFrom = null)
     {
+        if (maximumRetainedInstances <= 0) throw new ArgumentOutOfRangeException(nameof(maximumRetainedInstances));
+        if (raiseQuotaFrom is int prior && (prior <= 0 || maximumRetainedInstances is not int next || next <= prior))
+            throw new ArgumentOutOfRangeException(nameof(raiseQuotaFrom), "A quota increase requires a positive prior limit and a larger finite maximum.");
+        RaiseQuotaFrom = raiseQuotaFrom;
+        MaximumRetainedInstances = maximumRetainedInstances;
         ArgumentNullException.ThrowIfNull(plans);
         var bindingCatalog = new DurableRequestBindingCatalog(requestBindings ?? []);
         this.domainEventPublisherResolver = domainEventPublisherResolver
@@ -120,6 +143,17 @@ public sealed class DurableTaskSequentialProcessPlanCatalog
         }
 
         this.plans = builder.ToImmutable();
+        foreach (var parent in this.plans.Values.Select(plan => plan.CanonicalPlan))
+        {
+            foreach (var node in parent.Definition.Nodes)
+            {
+                if (!ProcessRequestSemantics.TryGetChildTarget(node, out var target, out _))
+                    continue;
+                if (!this.plans.TryGetValue(target, out var child))
+                    throw new ArgumentException($"Child '{node.Id.Value}' requires its exact compiled plan.", nameof(plans));
+                terminals.Add((parent.DefinitionReference, node.Id), new(parent, node.Id, child.CanonicalPlan));
+            }
+        }
         Definitions = [.. this.plans.Keys.OrderBy(reference => reference.DefinitionId.Value, StringComparer.Ordinal)
             .ThenBy(reference => reference.RevisionId.Value, StringComparer.Ordinal)];
         BindingResolver = bindingCatalog;
