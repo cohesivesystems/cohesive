@@ -81,6 +81,7 @@ public sealed record InvokeTransitionProcessNode : ProcessNode
     /// <param name="input">Portable typed Transition input expression.</param>
     /// <param name="continuation">Typed continuation receiving the Transition outcome when requested.</param>
     /// <param name="receipt">Optional separate binding for the host-attested immutable commit locator.</param>
+    /// <param name="returnRejection">Return the typed rejection instead of failing an atomic invocation.</param>
     [JsonConstructor]
     public InvokeTransitionProcessNode(
         ExecutionNodeId id,
@@ -88,7 +89,8 @@ public sealed record InvokeTransitionProcessNode : ProcessNode
         Expr subject,
         Expr input,
         ProcessContinuation continuation,
-        ProcessOutputBinding? receipt = null)
+        ProcessOutputBinding? receipt = null,
+        bool returnRejection = false)
         : base(id)
     {
         Transition = transition;
@@ -96,7 +98,12 @@ public sealed record InvokeTransitionProcessNode : ProcessNode
         Input = input;
         Continuation = continuation;
         Receipt = receipt;
+        ReturnRejection = returnRejection;
     }
+
+    /// <summary>Accept a non-writing admission or domain rejection as the typed outcome.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ReturnRejection { get; }
 
     /// <summary>Exact Transition definition revision and fingerprint.</summary>
     public ExecutionDefinitionReference Transition { get; }

@@ -1015,7 +1015,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 "Query" => AwaitKind.Query,
                 "Read" => AwaitKind.Read,
                 "PointRead" => AwaitKind.PointRead,
-                "Transition" => AwaitKind.Transition,
+                "Transition" or "TryTransition" => AwaitKind.Transition,
                 "TransitionWithReceipt" => AwaitKind.TransitionWithReceipt,
                 "Effect" => AwaitKind.Effect,
                 _ => AwaitKind.Unsupported
@@ -5590,7 +5590,8 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
 
             var withReceipt = awaited.Kind == AwaitKind.TransitionWithReceipt;
             var invocationMethod = withReceipt ? "InvokeTransitionWithReceipt" : "InvokeTransition";
-            var receiptArgument = withReceipt ? $"receipt: {awaited.OutputVariable}_receipt, " : string.Empty;
+            var receiptArgument = withReceipt ? $"receipt: {awaited.OutputVariable}_receipt, "
+                : awaited.Invocation.TargetMethod.Name == "TryTransition" ? "returnRejection: true, " : string.Empty;
             builderStatements.Add(
                 $"__builder.{invocationMethod}(id: {awaited.Identity.Variable}, transition: {transitionReference}, subject: {subjectValue}, input: {inputValue}, continuation: __builder.Continuation(edge: __builder.Edge(owner: {awaited.Identity.Variable}, role: {nextRole}, target: {successor}, {SourceArguments(awaited.Source, method.Name)}), output: {awaited.OutputVariable}, {SourceArguments(awaited.Source, method.Name)}), {receiptArgument}{SourceArguments(awaited.Source, method.Name)});");
             return true;

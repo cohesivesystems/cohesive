@@ -571,6 +571,32 @@ the resource before calling the projection. Under the fixed-identity host, a den
 403 before the lookup. A missing row and an inaccessible row both return an empty 404. The host retains
 control of authentication challenges.
 
+### A protected collection
+
+In a `QueryModel`, declare a direct array of projected rows. The owner comparison must be a mandatory
+predicate on the single source. It can be combined with further filters using `&&`.
+
+```csharp
+Reserved = Queries.WithInput<string>("owner").Array("shop/reserved", (q, owner) =>
+    q.Source(domain.Orders)
+        .Where(o => o.Tenant == owner.Value && o.Reserved)
+        .Select(o => new OrderRow(o.Id)));
+```
+
+Before `.Build()`, add a route to the same subject group.
+
+```csharp
+.GetMany("reserved", "/reserved", queries.Reserved, new("orders.read"),
+    new("1"), maximumRows: 100, maximumBytes: 65536)
+```
+
+The service records the query revision and fingerprint. Registration requires a single-snapshot reader,
+a scope-wide `IdentityServiceInvocationAuthorization` grant and the exact configured ownership field
+(including JSON aliases). Joins, ownership under OR alone, route parameters and custom per-resource
+policies fail registration. The admitted logical scope supplies the only argument. Both it and the
+physical partition must match the bound tenant. HTTP parameters cannot change either. The row and
+byte limits apply to the complete result. A successful empty result returns `[]`.
+
 For a single PostgreSQL placement, register the mappings in a `StorageModel` constructor.
 
 ```csharp

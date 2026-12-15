@@ -1,4 +1,7 @@
 using System.Net;
+using System.Net.Http.Json;
+using Cohesive.Transitions.Authoring;
+using Cohesive.Relations.Authoring;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Application;
 using Cohesive.Storage;
@@ -40,10 +43,10 @@ public sealed class ServiceSubjectRegistrationTests
             Bindings.BindAtomic(Scope, Access, commands);
     }
 
-    static IdentityContext Identity(string grant)
+    static IdentityContext Identity(string grant, string logical = "local", string physical = "local")
     {
         var actor = new PrincipalRef("alice", PrincipalKind.User);
-        var tenant = new ScopeRef("local", "tenant", PartitionKey: "local");
+        var tenant = new ScopeRef(logical, "tenant", PartitionKey: physical);
         return new(actor, EffectiveScope: new([tenant], ScopeSelectionMode.Single, ScopeSelectionSource.Ambient),
             Grants: [new(actor, tenant, [grant], "tests")]);
     }
@@ -54,6 +57,103 @@ public sealed class ServiceSubjectRegistrationTests
                 r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict))
             .Post("confirm", "/orders/{id}/confirm", new AdmitOrder())
             .Post("create", "/orders/{id}/create", new CreateOrder());
+
+    public sealed record OrderRow(string Id);
+    public sealed record ScopedRow(string Id, [property: System.Text.Json.Serialization.JsonPropertyName("tenant")] string Tenant);
+
+    sealed class Lists : QueryModel
+    {
+        public Lists()
+        {
+            var input = Queries.WithInput<string>("owner");
+            var scoped = new DomainModelBuilder().Entity<ScopedRow>("shop/scoped");
+            Aliased = input.Array("shop/aliased", (q, tenant) => q.Source(scoped)
+                .Where(o => tenant.Value == o.Tenant).Select(o => new OrderRow(o.Id)));
+            Reserved = input.Array("shop/reserved", (q, tenant) => q.Source(AtomicOrder.Orders)
+                .Where(o => o.Tenant == tenant.Value && o.Reserved).Select(o => new OrderRow(o.Id)));
+            Unsafe = input.Array("shop/unsafe", (q, tenant) => q.Source(AtomicOrder.Orders)
+                .Where(o => o.Tenant == tenant.Value || o.Reserved).Select(o => new OrderRow(o.Id)));
+        }
+
+        public RelationQuery<string, OrderRow[]> Aliased { get; }
+        public RelationQuery<string, OrderRow[]> Reserved { get; }
+        public RelationQuery<string, OrderRow[]> Unsafe { get; }
+    }
+
+    static ServiceSubjectGroup<Admission> Collection(RelationQuery<string, OrderRow[]> query) =>
+        Group().GetMany("reserved", "/reserved", query, new("read"), new("1"), 10, 4096).Build();
+
+    [Fact]
+    public void CollectionRequiresAnEnforcedOwnerPredicateAndScopeWidePolicy()
+    {
+        var lists = new Lists();
+        Assert.Throws<ServiceBindingValidationException>(() => new ShopApi(Collection(lists.Unsafe)));
+        var good = Collection(lists.Reserved);
+        Assert.Throws<ServiceBindingValidationException>(() => new ShopApi(good,
+            new IdentityServiceInvocationAuthorization("tenant", new("Id"))));
+        Assert.Throws<ServiceBindingValidationException>(() => new ShopApi(good, new DenyRead("local", "local")));
+        _ = new ShopApi(good);
+        var aliased = Collection(lists.Aliased);
+        _ = new ShopApi(aliased, new IdentityServiceInvocationAuthorization("tenant", new("tenant")));
+        Assert.Throws<ServiceBindingValidationException>(() => new ShopApi(aliased));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task CollectionUsesOnlyAuthorizedScopeAndPreservesTypedArrays()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var orders = "collection_orders_" + Guid.NewGuid().ToString("N");
+        var storage = new ShopStorage(orders);
+        var group = Collection(new Lists().Reserved);
+        try
+        {
+            await using var setup = db.CreateCommand($"""
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {orders} VALUES ('ready','local',true,0),('other','elsewhere',true,0),('idle','local',false,0);
+                """);
+            await setup.ExecuteNonQueryAsync();
+            foreach (var (logical, physical) in new[] { ("local", "foreign"), ("foreign", "local") })
+            {
+                var runtime = group.BindAtomic(storage.Mappings.Bind(db, "shop").ForServices(), Scope, Access);
+                var context = OperationContext.Create().WithIdentityContext(Identity("read", logical, physical));
+                var denied = await runtime.ReadCollectionAsync(context, "reserved");
+                Assert.Equal(ApiResultKind.Forbidden, denied.Kind);
+                Assert.Null(denied.Value);
+            }
+            foreach (var grant in new[] { "write", "read" })
+            {
+                var builder = WebApplication.CreateSlimBuilder();
+                builder.Services.AddRequestOperationContext();
+                builder.Services.AddFixedRequestIdentity(Identity(grant));
+                builder.Services.AddKeyedSingleton("shop", db);
+                builder.Services.AddCohesiveServices(ModelActivator.Create<ShopApplication>(services => services
+                    .AddSingleton(new ShopApi(group)).AddSingleton(storage)));
+                await using var app = builder.Build();
+                app.UseRequestOperationContext();
+                app.UseAuthorization();
+                await app.MapServicesAsync();
+                app.Urls.Add("http://127.0.0.1:0");
+                await app.StartAsync();
+                using var http = new HttpClient { BaseAddress = new(app.Urls.Single()) };
+                using var response = await http.GetAsync("/reserved?owner=elsewhere");
+                if (grant == "write")
+                {
+                    Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+                    continue;
+                }
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                Assert.Equal(new OrderRow("ready"), Assert.Single((await response.Content.ReadFromJsonAsync<OrderRow[]>())!));
+                await using var clear = db.CreateCommand($"UPDATE {orders} SET reserved=false WHERE tenant='local'");
+                await clear.ExecuteNonQueryAsync();
+                Assert.Empty((await http.GetFromJsonAsync<OrderRow[]>("/reserved"))!);
+            }
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {orders}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
 
     sealed class ShopApi : ApiBindingModel
     {

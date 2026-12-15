@@ -304,6 +304,45 @@ public sealed class ProcessContext
         ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result") where TEntity : notnull =>
         throw SyntaxOnly();
 
+    /// <summary>In an atomic Process, return the declared outcome even on admission or domain rejection.</summary>
+    /// <remarks>Earlier writes may commit on terminal success. Missing subjects, conflicts and faults still abort.</remarks>
+    /// <typeparam name="TEntity">CLR entity authoring type whose shape owns the Transition.</typeparam>
+    /// <typeparam name="TInput">CLR type of the Transition invocation input.</typeparam>
+    /// <typeparam name="TOutcome">CLR type of the Transition outcome.</typeparam>
+    /// <param name="transition">Typed exact canonical Transition revision.</param>
+    /// <param name="subject">Pure authoritative aggregate-subject expression.</param>
+    /// <param name="input">Pure typed Transition input fused into the canonical invocation node.</param>
+    /// <param name="id">Optional explicit canonical node identity.</param>
+    /// <param name="nextRole">Stable semantic role of the completed continuation edge.</param>
+    /// <param name="outputRole">Stable semantic role of the Transition outcome binding.</param>
+    /// <returns>A syntax-only awaitable whose result represents the typed Transition outcome.</returns>
+    /// <exception cref="InvalidOperationException">Always thrown if the syntax-only member is executed.</exception>
+    public ProcessAwaitable<TOutcome> TryTransition<TEntity, TInput, TOutcome>(
+        Transition<TEntity, TInput, TOutcome> transition,
+        object subject,
+        TInput input,
+        ExecutionNodeId? id = null,
+        string nextRole = "next",
+        string outputRole = "result")
+        where TEntity : notnull =>
+        throw SyntaxOnly();
+
+    /// <summary>In an atomic Process, return the no-input transition outcome even on rejection.</summary>
+    /// <remarks>Earlier writes may commit on terminal success. Missing subjects, conflicts and faults still abort.</remarks>
+    /// <typeparam name="TEntity">Observed entity type.</typeparam>
+    /// <typeparam name="TOutcome">Transition outcome type.</typeparam>
+    /// <param name="transition">Exact no-input transition declaration.</param>
+    /// <param name="subject">Authoritative subject expression.</param>
+    /// <param name="id">Optional stable node identity.</param>
+    /// <param name="nextRole">Continuation role.</param>
+    /// <param name="outputRole">Outcome binding role.</param>
+    /// <returns>Syntax-only outcome awaitable; the producer supplies canonical Unit input.</returns>
+    /// <exception cref="InvalidOperationException">Always thrown if executed outside authoring.</exception>
+    public ProcessAwaitable<TOutcome> TryTransition<TEntity, TOutcome>(
+        Transition<TEntity, Cohesive.Prelude.Unit, TOutcome> transition, object subject,
+        ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result") where TEntity : notnull =>
+        throw SyntaxOnly();
+
     /// <summary>Declares an exact aggregate Transition whose outcome is not retained.</summary>
     /// <param name="transition">Exact Transition definition revision and fingerprint.</param>
     /// <param name="subject">Pure authoritative aggregate-subject expression.</param>

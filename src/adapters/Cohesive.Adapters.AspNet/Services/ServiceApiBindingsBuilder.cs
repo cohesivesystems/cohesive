@@ -124,7 +124,8 @@ public sealed class ServiceApiBindingsBuilder
         ArgumentNullException.ThrowIfNull(authorization);
         ArgumentNullException.ThrowIfNull(group);
         var endpoints = group.Commands.Select(command => command.Responses.Endpoint)
-            .Concat(group.Reads.Select(read => read.Endpoint)).ToArray();
+            .Concat(group.Reads.Select(read => read.Endpoint))
+            .Concat(group.Collections.Select(read => read.Endpoint)).ToArray();
         var definition = new ApiDefinition(endpoints);
         return Implement(group, definition, _ =>
         {
@@ -132,7 +133,13 @@ public sealed class ServiceApiBindingsBuilder
             void Register(ApiEndpoint endpoint, ServiceOperation operation)
             {
                 var http = endpoint.Operation.Http!;
-                ServiceEndpointRouteBuilderExtensions.ValidateSubjectRoute(http.Route, http.Parameters.Single().Name);
+                if (operation is ServiceQueryOperation)
+                {
+                    if (Microsoft.AspNetCore.Routing.Patterns.RoutePatternFactory.Parse(http.Route).Parameters.Count != 0)
+                        throw new ArgumentException("A scoped collection route cannot accept caller parameters.");
+                }
+                else
+                    ServiceEndpointRouteBuilderExtensions.ValidateSubjectRoute(http.Route, http.Parameters.Single().Name);
                 ConfigureServices(services => policies.Add(endpoint, ServiceProcessHttpAuthorization.Register(
                     services, endpoint, operation, authorization)));
             }
@@ -141,6 +148,12 @@ public sealed class ServiceApiBindingsBuilder
             {
                 Plan.ImplementProcess(definition, command);
                 Register(command.Responses.Endpoint, command.Operation);
+            }
+            foreach (var collection in group.Collections)
+            {
+                collection.ValidateAuthorization(authorization);
+                Plan.ImplementRead(definition, collection);
+                Register(collection.Endpoint, collection.Operation);
             }
             foreach (var read in group.Reads)
             {
@@ -155,6 +168,15 @@ public sealed class ServiceApiBindingsBuilder
                     foreach (var command in group.Commands)
                         routes.MapServiceSubjectProcess(command, runtime, policies[command.Responses.Endpoint])
                             .WithMetadata(command.Operation);
+                    foreach (var collection in group.Collections)
+                    {
+                        routes.MapApiEndpoint(collection.Endpoint, async (OperationContext context) =>
+                        {
+                            var result = await runtime.ReadCollectionAsync(context, collection.Operation.Id).ConfigureAwait(false);
+                            return result.Kind == ApiResultKind.Success ? Results.Ok(result.Value)
+                                : Results.StatusCode(StatusCodes.Status403Forbidden);
+                        }, authorizationPolicyResolver: policies[collection.Endpoint]).WithMetadata(group.Declaration, collection.Operation);
+                    }
                     foreach (var read in group.Reads)
                     {
                         var parameter = read.Endpoint.Operation.Http!.Parameters.Single().Name;

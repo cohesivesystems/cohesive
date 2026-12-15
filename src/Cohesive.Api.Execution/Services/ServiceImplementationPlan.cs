@@ -166,6 +166,17 @@ public sealed class ServiceImplementationPlan
         });
     }
 
+    /// <summary>Record the bounded, authorized collection and its exact service query together.</summary>
+    public void ImplementRead(ApiDefinition definition, ServiceCollectionRead read)
+    {
+        ArgumentNullException.ThrowIfNull(read);
+        Contribute(definition, () =>
+        {
+            var reference = read.Register(this);
+            ImplementCore(definition, read.Endpoint, reference, null, new(read.Declaration, read.Operation));
+        });
+    }
+
     void ImplementServiceOperation(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionDocument service, string operationId,
         ImmutableArray<ValueContract> atomicRepositories = default, ExecutionDefinitionDocument? processDocument = null)
     {

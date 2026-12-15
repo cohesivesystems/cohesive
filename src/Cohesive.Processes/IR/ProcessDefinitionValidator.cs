@@ -10,6 +10,9 @@ namespace Cohesive.Processes.IR;
 /// <summary>Stable diagnostic codes emitted by <see cref="ProcessDefinitionValidator"/>.</summary>
 public static class ProcessDefinitionDiagnosticCodes
 {
+    /// <summary>Returning rejections requires an atomic scope and no commit receipt.</summary>
+    public const string InvalidRejectionPolicy = "processes.ir.invalidRejectionPolicy";
+
     /// <summary>A required Process IR member is missing.</summary>
     public const string RequiredMemberMissing = "processes.ir.requiredMemberMissing";
 
@@ -535,6 +538,10 @@ public static class ProcessDefinitionValidator
 
         void ValidateInvocation(InvokeTransitionProcessNode invocation, string location)
         {
+            if (invocation.ReturnRejection && (definition.AtomicIsolation is null || invocation.Receipt is not null))
+                Error(ProcessDefinitionDiagnosticCodes.InvalidRejectionPolicy,
+                    "Returning a rejection requires an atomic Process without a receipt on this invocation.",
+                    Child(location, "returnRejection"));
             var link = ResolveDefinition(
                 invocation.Transition,
                 ProcessDefinitionLinkKind.Transition,

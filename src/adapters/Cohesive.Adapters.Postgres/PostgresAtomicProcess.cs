@@ -94,6 +94,8 @@ public sealed partial class PostgresPersistenceRegistration
                 {
                     TransitionDecisionKind.NoChange when !creates => Completed(decision),
                     TransitionDecisionKind.Applied => Completed(decision),
+                    TransitionDecisionKind.AdmissionRejected or TransitionDecisionKind.DomainRejected
+                        when invocation.ReturnRejection && !decision.GuaranteeDemands.CommitRequired => Completed(decision),
                     TransitionDecisionKind.AdmissionRejected or TransitionDecisionKind.DomainRejected =>
                         Failure("processes.atomic.transitionRejected", "The transition rejected the command."),
                     TransitionDecisionKind.Conflict => Failure("processes.atomic.conflict", "The observation is stale."),
@@ -151,6 +153,8 @@ public sealed partial class PostgresPersistenceRegistration
         public ProcessInterpreterCapabilityProfile Capabilities { get; } = new(
             new($"postgres/atomic/{plan.Definition.AtomicIsolation}/v1"), new("postgres/atomic"),
             [.. EphemeralProcessExecutor.CapabilityProfile.Evidence,
+                new(new("postgres/typed-rejection"), ProcessInterpreterGuarantees.TypedTransitionRejection,
+                    CapabilityRealizationKind.Native),
                 new(new("postgres/one-transaction"), ProcessInterpreterGuarantees.WholeDefinitionAtomicity,
                     CapabilityRealizationKind.Constrained, operatingBoundaries:
                     [new("postgres/single-registration"), new("postgres/tenant-partition"),
