@@ -27,6 +27,8 @@ public sealed partial class RootedRelation<TResult> where TResult : class
         Plan = compilation.Plan!;
         this.sourceTypes = sourceTypes;
         independent = new(() => IndependentCollections.Compile(Plan));
+        typedPlan = new(() => independent.Value?.CompileTyped(this)
+            ?? throw new NotSupportedException("Probe requires independent collections."));
         changeAdmission = new(() => new RelationQueryInMemorySources(Plan, sourceTypes, 2));
     }
 

@@ -95,8 +95,10 @@ public sealed class LoadSearchPageTests
             .BuildRelation(new("Search"));
     }
 
-    [Fact]
-    public async Task SnapshotPositionsPreserveSharedLeavesAndInterleavedOwners()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SnapshotPositionsPreserveSharedLeavesAndInterleavedOwners(bool typed)
     {
         var sources = new RootedPageSources()
             .Bind<Customer>((_, _) => Task.FromResult<Customer[]>([new("c", "Alice")]))
@@ -110,7 +112,9 @@ public sealed class LoadSearchPageTests
             .Bind<Shipment>((_, _) => Task.FromResult<Shipment[]>([new("4", "b", "Mail"), new("5", "a", "Box")]))
             .Bind<TrackingEvent>((_, _) => Task.FromResult<TrackingEvent[]>([]))
             .Bind<DispatchNote>((_, _) => Task.FromResult<DispatchNote[]>([]));
-        var page = await Search().ReadPageAsync<Load>([new("b", "c", "r", "e"), new("a", "c", "r", "e")],
+        var relation = Search();
+        relation.ProbeTypedPages = typed;
+        var page = await relation.ReadPageAsync<Load>([new("b", "c", "r", "e"), new("a", "c", "r", "e")],
             sources, new(2, 3, 100));
         Assert.Equal(["a", "b"], page.Rows.Select(row => row.Id));
         Assert.Equal(new Item("1", "East"), Assert.Single(page.Rows[0].Stops));

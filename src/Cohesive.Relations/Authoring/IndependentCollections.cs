@@ -15,6 +15,8 @@ public sealed partial class RootedRelation<TResult>
     sealed class IndependentCollections(NestedQueryResultAssembly assembly, Branch parent, Branch[] children,
         ShapeGraph graph, Shape shape)
     {
+        internal TypedPlan CompileTyped(RootedRelation<TResult> relation) => new(relation, assembly, parent, children);
+
         internal static IndependentCollections? Compile(CompiledRelationQueryPlan plan)
         {
             if (plan.Definition is not RelationDefinition { Assembly: { Collections.Length: >= 2 } result }

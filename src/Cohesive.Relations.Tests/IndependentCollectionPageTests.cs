@@ -68,6 +68,39 @@ public sealed class IndependentCollectionPageTests
     }
 
     [Fact]
+    public async Task TypedProbeMatchesCanonicalOrderGapsAndDependencies()
+    {
+        Root[] roots = [new("b"), new("a"), new("empty")];
+        Visit[] visits = [new("z", "a", 1, "p"), new("c", "b", 0, "p"),
+            new("a", "a", 1, "absent"), new("d", "a", -1, "p")];
+        Place[] places = [new("p", "Depot")];
+        Note[] notes = [new("n", "b", "local")];
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Task.FromResult(visits))
+            .Bind<Place>((_, _) => Task.FromResult(places))
+            .Bind<Note>((_, _) => Task.FromResult(notes));
+        var plan = Plan();
+        var expected = await plan.ReadPageAsync(roots, sources, new(3, 4, 20));
+        plan.ProbeTypedPages = true;
+        var actual = await plan.ReadPageAsync(roots, sources, new(3, 4, 20));
+        var canonical = await plan.EvaluateInMemoryAsync(roots, s => s
+            .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull)
+            .Bind(visits).Bind(places).Bind(notes));
+        Assert.Equal(JsonSerializer.Serialize(plan.Materialize(canonical)), JsonSerializer.Serialize(actual.Rows));
+        Assert.Equal(expected.Dependencies, actual.Dependencies);
+        Assert.Equal(["d", "a", "z"], actual.Rows[0].Visits.Select(v => v.Id));
+        Assert.Null(actual.Rows[0].Visits[1].Name);
+        Assert.Empty(actual.Rows[2].Visits);
+
+        places = [new("p", "First"), new("p", "Second")];
+        await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await plan.ReadPageAsync(roots, sources, new(3, 4, 20)));
+        places = [new("unexpected", "Wrong")];
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await plan.ReadPageAsync(roots, sources, new(3, 4, 20)));
+    }
+
+    [Fact]
     public async Task ReusedBuffersPreserveOrderingAndSeparateOwners()
     {
         var plan = Plan();

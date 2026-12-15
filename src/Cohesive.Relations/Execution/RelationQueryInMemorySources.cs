@@ -80,6 +80,8 @@ public sealed class RelationQueryInMemorySources
         return RelationQueryEvaluationBuilder.RequireRootIdentity(key, field);
     }
 
+    internal IEnumerable<object>? ProbeRows { get; set; }
+    internal bool CaptureProbeRows { get; init; }
     internal bool UsesDefaultPlacement => !explicitPlacement;
     internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input].EvidenceRows();
     internal OwnerScopedChildIndex? BoundChildren(RelationQueryInputId input) => sources[input].Children;
@@ -174,6 +176,11 @@ public sealed class RelationQueryInMemorySources
         ArgumentNullException.ThrowIfNull(rows);
         if (!sourceTypes.TryGetValue(typeof(T), out var shape))
             throw new ArgumentException($"Row type '{typeof(T)}' is not a source type of this prepared relation.", nameof(rows));
+        if (CaptureProbeRows)
+        {
+            ProbeRows = rows as IEnumerable<object> ?? throw new NotSupportedException("Reference rows required.");
+            return this;
+        }
         var input = FindInput(shape, root: false, nameof(rows));
         return Bind(input, rows, DefaultIdentityField(input));
     }
