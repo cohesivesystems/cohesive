@@ -180,7 +180,7 @@ public sealed partial class PostgresEntityRepository
         }
     }
 
-    internal Task<EntitySnapshot> WriteLocalRow(OperationContext context, NpgsqlTransaction transaction, string partition, EntityWriteRequest write)
+    ValueTask<EntitySnapshot> WriteLocalRow(OperationContext context, NpgsqlTransaction transaction, string partition, EntityWriteRequest write)
     {
         ValidateLocalWrite(partition, write);
         return UpsertCore(context, transaction.Connection!, transaction, write);

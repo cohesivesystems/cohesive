@@ -1,6 +1,7 @@
 using Cohesive.Adapters.Sql;
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Model;
 using Cohesive.Storage;
@@ -343,12 +344,13 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         return new(snapshots, request.Atomicity);
     }
 
-    Task<EntitySnapshot> UpsertCore(OperationContext context, NpgsqlConnection connection,
+    ValueTask<EntitySnapshot> UpsertCore(OperationContext context, NpgsqlConnection connection,
         NpgsqlTransaction? transaction, EntityWriteRequest write, bool createOnly = false)
     {
         if (history is null) return UpsertMapped(context, connection, transaction, write, createOnly);
-        if (transaction is not null) return UpsertWithHistory(context, connection, transaction, write, createOnly);
-        return UpsertInHistoryTransaction(context, connection, write, createOnly);
+        return new(transaction is null
+            ? UpsertInHistoryTransaction(context, connection, write, createOnly)
+            : UpsertWithHistory(context, connection, transaction, write, createOnly));
     }
 
     async Task<EntitySnapshot> UpsertInHistoryTransaction(OperationContext context, NpgsqlConnection connection,
@@ -360,7 +362,10 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         return result;
     }
 
-    async Task<EntitySnapshot> UpsertMapped(
+    // Only the inner operation is single-consumer. Await it once inside the repository
+    // so the public Task remains safe to retain and await again after the box is reused.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    async ValueTask<EntitySnapshot> UpsertMapped(
         OperationContext context,
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
