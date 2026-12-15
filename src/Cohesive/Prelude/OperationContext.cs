@@ -24,6 +24,46 @@ public sealed record OperationContext(
 {
     static readonly ImmutableDictionary<string, object?> EmptyItems = [];
 
+    // Record copies share the same snapshot. A with-expression assigning Principal
+    // detaches the copy. Equality and hashing observe the principal just as before.
+    readonly PrincipalValue principal = new(Principal, null);
+
+    /// <summary>The principal captured at operation start.</summary>
+    public ClaimsPrincipal Principal
+    {
+        get => principal.Value;
+        init => principal = new(value, null);
+    }
+
+    readonly record struct PrincipalValue(ClaimsPrincipal? Direct, AnonymousPrincipal? Anonymous)
+    {
+        internal ClaimsPrincipal Value => Anonymous is null ? Direct! : Anonymous.Value;
+
+        public bool Equals(PrincipalValue other) =>
+            EqualityComparer<ClaimsPrincipal>.Default.Equals(Value, other.Value);
+
+        public override int GetHashCode() => Value?.GetHashCode() ?? 0;
+    }
+
+    // Never capture a request or a feature here. An operation can outlive both.
+    internal sealed class AnonymousPrincipal
+    {
+        ClaimsPrincipal? value;
+
+        internal bool IsCreated => Volatile.Read(ref value) is not null;
+        internal ClaimsPrincipal Value => LazyInitializer.EnsureInitialized(
+            ref value, static () => new ClaimsPrincipal(new ClaimsIdentity()));
+    }
+
+    internal OperationContext(TimeProvider timeProvider, AnonymousPrincipal anonymous,
+        ActivityContext? traceContext, ImmutableDictionary<string, object?> items, CancellationToken cancellationToken)
+        // The positional constructor takes an eager principal. Replace that slot
+        // before publishing this instance so the anonymous case needs no placeholder object.
+        : this(timeProvider, timeProvider.GetUtcNow(), null!, traceContext ?? Activity.Current?.Context, items, cancellationToken)
+    {
+        principal = new(null, anonymous);
+    }
+
     /// <summary>
     /// Creates a new operation context with sensible defaults.
     /// </summary>

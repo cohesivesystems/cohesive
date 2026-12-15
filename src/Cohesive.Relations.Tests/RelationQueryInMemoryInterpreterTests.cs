@@ -610,6 +610,39 @@ public sealed class RelationQueryInMemoryInterpreterTests
     }
 
     [Fact]
+    public void Execute_BatchedSubstitutionsFollowOccurrencesEvenForSharedCustomerIds()
+    {
+        var plan = Compile(LoadCustomerRelationFixture.BaselineRelationDocument);
+        var specs = Enumerable.Range(0, 24).Select(index => new LoadCustomerSpec(
+            $"row-{index}", $"load-{index}", "shared", "Acme",
+            CustomerNameState: index % 3 == 0
+                ? RelationQueryFieldEvidenceState.Value
+                : RelationQueryFieldEvidenceState.NotLoaded)).ToImmutableArray();
+        var scenario = CreateEvidence(plan, specs);
+        var policy = new RelationRequirementGapPolicy(
+            new("tests/per-occurrence-name"),
+            RelationRequirementGapPolicySource.Explicit,
+            (gap, _) => new(
+                RelationRequirementGapDisposition.UseDefault(ObservationValue.FromString(gap.Occurrence!.Id.Value)),
+                RelationRequirementGapReportingKind.Suppress));
+
+        var result = Execute(plan, scenario.Evidence, policy);
+
+        Assert.Equal(RelationQueryExecutionStatus.Succeeded, result.Status);
+        var rows = result.Relation!.Rows.ToDictionary(row => row.Root!.Id);
+        Assert.Equal(specs.Length, rows.Count);
+        foreach (var spec in specs)
+        {
+            var expected = spec.CustomerNameState == RelationQueryFieldEvidenceState.Value
+                ? spec.CustomerName
+                : scenario.Customers[spec.Key].Id.Value;
+            AssertObject(rows[scenario.Loads[spec.Key].Id].Value,
+                (LoadCustomerRelationFixture.SearchIdFieldName, ObservationValue.FromString(spec.LoadId)),
+                (LoadCustomerRelationFixture.SearchCustomerNameFieldName, ObservationValue.FromString(expected)));
+        }
+    }
+
+    [Fact]
     public void Execute_FieldSubstitutionFeedsKeyButDoesNotResolveDistinctIdentityImpact()
     {
         var plan = Compile(CreatePolicySubstitutedKeyRelationDocument());

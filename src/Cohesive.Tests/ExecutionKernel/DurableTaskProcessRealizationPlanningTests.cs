@@ -46,6 +46,9 @@ public sealed class DurableTaskProcessRealizationPlanningTests
             ProcessInterpreterGuarantees.InputAdmissionAndDisposition,
             ProcessInterpreterGuarantees.LifecycleControl,
             ProcessInterpreterGuarantees.DurableRequestRecovery,
+            ProcessInterpreterGuarantees.ReceiptCancellation,
+            ProcessInterpreterGuarantees.ParallelReceiptCancellation,
+            ProcessInterpreterGuarantees.SettledRequestResult,
             ProcessInterpreterGuarantees.ForkJoinChildLineage,
             ProcessInterpreterGuarantees.DefinitionAndWorkerEvolution,
             ProcessInterpreterGuarantees.StatusTraceAndExplain);
@@ -94,6 +97,9 @@ public sealed class DurableTaskProcessRealizationPlanningTests
             ProcessInterpreterGuarantees.InputAdmissionAndDisposition,
             ProcessInterpreterGuarantees.LifecycleControl,
             ProcessInterpreterGuarantees.DurableRequestRecovery,
+            ProcessInterpreterGuarantees.ReceiptCancellation,
+            ProcessInterpreterGuarantees.ParallelReceiptCancellation,
+            ProcessInterpreterGuarantees.SettledRequestResult,
             ProcessInterpreterGuarantees.ForkJoinChildLineage,
             ProcessInterpreterGuarantees.DefinitionAndWorkerEvolution,
             ProcessInterpreterGuarantees.StatusTraceAndExplain);

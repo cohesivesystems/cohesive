@@ -1008,13 +1008,16 @@ public static class RelationQueryExpressionAnalyzer
                 if (!requiresExactType
                     || operandType is null
                     || targetType is null
-                    || operandType == targetType)
+                    || operandType == targetType
+                    || (assignment.Operation == AggregateOperator.Sum
+                        && operandType is ScalarTypeRef { Kind: ScalarTypeKind.Int32 }
+                        && targetType is ScalarTypeRef { Kind: ScalarTypeKind.Int64 }))
                 {
                     continue;
                 }
 
                 var contract = assignment.Operation == AggregateOperator.Sum
-                    ? "the same exact numeric type"
+                    ? "the same exact numeric type or an Int32 operand with an Int64 target"
                     : "the same exact comparable type";
                 yield return new(
                     Code: "relationQuery.expression.resultTypeMismatch",

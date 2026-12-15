@@ -44,10 +44,21 @@ public static class SqlUtf8
     /// <exception cref="ArgumentException">The value contains invalid Unicode or a zero character.</exception>
     public static string RequireText(string value, string parameterName)
     {
+        _ = GetTextByteCount(value, parameterName);
+        return value;
+    }
+
+    /// <summary>Validates a SQL text value and returns its exact UTF-8 payload size.</summary>
+    /// <param name="value">The text to validate, without zero characters.</param>
+    /// <param name="parameterName">Caller parameter name to attribute a validation failure to.</param>
+    /// <returns>The byte count without a byte-order mark.</returns>
+    /// <exception cref="ArgumentNullException">The value is null.</exception>
+    /// <exception cref="ArgumentException">The value contains invalid Unicode or a zero character.</exception>
+    public static int GetTextByteCount(string value, string parameterName)
+    {
         ArgumentNullException.ThrowIfNull(value, parameterName);
         if (value.Contains('\0', StringComparison.Ordinal))
             throw new ArgumentException("A SQL text value cannot contain a zero character.", parameterName);
-        _ = GetByteCount(value, parameterName);
-        return value;
+        return GetByteCount(value, parameterName);
     }
 }

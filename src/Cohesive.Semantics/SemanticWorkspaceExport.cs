@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -16,6 +18,34 @@ public static class SemanticWorkspaceExport
     internal const int MaximumDefinitions = 256;
     internal const int MaximumInputs = 4096;
     internal static readonly JsonSerializerOptions JsonOptions = StrictDocumentJson.CreateOptions();
+
+    /// <summary>Reads canonical documents from a selected group of typed execution declarations.</summary>
+    /// <typeparam name="TGroup">The declared group type whose public properties form the export boundary.</typeparam>
+    /// <param name="group">Initialized authoring group, for example the application's order transitions.</param>
+    /// <returns>Documents in ordinal property-name order. Properties that alias the same document contribute once.</returns>
+    /// <remarks>Reads public instance getters declared as execution models. Indexers, static members,
+    /// unrelated properties and nested objects are outside this boundary. No application assembly scan is performed.</remarks>
+    /// <exception cref="ArgumentNullException">The group is null.</exception>
+    /// <exception cref="InvalidOperationException">A selected member has no initialized declaration.</exception>
+    public static ImmutableArray<ExecutionDefinitionDocument> ExecutionMembers<
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] TGroup>(TGroup group)
+        where TGroup : class
+    {
+        ArgumentNullException.ThrowIfNull(group);
+        var documents = ImmutableArray.CreateBuilder<ExecutionDefinitionDocument>();
+        var seen = new HashSet<ExecutionDefinitionDocument>(ReferenceEqualityComparer.Instance);
+        foreach (var property in typeof(TGroup).GetProperties(BindingFlags.Instance | BindingFlags.Public)
+                     .OrderBy(p => p.Name, StringComparer.Ordinal))
+        {
+            if (property.GetMethod is not { IsPublic: true } || property.GetIndexParameters().Length != 0
+                || !typeof(IExecutionDefinitionModel).IsAssignableFrom(property.PropertyType))
+                continue;
+            if (property.GetValue(group) is not IExecutionDefinitionModel model || model.Document is not { } document)
+                throw new InvalidOperationException($"Execution declaration '{typeof(TGroup).Name}.{property.Name}' is missing.");
+            if (seen.Add(document)) documents.Add(document);
+        }
+        return documents.ToImmutable();
+    }
 
     /// <summary>Discovers C# build inputs under explicitly selected directories using deterministic conventions.</summary>
     /// <param name="root">Repository root.</param>
@@ -162,7 +192,13 @@ public static class SemanticWorkspaceExport
         if (lowered.Count > MaximumDefinitions || lowered.Any(d => d.ValueKind != JsonValueKind.Object))
             throw new InvalidOperationException($"A bundle supports at most {MaximumDefinitions} document objects.");
         // Byte ordering is only export determinism, not a parallel semantic identity authority.
-        var documents = lowered.OrderBy(d => d.GetRawText(), StringComparer.Ordinal).ToImmutableArray();
+        // Dictionary enumeration can vary between exporter processes. Normalize before
+        // sorting the documents while preserving numeric tokens and authored array order.
+        var documents = lowered
+            .Select(d => CanonicalJsonWriter.GetCanonicalSequenceText(d, CanonicalJsonSequenceProfile.PreserveLexical))
+            .Order(StringComparer.Ordinal)
+            .Select(text => JsonSerializer.Deserialize<JsonElement>(text))
+            .ToImmutableArray();
         var after = Capture(root, before.Keys);
         if (!before.SequenceEqual(after))
             throw new IOException("Declared inputs changed during lowering. Rebuild before exporting.");

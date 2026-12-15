@@ -30,6 +30,9 @@ public sealed class ServiceRuntimeTests
         var good = fixture.Runtime.Project<Note.ReviseInput, bool>("revise", new("POST", "/notes/{id}/revise",
             [new("id", HttpParameterSource.Route, typeof(string)),
              new("X-Expected-Concurrency-Token", HttpParameterSource.Header, typeof(string))], new(typeof(Note.ReviseInput))));
+        Assert.Contains(good.Operation.Results, r => r.Kind == ApiResultKind.UnsupportedMediaType);
+        var withoutBody = good.WithHttp(new("GET", "/notes/{id}", good.Operation.Http!.Parameters, null));
+        Assert.DoesNotContain(withoutBody.Operation.Results, r => r.Kind == ApiResultKind.UnsupportedMediaType);
         var unknown = new ApiOperation("unknown", ApiOperationKind.Command, typeof(Note.ReviseInput), typeof(bool))
             .WithHttp(new("POST", "/notes/{id}/unknown", good.Operation.Http!.Parameters, new(typeof(Note.ReviseInput))));
         await using var app = WebApplication.CreateSlimBuilder().Build();
@@ -68,6 +71,8 @@ public sealed class ServiceRuntimeTests
     [InlineData("{\"Inputs\":{\"revise\":{\"Text\":\"after\"}}}", true, 200, "Permitted")]
     [InlineData("{\"Inputs\":{\"unknown\":{\"Text\":\"after\"}}}", true, 400, null)]
     [InlineData("{}", false, 200, null)]
+    [InlineData("{", true, 400, "http.invalidJson")]
+    [InlineData("plain", true, 415, "http.unsupportedMediaType")]
     public async Task Http_inspection_is_typed_authorized_and_never_writes(string body, bool authorized, int status, string? kind)
     {
         var fixture = await Fixture.Create();
@@ -81,7 +86,7 @@ public sealed class ServiceRuntimeTests
         var bytes = Encoding.UTF8.GetBytes(body);
         var http = new DefaultHttpContext { RequestServices = app.Services };
         http.Request.Method = "POST";
-        http.Request.ContentType = "application/json";
+        http.Request.ContentType = body == "plain" ? "text/plain" : "application/json";
         http.Request.ContentLength = bytes.Length;
         http.Request.Body = new MemoryStream(bytes);
         http.Request.RouteValues["id"] = "note-1";
@@ -91,7 +96,9 @@ public sealed class ServiceRuntimeTests
         Assert.Equal(0, fixture.Repository.Writes);
         http.Response.Body.Position = 0;
         using var json = await System.Text.Json.JsonDocument.ParseAsync(http.Response.Body);
-        if (kind is not null)
+        if (kind?.StartsWith("http.") == true)
+            Assert.Equal(kind, json.RootElement.GetProperty("code").GetString());
+        else if (kind is not null)
         {
             var action = Assert.Single(json.RootElement.EnumerateArray());
             Assert.Equal(kind, action.GetProperty("Kind").GetString());
@@ -659,10 +666,8 @@ public sealed class ServiceRuntimeTests
         Assert.Equal(0, fixture.Repository.Writes);
     }
 
-    [Fact]
-    public async Task InspectionEvaluatesTransitionPreconditionsWithoutApplyingChanges()
+    static (ServiceRuntime Runtime, CompiledTransitionPlan Plan) RevisionRuntime(Fixture fixture, IServiceInvocationAuthorization authority)
     {
-        var fixture = await Fixture.Create();
         var entity = fixture.Repository.EntityDefinition;
         var transition = TransitionAuthoring.Create<Note, Note.ReviseInput, bool>(entity.Shape,
             new("inspection.requires"), new("1"), t => t
@@ -674,10 +679,50 @@ public sealed class ServiceRuntimeTests
         var service = ServiceDefinitionDocuments.Create(new("inspection"), new("1"),
             new ServiceDefinition([new ServiceTransitionOperation("revise", entity.StateShape.QualifiedId, compiled.Plan!.DefinitionReference,
                 [new("notes.revise")])]), new(new("tests"), new("tests/inspection"), DocumentOrigin.User));
-        var runtime = new ServiceRuntime(service,
-            [new ServiceTransitionBinding("revise", compiled.Plan, entity, _ => fixture.Repository)], fixture.Authority);
+        return (new ServiceRuntime(service,
+            [new ServiceTransitionBinding("revise", compiled.Plan, entity, _ => fixture.Repository)], authority), compiled.Plan);
+    }
+
+    [Fact]
+    public async Task CallerAuthorizationAndTransitionAdmissionIndependentlyGuardTheWrite()
+    {
+        var fixture = await Fixture.Create();
+        var (runtime, plan) = RevisionRuntime(fixture, new IdentityServiceInvocationAuthorization("tenant", new("Tenant")));
+        var scope = new ScopeRef("tenant-a", "tenant");
+        var alice = new PrincipalRef("alice", PrincipalKind.User);
+        var bob = new PrincipalRef("bob", PrincipalKind.User);
+        var grant = new IdentityScopeGrant(alice, scope, ["notes.revise"], "test");
+
+        async Task Check(PrincipalRef actor, string text, ApiResultKind expected, bool? outcome, string retained, int writes)
+        {
+            var identity = new IdentityContext(actor, EffectiveScope: new([scope], ScopeSelectionMode.Single,
+                ScopeSelectionSource.Ambient), Grants: [grant]);
+            var input = PortableValue.Concrete(plan.Definition.Input,
+                ObservationValue.FromObject(new Note.ReviseInput(text)));
+            var result = await runtime.InvokeAsync(OperationContext.Create().WithIdentityContext(identity),
+                "revise", "note-1", fixture.Initial.ConcurrencyToken, new($"revise/{actor.Id}/{text}"), input);
+            Assert.Equal(expected, result.Kind);
+            Assert.Equal(outcome, result.Outcome?.Value?.GetBoolean());
+            var snapshot = await fixture.Repository.Inner.TryGet(OperationContext.Create(), "note-1",
+                EntityReadOptions.Full.WithPartitionKey("tenant-a"));
+            Assert.Equal(retained, snapshot!.Entity.Observation.GetField("Text").GetString());
+            Assert.Equal(fixture.Initial.Entity.Version + writes, snapshot.Entity.Version);
+            Assert.Equal(writes, fixture.Repository.Writes);
+        }
+
+        await Check(bob, "after", ApiResultKind.Forbidden, null, "before", 0);
+        await Check(alice, "blocked", ApiResultKind.DomainError, false, "before", 0);
+        await Check(alice, "after", ApiResultKind.Success, true, "after", 1);
+    }
+
+    [Fact]
+    public async Task InspectionEvaluatesTransitionPreconditionsWithoutApplyingChanges()
+    {
+        var fixture = await Fixture.Create();
+        var (runtime, plan) = RevisionRuntime(fixture, fixture.Authority);
+        var entity = fixture.Repository.EntityDefinition;
         var rejected = Assert.Single(await runtime.InspectTransitionsAsync(OperationContext.Create(), entity.StateShape.QualifiedId, "note-1",
-            new Dictionary<string, PortableValue> { ["revise"] = PortableValue.Concrete(transition.Definition.Input,
+            new Dictionary<string, PortableValue> { ["revise"] = PortableValue.Concrete(plan.Definition.Input,
                 ObservationValue.FromObject(new Note.ReviseInput("blocked"))) }));
         Assert.Equal(ServiceTransitionAvailabilityKind.Unavailable, rejected.Kind);
         Assert.Equal(TransitionDecisionKind.AdmissionRejected, rejected.Decision);

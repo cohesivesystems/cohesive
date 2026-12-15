@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cohesive · Local preview</title>
+<style>
+  body { max-width: 46rem; margin: 6vh auto; padding: 0 1rem; font: 16px/1.5 system-ui; color: #203444 }
+  h1 { margin: 0; letter-spacing: -.03em }
+  small { color: #456273; overflow-wrap: anywhere }
+  label { display: block; font-weight: 600; margin: 1em 0 .35em }
+  select, button, textarea, pre { font: 15px/1.4 monospace; border-radius: .4rem; padding: .7rem; border: 1px solid #afc1c9 }
+  textarea, pre { box-sizing: border-box; width: 100%; background: #f4f8fa; overflow: auto }
+  #fields { display: grid; gap: .8rem; grid-template-columns: repeat(auto-fit,minmax(11rem,1fr)) }
+  #fields label { margin-bottom: 0; text-transform: capitalize }
+  #fields input { font: inherit; box-sizing: border-box; width: 100%; padding: .6rem; border: 1px solid #afc1c9; border-radius: .4rem }
+  #fields input[aria-invalid=true] { border-color: #aa3320 }
+  #fields small { display: block; line-height: 1.3; margin-top: .35rem }
+  #fields [aria-invalid=true] + small { color: #962e1e }
+  button { cursor: pointer; background: #006954; color: white; border: none; margin-top: 1rem }
+</style>
+<main>
+  <h1>Local preview</h1>
+  <small id="revision">Loading verified application…</small>
+  <form novalidate>
+    <label for="seed">Example snapshot</label><select id="seed"></select>
+    <label for="state">State</label><textarea id="state" rows="5"></textarea>
+    <div id="fields"></div>
+    <label for="command">Command JSON</label><textarea id="command" rows="3"></textarea>
+    <button disabled>Preview in WebAssembly</button>
+  </form>
+  <p>Runs locally. No writes or event delivery.</p>
+  <pre aria-live="polite" id="result">Waiting for input</pre>
+</main>
+<script type="module">
+  import { app, refinements } from "./application.js";
+  const el = id => document.getElementById(id);
+  const format = data => JSON.stringify(data, null, 2);
+  const bytes = async path => (await fetch(path)).arrayBuffer();
+  const showError = error => { el("result").textContent = error.issues ? format(error.issues) : error.message; };
+  try {
+    const [wasm, artifact] = await Promise.all([bytes("./cohesive.wasm"), bytes("./application.cohesive")]);
+    const runtime = await app.load(wasm, artifact);
+    const { model } = JSON.parse(new TextDecoder().decode(artifact));
+    document.querySelector("h1").textContent = app.operation;
+    el("revision").textContent = "WebAssembly · " + runtime.revision;
+    const root = model.domain?.entities.find(e => e.id === model.entity);
+    // An empty collection has no stored snapshot. Supply a local preview ID
+    // through the declared selector, without creating anything on the server.
+    const snapshots = model.seeds.length === 0 && model.collection
+      ? [["preview", { ...model.collection.initial, [root.identity]: "preview" }]]
+      : model.seeds;
+    for (const [id, row] of snapshots) {
+      const label = root ? row[root.partition] + " / " + id : id;
+      el("seed").add(new Option(label, label));
+    }
+    const seed = () => { el("state").value = format(snapshots[el("seed").selectedIndex]?.[1] ?? {}); };
+    el("seed").onchange = seed;
+    seed();
+    const defaults = { integer: 0, flag: false, text: "" };
+    const example = fields => Object.fromEntries(fields.map(([name, kind]) => {
+      const value = typeof kind === "string" ? defaults[kind]
+        : kind.collection ? [example(kind.collection)]
+        : model.enums.find(e => e.id === kind.enum).cases[0][1];
+      return [name, value];
+    }));
+    // Named fields edit the same JSON draft. Wasm evaluates all rules, including cross-field rules.
+    const draft = example(model.command);
+    const controls = [];
+    for (const [name, id] of refinements.command) {
+      const spec = refinements.schemas.find(s => s.id === id);
+      const group = document.createElement("div");
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      const hint = document.createElement("small");
+      input.name = name;
+      input.id = label.htmlFor = "field-" + controls.length;
+      hint.id = input.id + "-hint";
+      input.setAttribute("aria-describedby", hint.id);
+      label.textContent = name;
+      hint.textContent = spec.message;
+      if (spec.bounds.range) {
+        input.type = "number";
+        [input.min, input.max] = spec.bounds.range;
+        draft[name] = Math.min(spec.bounds.range[1], Math.max(spec.bounds.range[0], draft[name]));
+      } else {
+        const [min, max] = spec.bounds.length;
+        input.setAttribute("minlength", min);
+        input.setAttribute("maxlength", max);
+      }
+      input.value = draft[name];
+      group.append(label, input, hint);
+      el("fields").append(group);
+      const path = "/" + name.replaceAll("~","~0").replaceAll("/","~1");
+      controls.push({name, input, hint, spec, path});
+      input.oninput = () => {
+        const cmd = JSON.parse(el("command").value);
+        if (input.type === "number" && !input.value) delete cmd[name];
+        else cmd[name] = input.type === "number" ? input.valueAsNumber : input.value;
+        el("command").value = format(cmd);
+        validate();
+      };
+    }
+    el("command").value = format(draft);
+    function validate() {
+      try {
+        const cmd = JSON.parse(el("command").value);
+        const check = runtime.validate(cmd);
+        for (const {name, input, hint, spec, path} of controls) {
+          const issue = check.errors?.find(e => e.path === path);
+          input.disabled = !cmd || typeof cmd !== "object" || Array.isArray(cmd);
+          if (input !== document.activeElement) input.value = cmd?.[name] ?? "";
+          input.setAttribute("aria-invalid", String(!!issue));
+          hint.textContent = issue?.message ?? spec.message;
+        }
+        el("result").textContent = check.valid ? "Valid command. Ready to preview." : format(check);
+      } catch (error) {
+        for (const {input} of controls) input.disabled = true;
+        showError(error);
+      }
+    }
+    el("command").oninput = validate;
+    document.querySelector("form").onsubmit = event => {
+      event.preventDefault();
+      try {
+        el("result").textContent = format(runtime.preview(JSON.parse(el("state").value), JSON.parse(el("command").value)));
+      } catch (error) { showError(error); }
+    };
+    document.querySelector("button").disabled = false;
+    document.querySelector("form").requestSubmit();
+  } catch (error) { showError(error); }
+</script>
+</html>

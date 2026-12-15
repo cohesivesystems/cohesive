@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using Cohesive.Relations.Compilation;
+using Cohesive.Relations.Execution;
 using Cohesive.Relations.IR;
 using Cohesive.Relations.Model;
 
@@ -47,7 +48,11 @@ public static class RelationRequirementGapAnalyzer
     public static RelationRequirementGapAnalysisResult Analyze(
         CompiledRelationQueryPlan plan,
         RelationQueryRuntimeEvidence evidence,
-        IRelationRequirementGapPolicy? policy = null)
+        IRelationRequirementGapPolicy? policy = null) =>
+        CreateAnalysis(plan, evidence, policy).Run();
+
+    static Analysis CreateAnalysis(CompiledRelationQueryPlan plan, RelationQueryRuntimeEvidence evidence,
+        IRelationRequirementGapPolicy? policy)
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(evidence);
@@ -65,7 +70,17 @@ public static class RelationRequirementGapAnalyzer
                 "Unsupported relation requirement gap policy source.");
         }
 
-        return new Analysis(plan, evidence, selectedPolicy).Run();
+        return new Analysis(plan, evidence, selectedPolicy);
+    }
+
+    internal static RelationRequirementGapAnalysisResult AnalyzeForExecution(CompiledRelationQueryPlan plan,
+        RelationQueryRuntimeEvidence evidence, IRelationRequirementGapPolicy policy,
+        out RelationQueryEvidenceIndex? index)
+    {
+        var analysis = CreateAnalysis(plan, evidence, policy);
+        var result = analysis.Run();
+        index = result.IsEvidenceValid ? analysis.CreateExecutionIndex() : null;
+        return result;
     }
 
     sealed class Analysis
@@ -104,6 +119,7 @@ public static class RelationRequirementGapAnalyzer
         readonly HashSet<(RelationQueryInputId Input, string Occurrence)> processedConversions = [];
         readonly HashSet<RelationQueryOccurrenceId> blockedOccurrences = [];
         readonly Dictionary<RelationQueryInputId, ImmutableArray<RelationQueryInputId>> traversalDescendantCache = [];
+        readonly Dictionary<RelationQueryInputId, GapDependencies> gapDependencies = [];
 
         public Analysis(
             CompiledRelationQueryPlan plan,
@@ -136,6 +152,11 @@ public static class RelationRequirementGapAnalyzer
                 : evidence.OccurrenceEntryCount);
             collectionOccurrences = new(evidence.CollectionOccurrences.Length);
         }
+
+        // A validation pass that skipped prepared source fragments holds only a partial index.
+        // Keep the interpreter's full-snapshot index in that case.
+        public RelationQueryEvidenceIndex? CreateExecutionIndex() => usePreparedScope ? null
+            : new(plan, evidence, sources, fields, traversals, parameters, occurrences);
 
         public RelationRequirementGapAnalysisResult Run()
         {
@@ -633,18 +654,18 @@ public static class RelationRequirementGapAnalyzer
                         continue;
                     }
 
-                    var remainingReferences = expected.ToHashSet(StringComparer.Ordinal);
+                    // Capture the original distinct count before consuming each expected identity once.
+                    var resultCountOverflow = Math.Max(0, observedTraversal.Results.Length - expected.Count);
                     var unmatchedKnownIdentities = 0;
                     foreach (var result in observedTraversal.Results)
                     {
                         if (result.ObservationIdentity is { } identity
-                            && !remainingReferences.Remove(identity))
+                            && !expected.Remove(identity))
                         {
                             unmatchedKnownIdentities++;
                         }
                     }
 
-                    var resultCountOverflow = Math.Max(0, observedTraversal.Results.Length - expected.Count);
                     var unaddressedCount = Math.Max(unmatchedKnownIdentities, resultCountOverflow);
                     if (unaddressedCount == 0)
                     {
@@ -827,11 +848,9 @@ public static class RelationRequirementGapAnalyzer
         {
             foreach (var contract in GetTraversalOrder())
             {
-                var owners = occurrences.Values
-                    .Where(occurrence => occurrence.Binding == contract.From && occurrence.Shape == contract.FromShape)
-                    .OrderBy(static occurrence => occurrence.Id.Value, StringComparer.Ordinal)
-                    .ToArray();
-                foreach (var owner in owners)
+                if (!occurrenceOwners.TryGetValue((contract.From, contract.FromShape), out var owners))
+                    continue;
+                foreach (var owner in owners.OrderBy(static occurrence => occurrence.Id.Value, StringComparer.Ordinal))
                 {
                     if (blockedOccurrences.Contains(owner.Id))
                     {
@@ -881,6 +900,15 @@ public static class RelationRequirementGapAnalyzer
                                 {
                                     continue;
                                 }
+                            }
+                            else if (observedReference?.State == RelationQueryFieldEvidenceState.Null
+                                     && contract.AcceptsNullReference(reference.Input)
+                                     && observedTraversal is { State: RelationQueryTraversalEvidenceState.Completed,
+                                         Completeness: RelationQueryEvidenceCompleteness.Complete, Results.Length: 0 })
+                            {
+                                AddTraversalGap(contract, owner, RelationRequirementGapCause.RelatedObservationNotFound,
+                                    observedTraversal, referenceValue: null);
+                                continue;
                             }
                             else if (TryGetReferenceGapCause(observedReference, out var referenceCause))
                             {
@@ -1041,13 +1069,6 @@ public static class RelationRequirementGapAnalyzer
                 fields.TryGetValue(contract.Input.Id, out var byOwner);
                 foreach (var owner in owners)
                 {
-                    if (hasDispositions && (blockedOccurrences.Contains(owner.Id)
-                        || processedFields.Contains((contract.Input.Id, owner.Id))
-                        || IsConversionHandled(contract.Input.Id, owner.Id)))
-                    {
-                        continue;
-                    }
-
                     var observed = byOwner?.GetValueOrDefault(owner.Id);
                     if (observed is null && evidence.Completeness == RelationQueryEvidenceCompleteness.Partial)
                     {
@@ -1073,6 +1094,14 @@ public static class RelationRequirementGapAnalyzer
                         _ => throw new ArgumentOutOfRangeException()
                     };
                     if (cause is null)
+                    {
+                        continue;
+                    }
+
+                    // Only a potential gap needs suppression checks for a previously handled owner.
+                    if (hasDispositions && (blockedOccurrences.Contains(owner.Id)
+                        || processedFields.Contains((contract.Input.Id, owner.Id))
+                        || IsConversionHandled(contract.Input.Id, owner.Id)))
                     {
                         continue;
                     }
@@ -1107,10 +1136,10 @@ public static class RelationRequirementGapAnalyzer
 
                 foreach (var owner in owners)
                 {
-                    if (blockedOccurrences.Contains(owner.Id)
+                    if (owner.ObservationIdentity is not null
+                        || blockedOccurrences.Contains(owner.Id)
                         || processedIdentities.Contains((contract.Input.Id, owner.Id))
-                        || IsConversionHandled(contract.Input.Id, owner.Id)
-                        || owner.ObservationIdentity is not null)
+                        || IsConversionHandled(contract.Input.Id, owner.Id))
                     {
                         continue;
                     }
@@ -1239,31 +1268,15 @@ public static class RelationRequirementGapAnalyzer
         {
             var occurrenceKey = occurrence?.Id.Value ?? string.Empty;
             var key = (occurrenceKey, input.Id, cause);
-            var combinedBlocked = blockedInputs
-                .Where(id => id != input.Id)
-                .Distinct()
-                .OrderBy(static id => id.Value, StringComparer.Ordinal)
-                .ToImmutableArray();
             if (gaps.TryGetValue(key, out var existing))
             {
-                combinedBlocked = existing.BlockedInputs.Concat(combinedBlocked)
-                    .Distinct()
-                    .OrderBy(static id => id.Value, StringComparer.Ordinal)
-                    .ToImmutableArray();
+                blockedInputs = [.. existing.BlockedInputs, .. blockedInputs];
                 valueContext ??= existing.ValueContext;
                 relationshipContext ??= existing.RelationshipContext;
                 evidenceReference ??= existing.EvidenceReference;
             }
 
-            var inputIds = Prepend(input.Id, combinedBlocked);
-            var impacts = MergeImpacts(input.Id, inputIds);
-            var requiredFields = inputIds
-                .Select(id => fieldContracts.TryGetValue(id, out var field) ? field.Input.Field : (RelationQueryFieldReference?)null)
-                .Where(static field => field is not null)
-                .Select(static field => field!.Value)
-                .Distinct()
-                .OrderBy(static field => field.ToString(), StringComparer.Ordinal)
-                .ToImmutableArray();
+            var scope = GetGapDependencies(input.Id, blockedInputs);
             var id = CreateGapId(input.Id, occurrence?.Id, cause);
             gaps[key] = new(
                 id,
@@ -1271,15 +1284,43 @@ public static class RelationRequirementGapAnalyzer
                 occurrence,
                 cause,
                 input,
-                impacts,
-                combinedBlocked,
-                requiredFields,
+                scope.Impacts,
+                scope.BlockedInputs,
+                scope.RequiredFields,
                 valueContext,
                 relationshipContext,
                 evidenceReference,
                 SuggestedResolutions(cause),
                 plan.Provenance,
                 plan.Demand);
+        }
+
+        sealed record GapDependencies(
+            ImmutableArray<RelationQueryInputId> BlockedInputs,
+            ImmutableArray<RelationQueryDependencyImpact> Impacts,
+            ImmutableArray<RelationQueryFieldReference> RequiredFields);
+
+        GapDependencies GetGapDependencies(RelationQueryInputId input, ImmutableArray<RelationQueryInputId> blocked)
+        {
+            // Owners can share dependency metadata, but their evidence, gap IDs and policy choices are independent.
+            if (gapDependencies.TryGetValue(input, out var cached)
+                && cached.BlockedInputs.AsSpan().SequenceEqual(blocked.AsSpan()))
+                return cached;
+
+            var normalized = blocked.Where(id => id != input)
+                .Distinct()
+                .OrderBy(static id => id.Value, StringComparer.Ordinal)
+                .ToImmutableArray();
+            var inputIds = Prepend(input, normalized);
+            var impacts = MergeImpacts(input, inputIds);
+            var requiredFields = inputIds
+                .Select(id => fieldContracts.TryGetValue(id, out var field) ? field.Input.Field : (RelationQueryFieldReference?)null)
+                .Where(static field => field is not null)
+                .Select(static field => field!.Value)
+                .Distinct()
+                .OrderBy(static field => field.ToString(), StringComparer.Ordinal)
+                .ToImmutableArray();
+            return gapDependencies[input] = new(normalized, impacts, requiredFields);
         }
 
         ImmutableArray<RelationRequirementGapDecision> ProjectPolicy(ImmutableArray<RelationRequirementGap> normalizedGaps)
@@ -1644,7 +1685,7 @@ public static class RelationRequirementGapAnalyzer
         }
 
         bool IsConversionHandled(RelationQueryInputId input, RelationQueryOccurrenceId? occurrence) =>
-            processedConversions.Contains((input, occurrence?.Value ?? string.Empty));
+            processedConversions.Count != 0 && processedConversions.Contains((input, occurrence?.Value ?? string.Empty));
 
         bool HasIndependentImpact(RelationQueryInputId input) =>
             dependencies[input].Impacts.Any(static impact => impact.Effect is not (
@@ -1677,8 +1718,15 @@ public static class RelationRequirementGapAnalyzer
             RelationQueryTraversalEvidence observed,
             ObservationValue? referenceValue)
         {
-            if (referenceValue is not { } value
-                || !TryGetReferenceIdentities(contract.Cardinality, value, out var expected))
+            if (referenceValue is not { } value)
+                return false;
+
+            // Validation already correlated every known result. An unknown identity is inconclusive.
+            if (contract.Cardinality == RelationshipTraversalCardinality.AtMostOne)
+                return value.Kind == ObservationValueKind.String && !string.IsNullOrWhiteSpace(value.String)
+                    && observed.Results.IsEmpty;
+
+            if (!TryGetReferenceIdentities(contract.Cardinality, value, out var expected))
             {
                 return false;
             }

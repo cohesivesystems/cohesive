@@ -1,5 +1,6 @@
 using System.Runtime.ExceptionServices;
 using Npgsql;
+using Cohesive.Adapters.Sql;
 using Cohesive.Prelude;
 using Cohesive.Model;
 using Cohesive.Transitions.Model;
@@ -103,6 +104,8 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
         PostgresEntityRepository.ValidateMapping(entity.Definition, mapping);
         return state.Edit(() =>
         {
+            if (readTables.ContainsKey(entity.Definition.StateShape.QualifiedId))
+                throw new ArgumentException("A read table already maps this entity shape.", nameof(entity));
             Tables.Add(entity.Definition.StateShape.QualifiedId, (entity.Definition, mapping));
             return this;
         });
@@ -200,7 +203,25 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
         return preparedQueries.Get(request, PrepareCore);
     }
 
-    PostgresRelationQueryCompiledArtifact PrepareCore(RelationQueryCompilationRequest request)
+    PostgresRelationQueryCompiledArtifact PrepareCore(RelationQueryCompilationRequest request) =>
+        CompileQuery(request, new PostgresRelationQueryCompiler(productSchema));
+
+    internal PostgresRelationQueryCompiledArtifact PreparePartitionRows(RelationQueryCompilationRequest request,
+        PostgresRelationQueryPartitionScope scope)
+    {
+        // Constrain each physical scan before joining, preserving unmatched left-join rows.
+        return CompileQuery(request, new PostgresRelationQueryCompiler(productSchema, (table, alias) =>
+        {
+            var mapping = Mapping(table.Shape);
+            if (mapping.PartitionField != scope.SourceSelector)
+                throw new ArgumentException("Partition selector differs from the registered mapping.", nameof(scope));
+            var column = mapping.FieldByName[mapping.PartitionField].Column.Value;
+            return SqlExpression.Binary(SqlBinaryOperator.Equal, SqlExpression.Column(alias, column),
+                SqlExpression.Constant(scope.CanonicalValue));
+        }));
+    }
+
+    PostgresRelationQueryCompiledArtifact CompileQuery(RelationQueryCompilationRequest request, PostgresRelationQueryCompiler compiler)
     {
         var compilation = RelationQueryStaticCompiler.Compile(request);
         if (!compilation.IsSuccessful) throw new RelationQueryPreparationException("query preparation", compilation);
@@ -208,18 +229,34 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
         var builder = RelationQueryPlacement.For(plan);
         var source = builder.Source("postgres/query", PostgresRelationQuerySourceTargetProfile.Default, new(Database.Value));
         foreach (var input in plan.InputContract.Sources)
-            Place(builder.Place(input, source), input.Shape);
+        {
+            var placed = builder.Place(input, source);
+            if (readTables.TryGetValue(input.Shape, out var read))
+            {
+                if (read.Key.Length == 1)
+                    placed.Identity(read.Key[0], read.Columns[read.Key[0]].Name);
+                else
+                    placed.Identity("tuple/v1:" + System.Text.Json.JsonSerializer.Serialize(read.Key.Select(path => read.Columns[path].Name)));
+                placed.FieldsBySemanticPath();
+            }
+            else
+                Place(placed, input.Shape);
+        }
         foreach (var input in plan.InputContract.Traversals)
             Place(builder.Place(input, source), input.ResultShape);
         var placement = builder.Build().RequireValue();
         var binding = PostgresRelationQueryBinding.For(placement).Database(Database);
-        foreach (var input in placement.Inputs) binding.Table(input, Mapping(input.Shape));
+        foreach (var input in placement.Inputs)
+        {
+            if (readTables.TryGetValue(input.Shape, out var read))
+                read.Bind(binding, input);
+            else
+                binding.Table(input, Mapping(input.Shape));
+        }
         var storage = binding.Build().RequireValue();
         var feasibility = RelationQueryRealizationCompiler.Compile(plan, PostgresRelationQueryTargetProfile.Default,
             PostgresRelationQueryTargetProfile.Policy, RelationQueryResultObservability.NotRequested);
-        var compiler = new PostgresRelationQueryCompiler();
-        var bound = compiler.Realize(new(plan, feasibility, placement.Placement), storage);
-        var native = compiler.Compile(new RelationQueryNativeCompilationRequest(plan, bound, placement.Placement), storage);
+        var native = compiler.Compile(new RelationQueryBoundRealizationRequest(plan, feasibility, placement.Placement), storage);
         if (!native.IsSuccessful) throw new PostgresQueryPreparationException(compilation, native);
         var artifact = native.Artifacts.Single();
         return artifact;
