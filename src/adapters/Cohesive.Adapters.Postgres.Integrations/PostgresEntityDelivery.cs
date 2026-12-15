@@ -122,34 +122,68 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         if (entity != effect.Entity || plan.Request != request.Definition)
             throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(request));
         var target = Column(plan.Receipt, PostgresRelationQueryScalarType.Text);
-        var key = Column(plan.Key, PostgresRelationQueryScalarType.Text);
-        foreach (var field in plan.Input)
+        BindCore(target, plan.Key, plan.Input, plan.Conditions, effect.Record, effect.Prepare, request, receipt =>
+        {
+            var expected = effect.Reference(receipt);
+            if (string.IsNullOrWhiteSpace(expected))
+                throw new JsonException("Missing provider receipt reference.");
+            return (receipt, expected);
+        }, effect.Retains);
+    }
+
+    /// <summary>Bind a typed terminal success or refusal to one fenced completion transition.</summary>
+    /// <remarks>Project only recognized dispositions. Throw JsonException on an unknown response to defer it.</remarks>
+    public void Bind<TInput,TResult,TFailure,TDisposition,TOutcome>(
+        EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome> effect,
+        IdempotentJsonRequest<TInput,ProviderDecision<TResult,TFailure>> request,
+        Func<ProviderDecision<TResult,TFailure>,TDisposition> project)
+    {
+        ArgumentNullException.ThrowIfNull(effect);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(project);
+        if (entity != effect.Entity || effect.Request != request.Definition)
+            throw new ArgumentException("Delivery requires the declared entity and exact request contract.", nameof(request));
+        var key = Column(effect.Key, PostgresRelationQueryScalarType.Text);
+        BindCore("decision:" + key, effect.Key, effect.Input, effect.Conditions, effect.Record, effect.Prepare,
+            request, decision =>
+            {
+                var value = project(decision) ?? throw new JsonException("Missing provider disposition.");
+                return (value, value);
+            }, effect.Retains);
+    }
+
+    void BindCore<TInput,TResponse,TCompletion,TExpected,TOutcome>(string target, FieldPath identity,
+        IEnumerable<EffectInputField> fields, IEnumerable<EffectCondition> conditions,
+        Transition<TEntity,TCompletion,TOutcome> record,
+        Func<ObservationValue,(string Key, TInput Input)> prepare, IdempotentJsonRequest<TInput,TResponse> request,
+        Func<TResponse,(TCompletion Input, TExpected Expected)> project, Func<TEntity,string,TExpected,bool> retains)
+    {
+        var key = Column(identity, PostgresRelationQueryScalarType.Text);
+        foreach (var field in fields)
             if (!field.Source.TryGetDirectFieldName(out var name) || !mapping.FieldByName.ContainsKey(name))
-                throw new ArgumentException($"Unmapped provider input '{field.Source}'.", nameof(effect));
-        var predicate = string.Join(" AND ", plan.Conditions.Select(Predicate));
-        var transition = storage.PrepareTransition(entity, effect.Record);
+                throw new ArgumentException($"Unmapped provider input '{field.Source}'.", nameof(fields));
+        var predicate = string.Join(" AND ", conditions.Select(Predicate));
+        var transition = storage.PrepareTransition(entity, record);
         if (!receipts.Add(target))
-            throw new ArgumentException($"Duplicate delivery receipt {target}.", nameof(effect));
+            throw new ArgumentException($"Duplicate delivery receipt {target}.", nameof(fields));
         routes.Add(new(predicate, key, Deliver));
 
         async Task<bool> Deliver(EntitySnapshot claim, string pinnedKey, CancellationToken ct)
         {
-            var (providerKey, payload) = effect.Prepare(claim.Entity.Observation.Value);
+            var (providerKey, payload) = prepare(claim.Entity.Observation.Value);
             if (!string.Equals(providerKey, pinnedKey, StringComparison.Ordinal))
                 throw new OutstandingKeyChangedException();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(requestTimeout);
-            var result = await request.ExecuteAsync(providerKey, payload, timeout.Token).ConfigureAwait(false);
-            var expected = effect.Reference(result);
-            if (string.IsNullOrWhiteSpace(expected))
-                throw new JsonException("Missing provider receipt reference.");
+            var response = await request.ExecuteAsync(providerKey, payload, timeout.Token).ConfigureAwait(false);
+            var (result, expected) = project(response);
 
             return await storage.InTransactionAsync(async tx =>
             {
                 var applied = await transition.ApplyIfCurrentAsync(tx, context(ct), claim.PartitionKey,
                     claim.Entity.EntityId.Value, result, new(providerKey), claim.ConcurrencyToken).ConfigureAwait(false);
                 if (applied == null) return false;
-                if (!effect.Retains(applied.State, providerKey, expected))
+                if (!retains(applied.State, providerKey, expected))
                     throw new InvalidOperationException($"Transition did not retain the exact receipt and key for {target}.");
                 // We still hold the row lock. Make a dependent effect immediately eligible on commit.
                 var transaction = tx.Borrow(storage);
@@ -169,6 +203,9 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         EffectFieldTest.False => $"NOT e.{Column(condition.Field, PostgresRelationQueryScalarType.Boolean)}",
         EffectFieldTest.Empty => $"e.{Column(condition.Field, PostgresRelationQueryScalarType.Text)} = ''",
         EffectFieldTest.Nonempty => $"e.{Column(condition.Field, PostgresRelationQueryScalarType.Text)} <> ''",
+        EffectFieldTest.EqualsText when condition.ExpectedText is { Length: > 0 } label &&
+            label.All(ch => char.IsAsciiLetterOrDigit(ch) || ch == '_') =>
+            $"e.{Column(condition.Field, PostgresRelationQueryScalarType.Text)} COLLATE \"C\" = '{label}'",
         _ => throw new NotSupportedException($"Unsupported eligibility condition at '{condition.Node}'.")
     };
 

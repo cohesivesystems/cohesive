@@ -132,11 +132,10 @@ public sealed class ServiceImplementationPlan
     public void ImplementProcess<T>(ApiDefinition definition, ServiceSubjectApi<T> command) where T : struct, Enum
     {
         ArgumentNullException.ThrowIfNull(command);
-        var process = command.AtomicModel;
-        var dependencies = new ServiceDependencies().Process(process);
+        var (dependencies, process) = command.Requirements();
         Contribute(definition, () =>
         {
-            var required = dependencies.RepositoryRequirements(process.Definition.Definition);
+            var required = dependencies.RepositoryRequirements(process);
             RequireRepositories(required);
             RequireQueries(dependencies);
             ImplementServiceOperation(definition, command.Responses.Endpoint, command.Declaration, command.OperationId, required);

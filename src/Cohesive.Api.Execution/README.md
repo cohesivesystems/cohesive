@@ -530,3 +530,17 @@ The host supplies the declared operation. The caller supplies the instance and a
 success. Cancellation propagates. A missing, redacted or nonterminal result raises an invalid operation
 error. Incompatible JSON raises a decoding error. Record constructor requirements and enum converters
 apply. Reusing an identity does not itself make ephemeral side effects durable.
+
+### Commands with a route subject and JSON body
+
+A subject group can mix route-only commands, commands with JSON input and protected reads.
+Supply a typed projection to declare the body and form the atomic Process input.
+
+```csharp
+.Post("renew", "/books/{id}/renew", renew,
+    (string id, Renewal body) => new RenewBook(id, body.Days))
+```
+
+The route supplies the subject. The shared HTTP reader rejects invalid JSON or a null body
+with 400 and unsupported media with 415 before calling the projection. Use the Process
+for business rules and the group's normal outcome mapping for its result.

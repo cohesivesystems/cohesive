@@ -161,10 +161,12 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
         return request;
     }
 
-    internal RequestContractReference ForEntityEffect()
+    internal RequestContractReference ForEntityEffect(bool decision = false)
     {
-        if (failures.Count != 0)
-            throw new NotSupportedException("Entity receipt transitions require a single terminal result.");
+        if (failures.Count != (decision ? 1 : 0))
+            throw new NotSupportedException(decision
+                ? "Entity decisions require exactly one declared terminal failure."
+                : "Entity receipt transitions require a single terminal result.");
         var contract = LowerRecoverable().Request;
         Owner.Freeze();
         return contract;

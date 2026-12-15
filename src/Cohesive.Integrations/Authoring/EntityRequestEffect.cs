@@ -18,7 +18,9 @@ public enum EffectFieldTest
     /// <summary>No reference is recorded.</summary>
     Empty,
     /// <summary>A reference is present.</summary>
-    Nonempty
+    Nonempty,
+    /// <summary>Exact text or serialized enumeration value.</summary>
+    EqualsText
 }
 
 /// <summary>A necessary state check with its source admission node, when derived.</summary>
@@ -27,6 +29,9 @@ public enum EffectFieldTest
 /// <param name="Node">Guard identity, or null for an implicit receipt or obligation test.</param>
 public sealed record EffectCondition(FieldPath Field, EffectFieldTest Test, ExecutionNodeId? Node)
 {
+    /// <summary>Expected stored value for an equality condition.</summary>
+    public string? ExpectedText { get; internal init; }
+
     internal bool Matches(ObservationValue row)
     {
         if (!row.TryGetField(Field, out var value))
@@ -35,6 +40,7 @@ public sealed record EffectCondition(FieldPath Field, EffectFieldTest Test, Exec
         {
             EffectFieldTest.True or EffectFieldTest.False when value.Kind == ObservationValueKind.Bool =>
                 value.Bool == (Test == EffectFieldTest.True),
+            EffectFieldTest.EqualsText when value.String is { } literal => literal == ExpectedText,
             EffectFieldTest.Empty or EffectFieldTest.Nonempty when value.String is { } text =>
                 (text.Length == 0) == (Test == EffectFieldTest.Empty),
             _ => throw new InvalidOperationException($"Invalid effect field '{Field}' for {Test}.")
@@ -94,8 +100,10 @@ public sealed record EntityRequestDefinition(RequestContractReference Request, E
         row.TryGetField(field, out var value) && value.String is { } text
             ? text : throw new InvalidOperationException($"Missing text at '{field}'.");
 
-    internal ObservationValue Project(ObservationValue row) =>
-        ObservationValue.FromFieldAssignments(Input.Select(field => new KeyValuePair<FieldPath,ObservationValue>(
+    internal ObservationValue Project(ObservationValue row) => Project(row, Input);
+
+    internal static ObservationValue Project(ObservationValue row, ImmutableArray<EffectInputField> input) =>
+        ObservationValue.FromFieldAssignments(input.Select(field => new KeyValuePair<FieldPath,ObservationValue>(
             field.Target, row.TryGetField(field.Source, out var value)
                 ? value : throw new InvalidOperationException($"Missing input field '{field.Source}'."))));
 }
@@ -181,17 +189,8 @@ public static class EntityEffects
         if (definition.MachineBinding != null)
             throw new NotSupportedException("Entity request eligibility does not cover machine edges.");
 
-        var author = new ExpressionAuthoring();
-        var source = author.Input<TEntity>("entity");
-        author.Clr.Shape<TInput>();
+        var (author, fields) = Inputs(input);
         author.Clr.Shape<TReceipt>();
-        var projection = new ExpressionLowerer(author.Clr.ResolveMemberPath)
-            .LowerProjection(input, [source], "request/input").RequireValue();
-        var fields = projection.Assignments.Select(a => a.Value is FieldExpr field && field.Binding == source.Id
-            && field.Path.TryGetDirectFieldName(out _) && a.Target.TryGetDirectFieldName(out _)
-            ? new EffectInputField(field.Path, a.Target)
-            : throw new NotSupportedException($"Request input '{a.Target}' requires a direct field.")).ToImmutableArray();
-
         var providerKey = Direct(key);
         var target = Direct(receipt);
         var response = Direct(reference);
@@ -206,7 +205,7 @@ public static class EntityEffects
 
         RequireScalar(providerKey, ScalarTypeKind.String);
         foreach (var condition in conditions.Values)
-            RequireScalar(condition.Field, condition.Test is EffectFieldTest.Empty or EffectFieldTest.Nonempty
+            RequireScalar(condition.Field, condition.Test is EffectFieldTest.Empty or EffectFieldTest.Nonempty or EffectFieldTest.EqualsText
                 ? ScalarTypeKind.String : ScalarTypeKind.Bool);
 
         var contract = request.ForEntityEffect();
@@ -230,12 +229,58 @@ public static class EntityEffects
 
         void Add(EffectCondition condition)
         {
-            if (!conditions.TryAdd(condition.Field, condition) && conditions[condition.Field].Test != condition.Test)
+            if (!conditions.TryAdd(condition.Field, condition) && (conditions[condition.Field].Test != condition.Test ||
+                conditions[condition.Field].ExpectedText != condition.ExpectedText))
                 throw new ArgumentException($"Contradictory eligibility conditions on '{condition.Field}'.");
         }
     }
 
-    static EffectCondition Condition(TransitionStateCondition term)
+    static (ExpressionAuthoring Author, ImmutableArray<EffectInputField> Fields) Inputs<TEntity,TInput>(
+        Expression<Func<TEntity,TInput>> input)
+    {
+        var author = new ExpressionAuthoring();
+        var source = author.Input<TEntity>("entity");
+        author.Clr.Shape<TInput>();
+        var projection = new ExpressionLowerer(author.Clr.ResolveMemberPath)
+            .LowerProjection(input, [source], "request/input").RequireValue();
+        var fields = projection.Assignments.Select(a => a.Value is FieldExpr field && field.Binding == source.Id
+            && field.Path.TryGetDirectFieldName(out _) && a.Target.TryGetDirectFieldName(out _)
+            ? new EffectInputField(field.Path, a.Target)
+            : throw new NotSupportedException($"Request input '{a.Target}' requires a direct field.")).ToImmutableArray();
+
+        return (author, fields);
+    }
+
+    /// <summary>Record either a successful receipt or a declared terminal refusal as a typed disposition.</summary>
+    /// <remarks>Use direct mapped input fields. The transition must leave the guarded pending state.
+    /// The retained projection must equal the full disposition, including any receipt, by value.</remarks>
+    public static EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome> DecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome>(
+        this DomainEntity<TEntity> entity, RequestHandle<TInput,TResult> request,
+        Expression<Func<TEntity,string>> key, Expression<Func<TEntity,TInput>> input,
+        Transition<TEntity,TDisposition,TOutcome> record, Func<TEntity,TDisposition> retained)
+        where TEntity : class where TInput : notnull where TResult : notnull where TDisposition : notnull
+    {
+        ArgumentNullException.ThrowIfNull(entity);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(record);
+        ArgumentNullException.ThrowIfNull(retained);
+        var definition = record.Definition;
+        if (!record.IsValid || definition.SubjectCreation != null || definition.MachineBinding != null ||
+            definition.Observation != ValueContract.FromShape(entity.Definition.Shape))
+            throw new ArgumentException("Completion must target the existing, non-machine entity.", nameof(record));
+        var (author, fields) = Inputs(input);
+        var identity = FieldPath.Capture(key, author.Clr.ResolveMemberPath);
+        if (!identity.TryGetDirectFieldName(out var name) || !entity.Definition.Fields.Any(f =>
+            f.Name.Value == name && f.Type is ScalarTypeRef { Kind: ScalarTypeKind.String } &&
+            f.Cardinality == FieldCardinality.Single && f.Nullability == FieldNullability.NonNullable))
+            throw new ArgumentException("Use a required direct text key.", nameof(key));
+        var conditions = definition.StateConditions().Select(term => Condition(term, decision: true)).ToImmutableArray();
+        if (conditions.IsEmpty)
+            throw new ArgumentException("Decision delivery requires a pending state guard.", nameof(record));
+        return new(entity, request.ForEntityEffect(decision: true), identity, fields, conditions, record, retained);
+    }
+
+    static EffectCondition Condition(TransitionStateCondition term, bool decision = false)
     {
         var (id, predicate) = term;
         return predicate switch
@@ -246,11 +291,20 @@ public static class EntityEffects
                 when b.Left is FieldExpr left && Empty(b.Right) => Text(left, b.Operator),
             BinaryExpr { Operator: BinaryOperator.Eq or BinaryOperator.Ne } b
                 when b.Right is FieldExpr right && Empty(b.Left) => Text(right, b.Operator),
+            BinaryExpr { Operator: BinaryOperator.Eq, Left: FieldExpr field } comparison
+                when decision && Literal(comparison.Right) is { Length: > 0 } text =>
+                new(field.Path, EffectFieldTest.EqualsText, id) { ExpectedText = text },
             _ => throw new NotSupportedException($"Admission '{id}' requires a direct flag or empty text comparison.")
         };
 
         EffectCondition Text(FieldExpr field, BinaryOperator op) =>
             new(field.Path, op == BinaryOperator.Eq ? EffectFieldTest.Empty : EffectFieldTest.Nonempty, id);
+        static string? Literal(Expr value) => value switch
+        {
+            ConstantExpr c => c.Value.String,
+            LiteralExpr l => l.Value.String,
+            _ => null
+        };
         static bool Empty(Expr value) => value is ConstantExpr { Value.String: "" } or LiteralExpr { Value.String: "" };
     }
 }

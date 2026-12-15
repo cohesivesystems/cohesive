@@ -103,3 +103,30 @@ WHERE tenant = $1 AND job_id = $2
 A row without a known pin needs manual reconciliation before it can be requeued.
 
 Index the partition, due time and entity id in that order. For mostly completed workloads consider a partial index restricted to outstanding work. Check the plan against representative data and ensure the predicate covers every bound route.
+
+### Terminal decisions without a receipt
+
+Use a decision effect when a provider declares one terminal failure alongside success.
+For example, a renderer may decline a job. An empty reference alone cannot identify pending work.
+
+```csharp
+var effect = jobs.DecisionEffect(render,
+    key: j => j.Key, input: j => new Input(j.Id), record: complete,
+    retained: j => new Disposition(j.State, j.Reference));
+routes.Bind(effect, provider, result => result switch
+{
+    ProviderDecision<Receipt, Refusal>.Accepted ok =>
+        new Disposition(DecisionState.Accepted, ok.Receipt.Reference),
+    ProviderDecision<Receipt, Refusal>.Rejected { Reason.Code: "declined" } =>
+        new Disposition(DecisionState.Refused, ""),
+    _ => throw new JsonException()
+});
+```
+
+Guard the transition with a pending condition such as `j.State == DecisionState.Pending`.
+PostgreSQL supports direct text labels consisting of ASCII letters, digits and underscores,
+including string-serialized enums. All state guards determine eligibility. After applying
+the transition the worker checks that the key is unchanged, the row left the pending state
+and the retained projection equals the entire decision by value. Use a record with value
+equality and validate provider fields in the projection. Unknown replies must never be
+translated to a refusal. The same leases, lookup, key pinning and version fencing apply.
