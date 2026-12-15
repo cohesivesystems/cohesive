@@ -100,7 +100,7 @@ public sealed partial class RootedRelation<TResult>
         internal TResult[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
             int limit, CancellationToken token, TypedPlan? typed, RootedRelation<TResult> relation)
         {
-            var roots = inputs[parent.Start].Rows;
+            var roots = inputs[parent.Start].Rows.Materialize();
             long occurrences = (long)roots.Length * (1 + parent.Lookups.Count);
             foreach (var child in children)
                 occurrences += (long)inputs[child.Start].Rows.Length * (1 + child.Lookups.Count);

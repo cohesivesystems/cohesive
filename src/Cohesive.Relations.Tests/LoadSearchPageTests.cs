@@ -42,6 +42,55 @@ public sealed class LoadSearchPageTests
         }
     }
 
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(3, 3)]
+    [InlineData(1100, 1102)]
+    [InlineData(2, 4)]
+    public void PagePositionsAndExpandedEvidenceMatchAdmissionOrder(int capacity, int count)
+    {
+        var shape = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
+            .AddShape<Customer>().BuildResult().GetShape<Customer>();
+        var admit = RootedInputAdmission<Customer>.PrepareValue(shape, capacity, compact: true);
+        var builder = new AdmittedRows.Builder(capacity, "Id");
+        for (var i = 0; i < count; i++)
+        {
+            var id = $"c{count - i}";
+            builder.Add(id, admit(new(id, $"name{i}")));
+        }
+        var snapshot = builder.Finish();
+        var evidence = snapshot.Materialize();
+        Assert.Equal(count, snapshot.Length);
+        Assert.Equal(count, evidence.Length);
+        for (var i = 0; i < count; i++)
+        {
+            Assert.Equal($"c{count - i}", snapshot[i].Id);
+            Assert.Equal($"name{i}", snapshot[i].Value.GetProperty("Name").String);
+            Assert.Equal(snapshot[i], evidence[i]);
+        }
+        Assert.Throws<IndexOutOfRangeException>(() => snapshot[count]);
+    }
+
+    [Fact]
+    public void MixedRowsRetainTheCompactPrefixAndExplicitKeys()
+    {
+        var shape = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
+            .AddShape<Customer>().BuildResult().GetShape<Customer>();
+        var admit = RootedInputAdmission<Customer>.PrepareValue(shape, 3, compact: true);
+        var builder = new AdmittedRows.Builder(3, "Id");
+        var first = admit(new("b", "First"));
+        builder.Add("b", first);
+        builder.Add("a", ObservationValue.FromObject(new Customer("a", "Second")));
+        builder.Add("c", admit(new("c", "Third")));
+        var evidence = builder.Finish().Materialize();
+        Assert.Equal(["b", "a", "c"], evidence.Select(row => row.Id));
+        Assert.Equal(["First", "Second", "Third"], evidence.Select(row => row.Value.GetProperty("Name").String));
+
+        var custom = new AdmittedRows.Builder(1, null);
+        custom.Add("external", first);
+        Assert.Equal("external", custom.Finish()[0].Id);
+    }
+
     [Fact]
     public void CompactAdmissionPreservesValidationAndPreviouslyCapturedValues()
     {

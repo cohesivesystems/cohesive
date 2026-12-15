@@ -1,5 +1,6 @@
 using BenchmarkDotNet.Running;
 
+if (args is ["--page-admission-allocations"]) return Cohesive.Relations.Benchmarks.PageAdmissionProfile.Run();
 if (args is ["--relation-dto-profile", .. var dtoArgs]) return Cohesive.Relations.Benchmarks.RelationDtoWarmProfile.Run(dtoArgs);
 
 if (args is ["--nested-layout-profile", .. var profileArgs]) return Cohesive.Relations.Benchmarks.NestedLayoutProfile.Run(profileArgs);

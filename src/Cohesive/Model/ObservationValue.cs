@@ -735,6 +735,14 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         int next;
 
         internal bool Full => next == text.Length;
+        internal int Width => layout.Count;
+        internal bool TryOrdinal(string field, out int ordinal) => layout.TryGetOrdinal(field, out ordinal);
+
+        internal (string Id, ObservationValue Value) Row(int position, int identity)
+        {
+            var offset = position * layout.Count;
+            return (text[offset + identity]!, new(this, offset));
+        }
 
         internal ObservationValue Append(ReadOnlySpan<ObservationValue> row)
         {
@@ -769,6 +777,9 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
             return new(layout, ImmutableCollectionsMarshal.AsImmutableArray(fields), fields.Length, 0);
         }
     }
+
+    internal ScalarPage? PageAt(int position) =>
+        reference is ScalarPage page && scalar.Int64 == (long)position * page.Width ? page : null;
 
     ObservationValue(ScalarPage page, int offset)
     {

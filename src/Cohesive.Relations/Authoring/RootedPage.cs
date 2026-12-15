@@ -167,7 +167,7 @@ public sealed partial class RootedRelation<TResult>
         }
 
         var admittedRoots = rootRows.DrainToImmutable();
-        var inputs = new Dictionary<ValueBindingId, PageInput> { [contract.Sources[0].Binding] = new(admittedRoots, null) };
+        var inputs = new Dictionary<ValueBindingId, PageInput> { [contract.Sources[0].Binding] = new(new AdmittedRows(admittedRoots), null) };
         List<RootDependency>? dependencies = null;
         var dependencyCount = 0;
         var pending = contract.Traversals.ToList();
@@ -249,7 +249,7 @@ public sealed partial class RootedRelation<TResult>
         void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, PageOwners> requests)
         {
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
-            var rows = sources.Snapshot(edge.Input.Id);
+            var rows = sources.PageRows(edge.Input.Id);
             var owners = new PageOwners[rows.Length];
             for (var i = 0; i < rows.Length; i++)
             {
@@ -293,9 +293,9 @@ public sealed partial class RootedRelation<TResult>
     }
 
     // Keep the admitted snapshot authoritative. Only traversal owners need parallel storage.
-    sealed class PageInput(ImmutableArray<(string Id, ObservationValue Value)> rows, PageOwners[]? owners)
+    sealed class PageInput(AdmittedRows rows, PageOwners[]? owners)
     {
-        public ImmutableArray<(string Id, ObservationValue Value)> Rows => rows;
+        public AdmittedRows Rows => rows;
         public PageOwners Owners(int index) => owners is null ? new(rows[index].Id) : owners[index];
     }
 

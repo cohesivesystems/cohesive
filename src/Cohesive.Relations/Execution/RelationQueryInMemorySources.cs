@@ -83,6 +83,7 @@ public sealed class RelationQueryInMemorySources
     internal bool CompactSnapshots { get; init; }
     internal bool UsesDefaultPlacement => !explicitPlacement;
     internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input].EvidenceRows();
+    internal AdmittedRows PageRows(RelationQueryInputId input) => sources[input].PageRows;
     internal OwnerScopedChildIndex? BoundChildren(RelationQueryInputId input) => sources[input].Children;
     internal IRelationRequirementGapPolicy? GapPolicy { get; private set; }
 
@@ -228,11 +229,12 @@ public sealed class RelationQueryInMemorySources
         var count = rows switch { T[] array => array.Length, List<T> list => list.Count, _ => 0 };
         var capacity = count <= maximumRows ? count : 0;
         var admit = prepareScalarReaders ? RootedInputAdmission<T>.PrepareValue(graphShape, capacity, CompactSnapshots) : null;
-        var snapshot = children is null ? ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>(capacity) : null;
+        var snapshot = new AdmittedRows.Builder(capacity,
+            CompactSnapshots && !ownerScoped && rowKey is null ? field : null);
         var keys = children is null ? new HashSet<string>(capacity, StringComparer.Ordinal) : null;
         foreach (var row in rows)
         {
-            if ((children?.Count ?? snapshot!.Count) == maximumRows)
+            if ((children?.Count ?? snapshot.Count) == maximumRows)
                 throw new ArgumentException($"Source '{input.Node}' exceeds its row limit of {maximumRows}.", nameof(rows));
             ArgumentNullException.ThrowIfNull(row);
             var value = admit is null ? Observation.Create(graphShape, ObservationValue.FromObject(row)).Value : admit(row);
@@ -259,7 +261,7 @@ public sealed class RelationQueryInMemorySources
             }
             if (!keys!.Add(id))
                 throw new ArgumentException($"Source '{input.Node}' has duplicate identities.", nameof(rows));
-            snapshot!.Add((id, value));
+            snapshot.Add(id, value);
         }
         explicitPlacement |= shape is not null;
         if (ownerScoped)
@@ -273,13 +275,14 @@ public sealed class RelationQueryInMemorySources
             ConfigurePlacement(shape is null ? placement.Place(set, source) : placement.Place(set, source, shape), field);
         else
             ConfigurePlacement(shape is null ? placement.Place(input.Traversal!, source) : placement.Place(input.Traversal!, source, shape), field);
-        sources.Add(input.Id, new(snapshot?.DrainToImmutable() ?? [], children));
+        sources.Add(input.Id, new(snapshot.Finish(), children));
         return this;
     }
 
-    readonly record struct BoundSource(ImmutableArray<(string Id, ObservationValue Value)> Rows, OwnerScopedChildIndex? Children)
+    readonly record struct BoundSource(AdmittedRows Rows, OwnerScopedChildIndex? Children)
     {
-        internal ImmutableArray<(string Id, ObservationValue Value)> EvidenceRows() => Children?.EvidenceRows() ?? Rows;
+        internal AdmittedRows PageRows => Children is null ? Rows : new(Children.EvidenceRows());
+        internal ImmutableArray<(string Id, ObservationValue Value)> EvidenceRows() => PageRows.Materialize();
     }
 
     readonly record struct MemoryInput(RelationQuerySourceInputContract? Source, RelationQueryTraversalInputContract? Traversal)

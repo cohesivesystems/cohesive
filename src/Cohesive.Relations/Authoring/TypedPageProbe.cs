@@ -116,7 +116,7 @@ public sealed partial class RootedRelation<TResult>
     sealed class TypedPlan(Branch parent, FactoryPlan root, Child[] children)
     {
         internal TResult[]? Project(ImmutableArray<(string Id, ObservationValue Value)> roots,
-            (ImmutableArray<(string Id, ObservationValue Value)> Rows, ILookup<string, int> Positions)[] groups,
+            (AdmittedRows Rows, ILookup<string, int> Positions)[] groups,
             ObservationValue[] slots, Func<Branch, ObservationValue, bool> read)
         {
             var documents = new TResult[roots.Length];
