@@ -58,7 +58,8 @@ Look up a suggested method by its qualified name to see its overloads.
 
 Use `learn(query: "atomic commands")` then `learn(topic: "atomic-service", full: true)` for the
 [library example](../../../eng/examples/atomic-service/Program.cs). It issues a card and debits one credit
-atomically, then checks a protected read on a separate host. Set `LIBRARY_DB` to a disposable
+atomically. Use `learn(example: "TryTransition")` to see how the Process acknowledges a repeated suspension
+and `learn(example: "GetMany")` for a protected list scoped to the caller’s campus. Set `LIBRARY_DB` to a disposable
 PostgreSQL database and run `dotnet run --project eng/examples/atomic-service`.
 
 Run the [studio example](../../../eng/examples/entity-delivery/Program.cs) with

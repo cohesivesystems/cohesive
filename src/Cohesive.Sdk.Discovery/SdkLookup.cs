@@ -87,6 +87,8 @@ internal sealed class SdkLookup
         ("Cohesive.Integrations", "BindIdempotentJson" or "RequestEffect") => true,
         ("Cohesive.Adapters.Postgres.Integrations", "DeliverFrom") => true,
         ("Cohesive.Transitions", "Requires" or "CreatesFrom") => true,
+        ("Cohesive.Processes", "Transition" or "TryTransition") => member.ContainingType?.Name == "ProcessContext",
+        ("Cohesive.Api.Execution", "Get" or "GetMany") => member.ContainingType?.Name == "ServiceSubjectBuilder",
         ("Cohesive.Adapters.Postgres", "InTransactionAsync" or "PrepareTransition" or "PostgresLocalTransaction") => true,
         ("Cohesive.Adapters.Postgres", "ApplyAsync") => member.ContainingType?.Name == "PostgresLocalTransition",
         _ => false
@@ -118,6 +120,8 @@ internal sealed class SdkLookup
     static bool Sibling(string left, string right)
     {
         var (stem, longer) = left.Length <= right.Length ? (left, right) : (right, left);
+        if (longer.StartsWith("Try", StringComparison.Ordinal) && longer.AsSpan(3).SequenceEqual(stem))
+            return true;
         if (stem.Length == longer.Length || !longer.StartsWith(stem, StringComparison.Ordinal))
             return false;
         return char.IsUpper(longer[stem.Length]) || longer.AsSpan(stem.Length).SequenceEqual("s");

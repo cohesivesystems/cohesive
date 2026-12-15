@@ -11,6 +11,7 @@ using Cohesive.Model;
 using Cohesive.Prelude;
 using Cohesive.Processes.Authoring;
 using Cohesive.Processes.IR;
+using Cohesive.Relations.Authoring;
 using Cohesive.Storage;
 using Cohesive.Transitions.Authoring;
 using Npgsql;
@@ -19,6 +20,7 @@ using static Library;
 record Member(string Id, string Campus, int Credits);
 record Card(string Id, string Campus, bool Active);
 record CardStatus(bool Active);
+record SuspendedCard(string Id);
 enum Admission { Accepted, Missing, Conflict }
 
 static class Library
@@ -39,7 +41,9 @@ static class Library
             .Set(new("credit"), m => m.Credits, (m, _) => m.Credits - 1).Return(true));
 
     public static readonly Transition<Card, Unit, bool> Suspend = Cards.Transition<bool>(
-        new("library/suspend"), new("1"), t => t.Set(c => c.Active, false).Return(true));
+        new("library/suspend"), new("1"), t => t
+            .Requires(c => c.Active, _ => false)
+            .Set(c => c.Active, false).Return(true));
 }
 
 #region PointRead
@@ -64,6 +68,7 @@ sealed partial class IssueCard : ProcessModel<string, Admission>
 }
 #endregion PointRead
 
+#region TryTransition
 [Process("library/suspend-card", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
 sealed partial class SuspendCard : ProcessModel<string, Admission>
 {
@@ -72,10 +77,12 @@ sealed partial class SuspendCard : ProcessModel<string, Admission>
         var card = await process.PointRead(Cards, input);
         if (card.Entity == null)
             return Admission.Missing;
-        var suspended = await process.Transition(Suspend, input);
+        // Suspend returns false when already inactive. Both outcomes acknowledge the request.
+        var changed = await process.TryTransition(Suspend, input);
         return Admission.Accepted;
     }
 }
+#endregion TryTransition
 
 #region Subjects
 sealed class CardApi : ApiBindingModel
@@ -83,13 +90,20 @@ sealed class CardApi : ApiBindingModel
     public CardApi()
     {
         var issue = new IssueCard();
+        #region GetMany
+        var suspended = new QueryModelBuilder().WithInput<string>("campus")
+            .Array("library/suspended", (q, campus) => q.Source(Cards)
+                .Where(c => c.Campus == campus.Value && !c.Active)
+                .Select(c => new SuspendedCard(c.Id)));
         var service = Service.Define(new("library/cards"), new("1"), issue.Provenance)
             .Subjects<Admission>(new("cards.write"), TimeSpan.FromSeconds(5),
                 r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict))
             .Post("issue", "/cards/{id}/issue", issue)
             .Post("suspend", "/cards/{id}/suspend", new SuspendCard())
             .Get("status", "/cards/{id}", Cards, new("cards.read"), c => new CardStatus(c.Active))
+            .GetMany("suspended", "/suspended-cards", suspended, new("cards.read"))
             .Build();
+        #endregion GetMany
         Bindings.BindAtomic(new("library", "north"),
             new IdentityServiceInvocationAuthorization("campus", new("Campus")), service);
     }
@@ -178,7 +192,7 @@ static class Program
             CREATE TABLE {schema}.cards (id text, campus text, active boolean NOT NULL,
                 observation_version bigint NOT NULL, PRIMARY KEY(campus,id));
             INSERT INTO {schema}.members VALUES ('ada','north',2,0), ('lin','north',0,0);
-            INSERT INTO {schema}.cards VALUES ('sam','south',true,0);
+            INSERT INTO {schema}.cards VALUES ('sam','south',false,0);
             """);
         await setup.ExecuteNonQueryAsync();
         try
@@ -199,7 +213,18 @@ static class Program
             await Expect(read.GetAsync("/cards/sam"), HttpStatusCode.NotFound);
             if (await read.GetFromJsonAsync<CardStatus>("/cards/ada") != new CardStatus(true))
                 throw new InvalidOperationException("Expected an active card.");
+            await Expect(write.GetAsync("/suspended-cards"), HttpStatusCode.Forbidden);
+            await Expect(write.PostAsync("/cards/missing/suspend", null), HttpStatusCode.NotFound);
+            if (await read.GetFromJsonAsync<SuspendedCard[]>("/suspended-cards") is not [])
+                throw new InvalidOperationException("The south campus card must be excluded.");
+
             await Expect(write.PostAsync("/cards/ada/suspend", null), HttpStatusCode.Accepted);
+            await using var version = db.CreateCommand($"SELECT observation_version FROM {schema}.cards WHERE id = 'ada'");
+            var suspendedVersion = await version.ExecuteScalarAsync();
+            await Expect(write.PostAsync("/cards/ada/suspend", null), HttpStatusCode.Accepted);
+            if (!Equals(suspendedVersion, await version.ExecuteScalarAsync())
+                || await read.GetFromJsonAsync<SuspendedCard[]>("/suspended-cards") is not [{ Id: "ada" }])
+                throw new InvalidOperationException("Repeated suspension must leave one unchanged card.");
             await Expect(write.PostAsync("/cards/ada/issue", null), HttpStatusCode.Accepted);
             await using var credits = db.CreateCommand($"SELECT credits FROM {schema}.members WHERE id = 'ada'");
             if (await read.GetFromJsonAsync<CardStatus>("/cards/ada") != new CardStatus(false)

@@ -34,8 +34,7 @@ public static class DevelopmentMcpServer
         {
             if (full || query is not null)
                 throw new ArgumentException("Use example alone or with its topic. Omit query and full.");
-            var match = SdkCatalog.FindExample(example, topic);
-            return new(Version, $"{SdkCatalog.Get(match.Topic).Card}\n{match.Guidance}\n{match.Code}");
+            return new(Version, SdkCatalog.FindExample(example, topic).Snippet);
         }
         topic ??= "capabilities";
         // Keep index/search validation and full examples identical to the CLI.
