@@ -489,7 +489,7 @@ compiler messages remain text.
 
 #### Resident browser preview
 
-**Integration plan for [#875](https://github.com/cohesivesystems/cohesive/issues/875),
+**Scope of [#875](https://github.com/cohesivesystems/cohesive/issues/875),
 [#876](https://github.com/cohesivesystems/cohesive/issues/876) and
 [#877](https://github.com/cohesivesystems/cohesive/issues/877).** Keep
 stateless JSON preview available. Specialize the internal TypeScript ↔ Wasm
@@ -527,6 +527,60 @@ and the `snapshots`, `sparse-876` and `binary-877` reports under
 `benchmarks/order-fulfillment/runtime-performance/wasm-preview/` in that
 repository. Use `binary-877/batches.json` for the table above.
 
+**Integrated measurements.** The #882 and #884 contracts are present in
+both arms. On Apple M5 Max, Node 26.3.1, Rust 1.98.1 and Lean 4.36.0,
+the ten artifact hashes matched the earlier #877 matrix. These local
+medians in µs pool nine warmed batch averages per run order. Each
+successful reservation emits a record. JSON and binary use one release
+Wasm build. Both rebuilt columns include applying changes in JavaScript.
+Prepared measurements use separate instrumented builds without transport.
+
+| Model | Native sparse | Wasm sparse | Stateless | Resident full JSON | JSON rebuilt | Binary delta | Binary rebuilt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 0.49 | 0.46 | 4.37 | 3.37 | 3.17 | 1.08 | 1.15 |
+| 16 fields | 0.49 | 0.47 | 10.41 | 5.17 | 3.22 | 1.06 | 1.14 |
+| 64 fields | 0.48 | 0.47 | 36.26 | 13.27 | 3.30 | 1.09 | 1.22 |
+| 1 KiB text | 0.48 | 0.46 | 5.91 | 4.15 | 3.20 | 1.05 | 1.12 |
+| 16 KiB text | 0.48 | 0.48 | 21.48 | 12.66 | 3.22 | 1.07 | 1.14 |
+| 27 guards | 1.26 | 1.26 | 5.26 | 4.27 | 4.18 | 1.89 | 1.99 |
+| 99 guards | 3.60 | 3.64 | 7.84 | 6.80 | 6.64 | 4.39 | 4.48 |
+| 64 fields and 99 guards | 3.59 | 3.65 | 39.71 | 16.93 | 6.73 | 4.37 | 4.49 |
+| 8 extra writes | 0.75 | 0.68 | 10.56 | 5.29 | 4.58 | 1.59 | 1.73 |
+| 32 extra writes | 1.37 | 1.30 | 36.56 | 13.95 | 9.60 | 3.73 | 6.94 |
+
+Use the `cohesive-evals` scaling fixtures and `snapshots/compare.mjs`
+in a disposable build. Substitute the integrated guest for both guests
+in the #877 harness, enable `{ binary: true }` on the measured binding
+and disable it on the sparse JSON control. Compare each SDK result to the
+independent stock calculation. The `binary-877/wire.mjs` specialization
+also checks bytes directly. The control command and delta shrank from
+33 and 159 bytes to 10 and 45 bytes. Generated encode/decode cost
+0.17/0.21 µs versus 0.14/0.17 µs for handwritten inventory code.
+Business rejection took 0.50 µs versus 1.83 µs with sparse JSON.
+A quantity outside the refinement took 4.89 versus 4.97 µs including
+throwing a typed error. Binary retains JSON for the issue list.
+
+Cold load in a fresh Node process took 6.8–8.4 ms across models.
+The median first delta cost 31–80 µs more than the second across
+30 fresh instances per model after warmup. Dividing that difference by
+the savings per rebuilt preview estimates 15–36 calls per loaded model
+to recover setup versus sparse JSON. After setup, one binary call per
+handle including pin, rebuild and disposal beat stateless in all ten cases.
+The control took 2.91 µs. A counting allocator observed 95–16,495 live
+bytes per handle across models with 1,023 held. Live guest bytes returned
+to baseline after disposal. Linear memory and process RSS can stay high.
+Wasm and runtime JS together grew by 27,640 bytes after separate gzip
+compression versus #884. With 32 extra writes the prepared native sparse
+path took 1.37 µs versus 1.26 µs for a full row. Keep native commits
+on the full path and require explicit opt-in for binary deltas.
+
+Release SHA-256 digests for this run were
+`8eed04057015a1e8a0af216f33469261fd3a5c127ae4b0789ae6060255840e70`
+(Wasm) and
+`2e9276e480bcdcffe523ce9f076ae0bc1ce9108da409fb95e73bf7d0df8d220c`
+(runtime.js). Timing in Node leaves browser device and workload selection
+open. Chrome checks semantics. PostgreSQL G0 checks native execution only.
+
 **Acceptance criteria before enabling binary preview by default**
 
 1. **Bind once.** After model admission derive one checked, versioned layout
@@ -561,17 +615,26 @@ repository. Use `binary-877/batches.json` for the table above.
    size. Include eventful and failing commands alongside the success cases.
    Choose the default from end-to-end costs at realistic reuse counts.
 
-**Integration conflict.** Port the prototype's sparse evaluator onto
-[transitions.rs](../../rust/src/plan/transitions.rs) while retaining
-the generated `Decision` and `Address` projections. Its handwritten
-`ResultBody` and former address type predate those projections. Keep
-[Wasm](../../rust/src/wasm.rs) on the shared strict decoder and validation
-rules, and preserve [TypeScript](../../rust/browser/runtime.ts) problem
-classification when adding the resident methods. The prototype still
-uses JSON for validation issues and nonempty references inside binary
-replies. Include those paths in parity and timing checks.
+**Implementation.** The [SDK](../../rust/README.md#generated-preview-codec)
+defaults to JSON. The opt-in codec projects Lean's `SlotKind` and
+`PreviewLayout` into Rust and TypeScript. The first delta on a loaded
+instance requests the layout. Wasm memoizes even the unsupported case.
+The [evaluator](../../rust/src/plan/transitions.rs) shares guard and body
+evaluation between candidate rows and staged writes. The full result
+retains the generated `Decision` and `Address`. The generated `Delta`
+has a required `changes` map in place of `after`. Input failures use the
+same `Issues` contract, including the ordered prefix and truncation bit.
+A malformed frame fails independently of validation and domain rejection.
 
-#### Workflow and process projection
+The C# [reference interpreter](../../src/Cohesive.Transitions/Execution/TransitionReferenceInterpreter.cs)
+and [decision](../../src/Cohesive.Transitions/Execution/TransitionDecision.cs)
+distinguish a candidate from a committable patch. This distinction matters
+in preview. Only a valid candidate can supply changes. Even a successful
+preview restores the original snapshot. Rejections have no writes or events.
+The [Wasm ABI](../../rust/src/wasm.rs) adds instance-local ownership and
+disposal. No resident preview can commit to the repository.
+
+#### Workflow and process projection#### Workflow and process projection
 
 [Workflow projection](../Cohesive/Portable/WorkflowJson.lean) writes a
 `Flow Next` layer after projecting its children. Rust ties those recursive
@@ -724,7 +787,7 @@ rustfmt --edition 2024 ../rust/src/plan/codec.rs
 runtime=../rust/browser/runtime.ts
 generated=$(mktemp)
 lake env lean --run Codegen/Codecs.lean --typescript > "$generated"
-sed '1,/^\/\/ End generated diagnostics$/d' "$runtime" >> "$generated"
+sed '1,/^\/\/ End generated contracts$/d' "$runtime" >> "$generated"
 cp "$generated" "$runtime"
 lake env lean --run Tests/SchemaCodecs.lean > ../rust/src/plan/codec_vectors.json
 lake env lean Tests/TransitionCodecs.lean > ../rust/src/plan/transition_vectors.json

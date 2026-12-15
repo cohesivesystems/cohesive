@@ -298,16 +298,20 @@ impl Plan {
         raw: serde_json::Value,
         snapshot: impl FnOnce() -> Check<S>,
     ) -> Result<(S, transitions::Decision<'_>), Failure> {
-        let cmd = self.command_row(raw).map_err(|issues| {
+        let cmd = self.prepare_command(raw)?;
+        let before = snapshot().map_err(Failure::Snapshot)?;
+        let decision = self.decide(&before, &cmd).map_err(Failure::Execution)?;
+        Ok((before, decision))
+    }
+
+    pub(crate) fn prepare_command(&self, raw: serde_json::Value) -> Result<Row, Failure> {
+        self.command_row(raw).map_err(|issues| {
             if self.validation.is_some() {
                 Failure::Input(issues)
             } else {
                 Failure::Malformed(issues.first())
             }
-        })?;
-        let before = snapshot().map_err(Failure::Snapshot)?;
-        let decision = self.decide(&before, &cmd).map_err(Failure::Execution)?;
-        Ok((before, decision))
+        })
     }
 
     #[cfg(feature = "databases")]

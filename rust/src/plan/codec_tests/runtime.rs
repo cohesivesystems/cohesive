@@ -17,6 +17,18 @@ fn preview_decision_and_validation_use_the_lean_shapes() {
     assert_eq!(validated.value["item"], before["sku"]);
     let decision: Decision<Object, Vec<Value>, BTreeMap<String, Address<String>>, String> =
         round_trip(&data["decision"]);
+    let layout: PreviewLayout = round_trip(&data["layout"]);
+    assert_eq!(layout.version, PREVIEW_VERSION);
+    assert!(matches!(&layout.state[0].1, SlotKind::Cases(tokens) if tokens[1] == "μ"));
+    let delta: Delta<Object, Vec<Value>, BTreeMap<String, Address<String>>, String> =
+        round_trip(&data["delta"]);
+    let mut rebuilt = before;
+    rebuilt.extend(delta.changes);
+    assert_eq!(rebuilt, decision.after);
+    assert_eq!(delta.references, decision.references);
+    assert_eq!(delta.applied, decision.applied);
+    assert_eq!(delta.outcome, decision.outcome);
+    assert_eq!(delta.emissions, decision.emissions);
     assert_eq!(decision.references.unwrap()["sku"].id, "λ");
     assert_eq!(decision.emissions, [command]);
     let issues: Issues = round_trip(&data["lines"][2]["body"]);
