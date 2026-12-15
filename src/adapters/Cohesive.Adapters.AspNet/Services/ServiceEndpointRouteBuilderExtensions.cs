@@ -392,8 +392,9 @@ public static partial class ServiceEndpointRouteBuilderExtensions
     static RouteHandlerBuilder MapSubject<TOutcome>(IEndpointRouteBuilder endpoints, ServiceRuntime runtime,
         string operationId, SubjectProcessResponses<TOutcome> projection, string subjectParameter,
         AspNetAuthorizationPolicyResolver? authorizationPolicyResolver) where TOutcome : struct, Enum =>
-        MapTerminal<string, string, TOutcome>(endpoints, runtime.Declaration, _ => runtime, operationId,
-            projection.Endpoint, (request, _) => request.Request.RouteValues[subjectParameter]?.ToString() ?? string.Empty,
+        MapTerminal<object?, object, TOutcome>(endpoints, runtime.Declaration, _ => runtime, operationId,
+            projection.Endpoint, (request, body) => projection.BindInput(
+                request.Request.RouteValues[subjectParameter]?.ToString() ?? string.Empty, body),
             outcome => Results.StatusCode(projection.Status(outcome)), authorizationPolicyResolver);
 
     static HttpBinding SubjectRoute(string route, string subjectParameter)

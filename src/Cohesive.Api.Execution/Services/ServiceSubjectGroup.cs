@@ -47,12 +47,28 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
     /// <summary>Use a required route subject as the input to one independent command transaction.</summary>
     public ServiceSubjectBuilder<T> Post(string id, string route, ProcessModel<string, T> process, string subject = "id")
     {
+        return AddPost<string, string>(id, route, process, subject, null);
+    }
+
+    /// <summary>Combine the required route subject with a decoded JSON body for one command transaction.</summary>
+    /// <remarks>Use the route for identity. Body decoding runs before the projection and before storage access.</remarks>
+    public ServiceSubjectBuilder<T> Post<TBody, TInput>(string id, string route, ProcessModel<TInput, T> process,
+        Func<string, TBody, TInput> input, string subject = "id") where TBody : notnull where TInput : notnull
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return AddPost(id, route, process, subject, input);
+    }
+
+    ServiceSubjectBuilder<T> AddPost<TBody, TInput>(string id, string route, ProcessModel<TInput, T> process,
+        string subject, Func<string, TBody, TInput>? input) where TBody : notnull where TInput : notnull
+    {
         ArgumentNullException.ThrowIfNull(process);
-        var http = new HttpBinding("POST", route, [new(subject, HttpParameterSource.Route, typeof(string))], body: null);
+        var http = new HttpBinding("POST", route, [new(subject, HttpParameterSource.Route, typeof(string))],
+            body: input is null ? null : new(typeof(TBody)));
         var next = service.Operation(id).Require(write).Run(process.Definition).ExecuteEphemerally(timeout);
         var outcomes = rules;
-        return new(this, next, commands.Add(document => new(document, id, process,
-            ServiceApiProjection.ProjectSubjectResponses(document, id, process.Definition, http, outcomes))), reads);
+        return new(this, next, commands.Add(document => ServiceSubjectApi<T>.Create(document, id, process,
+            ServiceApiProjection.ProjectSubjectResponses(document, id, process.Definition, http, outcomes, input))), reads);
     }
 
     /// <summary>Read by route subject. The projection only receives a resource after authorization.</summary>

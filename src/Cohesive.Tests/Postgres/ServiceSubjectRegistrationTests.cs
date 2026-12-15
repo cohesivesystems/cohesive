@@ -253,7 +253,9 @@ public sealed class ServiceSubjectRegistrationTests
         var storage = new ShopStorage(orders);
         Assert.Same(storage.Mappings, Assert.Single(storage.Definition));
         var projections = 0;
-        var group = Group().Get("status", "/orders/{id}", AtomicOrder.Orders, new("read"),
+        var group = Group()
+            .Post("check", "/orders/{id}/check", new CheckOrder(), (string id, CheckBody body) => new CheckInput(id, body.Reserved))
+            .Get("status", "/orders/{id}", AtomicOrder.Orders, new("read"),
             order => { projections++; return order.Reserved; }).Build();
         try
         {
@@ -301,6 +303,7 @@ public sealed class ServiceSubjectRegistrationTests
                     Assert.Equal(0, projections);
                     continue;
                 }
+                await CheckBodyRoute(http, grant);
                 using var command = await http.PostAsync("/orders/ready/confirm", null);
                 Assert.Equal(grant == "write" ? HttpStatusCode.Accepted : HttpStatusCode.Forbidden, command.StatusCode);
                 using var status = await http.GetAsync("/orders/ready");
@@ -319,6 +322,46 @@ public sealed class ServiceSubjectRegistrationTests
             await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {orders}");
             await drop.ExecuteNonQueryAsync();
         }
+    }
+
+    [Fact]
+    public void BodyProjectionKeepsRequestAndProcessContractsDistinct()
+    {
+        var group = Group().Post("check", "/orders/{id}/check", new CheckOrder(),
+            (string id, CheckBody body) => new CheckInput(id, body.Reserved)).Build();
+        var command = group.Commands.Single(c => c.OperationId == "check");
+        var http = command.Responses.Endpoint.Operation;
+        Assert.Equal(typeof(CheckBody), http.RequestType);
+        Assert.Equal(typeof(CheckBody), http.Http!.Body!.BodyType);
+        Assert.Contains(http.Results, r => r.Http!.StatusCode == 415);
+        Assert.Contains(http.Results, r => r.Http!.StatusCode == 400);
+        Assert.All(group.Commands.Where(c => c != command), c => Assert.Null(c.Responses.Endpoint.Operation.Http!.Body));
+        Assert.Throws<ArgumentNullException>(() => Group().Post<CheckBody, CheckInput>(
+            "missing", "/orders/{id}/check", new CheckOrder(), null!));
+    }
+
+    static async Task CheckBodyRoute(HttpClient http, string grant)
+    {
+        using var missing = await http.PostAsync("/orders/unknown/check", System.Net.Http.Json.JsonContent.Create(new CheckBody(false)));
+        using var ready = await http.PostAsync("/orders/ready/check", System.Net.Http.Json.JsonContent.Create(new CheckBody(false)));
+        if (grant != "write")
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, missing.StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, ready.StatusCode);
+            return;
+        }
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted, ready.StatusCode);
+        Assert.Empty(await ready.Content.ReadAsByteArrayAsync());
+        using var mismatch = await http.PostAsync("/orders/ready/check", System.Net.Http.Json.JsonContent.Create(new CheckBody(true)));
+        Assert.Equal(HttpStatusCode.Conflict, mismatch.StatusCode);
+        foreach (var json in new[] { "{", "null" })
+        {
+            using var invalid = await http.PostAsync("/orders/ready/check", new StringContent(json, null, "application/json"));
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        }
+        using var wrong = await http.PostAsync("/orders/ready/check", new StringContent("{}"));
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, wrong.StatusCode);
     }
 
     [Fact]
@@ -462,5 +505,22 @@ public sealed class ServiceSubjectRegistrationTests
             await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {orders}");
             await drop.ExecuteNonQueryAsync();
         }
+    }
+}
+
+internal sealed record CheckBody(bool Reserved);
+internal sealed record CheckInput(string Id, bool Reserved);
+
+[Process("shop/check", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class CheckOrder : ProcessModel<CheckInput, Admission>
+{
+    protected override async ProcessTask<Admission> Execute(ProcessContext process, CheckInput input)
+    {
+        var found = await process.PointRead(AtomicOrder.Orders, input.Id);
+        if (found.Entity == null)
+            return Admission.Missing;
+        if (found.Entity.Reserved != input.Reserved)
+            return Admission.Conflict;
+        return Admission.Accepted;
     }
 }

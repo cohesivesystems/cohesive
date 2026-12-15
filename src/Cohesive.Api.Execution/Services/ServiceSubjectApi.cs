@@ -65,13 +65,34 @@ public static class ServiceSubjectExtensions
 /// <summary>One inspectable HTTP projection and the exact generated model needed to bind it.</summary>
 public sealed class ServiceSubjectApi<T> where T : struct, Enum
 {
-    readonly ProcessModel<string, T> model;
+    // A group may contain different input contracts. Keep each generated model typed through binding.
+    interface ICommand
+    {
+        Cohesive.Processes.IR.ProcessDefinition Definition { get; }
+        ServiceDependencies Dependencies();
+        IAtomicProcessBinding Bind(IAtomicServicePersistence storage, InteractionAuthorityScope scope,
+            ServiceProcessOperation operation, IServiceInvocationAuthorization authorization);
+    }
+
+    sealed class Command<TInput>(ProcessModel<TInput, T> process) : ICommand
+    {
+        public Cohesive.Processes.IR.ProcessDefinition Definition => process.Definition.Definition;
+        public ServiceDependencies Dependencies() => new ServiceDependencies().Process(process);
+        public IAtomicProcessBinding Bind(IAtomicServicePersistence storage, InteractionAuthorityScope scope,
+            ServiceProcessOperation operation, IServiceInvocationAuthorization authorization) =>
+            storage.BindAtomic(process, scope, operation, authorization);
+    }
+
+    readonly ICommand model;
 
     internal ServiceSubjectApi(ServiceProcessEndpointBuilder<string, T> operation, SubjectProcessResponses<T> responses)
-        : this(operation.Declaration, operation.OperationId, operation.Model, responses) { }
+        : this(operation.Declaration, operation.OperationId, new Command<string>(operation.Model), responses) { }
 
-    internal ServiceSubjectApi(ExecutionDefinitionDocument declaration, string id, ProcessModel<string, T> process,
-        SubjectProcessResponses<T> responses)
+    internal static ServiceSubjectApi<T> Create<TInput>(ExecutionDefinitionDocument declaration, string id,
+        ProcessModel<TInput, T> process, SubjectProcessResponses<T> responses) =>
+        new(declaration, id, new Command<TInput>(process), responses);
+
+    ServiceSubjectApi(ExecutionDefinitionDocument declaration, string id, ICommand process, SubjectProcessResponses<T> responses)
     {
         Declaration = declaration;
         OperationId = id;
@@ -87,9 +108,12 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
     /// <summary>The exact operation selected for authorization and execution.</summary>
     public ServiceProcessOperation Operation { get; }
 
-    internal ProcessModel<string, T> AtomicModel => model.Definition.Definition.AtomicIsolation is not null ? model
+    ICommand AtomicModel => model.Definition.AtomicIsolation is not null ? model
         : throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.ExecutionMismatch,
             $"Operation '{OperationId}' declares no atomic scope. Supply a prepared runtime.", "/bindings/process");
+
+    internal (ServiceDependencies Dependencies, Cohesive.Processes.IR.ProcessDefinition Definition) Requirements() =>
+        (AtomicModel.Dependencies(), model.Definition);
 
     /// <summary>HTTP metadata and status mapping from the same declaration.</summary>
     public SubjectProcessResponses<T> Responses { get; }
@@ -108,7 +132,7 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
         if (storage is not IAtomicServicePersistence target)
             throw ServiceBindingValidationException.Error("services.binding.atomicityUnsupported",
                 $"Operation '{OperationId}' requires a transactional persistence target.", "/bindings/process");
-        var binding = target.BindAtomic(process, scope, Operation, authorization);
+        var binding = process.Bind(target, scope, Operation, authorization);
         if (binding.Scope != scope)
             throw ServiceBindingValidationException.Error("services.binding.scopeMismatch",
                 "Atomic persistence returned a different authority or tenant.", "/bindings/process");

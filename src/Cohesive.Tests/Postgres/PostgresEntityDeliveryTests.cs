@@ -860,4 +860,95 @@ public sealed class PostgresEntityDeliveryTests
         Assert.Empty(With(field with { Binding = TransitionBindingIds.Input }).StateConditions());
         Assert.Throws<NotSupportedException>(() => With(field with { Binding = new("other") }).StateConditions());
     }
+
+    [JsonConverter(typeof(JsonStringEnumConverter<DecisionState>))]
+    public enum DecisionState { Pending, Accepted, Refused }
+    public sealed record Review(string Id, string Tenant, string Key, DecisionState State, string Reference);
+    public sealed record Refusal(string Code);
+    public sealed record Disposition(DecisionState State, string Reference);
+
+    [Fact]
+    public void DecisionRequiresAPendingGuardAndADeclaredFailure()
+    {
+        var jobs = new DomainModelBuilder().Entity<Review>("studio/review");
+        var unrestricted = jobs.Transition<Disposition, bool>(new("studio/unconditional"), new("1"), t => t
+            .Set(new("save-state"), j => j.State, (_, result) => result.State).Return(true));
+        var guarded = jobs.Transition<Disposition, bool>(new("studio/guarded"), new("1"), t => t
+            .Requires((j, _) => j.State == DecisionState.Pending, (_, _) => false)
+            .Set(new("save-state"), j => j.State, (_, result) => result.State).Return(true));
+        Assert.Throws<ArgumentException>(() => jobs.DecisionEffect(new Exports().Render.Failure<Refusal>("refused"),
+            j => j.Key, j => new Input(j.Id), unrestricted, j => new Disposition(j.State, j.Reference)));
+        Assert.Throws<NotSupportedException>(() => jobs.DecisionEffect(new Exports().Render,
+            j => j.Key, j => new Input(j.Id), guarded, j => new Disposition(j.State, j.Reference)));
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task AcceptedDecisionRetainsReference() => CheckDecision(refuse: false, corrupt: false);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task RefusalIsTerminalWithoutInventingAReceipt() => CheckDecision(refuse: true, corrupt: false);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task WrongRetainedDecisionRollsBackAndParks() => CheckDecision(refuse: true, corrupt: true);
+
+    static async Task CheckDecision(bool refuse, bool corrupt)
+    {
+        var connection = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!;
+        await using var database = NpgsqlDataSource.Create(connection);
+        var table = $"review_{Guid.NewGuid():N}";
+        var jobs = new DomainModelBuilder().Entity<Review>("studio/review");
+        var mappings = PostgresPersistenceBindings.Define(new("studio"), b =>
+            b.Entity(jobs, PostgresEntityRepositoryMapping.For(jobs).Table("public", table)
+                .Identity(j => j.Id, "id").Partition(j => j.Tenant, "tenant").Column(j => j.Key, "key")
+                .Column(j => j.State, "state").Column(j => j.Reference, "reference").Build()));
+        var storage = mappings.Bind(database, "studio");
+        var complete = jobs.Transition<Disposition, bool>(new("studio/complete"), new("1"), t => t
+            .Requires((j, _) => j.State == DecisionState.Pending, (_, _) => false)
+            .Set(new("save-state"), j => j.State, (_, result) => result.State)
+            .Set(new("save-result"), j => j.Reference, (_, result) => result.Reference).Return(true));
+        var request = new Exports().Render.Failure<Refusal>("refused");
+        var effect = jobs.DecisionEffect(request, key: j => j.Key, input: j => new Input(j.Id),
+            record: complete, retained: j => new Disposition(j.State, corrupt ? "wrong" : j.Reference));
+        var pending = new Review("a", "one", "k", DecisionState.Pending, "");
+        Assert.True(effect.IsPending(ObservationValue.FromObject(pending)));
+        Assert.False(effect.Retains(pending, "k", new(DecisionState.Pending, "")));
+        Assert.False(effect.Retains(pending with { State = DecisionState.Refused }, "other", new(DecisionState.Refused, "")));
+        var methods = new List<HttpMethod>();
+        using var client = Client((message, _) =>
+        {
+            methods.Add(message.Method);
+            return Task.FromResult(refuse ? new HttpResponseMessage(HttpStatusCode.UnprocessableEntity)
+                { Content = JsonContent.Create(new Refusal("declined")) } : Accepted("receipt"));
+        });
+        var provider = request.BindIdempotentJson<Refusal>(client, "review", "lookup", "refused", HttpStatusCode.UnprocessableEntity);
+        using var worker = storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
+            routes.Bind(effect, provider, result => result switch
+            {
+                ProviderDecision<Receipt, Refusal>.Accepted ok => new Disposition(DecisionState.Accepted, ok.Receipt.Reference),
+                ProviderDecision<Receipt, Refusal>.Rejected { Reason.Code: "declined" } => new(DecisionState.Refused, ""),
+                _ => throw new JsonException()
+            }));
+        try
+        {
+            await using var setup = database.CreateCommand($"""
+                CREATE TABLE {table}(id text, tenant text, key text NOT NULL, state text NOT NULL,
+                    reference text NOT NULL, observation_version bigint NOT NULL, next_attempt timestamptz NOT NULL DEFAULT now(),
+                    delivery_key text, delivery_attempts integer NOT NULL DEFAULT 0, PRIMARY KEY(tenant,id));
+                INSERT INTO {table} VALUES ('a','one','k','Pending','',7);
+                """);
+            await setup.ExecuteNonQueryAsync();
+            var batch = await worker.RunBatchAsync();
+            Assert.Equal(corrupt ? 1 : 0, batch.Parked);
+            Assert.Equal(corrupt ? 0 : 1, batch.Recorded);
+            Assert.Equal(0, await worker.RunOnceAsync());
+            Assert.Equal(HttpMethod.Get, Assert.Single(methods));
+            await using var query = database.CreateCommand($"SELECT state || '/' || reference || '/' || observation_version FROM {table}");
+            Assert.Equal(corrupt ? "Pending//7" : refuse ? "Refused//8" : "Accepted/receipt/8", await query.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var drop = database.CreateCommand($"DROP TABLE IF EXISTS {table}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
 }
