@@ -64,6 +64,80 @@ public sealed class PostgresLocalTransactionTests
         Assert.Equal(ids.Length, captured.Count);
     }
 
+    [Fact]
+    public void ReceiptOptInDoesNotAdmitOutboxWrites()
+    {
+        using var source = NpgsqlDataSource.Create("Host=localhost;Database=tests");
+        var account = new DomainModelBuilder().Entity<Account>("test/account");
+        var move = account.Transition<Delta, bool>(new("test/adjust"), new("1"), t => t
+            .Set(s => s.Units, (s, d) => s.Units + d.Units).Return(true));
+        var registration = PostgresPersistenceBindings.Define(new("local"), b => b
+            .Entity(account, PostgresEntityRepositoryMapping.For(account).Table("public", "accounts")
+                .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant").Column(x => x.Units, "units").Build())
+            .Outbox(new("public", "events"))).Bind(source, "test");
+        Assert.Contains("outbox", Assert.Throws<NotSupportedException>(() =>
+            registration.PrepareStateOnlyTransition(account, move)).Message);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task StateOnlyTransferReusesReceiptRegistrationAndRollsBackRejectedCredit()
+    {
+        await using var database = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = "transfer_" + Guid.NewGuid().ToString("N");
+        var receipts = table + "_receipts";
+        var account = new DomainModelBuilder().Entity<Account>("test/account");
+        var move = account.Transition<Delta, bool>(new("test/adjust"), new("1"), t => t
+            .Requires((s, d) => s.Units + d.Units >= 0, (_, _) => false)
+            .Set(s => s.Units, (s, d) => s.Units + d.Units).Return(true));
+        var bindings = PostgresPersistenceBindings.Define(new("local"), b => b
+            .Entity(account, PostgresEntityRepositoryMapping.For(account).Table("public", table)
+                .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant").Column(x => x.Units, "units").Build())
+            .TransitionReceipts(new("public", receipts, "scope"), PostgresSchemaInitialization.CreateIfMissing));
+        var storage = bindings.Bind(database, "test");
+        Assert.Contains("PrepareStateOnlyTransition", Assert.Throws<NotSupportedException>(() =>
+            storage.PrepareTransition(account, move)).Message);
+        var adjust = storage.PrepareStateOnlyTransition(account, move);
+        var read = storage.Query(new QueriesForAccount(account).ById, 2, 4096);
+        var context = OperationContext.Create();
+        Task<bool> Transfer(int credit) => storage.InTransactionAsync(async tx =>
+        {
+            var first = await adjust.ApplyAsync(tx, context, partition: "scope", id: "a",
+                input: new(-2), invocation: new("debit"));
+            if (first is not { Outcome: true }) return false;
+            var second = await adjust.ApplyAsync(tx, context, partition: "scope", id: "b",
+                input: new(credit), invocation: new("credit"));
+            if (second is not { Outcome: true }) throw new ApplicationException("Credit rejected");
+            return true;
+        });
+        try
+        {
+            await using (var setup = database.CreateCommand($"""
+                CREATE TABLE {table}(id text, tenant text, units integer, observation_version bigint NOT NULL,
+                    PRIMARY KEY(tenant,id));
+                INSERT INTO {table} VALUES('a','scope',2,0),('b','scope',0,0);
+                """)) await setup.ExecuteNonQueryAsync();
+            var store = await bindings.PrepareReceiptsAsync(database);
+            Assert.NotNull(store);
+            Assert.NotNull(storage.Repository(account, transitionReceipts: store));
+            await Assert.ThrowsAsync<ApplicationException>(() => Transfer(-1));
+            Assert.Equal(2, Assert.Single(await read.ReadAsync("a")).Units);
+            var attempts = await Task.WhenAll(Transfer(2), Transfer(2));
+            Assert.Single(attempts, ok => ok);
+            Assert.False(await Transfer(2));
+            Assert.Equal(0, Assert.Single(await read.ReadAsync("a")).Units);
+            Assert.Equal(2, Assert.Single(await read.ReadAsync("b")).Units);
+            await using var count = database.CreateCommand($"SELECT count(*) FROM {receipts}");
+            Assert.Equal(0L, await count.ExecuteScalarAsync());
+            Assert.Contains("receipts", Assert.Throws<NotSupportedException>(() =>
+                storage.PrepareTransition(account, move)).Message);
+        }
+        finally
+        {
+            await using var drop = database.CreateCommand($"DROP TABLE IF EXISTS {table}, {receipts}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task TwoMappedChangesCommitOrRollBackTogether()
     {

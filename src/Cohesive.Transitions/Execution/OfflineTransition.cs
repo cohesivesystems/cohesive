@@ -11,7 +11,16 @@ namespace Cohesive.Transitions.Execution;
 /// <param name="State">Projected candidate state, or preserved state on rejection.</param>
 /// <param name="Outcome">Authored typed outcome.</param>
 /// <param name="Decision">Complete interpreter decision, including diagnostics, traces and emissions.</param>
-public sealed record OfflineTransitionResult<TEntity, TOutcome>(TEntity State, TOutcome Outcome, TransitionDecision Decision);
+public sealed record OfflineTransitionResult<TEntity, TOutcome>(TEntity State, TOutcome Outcome, TransitionDecision Decision)
+{
+    /// <summary>True for Applied or NoChange, independent of the business outcome.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsAccepted => Decision.IsAccepted;
+
+    /// <summary>Canonical decision including the reason category for rejection.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public TransitionDecisionKind Kind => Decision.Kind;
+}
 
 /// <summary>Creates non-committing typed executions without an Assurance or storage dependency.</summary>
 public static class OfflineTransition
