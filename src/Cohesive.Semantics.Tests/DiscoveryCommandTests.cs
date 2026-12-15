@@ -44,6 +44,7 @@ public sealed class DiscoveryCommandTests
     [InlineData("transactional entity creation", "atomic-service")]
     [InlineData("existing ASP.NET host", "atomic-service")]
     [InlineData("ForServices", "atomic-service")]
+    [InlineData("service composition", "atomic-service")]
     [InlineData("atomic commands", "atomic-service")]
     [InlineData("protected entity reads", "atomic-service")]
     [InlineData("bind a repository to a service", "atomic-service")]
@@ -76,6 +77,33 @@ public sealed class DiscoveryCommandTests
         Assert.InRange(result.Output.Split('\n').Length, 1, 5);
     }
 
+    [Theory]
+    [InlineData("transition-admission")]
+    [InlineData("postgres-transactions")]
+    [InlineData("provider-requests")]
+    [InlineData("entity-delivery")]
+    public async Task RelatedGuidesShowTheRunnableServiceBindingBeforeTheLongExample(string topic)
+    {
+        var guide = (await Run("learn", topic)).Output;
+        var example = (await Run("example", "atomic-service")).Output;
+        var snippet = guide.Split("```csharp\n")[1].Split("\n```")[0];
+        Assert.Contains(snippet, example);
+        if (topic is "entity-delivery" or "postgres-transactions")
+            Assert.Contains("AddCohesiveServices(new CardApi()", snippet);
+        else
+        {
+            Assert.Contains(".Subjects<Admission>", snippet);
+            Assert.Contains(".Get(\"status\"", snippet);
+            Assert.Contains("Bindings.BindAtomic(", snippet);
+        }
+        Assert.Contains("ForServices()", guide);
+        Assert.Contains("--existing-host", guide);
+        Assert.Equal(2, guide.Split(snippet).Length);
+        if (SdkCatalog.Get(topic).Source is not null)
+            Assert.DoesNotContain(snippet, (await Run("example", topic)).Output);
+        Assert.DoesNotContain("atomic-service", (await Run("learn", "machine-replay")).Output);
+    }
+
     [Fact]
     public async Task InvalidRequestsNeverResolveArbitraryFiles()
     {
@@ -84,6 +112,36 @@ public sealed class DiscoveryCommandTests
         Assert.NotEqual(0, (await Run("find", new string('x', 181))).Exit);
         Assert.Contains("No topic matched", (await Run("find", "unrecognizedWord")).Output);
         Assert.Throws<ArgumentException>(() => SdkCatalog.Learn("machine-replay", "other"));
+    }
+
+    [Fact]
+    public void OnlyVerifiedServiceRelatedFirstPagesSuggestComposition()
+    {
+        var library = typeof(Cohesive.Transitions.Authoring.DomainModelBuilder).Assembly;
+        using var package = new MemoryStream();
+        using (var zip = new System.IO.Compression.ZipArchive(package, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+            System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(zip, library.Location,
+                "lib/net10.0/Cohesive.Transitions.dll");
+        var bytes = package.ToArray();
+        var hash = Convert.ToBase64String(System.Security.Cryptography.SHA512.HashData(bytes));
+        var inputs = new Dictionary<string, byte[]>
+        {
+            ["packages/Cohesive.Transitions.1.0.0.nupkg"] = bytes,
+            ["packages.lock.json"] = Encoding.UTF8.GetBytes(
+                $$"""{"dependencies":{"net10":{"Cohesive.Transitions":{"resolved":"1.0.0","contentHash":"{{hash}}" } } } }""")
+        };
+        var lookup = new SdkLookup();
+        SdkSearch Find(string symbol, int offset = 0) =>
+            lookup.Find("test", inputs.Keys, name => inputs[name], symbol, offset, 1);
+
+        var first = Find("TransitionBuilder.Requires");
+        Assert.Contains("atomic-service", first.Guidance);
+        Assert.NotNull(first.NextOffset);
+        Assert.Null(Find("TransitionBuilder.Requires", first.NextOffset.Value).Guidance);
+        Assert.Null(Find("Unknown.Requires").Guidance);
+        var unrelated = Find("DomainModelBuilder");
+        Assert.NotEmpty(unrelated.Items);
+        Assert.DoesNotContain("guidance", JsonSerializer.Serialize(unrelated, JsonSerializerOptions.Web));
     }
 
     [Fact]

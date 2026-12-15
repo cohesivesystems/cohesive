@@ -11,7 +11,9 @@ internal sealed record Capability(string Topic, string Package, string Summary, 
 
     internal string Guide()
     {
-        var text = Card + "\n\n" + Details;
+        var text = SdkCatalog.ServiceContext(Topic) is { } context
+            ? $"{Card}\n\n{context}\n\n{SdkCatalog.ServiceExample(Topic)}\n\n## {Topic}\n\n{Details}"
+            : Card + "\n\n" + Details;
         if (Setup is not null) text += "\n\n```sql\n" + SdkCatalog.Read(Setup) + "\n```";
         if (Source is not null) text += "\n\n```csharp\n" + SdkCatalog.Read(Source) + "\n```";
         return text;
@@ -37,7 +39,7 @@ internal static class SdkCatalog
             "Deliver durable HTTP requests from persisted entity state with RequestEffect and DeliverFrom.",
             "recover recovery lost replies reply retry retries worker external provider idempotent background scheduling",
             "Keep each returned RequestEffect handle. Its receipt guards determine eligibility. Bind each handle to a transport inside DeliverFrom and register the returned worker with services.AddHostedService. Calling RequestEffect alone schedules nothing. " +
-            "For transactional admission and protected status reads see atomic-service. The host admits immutable input and stable keys. The provider must deduplicate requests and retain results. For a separate immutable intent use PersistInPostgres.\n\n" +
+            "The host admits immutable input and stable keys. The provider must deduplicate requests and retain results. For a separate immutable intent use PersistInPostgres.\n\n" +
             "Use a .NET 10 console project with a Microsoft.AspNetCore.App framework reference and the listed package. Set STUDIO_DB to a disposable PostgreSQL database. This studio demo drives the worker manually and simulates a lost reply before a dependent request.",
             "EntityDelivery.cs"),
         new(ProviderRequests, "Cohesive.Integrations",
@@ -63,7 +65,7 @@ internal static class SdkCatalog
             "permission actor scope policy ASP.NET forbidden", Read("caller-authorization.md")),
         new(AtomicService, "Cohesive.Adapters.Postgres.Services",
             "Bind atomic commands and protected entity reads to one service with CreatesFrom, Storage.Postgres and Subjects.",
-            "transactional creation create insert admission repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants",
+            "service composition group routes existing endpoints transactional creation create insert admission repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants",
             "Existing ASP.NET host? Reuse the data source and group participating mappings under one transaction owner. " +
             "Pass the API binding and persistence.ForServices() to AddCohesiveServices, then call MapServicesAsync<CardApi>(). No root ApplicationModel is required. " +
             "Every resource needs the exact logical string field named by the identity policy, including JSON aliases. The database column can differ.\n\n" +
@@ -106,6 +108,38 @@ internal static class SdkCatalog
             "materialized projection async incremental worker checkpoint backfill PostgreSQL",
             "Define the typed relation and its output key first. Bind its source tables and partition, then select PostgreSQL maintenance. Verify the initial publication and updates to affected keys, including deletes.")
     ]);
+
+    // Only expand a related guide when the author asks for the topic. Indexes and metadata stay small.
+    internal static string? ServiceContext(string topic) => topic switch
+    {
+        TransitionAdmission => "Requires guards one transition. When a command must read another entity or create a record, put those steps in an atomic Process and bind it to the API.",
+        "postgres-transactions" => "HTTP commands can use an atomic Process.",
+        ProviderRequests or Delivery => "For asynchronous work, commit intent and a stable key in the command. Deliver after commit with entity-delivery.",
+        _ => null
+    };
+
+    internal const string ServiceHint = "For atomic commands and protected reads see atomic-service (Subjects, BindAtomic, ForServices).";
+
+    // Both excerpts are compiled parts of the same library example. Avoid repeating its entire host.
+    static readonly Lazy<string> Declaration = new(() => Excerpt("Service composition"));
+    static readonly Lazy<string> Registration = new(() => Excerpt("Existing host"));
+
+    internal static string ServiceExample(string topic) =>
+        topic is Delivery or "postgres-transactions"
+            ? $"CardApi uses Subjects and BindAtomic for commands and a protected GET.\n\n{Registration.Value}\n\n" +
+              "MapServicesAsync<CardApi>() maps the routes. See `atomic-service` with `--existing-host`."
+            : $"Library example. Each POST has its own transaction. The GET has a separate grant.\n\n{Declaration.Value}\n\n" +
+              "Register with AddCohesiveServices and persistence.ForServices(), then MapServicesAsync<CardApi>(). " +
+              "For runnable source, use `cohesive learn atomic-service` or MCP learn(topic=\"atomic-service\") and run with `--existing-host`.";
+
+    static string Excerpt(string region)
+    {
+        var source = Read("AtomicService.cs");
+        if (source.Split([$"#region {region}", $"#endregion {region}"], StringSplitOptions.None)
+            is not [_, var binding, _])
+            throw new InvalidOperationException($"Expected one {region} region in the library example.");
+        return "```csharp\n" + binding.TrimEnd().TrimStart('\r', '\n') + "\n```";
+    }
 
     internal static string Read(string name)
     {

@@ -73,6 +73,7 @@ sealed partial class SuspendCard : ProcessModel<string, Admission>
     }
 }
 
+#region Service composition
 sealed class CardApi : ApiBindingModel
 {
     public CardApi()
@@ -89,6 +90,7 @@ sealed class CardApi : ApiBindingModel
             new IdentityServiceInvocationAuthorization("campus", new("Campus")), service);
     }
 }
+#endregion Service composition
 
 sealed class LibraryStorage : StorageModel
 {
@@ -128,8 +130,10 @@ static class Program
             builder.Services.AddSingleton(db);
             builder.Services.AddSingleton(sp =>
                 storage.Mappings.Bind(sp.GetRequiredService<NpgsqlDataSource>(), "library"));
+            #region Existing host
             builder.Services.AddCohesiveServices(new CardApi(), (sp, _) =>
                 new(sp.GetRequiredService<PostgresPersistenceRegistration>().ForServices()));
+            #endregion Existing host
         }
         else
         {

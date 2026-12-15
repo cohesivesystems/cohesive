@@ -27,17 +27,20 @@ internal sealed record WorkspaceDiscovery(
 
         return new([
             Entry(DomainDocumentReaders.RelationKind,
-                $"External PostgreSQL tables, LeftJoin and GroupBy. For nested indexes and child order see {SdkCatalog.RootedView}.",
+                $"PostgreSQL LeftJoin and GroupBy. Nested indexes via {SdkCatalog.RootedView}.",
                 SdkCatalog.ExternalPostgres),
             Entry(TransitionDefinitionDocuments.Kind.Value,
-                "Requires and rejection. See caller-authorization for host policies, Assurance and Simulation for tests.",
+                "Requires for guards. See caller-authorization and assurance.",
                 SdkCatalog.TransitionAdmission),
             Entry(Cohesive.Execution.InteractionContractDocuments.Kind.Value,
-                "External HTTP requests, typed rejections and keyed recovery. BindIdempotentJson for transport. RequestEffect + DeliverFrom for durable PostgreSQL delivery.",
+                "BindIdempotentJson for HTTP. RequestEffect + DeliverFrom for a durable worker.",
                 SdkCatalog.ProviderRequests),
             Entry(ProcessDefinitionDocuments.Kind.Value,
-                $"Resume durable work. See processes for compensation and cancellation. See {SdkCatalog.AtomicService} for transactional creation and protected reads.",
-                SdkCatalog.DurableExecution)
+                "Resume durable work. See processes for compensation and cancellation.",
+                SdkCatalog.DurableExecution),
+            Entry(Cohesive.Api.Services.ServiceDefinitionDocuments.Kind.Value,
+                "Subjects + BindAtomic for atomic commands, creation and protected reads in an existing host.",
+                SdkCatalog.AtomicService)
         ], inventory.Page.Items, inventory.Page.Total, inventory.Page.NextOffset);
     }
 }

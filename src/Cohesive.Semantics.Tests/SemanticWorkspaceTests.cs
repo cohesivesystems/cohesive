@@ -608,11 +608,14 @@ public sealed class SemanticWorkspaceTests : IDisposable
         ValidateOutput("workspace", discovery.StructuredContent.Value);
         var index = discovery.StructuredContent.Value.GetProperty("result").GetProperty("authoringCapabilities");
         Assert.InRange(index.GetRawText().Length, 1, 900);
+        var serviceEntry = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "service");
+        Assert.Equal("atomic-service", serviceEntry.GetProperty("learnTopic").GetString());
         var integration = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "interaction");
         Assert.Equal(0, integration.GetProperty("exportedCount").GetInt32());
         var topic = integration.GetProperty("learnTopic").GetString();
         Assert.Equal("provider-requests", topic);
         var provider = await client.CallToolAsync("learn", new Dictionary<string, object?> { ["topic"] = topic }, cancellationToken: timeout.Token);
+        Assert.Contains("Bindings.BindAtomic(", provider.StructuredContent!.Value.GetProperty("content").GetString());
         Assert.Contains("Decision.Rejected", provider.StructuredContent!.Value.GetProperty("content").GetString());
         var relation = index.EnumerateArray().Single(c => c.GetProperty("kind").GetString() == "relation-query");
         Assert.Equal("external-postgres", relation.GetProperty("learnTopic").GetString());
