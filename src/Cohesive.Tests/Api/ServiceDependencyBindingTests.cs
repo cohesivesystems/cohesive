@@ -56,9 +56,14 @@ public sealed class ServiceDependencyBindingTests
     public void Missing_and_ambiguous_repository_authorities_are_setup_errors()
     {
         var missing = Assert.Throws<ServiceBindingValidationException>(() => Declaration().Bind(Process, Array.Empty<IEntityRepository>()));
+        var absent = Assert.Throws<ServiceBindingValidationException>(() => Declaration().PrepareProcess(Process));
+        Assert.Equal(Assert.Single(missing.Validation.Diagnostics), Assert.Single(absent.Validation.Diagnostics));
         Assert.Equal("services.binding.repositoryMissing", Assert.Single(missing.Validation.Diagnostics).Code);
         var repository = Repository();
         var ambiguous = Assert.Throws<ServiceBindingValidationException>(() => Declaration().Bind(Process, repository, repository));
+        var duplicate = Assert.Throws<ServiceBindingValidationException>(() => Declaration().PrepareProcess(Process, repository, repository));
+        Assert.Equal(Assert.Single(ambiguous.Validation.Diagnostics), Assert.Single(duplicate.Validation.Diagnostics));
+        Assert.NotNull(Declaration().PrepareProcess(Process, repository));
         Assert.Equal("services.binding.repositoryAmbiguous", Assert.Single(ambiguous.Validation.Diagnostics).Code);
     }
 

@@ -87,9 +87,11 @@ public static partial class ProcessStaticCompiler
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(options);
 
+        ProcessCompensationIndex? compensation = null;
+        void Capture(ProcessCompensationIndex index) => compensation = index;
         var validation = preparedDefinition is null
-            ? ProcessDefinitionDocuments.Validate(document, context)
-            : ProcessDefinitionDocuments.ValidatePrepared(document, preparedDefinition, context);
+            ? ProcessDefinitionDocuments.ValidateCore(document, context, Capture)
+            : ProcessDefinitionDocuments.ValidatePrepared(document, preparedDefinition, context, Capture);
         if (!validation.IsValid)
             return new(document, definition: null, plan: null, validation);
 
@@ -111,7 +113,9 @@ public static partial class ProcessStaticCompiler
         }
 
         var definition = preparedDefinition ?? document.GetDefinition<CanonicalProcessDefinition>();
-        var effectSummary = ProcessEffectAnalyzer.Analyze(definition);
+        if (definition.AtomicIsolation.HasValue && options.AtomicScope == ProcessAtomicScopeDemand.None)
+            options = new(ProcessAtomicScopeDemand.WholeDefinition, options.RequiredGuarantees);
+        var effectSummary = ProcessEffectAnalyzer.Analyze(definition, context.NonEmittingOperations);
         var scopeValidation = ProcessScopeAnalyzer.Validate(document, definition, effectSummary, options);
         if (!scopeValidation.IsValid)
         {
@@ -128,7 +132,7 @@ public static partial class ProcessStaticCompiler
         return new(
             document,
             definition,
-            new CompiledProcessPlan(document, definition, context, options, effectSummary),
+            new CompiledProcessPlan(document, definition, context, options, effectSummary, compensation),
             validation);
     }
 }

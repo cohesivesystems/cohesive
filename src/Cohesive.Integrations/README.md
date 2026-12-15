@@ -570,7 +570,7 @@ locations and evidence), and its message includes all reported codes and message
 so new coverage scopes or provider revisions do not reset the admission fence or history.
 
 ```csharp
-var control = new InMemoryIntegrationLifecycle(consumer, authorizeLifecycleAction);
+var control = new InMemoryIntegrationLifecycleScope().CreateConsumer(consumer, authorizeLifecycleAction).Receipt;
 var binding = control.Bind(compiled); // Validate catalogs, exact binding and Process lowering once.
 var activated = control.Change(new(
     "activate/1", ExpectedRevision: 0, IntegrationDesiredState.Active, authorization, now));
@@ -762,3 +762,188 @@ returned, the Process followed its failure edge before publication, and no ledge
 It also tests stale/unauthorized/forged commands, unavailable or invalid evidence, exact concurrent
 replay, and a lifecycle change during verification. Trustworthy host evidence is a prerequisite;
 these local tests do not qualify a production evidence issuer.
+
+
+### Checking progress before new work
+
+Before dispatching a new acquisition or publication, read the intended consumer's ledger and call
+`IngestionLedgerReduction.ValidateSelection(current, retainedRequest, selectedPosition)` before acquisition.
+Before publication use `ValidatePublication(current, retainedRequest, retainedAcquisition, retainedPreparation)`.
+The request owns the address, definition and frozen revision; the linked preparation owns `NextPosition`.
+The five-scalar helper is internal. Invalid documents/identities/revisions/positions and progress conflicts
+all return diagnostics. Publication validation also checks lineage, so callers cannot silently substitute
+a preparation from another acquisition. Freeze the request before acquisition and reuse the selected
+position when preparing the publication; do not rebuild it separately at dispatch.
+An older, overlapping or skipped forward window, stale revision, foreign scope or changed definition
+produces the same progress diagnostic as commit evaluation. The returned validation is not a reservation:
+concurrent changes still require commit CAS and target-specific fencing. Unknown ledger reads must
+fail closed rather than be represented as an absent entry. Proposed progress is distinct from acquisition
+lookback scope; backfill uses a separate flow. Original retained-result reconciliation continues to use
+receipt-before-CAS semantics and must not be rejected by a new-work precheck.
+
+The historical backfill example checks before acquisition and again before publication. Tests prove
+known rewinds cause zero provider calls and zero publications, and that progress changing after
+acquisition rejects publication without silently refreshing the selected revision. The local cross-flow group
+pause below implements the initial [COH-163](https://linear.app/cohesive-ari/issue/COH-163) control scope.
+
+
+These methods are explicit host dispatch boundaries, not automatic interception of arbitrary clients.
+The reference example consumes them for new effects and retains separate acquisition/publication validation
+results. Retained-result reconciliation bypasses new-dispatch checks. Automatic integration with a general
+Process runtime is not claimed by this API; that runtime does not own domain request handlers or ledger I/O.
+
+
+### Group admission across forward and backfill consumers
+
+`InMemoryIntegrationAdmissionGroup` supplies one local control scope for independently progressing
+consumers. Create grouped members through `Register`; do not create separate standalone controllers
+for those consumers. Both the group and each new member start Paused. One authorization policy receives null for group commands and a consumer identity for member actions.
+Registration requires approval for both targets. A consumer may be registered once; exact registration replay
+returns the original controller and attribution. Changing registration intent cannot replace it.
+
+```csharp
+var ownership = new InMemoryIntegrationLifecycleScope();
+var group = ownership.CreateGroup(
+    "research/tiingo/SPY", authorize); // authorize(consumerOrNull, action, actor)
+var forward = group.Register(new(forwardAddress, 0, actor, now)).Receipt.Controller;
+var backfill = group.Register(new(backfillAddress, 1, actor, now)).Receipt.Controller;
+forward.Change(new("forward-active", 0, IntegrationDesiredState.Active, actor, now));
+backfill.Change(new("backfill-active", 0, IntegrationDesiredState.Active, actor, now));
+group.Change(new("partition-active", 2, IntegrationDesiredState.Active, actor, now));
+
+var intent = new IntegrationAdmissionRequest(
+    forward.Bind(forwardCompilation), session,
+    ExpectedRevision: 1, Authorization: actor, AtUtc: now);
+var admitted = forward.Admit(intent);
+group.Change(new("partition-pause", 3, IntegrationDesiredState.Paused, actor, now));
+```
+
+Group desired-state changes, registration and every member admission linearize on one shared lock.
+New membership increments the operator control revision, but does not invalidate member admission requests.
+Registration during a pause is allowed, but its controller remains governed by that pause even after
+local activation or binding a new provider. Local resume cannot bypass group pause; group resume does
+not override a local pause. Authorize callbacks run outside the lock; hosts own authentication and
+policy freshness and must authorize membership for the intended tenant/source/partition.
+
+Admission requires only the local expected revision. Under the shared admission lock the member reads
+current group policy itself; a paused group returns `GroupAdmissionStopped`. Registration of unrelated
+members cannot invalidate an in-flight admission request. The accepted receipt retains one optional `IntegrationAdmissionGroupReference` containing the group ID and
+revision actually observed at admission. Group and membership commands remain revision-fenced
+for operators. Exact admission replay remains available after group changes and rechecks consumer
+authorization; replay retrieves evidence and never authorizes repeated effects.
+
+Member inspection atomically returns local desired state plus a compact Group snapshot. `Accepting`
+requires both Active; `Draining` also reflects a group pause. Group inspection returns a cached immutable snapshot via a volatile read. A snapshot is allocated only
+when group state or membership changes; member inspection reuses it. Member ledger addresses and accepted coverage remain independent.
+Successful completion, verified failure resolution and retained-result reconciliation remain available
+while the group is paused; pause gates new sessions, not execution of already-admitted sessions.
+
+The implementation retains membership and replay receipts for its lifetime. Membership is append-only:
+no detach, controller transfer, nested groups or distributed/durable coordination is implemented.
+Public construction is through `InMemoryIntegrationLifecycleScope.CreateConsumer/CreateGroup`; controller
+constructors are internal. The scope rejects duplicate standalone creation and cross-group membership,
+including concurrent attempts. `CreateConsumer` and `Register` both return `AlreadyOwned` when another
+controller owns the consumer; `IdentityConflict` remains reserved for changed replay intent. Successful
+`CreateConsumer` returns an `Applied` result whose `Receipt` is the controller. A grouped consumer cannot acquire a second unfenced controller in that
+host scope. Use one scope per host control namespace; independent scopes intentionally represent separate
+authorities. No process-global registry or cross-host exclusivity is claimed.
+This is runtime control intent over existing canonical bindings, not a new integration authoring IR.
+The new internal desired-state helper centralizes Change semantics for groups and members.
+
+
+Concurrency/performance boundary: member Admit, Complete, ResolveFailure and Inspect still share the
+group lock. This reference deliberately retains a simple atomic pause/admission order. It is not the
+locking blueprint for a durable adapter, and no contention/throughput benchmark has been established.
+Cached group snapshots remove repeated group-snapshot allocation but do not remove member-lock contention.
+Replay returns one small `IntegrationLifecycleResult` class; it is not a
+zero-allocation API. The group regression ceiling is now 64 bytes/call, allowing object-layout headroom
+while ruling out an additional snapshot, and is exercised with zero and 1,000 other members.
+
+### Outbound HTTP requests with stable identity
+
+A declared Request with stable retry identity, ambiguity reconciliation, duplicate-result reuse
+and a retention horizon can bind to an HTTP provider with keyed lookup and idempotent JSON POST.
+
+```csharp
+var reservation = model.Reserve.BindIdempotentJson(partnerClient, "reservations", "reservations/by-key");
+var receipt = await reservation.ExecuteAsync(stored.ProviderKey, stored.Intent, ct);
+```
+
+The host persists an immutable key and payload before the first call. Lookup returning 200 reuses
+the original typed receipt. A 404 permits a single POST with that key. Other statuses, connection
+errors and unreadable replies leave recovery to the caller. A restarted host can invoke the binding
+with the same persisted key. The provider must preserve key identity across the recovery horizon.
+A caller that owns multiple intents must prevent reuse of a key with a different payload. The
+host remains responsible for committing the receipt together with its local business effect.
+
+A provider can also retain a terminal business failure. Declare its payload with
+`Failure<Decline>("declined")`, then bind the physical protocol with
+`BindIdempotentJson<Decline>(client, "authorizations", "authorizations/by-key", "declined", HttpStatusCode.UnprocessableEntity)`.
+Either submit or lookup can return the declared failure. Pattern matching the resulting
+`ProviderDecision<Receipt, Decline>` gives the application the typed receipt or reason.
+Other HTTP errors and unreadable outcomes propagate for reconciliation.
+
+For a deterministic external computation such as inference on an immutable feature snapshot with a pinned model,
+`request.BindRepeatableJsonQuery(client, "predict")` binds the declared Request to a single JSON POST.
+Recompute with the same input to reconcile an ambiguous reply. The provider must have no externally visible
+business side effects from duplicate calls. The application owns revision selection, concurrent calls, stale-result
+suppression and local result retention. A non-200 response or invalid JSON cannot become a successful score.
+
+When the provider replays a keyed POST and exposes a status-only terminal failure, bind the request with `BindIdempotentPost(client, "replacements", "no-stock", HttpStatusCode.UnprocessableEntity, new ReplacementFailure("NoStock"))`. The model declares `Failure<ReplacementFailure>("no-stock")` with the portable record `ReplacementFailure(string Reason)`. A retry sends the original key and payload again. A successful receipt is decoded as JSON and the named failure requires an empty response. The host retains the key across restart.
+
+For a provider calculation whose answer can vary between calls, declare the Request with
+`Request<Prompt>("sample").Result<Answer>("answer").SingleAttempt(responseHorizon)`.
+Bind the provider's typed SDK method with `BindSingleAttempt(client.SampleAsync)`.
+Each explicit invocation makes one attempt. Configure the provider client with retries disabled.
+Cancellation before dispatch skips the call, and a lost reply propagates to the caller; the host decides
+whether a new proposal is appropriate. The surrounding service owns the declared response horizon.
+
+## Entity request effects
+
+An entity can carry a durable obligation to make a keyed request. Declare the request on the entity and bind the transport and worker separately. For a publishing job, admission creates a render obligation. The user can request publication before rendering completes.
+
+```csharp
+var publish = jobs.RequestEffect(exports.Publish,
+    key: j => j.PublishKey, input: j => new(j.Rendered),
+    record: recordPublication, receipt: j => j.Published,
+    reference: r => r.Reference, outstanding: j => j.Publish);
+
+var status = publish.Definition.Inspect(ObservationValue.FromObject(job));
+```
+
+The flag records the obligation. Omit it only when every admitted row owes the request. The receipt is empty until completion. A transition guard such as `j.Publish && j.Rendered != "" && j.Published == ""` supplies the state conditions. A guard on the incoming receipt runs at completion. The definition retains the request and transition references, input field assignments, and guard origins. It contains no provider client, polling configuration or physical column names.
+
+- **Inspection** distinguishes no request, waiting for prerequisites, eligible to try, and locally recorded. A ready row may already have a result at the provider. Inspecting a snapshot never authorizes a commit.
+- **Scope** is existing entities, stable keyed requests with one result, direct field projections, Boolean flags and empty or nonempty text guards. Write dispatch requirements as independent AND terms. Only state conditions determine eligibility. Direct comparisons between state and receipt fields (equality, inequality and ordering) run when the receipt arrives, along with the full transition. Except for the same-receipt guard below, mixed ORs, conditional expressions combining both sources, unknown roots, unsupported state predicates and machine-bound transitions fail during setup.
+- **Recovery** requires latched intent and stable request inputs once eligible. Retain the key and provider disposition across worker replacement. For revocable work, retain attempted identities separately and reconcile with the bound provider's `LookupAsync` even after eligibility changes. A lookup miss never triggers a POST in that method. The application must resolve conflicts or escalate unknown outcomes. The polling worker alone does not support revocation.
+
+For example, a publication must be requested, have a rendered source and lack a URL. A provider receipt must identify the same source.
+
+```csharp
+.Requires((job, receipt) => job.Publish && job.Rendered != "" &&
+    job.Published == "" && job.Rendered == receipt.Source, (_, _) => false)
+```
+
+The first three terms determine whether to send. The last compares the response with the current state on completion. A rejected response cannot record the URL. A mixed comparison alone does not require that the source exists. Declare that prerequisite explicitly.
+
+For idempotent completion, allow the same reference to be recorded again.
+
+```csharp
+.Requires((job, receipt) => job.Publish && job.Rendered != "" &&
+    receipt.Reference != "" &&
+    (job.Published == "" || job.Published == receipt.Reference), (_, _) => false)
+```
+
+With `receipt: job => job.Published` and `reference: receipt => receipt.Reference`, the worker still requires an empty `Published` field before dispatch. The transition accepts an identical replay and rejects a different reference. Either equality and the OR can be written in either order. An OR involving another field, a computed expression or inequality fails at registration. General transition analysis has no declared receipt pair and still rejects this mixed OR.
+
+If the provider returns only a URL, use the original immutable request to construct the declared receipt. Preserve any source returned by the provider so a mismatch reaches the guard.
+
+```csharp
+var delivery = exports.Publish.BindIdempotentJson<ProviderReply>(
+    client, "publish", "publications",
+    (input, reply) => new Receipt(reply.Url, reply.Source ?? input.Source));
+```
+
+Both a new POST and a retained GET use the same projection. For reconciliation without a POST, use `delivery.LookupForInputAsync(key, originalInput, ct)`. A projected binding rejects key-only lookup before sending HTTP. The host must retain the original input and its key together.
+
+See the [PostgreSQL realization](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#deliver-from-an-existing-entity) for worker configuration.

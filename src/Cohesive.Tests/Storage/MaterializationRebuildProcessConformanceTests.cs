@@ -88,7 +88,8 @@ public sealed partial class MaterializationRebuildProcessConformanceTests
         var childAdapter = new ProcessChildDurableOperationAdapter(
             runtime: workerRuntime,
             planResolver: new ProcessChildPlanCatalog([artifacts.WorkerPlan]),
-            supportedRequests: [artifacts.WorkerInvocationRequest]);
+            parent: artifacts.CoordinatorPlan,
+            request: artifacts.WorkerInvocationRequest);
         var coordinatorStore = new InMemoryProcessDurableStore();
         var coordinatorRuntime = new ProcessDurableRuntime(
             store: coordinatorStore,

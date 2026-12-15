@@ -133,12 +133,19 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         ImmutableArray<ProcessRequestOutcomeBranch> outcomes,
         [CallerFilePath] string sourceFile = "",
         [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") =>
+        BuildRequest(id, contract, payload, outcomes, null, null, sourceFile, sourceLine, sourceMember);
+
+    ProcessBuilder<TInput, TResult> BuildRequest<TPayload>(
+        ExecutionNodeId id, RequestContractReference contract, ProcessValue<TPayload> payload,
+        ImmutableArray<ProcessRequestOutcomeBranch> outcomes, ProcessOutputBinding? settled, ProcessCompensationSite? compensation,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
         [CallerMemberName] string sourceMember = "")
     {
         ArgumentNullException.ThrowIfNull(contract);
         context.RequireValue(payload);
         var source = context.Source(sourceFile, sourceLine, sourceMember, $"Request '{id.Value}'");
-        return Add(new RequestProcessNode(id, contract, payload.Expression, outcomes), source);
+        return Add(new RequestProcessNode(id, contract, payload.Expression, outcomes, settled, compensation), source);
     }
 
     /// <summary>Adds one typed domain-event emission.</summary>
@@ -344,13 +351,19 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         ProcessJoinResultProjection? result = null,
         [CallerFilePath] string sourceFile = "",
         [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") =>
+        BuildJoin(id, fork, policy, next, result, null, sourceFile, sourceLine, sourceMember);
+
+    ProcessBuilder<TInput, TResult> BuildJoin(ExecutionNodeId id, ExecutionNodeId fork,
+        ProcessJoinPolicy policy, ProcessEdge next, ProcessJoinResultProjection? result, ProcessJoinRecovery? recovery,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
         [CallerMemberName] string sourceMember = "")
     {
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(next);
         var source = context.Source(sourceFile, sourceLine, sourceMember, $"Join '{id.Value}'");
         context.RegisterIfAbsent(policy, source);
-        return Add(new JoinProcessNode(id, fork, policy, next, result), source);
+        return Add(new JoinProcessNode(id, fork, policy, next, result, recovery), source);
     }
 
     /// <summary>Adds a durable AwaitMatch over a closed set of typed interaction and timer clauses.</summary>

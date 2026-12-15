@@ -19,6 +19,9 @@ public sealed class ProcessAttribute(string id, string revision,
     public string Revision { get; } = revision;
     /// <summary>Declared interruption recovery behavior.</summary>
     public ProcessRecoveryPolicy Recovery { get; } = recovery;
+
+    /// <summary>When specified, require one transaction at this isolation level for the entire generated Process.</summary>
+    public ProcessIsolation AtomicIsolation { get; set; }
 }
 
 /// <summary>Instance-owned syntax-only process with one generated, cached canonical definition.</summary>

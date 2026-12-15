@@ -12,6 +12,7 @@ namespace Cohesive.Storage.Processes;
 public sealed partial class MachineReactionHost
 {
     readonly IProcessDurableStore store;
+    readonly ProcessDurableRuntimeOptions options;
     readonly MachineReactionTarget target;
     readonly ProcessDurableRuntime runtime;
     readonly ProcessDurableRuntime recoveryRuntime;
@@ -36,6 +37,7 @@ public sealed partial class MachineReactionHost
         ProcessDurableRuntimeOptions options,
         MachineReactionRecoveryPolicy? recovery = null, MachineReactionHost? prerequisite = null)
     {
+        this.options = options;
         this.recovery = recovery;
         this.prerequisite = prerequisite;
         ArgumentNullException.ThrowIfNull(store);
@@ -60,6 +62,22 @@ public sealed partial class MachineReactionHost
 
     /// <summary>Exact authority and tenant routed to this host; other scopes are unrelated deliveries.</summary>
     public InteractionAuthorityScope Authority => target.Authority;
+
+    /// <summary>Creates an independent host using a decorated target and the same policy, storage and authorization.</summary>
+    /// <param name="decorate">Infrastructure decorator receiving the actual registered target exactly once.</param>
+    /// <returns>A new host with the decorated execution and receipt-resolution boundary; the original host is unchanged.</returns>
+    /// <exception cref="ArgumentNullException">The decorator or its result is null.</exception>
+    /// <exception cref="ArgumentException">The decorated target changes transition revision or authority.</exception>
+    /// <remarks>Prerequisite inspection retains its existing host; decoration cannot replace coordination semantics.
+    /// This is runtime infrastructure configuration and never enters canonical reaction IR.</remarks>
+    internal MachineReactionHost DecorateTarget(Func<MachineReactionTarget, MachineReactionTarget> decorate)
+    {
+        ArgumentNullException.ThrowIfNull(decorate);
+        var decorated = decorate(target) ?? throw new ArgumentNullException(nameof(decorate), "A target decorator returned null.");
+        if (decorated.Transition != target.Transition || decorated.Authority != target.Authority)
+            throw new ArgumentException("A target decorator must preserve the exact transition and authority.", nameof(decorate));
+        return new(Policy, store, decorated, authorize, options, recovery, prerequisite);
+    }
 
     internal IProcessDurableStore Store => store;
     internal bool SupportsRecovery => recovery is not null;
@@ -109,6 +127,32 @@ public sealed partial class MachineReactionHost
         return results.ToImmutable();
     }
 
+    /// <summary>Durably admits one ordered delivery batch before advancing its source checkpoint.</summary>
+    /// <param name="context">Trusted worker context carrying delivery cancellation.</param>
+    /// <param name="receipts">Committed receipts from one bounded source batch, in delivery order.</param>
+    /// <param name="checkpointAsync">Advances the transport-owned checkpoint for this policy and batch.</param>
+    /// <returns>Completes after all admissions and the checkpoint have completed. Recovery executes admitted work separately.</returns>
+    /// <remarks>Use a separate cursor per policy and authority. Enumeration or admission failure leaves the batch
+    /// unacknowledged. If the checkpoint fails or its acknowledgement is lost, the source can redeliver the
+    /// entire batch. Durable admission reuses the same logical reaction identities.</remarks>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation is observed before checkpointing.</exception>
+    public async Task AdmitBatchAsync(OperationContext context, IEnumerable<EntityTransitionOperationReceipt> receipts,
+        Func<Task> checkpointAsync)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(receipts);
+        ArgumentNullException.ThrowIfNull(checkpointAsync);
+        context.ThrowIfCancellationRequested();
+        foreach (var receipt in receipts)
+        {
+            context.ThrowIfCancellationRequested();
+            await AdmitAsync(context, receipt).ConfigureAwait(false);
+        }
+        context.ThrowIfCancellationRequested();
+        await checkpointAsync().ConfigureAwait(false);
+    }
+
     /// <summary>Admits and immediately executes a delivery for synchronous callers.</summary>
     /// <param name="context">Trusted caller context.</param>
     /// <param name="receipt">Validated immutable source receipt.</param>
@@ -139,17 +183,15 @@ public sealed partial class MachineReactionHost
     /// <exception cref="InvalidOperationException">Retained evidence is inconsistent or storage cannot confirm progress.</exception>
     public async Task<MachineReactionProgress?> RecoverAsync(OperationContext context, ProcessInstanceId instance)
     {
-        var snapshot = await store.LoadAsync(context, instance).ConfigureAwait(false);
-        if (snapshot is null || snapshot.Checkpoint.Start.Request.Definition != Policy.Payload.Process.Reference
-            || snapshot.Checkpoint.Start.Request.Context.Authorization.AuthorityScope != Authority) return null;
+        var snapshot = await LoadOwnedAsync(context, instance).ConfigureAwait(false);
+        if (snapshot is null) return null;
         return await RecoverSnapshotAsync(context, snapshot).ConfigureAwait(false);
     }
 
     internal async Task<MachineReactionProgress> RecoverSnapshotAsync(OperationContext context, ProcessDurableStoreSnapshot snapshot)
     {
         var instance = snapshot.Checkpoint.ContinuationIdentity.ProcessInstanceId;
-        if (recovery is null || !await recovery.Authorize(context, snapshot.Checkpoint.Start.Request).ConfigureAwait(false))
-            throw new UnauthorizedAccessException("Reaction recovery access is denied.");
+        await AuthorizeRecoveryAsync(context, snapshot).ConfigureAwait(false);
         var attempts = ProcessTransitionAttempt.Read(snapshot);
         if (!CanDispatch(context, snapshot))
             return await InspectSnapshot(context, snapshot).ConfigureAwait(false);
@@ -220,6 +262,22 @@ public sealed partial class MachineReactionHost
     async Task<MachineReactionProgress> InspectSnapshot(OperationContext context, ProcessDurableStoreSnapshot snapshot)
     {
         var invocation = MachineReactionInvocation.Restore(Policy, snapshot.Checkpoint.Start.Request);
+        var progress = await InspectOwnSnapshot(context, snapshot, invocation).ConfigureAwait(false);
+        if (RequiresPrerequisiteEvidence(snapshot, progress, invocation))
+        {
+            var dependency = await InspectPrerequisiteAsync(context, invocation).ConfigureAwait(false);
+            if (dependency.Status != MachineReactionStatus.Completed)
+                progress = dependency with { Attempts = progress.Attempts, Prerequisite = progress.Prerequisite };
+        }
+        return progress;
+    }
+
+    bool RequiresPrerequisiteEvidence(ProcessDurableStoreSnapshot snapshot, MachineReactionProgress progress, MachineReactionInvocation invocation) =>
+        progress.Status == MachineReactionStatus.Pending && prerequisite is not null && progress.Attempts.IsEmpty
+        && !HasPrerequisiteProof(snapshot, invocation);
+
+    async Task<MachineReactionProgress> InspectOwnSnapshot(OperationContext context, ProcessDurableStoreSnapshot snapshot, MachineReactionInvocation invocation)
+    {
         var attempts = ProcessTransitionAttempt.Read(snapshot);
         var progress = await InspectCheckpoint(context, invocation, snapshot.Checkpoint).ConfigureAwait(false);
         if (progress.Status == MachineReactionStatus.Pending && attempts.LastOrDefault() is { } last)
@@ -232,13 +290,20 @@ public sealed partial class MachineReactionHost
                     Diagnostic = new("machine.reaction.recovery.stopped", DiagnosticSeverity.Warning,
                     "Automatic recovery stopped; retain this identity and investigate the target receipt before operator recovery.") };
         }
-        if (progress.Status == MachineReactionStatus.Pending && prerequisite is not null && attempts.IsEmpty && !HasPrerequisiteProof(snapshot, invocation))
-        {
-            var dependency = await InspectPrerequisiteAsync(context, invocation).ConfigureAwait(false);
-            if (dependency.Status != MachineReactionStatus.Completed) progress = dependency;
-        }
+        if (snapshot.Checkpoint.Continuation.Terminal.Kind == ExecutionTerminalOutcomeKind.Cancelled
+            && attempts.IsEmpty && snapshot.Checkpoint.Operations.IsEmpty)
+            progress = new(MachineReactionStatus.Abandoned, Diagnostic: new("machine.reaction.abandoned", DiagnosticSeverity.Info,
+                "Canonical Process cancellation stopped this reaction before target dispatch."));
+        else if (snapshot.Checkpoint.Continuation.Terminal.Kind == ExecutionTerminalOutcomeKind.Cancelled
+            && progress.Status is MachineReactionStatus.Pending or MachineReactionStatus.Indeterminate)
+            progress = progress with
+            {
+                Status = progress.Status == MachineReactionStatus.Pending ? MachineReactionStatus.Failed : progress.Status,
+                Diagnostic = new("machine.reaction.abandoned.targetEvidence", DiagnosticSeverity.Warning,
+                    "Process execution was cancelled. Retained target evidence still governs commitment; cancellation does not undo effects or authorize a new request.")
+            };
         return progress with { Attempts = attempts, Prerequisite = prerequisite is null ? null
-            : MachineReactionInvocation.InstanceFor(prerequisite.Policy, invocation.Source, invocation.MovementNode) };
+            : invocation.PrerequisiteInstance(prerequisite.Policy) };
     }
 
     async Task<MachineReactionProgress> InspectCheckpoint(OperationContext context, MachineReactionInvocation invocation, ProcessDurableCheckpoint checkpoint)

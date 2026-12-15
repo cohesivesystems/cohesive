@@ -1,4 +1,7 @@
 using System.Collections.Immutable;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
 using Cohesive.Execution;
 
 namespace Cohesive.Integrations.Authoring;
@@ -96,8 +99,9 @@ public abstract class IntegrationRequest
 /// <typeparam name="TResult">Successful result type.</typeparam>
 public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
 {
-    readonly List<Action<RequestProtocolOutcomeBuilder>> failures = [];
+    readonly List<(string Name, Type Payload, Action<RequestProtocolOutcomeBuilder> Lower)> failures = [];
     IntegrationRecovery? recovery;
+    RequestProtocolResponsePolicy? singleAttemptPolicy;
     internal RequestHandle(IntegrationAuthoringContext owner, string name, string resultName) : base(owner, name, resultName) { }
 
     /// <summary>Adds a declared terminal failure.</summary>
@@ -110,7 +114,7 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
     {
         Owner.Mutable();
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        failures.Add(builder => builder.Failure<TFailure>(new(name), Owner.Schema<TFailure>()));
+        failures.Add((name,typeof(TFailure),builder => builder.Failure<TFailure>(new(name), Owner.Schema<TFailure>())));
         return this;
     }
 
@@ -125,20 +129,155 @@ public sealed class RequestHandle<TInput, TResult> : IntegrationRequest
         Owner.Mutable();
         ArgumentNullException.ThrowIfNull(policy);
         Owner.Owns(policy.Owner);
+        if (singleAttemptPolicy is not null) throw new InvalidOperationException("A single-attempt Request already has a response policy.");
         recovery = policy;
         return this;
     }
 
+    /// <summary>Declares one provider attempt per invocation, with ambiguous or unresolved replies escalated to the caller.</summary>
+    /// <param name="responseHorizon">How long the surrounding service keeps this response obligation addressable.</param>
+    /// <returns>This request, ready to bind to a provider SDK.</returns>
+    public RequestHandle<TInput,TResult> SingleAttempt(TimeSpan responseHorizon)
+    {
+        Owner.Mutable();
+        if (recovery is not null || singleAttemptPolicy is not null)
+            throw new InvalidOperationException("The Request already has a response policy.");
+        singleAttemptPolicy = new(RequestOptionalTerminalSemantics.Unsupported, RequestOptionalTerminalSemantics.Unsupported,
+            RequestResultDisposition.Reject, RequestResultDisposition.Reject, RequestResultDisposition.Reject,
+            RequestRetrySemantics.Never, RequestResolutionSemantics.Escalate, RequestResolutionSemantics.Escalate, responseHorizon);
+        return this;
+    }
+
+    /// <summary>Binds a declared single-attempt Request to an asynchronous provider SDK operation.</summary>
+    /// <remarks>Disable retries in the supplied SDK client. Each explicit invocation is a distinct attempt.
+    /// The host owns retention. Cancellation or an exception leaves the outcome unresolved.</remarks>
+    public SingleAttemptRequest<TInput,TResult> BindSingleAttempt(Func<TInput,CancellationToken,Task<TResult>> invoke)
+    {
+        ArgumentNullException.ThrowIfNull(invoke);
+        if (singleAttemptPolicy is null || failures.Count != 0)
+            throw new InvalidOperationException("BindSingleAttempt requires a single-attempt Request with one result.");
+        var request = new SingleAttemptRequest<TInput,TResult>(Lower().Request, invoke);
+        Owner.Freeze();
+        return request;
+    }
+
+    internal RequestContractReference ForEntityEffect()
+    {
+        if (failures.Count != 0)
+            throw new NotSupportedException("Entity receipt transitions require a single terminal result.");
+        var contract = LowerRecoverable().Request;
+        Owner.Freeze();
+        return contract;
+    }
+
+    (RequestContractReference Request, ImmutableArray<ExecutionDefinitionDocument> Documents) LowerRecoverable()
+    {
+        if (singleAttemptPolicy is not null)
+            throw new InvalidOperationException("A single-attempt Request cannot be bound to a replaying provider.");
+        return Lower();
+    }
+
+    /// <summary>Bind a side-effect-free JSON computation. Repeating the same immutable input must reproduce its original outcome.</summary>
+    /// <remarks>The caller must pin all external model or dataset versions in the input or binding.
+    /// A repeatable computation reconciles a lost reply by recomputation. This binding is unsuitable for commands
+    /// that acquire resources, change external state or return time-dependent outcomes.</remarks>
+    public RepeatableJsonQuery<TInput,TResult> BindRepeatableJsonQuery(HttpClient client, string path,
+        JsonSerializerOptions? json = null)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        if (client.BaseAddress is null) throw new ArgumentException("Supply the provider base address.", nameof(client));
+        var binding = new RepeatableJsonQuery<TInput,TResult>(LowerRecoverable().Request, client, path, json);
+        Owner.Freeze();
+        return binding;
+    }
+
+    /// <summary>Realize the declared stable-identity recovery policy with a JSON submit endpoint and keyed lookup.</summary>
+    public IdempotentJsonRequest<TInput,TResult> BindIdempotentJson(HttpClient client, string submitPath,
+        string lookupPrefix, System.Text.Json.JsonSerializerOptions? json = null)
+    {
+        return Bind<TResult>(client,submitPath,lookupPrefix ?? throw new ArgumentNullException(nameof(lookupPrefix)),json,(_,message,ct)=>Read<TResult>(message,json,ct));
+    }
+
+    /// <summary>Construct the declared receipt from the original request and a provider response.</summary>
+    /// <remarks>Use a deterministic mapping on both submission and reconciliation. Pass the original
+    /// immutable input to LookupForInputAsync when looking up without permission to submit.</remarks>
+    public IdempotentJsonRequest<TInput,TResult> BindIdempotentJson<TResponse>(
+        HttpClient client, string submitPath, string lookupPrefix, Func<TInput,TResponse,TResult> receipt,
+        JsonSerializerOptions? json = null)
+    {
+        ArgumentNullException.ThrowIfNull(lookupPrefix);
+        ArgumentNullException.ThrowIfNull(receipt);
+        return Bind<TResult>(client, submitPath, lookupPrefix, json, async (input, message, ct) =>
+        {
+            var response = await Read<TResponse>(message, json, ct);
+            return receipt(input, response) ?? throw new JsonException("Receipt projection returned null.");
+        }, requiresInput: true);
+    }
+
+    /// <summary>Map one declared typed business failure on both submit and lookup. Other error responses remain unresolved.</summary>
+    public IdempotentJsonRequest<TInput,ProviderDecision<TResult,TFailure>> BindIdempotentJson<TFailure>(
+        HttpClient client, string submitPath, string lookupPrefix, string failureName, HttpStatusCode failureStatus,
+        JsonSerializerOptions? json = null)
+    {
+        RequireTerminalFailure<TFailure>(failureName, failureStatus);
+        ArgumentNullException.ThrowIfNull(lookupPrefix);
+        return Bind<ProviderDecision<TResult,TFailure>>(client,submitPath,lookupPrefix,json,
+            async (_,message,ct)=>new ProviderDecision<TResult,TFailure>.Accepted(await Read<TResult>(message,json,ct)),
+            failureStatus, async (message,ct)=>new ProviderDecision<TResult,TFailure>.Rejected(await Read<TFailure>(message,json,ct)));
+    }
+
+    /// <summary>Recover a lost receipt by repeating a POST with its original key. A declared empty error response represents a fixed failure.</summary>
+    public IdempotentJsonRequest<TInput,ProviderDecision<TResult,TFailure>> BindIdempotentPost<TFailure>(
+        HttpClient client, string submitPath, string failureName, HttpStatusCode failureStatus, TFailure emptyFailure,
+        JsonSerializerOptions? json = null) where TFailure : notnull
+    {
+        RequireTerminalFailure<TFailure>(failureName, failureStatus);
+        ArgumentNullException.ThrowIfNull(emptyFailure);
+        return Bind<ProviderDecision<TResult,TFailure>>(client, submitPath, null, json,
+            async (_, message, ct) => new ProviderDecision<TResult,TFailure>.Accepted(await Read<TResult>(message, json, ct)),
+            failureStatus, async (message, ct) =>
+            {
+                var stream = await message.Content.ReadAsStreamAsync(ct);
+                if (await stream.ReadAsync(new byte[1], ct) != 0)
+                    throw new JsonException("Expected an empty terminal provider response.");
+                return new ProviderDecision<TResult,TFailure>.Rejected(emptyFailure);
+            });
+    }
+
+    void RequireTerminalFailure<TFailure>(string failureName, HttpStatusCode failureStatus)
+    {
+        if (!failures.Any(f => f.Name == failureName && f.Payload == typeof(TFailure)))
+            throw new ArgumentException("Declare the named failure with the matching payload before binding.", nameof(failureName));
+        if ((int)failureStatus is < 400 or >= 500 || failureStatus is HttpStatusCode.NotFound or HttpStatusCode.RequestTimeout
+            or HttpStatusCode.TooManyRequests)
+            throw new ArgumentException("Use a terminal client-error status distinct from missing, timeout or throttling.",nameof(failureStatus));
+    }
+
+    static async Task<T> Read<T>(HttpResponseMessage message, JsonSerializerOptions? json, CancellationToken ct) =>
+        await message.Content.ReadFromJsonAsync<T>(json,ct) ?? throw new JsonException("Provider returned a null outcome.");
+
+    IdempotentJsonRequest<TInput,TDecision> Bind<TDecision>(HttpClient client, string submitPath, string? lookupPrefix,
+        JsonSerializerOptions? json, Func<TInput,HttpResponseMessage,CancellationToken,Task<TDecision>> success,
+        HttpStatusCode? status = null, Func<HttpResponseMessage,CancellationToken,Task<TDecision>>? failure = null,
+        bool requiresInput = false)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        if (client.BaseAddress is null) throw new ArgumentException("Supply the provider base address.", nameof(client));
+        var binding = new IdempotentJsonRequest<TInput,TDecision>(LowerRecoverable().Request,client,submitPath,lookupPrefix,json,success,status,failure,requiresInput);
+        Owner.Freeze();
+        return binding;
+    }
+
     internal override (RequestContractReference Request, ImmutableArray<ExecutionDefinitionDocument> Documents) Lower()
     {
-        if (recovery is null) throw new InvalidOperationException($"Request '{Name}' needs an explicit recovery policy.");
+        var policy = singleAttemptPolicy ?? recovery?.Lower() ?? throw new InvalidOperationException($"Request '{Name}' needs an explicit recovery policy.");
         var protocol = InteractionContractAuthoring.CreateRequestProtocol<TInput, RequestProtocolOutcome<TResult>>(
             Owner.Identity("requests/" + Name), Owner.Revision, Owner.Schema<TInput>(), builder =>
             {
                 var result = builder.Result<TResult>(new(ResultName), Owner.Schema<TResult>());
-                foreach (var failure in failures) failure(builder);
+                foreach (var failure in failures) failure.Lower(builder);
                 return result;
-            }, recovery.Lower(), Owner.Origin("requests/" + Name));
+            }, policy, Owner.Origin("requests/" + Name));
         if (!protocol.IsValid) throw new InvalidOperationException(string.Join("\n", protocol.Validation.Diagnostics.Select(d => d.Message)));
         return (protocol.Request, protocol.Documents);
     }

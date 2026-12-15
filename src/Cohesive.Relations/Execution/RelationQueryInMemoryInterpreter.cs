@@ -175,10 +175,11 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
         CancellationToken cancellationToken)
     {
 
-        var analysis = RelationRequirementGapAnalyzer.Analyze(
-            request.Plan,
-            request.Evidence,
-            request.RequirementGapPolicy);
+        RelationQueryEvidenceIndex? validatedIndex = null;
+        var analysis = ReuseValidatedEvidence
+            ? RelationRequirementGapAnalyzer.AnalyzeForExecution(
+                request.Plan, request.Evidence, request.RequirementGapPolicy, out validatedIndex)
+            : RelationRequirementGapAnalyzer.Analyze(request.Plan, request.Evidence, request.RequirementGapPolicy);
         if (!analysis.IsEvidenceValid)
         {
             return new(
@@ -205,18 +206,35 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                 Engine.NormalizeDiagnostics(analysis.Diagnostics.Concat(unsupportedDiagnostics)));
         }
 
-        return new Engine(request, analysis, cancellationToken, UseOrdinalProjection).Run();
+        return new Engine(request, analysis, cancellationToken, UseOrdinalProjection, UseCompiledProjection, validatedIndex).Run();
     }
 
     static readonly ConditionalWeakTable<CompiledRelationQueryPlan,
         System.Collections.Concurrent.ConcurrentDictionary<QueryNodeId, (ObservationLayout Layout, int[] Slots)>> projectionLayouts = new();
 
+    internal static (ObservationLayout Layout, int[] Slots) ProjectionLayout(
+        CompiledRelationQueryPlan plan, RelationQueryExecutionNode execution, ProjectQueryNode node) =>
+        projectionLayouts.GetValue(plan, static _ => new()).GetOrAdd(node.Id, _ =>
+        {
+            var graph = plan.Provenance.ShapeDocuments.Single(document => document.Graph.Id == node.ResultShape.GraphId).Graph;
+            var boundLayout = ObservationLayout.Create(new(graph, node.ResultShape.ShapeId),
+                execution.ProjectionAssignments.Select(assignment => assignment.Definition.Target.Segments[0].Segment!)
+                    .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
+            return (boundLayout, execution.ProjectionAssignments.Select(assignment =>
+                boundLayout.GetOrdinal(assignment.Definition.Target.Segments[0].Segment!)).ToArray());
+        });
+
     // Experimental physical realization. The reference default remains unchanged.
     internal bool UseOrdinalProjection { get; init; }
+
+    internal bool ReuseValidatedEvidence { get; init; }
+
+    internal bool UseCompiledProjection { get; init; }
 
     sealed class Engine : IRelationQueryExpressionRuntimeAvailability
     {
         readonly bool useOrdinalProjection;
+        readonly bool useCompiledProjection;
         readonly RelationQueryExecutionRequest request;
         readonly RelationRequirementGapAnalysisResult gapAnalysis;
         readonly CancellationToken cancellationToken;
@@ -230,9 +248,10 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
         readonly IReadOnlyDictionary<ExprCapabilityId, RelationQueryCapabilityInput> capabilityInputs;
         readonly IReadOnlyDictionary<RelationQueryInputId, RelationQueryCapabilityEvidence> capabilityEvidence;
         readonly IReadOnlyDictionary<RelationRequirementGapId, RelationRequirementGap> gapsById;
+        ILookup<RelationQueryOccurrenceId?, int>? decisionOrdinalsByOccurrence;
         readonly IReadOnlyDictionary<RelationQueryInputId, ImmutableArray<RelationRequirementGap>> directGapsByInput;
         readonly IReadOnlyDictionary<RelationQueryInputId, ImmutableArray<RelationRequirementGap>> blockersByInput;
-        readonly IReadOnlyDictionary<RelationQueryOccurrenceId, ImmutableArray<RelationQueryOccurrenceId>> occurrenceParents;
+        ILookup<RelationQueryOccurrenceId, RelationQueryOccurrenceId>? occurrenceParents;
         readonly IReadOnlyDictionary<QueryNodeId, RelationQueryExecutionNode> nodes;
         readonly Dictionary<QueryNodeId, ImmutableArray<RelationQueryRuntimeRow>> results = [];
         readonly HashSet<QueryNodeId> incompleteNodes = [];
@@ -249,14 +268,17 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             RelationQueryExecutionRequest request,
             RelationRequirementGapAnalysisResult gapAnalysis,
             CancellationToken cancellationToken,
-            bool useOrdinalProjection)
+            bool useOrdinalProjection,
+            bool useCompiledProjection,
+            RelationQueryEvidenceIndex? validatedIndex)
         {
+            this.useCompiledProjection = useCompiledProjection;
             this.useOrdinalProjection = useOrdinalProjection;
             this.request = request;
             this.gapAnalysis = gapAnalysis;
             this.cancellationToken = cancellationToken;
             var planIndex = RelationQueryCompiledPlanIndex.For(request.Plan);
-            evidence = new(request.Plan, request.Evidence);
+            evidence = validatedIndex ?? new(request.Plan, request.Evidence);
             shapeResolver = new(
                 [.. request.Plan.Provenance.ShapeDocuments.Select(static document => document.Graph)]);
             parameters = evidence.CreateEffectiveParameterValues();
@@ -283,18 +305,6 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                         .Select(static item => item.Gap)
                         .DistinctBy(static gap => gap.Id)
                         .OrderBy(static gap => gap.Id.Value, StringComparer.Ordinal)
-                        .ToImmutableArray());
-            occurrenceParents = request.Evidence.Traversals
-                .SelectMany(static traversal => traversal.Results.Select(result => (
-                    Child: result.Id,
-                    Parent: traversal.From)))
-                .GroupBy(static relation => relation.Child)
-                .ToDictionary(
-                    static group => group.Key,
-                    static group => group
-                        .Select(static relation => relation.Parent)
-                        .Distinct()
-                        .OrderBy(static parent => parent.Value, StringComparer.Ordinal)
                         .ToImmutableArray());
             nodes = planIndex.Nodes;
             rootPartitioned = request.Plan.Definition is Cohesive.Relations.IR.RelationDefinition
@@ -646,8 +656,13 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             leftKeys = [];
             // The pair evaluator owns gap activation and diagnostics. Index only when probing a key is
             // side-effect free, and keep the pair scan for joins too small to benefit from an index.
+            // Only a leading equality can prune pairs without skipping an earlier
+            // expression's diagnostics. The interpreter still tests the entire predicate.
+            var leading = node.Predicate;
+            while (leading is BinaryExpr { Operator: BinaryOperator.And } conjunction)
+                leading = conjunction.Left;
             if (left.Length < 2 || right.Length < 2 || directGapsByInput.Count != 0
-                || !node.TryGetEquijoin(out var leftField, out var rightField)
+                || !(node with { Predicate = leading }).TryGetEquijoin(out var leftField, out var rightField)
                 || !IsCapabilityAvailable(ExprCapabilities.ForBinary(BinaryOperator.Eq)))
                 return null;
 
@@ -1105,6 +1120,11 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             return expanded.ToImmutable();
         }
 
+        static ObservationValue OrdinalValue(ObservationLayout layout, ObservationValue[] values) =>
+            ObservationValue.FromOrdinalFields(new(layout,
+                System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(values),
+                values.Count(field => field.Kind != ObservationValueKind.Undefined)));
+
         ImmutableArray<RelationQueryRuntimeRow> ExecuteProject(
             RelationQueryExecutionNode execution,
             ProjectQueryNode node)
@@ -1114,17 +1134,14 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                 assignment.Definition.Target.TryGetDirectFieldName(out _));
             ObservationLayout? layout = null;
             int[]? assignmentOrdinals = null;
+            var compiled = useCompiledProjection && topLevelOnly && request.Plan.ExecutionSlice.RelationOutput?.Definition.Node == node.Id
+                ? CompiledFieldProjection.For(request.Plan)
+                : null;
+            if (compiled?.HasGaps(directGapsByInput.ContainsKey) == true)
+                compiled = null;
             if (useOrdinalProjection && topLevelOnly)
             {
-                var prepared = projectionLayouts.GetValue(request.Plan, static _ => new()).GetOrAdd(node.Id, _ =>
-                {
-                    var graph = request.Plan.Provenance.ShapeDocuments.Single(document => document.Graph.Id == node.ResultShape.GraphId).Graph;
-                    var boundLayout = ObservationLayout.Create(new(graph, node.ResultShape.ShapeId),
-                        execution.ProjectionAssignments.Select(assignment => assignment.Definition.Target.Segments[0].Segment!)
-                            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
-                    return (boundLayout, execution.ProjectionAssignments.Select(assignment =>
-                        boundLayout.GetOrdinal(assignment.Definition.Target.Segments[0].Segment!)).ToArray());
-                });
+                var prepared = ProjectionLayout(request.Plan, execution, node);
                 layout = prepared.Layout;
                 assignmentOrdinals = prepared.Slots;
             }
@@ -1132,6 +1149,17 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var value = RelationQueryObjectValues.Empty;
+                if (compiled is not null)
+                {
+                    var fields = new ObservationValue[compiled.Layout.Count];
+                    if (compiled.TryProject(row, fields))
+                    {
+                        projected.Add(row.WithOnlyBinding(node.ResultBinding,
+                            RelationQueryRuntimeBinding.FromComputed(node.ResultShape, OrdinalValue(compiled.Layout, fields))));
+                        continue;
+                    }
+                    // Discard partial writes and replay the whole row for gap attribution.
+                }
                 var ordinalValues = layout is null ? null : new ObservationValue[layout.Count];
                 var topLevelFields = topLevelOnly && layout is null
                     ? ImmutableSortedDictionary.CreateBuilder<string, ObservationValue>(StringComparer.Ordinal)
@@ -1165,9 +1193,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                 }
 
                 if (ordinalValues is not null)
-                    value = ObservationValue.FromOrdinalFields(new(layout!,
-                        System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(ordinalValues),
-                        ordinalValues.Count(field => field.Kind != ObservationValueKind.Undefined)));
+                    value = OrdinalValue(layout!, ordinalValues);
                 if (topLevelFields is not null)
                     value = ObservationValue.FromObject(topLevelFields.ToImmutable());
 
@@ -1430,6 +1456,18 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                             && assignment.ValueSite is null
                                 ? ObservationValue.FromInt64(rowCount)
                                 : evaluator.Aggregate(assignment.Definition.Operation, values);
+                    // Check each integer aggregate before a later filter or grouping consumes it.
+                    if (!assignmentUnavailable && assignment.Definition.Operation == AggregateOperator.Sum
+                        && shapeResolver.TryGetFieldContract(node.ResultShape, assignment.Definition.Target, out var target)
+                        && target.GetEffectiveType() is ScalarTypeRef { Kind: ScalarTypeKind.Int32 or ScalarTypeKind.Int64 } scalar)
+                    {
+                        var total = RelationQueryValueSemantics.RequireDecimal(aggregate, ExprFunctionNames.Sum);
+                        if (total is < long.MinValue or > long.MaxValue
+                            || (scalar.Kind == ScalarTypeKind.Int32 && total is < int.MinValue or > int.MaxValue))
+                            throw Failure(RelationRuntimeDiagnosticCodes.ExecutionExpressionFailure,
+                                $"Sum exceeds the {scalar.Kind} result range.", node.Id);
+                        aggregate = ObservationValue.FromInt64((long)total);
+                    }
                     output = RelationQueryObjectValues.Set(
                         output,
                         assignment.Definition.Target,
@@ -1610,6 +1648,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
         {
             var sourceRows = results[terminal.Definition.Node];
             List<RelationQueryOutputRow> outputRows = [];
+            var outputIds = PolicyOutputs(terminal.Outputs);
             var anyRowSuppressed = false;
             foreach (var row in sourceRows)
             {
@@ -1618,7 +1657,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                     continue;
 
                 ActivateTerminalFields(row, terminal.Binding, terminal.Fields);
-                var policy = ApplyPolicy(value, row, terminal.Outputs);
+                var policy = ApplyPolicy(value, row, outputIds);
                 if (policy.SuppressRow)
                 {
                     anyRowSuppressed = true;
@@ -1693,6 +1732,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             foreach (var terminal in terminals)
             {
                 List<RelationQueryOutputRow> outputRows = [];
+                var outputIds = PolicyOutputs(terminal.Outputs);
                 var anyRowSuppressed = false;
                 foreach (var row in results[terminal.Definition.Input])
                 {
@@ -1701,7 +1741,7 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                         continue;
 
                     ActivateTerminalFields(row, terminal.Binding, terminal.Fields);
-                    var policy = ApplyPolicy(value, row, terminal.Outputs);
+                    var policy = ApplyPolicy(value, row, outputIds);
                     if (policy.SuppressRow)
                     {
                         anyRowSuppressed = true;
@@ -1767,12 +1807,45 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             }
         }
 
+        IEnumerable<RelationRequirementGapDecision> DecisionsForRow(RelationQueryRuntimeRow row)
+        {
+            // Null scopes apply to all rows. Canonical provenance contains each occurrence once.
+            // Restore analysis order when a row combines decisions from several occurrences.
+            var decisions = gapAnalysis.Decisions;
+            // A direct scan costs fewer probes for small decision sets or wide aggregate rows.
+            if (decisions.Length <= row.Provenance.Length + 1)
+            {
+                foreach (var decision in decisions)
+                {
+                    if (activeGaps.Contains(decision.Gap) && GapAppliesToRow(gapsById[decision.Gap], row))
+                        yield return decision;
+                }
+                yield break;
+            }
+
+            decisionOrdinalsByOccurrence ??= Enumerable.Range(0, decisions.Length)
+                .ToLookup(index => gapsById[decisions[index].Gap].Occurrence?.Id);
+            List<int> ordinals = [.. decisionOrdinalsByOccurrence[null]];
+            foreach (var occurrence in row.Provenance)
+                ordinals.AddRange(decisionOrdinalsByOccurrence[occurrence.Id]);
+            ordinals.Sort();
+            foreach (var ordinal in ordinals)
+            {
+                var decision = decisions[ordinal];
+                if (activeGaps.Contains(decision.Gap))
+                    yield return decision;
+            }
+        }
+
+        HashSet<RelationQueryOutputId>? PolicyOutputs(ImmutableArray<RelationQueryOutputReference> outputs) =>
+            gapAnalysis.Decisions.IsEmpty ? null : outputs.Select(static output => output.Id).ToHashSet();
+
         PolicyApplication ApplyPolicy(
             ObservationValue value,
             RelationQueryRuntimeRow row,
-            ImmutableArray<RelationQueryOutputReference> outputs)
+            HashSet<RelationQueryOutputId>? outputIds)
         {
-            if (activeGaps.Count == 0)
+            if (outputIds is null || activeGaps.Count == 0)
             {
                 return new(
                     value,
@@ -1783,12 +1856,8 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
                     BindingValueChanged: false);
             }
 
-            var outputIds = outputs.Select(static output => output.Id).ToHashSet();
-            var applicable = gapAnalysis.Decisions
-                .Where(decision => activeGaps.Contains(decision.Gap)
-                    && outputIds.Contains(decision.Impact.Output.Id)
-                    && gapsById.TryGetValue(decision.Gap, out var gap)
-                    && GapAppliesToRow(gap, row))
+            var applicable = DecisionsForRow(row)
+                .Where(decision => outputIds.Contains(decision.Impact.Output.Id))
                 .GroupBy(static decision => decision.Impact.Output.Id)
                 .OrderBy(static group => group.Key.Value, StringComparer.Ordinal);
             var result = value;
@@ -2070,11 +2139,8 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             if (outputIds.Count == 0)
                 return false;
 
-            return gapAnalysis.Decisions.Any(decision =>
-                activeGaps.Contains(decision.Gap)
-                && outputIds.Contains(decision.Impact.Output.Id)
-                && gapsById.TryGetValue(decision.Gap, out var gap)
-                && GapAppliesToRow(gap, row)
+            return DecisionsForRow(row).Any(decision =>
+                outputIds.Contains(decision.Impact.Output.Id)
                 && decision.Disposition.Kind is
                     RelationRequirementGapDispositionKind.Unresolved
                     or RelationRequirementGapDispositionKind.SuppressOutput);
@@ -2536,9 +2602,17 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
 
         static bool GapAppliesToRow(
             RelationRequirementGap gap,
-            RelationQueryRuntimeRow row) =>
-            gap.Occurrence is null
-            || row.Provenance.Any(occurrence => occurrence.Id == gap.Occurrence.Id);
+            RelationQueryRuntimeRow row)
+        {
+            if (gap.Occurrence is not { } owner)
+                return true;
+            foreach (var occurrence in row.Provenance)
+            {
+                if (occurrence.Id == owner.Id)
+                    return true;
+            }
+            return false;
+        }
 
         bool HasGapForRoot(
             RelationQueryObservationOccurrence root,
@@ -2712,14 +2786,17 @@ public sealed class RelationQueryInMemoryInterpreter : IRelationQueryInterpreter
             if (occurrence == root)
                 return true;
 
+            // Only a missing required output needs the ancestry of a gap on another occurrence.
+            occurrenceParents ??= request.Evidence.Traversals
+                .SelectMany(static traversal => traversal.Results,
+                    static (traversal, result) => (Child: result.Id, Parent: traversal.From))
+                .ToLookup(static edge => edge.Child, static edge => edge.Parent);
             HashSet<RelationQueryOccurrenceId> visited = [occurrence];
             Queue<RelationQueryOccurrenceId> pending = new();
             pending.Enqueue(occurrence);
             while (pending.TryDequeue(out var current))
             {
-                if (!occurrenceParents.TryGetValue(current, out var parents))
-                    continue;
-                foreach (var parent in parents)
+                foreach (var parent in occurrenceParents[current])
                 {
                     if (parent == root)
                         return true;

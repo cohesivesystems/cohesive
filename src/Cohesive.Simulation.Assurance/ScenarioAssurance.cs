@@ -49,13 +49,14 @@ public sealed class ScenarioAssuranceResult
     /// <summary>Projects a supported verdict to Simulation's existing property-case protocol.</summary>
     /// <returns>Failure for a supported violation, pass for non-vacuous satisfaction, otherwise discard.</returns>
     /// <remarks>Discard counts against Simulation's discard budget; uncertainty never becomes a successful case.</remarks>
-    public PropertyCaseEvaluation ToPropertyEvaluation() => Evaluation.Status != AssuranceAttemptStatus.Completed
-        || Evaluation.Verdict == ClaimVerdict.Inconclusive
-        || Evaluation.Alternatives.Any(x => x.Vacuous)
-        ? PropertyCaseEvaluation.Discard("assurance.inconclusive-or-vacuous")
-        : Evaluation.Verdict == ClaimVerdict.Violated
-            ? PropertyCaseEvaluation.Fail("assurance.violation")
-            : PropertyCaseEvaluation.Pass("assurance.satisfied");
+    public PropertyCaseEvaluation ToPropertyEvaluation() => (Evaluation.Status, Evaluation.Verdict) switch
+    {
+        (AssuranceAttemptStatus.Completed, ClaimVerdict.Violated) => PropertyCaseEvaluation.Fail("assurance.violation"),
+        (AssuranceAttemptStatus.Completed, ClaimVerdict.Satisfied) when !Evaluation.Alternatives.Any(x => x.Vacuous)
+            => PropertyCaseEvaluation.Pass("assurance.satisfied"),
+        _ => PropertyCaseEvaluation.Discard("assurance.inconclusive-or-vacuous")
+    };
+
 }
 
 /// <summary>Single-actor atomic-reference interpretation of existing Simulation traces.</summary>
@@ -178,14 +179,7 @@ public static class ScenarioAssurance
         TraceEvaluationLimits? limits = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(retained);
-        var definitions = retained.Scenario.Definition.Actors.ToDictionary(x => x.Id, StringComparer.Ordinal);
-        var actors = retained.InitialActors.Select(initial =>
-        {
-            var actor = definitions[initial.ActorId];
-            return new ScenarioActorSnapshot(actor, retained.Scenario.Definition.InitialWorld.GetExemplar(actor.ExemplarId),
-                initial.EntityId, initial.Observation, initial.OriginReplayToken);
-        });
-        return ExecuteAsync(claim, ScenarioWorldSnapshot.Create(retained.Scenario, [.. actors]), interpreter, binding, limits, cancellationToken);
+        return ExecuteAsync(claim, retained.ToInitialWorldSnapshot(), interpreter, binding, limits, cancellationToken);
     }
 
     static ImmutableDictionary<ClaimInputRole, ObservationValue> Values(ClaimInputRole role, ObservationValue value) =>

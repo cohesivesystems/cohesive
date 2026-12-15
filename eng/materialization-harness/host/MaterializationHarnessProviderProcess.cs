@@ -115,7 +115,8 @@ sealed class MaterializationHarnessProviderProcess
                 new ProcessChildDurableOperationAdapter(
                     runtime: workerRuntime,
                     planResolver: new ProcessChildPlanCatalog([artifacts.Leaf.WorkerPlan]),
-                    supportedRequests: [artifacts.Leaf.WorkerInvocationRequest]),
+                    parent: artifacts.Leaf.CoordinatorPlan,
+                    request: artifacts.Leaf.WorkerInvocationRequest),
                 new MaterializationSynchronizationPreparationDurableOperationAdapter(
                     request: artifacts.Leaf.SynchronizationPreparationRequest,
                     resolver: executionResolver)
@@ -176,7 +177,8 @@ sealed class MaterializationHarnessProviderProcess
                 new ProcessChildDurableOperationAdapter(
                     runtime: leafRuntime,
                     planResolver: new ProcessChildPlanCatalog([artifacts.Leaf.CoordinatorPlan]),
-                    supportedRequests: [artifacts.LeafInvocationRequest]),
+                    parent: artifacts.ParentPlan,
+                    request: artifacts.LeafInvocationRequest),
                 new MaterializationRebuildReadyBarrierDurableOperationAdapter(
                     request: artifacts.ReadinessBarrierRequest,
                     resolver: planSetResolver,
@@ -185,7 +187,8 @@ sealed class MaterializationHarnessProviderProcess
                 new ProcessChildDurableOperationAdapter(
                     runtime: promotionRuntime,
                     planResolver: new ProcessChildPlanCatalog([artifacts.PromotionWorkerPlan]),
-                    supportedRequests: [artifacts.PromotionInvocationRequest]),
+                    parent: artifacts.ParentPlan,
+                    request: artifacts.PromotionInvocationRequest),
                 new MaterializationRebuildPlanSetFinalizationDurableOperationAdapter(
                     request: artifacts.FinalizeRequest,
                     resolver: planSetResolver,

@@ -13,8 +13,9 @@ namespace Cohesive.Api.Execution.Services;
 /// <param name="Repository">Entity observation contract; null for non-entity bindings.</param>
 public sealed record ServiceEndpointImplementation(ApiOperation Endpoint, ExecutionDefinitionReference? Execution, ValueContract? Repository)
 {
-    /// <summary>Admitted original service operation, when the endpoint runs or polls a process.</summary>
+    /// <summary>Admitted original service operation, when the endpoint projects a service operation.</summary>
     public ServiceEndpointOperation? Service { get; internal init; }
+    internal ImmutableArray<ValueContract> AtomicRepositories { get; init; }
 }
 
 /// <summary>Exact service declaration and selected operation admitted together with an endpoint.</summary>
