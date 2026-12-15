@@ -1,0 +1,22 @@
+<Project>
+  <!-- Explicit analyzer references already include COHIR001. Other projects need only this rule. -->
+  <ItemGroup Condition="'$(MSBuildProjectExtension)' == '.csproj'
+                        and '$(MSBuildProjectName)' != 'Cohesive.Analyzers'
+                        and '$(MSBuildProjectName)' != 'Cohesive.IrAnalyzer'
+                        and '@(ProjectReference->WithMetadataValue('Filename', 'Cohesive.Analyzers'))' == ''">
+    <ProjectReference Include="$(MSBuildThisFileDirectory)eng/ir-analyzer/Cohesive.IrAnalyzer.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!--
+    A project that constructs canonical IR directly by design (a lowering pipeline, an IR serializer, or a compiler
+    test, fixture, or benchmark) opts in explicitly with the reason, for example:
+      <CohesiveIrProducer>compiler tests</CohesiveIrProducer>
+    The reason becomes [assembly: IrProducer(reason)], which exempts the assembly from COHIR001.
+  -->
+  <ItemGroup Condition="'$(MSBuildProjectExtension)' == '.csproj' and '$(CohesiveIrProducer)' != ''">
+    <AssemblyAttribute Include="Cohesive.Prelude.IrProducerAttribute">
+      <_Parameter1>$(CohesiveIrProducer)</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+</Project>

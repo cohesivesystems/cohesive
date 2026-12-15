@@ -178,7 +178,9 @@ definition, and `author.Structural` exposes the core underneath an expression se
 resume over structural nodes. Both are source:
 they are what people and agents edit and review, and both lower to the same canonical document, which is never edited
 by hand. Constructing the document directly is reserved for the lowering pipeline, document serialization and
-persistence (`RelationQueryJsonSerializer`), and compiler tests. Importers and generators emit source through either
+persistence (`RelationQueryJsonSerializer`), and compiler tests.
+The COHIR001 analyzer reports direct construction of marked types outside their declaring assembly and
+explicitly declared producer assemblies. Importers and generators emit source through either
 API, so their output is reviewed like any other change. Draft producers, such as inference, author a draft through the
 structural core and finish with `BuildDraft`, which derives the draft's projection, slot, and candidate identities and
 returns a `RelationDraft` for review and later acceptance. `CanonicalEnrichedRelationConformanceTests` checks that

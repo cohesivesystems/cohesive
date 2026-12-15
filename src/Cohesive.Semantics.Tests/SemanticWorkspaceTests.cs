@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
+using Cohesive.Relations.Authoring;
 using Cohesive.Transitions.IR;
 using DevelopmentMcp.Example;
 using ModelContextProtocol.Client;
@@ -757,9 +758,10 @@ public sealed class SemanticWorkspaceTests : IDisposable
     [Fact]
     public void NativeRelationAndEndpointRoundTripPreserveContentWithoutInventingRevision()
     {
-        var query = Cohesive.Relations.Serialization.RelationQueryDocument.FromDefinition(new Cohesive.Relations.IR.QueryDefinition(
-            new("query"), new("Query"), new([new Cohesive.Relations.IR.SourceQueryNode(new("source"), new("row"), new(new("graph"), new("shape")))]),
-            [new Cohesive.Relations.IR.RowsQueryResultDefinition(new("rows"), new("source"))]));
+        var author = RelationQuery.Structural();
+        var source = author.Source(new(new("graph"), new("shape")), nodeId: new("source"), bindingId: new("row"));
+        var query = author.BuildQuery(new("query"), new("Query"),
+            [author.Rows(source.Node, id: new("rows"))]).CreateDocument();
         var fingerprint = query.DefinitionFingerprint;
         var reference = new ExecutionDefinitionReference(new("query"), new("authored-1"), new(fingerprint.Algorithm, fingerprint.Canonicalization, fingerprint.Value));
         var endpoint = Cohesive.Application.ApplicationEndpointDocument.Create(new(new("query-endpoint"), Cohesive.Api.ApiOperationKind.Query,
