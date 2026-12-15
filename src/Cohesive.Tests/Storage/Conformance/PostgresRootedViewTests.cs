@@ -144,6 +144,11 @@ public sealed partial class PostgresRepositoryConformanceTests
             (Stop? Before, Stop? After)[] batch = [(first, via), (via, last), (second, rows[1])];
             await Assert.ThrowsAsync<ArgumentException>(() => view.ApplyBatchAsync<Stop>([]));
             await Assert.ThrowsAsync<ArgumentException>(() => view.ApplyBatchAsync<Stop>([(first, via), (null, null)]));
+            // Duplicated owner keys cannot short-circuit validation of a later image.
+            await Assert.ThrowsAsync<ArgumentException>(() => view.ApplyBatchAsync<Stop>(
+                [(first, first), (first, first with { LoadId = " " })]));
+            await Assert.ThrowsAsync<ArgumentException>(() => view.ApplyBatchAsync<Stop>(
+                [(first, first), (first, first with { Name = null! })]));
             fail = true;
             await Assert.ThrowsAsync<InvalidDataException>(() => view.ApplyBatchAsync(batch));
             fail = false;

@@ -61,3 +61,14 @@ on the view connection at read committed isolation. Advance only a contiguous
 completed checkpoint, then commit. On error roll back the whole transaction,
 rebind after a revision change and retry the unacknowledged deliveries. The
 standalone overload manages its own transaction. Acknowledge only after commit.
+
+For scalar change images the SDK binds the compiled projection once per
+batch and route. The reader validates the complete image before selecting a
+key. Scratch storage stays local to that call. Rebuilds with a different owner
+path still inspect both original images for that path.
+
+On a source-backed inverse edge directly under the root, the owner keys
+already identify the candidate roots. The adapter reads those rows in chunks
+of at most the root page size. Only IDs returned by that same SQL statement
+participate in replacement. Missing owners count as zero matches and leave
+prior documents intact until a root deletion or a rebuild removes them.

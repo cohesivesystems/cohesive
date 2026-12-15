@@ -28,6 +28,31 @@ static class RootedInputAdmission<T> where T : notnull
         };
     }
 
+    // One sequential change reader owns the scratch row. Only the selected scalar
+    // leaves this closure, so no observation or page can alias the next image.
+    internal static Func<T, ObservationValue> PrepareKeyField(GraphShapeId shape, FieldPath path)
+    {
+        var reader = GetReader(shape);
+        if (reader is null || !path.TryGetDirectFieldName(out var name)
+            || !reader.Admission.Layout.TryGetOrdinal(name, out var ordinal))
+            return General;
+
+        var slots = new ObservationValue[reader.Admission.Layout.Count];
+        return row =>
+        {
+            if (row.GetType() != typeof(T)) return General(row);
+            reader.Project(row, slots, 0);
+            reader.Admission.ValidateRow(slots, 0);
+            return slots[ordinal];
+        };
+
+        ObservationValue General(T row)
+        {
+            var value = Observation.Create(shape, ObservationValue.FromObject(row)).Value;
+            return value.TryGetField(path, out var field) ? field : default;
+        }
+    }
+
     internal static Func<T, ObservationValue> PrepareValue(GraphShapeId shape, int count = 1, bool compact = false)
     {
         var reader = GetReader(shape);

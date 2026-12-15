@@ -629,13 +629,16 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     string[] BatchKeys<T>((T? Before, T? After)[] batch, LookupRoute? candidate, CancellationToken ct)
         where T : class
     {
-        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var owner = candidate is null ? relation.ChangeOwner<T>() : candidate.Owner;
+        var readKey = relation.PrepareLookup<T>(owner);
+        var keys = new HashSet<string>(batch.Length, StringComparer.Ordinal);
         foreach (var (before, after) in batch)
         {
             ct.ThrowIfCancellationRequested();
-            keys.UnionWith(candidate is null
-                ? relation.ChangeKeys(before, after)
-                : relation.LookupKeys(before, after, candidate.Owner));
+            if (before is null && after is null)
+                throw new ArgumentException("At least one change image is required.");
+            if (before != null) keys.Add(readKey(before));
+            if (after != null) keys.Add(readKey(after));
         }
         return [.. keys];
     }
@@ -773,14 +776,13 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         var direct = sourceQueries.GetValueOrDefault(input);
         // A direct inverse key already identifies its only possible root. A missing
         // owner matches no source rows. Only a root change should delete its document.
-        if (direct is { DirectOwner: true } && keys.Length == 1)
+        if (direct is { DirectOwner: true })
         {
-            List<string> requested = [keys[0]];
-            var matched = await ReadOwners(requested, ct);
-            if (matched.Count == 0)
-                return 0;
-            await ReplacePage(generation, requested, matched, mode, ct);
-            return 1;
+            if (keys.Length <= pageSize)
+                return await RefreshOwners(generation, keys, mode, ct);
+            foreach (var chunk in keys.Chunk(pageSize))
+                count += await RefreshOwners(generation, chunk, mode, ct);
+            return count;
         }
         var query = direct is null ? ReversePageSql(keys.Length)
             : keys.Length == 1 ? direct.Single : direct.Multiple;
@@ -803,20 +805,35 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         }
     }
 
+    async Task<int> RefreshOwners(Guid generation, string[] keys, WriteMode mode, CancellationToken ct)
+    {
+        // A direct inverse lookup can match only a subset of the requested owners.
+        // Read IDs and rows in the same statement, including when a source delete races delivery.
+        var matched = new List<string>(keys.Length);
+        var roots = await ReadOwners(keys, ct, matched);
+        if (matched.Count > 0)
+            await ReplacePage(generation, matched, roots, mode, ct);
+        return matched.Count;
+    }
+
     async Task Replace(Guid generation, List<string> ids, WriteMode mode, CancellationToken ct)
     {
-        var roots = await ReadOwners(ids, ct);
+        var roots = await ReadOwners(ids.ToArray(), ct);
         await ReplacePage(generation, ids, roots, mode, ct);
     }
 
-    async Task<List<TRoot>> ReadOwners(List<string> ids, CancellationToken ct)
+    async Task<List<TRoot>> ReadOwners(string[] ids, CancellationToken ct, List<string>? matched = null)
     {
-        var roots = new List<TRoot>();
-        await using (var query = Command($"select * from {table} where {key} = any($1) limit $2", ids.ToArray(), (long)ids.Count + 1))
+        var roots = new List<TRoot>(ids.Length);
+        await using (var query = Command($"select * from {table} where {key} = any($1) limit $2", ids, (long)ids.Length + 1))
         await using (var reader = await query.ExecuteReaderAsync(ct))
         {
+            var ordinal = matched == null ? -1 : reader.GetOrdinal(keyColumn);
             while (await reader.ReadAsync(ct))
+            {
+                matched?.Add(reader.GetString(ordinal));
                 roots.Add(read(reader));
+            }
         }
         return roots;
     }

@@ -250,6 +250,22 @@ public sealed partial class PostgresRepositoryConformanceTests
             await Execute($"delete from {schema}.loads where id='Z'");
             Assert.Equal(0, await view.ApplyAsync<RoutedStop>(new("a", "Z", "last"), null));
             Assert.NotNull(await view.GetAsync("Z"));
+
+            // The first page includes a missing owner. A second page must still run.
+            var batched = PostgresRootedView.For<ParentRow>(sql, "loads", r => r.Id, new(2, 4, 8), schema)
+                .Table<RoutedStop>("stops", s => s.LoadId)
+                .Bind<LeftRow>((keys, _, _) => Task.FromResult(keys.Select(id => new LeftRow(id, "Batch")).ToArray()))
+                .UseSourceLookups().Open("visits", plan, d => d.Id);
+            var moved = new RoutedStop("b", "B", "f");
+            var missing = new RoutedStop("a", "Z", "last");
+            Assert.Equal(2, await batched.ApplyBatchAsync<RoutedStop>(
+                [(missing, moved), (moved, moved with { LoadId = "A" }), (missing, null)]));
+            Assert.All((await batched.GetAsync("B"))!.Visits, visit => Assert.Equal("Batch", visit.Name));
+            Assert.Empty((await batched.GetAsync("A"))!.Visits);
+            Assert.NotNull(await batched.GetAsync("Z"));
+            Assert.Equal(0, await batched.ApplyBatchAsync<RoutedStop>(
+                [(missing, null), (null, missing with { LoadId = "gone" })]));
+            Assert.NotNull(await batched.GetAsync("Z"));
         }
         finally
         {

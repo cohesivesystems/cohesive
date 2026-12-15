@@ -60,24 +60,29 @@ public sealed class RelationQueryInMemorySources
         return new(input.Id, shape, direction, key);
     }
 
-    internal string ChangeKey<T>(QualifiedShapeId shape, bool root, T row, FieldPath? ownerPath) where T : notnull
+    internal Func<T, string> PrepareChangeKey<T>(QualifiedShapeId shape, bool root, FieldPath? ownerPath)
+        where T : class
     {
-        var input = FindInput(shape, root, nameof(row));
-        // Live lookups follow page admission. Only an alternate owner can fall outside
-        // the live shape, so resolve that path on the full change image.
-        var value = ownerPath is { } candidate && input.Traversal?.Definition.SourceReference != candidate
-            ? ObservationValue.FromObject(row)
-            : RootedInputAdmission<T>.PrepareValue(GetGraphShape(input))(row);
-        if (ownerPath is { } path)
+        var input = FindInput(shape, root, "row");
+        if (ownerPath is not { } path)
         {
-            if (!value.TryGetField(path, out var owner)
-                || owner.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(owner.String))
+            var field = DefaultIdentityField(input);
+            var identity = RootedInputAdmission<T>.PrepareKeyField(GetGraphShape(input), FieldPath.FromField(field));
+            return row => RelationQueryEvaluationBuilder.RequireRootIdentity(identity(row), field);
+        }
+
+        // Only an alternate owner can fall outside the live projection. Read that
+        // path from the full image after the live route has validated every row.
+        Func<T, ObservationValue> read = input.Traversal?.Definition.SourceReference == path
+            ? RootedInputAdmission<T>.PrepareKeyField(GetGraphShape(input), path)
+            : row => ObservationValue.FromObject(row).TryGetField(path, out var value) ? value : default;
+        return row =>
+        {
+            var owner = read(row);
+            if (owner.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(owner.String))
                 throw new ArgumentException($"An inverse change requires its owner key at '{path}'.", nameof(row));
             return owner.String;
-        }
-        var field = DefaultIdentityField(input);
-        value.TryGetProperty(field, out var key);
-        return RelationQueryEvaluationBuilder.RequireRootIdentity(key, field);
+        };
     }
 
     HashSet<string>? pageIdentities;
