@@ -192,6 +192,68 @@ public sealed class PostgresSingletonProjectionTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Buffered_nested_reads_rebind_after_overlap_cancellation_and_budget_failures()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING"))
+            { MaxPoolSize = 1, MaxAutoPrepare = 4, AutoPrepareMinUsages = 2, Timeout = 5 };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        var schema = "buffered_" + Guid.NewGuid().ToString("N");
+        var child = new DomainModelBuilder().Entity<Child>("buffered/child");
+        var storage = PostgresPersistenceBindings.Define(new("db"), b =>
+            b.Entity(child, PostgresEntityRepositoryMapping.For(child).Table(schema, "children")
+                .Identity(c => c.Id, "id").Partition(c => c.Partition, "tenant")
+                .Column(c => c.ParentId, "parent_id").Column(c => c.Quantity, "quantity").Build()));
+        var query = new QueryModelBuilder().WithInput<string>("id").SingleOrDefault<Detail>("buffered", (q, id, output) =>
+        {
+            var rows = q.Source(child).Where(c => c.ParentId == id.Value && c.Partition == "local");
+            return output.From(rows).Key(rows, c => c.ParentId, d => d.Id)
+                .Field(d => d.Note, rows, c => c.Partition)
+                .Collection(d => d.Lines, rows, c => c.Id, line => line.Id,
+                    fields => fields.Field(line => line.Quantity, rows, c => c.Quantity));
+        });
+        var reader = storage.Bind(db, "test").Query(query, 1, 32).RequireCompiledProjection();
+        await using var setup = db.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.children (id text, tenant text, parent_id text, quantity integer);
+            INSERT INTO {schema}.children VALUES ('a','local','one',1), ('b','local','two',2),
+                ('c','other','one',3), ('d','local','many',4), ('e','local','many',5),
+                (repeat('x', 50),'local','large',6);
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var first = await reader.ReadAsync("one");
+            Assert.Null(await reader.ReadAsync("missing"));
+            Assert.Equal("two", (await reader.ReadOnceAsync("two"))!.Id);
+            await using (var blocked = await db.OpenConnectionAsync())
+            {
+                blocked.UnprepareAll();
+                using var stop = new CancellationTokenSource();
+                var cancelled = reader.ReadAsync("missing", stop.Token);
+                var one = reader.ReadAsync("one");
+                var two = reader.ReadAsync("two");
+                Assert.False(two.IsCompleted);
+                stop.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+                await blocked.CloseAsync();
+                Assert.Equal(1, Assert.Single((await one)!.Lines).Quantity);
+                Assert.Equal(2, Assert.Single((await two)!.Lines).Quantity);
+            }
+            await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() => reader.ReadAsync("many"));
+            Assert.Null(await reader.ReadAsync("missing"));
+            await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => reader.ReadAsync("large"));
+            db.Clear();
+            Assert.Equal("two", (await reader.ReadAsync("two"))!.Id);
+            Assert.Equal("a", Assert.Single(first!.Lines).Id);
+        }
+        finally
+        {
+            setup.CommandText = $"DROP SCHEMA {schema} CASCADE";
+            await setup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task Strict_readers_reject_canonical_fallback_without_changing_the_original_reader()
     {
         await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
@@ -347,6 +409,56 @@ public sealed class PostgresSingletonProjectionTests
             Assert.Contains("singleton parent header", error.Message);
         }
         await transaction.RollbackAsync();
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Standalone_key_lookup_uses_both_index_columns_and_keeps_ordinal_equality()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "lookup_" + Guid.NewGuid().ToString("N");
+        var parent = new DomainModelBuilder().Entity<Parent>("lookup/parent");
+        var bindings = PostgresPersistenceBindings.Define(new("lookup"), b =>
+            b.Entity(parent, PostgresEntityRepositoryMapping.For(parent).Table(schema, "parents")
+                .Identity(p => p.Id, "id").Partition(p => p.Partition, "tenant").Column(p => p.Note, "note").Build()));
+        var store = bindings.Bind(db, "lookup");
+        var lookup = parent.Where((Parent p, string id) => id == p.Id && p.Partition == "local")
+            .Array("lookup", rows => rows.Select(p => new Parent(p.Id, p.Partition, p.Note)));
+        var reader = store.Query(lookup, 8, 1024);
+        await using var connection = await db.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using var setup = new NpgsqlCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.parents (tenant text, id text, note text NOT NULL, PRIMARY KEY (tenant, id));
+            INSERT INTO {schema}.parents SELECT 'local', 'p'||i, 'note' FROM generate_series(1, 2000) i;
+            ANALYZE {schema}.parents;
+            """, connection, transaction);
+        await setup.ExecuteNonQueryAsync();
+        await using var explain = new NpgsqlCommand("EXPLAIN " + reader.Artifact.Statement.Text, connection, transaction);
+        foreach (var slot in reader.Artifact.Statement.Parameters)
+            explain.Parameters.AddWithValue(slot.ConstantValue ?? "p1");
+        await using (var plan = await explain.ExecuteReaderAsync())
+        {
+            var lines = new List<string>();
+            while (await plan.ReadAsync()) lines.Add(plan.GetString(0));
+            var condition = Assert.Single(lines, line => line.Contains("Index Cond:"));
+            Assert.Contains("tenant", condition);
+            Assert.Contains("id", condition);
+        }
+
+        // The native index can return candidates that fail the required ordinal comparison.
+        setup.CommandText = $"""
+            CREATE COLLATION {schema}.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+            ALTER TABLE {schema}.parents ALTER COLUMN id TYPE text COLLATE {schema}.ci,
+                ALTER COLUMN tenant TYPE text COLLATE {schema}.ci;
+            INSERT INTO {schema}.parents VALUES ('LOCAL', 'extra', 'other');
+            """;
+        await setup.ExecuteNonQueryAsync();
+        Assert.Equal("p1", Assert.Single(await reader.ReadAsync(transaction, "p1")).Id);
+        Assert.Empty(await reader.ReadAsync(transaction, "P1"));
+        Assert.Empty(await reader.ReadAsync(transaction, "extra"));
+        var except = parent.Where((Parent p, string id) => p.Id != id && p.Id == "p1")
+            .Array("except", rows => rows.Select(p => new Parent(p.Id, p.Partition, p.Note)));
+        Assert.Single(await store.Query(except, 8, 1024).ReadAsync(transaction, "P1"));
     }
 
     [Theory]

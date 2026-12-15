@@ -109,7 +109,13 @@ The existing constructor remains available; neither API owns schema creation or 
 `PostgresEntityRepositoryMapping.For(domainEntity)` accepts a typed domain handle. Once a canonical
 query is compiled and its inputs placed, `.Table(placedInput, repositoryMapping)` projects the existing
 physical table and demanded columns into its native binding. No second column catalog is required.
-Standalone bindings use explicit C-collation equality. When persistence bindings select a product schema,
+Standalone repository bindings keep explicit C-collation equality. For direct, non-null text
+equality against a parameter or literal, the compiler also compares using the column's own
+collation. This allows an ordinary index scan even without catalog access. For example, a
+case-insensitive index may return both `abc` and `ABC` as candidates. The explicit comparison
+still admits only the exact spelling. Inequality cannot use this prefilter. A repeated literal
+uses a second constant slot while repeated runtime input reuses its original parameter.
+When persistence bindings select a product schema,
 direct text equality and inequality against a parameter or literal inherit the column's collation.
 This lets PostgreSQL match ordinary indexes on both database-default and explicitly collated columns.
 Schema preparation checks `pg_collation.collisdeterministic` on every mapped text column, including
@@ -267,9 +273,26 @@ owns its parameter values, command and result budget. This reuse is independent
 of Npgsql auto-prepare and does not retain a connection or cache query results.
 
 For a single text, Boolean, Int32 or Int64 parameter, the reader can bind directly
-at its compiled position. It copies the immutable parameter template per invocation,
-applies the canonical default, value and ordering checks, then validates the provider
-encoding. Other inputs, including byte-array constants, retain general binding.
+at its compiled position. It applies the canonical default, value and ordering checks
+and validates the provider encoding. Buffered typed reads and direct arrays can
+supply the scalar override during binding without copying the command template.
+Executors that can retain their inputs receive a fully bound command. Other inputs,
+including byte-array constants, retain general binding.
+
+For ordinary buffered typed reads and direct arrays, each reader keeps at most one
+idle data-source command. It clears parameter values and detaches connector-specific
+preparation state before reuse. Overlapping calls take independent commands and
+failed calls discard their commands. Each execution still acquires and releases
+a connection with the configured reset policy. Sessions and transactions never
+borrow this spare.
+
+A compiled buffered nested projection also keeps at most one small, cleared
+workspace for decoded rows and sort references. The retention cap is 1,024
+slots, independent of the query's row and byte limits. Larger results grow
+on demand and their workspace is discarded. Overlapping calls own separate
+storage. DTOs and lists belong to the caller. A rejected projection transfers
+its original rows to canonical assembly, including all duplicates in provider
+order. No constructor runs until the complete result has passed admission.
 
 ### Construct children while decoding
 
@@ -975,6 +998,27 @@ fields. Its shape overload accepts an imported CLR mapping. Declare the identity
 Native `Prepare(query)` selects the demanded inputs and fields for each direct row-array query,
 uses the existing placement and compilation diagnostics, and caches preparation by request.
 Read table declarations do not create tables or verify their contents.
+
+For a direct array with a final `Take`, preparation can use the page size as its row limit.
+The byte budget stays explicit. In this example `number` is a unique integer column and the
+read mapping uses ordinal text equality.
+
+```csharp
+var bindings = PostgresPersistenceBindings.Define(new("orders"), b => b.ReadTables(t =>
+{
+    t.UseOrdinalTextEquality();
+    t.Table<Header>("orders").OrderedIdentity(o => o.Number);
+}));
+var page = RelationQuery.Where((Header o, int cursor) => o.Tenant == "local" && o.Number > cursor)
+    .Array("page", rows => rows.OrderBy(o => o.Number).Take(8));
+var reader = bindings.Bind(db, "orders").Query(page, maximumBytes: 65536);
+Header[] result = await reader.ReadAsync(after);
+```
+
+`OrderedIdentity` declares exact, stable and unique ordering on a single identity column.
+Only use it when the database provides those guarantees. Use `Identity` with explicit options
+for other keys. A nested result or a query without a final page still needs an explicit
+row budget. A single parent may require many joined rows.
 
 For a group of existing tables, configure local defaults in one callback.
 

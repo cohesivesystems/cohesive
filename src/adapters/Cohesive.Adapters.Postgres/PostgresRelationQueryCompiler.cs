@@ -2574,15 +2574,23 @@ public sealed partial class PostgresRelationQueryCompiler
                 var op = binary.Operator == BinaryOperator.Eq
                     ? (nonNull ? SqlBinaryOperator.Equal : SqlBinaryOperator.IsNotDistinctFrom)
                     : (nonNull ? SqlBinaryOperator.NotEqual : SqlBinaryOperator.IsDistinctFrom);
-                // A parameter or literal takes the column's collation. Admission verifies that
-                // it preserves byte equality. Keep explicit evidence for unverified mappings,
-                // computed operands and joins, where two different collations can meet.
-                var columnEquality = equalityLeft.Encoding == PostgresRelationQueryValueEncoding.Text
-                    && (IsColumnLookup(binary.Left, equalityLeft, binary.Right)
-                        || IsColumnLookup(binary.Right, equalityRight, binary.Left));
+                var lookup = equalityLeft.Encoding == PostgresRelationQueryValueEncoding.Text
+                    ? LookupTable(binary.Left, equalityLeft, binary.Right)
+                        ?? LookupTable(binary.Right, equalityRight, binary.Left)
+                    : null;
+                var columnEquality = lookup is not null && compiler.schema?.Covers(lookup.Shape) == true;
                 var (leftKey, rightKey) = PrepareComparison(equalityLeft, equalityRight, node,
                     ordering: false, columnEquality: columnEquality);
                 var comparison = SqlExpression.Binary(op, leftKey.Expression, rightKey.Expression);
+                // Without schema admission the column may equate distinct strings. Byte-equal
+                // strings always match, so the native equality can narrow the index scan while
+                // the original predicate filters false positives. This implication is one-way.
+                if (lookup is not null && !columnEquality && !compilingRankedEligibility
+                    && op == SqlBinaryOperator.Equal && leftKey.Text?.Equality == PostgresRelationQueryTextEqualitySemantics.Ordinal)
+                {
+                    var candidate = SqlExpression.Binary(op, equalityLeft.Expression, equalityRight.Expression);
+                    comparison = SqlExpression.Binary(SqlBinaryOperator.And, comparison, candidate);
+                }
                 // PostgreSQL's built-in default collation is deterministic: text equality
                 // compares bytes. Ordinary indexes can serve these predicates. For joins
                 // expose both collations so either side can use its bound index.
@@ -2644,10 +2652,10 @@ public sealed partial class PostgresRelationQueryCompiler
                 $"Binary operator '{binary.Operator}' is outside the exact current PostgreSQL compiler closure.", node);
         }
 
-        bool IsColumnLookup(Expr field, CompiledExpression column, Expr value) =>
+        PostgresRelationQueryTableBinding? LookupTable(Expr field, CompiledExpression column, Expr value) =>
             field is FieldExpr or FieldRefExpr && value is ParameterExpr or ConstantExpr or LiteralExpr
             && column.Placement is { } placement && column.Assignment is null
-            && compiler.schema?.Covers(storageBinding.ResolveTable(placement).Shape) == true;
+                ? storageBinding.ResolveTable(placement) : null;
 
         static void RequireCompatibleNullEquality(
             CompiledExpression left,

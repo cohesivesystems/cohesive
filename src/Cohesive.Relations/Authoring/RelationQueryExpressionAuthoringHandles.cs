@@ -50,6 +50,10 @@ public sealed class RelationQueryExpressionRelationship<TSource, TTarget>
         if (targetDocument is not null) author.Clr.Shape<TTarget>(targetDocument, TargetShape);
     }
 
+    /// <summary>Project the children of this reference into reusable, identity-ordered result items.</summary>
+    public QueryChildren<TTarget, TSource, TChild> Project<TChild>(Expression<Func<TSource, TChild>> projection)
+        where TChild : class => new(this, projection);
+
     /// <summary>Canonical portable relationship definition.</summary>
     public RelationshipDefinition Definition { get; }
 

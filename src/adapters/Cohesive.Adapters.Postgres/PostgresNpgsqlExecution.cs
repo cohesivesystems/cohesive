@@ -56,6 +56,10 @@ internal delegate ValueTask<PostgresNpgsqlCommandResult> PostgresNpgsqlCommandEx
 
 internal static class PostgresNpgsqlExecution
 {
+    // Limit the cleared workspace kept by a prepared projection, independently
+    // of the row and byte admission limits enforced on every execution.
+    internal const int MaximumRetainedSlots = 1024;
+
     internal const string DisableInfinityConversionsSwitch = "Npgsql.DisableDateTimeInfinityConversions";
 
     internal static async ValueTask<PostgresNpgsqlCommandResult> ExecuteAsync(
@@ -67,7 +71,7 @@ internal static class PostgresNpgsqlExecution
         await using var command = dataSource.CreateCommand(sourceCommand.Text);
         return await ExecuteCommandAsync(
             command,
-            sourceCommand,
+            new(sourceCommand),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -88,7 +92,7 @@ internal static class PostgresNpgsqlExecution
             command.Transaction = transaction;
             return await ExecuteCommandAsync(
                 command,
-                sourceCommand,
+                new(sourceCommand),
                 cancellationToken).ConfigureAwait(false);
         }
     }
@@ -100,16 +104,17 @@ internal static class PostgresNpgsqlExecution
     {
         ArgumentNullException.ThrowIfNull(dataSource);
         await using var command = dataSource.CreateCommand(sourceCommand.Text);
-        return await ExecuteCommandRowsAsync(command, sourceCommand, decode, cancellationToken).ConfigureAwait(false);
+        return await ExecuteCommandRowsAsync(command, new(sourceCommand), decode, cancellationToken).ConfigureAwait(false);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<PostgresNpgsqlCommandResult> ExecuteCommandAsync(NpgsqlCommand command,
-        PostgresNpgsqlCommand sourceCommand, CancellationToken cancellationToken)
+        PostgresNpgsqlInvocation invocation, CancellationToken cancellationToken)
     {
-        return new(await ExecuteCommandRowsAsync(command, sourceCommand, DecodeRaw, cancellationToken).ConfigureAwait(false));
+        var types = invocation.Command.ResultTypes;
+        return new(await ExecuteCommandRowsAsync(command, invocation, DecodeRaw, cancellationToken).ConfigureAwait(false));
         ValueTask<ImmutableArray<object?>> DecodeRaw(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
-            CancellationToken token) => ReadRawRowAsync(reader, sourceCommand.ResultTypes, budget, token);
+            CancellationToken token) => ReadRawRowAsync(reader, types, budget, token);
     }
 
     internal static async ValueTask<ImmutableArray<object?>> ReadRawRowAsync(NpgsqlDataReader reader,
@@ -172,12 +177,12 @@ internal static class PostgresNpgsqlExecution
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     static async ValueTask<ImmutableArray<T>> ExecuteCommandRowsAsync<T>(
-        NpgsqlCommand command, PostgresNpgsqlCommand sourceCommand,
+        NpgsqlCommand command, PostgresNpgsqlInvocation invocation,
         Func<NpgsqlDataReader, PostgresNpgsqlResultBudget, CancellationToken, ValueTask<T>> decode,
         CancellationToken cancellationToken)
     {
         var rows = ImmutableArray.CreateBuilder<T>();
-        await ConsumeRowsAsync(command, new(sourceCommand), Collect, cancellationToken).ConfigureAwait(false);
+        await ConsumeRowsAsync(command, invocation, Collect, cancellationToken).ConfigureAwait(false);
         return rows.ToImmutable();
 
         async ValueTask Collect(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken token) =>
@@ -217,6 +222,22 @@ internal static class PostgresNpgsqlExecution
     static bool CanBufferRow(PostgresNpgsqlCommand command) => command.MaximumResultBytes == long.MaxValue
         && command.ResultTypes.All(PostgresRelationQueryScalarCatalog.CanReadBuffered);
 
+    internal static ValueTask ProjectNestedAsync<TResult>(NpgsqlDataSource source, NpgsqlTransaction? transaction,
+        PostgresNpgsqlInvocation invocation, PostgresNestedProjection<TResult>.Buffer rows, CancellationToken token,
+        NpgsqlCommand? reusable, bool utf8Text = false)
+    {
+        var types = invocation.Command.ResultTypes;
+        return ConsumeProjectionAsync(source, transaction, invocation, token, null, reusable,
+            wholeRow: false, types.Length, Decode);
+
+        ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
+        {
+            var row = rows.NextRow(types.Length);
+            var decoder = new RowDecoder(types, false, rows.ScalarBytes, utf8Text, rows.Modes, rows.PreviousRow);
+            return decoder.ReadAsync(reader, budget, cancellation, row);
+        }
+    }
+
     internal static ValueTask ProjectArrayAsync<TResult>(NpgsqlDataSource source, NpgsqlTransaction? transaction,
         PostgresNpgsqlInvocation invocation, PostgresArrayProjection<TResult>.Buffer page, CancellationToken token,
         NpgsqlCommand? reusable, bool utf8Text)
@@ -228,10 +249,23 @@ internal static class PostgresNpgsqlExecution
 
         ValueTask Decode(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken cancellation)
         {
-            cancellation.ThrowIfCancellationRequested();
             var row = page.NextRow();
             if (row.Length != command.ResultTypes.Length)
                 throw new InvalidOperationException("The native row width differs from its compiled projection.");
+            var decoder = new RowDecoder(command.ResultTypes, buffered, page.ScalarBytes, utf8Text, page.Modes, page.PreviousRow);
+            return decoder.ReadAsync(reader, budget, cancellation, row);
+        }
+    }
+
+    // A decoder borrows one exclusively leased workspace. The preceding row is
+    // eligible for text reuse only after reading and charging the current field.
+    readonly struct RowDecoder(ImmutableArray<PostgresRelationQueryScalarType> types, bool buffered,
+        byte[] scalarBytes, bool utf8Text, PostgresArrayReadMode[] modes, PostgresArrayCell[]? previousRow)
+    {
+        internal ValueTask ReadAsync(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
+            CancellationToken cancellation, PostgresArrayCell[] row)
+        {
+            cancellation.ThrowIfCancellationRequested();
             // Most rows are already resident. Only suspend once a header or payload
             // actually needs I/O, then resume at that exact ordinal.
             for (var i = 0; i < row.Length; i++)
@@ -273,7 +307,7 @@ internal static class PostgresNpgsqlExecution
         ValueTask<PostgresArrayCell> ReadValue(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget,
             CancellationToken cancellation, int i) =>
             PostgresRelationQueryScalarCatalog.ReadArrayCellAsync(reader, i,
-                command.ResultTypes[i], budget, cancellation, buffered, page.ScalarBytes, utf8Text, page.Modes, page.PreviousRow);
+                types[i], budget, cancellation, buffered, scalarBytes, utf8Text, modes, previousRow);
     }
 
     internal static ValueTask ProjectAsync(NpgsqlDataSource source, NpgsqlTransaction? transaction,
@@ -1329,7 +1363,8 @@ internal static class PostgresRelationQueryScalarCatalog
                 }
             case PostgresRelationQueryScalarType.Boolean:
                 budget.Consume(sizeof(bool));
-                return await reader.GetFieldValueAsync<bool>(ordinal, cancellationToken).ConfigureAwait(false);
+                return await reader.GetFieldValueAsync<bool>(ordinal, cancellationToken).ConfigureAwait(false)
+                    ? TrueValue : FalseValue;
             case PostgresRelationQueryScalarType.Int32:
                 budget.Consume(sizeof(int));
                 return await reader.GetFieldValueAsync<int>(ordinal, cancellationToken).ConfigureAwait(false);
