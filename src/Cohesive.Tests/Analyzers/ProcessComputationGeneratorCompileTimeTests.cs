@@ -12,6 +12,49 @@ namespace Cohesive.Tests.Analyzers;
 /// <summary>Compile-time coverage for C# Process computation-expression generation.</summary>
 public sealed class ProcessComputationGeneratorCompileTimeTests
 {
+    [Theory]
+    [InlineData("dynamicName", "async (p, input) => { return input; }", "COHPC002")]
+    [InlineData("\"class\"", "async (p, input) => { return input; }", "COHPC002")]
+    [InlineData("\"Order\"", "async (p, input) => input", "COHPC002")]
+    [InlineData("\"Order\"", "async (p, input) => { while (true) return input; }", "COHPC003")]
+    public void AtomicLambdaRejectsInvalidDeclarations(string name, string body, string diagnostic)
+    {
+        var result = RunGenerator(CreateCompilation($$"""
+            using Cohesive.Processes.Authoring;
+            public partial class Commands
+            {
+                string dynamicName = "Order";
+                void Declare()
+                {
+                    Process.Atomic<string, string>({{name}}, {{body}});
+                }
+            }
+            """), out _);
+        Assert.Contains(result.Diagnostics, d => d.Id == diagnostic && d.Location.IsInSource);
+        Assert.Empty(Assert.Single(result.Results).GeneratedSources);
+    }
+
+    [Fact]
+    public void AtomicLambdasDeriveQualifiedIdentitiesAndRejectDuplicateNames()
+    {
+        var result = RunGenerator(CreateCompilation("""
+            using Cohesive.Processes.Authoring;
+            namespace Shop;
+            public partial class Commands
+            {
+                void Declare()
+                {
+                    Process.Atomic<string, string>("Order", async (p, input) => { return input; });
+                    Process.Atomic<string, string>("Order", async (p, input) => { return input; });
+                }
+            }
+            """), out var compilation);
+        Assert.Contains(result.Diagnostics, d => d.Id == "COHPC002");
+        var code = Assert.Single(Assert.Single(result.Results).GeneratedSources).SourceText.ToString();
+        Assert.Contains("Shop.Commands.Order", code);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+    }
+
     const string OpenScope = """var scope = process.Scope("one", Bindings, "review").CompensateOnFailure();""";
     const string Register = """var first = await scope.Effect(Call, input, Call, "refused");""";
     const string Finish = """await scope.Effect(Call, input, "refused");""";

@@ -11,7 +11,7 @@ namespace Cohesive.Analyzers;
 
 /// <summary>Lowers syntax-only C# Process computations into canonical Process builder calls.</summary>
 [Generator]
-public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
+public sealed partial class ProcessComputationSourceGenerator : IIncrementalGenerator
 {
     const string ProcessAttributeName = "Cohesive.Processes.Authoring.ProcessAttribute";
     const string AttributeName = "Cohesive.Processes.Authoring.GenerateProcessDefinitionAttribute";
@@ -94,6 +94,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
     /// <inheritdoc />
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
+        RegisterAtomicDeclarations(context);
         var candidates = context.SyntaxProvider.ForAttributeWithMetadataName(
                 fullyQualifiedMetadataName: AttributeName,
                 predicate: static (node, _) => node is ClassDeclarationSyntax,
@@ -232,22 +233,41 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             return;
         }
 
-        var semanticModel = compilation.GetSemanticModel(methodSyntax.SyntaxTree);
+        if (!TryLower(productionContext, compilation.GetSemanticModel(methodSyntax.SyntaxTree), method,
+                inputParameter, resultType, methodSyntax.Body!, out var generatedBody))
+            return;
+
+        var source = EmitSource(candidate, methodSyntax, inputParameter.Type, resultType, generatedBody, compilation.Options.SourceReferenceResolver);
+        productionContext.AddSource(
+            hintName: $"{candidate.Symbol.Name}.Define.ProcessComputation.g.cs",
+            sourceText: SourceText.From(source, Encoding.UTF8));
+    }
+
+    static bool TryLower(SourceProductionContext productionContext, SemanticModel semanticModel,
+        IMethodSymbol method, IParameterSymbol inputParameter, ITypeSymbol resultType,
+        BlockSyntax block, out GeneratedDefinition definition)
+    {
+        definition = default!;
         var parser = new FlowParser(
             productionContext,
             semanticModel,
             method,
             method.Parameters[0],
             inputParameter);
-        if (!parser.TryParse(methodSyntax.Body!.Statements, out var body))
+        if (!parser.TryParse(block.Statements, out var body))
         {
-            return;
+            return false;
         }
 
+        // Anonymous functions have no member name. Attribute nodes to the declaring
+        // method while retaining the lambda parameters and statement locations.
+        var sourceMethod = method.MethodKind == MethodKind.AnonymousFunction
+            ? (IMethodSymbol)method.ContainingSymbol
+            : method;
         var emitter = new DefinitionEmitter(
             productionContext,
-            compilation,
-            method,
+            semanticModel.Compilation,
+            sourceMethod,
             inputParameter,
             resultType,
             parser.PureLocals,
@@ -256,15 +276,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             parser.AuthoredOutputs,
             parser.PatternOutputs,
             parser.RequestObligations);
-        if (!emitter.TryEmit(body, out var generatedBody))
-        {
-            return;
-        }
-
-        var source = EmitSource(candidate, methodSyntax, inputParameter.Type, resultType, generatedBody, compilation.Options.SourceReferenceResolver);
-        productionContext.AddSource(
-            hintName: $"{candidate.Symbol.Name}.Define.ProcessComputation.g.cs",
-            sourceText: SourceText.From(source, Encoding.UTF8));
+        return emitter.TryEmit(body, out definition);
     }
 
     static bool TryValidateMethod(
@@ -373,6 +385,49 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             .AppendLine("    {")
             .AppendLine("        global::System.ArgumentNullException.ThrowIfNull(metadata);");
 
+        EmitBody(builder, method, method.Identifier.ValueText, inputType, resultType, body, sourceResolver);
+        var modelAttribute = candidate.Symbol.GetAttributes().FirstOrDefault(item => item.AttributeClass?.ToDisplayString() == ProcessAttributeName);
+        if (modelAttribute is not null)
+        {
+            var id = (string)modelAttribute.ConstructorArguments[0].Value!;
+            var revision = (string)modelAttribute.ConstructorArguments[1].Value!;
+            var recovery = Convert.ToInt32(modelAttribute.ConstructorArguments[2].Value, CultureInfo.InvariantCulture);
+            var isolation = modelAttribute.NamedArguments.FirstOrDefault(pair => pair.Key == "AtomicIsolation").Value;
+            builder.Append("    private static readonly global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata __processMetadata = ")
+                .Append(MetadataExpression(id, revision, recovery, isolation.Value as int?));
+            builder.AppendLine(";")
+                .AppendLine("    /// <inheritdoc />")
+                .AppendLine("    protected override global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata Metadata => __processMetadata;")
+                .AppendLine("    /// <inheritdoc />")
+                .Append("    protected override global::Cohesive.Processes.Authoring.Process<")
+                .Append(FormatType(inputType)).Append(", ").Append(FormatType(resultType)).AppendLine("> CreateDefinition() => Define(Metadata);");
+        }
+        if (modelAttribute is not null)
+        {
+            builder.AppendLine("    /// <inheritdoc />")
+                .AppendLine("    protected override global::System.Collections.Immutable.ImmutableArray<global::Cohesive.Processes.Authoring.ProcessDependency> CreateDependencies() =>")
+                .AppendLine("    [");
+            foreach (var dependency in body.Dependencies)
+                builder.Append("        ").Append(dependency).AppendLine(",");
+            builder.AppendLine("    ];");
+        }
+        builder.AppendLine("}");
+        return builder.ToString();
+    }
+
+    static string MetadataExpression(string id, string revision, int recovery, int? isolation)
+    {
+        var expression = $"new global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata(new({Literal(id)}), new({Literal(revision)}), "
+            + $"(global::Cohesive.Processes.IR.ProcessRecoveryPolicy){recovery}, "
+            + $"new(new(\"cohesive/csharp-process-model\", \"1\"), new({Literal(id)}), global::Cohesive.Model.Serialization.DocumentOrigin.Generated))";
+        return isolation is int level
+            ? $"{expression}.RequireAtomicity((global::Cohesive.Processes.IR.ProcessIsolation){level})"
+            : expression;
+    }
+
+    static void EmitBody(StringBuilder builder, SyntaxNode syntax, string member, ITypeSymbol inputType,
+        ITypeSymbol resultType, GeneratedDefinition body, SourceReferenceResolver? sourceResolver)
+    {
         foreach (var identity in body.IdentityDeclarations)
         {
             builder.Append("        ").AppendLine(identity);
@@ -402,7 +457,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             builder.Append("            ").AppendLine(line);
         }
 
-        var location = SourceLocation(method, sourceResolver);
+        var location = SourceLocation(syntax, sourceResolver);
         builder.AppendLine("        };")
             .AppendLine()
             .AppendLine("        return inputContract is null")
@@ -412,7 +467,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             .AppendLine("                configure: __configure,")
             .Append("                sourceFile: ").Append(Literal(location.File)).AppendLine(",")
             .Append("                sourceLine: ").Append(location.Line.ToString(CultureInfo.InvariantCulture)).AppendLine(",")
-            .Append("                sourceMember: ").Append(Literal(method.Identifier.ValueText)).AppendLine(")")
+            .Append("                sourceMember: ").Append(Literal(member)).AppendLine(")")
             .Append("            : global::Cohesive.Processes.Authoring.ProcessAuthoring.Create<")
             .Append(FormatType(inputType)).Append(", ").Append(FormatType(resultType)).AppendLine(">(")
             .AppendLine("                metadata: __metadata,")
@@ -421,41 +476,8 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
             .AppendLine("                configure: __configure,")
             .Append("                sourceFile: ").Append(Literal(location.File)).AppendLine(",")
             .Append("                sourceLine: ").Append(location.Line.ToString(CultureInfo.InvariantCulture)).AppendLine(",")
-            .Append("                sourceMember: ").Append(Literal(method.Identifier.ValueText)).AppendLine(");")
+            .Append("                sourceMember: ").Append(Literal(member)).AppendLine(");")
             .AppendLine("    }");
-        var modelAttribute = candidate.Symbol.GetAttributes().FirstOrDefault(item => item.AttributeClass?.ToDisplayString() == ProcessAttributeName);
-        if (modelAttribute is not null)
-        {
-            var id = (string)modelAttribute.ConstructorArguments[0].Value!;
-            var revision = (string)modelAttribute.ConstructorArguments[1].Value!;
-            var recovery = Convert.ToInt32(modelAttribute.ConstructorArguments[2].Value, CultureInfo.InvariantCulture);
-            var isolation = modelAttribute.NamedArguments.FirstOrDefault(pair => pair.Key == "AtomicIsolation").Value;
-            builder.AppendLine("    private static readonly global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata __processMetadata = new global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata(")
-                .Append("        new(").Append(Literal(id)).Append("), new(").Append(Literal(revision)).AppendLine("),")
-                .Append("        (global::Cohesive.Processes.IR.ProcessRecoveryPolicy)").Append(recovery).AppendLine(",")
-                .Append("        new(new(\"cohesive/csharp-process-model\", \"1\"), new(")
-                .Append(Literal(id))
-                .Append("), global::Cohesive.Model.Serialization.DocumentOrigin.Generated))");
-            if (isolation.Value is int level)
-                builder.Append(".RequireAtomicity((global::Cohesive.Processes.IR.ProcessIsolation)").Append(level).Append(")");
-            builder.AppendLine(";")
-                .AppendLine("    /// <inheritdoc />")
-                .AppendLine("    protected override global::Cohesive.Processes.Authoring.ProcessAuthoringMetadata Metadata => __processMetadata;")
-                .AppendLine("    /// <inheritdoc />")
-                .Append("    protected override global::Cohesive.Processes.Authoring.Process<")
-                .Append(FormatType(inputType)).Append(", ").Append(FormatType(resultType)).AppendLine("> CreateDefinition() => Define(Metadata);");
-        }
-        if (modelAttribute is not null)
-        {
-            builder.AppendLine("    /// <inheritdoc />")
-                .AppendLine("    protected override global::System.Collections.Immutable.ImmutableArray<global::Cohesive.Processes.Authoring.ProcessDependency> CreateDependencies() =>")
-                .AppendLine("    [");
-            foreach (var dependency in body.Dependencies)
-                builder.Append("        ").Append(dependency).AppendLine(",");
-            builder.AppendLine("    ];");
-        }
-        builder.AppendLine("}");
-        return builder.ToString();
     }
 
     static string FormatType(ITypeSymbol type) => type.ToDisplayString(FullyQualifiedNullableFormat);
@@ -3425,7 +3447,7 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                 productionContext,
                 UnsupportedStatement,
                 syntax.GetLocation(),
-                method.Name,
+                method.MethodKind == MethodKind.AnonymousFunction ? method.ContainingSymbol.Name : method.Name,
                 reason);
             return false;
         }

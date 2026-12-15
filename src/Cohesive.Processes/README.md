@@ -55,6 +55,58 @@ var workflow = ProcessAuthoring.Create<string, string>(metadata, process =>
 Console.WriteLine(workflow.IsValid);
 ```
 
+## Declare atomic processes together
+
+Use `Process.Atomic` from `Cohesive.Processes.Authoring` to declare several commands
+on one top-level, non-generic partial class. Here the class owns the typed
+`Lines`, `Cancel` and `Credit` declarations. The [executable cancellation example](../Cohesive.Tests/Postgres/AtomicLambdaTests.cs)
+includes their definitions and PostgreSQL bindings.
+
+```csharp
+internal sealed partial class OrderCommands
+{
+    void Declare()
+    {
+        Process.Atomic<string, Admission>("CancelRemainder", async (process, id) =>
+        {
+            var line = await process.PointRead(Lines, id);
+            if (line.Entity == null)
+                return Admission.Missing;
+            var outcome = await process.TryTransition(Cancel, id);
+            if (outcome == "replay")
+                return Admission.Accepted;
+            if (outcome != "applied")
+                return Admission.Conflict;
+            await process.Transition(Credit, process.RequireValue(line.Entity.Sku), process.RequireValue(line.Entity));
+            return Admission.Accepted;
+        }, id: "shop/cancel-remainder");
+    }
+}
+
+```
+
+Read `new OrderCommands().CancelRemainder` for the generated, cached
+`ProcessModel<string, Admission>`. Bind its `Definition` and `Dependencies` as for
+a class-based model. The private parameterless instance method is syntax only.
+Calling it throws. The generator reads each direct declaration statement and
+lowers the inline async block through the same parser and IR builder as
+`ProcessModel.Execute`. Use immutable declaration members for dependencies.
+Invocation data belongs in the second lambda parameter.
+
+The first argument names the generated public property. Use a unique constant
+C# identifier. The semantic ID defaults to the namespace-qualified class and
+property name. Give it an explicit `id` to preserve identity across renames.
+The default revision is `"1"`, isolation is `ProcessIsolation.ReadCommitted`
+and recovery is `ContinueAttempt`. Override `revision` and `isolation` with
+constants. The binding must support the requested atomic scope.
+
+This example stores the SKU and remaining quantity on one order line.
+PostgreSQL locks that line during the point read. The transition records
+the remainder, or returns a replay or conflict outcome. Only a fresh
+cancellation credits the locked quantity. A rejected credit aborts the whole
+transaction. A separate reservation collection would require a different
+read plan.
+
 ## One process per instance
 
 Tag a partial `ProcessModel<TInput, TResult>` subtype with `[Process(id: "orders/fulfill", revision: "1")]`
