@@ -18,6 +18,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn postgres_options(url: &str) -> Result<PgConnectOptions, String> {
+    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
+        return Err("expected a PostgreSQL URL".into());
+    }
+    let mut options: PgConnectOptions = url
+        .parse()
+        .map_err(|_| "invalid PostgreSQL configuration")?;
+    if matches!(options.get_ssl_mode(), PgSslMode::Disable) {
+        let addr = options
+            .get_host()
+            .parse::<IpAddr>()
+            .ok()
+            .filter(IpAddr::is_loopback)
+            .ok_or("PostgreSQL plaintext requires a loopback IP")?;
+        options = options.hostaddr(addr);
+    } else {
+        options = options.ssl_mode(PgSslMode::VerifyFull);
+    }
+    Ok(options)
+}
+
 enum Connections {
     Postgres(sqlx::PgPool),
     Sqlite(sqlx::SqlitePool),
@@ -37,23 +58,7 @@ impl SqlxDriver {
     /// The first admitted request opens a connection. Use a read-only role.
     pub fn postgres(domain: &str, url: &str, max_connections: u32) -> Result<Self, String> {
         validate(domain, max_connections)?;
-        if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
-            return Err("expected a PostgreSQL URL".into());
-        }
-        let mut options: PgConnectOptions = url
-            .parse()
-            .map_err(|_| "invalid PostgreSQL configuration")?;
-        if matches!(options.get_ssl_mode(), PgSslMode::Disable) {
-            let addr = options
-                .get_host()
-                .parse::<IpAddr>()
-                .ok()
-                .filter(IpAddr::is_loopback)
-                .ok_or("PostgreSQL plaintext requires a loopback IP")?;
-            options = options.hostaddr(addr);
-        } else {
-            options = options.ssl_mode(PgSslMode::VerifyFull);
-        }
+        let options = postgres_options(url)?;
         let options = options.disable_statement_logging().options([
             ("default_transaction_read_only", "on"),
             ("search_path", "pg_catalog"),

@@ -6,6 +6,8 @@ use std::time::Duration;
 mod driver;
 #[cfg(feature = "databases")]
 pub use driver::SqlxDriver;
+#[cfg(feature = "databases")]
+pub(crate) use driver::postgres_options;
 mod result;
 #[cfg(test)]
 mod tests;

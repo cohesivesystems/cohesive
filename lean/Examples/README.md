@@ -4,6 +4,9 @@ Put the SDK binaries and Z3 on PATH and run one example from the Lean
 project directory. [Fleet](Fleet.lean) is the smallest externally keyed
 `Application`. [Fulfillment](Fulfillment.lean) shows a declared entity with
 references. [Store](Store.lean) composes multiple modules and workflows.
+[Benchmark](Benchmark.lean) adds dynamic quantities, compensation and live
+reservation views for the [standalone G0 service](../../rust/examples/fulfillment/).
+[Its proofs](Proofs/Benchmark.lean) use ordinary Lean theorems over those decisions.
 
 For a typed query over the fulfillment entities, build
 [Availability](Availability.lean) with `lake build Examples.Proofs.Availability`.

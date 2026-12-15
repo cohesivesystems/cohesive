@@ -35,6 +35,8 @@ mod host;
 #[cfg(feature = "host")]
 pub use host::Runtime;
 #[cfg(feature = "databases")]
+pub use host::postgres::PostgresApplication;
+#[cfg(feature = "databases")]
 pub use plan::query::live::SqlxDriver;
 #[cfg(feature = "host")]
 pub use plan::query::live::{

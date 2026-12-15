@@ -12,7 +12,7 @@ from Aggregates import (EXAMPLES, POSTGRES_SCHEMA, SQLITE_SCHEMA, compare,
 
 
 @contextmanager
-def postgres():
+def temporary_postgres(image):
     """A temporary, password-protected server published only to loopback."""
     def docker(*args, **kwargs):
         return subprocess.run(["docker", *args], check=True, timeout=60, text=True,
@@ -20,7 +20,7 @@ def postgres():
 
     password = secrets.token_hex(24)
     cid = docker("run", "--pull=never", "--rm", "-d", "-e", "POSTGRES_PASSWORD",
-                 "-p", "127.0.0.1::5432", "postgres:16-alpine",
+                 "-p", "127.0.0.1::5432", image,
                  env=os.environ | {"POSTGRES_PASSWORD": password})
     try:
         for _ in range(100):
@@ -34,17 +34,24 @@ def postgres():
         port = docker("port", cid, "5432/tcp").rsplit(":", 1)[1]
 
         def setup(sql):
-            docker("exec", "-i", cid, "psql", "-U", "postgres", "-Xq", "-v",
-                   "ON_ERROR_STOP=1", input=sql)
+            return docker("exec", "-i", cid, "psql", "-U", "postgres", "-XqAt", "-v",
+                          "ON_ERROR_STOP=1", input=sql)
 
+        yield f"postgres://postgres:{password}@127.0.0.1:{port}/postgres?sslmode=disable", setup
+    finally:
+        docker("rm", "-f", cid)
+
+
+@contextmanager
+def postgres():
+    """Prepare the relational adapter fixtures on the existing test profile."""
+    with temporary_postgres("postgres:16-alpine") as (url, setup):
         setup(POSTGRES_SCHEMA)
-        yield (f"postgres://postgres:{password}@127.0.0.1:{port}/postgres?sslmode=disable",
+        yield (url,
                lambda fixture: setup("\n".join(seed_postgres(fixture))),
                lambda: setup("ALTER TABLE reservations RENAME TO held; "
                              "CREATE VIEW reservations AS SELECT r.* FROM held r "
                              "CROSS JOIN pg_catalog.pg_sleep(3);"))
-    finally:
-        docker("rm", "-f", cid)
 
 
 def check(runtime, artifact, suites, package, with_postgres):

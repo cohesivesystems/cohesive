@@ -186,13 +186,54 @@ impl QueryPlan {
         Ok((args, tables))
     }
 
+    // A repository snapshot uses the same typed evaluator as a JSON fixture.
+    // Match the full entity contract before reusing positional row slots.
+    #[cfg(feature = "databases")]
+    pub(crate) fn storage_sources(
+        &self,
+        app: &super::application::Application,
+    ) -> Check<Vec<usize>> {
+        self.sources
+            .iter()
+            .map(|source| {
+                (0..app.roots.len())
+                    .find(|&i| {
+                        let plan = app.root(i);
+                        plan.entity == source.entity.id
+                            && plan
+                                .domain
+                                .as_ref()
+                                .is_some_and(|d| d.domain.entities.contains(&source.entity))
+                    })
+                    .ok_or_else(|| format!("unbound query source '{}'", source.entity.id))
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn evaluate_rows(&self, args: &Row, tables: &[Vec<Row>]) -> Check<Vec<Json>> {
+        self.plan
+            .run(tables, args)
+            .map(|rows| self.normalized_rows(rows))
+            .map_err(|failure| {
+                let reason = match failure {
+                    eval::Failure::Runtime(reason) => reason,
+                    domain => json!(domain).to_string(),
+                };
+                format!("{}: {reason}", self.source)
+            })
+    }
+
+    fn normalized_rows(&self, rows: Vec<Row>) -> Vec<Json> {
+        rows.into_iter()
+            .map(|row| Json::Object(self.result.normalized(row)))
+            .collect()
+    }
+
     fn output(&self, result: Result<Vec<Row>, eval::Failure>) -> Check<Json> {
         match result {
             Ok(rows) => {
-                let output = rows
-                    .into_iter()
-                    .map(|row| Json::Object(self.result.normalized(row)))
-                    .collect();
+                let output = self.normalized_rows(rows);
                 Ok(Json::Object(Object::from_iter([(
                     "rows".into(),
                     Json::Array(output),

@@ -25,3 +25,7 @@ axum = { optional = true, version = "0.8", default-features = false, features = 
 tokio = { optional = true, version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 sqlx = { optional = true, version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite-bundled", "json"] }
 futures-util = { optional = true, version = "0.3", default-features = false, features = ["std"] }
+
+[[example]]
+name = "fulfillment"
+required-features = ["databases"]

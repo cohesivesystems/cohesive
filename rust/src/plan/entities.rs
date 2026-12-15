@@ -148,13 +148,17 @@ fn text(row: &Row, slot: usize) -> &str {
 }
 
 impl Prepared {
+    #[cfg(feature = "databases")]
+    pub(super) fn key<'a>(&self, row: &'a Row) -> (&'a str, &'a str) {
+        (text(row, self.partition), text(row, self.identity))
+    }
     pub(super) fn is_key(&self, slot: usize) -> bool {
         slot == self.identity || slot == self.partition
     }
-    pub(super) fn valid(&self, row: &Row) -> bool {
-        valid_id(text(row, self.identity))
+    pub(super) fn valid(&self, row: &Row, key: fn(&str) -> bool) -> bool {
+        key(text(row, self.identity))
             && valid_id(text(row, self.partition))
-            && self.links.iter().all(|&slot| valid_id(text(row, slot)))
+            && self.links.iter().all(|&slot| key(text(row, slot)))
     }
     /// Only the identity may be vacant. Other references still need valid local IDs.
     pub(super) fn initializer_slot(&self, row: &Row, partition: &str) -> Check<usize> {
@@ -170,7 +174,7 @@ impl Prepared {
         Ok(self.identity)
     }
     pub(super) fn seed_partition(&self, row: &Row, id: &str) -> Check<String> {
-        if !self.valid(row) || text(row, self.identity) != id {
+        if !self.valid(row, valid_id) || text(row, self.identity) != id {
             return Err(format!("seed '{id}': invalid entity key or reference"));
         }
         Ok(text(row, self.partition).to_owned())

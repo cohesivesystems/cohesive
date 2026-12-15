@@ -71,6 +71,8 @@ pub(crate) struct Artifact<'a> {
 
 /// An admitted transition. HTTP presentation belongs to its application routes.
 pub(crate) struct Plan {
+    // Opaque database identities need not be single ASCII route segments.
+    pub(crate) valid_key: fn(&str) -> bool,
     enums: Catalog,
     validation: Option<validation::Prepared>,
     refinements: validation::Refinements,
@@ -219,6 +221,7 @@ impl Model {
             }
         }
         Ok(Plan {
+            valid_key: valid_id,
             enums,
             validation,
             refinements,
@@ -314,6 +317,24 @@ impl Plan {
         Ok((before, decision))
     }
 
+    #[cfg(feature = "databases")]
+    pub(crate) fn has_domain(&self) -> bool {
+        self.domain.is_some()
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn stored(&self, partition: &str, id: &str, obj: Object) -> Check<Row> {
+        let row = self.state.read(obj, &self.enums)?;
+        let domain = self
+            .domain
+            .as_ref()
+            .ok_or("storage requires declared keys")?;
+        if domain.key(&row) != (partition, id) || !self.safe(&row) {
+            return Err(format!("{}: invalid stored key or state", self.entity));
+        }
+        Ok(row)
+    }
+
     #[cfg(any(test, unix, not(feature = "host")))]
     pub(crate) fn snapshot(&self, obj: Object) -> Check<Row> {
         self.state.read(obj, &self.enums)
@@ -355,7 +376,10 @@ impl Plan {
     }
 
     pub(crate) fn safe(&self, row: &Row) -> bool {
-        self.domain.as_ref().is_none_or(|d| d.valid(row)) && self.safe_fields(row)
+        self.domain
+            .as_ref()
+            .is_none_or(|d| d.valid(row, self.valid_key))
+            && self.safe_fields(row)
     }
 
     fn safe_fields(&self, row: &Row) -> bool {

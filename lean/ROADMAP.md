@@ -47,13 +47,23 @@ stays outside the application build.
 | Target | Required demonstration |
 | --- | --- |
 | [Reference application #715](https://github.com/cohesivesystems/cohesive/issues/715) | Create a draft, reserve two of five, submit and create exactly one reservation. Show three available through both views. Recover after a lost reply and restart without double effects. Exercise cancellation, rejection, compensation and replay. |
-| [Benchmark readiness #725](https://github.com/cohesivesystems/cohesive/issues/725) | Run the [G0 HTTP contract](https://github.com/cohesivesystems/cohesive-evals/blob/01505080a2682039895958aa35f03a92282dc43b/cross-layer/order-fulfillment/conditions/cohesive/CONTRACT.md) against a clean standalone service. Supply an isolated application that an agent can change using a frozen SDK. Preserve earlier behavior and data as tasks evolve. |
+| [Benchmark readiness #725](https://github.com/cohesivesystems/cohesive/issues/725) | Run the [G0 HTTP contract](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/CONTRACT.md) against a clean standalone service. Supply an isolated application that an agent can change using a frozen SDK. Preserve earlier behavior and data as tasks evolve. |
 
 Keep admission policy explicit. The reference application persists admission.
 G0 retains admissions and results for one host lifetime, with a single bounded
 worker and durable mutation receipts. Both must distinguish a rejected domain
 decision from a physical failure. A disconnected client cannot cancel accepted
 work. A process spans independent commits.
+
+### G0 development baseline
+
+[Benchmark](Examples/Benchmark.lean) now supplies the workflow, dynamic stock
+commands, reservation creation and live query. [Native Lean theorems](Examples/Proofs/Benchmark.lean)
+check stock preservation and compensation. The [standalone adapter and reproduction guide](../rust/examples/fulfillment/)
+cover PostgreSQL 17, atomic step receipts, a host-local queue and all eight
+HTTP routes. The public suite currently exercises a handwritten transport
+mapping over compiled methods. Generated routes, a frozen participant SDK
+and scored evaluation remain open under #725.
 
 ### Delivery order
 
@@ -73,7 +83,7 @@ work. A process spans independent commits.
    Rust codecs and check required capabilities before admission.
 2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
    Store exercises a fixed two-unit command and explicit compensation.
-   Extend the workflow with dynamic typed inputs and reservation creation. Resolve the order and existing reservation,
+   Benchmark adds dynamic typed inputs and reservation creation. Resolve the order and existing reservation,
    read stock, guard reserve against current availability, submit, then create
    the reservation keyed by the order. Follow an explicit release edge on
    submission rejection. Compare Lean and Rust traces including the ordering

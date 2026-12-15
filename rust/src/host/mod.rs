@@ -8,6 +8,8 @@ use std::{
 mod http;
 #[cfg(unix)]
 mod journal;
+#[cfg(feature = "databases")]
+pub(crate) mod postgres;
 mod queries;
 mod runtime;
 pub use runtime::Runtime;

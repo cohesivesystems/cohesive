@@ -903,7 +903,62 @@ pub(crate) struct Request<'a> {
     overrides: BTreeMap<usize, Row>,
 }
 
+// The interpreter owns control flow. Only the storage call changes when a
+// nonblocking repository replaces the in-memory index. The step slot is stable
+// within one compiled workflow and identifies a receipt for a non-looping task.
+pub(crate) trait StepExecutor<E>: Sync {
+    fn immediate(&self) -> bool;
+    fn invoke(
+        &self,
+        slot: usize,
+        op: usize,
+        key: &str,
+        command: Option<&Row>,
+    ) -> impl Future<Output = Result<bool, E>> + Send;
+}
+
+struct Local<F>(F);
+
+impl<E: Send, F> StepExecutor<E> for Local<F>
+where
+    F: Fn(usize, &str, Option<&Row>) -> Result<bool, E> + Sync,
+{
+    fn immediate(&self) -> bool {
+        true
+    }
+    fn invoke(
+        &self,
+        _: usize,
+        op: usize,
+        key: &str,
+        command: Option<&Row>,
+    ) -> impl Future<Output = Result<bool, E>> + Send {
+        std::future::ready((self.0)(op, key, command))
+    }
+}
+
 impl Prepared {
+    // Until occurrence paths include row/branch identity, a database-backed
+    // receipt slot must execute at most once per activation.
+    #[cfg(feature = "databases")]
+    pub(crate) fn check_serial(&self) -> Check<()> {
+        let mut pending = vec![&self.entry];
+        while let Some(node) = pending.pop() {
+            match node {
+                Node::Exit { .. } => (),
+                Node::Decide(Test::Task(_) | Test::Predicate(_), yes, no) => {
+                    pending.extend([yes.as_ref(), no.as_ref()]);
+                }
+                _ => {
+                    return Err(
+                        "PostgreSQL receipt profile requires a finite serial workflow".into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve and validate every argument before the first repository call.
     /// Reject unordered write/read and write/write aliases, including two
     /// different request fields whose values happen to identify the same row.
@@ -919,7 +974,7 @@ impl Prepared {
         let mut overrides = BTreeMap::new();
         for (i, step) in self.steps.iter().enumerate() {
             if let Some(slot) = step.key
-                && !matches!(&input[slot], Value::Text(id) if valid_id(id))
+                && !matches!(&input[slot], Value::Text(id) if (app.root(app.ops[step.operation].root).valid_key)(id))
             {
                 return Err("invalid workflow key".into());
             }
@@ -1036,17 +1091,17 @@ impl<'a> Request<'a> {
         invalid: impl Fn(String) -> E + Sync,
     ) -> Result<(&'a str, bool), E> {
         Ok(self
-            .walk(app, &apply, &read, &invalid)
+            .walk(app, &Local(apply), &read, &invalid)
             .await?
             .expect("top-level workflow exit"))
     }
 
     // Only a row action can advance without returning an outcome. Nested
     // acquisition or traversal inside an action is rejected at admission.
-    async fn walk<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
+    pub(crate) async fn walk<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
         &self,
         app: &Application,
-        apply: &(impl Fn(usize, &str, Option<&Row>) -> Result<bool, E> + Sync),
+        apply: &impl StepExecutor<E>,
         read: &(impl Fn(usize, Row) -> F + Sync),
         invalid: &(impl Fn(String) -> E + Sync),
     ) -> Result<Option<(&'a str, bool)>, E> {
@@ -1063,19 +1118,21 @@ impl<'a> Request<'a> {
         &self,
         mut node: &'a Node,
         app: &Application,
-        apply: &(impl Fn(usize, &str, Option<&Row>) -> Result<bool, E> + Sync),
+        apply: &impl StepExecutor<E>,
         read: &(impl Fn(usize, Row) -> F + Sync),
         invalid: &(impl Fn(String) -> E + Sync),
     ) -> Result<Stop<'a>, E> {
         let payload = |i| self.payload(i);
-        let local = |i: usize| {
+        let invoke = |i: usize| {
             let step = &self.program.steps[i];
-            apply(
+            apply.invoke(
+                i,
                 step.operation,
                 self.key(step.key.expect("local step")),
                 payload(i),
             )
         };
+        let local = |i| local_result(invoke(i), invalid);
         let acquire = |i: usize| {
             read(
                 self.program.steps[i].operation,
@@ -1085,7 +1142,7 @@ impl<'a> Request<'a> {
         let task = |i: usize| async move {
             let step = &self.program.steps[i];
             match step.key {
-                Some(_) => local(i),
+                Some(_) => invoke(i).await,
                 None => Ok(!acquire(i).await?.is_empty()),
             }
         };
@@ -1157,7 +1214,8 @@ impl<'a> Request<'a> {
                             }
                         }
                         Iteration::Parallel { limit } | Iteration::Partitioned { limit, .. } => {
-                            let local = action.steps.iter().all(|step| step.key.is_some());
+                            let local = apply.immediate()
+                                && action.steps.iter().all(|step| step.key.is_some());
                             let run = |row: &Row| {
                                 let mut input = self.input.clone();
                                 input.extend_from_slice(row);
@@ -1203,10 +1261,11 @@ impl<'a> Request<'a> {
                             width,
                             threshold,
                         } => {
-                            if branches
-                                .iter()
-                                .flatten()
-                                .all(|i| self.program.steps[*i].key.is_some())
+                            if apply.immediate()
+                                && branches
+                                    .iter()
+                                    .flatten()
+                                    .all(|i| self.program.steps[*i].key.is_some())
                             {
                                 parallel(branches, *width, &local)? >= *threshold
                             } else {
@@ -1517,7 +1576,7 @@ impl<'a> Work<'a> {
                 child.walk_from(
                     start,
                     app,
-                    &apply,
+                    &Local(&apply),
                     &|_, _| std::future::ready(Err("unexpected child read".to_owned())),
                     &std::convert::identity,
                 ),
@@ -1590,7 +1649,7 @@ impl<'a> Work<'a> {
                 bound
                     .walk(
                         app,
-                        apply,
+                        &Local(apply),
                         &|_, _| std::future::ready(Err("unexpected journal read".to_owned())),
                         &std::convert::identity,
                     )

@@ -6,6 +6,8 @@ use super::{
     Artifact, Check, Model, Object, Plan, RepositoryKind, collection, reads, valid_id,
     validate_path,
 };
+#[cfg(feature = "databases")]
+pub(crate) use process::StepExecutor;
 #[cfg(all(unix, feature = "host"))]
 pub(crate) use process::{ChildRequest, ChildStep, Observation, Request, Wait, Work};
 use serde::Deserialize;

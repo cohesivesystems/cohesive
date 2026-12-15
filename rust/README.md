@@ -2,8 +2,9 @@
 
 [Prototype #700](https://github.com/cohesivesystems/cohesive/issues/700) builds
 on the Lean semantics from #687. Start with the [examples](../lean/Examples/README.md)
-or [model roadmap](../lean/ROADMAP.md). The Rust path runs without .NET,
-Azure or application-specific Rust code.
+or [model roadmap](../lean/ROADMAP.md). The generic Rust host runs without .NET,
+Azure or application-specific Rust code. The [standalone G0 example](examples/fulfillment/)
+adds a custom HTTP adapter and PostgreSQL process-step receipts.
 
 ## Runtime layout
 
