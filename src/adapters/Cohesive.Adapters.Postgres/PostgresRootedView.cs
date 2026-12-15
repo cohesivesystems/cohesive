@@ -503,6 +503,37 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         return count;
     }
 
+    /// <summary>Apply a nonempty batch of committed changes for one input type in one transaction.
+    /// Refresh each affected root once using current source data. Use individual calls when each
+    /// delivery must produce its own write. Acknowledge the batch only after commit.</summary>
+    /// <returns>Distinct affected roots, including requested root deletions.</returns>
+    public async Task<long> ApplyBatchAsync<T>(IReadOnlyList<(T? Before, T? After)> changes,
+        CancellationToken ct = default) where T : class
+    {
+        var batch = Snapshot(changes, ct);
+        await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
+        var count = await ApplyCore(transaction, null, null, batch, ct);
+        await transaction.CommitAsync(ct);
+        return count;
+    }
+
+    /// <summary>Stage one input batch alongside a checkpoint in a caller-owned read-committed transaction.
+    /// Roll back the entire transaction on failure. Keep the supplied images immutable until completion.</summary>
+    /// <returns>Distinct affected roots, including requested root deletions.</returns>
+    public Task<long> ApplyBatchInTransactionAsync<T>(NpgsqlTransaction transaction,
+        IReadOnlyList<(T? Before, T? After)> changes, CancellationToken ct = default) where T : class =>
+        ApplyCore(transaction, null, null, Snapshot(changes, ct), ct);
+
+    static (T? Before, T? After)[] Snapshot<T>(IReadOnlyList<(T? Before, T? After)> changes,
+        CancellationToken ct) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(changes);
+        ct.ThrowIfCancellationRequested();
+        if (changes.Count == 0)
+            throw new ArgumentException("Supply at least one change.", nameof(changes));
+        return changes.ToArray();
+    }
+
     /// <summary>Stage a refresh alongside a checkpoint in a caller-owned transaction.
     /// The view write lock lasts until the caller commits or rolls back. Roll back the
     /// entire transaction on any failure, including cancellation or provider errors.</summary>
@@ -515,13 +546,19 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// <exception cref="InvalidOperationException">No generation has been published.</exception>
     /// <exception cref="ArgumentException">The transaction belongs to another connection or uses another isolation level.</exception>
     /// <exception cref="RootedViewRevisionChangedException">Rebind to the published revision and retry the delivery.</exception>
-    public async Task<long> ApplyInTransactionAsync<T>(NpgsqlTransaction transaction, T? before, T? after,
-        CancellationToken ct = default) where T : class
+    public Task<long> ApplyInTransactionAsync<T>(NpgsqlTransaction transaction, T? before, T? after,
+        CancellationToken ct = default) where T : class =>
+        ApplyCore(transaction, before, after, null, ct);
+
+    async Task<long> ApplyCore<T>(NpgsqlTransaction transaction, T? before, T? after,
+        (T? Before, T? After)[]? batch, CancellationToken ct) where T : class
     {
         ArgumentNullException.ThrowIfNull(transaction);
         if (transaction.Connection != sql || transaction.IsolationLevel != System.Data.IsolationLevel.ReadCommitted)
             throw new ArgumentException("Use a read-committed transaction on the rooted view connection.", nameof(transaction));
-        var keys = relation.ChangeKeys(before, after);
+        // Keep single deliveries allocation-free apart from the existing key extraction.
+        // Validate every pair before deduplicating, even when a previous pair has the same owner.
+        var keys = batch is null ? relation.ChangeKeys(before, after) : BatchKeys(batch, null, ct);
         RelationQueryTraversalInputContract? edge = null;
         if (typeof(T) != typeof(TRoot))
         {
@@ -564,9 +601,12 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         }
         if (building is Guid target && candidateRoute != null)
         {
-            var pendingKeys = edge != null && candidateRoute != LookupRoute.From(edge)
-                ? relation.LookupKeys(before, after, candidateRoute.Owner)
-                : keys;
+            // A build can group the very same input by an entirely different field.
+            var pendingKeys = keys;
+            if (edge != null && candidateRoute != LookupRoute.From(edge))
+                pendingKeys = batch is null
+                    ? relation.LookupKeys(before, after, candidateRoute.Owner)
+                    : BatchKeys(batch, candidateRoute, ct);
             await using var log = Command($"""
                 insert into {store}.cohesive_root_pending(scope, route, lookup)
                 select $1, $2, k from unnest($3::text[]) keys(k)
@@ -584,6 +624,20 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         else
             count = await Refresh(generation, edge.Input.Id.Value, keys, WriteMode.Atomic, ct);
         return count;
+    }
+
+    string[] BatchKeys<T>((T? Before, T? After)[] batch, LookupRoute? candidate, CancellationToken ct)
+        where T : class
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (before, after) in batch)
+        {
+            ct.ThrowIfCancellationRequested();
+            keys.UnionWith(candidate is null
+                ? relation.ChangeKeys(before, after)
+                : relation.LookupKeys(before, after, candidate.Owner));
+        }
+        return [.. keys];
     }
 
     async Task ReplayRound(Guid generation, WriteMode mode, CancellationToken ct)

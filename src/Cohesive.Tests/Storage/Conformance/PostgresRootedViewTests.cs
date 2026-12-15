@@ -112,6 +112,66 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [PostgresFact]
+    public async Task RootedViewBatchValidatesEachPairAndRollsBackEarlierPages()
+    {
+        var schema = "batch_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        var first = new Stop("1", "a", "First", "x");
+        var second = new Stop("2", "b", "Second", "y");
+        Stop[] rows = [first, second];
+        var fail = false;
+        var sources = new RootedPageSources().Bind<Stop>((keys, _) =>
+        {
+            if (fail && keys.Contains("b")) throw new InvalidDataException("Second page");
+            return Task.FromResult(rows.Where(s => keys.Contains(s.LoadId)).ToArray());
+        });
+        var view = new PostgresRootedView<Load, Route>(sql, "routes", Routes(false), sources,
+            "loads", "id", row => new(row.GetString(0)), route => route.Id, new(1, 3, 5), schema);
+        await Execute($"create schema {schema}");
+        try
+        {
+            await Execute($"""
+                create table {schema}.loads(id text collate "C" primary key);
+                insert into {schema}.loads values ('a'),('b'),('c');
+                """);
+            await view.InitializeAsync();
+            await view.BackfillAsync();
+            var via = first with { LoadId = "b" };
+            var last = first with { LoadId = "c" };
+            rows = [last, second with { Name = "Updated" }];
+            (Stop? Before, Stop? After)[] batch = [(first, via), (via, last), (second, rows[1])];
+            await Assert.ThrowsAsync<ArgumentException>(() => view.ApplyBatchAsync<Stop>([]));
+            await Assert.ThrowsAsync<ArgumentException>(() => view.ApplyBatchAsync<Stop>([(first, via), (null, null)]));
+            fail = true;
+            await Assert.ThrowsAsync<InvalidDataException>(() => view.ApplyBatchAsync(batch));
+            fail = false;
+            Assert.Equal("First", Assert.Single((await view.GetAsync("a"))!.Stops).Label);
+            await using (var tx = await sql.BeginTransactionAsync())
+            {
+                Assert.Equal(3, await view.ApplyBatchInTransactionAsync(tx, batch));
+                Assert.Empty((await view.GetAsync("a"))!.Stops);
+                await tx.RollbackAsync();
+            }
+            Assert.Equal("First", Assert.Single((await view.GetAsync("a"))!.Stops).Label);
+            Assert.Equal(3, await view.ApplyBatchAsync(batch));
+            Assert.Empty((await view.GetAsync("a"))!.Stops);
+            Assert.Equal("Updated", Assert.Single((await view.GetAsync("b"))!.Stops).Label);
+            Assert.Equal("First", Assert.Single((await view.GetAsync("c"))!.Stops).Label);
+
+            await Execute($"delete from {schema}.loads where id in ('b','c')");
+            Assert.Equal(2, await view.ApplyBatchAsync<Load>([(new("b"), null), (new("c"), null), (new("b"), null)]));
+            Assert.Null(await view.GetAsync("b"));
+            Assert.Null(await view.GetAsync("c"));
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
+    [PostgresFact]
     public async Task RootedViewRejectsForeignOrSnapshotTransactionsBeforeReading()
     {
         var connectionString = Environment.GetEnvironmentVariable(ConnectionVariable);
@@ -372,7 +432,7 @@ public sealed partial class PostgresRepositoryConformanceTests
         await setup.ExecuteNonQueryAsync(ct);
         try
         {
-            Stop[] stops = [new("1", "a", "First", "b"), new("2", "b", "Second", "a")];
+            Stop[] stops = [new("1", "a", "First", "b"), new("2", "a", "Second", "a")];
             var sources = new RootedPageSources().Bind<Stop>((keys, _) =>
                 Task.FromResult(stops.Where(s => keys.Contains(s.LoadId)).ToArray()));
             var live = new PostgresRootedView<Load, Route>(sql, "routes", Routes(false), sources,
@@ -394,8 +454,12 @@ public sealed partial class PostgresRepositoryConformanceTests
                 if (!logged && keys.Contains("b"))
                 {
                     logged = true;
-                    await live.ApplyAsync(null, stops[0], token);
-                    await live.ApplyAsync(null, stops[1], token);
+                    // One live owner, but two separate candidate keys. Both must survive.
+                    Assert.Equal(1, await live.ApplyBatchAsync<Stop>(
+                        [(null, stops[0]), (null, stops[1]), (null, stops[0])], token));
+                    await using var pending = new NpgsqlCommand(
+                        $"select array_agg(lookup order by lookup) from {schema}.cohesive_root_pending", sql);
+                    Assert.Equal(["a", "b"], (string[])(await pending.ExecuteScalarAsync(token))!);
                 }
                 else if (logged && !replaced && keys.Contains("a"))
                 {
