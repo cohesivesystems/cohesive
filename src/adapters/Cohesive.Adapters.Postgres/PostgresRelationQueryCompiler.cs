@@ -934,10 +934,13 @@ public sealed partial class PostgresRelationQueryCompiler
                 provenance,
                 fingerprint, prepared.Terminal.Contributors)
             {
-                LookupQuery = paging is null && !prepared.Terminal.Presence.IsEmpty && prepared.Terminal.Contributors.IsEmpty
-                    && branch.Kind == RelationQueryNativeResultKind.QueryRows ? prepared.Terminal.Query : null
+                LookupQuery = IsLookup(prepared.Terminal) ? prepared.Terminal.Query : null
             };
         }
+
+        bool IsLookup(TerminalResult terminal) =>
+            paging is null && !terminal.Presence.IsEmpty && terminal.Contributors.IsEmpty
+                && branch.Kind == RelationQueryNativeResultKind.QueryRows;
 
         bool ExactContributors => request.ProfileFeasibility.Observability.OccurrenceProvenance
             == RelationQueryOccurrenceProvenanceMode.ExactContributors;
@@ -974,7 +977,10 @@ public sealed partial class PostgresRelationQueryCompiler
 
             var scope = CompileNode(branch.Node);
             var terminal = CompileTerminal(scope);
-            var statement = terminal.Query.FoldResultProjections().ToCommandTemplate(PostgresSqlDialect.Instance);
+            var query = terminal.Query.FoldResultProjections();
+            if (IsLookup(terminal))
+                query = query.FoldLookupJoins();
+            var statement = query.ToCommandTemplate(PostgresSqlDialect.Instance);
             var supplied = CreateSuppliedBindings(statement);
             var parameterBindings = CreateParameterBindings(statement);
             var selected = CreateSelectedFields();

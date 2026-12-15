@@ -515,8 +515,11 @@ public sealed class PostgresSingletonProjectionTests
             Assert.Contains("= $2)", sql);
             Assert.DoesNotContain("local", sql);
             Assert.DoesNotContain("$3", sql);
-            Assert.Contains("AS \"entry__Id\"", sql);
-            Assert.Contains("AS \"entry__Id__", sql);
+            Assert.DoesNotContain("FROM (", sql);
+            Assert.Contains("CASE WHEN", sql);
+            Assert.Contains("IS NOT NULL THEN TRUE END", sql);
+            foreach (var field in artifact.ResultFields)
+                Assert.Contains($"AS \"{field.Alias}\"", sql);
             Assert.DoesNotContain("shape_entity_parents_entry", sql);
             Assert.Contains("AS \"__presence__shape_entity_children_entry\"", sql);
             Assert.Equal(sql, bindings.Prepare(query.CompilationRequest).Statement.Text);

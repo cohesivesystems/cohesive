@@ -14,6 +14,32 @@ public abstract partial record SqlExpression
             builder.Append("(1 = 1)");
     }
 
+    // A strict equality can match only when the participating right column
+    // is non-null. A left join miss nulls that column even if it is nullable
+    // in storage. Keep SQL NULL (not false) for the missing row.
+    internal SqlExpression? MatchMarker(SqlIdentifier right)
+    {
+        if (this is not BinaryExpression { Operator: SqlBinaryOperator.Equal } equal) return null;
+        var key = RightKey(equal.Left) ?? RightKey(equal.Right);
+        return key is null ? null : new MatchExpression(key);
+
+        ColumnExpression? RightKey(SqlExpression operand)
+        {
+            if (operand is CollateExpression collated) operand = collated.Operand;
+            return operand is ColumnExpression column && column.SourceAlias == right ? column : null;
+        }
+    }
+
+    sealed record MatchExpression(ColumnExpression Key) : SqlExpression
+    {
+        internal override void WriteTo(SqlRenderContext context, System.Text.StringBuilder builder)
+        {
+            builder.Append("(CASE WHEN ");
+            Key.WriteTo(context, builder);
+            builder.Append(" IS NOT NULL THEN TRUE END)");
+        }
+    }
+
     // Only direct columns and the compiler's constant outer-presence markers
     // may cross projection boundaries. An absent expression denotes a marker.
     internal bool IsPresenceConstant => this is PresenceExpression
@@ -39,9 +65,19 @@ public sealed partial class SqlSelectQuery
     /// <returns>A lookup with data aliases c0, c1, …, or null for an unsupported shape or width.</returns>
     /// <remarks>Never moves right-side filters across a left join. Rebind the returned query's
     /// parameters because removed markers can change the parameter slots.</remarks>
-    public SqlSelectQuery? FlattenLookup(int width)
+    public SqlSelectQuery? FlattenLookup(int width) =>
+        width <= 0 || width >= selections.Length ? null : RewriteLookup(width);
+
+    /// <summary>Fold plain lookup joins while retaining every output alias and nullable marker.</summary>
+    /// <returns>The original query if a join or projection cannot be safely rebound.</returns>
+    /// <remarks>For strict SQL equality on scalar keys. Render and bind the returned query together.</remarks>
+    public SqlSelectQuery FoldLookupJoins() => RewriteLookup(null) ?? this;
+
+    // With no reduced width, keep the complete wire shape. The narrower
+    // schema-backed projection instead reconstructs its own trailing markers.
+    SqlSelectQuery? RewriteLookup(int? reducedWidth)
     {
-        if (width <= 0 || width >= selections.Length) return null;
+        var width = reducedWidth ?? selections.Length;
         var tables = new HashSet<SqlIdentifier>();
         var chain = ImmutableArray.CreateBuilder<SqlJoinItem>();
         var filters = ImmutableArray.CreateBuilder<SqlExpression>();
@@ -58,7 +94,8 @@ public sealed partial class SqlSelectQuery
                 continue;
             }
             if (value is null) return null;
-            fields.Add(new(value, new(FormattableString.Invariant($"c{i}"))));
+            var alias = reducedWidth is null ? selections[i].Alias : new SqlIdentifier(FormattableString.Invariant($"c{i}"));
+            fields.Add(new(value, alias));
         }
         return new(root, fields.MoveToImmutable(), chain.ToImmutable(), filters.ToImmutable(),
             [], [], distinct: false, limit: null, offset: null, forUpdate: false);
@@ -93,6 +130,12 @@ public sealed partial class SqlSelectQuery
                 var leaf = source.Query.from;
                 while (leaf is SqlDerivedFromItem nested) leaf = nested.Query.from;
                 if (leaf is not SqlTableFromItem physical) return null;
+                if (reducedWidth is null && columns.ContainsValue(null))
+                {
+                    if (predicate.MatchMarker(physical.Alias) is not { } marker) return null;
+                    foreach (var column in columns.Keys)
+                        columns[column] ??= marker;
+                }
                 chain.Add(new(physical, join.Kind, predicate));
             }
             foreach (var filter in query.predicates)
@@ -111,7 +154,8 @@ public sealed partial class SqlSelectQuery
                     value = column;
                     if (map is not null && !map.TryGetValue(column.ColumnName, out value)) return null;
                 }
-                else if (right && item.Expression.IsPresenceConstant) value = null;
+                else if (right && (reducedWidth is null
+                    ? item.Expression == SqlExpression.JoinPresence : item.Expression.IsPresenceConstant)) value = null;
                 else return null;
                 if (!output.TryAdd(item.Alias, value)) return null;
             }
