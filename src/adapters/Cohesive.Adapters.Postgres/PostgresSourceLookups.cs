@@ -5,7 +5,11 @@ using Cohesive.Relations.IR;
 
 namespace Cohesive.Adapters.Postgres;
 
-internal sealed record SourceQuery(string Single, string Multiple);
+internal sealed record SourceQuery(string Single, string Multiple)
+{
+    // Derived execution hint. Keep it out of the serialized view revision.
+    internal bool DirectOwner { get; init; }
+}
 
 public sealed partial class PostgresRootedTables<TRoot>
 {
@@ -103,7 +107,8 @@ public sealed partial class PostgresRootedTables<TRoot>
             }
             string Page(string parameter) => $"select distinct {id} from {from} " +
                 $"where {lookup}={parameter} and {cursor} order by {id} limit $3";
-            queries.Add(edge.Input.Id.Value, new(Page("$2"), Page("any($2)")));
+            queries.Add(edge.Input.Id.Value, new(Page("$2"), Page("any($2)"))
+                { DirectOwner = edge.From == root && edge.Input.Direction == RelationshipTraversalDirection.Inverse });
         }
         return queries.ToImmutable();
     }

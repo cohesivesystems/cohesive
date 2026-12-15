@@ -717,6 +717,17 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         long count = 0;
         var cursor = "";
         var direct = sourceQueries.GetValueOrDefault(input);
+        // A direct inverse key already identifies its only possible root. A missing
+        // owner matches no source rows. Only a root change should delete its document.
+        if (direct is { DirectOwner: true } && keys.Length == 1)
+        {
+            List<string> requested = [keys[0]];
+            var matched = await ReadOwners(requested, ct);
+            if (matched.Count == 0)
+                return 0;
+            await ReplacePage(generation, requested, matched, mode, ct);
+            return 1;
+        }
         var query = direct is null ? ReversePageSql(keys.Length)
             : keys.Length == 1 ? direct.Single : direct.Multiple;
         while (true)
@@ -740,6 +751,12 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     async Task Replace(Guid generation, List<string> ids, WriteMode mode, CancellationToken ct)
     {
+        var roots = await ReadOwners(ids, ct);
+        await ReplacePage(generation, ids, roots, mode, ct);
+    }
+
+    async Task<List<TRoot>> ReadOwners(List<string> ids, CancellationToken ct)
+    {
         var roots = new List<TRoot>();
         await using (var query = Command($"select * from {table} where {key} = any($1) limit $2", ids.ToArray(), (long)ids.Count + 1))
         await using (var reader = await query.ExecuteReaderAsync(ct))
@@ -747,7 +764,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             while (await reader.ReadAsync(ct))
                 roots.Add(read(reader));
         }
-        await ReplacePage(generation, ids, roots, mode, ct);
+        return roots;
     }
 
     async Task ReplacePage(Guid generation, List<string> ids, List<TRoot> roots, WriteMode mode, CancellationToken ct)

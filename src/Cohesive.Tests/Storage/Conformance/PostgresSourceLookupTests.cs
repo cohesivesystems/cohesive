@@ -220,6 +220,13 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.All((await view.GetAsync("B"))!.Visits, visit => Assert.Equal("New", visit.Name));
             Assert.Equal(2, await view.ApplyAsync<RoutedStop>(new("a", "A", "f"), new("a", "Z", "f")));
             Assert.Empty((await view.GetAsync("A"))!.Visits);
+
+            name = "Latest";
+            Assert.Equal(1, await view.ApplyAsync<RoutedStop>(new("a", "Z", "f"), new("a", "Z", "f")));
+            Assert.Equal(name, Assert.Single((await view.GetAsync("Z"))!.Visits).Name);
+            await Execute($"delete from {schema}.loads where id='Z'");
+            Assert.Equal(0, await view.ApplyAsync<RoutedStop>(new("a", "Z", "f"), null));
+            Assert.NotNull(await view.GetAsync("Z"));
         }
         finally
         {
