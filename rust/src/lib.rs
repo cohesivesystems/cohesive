@@ -37,10 +37,10 @@ pub use plan::{
 };
 #[cfg(feature = "host")]
 mod host;
-#[cfg(feature = "host")]
-pub use host::Runtime;
 #[cfg(feature = "databases")]
 pub use host::postgres::PostgresApplication;
+#[cfg(feature = "host")]
+pub use host::{Runtime, storage::MemoryCommands};
 #[cfg(feature = "databases")]
 pub use plan::query::live::SqlxDriver;
 #[cfg(feature = "host")]

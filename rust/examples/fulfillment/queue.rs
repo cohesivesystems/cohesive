@@ -71,7 +71,12 @@ impl Queue {
                         json!({"orderId":req.order_id,"sku":req.sku,"quantity":req.quantity}),
                     )
                 };
-                let result = pg.workflow("fulfill", &id, args).await;
+                // The public polling ID lives only in this book. Allocate
+                // a separate durable occurrence before invoking any steps.
+                let result = match pg.identity().await {
+                    Ok(instance) => pg.workflow("fulfill", &instance, args).await,
+                    Err(error) => Err(error),
+                };
                 if let Err(reason) = &result {
                     eprintln!("operation {id} failed: {reason}");
                 }

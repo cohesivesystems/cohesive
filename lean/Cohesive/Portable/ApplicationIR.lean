@@ -107,6 +107,15 @@ def Endpoint.target : Endpoint → Ref
   | .http route => route.operation.target
   | .jsonLines _ op => op.target
 
+/-- A receipt-backed operation must fence publication against this condition.
+An absent subject is evaluated from the exact linked initializer. -/
+inductive SubjectCondition where
+  /-- The row must still be at the version observed for this decision. -/
+  | present
+  /-- The identity must still be vacant at publication. -/
+  | absent : Ref → SubjectCondition
+  deriving Lean.ToJson
+
 /-- A command plus the dependencies and obligations of its owning module.
 These facts determine admission, without asserting that a proof was run. -/
 structure LinkedCommand where
@@ -116,6 +125,8 @@ structure LinkedCommand where
   enums : Std.TreeMap String EnumSchema
   /-- Whether evaluation needs checked signed arithmetic and overflow evidence. -/
   requiresArithmetic : Bool
+  /-- Ordinary repositories retain the original present-row execution path. -/
+  subject : Option SubjectCondition
 
 /-- Commands share the root, seed rows, references, reads and initializers. -/
 structure Module where

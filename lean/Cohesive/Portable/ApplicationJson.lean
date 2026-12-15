@@ -33,7 +33,7 @@ private def moduleSpec (repository : Repository) (group : IR.Application.Module)
   let transitions ← group.transitions.mapM fun command => do
     let doc := command.document
     let fields ← Wire.operation doc.source doc.target.id doc.definition command.requiresArithmetic command.enums
-    return (⟨⟨fields, Wire.verification⟩, doc.target.revision⟩ : Wire.OperationSpec)
+    return (⟨⟨fields, Wire.verification⟩, doc.target.revision, command.subject⟩ : Wire.OperationSpec)
   let queries ← group.state.queries.mapM Wire.readDefinition
   return ⟨state, transitions, queries, group.state.creates.map Wire.initializer⟩
 

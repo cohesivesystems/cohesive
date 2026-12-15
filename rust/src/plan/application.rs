@@ -4,7 +4,7 @@
 mod process;
 use super::{
     Check, Plan, Repository,
-    codec::{ApplicationSpec, Endpoint},
+    codec::{ApplicationSpec, Endpoint, SubjectCondition},
     collection, frame, reads, valid_id, validate_path,
 };
 #[cfg(feature = "databases")]
@@ -41,6 +41,14 @@ pub(crate) enum Action {
     Workflow(Box<process::Prepared>),
 }
 
+/// Receipt requirements resolved once, independently of endpoint exposure.
+/// The map contains command slot → initializer slot for absent subjects.
+#[cfg(feature = "host")]
+pub(crate) struct Receipts {
+    pub(crate) durable: bool,
+    pub(crate) creates: BTreeMap<usize, usize>,
+}
+
 pub(crate) struct Operation {
     pub(crate) root: usize,
     pub(crate) action: Action,
@@ -73,6 +81,8 @@ pub struct Application {
     #[cfg(feature = "host")]
     pub(crate) partition: String,
     pub(crate) durable: bool,
+    #[cfg(feature = "host")]
+    pub(crate) receipts: Option<Receipts>,
     // One representative command per root provides the shared contract and seeds.
     pub(crate) roots: Vec<usize>,
     pub(crate) ops: Vec<Operation>,
@@ -196,9 +206,16 @@ impl Application {
             .first()
             .map_or(Repository::AtomicEntity, |m| m.state.repository);
         let durable = repository == Repository::DurableAtomicEntity;
+        let receipts = matches!(
+            repository,
+            Repository::AtomicReceipts | Repository::DurableReceipts
+        );
+        let mut creates = BTreeMap::new();
         #[cfg(not(feature = "host"))]
-        if durable || !queries.is_empty() || !spec.workflows.is_empty() {
-            return Err("workflows, journals and catalog queries require a native host".into());
+        if durable || receipts || !queries.is_empty() || !spec.workflows.is_empty() {
+            return Err(
+                "workflows, receipts, journals and catalog queries require a native host".into(),
+            );
         }
         let mut linker = Linker::default();
         let mut roots = Vec::new();
@@ -212,7 +229,20 @@ impl Application {
             // Each plan owns its state. repeat_n moves the last copy, so
             // a single-command module needs no shared-state clone.
             let states = std::iter::repeat_n(module.state, module.transitions.len());
-            for (command, shared) in module.transitions.into_iter().zip(states) {
+            let mut vacant = Vec::new();
+            for (mut command, shared) in module.transitions.into_iter().zip(states) {
+                match (receipts, command.subject.take()) {
+                    (true, Some(SubjectCondition::Absent(target))) => {
+                        vacant.push((linker.ops.len(), target))
+                    }
+                    (true, Some(SubjectCondition::Present)) | (false, None) => (),
+                    _ => {
+                        return Err(format!(
+                            "{}: subject condition and repository disagree",
+                            command.operation
+                        ));
+                    }
+                }
                 let target = Target {
                     id: command.operation.clone(),
                     revision: command.revision,
@@ -247,6 +277,15 @@ impl Application {
                     initial,
                 )?;
                 linker.add(target, root, Action::Create(create))?;
+            }
+            for (command, target) in vacant {
+                let init = linker.resolve(target)?;
+                if linker.ops[init].root != root
+                    || !matches!(linker.ops[init].action, Action::Create(_))
+                {
+                    return Err("expected initializer on the command's own root".into());
+                }
+                creates.insert(command, init);
             }
         }
         #[cfg(feature = "host")]
@@ -432,6 +471,11 @@ impl Application {
         }
         Ok(Self {
             durable,
+            #[cfg(feature = "host")]
+            receipts: receipts.then_some(Receipts {
+                durable: repository == Repository::DurableReceipts,
+                creates,
+            }),
             #[cfg(feature = "host")]
             id: spec.application.id,
             revision: decoded.revision,

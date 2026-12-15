@@ -1,4 +1,4 @@
-import Cohesive.Portable.Application
+import Cohesive.Portable.ApplicationIR
 import Cohesive.Portable.TransitionWire
 
 /-!
@@ -82,6 +82,8 @@ structure VerifiedOperation extends CommandFields where
 structure OperationSpec extends VerifiedOperation where
   /-- Exact revision used by endpoints and workflow calls. -/
   revision : Nat
+  /-- Required exactly for receipt profiles, including present-row updates. -/
+  subject? : Option IR.Application.SubjectCondition
   deriving Lean.ToJson
 
 end Cohesive.Portable.Wire

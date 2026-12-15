@@ -48,7 +48,7 @@ def inventory := entityModule InventoryItem {
 
 def Created := enum "fulfillment/created" 1 { created => "Created", invalid => "InvalidQuantity" }
 
--- The PostgreSQL binding supplies a vacant candidate only on an absent key.
+-- Supply a candidate only for an absent key in the application's partition.
 -- Its placeholder values are overwritten before the insert, never persisted.
 def initial : IR.Create Reservation where
   id := "fulfillment/initial"
@@ -57,7 +57,7 @@ def initial : IR.Create Reservation where
                   sku := "pending", quantity := 1, released := false }
 
 def recordLine : Transition Reservation Request Created :=
-  transition "fulfillment/record" 1 fun _ input => do
+  createIfAbsent initial <| transition "fulfillment/record" 2 fun _ input => do
     require 1 <= input.quantity && input.quantity <= maxUnits else .invalid
     set orderId := input.orderId
     set sku := input.sku
@@ -111,7 +111,7 @@ def details := CatalogQuery.mk "fulfillment/details" 1 location% detailsPlan
 /-- A failed compensation is an execution failure. A confirmed rejection
 only returns OrderRejected once the release has committed. -/
 def fulfill : Workflow Request Outcome :=
-  workflow "fulfillment/submit" 1 fun input => do
+  workflow "fulfillment/submit" 2 fun input => do
     require exists orderSummary(input.orderId) else .missing
     require exists byId(input.orderId) else do
       require exists stockSummary(input.sku) else .unknown
@@ -134,9 +134,9 @@ def fulfill : Workflow Request Outcome :=
 adapter is public. No caller can invoke the initializer or set a partition. -/
 def service : Application where
   id := "fulfillment/service"
-  revision := 1
+  revision := 2
   partition := "local"
-  repository := .atomicEntity
+  repository := .durableReceipts
   entities := [orders, inventory, reservations]
   queries := [matching, submitted, details]
   workflows := [fulfill]
@@ -144,7 +144,6 @@ def service : Application where
     .jsonLines "draft" draft, .jsonLines "order" orderSummary,
     .jsonLines "submit" submit, .jsonLines "stock" stockSummary,
     .jsonLines "details" details, .jsonLines "fulfill" fulfill,
-    .jsonLines "record" recordLine, .jsonLines "initial" initial,
     .jsonLines "reservation" byId ]
 
 #guard service.checkLinks.isOk

@@ -1,0 +1,107 @@
+//! Runs only against the disposable database created by check.py.
+use super::*;
+use crate::host::storage::tests::{artifact, exercise, stock};
+
+#[tokio::test]
+#[ignore = "requires the isolated PostgreSQL fixture in examples/fulfillment/check.py"]
+async fn live_storage_contract() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = artifact();
+    let database = PostgresApplication::prepare(bytes.as_bytes(), &url).unwrap();
+    database.initialize(stock()).await.unwrap();
+    exercise(&database.app, &database).await;
+
+    // Fail publication after the tentative UPDATE. No state or receipt may leak.
+    sqlx::query("ALTER TABLE cohesive.receipts ADD CONSTRAINT fault CHECK (instance <> 'fault')")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let take = json!({"quantity":1});
+    assert!(
+        database
+            .command_once("fault", "take", "sku", take.clone())
+            .await
+            .unwrap_err()
+            .contains("23514")
+    );
+    assert_eq!(
+        database.get("stock", "sku").await.unwrap().unwrap()["available"],
+        2
+    );
+    assert!(
+        database
+            .lookup(Occurrence::direct("fault"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Lose the reply, discard the whole adapter and recover the decision by occurrence.
+    database
+        .command_once("lost", "take", "sku", take.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    database.pool.close().await;
+    drop(database);
+    let fresh = PostgresApplication::prepare(bytes.as_bytes(), &url).unwrap();
+    fresh.verify().await.unwrap();
+    let replay = fresh
+        .command_once("lost", "take", "sku", take)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay["after"]["available"], 1);
+    assert_eq!(
+        fresh.get("stock", "sku").await.unwrap().unwrap()["available"],
+        1
+    );
+    assert!(
+        fresh
+            .command_once("lost", "take", "sku", json!({"quantity":2}))
+            .await
+            .unwrap_err()
+            .contains("different intent")
+    );
+}
+
+// Reopen the HTTP test's database after its queue has gone away. The
+// failed traversal has two committed steps and no reservation.
+#[tokio::test]
+#[ignore = "requires the completed and interrupted invocations from check.py"]
+async fn live_workflow_replay() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let pg = PostgresApplication::prepare(&bytes, &url).unwrap();
+    pg.verify().await.unwrap();
+    let rows: Vec<(String, Json, Option<String>)> =
+        sqlx::query_as("SELECT instance,input,outcome FROM cohesive.invocations")
+            .fetch_all(&pg.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 4);
+    let mut incomplete = 0;
+    for (id, mut args, outcome) in rows {
+        let replay = pg.workflow("fulfill", &id, args.clone()).await;
+        match outcome {
+            Some(expected) => assert_eq!(replay.unwrap(), expected),
+            None => {
+                incomplete += 1;
+                assert_eq!(args["orderId"], "fault");
+                assert!(replay.unwrap_err().contains("recovery required"));
+            }
+        }
+        args["quantity"] = json!(1);
+        assert!(
+            pg.workflow("fulfill", &id, args)
+                .await
+                .unwrap_err()
+                .contains("different intent")
+        );
+    }
+    assert_eq!(incomplete, 1);
+    assert_eq!(
+        pg.get("stock", "widget").await.unwrap().unwrap()["available"],
+        1
+    );
+}

@@ -10,9 +10,9 @@ pub(crate) mod application;
 mod codec;
 #[cfg(feature = "host")]
 pub use codec::QueryPins;
-#[cfg(feature = "host")]
-pub(crate) use codec::journal;
 pub(crate) use codec::runtime;
+#[cfg(feature = "host")]
+pub(crate) use codec::{Capability, journal};
 #[cfg(test)]
 mod codec_tests;
 mod collection;
@@ -310,12 +310,12 @@ impl Plan {
         Ok((before, decision))
     }
 
-    #[cfg(feature = "databases")]
+    #[cfg(feature = "host")]
     pub(crate) fn has_domain(&self) -> bool {
         self.domain.is_some()
     }
 
-    #[cfg(feature = "databases")]
+    #[cfg(feature = "host")]
     pub(crate) fn stored(&self, partition: &str, id: &str, obj: Object) -> Check<Row> {
         let row = self.state.read(obj, &self.enums)?;
         let domain = self

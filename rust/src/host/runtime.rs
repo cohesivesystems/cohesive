@@ -46,7 +46,17 @@ impl Runtime {
     /// # Errors
     /// Rejects an invalid digest, unsupported model, unsafe seeds or inconsistent links.
     pub fn load(bytes: &[u8]) -> Result<Self, String> {
-        let app = Application::load(bytes)?;
+        Self::bind(Application::load(bytes)?)
+    }
+
+    /// Bind a linked catalog to the development host. Compilation and
+    /// inspection do not imply this host can meet the storage contract.
+    /// # Errors
+    /// Rejects receipt-backed operations, which require an occurrence-aware adapter.
+    pub fn bind(app: Application) -> Result<Self, String> {
+        if app.receipts.is_some() {
+            return Err("this host cannot publish state and operation receipts atomically".into());
+        }
         let stores = (0..app.roots.len())
             .map(|i| Repository::new(app.root(i)))
             .collect();

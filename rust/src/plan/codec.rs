@@ -55,14 +55,20 @@ pub(crate) struct DefinitionPin {
 pub(crate) enum Capability {
     #[serde(rename = "atomic-entity")]
     AtomicEntity,
+    #[serde(rename = "atomic-receipts")]
+    AtomicReceipts,
     #[serde(rename = "catalog-query")]
     CatalogQuery,
     #[serde(rename = "checked-i64")]
     CheckedI64,
+    #[serde(rename = "create-if-absent")]
+    CreateIfAbsent,
     #[serde(rename = "decision")]
     Decision,
     #[serde(rename = "durable-atomic-entity")]
     DurableAtomicEntity,
+    #[serde(rename = "durable-receipts")]
+    DurableReceipts,
     #[serde(rename = "enums")]
     Enums,
     #[serde(rename = "http")]
@@ -87,10 +93,13 @@ impl TryFrom<String> for Capability {
     fn try_from(token: String) -> Result<Self, String> {
         match token.as_str() {
             "atomic-entity" => Ok(Self::AtomicEntity),
+            "atomic-receipts" => Ok(Self::AtomicReceipts),
             "catalog-query" => Ok(Self::CatalogQuery),
             "checked-i64" => Ok(Self::CheckedI64),
+            "create-if-absent" => Ok(Self::CreateIfAbsent),
             "decision" => Ok(Self::Decision),
             "durable-atomic-entity" => Ok(Self::DurableAtomicEntity),
+            "durable-receipts" => Ok(Self::DurableReceipts),
             "enums" => Ok(Self::Enums),
             "http" => Ok(Self::Http),
             "initializers" => Ok(Self::Initializers),
@@ -398,8 +407,20 @@ pub(crate) struct QuerySpec {
 pub(crate) enum Repository {
     #[serde(rename = "atomicEntity")]
     AtomicEntity,
+    #[serde(rename = "atomicReceipts")]
+    AtomicReceipts,
     #[serde(rename = "durableAtomicEntity")]
     DurableAtomicEntity,
+    #[serde(rename = "durableReceipts")]
+    DurableReceipts,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum SubjectCondition {
+    #[serde(rename = "absent")]
+    Absent(Target),
+    #[serde(rename = "present")]
+    Present,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -465,6 +486,12 @@ pub(crate) struct OperationSpec {
     pub(in crate::plan) body: Body<String>,
     pub(in crate::plan) verification: String,
     pub(in crate::plan) revision: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) subject: Option<SubjectCondition>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

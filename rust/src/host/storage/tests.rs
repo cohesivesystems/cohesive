@@ -1,0 +1,214 @@
+//! One set of conditions and traces for both stores, run without HTTP,
+//! queue deduplication or a process scheduler.
+use super::*;
+use crate::{Runtime, package, package_application};
+
+const PAYLOAD: &str = include_str!("../../plan/storage_vectors.json");
+
+pub(in crate::host) fn artifact() -> String {
+    package_application(PAYLOAD.trim()).unwrap()
+}
+
+pub(in crate::host) fn stock() -> Vec<(&'static str, String, Json)> {
+    vec![(
+        "stock",
+        "sku".into(),
+        json!({"sku":"sku","partition":"local","available":5}),
+    )]
+}
+
+#[test]
+fn admission_rejects_weaker_or_inconsistent_bindings() {
+    let bytes = artifact();
+    assert!(Runtime::load(bytes.as_bytes()).is_err());
+    let insufficient = Application::for_storage(bytes.as_bytes(), &[Capability::AtomicReceipts]);
+    assert!(insufficient.err().unwrap().contains("atomic absence"));
+    let original = serde_json::from_str::<Json>(PAYLOAD).unwrap()["model"].take();
+    let mut durable = original.clone();
+    for module in durable["entities"].as_array_mut().unwrap() {
+        module["state"]["repository"] = json!("durableReceipts");
+    }
+    let durable = package(&durable.to_string()).unwrap();
+    assert!(
+        MemoryCommands::prepare(durable.as_bytes(), stock())
+            .err()
+            .unwrap()
+            .contains("DurableReceipts")
+    );
+    let mut wrong_partition = stock();
+    wrong_partition[0].2["partition"] = json!("east");
+    assert!(MemoryCommands::prepare(bytes.as_bytes(), wrong_partition).is_err());
+    for (path, value, reason) in [
+        (
+            "/entities/2/transitions/0/subject/absent/revision",
+            json!(9),
+            "unresolved target",
+        ),
+        (
+            "/entities/2/transitions/0/subject/absent/id",
+            json!("orders/create"),
+            "own root",
+        ),
+        (
+            "/entities/2/transitions/0/subject/absent/id",
+            json!("fulfillment/by-id"),
+            "own root",
+        ),
+        (
+            "/entities/2/creates/0/1/partition",
+            json!("other"),
+            "initializer",
+        ),
+        (
+            "/entities/1/state/repository",
+            json!("atomicEntity"),
+            "repository cannot provide",
+        ),
+    ] {
+        let mut bad = original.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        let error = Application::load(package(&bad.to_string()).unwrap().as_bytes())
+            .err()
+            .unwrap();
+        assert!(error.contains(reason), "{path}: {error}");
+    }
+    let mut missing = original;
+    missing["entities"][2]["transitions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("subject");
+    assert!(Application::load(package(&missing.to_string()).unwrap().as_bytes()).is_err());
+}
+
+#[test]
+fn initializer_is_a_pinned_dependency_of_the_creation_command_only() {
+    fn pin(payload: &str, op: &str) -> Json {
+        let bytes = package_application(payload.trim()).unwrap();
+        let report = Application::inspect(bytes.as_bytes()).unwrap();
+        report["manifest"]["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["reference"]["target"]["id"] == op)
+            .unwrap()
+            .clone()
+    }
+    let mut changed = serde_json::from_str::<Json>(PAYLOAD).unwrap();
+    changed["model"]["entities"][2]["creates"][0][1]["quantity"] = json!(2);
+    let changed = changed.to_string();
+    let record = pin(PAYLOAD, "fulfillment/record");
+    assert!(
+        record["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["target"]["id"] == "fulfillment/initial")
+    );
+    assert_ne!(record, pin(&changed, "fulfillment/record"));
+    assert_eq!(
+        pin(PAYLOAD, "fulfillment/reserve"),
+        pin(&changed, "fulfillment/reserve")
+    );
+}
+
+pub(in crate::host) async fn exercise(app: &Application, store: &impl Store) {
+    let (take, two) = app.direct("take", json!({"quantity":2})).unwrap();
+    let (release, _) = app.direct("release", json!({"quantity":2})).unwrap();
+    let (_, one) = app.direct("take", json!({"quantity":1})).unwrap();
+    let op = |id, method, key, cmd| {
+        app.operation(Occurrence::direct(id), method, key, cmd)
+            .unwrap()
+    };
+    let missing = op("missing", take, "other", &two);
+    assert!(missing.execute(store).await.unwrap().is_none());
+
+    let stale = op("stale", take, "sku", &one);
+    let first = op("first", take, "sku", &two);
+    let snapshot = store.read(&stale.request).await.unwrap();
+    let candidate = stale.decide(snapshot).unwrap().unwrap();
+    let (a, b) = tokio::join!(first.execute(store), first.execute(store));
+    assert_eq!(a, b);
+    let result = a.unwrap().unwrap();
+    assert_eq!(result["after"]["available"], 3);
+    assert!(!store.publish(&stale.request, &candidate).await.unwrap());
+    assert!(
+        store
+            .lookup(stale.request.occurrence)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for changed in [
+        op("first", take, "sku", &one),
+        op("first", take, "other", &two),
+        op("first", release, "sku", &two),
+    ] {
+        assert!(
+            changed
+                .execute(store)
+                .await
+                .unwrap_err()
+                .contains("different intent")
+        );
+    }
+    // Later state is different. Replaying the original must retain its old result.
+    let next = op("next", take, "sku", &one);
+    next.execute(store).await.unwrap();
+    assert_eq!(first.execute(store).await.unwrap().unwrap(), result);
+    assert_eq!(
+        store.read(&first.request).await.unwrap().unwrap().1["available"],
+        2
+    );
+
+    let args = |n| json!({"orderId":"order","sku":"sku","quantity":n});
+    let (record, valid) = app.direct("record", args(2)).unwrap();
+    let (_, invalid) = app.direct("record", args(0)).unwrap();
+    let rejected = op("invalid", record, "order", &invalid);
+    let refusal = rejected.execute(store).await.unwrap().unwrap();
+    assert_eq!(refusal["applied"], false);
+    assert!(store.read(&rejected.request).await.unwrap().is_none());
+
+    // Prepare both against absence before either publisher can win.
+    let a = op("left", record, "order", &valid);
+    let b = op("right", record, "order", &valid);
+    let change = a.decide(None).unwrap().unwrap();
+    let (left, right) = tokio::join!(
+        store.publish(&a.request, &change),
+        store.publish(&b.request, &change)
+    );
+    assert_ne!(left.as_ref().unwrap(), right.as_ref().unwrap());
+    let (winner, loser) = if left.unwrap() { (a, b) } else { (b, a) };
+    assert_eq!(
+        winner.execute(store).await.unwrap().unwrap(),
+        change.decision
+    );
+    assert!(
+        loser
+            .execute(store)
+            .await
+            .unwrap_err()
+            .contains("absent subject")
+    );
+    assert!(
+        store
+            .lookup(loser.request.occurrence)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(rejected.execute(store).await.unwrap().unwrap(), refusal);
+}
+
+#[tokio::test]
+async fn volatile_commands() {
+    let bytes = artifact();
+    let memory = MemoryCommands::prepare(bytes.as_bytes(), stock()).unwrap();
+    let app = Application::load(bytes.as_bytes()).unwrap();
+    exercise(&app, &memory).await;
+    let replay = memory
+        .command_once("first", "take", "sku", json!({"quantity":2}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay["after"]["available"], 3);
+}

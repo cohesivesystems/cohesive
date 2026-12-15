@@ -72,10 +72,10 @@ impl Compiler {
         Ok(artifact)
     }
 
-    fn compile(&self) -> Result<(String, Runtime), String> {
+    fn compile(&self) -> Result<(String, Application), String> {
         let artifact = self.artifact()?;
         let plan =
-            Runtime::load(artifact.as_bytes()).map_err(|e| format!("{}: {e}", self.entry))?;
+            Application::load(artifact.as_bytes()).map_err(|e| format!("{}: {e}", self.entry))?;
         Ok((artifact, plan))
     }
 }
@@ -119,7 +119,10 @@ fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>, files: Vec<St
                 continue;
             };
             let result = compiled.and_then(|(_, plan)| {
-                executor.block_on(async { host.publish(database::bind(plan, &files)?).await })
+                executor.block_on(async {
+                    host.publish(database::bind(Runtime::bind(plan)?, &files)?)
+                        .await
+                })
             });
             match result {
                 Ok(()) => eprintln!("published reload={:?}", started.elapsed()),
@@ -218,7 +221,7 @@ async fn drive() -> Result<(), String> {
         }
         _ => {
             let files = args.into_iter().skip(2).collect::<Vec<_>>();
-            let host = database::bind(plan, &files)?;
+            let host = database::bind(Runtime::bind(plan)?, &files)?;
             watch(compiler, host.clone(), initial, files);
             host.serve(started).await?
         }

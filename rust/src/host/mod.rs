@@ -12,6 +12,7 @@ mod journal;
 pub(crate) mod postgres;
 mod queries;
 mod runtime;
+pub(crate) mod storage;
 pub use runtime::Runtime;
 
 // The publication lease protects the whole request. Hold the index only to

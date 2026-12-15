@@ -591,6 +591,42 @@ reference target or catalog query source, so those uses fail during lowering.
 [Executable examples](Examples/Proofs/PortableEntity.lean) cover these contracts
 and conflicting declarations.
 
+## Declare the subject of a transition
+
+In [fulfillment](Examples/Benchmark.lean), submitting an order requires an
+existing row. Recording a reservation needs an unused key. The workflow
+supplies that key and calls the transition in the usual way.
+
+```lean
+def recordLine : Transition Reservation Request Created :=
+  createIfAbsent initial <| transition "fulfillment/record" 2 fun _ input => do
+    require 1 <= input.quantity && input.quantity <= maxUnits else .invalid
+    set orderId := input.orderId
+    set sku := input.sku
+    set quantity := input.quantity
+    return .created
+```
+
+Declare `creates := [initial]` on the reservation module. The initializer
+can stay private. Lean checks its owner, revision, entire template, partition,
+references and invariant. Even a workflow reference that changes just the
+creation condition under an existing command ID fails linking.
+
+Choose `repository := .atomicReceipts` for host-lifetime atomic state and
+decision receipts or `.durableReceipts` for recovery across restarts. The
+linker emits an explicit subject for every command in either profile.
+
+| Condition | Decision input | Publication requirement |
+| --- | --- | --- |
+| `present` (default) | Stored observation | The version read for the decision still matches |
+| `absent` with initializer reference | Checked template with the requested key | Atomically reject a concurrent insert |
+
+An applied transition writes its candidate and receipt together. A domain
+refusal records the decision without writing a row. The creation rule never
+replaces an existing entity. These guarantees cover one transition at a time.
+Workflow recovery has separate requirements. See the [Rust qualification
+and retry contract](../rust/examples/fulfillment/README.md#storage-and-retries).
+
 ## Read a projected row
 
 [Store](Examples/Store.lean) and [OrderService](Examples/OrderService.lean)

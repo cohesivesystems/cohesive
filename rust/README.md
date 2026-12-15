@@ -892,6 +892,12 @@ the preview page and proxies real commands to the native host.
   the original row. Only a safe final candidate replaces it under a per-key
   lock. Full decision responses include emissions. No delivery, durable receipt or
   retry guarantee is implied. A durable requirement fails preparation.
+* [Receipt-backed commands](src/host/storage.rs) require an explicit
+  operation occurrence. `MemoryCommands` supports direct commands for the
+  lifetime of one store. `PostgresApplication` also supports durable receipts
+  and finite serial workflows. See [storage and retries](examples/fulfillment/README.md#storage-and-retries).
+  The compiler can build and inspect these artifacts independently of the
+  development host, which refuses to serve them.
 * [The CLI](src/bin/cohesive.rs) builds the SDK modules once, polls the entry file every
   75 ms and checks changed bytes again after 25 ms before launching Lean.
   An edit during compilation discards both stale plans and stale diagnostics.

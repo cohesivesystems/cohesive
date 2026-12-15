@@ -933,9 +933,7 @@ impl Prepared {
                     pending.extend([yes.as_ref(), no.as_ref()]);
                 }
                 _ => {
-                    return Err(
-                        "PostgreSQL receipt profile requires a finite serial workflow".into(),
-                    );
+                    return Err("atomic receipt profile requires a finite serial workflow".into());
                 }
             }
         }

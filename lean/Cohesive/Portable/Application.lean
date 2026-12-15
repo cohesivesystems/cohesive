@@ -16,7 +16,16 @@ inductive Repository where
   | atomicEntity
   /-- Require recovery across restart. The in-memory host rejects this requirement. -/
   | durableAtomicEntity
+  /-- Commit state and an immutable operation receipt together, for this host lifetime. -/
+  | atomicReceipts
+  /-- Retain both state and operation receipts across host restarts. -/
+  | durableReceipts
   deriving Lean.ToJson
+
+/-- Receipt profiles require an explicit subject condition on every command. -/
+def Repository.receipts : Repository → Bool
+  | .atomicReceipts | .durableReceipts => true
+  | .atomicEntity | .durableAtomicEntity => false
 
 /-- One HTTP code per case in declaration order. A change in case IDs or order invalidates stale tables. -/
 structure ClosedResponses (e : EnumSchema) where
@@ -205,6 +214,16 @@ structure Command (root : Binding s) (command : Schema) (event outcome : Contrac
   action : Cohesive.Transition s.shape command.shape event outcome
   /-- Defaults and predicates evaluated before the first guard. -/
   input : InputContract command := {}
+  /-- None requires a present row. A creation command evaluates on this root's
+  template and may publish only while the addressed identity is absent. -/
+  createIfAbsent : Option root.Create := none
+
+/-- Declare an insert-only transition. Its initializer must also be declared
+by the owning module. Rejection never persists the candidate. -/
+def createIfAbsent {root : Entity s} (initial : IR.Create root)
+    (op : Command (.declared root) cmd event result) :
+    Command (.declared root) cmd event result :=
+  { op with createIfAbsent := some initial }
 
 /-- The usual command on a declared entity has record events and a closed outcome. -/
 abbrev Transition (root : Entity s) (command : Schema) (outcome : EnumSchema)

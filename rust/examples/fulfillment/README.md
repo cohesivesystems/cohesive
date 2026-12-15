@@ -15,10 +15,12 @@ for each suite and publishes PostgreSQL only on loopback.
 (cd lean && lake build Examples.Proofs.Benchmark)
 bash rust/package.sh
 docker pull postgres:17-alpine
-python3 -B rust/examples/fulfillment/check.py --evals ../cohesive-evals
+python3 -B rust/examples/fulfillment/check.py --storage --evals ../cohesive-evals
 ```
 
-Omit `--evals` for the independent CI smoke test. It includes an intentional
+The `--storage` flag runs the Rust conformance tests against disposable
+databases, including a restart after a lost reply and a workflow replay after
+the HTTP process exits. Omit `--evals` for the independent CI smoke test. It includes an intentional
 receipt constraint failure (SQLSTATE 23514). The failed insert must leave
 no reservation. The earlier stock decrement and order submission must survive.
 It also checks compensation, replay, setup gating and the stored model pin.
@@ -29,7 +31,7 @@ With a local evaluator checkout, [check.py](check.py) reads only the shared
 [public suite](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/conventional/tests/contract_tests.py)
 and its HTTP client and error module from commit
 `2859341b0836965113c317177d35351e05facae5`. It runs the suite unchanged against
-its own seed on a second database. The baseline produces 52 observations.
+its own seed on a separate database. The baseline produces 52 observations.
 The evaluator working tree is unused. No grader or task is packaged.
 
 ## Run the service
@@ -38,7 +40,7 @@ Extract `rust/target/cohesive-fulfillment.tar.gz` on the build platform.
 Set `COHESIVE_POSTGRES_URL` to a dedicated empty UTF-8 PostgreSQL 17 database.
 The setup user needs permission to create the `cohesive` schema. The serving
 role needs schema usage, table reads, entity inserts and updates, receipt
-inserts and access to the identity sequence. The SQLx profile requires verified
+inserts, invocation inserts and outcome updates, and sequence access. The SQLx profile requires verified
 TLS except for explicit `sslmode=disable` with a loopback IP.
 
 ```sh
@@ -48,8 +50,10 @@ COHESIVE_ADDR=127.0.0.1:8080 ./fulfillment benchmark.cohesive
 ```
 
 Setup validates rows and reservation references before publication. Repeating
-setup fails. The listener checks the artifact digest and insert-only bindings
-against the deployment record. Use a fresh database when changing the model.
+setup fails. The host verifies the artifact digest, partition and schema
+format, the required primary keys, and logged tables and synchronization for
+the durable profile. Use a fresh database for format 2. No migration from the
+earlier host-supplied creation mappings is provided.
 There is no HTTP setup path. This local host supplies one fixed partition and
 has no authentication layer.
 
@@ -73,12 +77,10 @@ curl -sS "$base/orders/$ORDER_ID/details"
   on immediate compensation with the same quantity and no intervening write.
   They concern the decisions, independent of delivery and database behavior.
 * The [PostgreSQL adapter](../../src/host/postgres.rs) interprets the same
-  prepared commands and serial workflow as the local host. Each existing
-  command row is locked during its decision. Its mutation and receipt commit
-  together. The reservation command gets a private initializer on a vacant key
-  and can only insert. The deployment pins this choice. A workflow step is
-  identified by admission ID and compiled task slot, so this profile rejects
-  loops, forks, waits and child calls. A receipt collision fails the transaction.
+  [prepared command protocol](../../src/host/storage.rs) as the in-memory
+  reference. The serial process interpreter identifies each step by its
+  compiled task slot within a durable invocation. It excludes loops, forks,
+  waits and child calls because those require richer occurrence identities.
 * Key lookups run in PostgreSQL. Catalog queries read one ordered statement
   snapshot per invocation and execute filters, joins and collection in Rust.
   This JSONB adapter has no SQL pushdown. It rejects snapshots over 20,000
@@ -95,6 +97,48 @@ curl -sS "$base/orders/$ORDER_ID/details"
   A conflicting reuse returns 409. Physical failures surface as execution
   failures and can leave earlier steps committed. No automatic retry, crash
   recovery or isolation across independent intents is promised.
+
+## Storage and retries
+
+`PostgresApplication::prepare(bytes, url)` resolves the private reservation
+initializer from the Lean artifact. The deployment pin covers exact operation
+and entity revisions, the trusted partition and the creation condition.
+Initialize a fresh store or call `verify()` before serving. This profile assumes
+exclusive management of the schema, a single authoritative database, reliable
+storage and no writers bypassing the version protocol. Startup checks cannot
+establish provider failure behavior or detect subsequent configuration drift.
+
+Use `command_once(occurrence, method, key, input)` with a stable occurrence
+when the embedding service needs replay. `command` allocates a new occurrence
+on each call. The receipt lookup compares the operation, root, local key and
+normalized command within the pinned deployment. Replaying a matching
+occurrence returns the original decision even after other writes. Reuse with
+different intent fails. A different occurrence targeting an occupied
+creation key fails even when the inputs match.
+
+For an update the adapter compares the observed version. For creation it
+uses an insert protected by the primary key. A rejected decision leaves
+state unchanged. A failed receipt insert rolls back any tentative mutation.
+After a conditional conflict the runtime looks for a matching winning receipt.
+Unexpected database errors propagate without a blind retry. A lost reply can
+be resolved with the same occurrence. Retain receipts and invocation records
+for the entire retry horizon. This prototype has no automatic pruning.
+
+This follows the C# [operation identity](../../../src/Cohesive.Storage/EntityTransitionOperationRepository.cs)
+and [conditional conflict protocol](../../../src/Cohesive.Storage/EntityTransitionCommitProtocol.cs).
+The Rust profile stores normalized values in a dedicated deployment and
+checks for a receipt before execution. C# also supports additional authority
+scopes and creation-intent lookup across occurrences. This profile leaves
+cross-occurrence business matching to Lean. It offers no replacement mode,
+outbox delivery or cross-partition commit.
+
+A public polling ID is local to the HTTP process. The worker allocates a
+separate database invocation ID before executing the workflow. Reusing a
+completed invocation with identical input returns its stored outcome.
+An incomplete invocation fails closed, including after a crash between the
+last step and completion. Earlier steps remain committed. The example has
+no scheduler to resume it and no durable mapping from HTTP request IDs to
+invocation IDs. Do not infer cross-restart HTTP deduplication from step replay.
 
 ## Qualification still open
 

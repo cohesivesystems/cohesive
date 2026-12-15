@@ -95,11 +95,7 @@ async fn main() -> Result<(), String> {
         };
     let bytes = std::fs::read(artifact).map_err(|e| e.to_string())?;
     let url = env::var("COHESIVE_POSTGRES_URL").map_err(|_| "missing COHESIVE_POSTGRES_URL")?;
-    let pg = Arc::new(PostgresApplication::prepare(
-        &bytes,
-        &url,
-        &[("record", "initial")],
-    )?);
+    let pg = Arc::new(PostgresApplication::prepare(&bytes, &url)?);
     if let Some(file) = seed {
         return seed::initialize(&pg, file).await;
     }

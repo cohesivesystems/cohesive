@@ -5,7 +5,7 @@ mod definitions;
 pub use super::codec::APPLICATION_PROFILE;
 use super::codec::{
     ApplicationPayload, Capability, Endpoint, FRAME_FORMAT, FRAME_LIMIT, FRAME_MAGIC, INDEX_SUFFIX,
-    Manifest, Repository,
+    Manifest, Repository, SubjectCondition,
 };
 use super::strict;
 #[cfg(all(test, feature = "host"))]
@@ -70,6 +70,14 @@ fn dependencies(v: &Value, tags: &mut BTreeSet<Capability>) -> Check<()> {
     Ok(())
 }
 
+fn condition(op: &Value) -> Check<Option<SubjectCondition>> {
+    op.get("subject")
+        .map(|v| {
+            SubjectCondition::deserialize(v).map_err(|e| format!("invalid subject condition: {e}"))
+        })
+        .transpose()
+}
+
 fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTreeSet<Capability>> {
     let mut tags = BTreeSet::new();
     for group in array(model, "entities")? {
@@ -79,6 +87,8 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
         tags.insert(match repository {
             Repository::AtomicEntity => Capability::AtomicEntity,
             Repository::DurableAtomicEntity => Capability::DurableAtomicEntity,
+            Repository::AtomicReceipts => Capability::AtomicReceipts,
+            Repository::DurableReceipts => Capability::DurableReceipts,
         });
         catalog(&group["state"]["domain"]["entities"])?;
         if !array(group, "queries")?.is_empty() {
@@ -89,6 +99,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
         }
         for op in array(group, "transitions")? {
             definition(op)?;
+            if matches!(condition(op)?, Some(SubjectCondition::Absent(_))) {
+                tags.insert(Capability::CreateIfAbsent);
+            }
             op.as_object_mut()
                 .ok_or("expected command")?
                 .remove("verification");

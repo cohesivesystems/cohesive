@@ -35,7 +35,7 @@ private def labelModel : TransitionModel LabelState LabelInput text text where
 -- into shared state. Production applications supply the linked revision.
 private def command (app : TransitionModel s c e o) (revision : Nat) : IO Json := do
   let (state, verified) ← app.verifiedParts
-  return toJson (state, Wire.OperationSpec.mk verified revision)
+  return toJson (state, Wire.OperationSpec.mk verified revision none)
 
 private def vectors : IO Unit := do
   let model := { items.model inventory inventoryApp.repository with source := "Examples/Inventory.lean" }

@@ -43,7 +43,6 @@ impl Index {
             .ok_or_else(|| format!("unknown {kind:?} definition '{id}'"))
     }
 
-    #[cfg(feature = "host")]
     fn resolve(&self, kind: Kind, target: &Target) -> Check<&DefinitionRef> {
         let found = self.get(kind, &target.id)?;
         if &found.target != target {
@@ -165,7 +164,18 @@ impl Index {
             "entity":state["entity"], "external":state["state"],
             "references":state["domain"]["references"], "invariant":state["invariant"]
         });
+        for create in list(&group["creates"])? {
+            self.define(
+                Kind::Initializer,
+                target(&create[0], "id")?,
+                &json!({"subject":subject,"initial":create[1]}),
+                subjects.clone(),
+            )?;
+        }
         for (op, mut edges) in commands.iter().zip(contracts) {
+            if let Some(super::SubjectCondition::Absent(initial)) = super::condition(op)? {
+                edges.insert(self.resolve(Kind::Initializer, &initial)?.clone());
+            }
             edges.extend(subjects.iter().cloned());
             self.define(
                 Kind::Transition,
@@ -176,14 +186,6 @@ impl Index {
         }
         for read in list(&group["queries"])? {
             self.define(Kind::Read, target(read, "id")?, read, owner.clone())?;
-        }
-        for create in list(&group["creates"])? {
-            self.define(
-                Kind::Initializer,
-                target(&create[0], "id")?,
-                &json!({"subject":subject,"initial":create[1]}),
-                subjects.clone(),
-            )?;
         }
         Ok(())
     }

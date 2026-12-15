@@ -64,6 +64,8 @@ jobs:
           diff -u ../rust/src/plan/query_vectors.json "$generated"
           lake env lean Tests/ApplicationCodecs.lean > "$generated"
           diff -u ../rust/src/plan/application_vectors.json "$generated"
+          lake env lean Tests/StorageCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/storage_vectors.json "$generated"
           lake env lean --run Tests/JournalCodecs.lean > "$generated"
           diff -u ../rust/src/plan/journal_vectors.json "$generated"
           lake env lean --run Tests/PlacementCodecs.lean > "$generated"
@@ -89,7 +91,7 @@ jobs:
           cargo test --locked --manifest-path ../rust/Cargo.toml --features databases --example fulfillment
           bash ../rust/package.sh
           docker pull postgres:17-alpine
-          python3 ../rust/examples/fulfillment/check.py
+          python3 ../rust/examples/fulfillment/check.py --storage
           sdk=$(mktemp -d)
           tar -xzf ../rust/target/cohesive-sdk.tar.gz -C "$sdk"
           cd "$sdk"

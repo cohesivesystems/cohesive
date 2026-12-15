@@ -149,4 +149,32 @@ private def creation (c : IR.Create Reservation) :=
 #guard fails "invalid initializer reference" (creation (template "local" "" 1))
 #guard fails "conflicting definition for" (creation (template "local" "other" 1))
 
+-- The same ID with a different revision cannot supply the candidate.
+#guard fails "stale target" (creation { initial with revision := 2, validIdentity := by decide })
+#guard fails "requires an entity" ({ service with entities := [] }).checkLinks
+#guard fails "atomic state and receipt" ({ service with repository := .atomicEntity }).checkLinks
+#guard fails "unresolved target" ({ service with entities := [orders, inventory,
+  moduleWith [reservationOrder, reservationItem] [] []] }).checkLinks
+
+-- Referencing a present-only variant under the same version from an endpoint
+-- must not silently remove the workflow's absence requirement.
+private def different : Portable.Transition Reservation Request Created := { recordLine with createIfAbsent := none }
+#guard fails "conflicting definition" ({ service with endpoints := [.jsonLines "replace" different] }).checkLinks
+
+example : True := by
+  fail_if_success
+    let _ : Portable.Transition Reservation Request Created := { recordLine with createIfAbsent := some draft }
+  trivial
+
+#guard (do
+  let app ← service.lower
+  let [_, stockRoot, lineRoot] := app.entities.toList | return false
+  let [take, _] := stockRoot.transitions.toList | return false
+  let [record] := lineRoot.transitions.toList | return false
+  let some .present := take.subject | return false
+  let some (.absent target) := record.subject | return false
+  return target == ⟨initial.id, initial.revision⟩ &&
+    app.requirements.contains .«durable-receipts» &&
+    app.requirements.contains .«create-if-absent» : Except String Bool).toOption == some true
+
 end PortableEntityTests

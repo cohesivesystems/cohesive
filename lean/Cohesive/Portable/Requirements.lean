@@ -15,14 +15,20 @@ The Rust generator checks this order before emitting the codec. -/
 inductive Capability where
   /-- One entity commit is atomic. -/
   | «atomic-entity»
+  /-- State and the step's replay evidence publish together. -/
+  | «atomic-receipts»
   /-- Queries can resolve named source catalogs. -/
   | «catalog-query»
   /-- Integer operations check the signed 64-bit range. -/
   | «checked-i64»
+  /-- Atomically reject an occupied key on a creation command. -/
+  | «create-if-absent»
   /-- Command bindings can return a decision or a point projection. -/
   | decision
   /-- An atomic entity decision survives host recovery. -/
   | «durable-atomic-entity»
+  /-- Both the row and its receipt survive a restart. -/
+  | «durable-receipts»
   /-- Closed case identities map to stable wire tokens. -/
   | enums
   /-- HTTP request and response bindings. -/
@@ -54,11 +60,14 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
     tags := tags.insert .transitions
     tags := tags.insert (match d.repository with
       | .atomicEntity => .«atomic-entity»
-      | .durableAtomicEntity => .«durable-atomic-entity»)
+      | .durableAtomicEntity => .«durable-atomic-entity»
+      | .atomicReceipts => .«atomic-receipts»
+      | .durableReceipts => .«durable-receipts»)
   for group in d.entities do
     if !group.state.queries.isEmpty then tags := tags.insert .«point-reads»
     if !group.state.creates.isEmpty then tags := tags.insert .initializers
     for op in group.transitions do
+      if let some (.absent _) := op.subject then tags := tags.insert .«create-if-absent»
       if op.requiresArithmetic then tags := tags.insert .«checked-i64»
       if !op.enums.isEmpty then tags := tags.insert .enums
       let t := op.document.definition

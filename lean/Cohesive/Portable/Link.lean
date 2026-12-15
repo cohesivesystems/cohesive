@@ -17,7 +17,7 @@ private abbrev Target := IR.Ref
 -- Compare portable semantics before erasing the typed reference to a Target.
 private inductive Definition where
   | catalog (model : IR.Query.Definition)
-  | command (model : IR.Transition.Definition)
+  | command (model : IR.Transition.Definition) (initial : Option IR.Initializer)
   | query (model : IR.ReadDefinition)
   | create (model : IR.Initializer)
   | workflow (definition : IR.Process.Definition)
@@ -44,10 +44,17 @@ private def resolve (symbols : Symbols) (sym : Symbol) : Except String Target :=
     throw s!"conflicting definition for '{ref.id}@{ref.revision}'"
   return declared.target
 
+-- Keep the full template through symbol comparison. A caller can otherwise
+-- substitute a different seed behind an unchanged ID and revision.
+private def initialDefinition : (root : Binding s) → root.Create → Except String IR.Initializer
+  | .external _, c => nomatch c
+  | .declared .., c => do return (← c.definition.run {}).1
+
 private def commandSymbol {s : Schema} {root : Binding s} (op : Command root cmd event result) :
     Except String Symbol := do
   let doc ← op.lower
-  return ⟨doc.target, .command doc.definition⟩
+  let initial ← op.createIfAbsent.mapM (initialDefinition root)
+  return ⟨doc.target, .command doc.definition initial⟩
 
 private def querySymbol (q : IR.PointRead root) : Except String Symbol := do
   let (d, _) ← q.definition.run {}
@@ -321,7 +328,7 @@ private def handlerOperation (table : Symbols) (handler : Handler) (options : α
   return match sym.definition with
     | .query _ => .read target
     | .catalog _ => .catalog target
-    | .command _ => .command target options
+    | .command .. => .command target options
     | .create _ => .create target
     | .workflow _ => .workflow target
 
@@ -349,7 +356,7 @@ private def closedStatuses (id : String) (table : ClosedResponses schema) :
 
 private def decisionStatuses (sym : Symbol) : (o : Contract) → Responses o → Except String (List IR.Application.Status)
   | .scalar .text, table => do
-    let .command model := sym.definition | throw "expected command"
+    let .command model _ := sym.definition | throw "expected command"
     unless model.outcomeIds == table.map Prod.fst do
       throw s!"{sym.target.id}: expected one status per distinct guard and return outcome in order"
     checkStatuses sym.target.id table
@@ -364,7 +371,7 @@ private def statuses : (h : Handler) → h.Responses → Except String (List IR.
 -- Projected commands expose a row only on success. Check all exits, even
 -- the branches that cannot be reached from the example seeds.
 private def checkProjection (sym : Symbol) (codes : List IR.Application.Status) : Except String Unit := do
-  let .command model := sym.definition | throw "expected command"
+  let .command model _ := sym.definition | throw "expected command"
   let hasClass := fun id category => codes.any fun s => s.outcome == id && s.code / 100 == category
   unless model.guards.all (fun (_, outcome) => hasClass outcome.id 4) &&
       model.body.exits.all (fun id => hasClass id 2) do
@@ -435,6 +442,8 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
       (app.entities.isEmpty && app.queries.isEmpty) || app.endpoints.isEmpty then
     throw "expected a named, versioned application with entities or queries and endpoints"
+  if app.entities.isEmpty && app.repository.receipts then
+    throw "state and receipt publication requires an entity"
   let mut result := ({} : Symbols)
   let mut roots : Std.TreeSet String := {}
   let mut contracts : Std.TreeMap String IR.EntityContract := {}
@@ -449,16 +458,24 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     let mut transitions := #[]
     contracts ← d.register contracts
     refinements ← d.root.schema.register refinements
+    for c in d.creates do result ← register result ⟨c.target, .create c⟩
     for .pack op in group.transitions do
       if op.source.isEmpty then throw s!"{op.id}: missing transition source"
       let (doc, localEnums) ← (op.lowerIn.run stateEnums).mapError fun err => s!"{op.source}: {err}"
       enums ← mergeEnums enums localEnums
-      transitions := transitions.push (⟨doc, localEnums, (Arithmetic.safety op.action).isSome⟩ :
+      let initial ← op.createIfAbsent.mapM (initialDefinition group.root.owner)
+      let subject : Option IR.Application.SubjectCondition ← match initial with
+        | none => pure (if app.repository.receipts then some .present else none)
+        | some c => do
+          unless app.repository.receipts do
+            throw s!"{op.id}: creation requires atomic state and receipt publication"
+          let target ← resolve result ⟨c.target, .create c⟩
+          pure (some (.absent target))
+      transitions := transitions.push (⟨doc, localEnums, (Arithmetic.safety op.action).isSome, subject⟩ :
         IR.Application.LinkedCommand)
       refinements ← doc.definition.input.register refinements
-      result ← register result ⟨doc.target, .command doc.definition⟩
+      result ← register result ⟨doc.target, .command doc.definition initial⟩
     for q in d.queries do result ← register result ⟨q.target, .query q⟩
-    for c in d.creates do result ← register result ⟨c.target, .create c⟩
     entities := entities.push (⟨d, transitions⟩ : IR.Application.Module)
   let mut queries := #[]
   for .pack q in app.queries do

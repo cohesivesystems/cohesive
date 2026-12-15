@@ -98,17 +98,32 @@ def check(url, sql):
     assert stock() == 1
     assert request("GET", "/orders/fault/details", 200) == dict(
         id="fault", status="Submitted", reservations=[])
+    instance = sql("SELECT instance FROM cohesive.invocations WHERE input->>'orderId'='fault';").strip()
     receipts = sql("SELECT instance FROM cohesive.receipts ORDER BY step;").splitlines()
-    assert receipts.count(op) == 2
+    assert instance and instance != op and receipts.count(instance) == 2 and op not in receipts
     print("PostgreSQL compensation, success, replay and receipt rollback passed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--storage", action="store_true", help="run the Rust operation conformance suite")
     parser.add_argument("--evals", type=Path, help="checkout containing the pinned G0 commit")
     parser.add_argument("--host", type=Path, default=ROOT / "rust/target/release/examples/fulfillment")
     parser.add_argument("--artifact", type=Path, default=ROOT / "rust/target/benchmark.cohesive")
     args = parser.parse_args()
+    def qualify(test, url):
+        result = subprocess.run(["cargo", "test", "--locked", "--features", "databases", "--lib",
+                                 test, "--", "--ignored"], cwd=ROOT / "rust",
+                                env=dict(os.environ, COHESIVE_STORAGE_TEST_URL=url,
+                                         COHESIVE_STORAGE_TEST_MODEL=str(args.artifact.resolve())),
+                                stdout=subprocess.PIPE, text=True)
+        print(result.stdout)
+        result.check_returncode()
+        assert "1 passed" in result.stdout, test
+
+    if args.storage:
+        with temporary_postgres("postgres:17-alpine") as (url, _):
+            qualify("live_storage_contract", url)
     seed = dict(orders=[dict(id="submitted", status="Submitted"),
                         dict(id="Café 1", status="Submitted"), dict(id="fault", status="Draft")],
                 inventory=[dict(sku="widget", available=5)], reservations=[])
@@ -132,7 +147,13 @@ def main():
             assert b"invalid stored" in refuse("--seed", file, setup=True)
             with serve(args, tmp, url, seed) as base:
                 check(base, sql)
+            if args.storage:
+                qualify("live_workflow_replay", url)
             refuse("--seed", file, setup=True)
+            sql("ALTER TABLE cohesive.receipts SET UNLOGGED;")
+            assert b"required receipt and subject guarantees" in refuse()
+            sql("ALTER TABLE cohesive.receipts SET LOGGED; ALTER TABLE cohesive.entities DROP CONSTRAINT entities_pkey;")
+            assert b"required receipt and subject guarantees" in refuse()
             sql("UPDATE cohesive.deployment SET pin = '{}'::jsonb;")
             assert b"deployment mismatch" in refuse()
         if args.evals:
