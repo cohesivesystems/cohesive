@@ -3142,7 +3142,20 @@ public static class ProcessDefinitionValidator
                 expectation,
                 ProcessExpressionLanguage.Capabilities,
                 diagnosticLocation: location));
-            diagnostics.AddRange(analysis.Validation.Diagnostics);
+            if (analysis.Validation.Diagnostics.IsEmpty)
+                return;
+
+            // Preserve canonical codes and evidence. A node ID alone rarely identifies a field in authored code.
+            var paths = analysis.FieldUses.Select(use => use.Requirement.Path.ToString()).Distinct(StringComparer.Ordinal);
+            var fields = string.Join(", ", paths);
+            var context = fields.Length == 0 ? owner.Value : $"{owner.Value} ({fields})";
+            foreach (var diagnostic in analysis.Validation.Diagnostics)
+            {
+                var hint = expectedBoolean && expression is FieldExpr && diagnostic.Code == ExprAnalysisDiagnosticCodes.ResultTypeMismatch
+                    ? " For an optional flag, compare with true explicitly if null should not match."
+                    : "";
+                diagnostics.Add(diagnostic with { Message = $"{context}: {diagnostic.Message}{hint}" });
+            }
         }
 
         void ValidateRequestObligationFlow()

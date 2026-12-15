@@ -555,6 +555,47 @@ public sealed class PostgresEntityDeliveryTests
     }
 
     [Fact]
+    public void ProviderInspectionLowersEachDeclaredRequestWithoutAClient()
+    {
+        Cohesive.Execution.IExecutionDocumentSource model = new Exports();
+        var documents = model.ExecutionDocuments;
+        Assert.NotEmpty(documents);
+        Assert.Equal(documents.Count, documents.Select(d => d.Reference).Distinct().Count());
+        Assert.Equal(documents.Select(d => d.Reference), model.ExecutionDocuments.Select(d => d.Reference));
+        Assert.Contains(documents, d => d.Metadata.DefinitionId.Value.Contains("render", StringComparison.Ordinal));
+        Assert.Contains(documents, d => d.Metadata.DefinitionId.Value.Contains("publish", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ExplicitFlagsSelectTheSameRowsAsTheTransition(bool publish)
+    {
+        var jobs = new DomainModelBuilder().Entity<Job>("studio/flags");
+        var api = new Exports();
+        var job = new Job("a", "one", "r", "p", publish, "artifact", "");
+        var guards = new System.Linq.Expressions.Expression<Func<Job, Receipt, bool>>[]
+        {
+            (j, _) => j.Publish == true, (j, _) => true == j.Publish,
+            (j, _) => j.Publish != false, (j, _) => false != j.Publish,
+            (j, _) => j.Publish == false, (j, _) => false == j.Publish,
+            (j, _) => j.Publish != true, (j, _) => true != j.Publish
+        };
+        for (var i = 0; i < guards.Length; ++i)
+        {
+            var record = jobs.Transition<Receipt, bool>(new($"flags/{i}"), new("1"), t => t
+                .Requires(guards[i], (_, _) => false)
+                .Requires((j, r) => j.Published == "" && r.Reference != "", (_, _) => false)
+                .Set(new("save"), j => j.Published, (_, r) => r.Reference).Return(true));
+            var effect = jobs.RequestEffect(api.Publish, key: j => j.PublishKey, input: j => new(j.Rendered),
+                record: record, receipt: j => j.Published, reference: r => r.Reference);
+            var expected = guards[i].Compile()(job, new("ready"));
+            Assert.Equal(expected, effect.Definition.Inspect(ObservationValue.FromObject(job)) == EntityRequestStatus.Ready);
+            Assert.Equal(expected, OfflineTransition.Prepare(record).Execute(job, new("ready"), new("apply")).Outcome);
+        }
+    }
+
+    [Fact]
     public void ReversedReceiptComparisonDoesNotConcealAStateOnlyRequirement()
     {
         var jobs = new DomainModelBuilder().Entity<Job>("studio/reversed");
