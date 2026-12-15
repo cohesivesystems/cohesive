@@ -32,6 +32,30 @@ public sealed class SemanticWorkspaceTests : IDisposable
         public static Declaration Static => throw new Exception("Static getter ran");
     }
 
+    sealed record Domain(Declarations Group, Declaration Direct)
+    {
+        public string Unrelated => throw new Exception("Unrelated getter ran");
+    }
+
+    sealed record Source(IReadOnlyList<ExecutionDefinitionDocument> ExecutionDocuments) : IExecutionDocumentSource;
+
+    [Fact]
+    public void CatalogCombinesDirectGroupedAndSuppliedDocumentsAndRejectsConflicts()
+    {
+        var a = Document("a", "first");
+        var b = Document("b", "second");
+        var c = Document("c", "third");
+        var domain = new Domain(new Declarations(new(b), new(a)), new(c));
+        var process = new Declaration(Document("d", "process"));
+        var service = Document("e", "service");
+        var catalog = SemanticWorkspaceExport.ExecutionCatalog(domain, [process], [new Source([service, a])]);
+        Assert.Equal(new[] { a, b, c, process.Document, service }, catalog);
+        Assert.Throws<InvalidOperationException>(() =>
+            SemanticWorkspaceExport.ExecutionCatalog(domain, [], [new Source([Document("c", "other")])]));
+        Assert.Throws<InvalidOperationException>(() =>
+            SemanticWorkspaceExport.ExecutionCatalog(domain with { Group = null! }, [], []));
+    }
+
     [Fact]
     public void SelectedGroupExportsEveryTypedMemberOnce()
     {

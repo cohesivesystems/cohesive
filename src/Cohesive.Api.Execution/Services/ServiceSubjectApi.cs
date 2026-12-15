@@ -68,6 +68,7 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
     // A group may contain different input contracts. Keep each generated model typed through binding.
     interface ICommand
     {
+        ExecutionDefinitionDocument Document { get; }
         Cohesive.Processes.IR.ProcessDefinition Definition { get; }
         ServiceDependencies Dependencies();
         IAtomicProcessBinding Bind(IAtomicServicePersistence storage, InteractionAuthorityScope scope,
@@ -76,6 +77,7 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
 
     sealed class Command<TInput>(ProcessModel<TInput, T> process) : ICommand
     {
+        public ExecutionDefinitionDocument Document => process.Definition.Document;
         public Cohesive.Processes.IR.ProcessDefinition Definition => process.Definition.Definition;
         public ServiceDependencies Dependencies() => new ServiceDependencies().Process(process);
         public IAtomicProcessBinding Bind(IAtomicServicePersistence storage, InteractionAuthorityScope scope,
@@ -84,6 +86,7 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
     }
 
     readonly ICommand model;
+    internal ExecutionDefinitionDocument ProcessDocument => model.Document;
 
     internal ServiceSubjectApi(ServiceProcessEndpointBuilder<string, T> operation, SubjectProcessResponses<T> responses)
         : this(operation.Declaration, operation.OperationId, new Command<string>(operation.Model), responses) { }

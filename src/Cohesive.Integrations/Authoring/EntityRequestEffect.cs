@@ -203,22 +203,14 @@ public static class EntityEffects
         Add(new(target, EffectFieldTest.Empty, null));
         if (intent is { } flag) Add(new(flag, EffectFieldTest.True, null));
 
-        RequireScalar(providerKey, ScalarTypeKind.String);
+        RequireScalar(entity, providerKey, ScalarTypeKind.String);
         foreach (var condition in conditions.Values)
-            RequireScalar(condition.Field, condition.Test is EffectFieldTest.Empty or EffectFieldTest.Nonempty or EffectFieldTest.EqualsText
+            RequireScalar(entity, condition.Field, condition.Test is EffectFieldTest.Empty or EffectFieldTest.Nonempty or EffectFieldTest.EqualsText
                 ? ScalarTypeKind.String : ScalarTypeKind.Bool);
 
         var contract = request.ForEntityEffect();
         return new(entity, new(contract, record.Reference, providerKey, fields, target, response, intent,
             [.. conditions.Values]), record);
-
-        void RequireScalar(FieldPath path, ScalarTypeKind kind)
-        {
-            if (!path.TryGetDirectFieldName(out var name) || !entity.Definition.Fields.Any(f =>
-                f.Name.Value == name && f.Type is ScalarTypeRef scalar && scalar.Kind == kind &&
-                f.Cardinality == FieldCardinality.Single && f.Nullability == FieldNullability.NonNullable))
-                throw new NotSupportedException($"Expected a direct, non-null {kind} field at '{path}'.");
-        }
 
         FieldPath Direct<T,TValue>(Expression<Func<T,TValue>> selector)
         {
@@ -277,7 +269,18 @@ public static class EntityEffects
         var conditions = definition.StateConditions().Select(term => Condition(term, decision: true)).ToImmutableArray();
         if (conditions.IsEmpty)
             throw new ArgumentException("Decision delivery requires a pending state guard.", nameof(record));
+        foreach (var condition in conditions)
+            if (condition.Test is EffectFieldTest.True or EffectFieldTest.False)
+                RequireScalar(entity, condition.Field, ScalarTypeKind.Bool);
         return new(entity, request.ForEntityEffect(decision: true), identity, fields, conditions, record, retained);
+    }
+
+    static void RequireScalar<TEntity>(DomainEntity<TEntity> entity, FieldPath path, ScalarTypeKind kind) where TEntity : notnull
+    {
+        if (!path.TryGetDirectFieldName(out var name) || !entity.Definition.Fields.Any(f =>
+            f.Name.Value == name && f.Type is ScalarTypeRef scalar && scalar.Kind == kind &&
+            f.Cardinality == FieldCardinality.Single && f.Nullability == FieldNullability.NonNullable))
+            throw new NotSupportedException($"Expected a direct, non-null {kind} field at '{path}'.");
     }
 
     static EffectCondition Condition(TransitionStateCondition term, bool decision = false)
@@ -287,6 +290,10 @@ public static class EntityEffects
         {
             FieldExpr flag => new(flag.Path, EffectFieldTest.True, id),
             UnaryExpr { Operator: UnaryOperator.Not, Operand: FieldExpr flag } => new(flag.Path, EffectFieldTest.False, id),
+            BinaryExpr { Operator: BinaryOperator.Eq or BinaryOperator.Ne, Left: FieldExpr field } comparison
+                when Boolean(comparison.Right) is { } value => Flag(field, comparison.Operator, value),
+            BinaryExpr { Operator: BinaryOperator.Eq or BinaryOperator.Ne, Right: FieldExpr field } comparison
+                when Boolean(comparison.Left) is { } value => Flag(field, comparison.Operator, value),
             BinaryExpr { Operator: BinaryOperator.Eq or BinaryOperator.Ne } b
                 when b.Left is FieldExpr left && Empty(b.Right) => Text(left, b.Operator),
             BinaryExpr { Operator: BinaryOperator.Eq or BinaryOperator.Ne } b
@@ -297,6 +304,14 @@ public static class EntityEffects
             _ => throw new NotSupportedException($"Admission '{id}' requires a direct flag or empty text comparison.")
         };
 
+        EffectCondition Flag(FieldExpr field, BinaryOperator op, bool value) =>
+            new(field.Path, (op == BinaryOperator.Eq) == value ? EffectFieldTest.True : EffectFieldTest.False, id);
+        static bool? Boolean(Expr value) => value switch
+        {
+            ConstantExpr c when c.Value.TryGetBoolean(out var flag) => flag,
+            LiteralExpr l when l.Value.TryGetBoolean(out var flag) => flag,
+            _ => null
+        };
         EffectCondition Text(FieldExpr field, BinaryOperator op) =>
             new(field.Path, op == BinaryOperator.Eq ? EffectFieldTest.Empty : EffectFieldTest.Nonempty, id);
         static string? Literal(Expr value) => value switch

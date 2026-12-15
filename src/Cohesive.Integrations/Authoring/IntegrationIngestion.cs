@@ -208,11 +208,10 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
             else if (logical is not null || batchSize is not null || string.IsNullOrWhiteSpace(account))
                 return new([], null, null, IntegrationConnectionDocuments.Error("profile", "Declare a provider-operation profile for connection selection; legacy binding requires an account.", "/provider"));
             Dictionary<IntegrationRequest, RequestContractReference> requests = [];
-            foreach (var source in Owner.Requests.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            foreach (var (handle, request, protocol) in Owner.LowerRequests())
             {
-                if (source.Value is null) throw new InvalidOperationException($"Request '{source.Key}' needs a result.");
-                var lowered = source.Value.Lower();
-                requests.Add(source.Value, lowered.Request); documents.AddRange(lowered.Documents);
+                requests.Add(handle, request);
+                documents.AddRange(protocol);
             }
             var ingestion = importedDefinition ?? IngestionDefinitionDocuments.Create(Owner.Identity("ingestions/" + Name), Owner.Revision,
                 new(requests[Acquisition], requests[publication], requests[settlement], advancement is null ? null : requests[advancement]), Owner.Origin(Name));

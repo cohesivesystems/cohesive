@@ -101,6 +101,30 @@ public sealed class ServiceSubjectRegistrationTests
     }
 
     [Fact]
+    public void InspectionRetainsTheBoundServiceAndExactProcessesWithoutStorage()
+    {
+        var group = Group().Get("status", "/orders/{id}", AtomicOrder.Orders, new("read"), o => o.Reserved).Build();
+        IExecutionDocumentSource model = new ShopApi(group);
+        var documents = model.ExecutionDocuments;
+        Assert.Equal(3, documents.Count);
+        Assert.Same(group.Declaration, Assert.Single(documents, d => d.Reference == group.Declaration.Reference));
+        foreach (var command in group.Commands)
+            Assert.Single(documents, d => d.Reference == command.Operation.Process);
+    }
+
+    [Fact]
+    public void OptionalPredicateDiagnosticIdentifiesTheAuthoredField()
+    {
+        var model = new OptionalFlag();
+        var error = Assert.Throws<ServiceBindingValidationException>(() =>
+            Service.Define(new("shop/flag"), new("1"), model.Provenance).Operation("check").Run(model.Definition));
+        Assert.Contains("Reserved", error.Message);
+        Assert.Contains("compare with true", error.Message);
+        Assert.Contains("expr.result.typeMismatch", error.Message);
+        Assert.All(error.Validation.Diagnostics, diagnostic => Assert.NotNull(diagnostic.Location));
+    }
+
+    [Fact]
     public void CreationOnlyOperationChecksOwnershipWithoutAnyPointRead()
     {
         using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
@@ -522,5 +546,17 @@ internal sealed partial class CheckOrder : ProcessModel<CheckInput, Admission>
         if (found.Entity.Reserved != input.Reserved)
             return Admission.Conflict;
         return Admission.Accepted;
+    }
+}
+
+[Process("shop/optional-flag", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class OptionalFlag : ProcessModel<string, Admission>
+{
+    protected override async ProcessTask<Admission> Execute(ProcessContext process, string input)
+    {
+        var found = await process.PointRead(AtomicOrder.Orders, input);
+        if (found.Entity!.Reserved)
+            return Admission.Accepted;
+        return Admission.Missing;
     }
 }

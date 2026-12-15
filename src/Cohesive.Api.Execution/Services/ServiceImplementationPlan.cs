@@ -138,7 +138,7 @@ public sealed class ServiceImplementationPlan
             var required = dependencies.RepositoryRequirements(process);
             RequireRepositories(required);
             RequireQueries(dependencies);
-            ImplementServiceOperation(definition, command.Responses.Endpoint, command.Declaration, command.OperationId, required);
+            ImplementServiceOperation(definition, command.Responses.Endpoint, command.Declaration, command.OperationId, required, command.ProcessDocument);
         });
     }
 
@@ -167,7 +167,7 @@ public sealed class ServiceImplementationPlan
     }
 
     void ImplementServiceOperation(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionDocument service, string operationId,
-        ImmutableArray<ValueContract> atomicRepositories = default)
+        ImmutableArray<ValueContract> atomicRepositories = default, ExecutionDefinitionDocument? processDocument = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint); ArgumentNullException.ThrowIfNull(service);
         var operation = service.GetDefinition<ServiceDefinition>().Operations.SingleOrDefault(item => item.Id == operationId);
@@ -179,7 +179,7 @@ public sealed class ServiceImplementationPlan
         };
         if (endpoint.Id.Value != ServiceApiProjection.OperationIdentity(service.Reference, operationId))
             throw Error("services.api.operationMismatch", $"Endpoint '{endpoint.Id}' does not project service operation '{operationId}'.");
-        ImplementCore(definition, endpoint, execution, null, new(service, operation!), atomicRepositories);
+        ImplementCore(definition, endpoint, execution, null, new(service, operation!) { ProcessDocument = processDocument }, atomicRepositories);
     }
 
     void ImplementCore(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionReference? execution, ValueContract? repository, ServiceEndpointOperation? service = null,

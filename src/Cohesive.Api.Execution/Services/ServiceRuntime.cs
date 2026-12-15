@@ -89,7 +89,15 @@ public sealed class ServiceBindingValidationException : ArgumentException
 {
     /// <summary>Retains the existing document-validation result without flattening diagnostic evidence.</summary>
     public ServiceBindingValidationException(DocumentValidationResult validation)
-        : base(string.Join("; ", validation.Diagnostics.Select(d => $"{d.Code}: {d.Message}"))) => Validation = validation;
+        : base(string.Join("; ", validation.Diagnostics.Select(Describe))) => Validation = validation;
+    static string Describe(DocumentValidationDiagnostic diagnostic)
+    {
+        var reference = diagnostic.Evidence?.SourceReferences.FirstOrDefault() ?? diagnostic.Location;
+        return string.IsNullOrWhiteSpace(reference)
+            ? $"{diagnostic.Code}: {diagnostic.Message}"
+            : $"{diagnostic.Code} at {reference}: {diagnostic.Message}";
+    }
+
     /// <summary>Canonical diagnostics identifying the invalid declaration or unsupported binding guarantee.</summary>
     public DocumentValidationResult Validation { get; }
     internal static ServiceBindingValidationException Error(string code, string message, string location) =>
