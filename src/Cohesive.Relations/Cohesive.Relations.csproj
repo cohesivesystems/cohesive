@@ -1,5 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <Import Project="../../eng/PackageReadme.targets" />
+  <ItemGroup>
+    <None Update="INTERNALS.md;docs/internals/*.md" Pack="true" />
+  </ItemGroup>
+
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -14,4 +19,8 @@
     <None Include="docs\*.md" Pack="true" PackagePath="docs\%(Filename)%(Extension)" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="query-export.md" Pack="true" PackagePath="/" />
+    <None Update="rooted-view.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
 </Project>

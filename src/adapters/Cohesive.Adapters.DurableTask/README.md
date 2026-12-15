@@ -11,11 +11,13 @@ dotnet add package Cohesive.Adapters.DurableTask
 
 ## Check a Process realization
 
-Planning consumes the exact canonical Process plan and returns either a complete target realization or structured
-diagnostics:
+Use `Compile` to inspect the planning profile. Before deploying, use `CompileExecutable` on the exact
+canonical plan. Inspect the diagnostics for unsupported requirements such as whole-definition atomicity.
+This offline check requires no hub. Execution needs a configured client, worker, operation bindings
+and a reachable Scheduler or emulator.
 
 ```csharp
-var result = DurableTaskProcessRealizationCompiler.Compile(compiledProcessPlan);
+var result = DurableTaskProcessRealizationCompiler.CompileExecutable(compiledProcessPlan);
 
 if (!result.IsSuccessful)
 {

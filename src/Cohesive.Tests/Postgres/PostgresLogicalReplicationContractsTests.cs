@@ -11,6 +11,28 @@ namespace Cohesive.Tests.Postgres;
 
 public sealed class PostgresLogicalReplicationContractsTests
 {
+    [Theory]
+    [InlineData(19, null)]
+    [InlineData(20, 20)]
+    public void InactivityWithoutProgressRequiresRetry(int received, int? pending)
+    {
+        var error = Assert.Throws<PostgresLogicalReplicationProtocolException>(() =>
+            PostgresNpgsqlLogicalReplicationProtocol.CaughtUpAfterInactivity(
+                new(10), new(20), new(10), new((ulong)received),
+                pending is int commit ? new((ulong)commit) : null));
+        Assert.True(error.IsTransient);
+        Assert.Equal(PostgresLogicalReplicationFailureKind.Transient, error.FailureKind);
+    }
+
+    [Fact]
+    public void InactivityDistinguishesPartialProgressFromCatchUp()
+    {
+        Assert.False(PostgresNpgsqlLogicalReplicationProtocol.CaughtUpAfterInactivity(
+            new(10), new(20), new(15), new(19), null));
+        Assert.True(PostgresNpgsqlLogicalReplicationProtocol.CaughtUpAfterInactivity(
+            new(10), new(20), new(10), new(20), new(21)));
+    }
+
     static readonly QualifiedShapeId Shape = new(new("tests/postgres/logical"), new("Item"));
     static readonly RelationQuerySourcePlacementBinding Placement = new(
         id: new("placement/postgres-logical"),

@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Text.Json.Serialization;
 
 namespace Cohesive.Relations.IR;
 
@@ -7,19 +8,24 @@ namespace Cohesive.Relations.IR;
 /// <param name="Target">Canonical result field path.</param>
 public sealed record QueryResultFieldMapping(FieldPath Source, FieldPath Target);
 
-/// <summary>A distinct child collection ordered by its ordinal string identity.</summary>
+/// <summary>Distinct children with ordinal identity as the final ordering key.</summary>
 /// <param name="Target">Collection field in the parent result.</param>
 /// <param name="Identity">Row slot containing the child's string identity; absent/null means no child.</param>
 /// <param name="Fields">Scalar child mappings. Repeated identities must have equal mapped values.</param>
 public sealed record QueryResultCollectionAssembly(
-    FieldPath Target, FieldPath Identity, ImmutableArray<QueryResultFieldMapping> Fields);
+    FieldPath Target, FieldPath Identity, ImmutableArray<QueryResultFieldMapping> Fields)
+{
+    /// <summary>Optional mapped, non-null signed integer child field. Null preserves identity-only order.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public FieldPath? OrderBy { get; init; }
+}
 
 /// <summary>Portable assembly of a single parent and its distinct child collections from complete canonical rows.</summary>
 /// <param name="Result">The sole row-result branch being assembled.</param>
 /// <param name="Shape">Canonical nested output shape.</param>
 /// <param name="Identity">Row slot containing the parent's required ordinal string identity.</param>
 /// <param name="Fields">Parent scalar mappings, which must agree across every row.</param>
-/// <param name="Collections">Child collections; each is distinct and ordinally ordered by identity.</param>
+/// <param name="Collections">Child collections; each has independent ordering and distinct identities.</param>
 /// <remarks>Zero rows mean no parent. Multiple parent identities or conflicting copies fail closed.
 /// This terminal shaping contract does not change raw row acquisition, snapshot guarantees or completeness.</remarks>
 public sealed record NestedQueryResultAssembly(
@@ -31,10 +37,13 @@ public sealed record NestedQueryResultAssembly(
     /// <exception cref="ArgumentException">The portable assembly contract is invalid.</exception>
     public void Validate()
     {
-        if (Fields.IsDefaultOrEmpty || Collections.IsDefaultOrEmpty
+        if (Fields.IsDefaultOrEmpty || Collections.IsDefault
             || Fields.Any(field => field is null)
             || Collections.Any(collection => collection is null || collection.Fields.IsDefaultOrEmpty || collection.Fields.Any(field => field is null)))
             throw new ArgumentException("Nested assembly requires parent fields and nonempty child mappings.", "definition");
+        foreach (var collection in Collections)
+            if (collection.OrderBy is { } order && (!Direct(order) || !collection.Fields.Any(f => f.Target == order)))
+                throw new ArgumentException("Order by a directly mapped child field.", nameof(Collections));
         var targets = Fields.Select(field => field.Target).Concat(Collections.Select(collection => collection.Target)).ToArray();
         if (targets.Distinct().Count() != targets.Length
             || Collections.Any(collection => collection.Fields.Select(field => field.Target).Distinct().Count() != collection.Fields.Length))
@@ -62,6 +71,9 @@ public sealed record NestedQueryResultAssembly(
         if (resultGraph.Id != Shape.GraphId || !resultGraph.TryGetShape(Shape, out var resultShape))
             throw new ArgumentException("Nested result shape is not supplied.");
         RequireIdentity(Identity);
+        foreach (var collection in Collections)
+            if (collection.OrderBy is { } order && (!Direct(order) || !collection.Fields.Any(f => f.Target == order)))
+                throw new ArgumentException("Order by a directly mapped child field.", nameof(Collections));
         var targets = Fields.Select(field => field.Target.Segments[0].Segment!)
             .Concat(Collections.Select(collection => collection.Target.Segments[0].Segment!)).ToHashSet(StringComparer.Ordinal);
         if (!targets.SetEquals(resultShape.Fields.Select(field => field.Name.Value)))
@@ -80,6 +92,10 @@ public sealed record NestedQueryResultAssembly(
             if (!collection.Fields.Select(mapping => mapping.Target.Segments[0].Segment!).ToHashSet(StringComparer.Ordinal)
                     .SetEquals(child.Fields.Select(member => member.Name.Value)))
                 throw new ArgumentException("Every child result field must be mapped exactly once.");
+            if (collection.OrderBy is { } order && child.GetField(order.Segments[0].Segment!) is not
+                { Cardinality: FieldCardinality.Single, Nullability: FieldNullability.NonNullable,
+                    Type: ScalarTypeRef { Kind: ScalarTypeKind.Int32 or ScalarTypeKind.Int64 } })
+                throw new ArgumentException("Child order requires a non-null Int32 or Int64 field.", nameof(Collections));
             foreach (var mapping in collection.Fields)
                 RequireScalar(mapping, child.GetField(mapping.Target.Segments[0].Segment!).Type);
         }

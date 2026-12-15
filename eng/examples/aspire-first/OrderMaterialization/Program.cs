@@ -58,6 +58,8 @@ static async Task<T> WithResources<T>(Func<OrderMaterializationApplication, Npgs
     var model = ModelActivator.Create<OrderMaterializationApplication>(services => services.AddSingleton(policy));
     await using var database = NpgsqlDataSource.Create(connection);
     using var elastic = new HttpClient { BaseAddress = new Uri(endpoint) };
-    await using var lease = await PostgresSessionLease.AcquireAsync(database, ShadowBootstrap.WriterLock, ct);
+    await using var operators = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection)
+        { Pooling = false, Enlist = false }.ConnectionString);
+    await using var lease = await PostgresSessionLease.AcquireAsync(operators, ShadowBootstrap.WriterLock, ct);
     return await action(model, database, elastic, configuration);
 }

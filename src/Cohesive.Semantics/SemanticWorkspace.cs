@@ -80,6 +80,15 @@ public sealed class SemanticWorkspace
     public WorkspaceResult<WorkspacePage<WorkspaceSubject>> Describe(int offset = 0, int limit = 20, string? expectedSnapshot = null)
         => Read(expectedSnapshot, snapshot => Page(snapshot.Documents.Select(Subject), offset, limit));
 
+    /// <summary>Reads a page and whole-snapshot subject counts in one freshness check.</summary>
+    /// <param name="offset">Zero-based page offset.</param>
+    /// <param name="limit">Page size from 1 through 100.</param>
+    /// <returns>Counts and page over the same revision as the returned snapshot ID.</returns>
+    public WorkspaceResult<WorkspaceInventory> DescribeInventory(int offset = 0, int limit = 20)
+        => Read(null, snapshot => new WorkspaceInventory(
+            Page(snapshot.Documents.Select(Subject), offset, limit),
+            snapshot.Documents.CountBy(d => d.Kind, StringComparer.Ordinal).ToImmutableDictionary(StringComparer.Ordinal)));
+
     /// <summary>Finds all identity, display-name, or source-reference matches without selecting an ambiguous winner.</summary>
     /// <param name="query">Nonempty case-insensitive substring.</param>
     /// <param name="expectedSnapshot">Snapshot returned by workspace discovery.</param>
@@ -121,8 +130,7 @@ public sealed class SemanticWorkspace
     public WorkspaceResult<WorkspaceInspection> Inspect(string id, string expectedSnapshot, string pointer = "", int offset = 0, int limit = 20, int sourceOffset = 0, int sourceLimit = 20)
         => Read(RequireSnapshot(expectedSnapshot), snapshot =>
         {
-            var document = snapshot.Documents.FirstOrDefault(d => d.Reference.DefinitionId.Value == id)
-                ?? throw new KeyNotFoundException($"Unknown definition '{id}'. Use resolve first.");
+            var document = FindDocument(snapshot, id);
             var json = document.Json;
             var selected = Select(json, pointer);
             var fits = Encoding.UTF8.GetByteCount(selected.GetRawText()) <= MaximumInspectionBytes;
@@ -229,10 +237,30 @@ public sealed class SemanticWorkspace
     /// <exception cref="JsonException">The bundle is invalid.</exception>
     /// <exception cref="ArgumentOutOfRangeException">Pagination is invalid.</exception>
     public WorkspaceResult<WorkspacePage<WorkspaceCheck>> Check(string expectedSnapshot, int offset = 0, int limit = 20, int diagnosticOffset = 0)
+        => Check(expectedSnapshot, null, offset, limit, diagnosticOffset);
+
+    /// <summary>Runs registered domain validators and reports their precise coverage.</summary>
+    /// <param name="expectedSnapshot">Expected exported revision.</param>
+    /// <param name="offset">Zero-based definition offset.</param>
+    /// <param name="limit">Number of definitions from 1 through 100.</param>
+    /// <param name="diagnosticOffset">Offset into each definition's diagnostics; each page contains at most 20 diagnostics.</param>
+    /// <param name="id">Optional exact definition identity. Pagination applies within the selected scope.</param>
+    /// <exception cref="KeyNotFoundException">The requested definition was not exported.</exception>
+    /// <returns>Validation evidence; unchanged declared sources are required before treating it as current.</returns>
+    /// <exception cref="ArgumentException">The expected snapshot is empty.</exception>
+    /// <exception cref="UnauthorizedAccessException">The bundle cannot be accessed.</exception>
+    /// <remarks>Exceptions from registered domain validators propagate unchanged.</remarks>
+    /// <exception cref="InvalidOperationException">The snapshot is stale.</exception>
+    /// <exception cref="IOException">The bundle cannot be read.</exception>
+    /// <exception cref="JsonException">The bundle is invalid.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Pagination is invalid.</exception>
+    public WorkspaceResult<WorkspacePage<WorkspaceCheck>> Check(string expectedSnapshot, string? id, int offset = 0, int limit = 20, int diagnosticOffset = 0)
         => Read(RequireSnapshot(expectedSnapshot), snapshot =>
         {
             ValidatePage(diagnosticOffset, DiagnosticPageSize);
-            var documents = Page(snapshot.Documents, offset, limit);
+            var documents = id is null
+                ? Page(snapshot.Documents, offset, limit)
+                : Page<WorkspaceDocument>([FindDocument(snapshot, id)], offset, limit);
             var checks = ImmutableArray.CreateBuilder<WorkspaceCheck>(documents.Items.Length);
             foreach (var document in documents.Items)
             {
@@ -292,6 +320,33 @@ public sealed class SemanticWorkspace
             if (old is null && proposed is null) throw new KeyNotFoundException("Neither snapshot contains document: " + id);
             return interpret(old, proposed);
         });
+    }
+
+    // Host projections run under the same snapshot lock and freshness checks as inspection.
+    // Permit only declared bytes verified against their export digest, including on the first read.
+    internal WorkspaceResult<T> InspectInputs<T>(string? expectedSnapshot, Func<string, bool> include,
+        Func<string, IEnumerable<string>, Func<string, byte[]>, T> inspect)
+    {
+        var result = Read(expectedSnapshot, snapshot =>
+        {
+            var inputs = snapshot.Bundle.Inputs.Where(pair => include(pair.Key))
+                .ToImmutableSortedDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+            byte[] Open(string path)
+            {
+                if (!inputs.TryGetValue(path, out var expected))
+                    throw new InvalidOperationException("Undeclared input.");
+                var bytes = SemanticWorkspaceExport.ReadBounded(SemanticWorkspaceExport.ResolvePath(root, path));
+                if (SemanticWorkspaceExport.Digest(bytes) != expected)
+                    throw new InvalidOperationException("Declared input changed. Re-export and retry.");
+                return bytes;
+            }
+            var revision = SemanticWorkspaceExport.InputRevision(snapshot.Bundle.ProducerVersion, inputs);
+            return inspect(revision, inputs.Keys, Open);
+        });
+        // Read reports drift on either side of inspection, including when the caller reused a cached index.
+        if (result.ChangedInputs.Any(include))
+            throw new InvalidOperationException("Declared input changed. Re-export and retry.");
+        return result;
     }
 
     WorkspaceResult<T> Read<T>(string? expectedSnapshot, Func<Snapshot, T> operation)
@@ -476,6 +531,10 @@ public sealed class SemanticWorkspace
         }
         return element;
     }
+
+    static WorkspaceDocument FindDocument(Snapshot snapshot, string id) =>
+        snapshot.Documents.FirstOrDefault(d => d.Reference.DefinitionId.Value == id)
+        ?? throw new KeyNotFoundException($"Unknown definition '{id}'. Use resolve first.");
 
     sealed record Snapshot(WorkspaceBundle Bundle, ImmutableArray<WorkspaceDocument> Documents,
         string InputRevision, string? Fingerprint);

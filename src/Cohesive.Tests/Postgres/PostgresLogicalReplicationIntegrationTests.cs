@@ -16,6 +16,114 @@ public sealed class PostgresLogicalReplicationIntegrationTests
     static readonly byte[] PositionAuthenticationKey = Convert.FromHexString(
         "60C402E42AB0A92EC28968938BFF38F26B7C013350F629A70CB08EF12DD3EB92");
 
+    static readonly PostgresRelationQuerySourcePolicy TableReads = new(
+        maximumBatchKeys: 7, maximumRowsPerRead: 23, maximumPageItems: 11, maximumPageBytes: 4096);
+
+    static void MapItem(PostgresRelationQueryTableBindingBuilder<LogicalItem> table)
+    {
+        var ordering = new PostgresRelationQueryTextSemantics(
+            collation: "C",
+            equality: PostgresRelationQueryTextEqualitySemantics.Ordinal,
+            ordering: PostgresRelationQueryTextOrderingSemantics.Ordinal,
+            orderingDomain: new(
+                validatedConstraintName: "ck_logical_items_id_ascii",
+                authority: "tests/postgres/logical-replication/v1"));
+        var identityOptions = new PostgresRelationQueryColumnOptions(
+            scalarType: PostgresRelationQueryScalarType.Text,
+            textSemantics: ordering,
+            ordering: PostgresRelationQueryOrderingCapability.Exact
+                | PostgresRelationQueryOrderingCapability.StableUnique);
+        table.Column(item => item.Id, "load_id", identityOptions)
+            .Column(item => item.Name, "load_name")
+            .Identity(item => item.Id, "load_id", identityOptions);
+    }
+
+    [Fact]
+    public async Task CreateTable_PropagatesDistinctReadLimitsToPlacementAndPlanner()
+    {
+        await using var database = NpgsqlDataSource.Create("Host=localhost;Database=test");
+        var runtime = new PostgresNpgsqlRuntimeBinding(new("test/database"), database, "tests/postgres/logical-replication/v1");
+        var (reader, plan) = PostgresLogicalReplicationMaterializationChangeSource.CompileTable<LogicalItem>(
+            runtime, "public", "logical_items", item => item.Id, MapItem, TableReads);
+        Assert.Same(TableReads, reader.Policy);
+        Assert.Equal(7, reader.Limits.MaximumBatchSize);
+        Assert.Equal(23, reader.Limits.MaximumBufferedRows);
+        Assert.Equal(23, reader.Limits.MaximumFanOut);
+        Assert.Equal(1, reader.Limits.MaximumConcurrency);
+        Assert.Equal(7, plan.Policy.MaximumBatchSize);
+        Assert.Equal(23, plan.Policy.MaximumBufferedRows);
+        Assert.Equal(23, plan.Policy.MaximumLocalRows);
+        Assert.Equal(23, plan.Policy.MaximumFanOut);
+        Assert.Equal(23, plan.Policy.MaximumReferenceKeysPerObservation);
+        Assert.Equal(1, plan.Policy.MaximumConcurrency);
+    }
+
+    [PostgresLogicalReplicationFact]
+    public async Task LocalPostgres_CreateTableAsync_StreamsMappedImages()
+    {
+        var connection = Environment.GetEnvironmentVariable(ConnectionStringEnvironmentVariable)!;
+        await using var database = NpgsqlDataSource.Create(connection);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = timeout.Token;
+        var suffix = Guid.NewGuid().ToString("N");
+        var schema = $"schema_{suffix}";
+        var publication = $"pub_{suffix}";
+        var slot = $"slot_{suffix}";
+        const string table = "logical_items";
+        const PostgresLogicalReplicationReplicaIdentityKind full = PostgresLogicalReplicationReplicaIdentityKind.Full;
+        try
+        {
+            await ProvisionAsync(database, schema, table, publication, slot, full, ct);
+            var runtime = new PostgresNpgsqlRuntimeBinding(new("test/database"), database,
+                "tests/postgres/logical-replication/v1", () => new LogicalReplicationConnection(connection));
+            var source = await PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync<LogicalItem>(
+                runtime, new(publication, slot, suffix, new(full), PostgresLogicalReplicationBeforeImageRequirement.Required),
+                schema, table, item => item.Id, MapItem, PositionAuthenticationKey, TableReads,
+                CreateLogicalReplicationPolicy(), ct);
+            var branch = RelationQuery.Expression().Rooted<LogicalItem>(item => item.Id);
+            var relation = branch.Project<LogicalRow>().Identity(row => row.Id)
+                .Field(row => row.Name, branch.Root, item => item.Name).BuildRelation(new("items"));
+            var compiled = Materialization.Synchronize(new("items"), relation)
+                .From<LogicalItem>(new(slot), source.Descriptor, maximumItems: 2, maximumBytes: 4096)
+                .Compile();
+            var plan = Assert.IsType<RootedSynchronizationPlan>(compiled.Artifact);
+            var input = Assert.Single(plan.Inputs);
+            var limits = input.Decisions.Single(d => d.Requirement.Capability == MaterializationCapabilityKind.SourceChangeDelivery)
+                .Requirement.OperatingLimits;
+
+            await using var sql = await database.OpenConnectionAsync(ct);
+            await using var operators = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection)
+                { Pooling = false, Enlist = false }.ConnectionString);
+            var view = new PostgresRootedView<LogicalItem, LogicalRow>(sql, plan.Id.Value, relation, new(),
+                table, "load_id", row => new LogicalItem
+                {
+                    Id = row.GetString(row.GetOrdinal("load_id")),
+                    Name = row.GetString(row.GetOrdinal("load_name"))
+                }, row => row.Id, new(Roots: 10, SourceRows: 10, Dependencies: 10), schema, operatorDataSource: operators);
+            Assert.Equal(view.Revision, plan.Revision.Value);
+            await view.InitializeAsync(ct);
+            var start = await source.CaptureCurrentPositionAsync(OperationContext.Create(cancellationToken: ct), source.Scope);
+            await view.BackfillAsync(ct);
+            await InsertItemAsync(database, schema, table, "item-a", "Alpha", ct);
+            var pages = await ReadThroughCatchUpAsync(source, start,
+                checked((int)limits.Single(l => l.Kind == MaterializationLimitKind.ChangeItems).Maximum),
+                limits.Single(l => l.Kind == MaterializationLimitKind.ReadBytes).Maximum, ct);
+            var change = Assert.Single(pages.SelectMany(page => page.Deliveries)).Change;
+            Assert.Equal("item-a", change.SubjectIdentity);
+            var image = new LogicalItem { Id = change.SubjectIdentity, Name = ReadName(change.After) };
+            Assert.Equal("Alpha", image.Name);
+            Assert.Equal(input.Route, relation.ChangeRoute<LogicalItem>());
+            Assert.Null(await view.GetAsync(image.Id, ct));
+            Assert.Equal(1, await view.ApplyAsync(null, image, ct));
+            Assert.Equal(image.Name, (await view.GetAsync(image.Id, ct))!.Name);
+        }
+        finally
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await CleanupAsync(database, schema, publication, slot, cleanup.Token);
+        }
+    }
+
     [PostgresLogicalReplicationFact]
     public async Task LocalPostgres_StreamsTransactionAlignedChangesAndSettlesOnlyAfterExplicitRequest()
     {
@@ -428,10 +536,16 @@ public sealed class PostgresLogicalReplicationIntegrationTests
         }
     }
 
+    static Task<IReadOnlyList<MaterializationChangePage>> ReadThroughCatchUpAsync(
+        PostgresLogicalReplicationMaterializationChangeSource source,
+        MaterializationSourcePosition afterPosition,
+        CancellationToken cancellationToken) =>
+        ReadThroughCatchUpAsync(source, afterPosition, maximumDeliveries: 1, maximumBytes: 1_000_000, cancellationToken);
+
     static async Task<IReadOnlyList<MaterializationChangePage>> ReadThroughCatchUpAsync(
         PostgresLogicalReplicationMaterializationChangeSource source,
         MaterializationSourcePosition afterPosition,
-        CancellationToken cancellationToken)
+        int maximumDeliveries, long maximumBytes, CancellationToken cancellationToken)
     {
         List<MaterializationChangePage> pages = [];
         for (var pageNumber = 0; pageNumber < 8; pageNumber++)
@@ -444,8 +558,8 @@ public sealed class PostgresLogicalReplicationIntegrationTests
                     new(
                         scope: source.Scope,
                         afterPosition: afterPosition,
-                        maximumDeliveries: 1,
-                        maximumBytes: 1_000_000));
+                        maximumDeliveries: maximumDeliveries,
+                        maximumBytes: maximumBytes));
             }
             catch (PostgresLogicalReplicationException exception)
             {
@@ -948,18 +1062,6 @@ public sealed class PostgresLogicalReplicationIntegrationTests
             .FieldsBySemanticPath();
         var authoredPlacement = placementBuilder.Build().RequireValue();
         var placedInput = authoredPlacement.GetInput(placed);
-        var ordering = new PostgresRelationQueryTextSemantics(
-            collation: "C",
-            equality: PostgresRelationQueryTextEqualitySemantics.Ordinal,
-            ordering: PostgresRelationQueryTextOrderingSemantics.Ordinal,
-            orderingDomain: new(
-                validatedConstraintName: "ck_logical_items_id_ascii",
-                authority: "tests/postgres/logical-replication/v1"));
-        var identityOptions = new PostgresRelationQueryColumnOptions(
-            scalarType: PostgresRelationQueryScalarType.Text,
-            textSemantics: ordering,
-            ordering: PostgresRelationQueryOrderingCapability.Exact
-                | PostgresRelationQueryOrderingCapability.StableUnique);
         var storage = PostgresRelationQueryBinding.For(
                 authoredPlacement,
                 explicitAuthority: "tests/postgres/logical-replication/v1")
@@ -967,12 +1069,7 @@ public sealed class PostgresLogicalReplicationIntegrationTests
             .Table(
                 placedInput,
                 tableName,
-                table => table
-                    .Schema(schemaName)
-                    .ColumnsExplicitly()
-                    .Column(item => item.Id, "load_id", identityOptions)
-                    .Column(item => item.Name, "load_name")
-                    .Identity(item => item.Id, "load_id", identityOptions))
+                table => MapItem(table.Schema(schemaName).ColumnsExplicitly()))
             .Build()
             .RequireValue();
         var realization = RelationQueryInMemoryInterpreter.Default.Realize(plan);

@@ -4,6 +4,62 @@ A local stdio MCP server for inspecting and checking Cohesive domain semantics w
 authoring source. It uses the official `ModelContextProtocol.Core` SDK (pinned to 1.3.0) and the shared
 [`Cohesive.Semantics`](../../Cohesive.Semantics/README.md) workspace. It adds no runtime application access or source mutation tools.
 
+Call `learn` with the topic from a workspace entry to open the corresponding guide.
+The provider and external table guides also include runnable code.
+
+The `workspace` result begins with a compact `authoringCapabilities` index. Each entry names
+a semantic kind and counts all exported subjects of that kind across pages. Consider the provider and table
+authoring options. A zero count means there are no such subjects in this export. For an entry
+with a non-null `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
+describes the server's catalog. Check the project's package references and versions before use.
+The index does not establish installation or target support and does not affect snapshot identity.
+
+Use `learn(topic: "capabilities")` for the SDK index or `learn(query: "atomic database transaction")` to find a guide by goal.
+The standalone `cohesive find` and `cohesive learn` commands use the same catalog.
+
+Use `learn(query: "order children by sequence")` to find `rooted-view`. Start with
+`durable-execution` for workflow recovery or `processes` for compensation. Start with
+`transition-admission` for rejection or `caller-authorization` for host policy.
+
+Pass an exact definition `id` to `check` with the expected snapshot to validate just that subject.
+
+For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
+bind keyed lookup and submit, and recover a typed business rejection. For persistent work in a mapped PostgreSQL
+entity, `learn(topic: "entity-delivery")` shows how to bind receipt transitions and recover a lost reply.
+An `optional: true` lookup hit requires adding the indicated package at the listed version and restoring.
+
+Use `lookup(symbol: "PostgresPersistenceBindings.ReadTables")` to check a method against
+the SDK version in this export. A type name also lists its public members. Exact names are
+case-sensitive. Use 1–180 characters, an offset starting at zero and a limit of 1–10
+(default 6). Follow `nextOffset` for more exact matches. The last page returns `nextOffset: null`. Pages include package versions,
+namespaces and available XML summaries.
+
+For exact method hits, `related` lists up to three public methods on the same declaring type.
+Names must differ by a trailing s or an additional PascalCase suffix. For example, looking
+up `ReadTable` can surface `ReadTables` when installed. These are naming hints, with one
+representative overload per method. They do not count toward the page limit or total.
+Look up a suggested method by its qualified name to see its overloads.
+
+Run the [studio example](../../../eng/examples/entity-delivery/Program.cs) with
+`STUDIO_DB` set to a disposable PostgreSQL database and `dotnet run --project eng/examples/entity-delivery`.
+It creates and drops a unique table and simulates the provider in memory.
+
+Lookup indexes top-level public types from `lib/net10.0/<package>.dll`. Locked packages rank first.
+To include optional libraries, also export the release's root `dependency-manifest.json` with
+`packageVersion` and `packages` entries containing `file` and `sha256`. All Cohesive locks must
+match that version. Only exported packages matching the manifest hash qualify. A manifest entry
+cannot override a NuGet lock. An empty result says nothing about unindexed packages.
+Declare `packages.lock.json` and the corresponding local `.nupkg` files as export inputs.
+The server verifies export and NuGet hashes, uses Roslyn metadata without executing assemblies,
+and neither downloads packages nor reads the global NuGet cache. Application edits still appear
+in `changedInputs`. Lookup describes the exported SDK even while source or project files
+are dirty. Restore and re-export to inspect a changed dependency set. A changed or missing
+declared lock, release manifest or Cohesive package blocks lookup even on a cache hit. An explicit
+`expectedSnapshot` still pins the whole export.
+
+Conflicting locks for the same package require separate exports. The package index is keyed
+by producer version and declared lock, manifest and Cohesive package digests, with a 64 MiB decoded asset limit and a 16 MiB per-asset limit.
+
 For a real application workflow with client configuration and an isolated source-change exercise, see
 [Orders development onboarding](../../../eng/examples/aspire-first/Development/README.md).
 
@@ -48,7 +104,7 @@ Launch the compiled DLL directly so build output cannot contaminate stdio. The s
 to stdout. Usage errors go to stderr. The project is configured to pack as a .NET tool named `cohesive-mcp`; this quickstart uses a source build and does not assume a published tool version.
 The repository root and export location are selected by the launching host, not by tool calls.
 
-After connecting, confirm that `tools/list` exposes the nine tools below. In a client, ask:
+After connecting, confirm that `tools/list` exposes the ten tools below. In a client, ask:
 
 > Use the Cohesive tools to inspect `orders/cancel`. Explain its rule and owning source, then describe how
 > you would validate a change. Do not edit the exported JSON.
@@ -93,6 +149,7 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 
 | Tool | Required arguments | Result / use |
 | --- | --- | --- |
+| `lookup` | symbol | Public SDK signatures and summaries for a type, method, or Type.Method. Optional expectedSnapshot, offset and limit (1–10). |
 | `learn` | none | Versioned host guidance; no bundle required. |
 | `workspace` | none | Scope, current snapshot, declared-input freshness and subjects. |
 | `resolve` | `query`, `expectedSnapshot` | Matching identities; resolve ambiguity before inspecting. |
@@ -242,3 +299,17 @@ oversized content and reconstruct objects with numeric property names without mi
 `Cohesive.Semantics.WorkspaceInspectionReader.ReadAsync` provides bounded complete-value retrieval over an inspection
 callback. Pin the same document and `expectedSnapshot` in that callback; the reader follows all child pages and
 preserves JSON shape. It requires the updated inspection contract rather than guessing the shape of older responses.
+
+Use `learn(topic: "external-postgres")` to retrieve the writer schema and a runnable
+.NET example that maps existing tables, sums readings per meter and channel, and
+left-joins rules on the composite key `(site, channel)`. A typed null check
+makes a missing rule fail the meter's all-channel check even for zero units.
+Meter 3 qualifies only after site 7 gets its own spare rule. A rule at site 8
+cannot cover it. The topic works before a workspace export. Run the [example's PostgreSQL
+check](../../../eng/examples/external-postgres/verify.sh) with .NET 10 and Docker.
+
+When running the returned program against a pruned offline web-application feed,
+keep the host's existing `Microsoft.AspNetCore.App` framework reference in the
+console project. This supplies the shared framework dependencies that such a feed
+can omit. The example runs with the published adapter package alone when its full
+NuGet dependency closure is available.

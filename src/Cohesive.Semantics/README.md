@@ -140,3 +140,10 @@ fingerprints; strict readers predating the optional location field must be upgra
 construction and serialization overhead; the existing full-content freshness policy is unchanged.
 
 Entity and shape inspection uses qualified field and type identities. Graph slices with different content remain separate; identical members are shared and conflicting identities are rejected. The index is bounded to 4096 distinct subjects. Domain comparison runs against immutable documents from two retained snapshots; the API package owns directional HTTP/JSON policy, not the workspace.
+
+For a class that groups typed transition declarations, pass the group to
+`SemanticWorkspaceExport.ExecutionMembers(domain.OrderTransitions)` when building
+the workspace. A new public transition property then contributes its original
+execution document on the next export. Discovery is scoped to the declared group
+type and reads only public instance getters typed as `IExecutionDefinitionModel`.
+Select other groups explicitly. Static helpers and indexers are excluded.

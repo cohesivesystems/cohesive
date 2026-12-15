@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Cohesive.Adapters.Mcp.Development" />
     <ProjectReference Include="../Cohesive/Cohesive.csproj" />
   </ItemGroup>
 </Project>

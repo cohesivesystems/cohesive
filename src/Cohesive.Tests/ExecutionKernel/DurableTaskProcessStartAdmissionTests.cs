@@ -95,6 +95,23 @@ public sealed class DurableTaskProcessStartAdmissionTests
         Assert.Null(byIdempotency.AcceptedStart);
     }
 
+    [Theory]
+    [InlineData("start-value", ProcessStartDisposition.Replayed)]
+    [InlineData("different", ProcessStartDisposition.CommandIdentityConflict)]
+    public void EarlierDeliveryCanAcquireTheCommandLockAfterALaterWinner(string payload, ProcessStartDisposition expected)
+    {
+        var early = Admission(input: payload);
+        var later = Admission(issuedAtUtc: early.Invocation.ObservedAtUtc.AddMinutes(1));
+        var winner = DurableTaskProcessStartAdmissionEvaluator.Evaluate(later, ActivationProvenance(), null, null, null);
+        var receipt = Assert.IsType<DurableTaskSequentialProcessStart>(winner.AcceptedStart);
+        var second = DurableTaskProcessStartAdmissionEvaluator.Evaluate(early, ActivationProvenance(), receipt, receipt, receipt);
+
+        Assert.Equal(expected, second.Decision.Result.Disposition);
+        Assert.Null(second.AcceptedStart);
+        if (expected == ProcessStartDisposition.Replayed)
+            Assert.Equal(winner.Decision.Result.Admission, second.Decision.Result.Admission);
+    }
+
     [Fact]
     public void CommandIdempotencyAndInstanceReuse_ReturnPreciseConflicts()
     {

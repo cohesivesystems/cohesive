@@ -1,0 +1,48 @@
+using System.Runtime.InteropServices;
+
+namespace Cohesive.Relations.Execution;
+
+// Bind CLR readers to the canonical shape layout once. Subtypes and unsupported CLR contracts
+// retain ordinary observation admission. Each returned observation owns its storage.
+static class RootedInputAdmission<T> where T : notnull
+{
+    sealed record Reader(Observation.CompleteProjectionAdmission Admission, ObservationValue.ScalarProjection Project);
+    static readonly WeakPreparationCache<ObservationLayout, Reader?> readers = new();
+
+    static Reader? GetReader(GraphShapeId shape) =>
+        readers.Get(ObservationLayout.Create(shape), static layout =>
+            ObservationValue.CompileCompleteScalarProjection(typeof(T), layout) is { } project
+                ? new(new(layout), project) : null);
+
+    internal static Func<T, Observation> Prepare(GraphShapeId shape)
+    {
+        var reader = GetReader(shape);
+        return value =>
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            if (reader is null || value.GetType() != typeof(T))
+                return Observation.Create(shape, ObservationValue.FromObject(value));
+            var slots = new ObservationValue[reader.Admission.Layout.Count];
+            reader.Project(value, slots, 0);
+            return reader.Admission.Admit(ImmutableCollectionsMarshal.AsImmutableArray(slots));
+        };
+    }
+
+    internal static Func<T, ObservationValue> PrepareValue(GraphShapeId shape, int count = 1)
+    {
+        var reader = GetReader(shape);
+        var width = reader?.Admission.Layout.Count ?? 0;
+        var rows = new PageFieldRows<ObservationValue>(width, count);
+        ObservationValue.OrdinalPage? page = null;
+        return value =>
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            if (reader is null || value.GetType() != typeof(T))
+                return Observation.Create(shape, ObservationValue.FromObject(value)).Value;
+            var (slots, offset) = rows.Take();
+            reader.Project(value, slots, offset);
+            if (offset == 0) page = new(reader.Admission, slots);
+            return page!.Admit(offset);
+        };
+    }
+}

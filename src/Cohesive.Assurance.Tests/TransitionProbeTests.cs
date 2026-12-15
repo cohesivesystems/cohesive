@@ -1,4 +1,7 @@
+using Cohesive.Transitions.Execution;
 using Cohesive.Model.Authoring;
+using Cohesive.Machines;
+using Cohesive.Transitions.Machines;
 using Cohesive.Transitions.Assurance;
 using Cohesive.Transitions.Authoring;
 using Cohesive.Transitions.IR;
@@ -23,6 +26,162 @@ public sealed class TransitionProbeTests
                 if (subtract) t.Set(new("decrement"), s => s.Available, (s, r) => s.Available - r.Quantity);
                 t.Return(new("reserved"), TransitionOutcomeDisposition.Applied, "reserved");
             });
+
+    [Fact]
+    public void Sequence_selection_carries_state_through_acceptance_and_rejection()
+    {
+        var probe = TransitionAssurance.ForSequences<Stock>()
+            .Commands(Model(), new[] { new Request(1, ""), new Request(2, "") }, r => $"take-{r.Quantity}");
+        probe.RequireScenario("take-2", "take-2", "take-1");
+        var options = new SequenceSelectionOptions
+        {
+            MaxSequences = 3, MaxStepsPerSequence = 3
+        };
+        var seed = new Stock("one", 3, 3, false);
+        var suite = probe.SelectSequences(seed, options);
+        Assert.Equal(3, suite.Sequences.Length);
+        var required = suite.Sequences[0];
+        Assert.Equal(new[] { "take-2", "take-2", "take-1" }, required.Commands.ToArray());
+        var trace = probe.ExecuteSequence(seed, required.Commands).ToArray();
+        Assert.Equal(new[] { 1, 1, 0 }, trace.Select(s => s.State.Available));
+        Assert.Equal(new[] { true, false, true }, trace.Select(s => s.IsAccepted));
+        Assert.Contains(required.CoveredGoals, g => g.Previous is { Command: "take-2", Changed: false }
+            && g.Current is { Command: "take-1", Changed: true });
+        Assert.Contains(required.CoveredGoals, g => g.Previous is { Command: "take-2", Changed: true }
+            && g.Current is { Command: "take-2", Changed: false });
+        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(suite),
+            System.Text.Json.JsonSerializer.Serialize(probe.SelectSequences(seed, options)));
+    }
+
+    [Fact]
+    public void Sequence_search_bounds_and_invalid_scenarios_are_explicit()
+    {
+        var probe = TransitionAssurance.ForSequences<Stock>().Command("take", Model(), new Request(1, ""));
+        var seed = new Stock("one", 1, 1, false);
+        var options = new SequenceSelectionOptions { MaxSequences = 2, MaxStepsPerSequence = 3, MaxCandidates = 2 };
+        var suite = probe.SelectSequences(seed, options);
+        Assert.True(suite.SearchTruncated);
+        Assert.Equal(2, suite.CandidateCount);
+        Assert.Single(suite.Sequences);
+        Assert.Empty(suite.UncoveredGoals);
+        Assert.Throws<ArgumentException>(() => probe.Command("take", Model(), new Request(2, "")));
+        Assert.Throws<ArgumentException>(() => probe.RequireScenario("unknown"));
+        probe.RequireScenario("take", "take", "take");
+        Assert.Throws<ArgumentException>(() => probe.SelectSequences(seed, options));
+    }
+
+    [Fact]
+    public void Machine_binding_generates_mapped_states_crossed_with_guard_boundaries()
+    {
+        var machine = Machine.Define("stock", "1");
+        var ready = machine.State("ready").Initial();
+        var spent = machine.State("spent").Final();
+        var consume = machine.Edge("consume").From(ready).To(spent).When((Stock state) => !state.Quarantined);
+        var entity = new MachineDiscriminatorBinding<Stock, int>(machine.Build(), stock => stock.Available)
+            .Map(ready, 1).Map(spent, 0).Bind(ObjectEntityDefinition.For<Stock>(new("stock")));
+        var transition = TransitionAuthoring.Create<Stock, string>(entity.Shape, new("consume"), new("1"),
+            t => t.Move(consume, (_, _) => "Unavailable").Return("Consumed"));
+        var probe = TransitionAssurance.Prepare(transition);
+        var result = probe.Execute(new("sku", 1, 4, false), new("case"));
+        Assert.Equal("Consumed", result.Outcome);
+        Assert.Equal(0, result.State.Available);
+        Assert.Equal("consume", Assert.Single(result.Decision.MachineMovements).Edge.Value);
+        var template = new Stock("sku", 1, 4, false);
+        var cases = probe.GenerateCases(template, new() { MaxCases = 4 });
+        Assert.Equal(4, cases.Length);
+        Assert.Equal(4, cases.Select(c => (c.State.Available, c.State.Quarantined)).Distinct().Count());
+        foreach (var c in cases)
+        {
+            Assert.Equal(template with { Available = c.State.Available, Quarantined = c.State.Quarantined }, c.State);
+            var run = probe.Execute(c.State, Assert.Single(c.Commands.Inputs), new("case"));
+            var shorthand = probe.Execute(c.State, new("case"));
+            Assert.Equal(run.State, shorthand.State);
+            Assert.Equal(run.Outcome, shorthand.Outcome);
+            Assert.Equivalent(run.Decision, shorthand.Decision, strict: true);
+            Assert.Equal(c.State.Available == 1 && !c.State.Quarantined, run.Decision.IsAccepted);
+        }
+        Assert.Throws<InvalidOperationException>(() => probe.GenerateCases(template, new() { MaxCases = 3 }));
+    }
+
+    [Fact]
+    public void Action_cases_include_first_repeat_disallowed_and_guarded_commands()
+    {
+        var machine = Machine.Define("packing", "1");
+        var draft = machine.State("draft").Initial();
+        var submitted = machine.State("submitted");
+        var packed = machine.State("packed");
+        machine.Edge("submit").From(draft).To(submitted);
+        var pack = machine.Action("pack");
+        pack.Edge().From(submitted).To(packed).When((Stock stock, Request request) => request.Quantity >= 5);
+        pack.Edge("again").From(packed).To(packed).When((Stock stock, Request request) => true);
+        var entity = new MachineDiscriminatorBinding<Stock, int>(machine.Build(), stock => stock.Available)
+            .Map(draft, 0).Map(submitted, 1).Map(packed, 2).Bind(ObjectEntityDefinition.For<Stock>(new("stock")));
+        var transition = TransitionAuthoring.Create<Stock, Request, bool>(entity.Shape, new("pack"), new("1"),
+            t => t.Move(pack, (_, _) => false).Return(true));
+        var probe = TransitionAssurance.Prepare(transition);
+        var cases = probe.GenerateCases(new("id", 0, 9, false), new(5, "keep"), new() { MaxCases = 30 });
+        Assert.Equal(new[] { 0, 1, 2 }, cases.Select(c => c.State.Available).Order());
+        foreach (var c in cases)
+        {
+            Assert.Contains(c.Commands.Inputs, input => input.Quantity == 4);
+            Assert.Contains(c.Commands.Inputs, input => input.Quantity == 5);
+            foreach (var input in c.Commands.Inputs)
+            {
+                Assert.Equal("keep", input.Note);
+                var result = probe.Execute(c.State, input, new("case"));
+                var accepted = c.State.Available == 2 || c.State.Available == 1 && input.Quantity >= 5;
+                Assert.Equal(accepted, result.Outcome);
+                Assert.Equal(accepted ? 2 : c.State.Available, result.State.Available);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Unsupported_machine_bindings_and_edge_guards_report_setup_diagnostics(bool predicateBinding)
+    {
+        var machine = Machine.Define("stock", "1");
+        var ready = machine.State("ready").Initial();
+        var spent = machine.State("spent").Final();
+        var consume = machine.Edge("consume").From(ready).To(spent)
+            .When((Stock state, Request input) => input.Note == "release");
+        var definition = machine.Build();
+        var entity = ObjectEntityDefinition.For<Stock>(new("stock"));
+        var bound = predicateBinding
+            ? new MachinePredicateBinding<Stock, Request>(definition)
+                .State(ready, stock => !stock.Quarantined).State(spent, stock => stock.Quarantined).Bind(entity)
+            : new MachineDiscriminatorBinding<Stock, int>(definition, stock => stock.Available)
+                .Map(ready, 1).Map(spent, 0).Bind(entity);
+        var transition = TransitionAuthoring.Create<Stock, Request, string>(bound.Shape, new("consume"), new("1"),
+            t => t.Move(consume, (_, _) => "Rejected").Return("Consumed"));
+        var probe = TransitionAssurance.Prepare(transition);
+        var error = Assert.Throws<TransitionInputGenerationException>(() => probe.EnsureGenerationSupported());
+        Assert.Equal(error.Diagnostic, probe.GenerationDiagnostic);
+        if (predicateBinding) Assert.Contains("discriminator", error.Message);
+        else Assert.Equal("consume", error.Node.Value);
+    }
+
+    [Fact]
+    public void Parameterless_offline_execution_accepts_no_change()
+    {
+        var entity = ObjectEntityDefinition.For<Stock>(new("stock"));
+        var transition = TransitionAuthoring.Create<Stock, string>(entity.Shape,
+            new("inspect"), new("1"), t => t.Return(new("observed"), TransitionOutcomeDisposition.NoChange, "Observed"));
+        var before = new Stock("sku", 1, 4, false);
+        var runner = OfflineTransition.Prepare(transition);
+        Assert.True(runner.CanApply(before));
+        var result = runner.Execute(before, new("case"));
+        Assert.True(result.Decision.IsAccepted);
+        Assert.Equal(before, result.State);
+        Assert.Equal("Observed", result.Outcome);
+
+        var probe = TransitionAssurance.Prepare(transition);
+        var observed = probe.Execute(before, new("case"));
+        Assert.Equivalent(result.Decision, observed.Decision, strict: true);
+        Assert.Equal(result.State, observed.State);
+        Assert.Equal(result.Outcome, observed.Outcome);
+    }
 
     [Fact]
     public void JointCasesCoverOverlapExactExhaustionAndIsolatedRejections()
@@ -319,7 +478,9 @@ public sealed class TransitionProbeTests
             ObjectEntityDefinition.For<Stock>(new("stock")).Shape, new("decision"), new("1"),
             t => t.Return(new("outcome"), disposition, "authored"));
         var before = new Stock("sku", 7, 4, true);
-        var result = Cohesive.Transitions.Execution.OfflineTransition.Prepare(model).Execute(before, new(3, ""), new("case"));
+        var runner = Cohesive.Transitions.Execution.OfflineTransition.Prepare(model);
+        var result = runner.Execute(before, new(3, ""), new("case"));
+        Assert.Equal(result.Decision.IsAccepted, runner.CanApply(before, new(3, "")));
         Assert.Equal(kind, result.Decision.Kind);
         Assert.Equal(before, result.State);
         Assert.Equal("authored", result.Outcome);

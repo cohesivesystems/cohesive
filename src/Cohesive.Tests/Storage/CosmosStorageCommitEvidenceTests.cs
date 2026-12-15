@@ -100,7 +100,7 @@ public sealed class CosmosStorageCommitEvidenceTests
             SupportsQueryGuards: consistency == ConsistencyLevel.Strong, MaxAtomicItems: 100,
             MaxSerializedPayloadBytes: maxBytes), consistency);
 
-    static CosmosClient CreateClient(RequestHandler reads) => new("https://localhost:8081/", Convert.ToBase64String(new byte[64]),
+    internal static CosmosClient CreateClient(RequestHandler reads) => new("https://localhost:8081/", Convert.ToBase64String(new byte[64]),
         new CosmosClientOptions
         {
             CustomHandlers = { reads }, ConnectionMode = ConnectionMode.Gateway,

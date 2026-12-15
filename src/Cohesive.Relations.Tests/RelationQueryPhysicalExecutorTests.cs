@@ -11,6 +11,8 @@ using Cohesive.Relations.Realization;
 
 namespace Cohesive.Relations.Tests;
 
+// The preflight listener enables telemetry for unrelated mappings in the same process.
+[Collection(RelationQueryTelemetryTestCollection.Name)]
 public sealed class RelationQueryPhysicalExecutorTests
 {
     [Fact]

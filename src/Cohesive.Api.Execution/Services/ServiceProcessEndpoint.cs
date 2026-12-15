@@ -36,31 +36,37 @@ public static class ServiceProcessEndpointExtensions
     /// <param name="operationId">Exact operation in that service.</param><param name="process">Typed process authority.</param>
     /// <returns>The HTTP attachment phase.</returns>
     public static ServiceProcessEndpointBuilder<TInput, TResult> Process<TInput, TResult>(this ApiBuilder endpoints,
-        ServiceBuilder service, string operationId, ProcessModel<TInput, TResult> process) => new(endpoints, service, operationId, process);
+        ServiceBuilder service, string operationId, ProcessModel<TInput, TResult> process) =>
+        new(endpoints ?? throw new ArgumentNullException(nameof(endpoints)), service, operationId, process);
 }
 
 /// <summary>Attaches a native route to one terminal process projection.</summary>
 /// <typeparam name="TInput">Process input.</typeparam><typeparam name="TResult">Process result.</typeparam>
 public sealed class ServiceProcessEndpointBuilder<TInput, TResult>
 {
-    readonly ApiBuilder endpoints;
-    readonly ExecutionDefinitionDocument declaration;
-    readonly string operationId;
-    readonly ProcessModel<TInput, TResult> process;
-    internal ServiceProcessEndpointBuilder(ApiBuilder endpoints, ServiceBuilder service, string operationId, ProcessModel<TInput, TResult> process)
+    readonly ApiBuilder? endpoints;
+    internal ExecutionDefinitionDocument Declaration { get; }
+    internal string OperationId { get; }
+    internal ProcessModel<TInput, TResult> Model { get; }
+    internal ServiceProcessEndpointBuilder(ApiBuilder? endpoints, ServiceBuilder service, string operationId, ProcessModel<TInput, TResult> process)
     {
-        ArgumentNullException.ThrowIfNull(endpoints); ArgumentNullException.ThrowIfNull(service); ArgumentNullException.ThrowIfNull(process);
-        declaration = service.Build();
-        var operations = declaration.GetDefinition<ServiceDefinition>().Operations;
+        ArgumentNullException.ThrowIfNull(service); ArgumentNullException.ThrowIfNull(process);
+        Declaration = service.Build();
+        var operations = Declaration.GetDefinition<ServiceDefinition>().Operations;
         if (operations.Length != 1 || operations[0].Id != operationId)
             throw ServiceImplementationPlan.Error("services.api.operationMismatch",
                 "This finite endpoint profile requires one service operation, selected by its exact ID. Use complete multi-operation runtime bindings for larger services.");
-        this.endpoints = endpoints; this.operationId = operationId; this.process = process;
+        this.endpoints = endpoints;
+        OperationId = operationId;
+        Model = process;
     }
+    internal TEndpoint Include<TEndpoint>(TEndpoint endpoint) where TEndpoint : ApiEndpoint =>
+        endpoints is null ? endpoint : endpoints.Include(endpoint);
+
     /// <summary>Projects the declared terminal outcomes and includes the endpoint in its API.</summary>
     /// <param name="method">HTTP method.</param><param name="template">Route template.</param>
     /// <returns>The typed endpoint handle.</returns>
-    public ServiceProcessEndpoint<TInput, TResult> Route(string method, string template) => endpoints.Include(
-        ServiceApiProjection.ProjectEphemeralProcess(declaration, operationId, process.Definition,
+    public ServiceProcessEndpoint<TInput, TResult> Route(string method, string template) => Include(
+        ServiceApiProjection.ProjectEphemeralProcess(Declaration, OperationId, Model.Definition,
             new HttpBinding(method, template, [], new(typeof(TInput)))));
 }

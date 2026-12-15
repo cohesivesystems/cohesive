@@ -213,6 +213,65 @@ return `ProcessCancellationAcknowledgement` for the cancelled attempt. Mutable a
 reacquired inside the child through ordinary canonical operations. Nested declarations and protocols for a
 different root input type are rejected at the source site.
 
+A [parallel compensation group](README.md#reverse-independent-effects-together) lowers to
+an ordinary fork, an all-join and a choice. A `RequestProcessNode` with `settledResult`
+defines one nullable binding on every outgoing edge. A validated committed result
+supplies the concrete value. Definitive refusal supplies null. An unresolved request
+has no edge to the join. Targets must advertise `settledRequestResult`. Existing
+request nodes omit the field and require no new guarantee.
+
+On group refusal, `/partial/` nodes check each receipt before dispatch. On later
+failure, `/compensate/` nodes form a second fork and join. Both paths keep all prior
+dependencies until the relevant acknowledgements arrive. The group participates as
+one registration in the enclosing scope. For graph-size diagnostics its width equals
+the number of branches, including in a child scope transferred to a parent.
+
+Scoped request nodes carry `ProcessCompensationSite`. Forward sites retain root
+and declaring child identities. Each corrective site points to one forward node.
+Validation checks that the corrective payload actually reads that node's result
+binding and that all exits agree on the correction contract. Compilation retains
+the validated successors and correction protocols only for annotated plans.
+Inspection walks successors from live tokens to establish structural eligibility
+across ordinary waits. It never evaluates a guard or dispatches work.
+
+The inspector joins an emitted wait to the consumed reply via the wait registration,
+request emission, winning input and outcome branch. A shared partial sweep may start
+on refusal and continue after cancellation. `IssuedDuringCancellation` records that
+distinction at issuance, including across a restart. It defaults to false and is
+omitted in that case. The optional durable operation ledger adds resolution evidence
+without replacing the winning reply as the authority for commitment.
+
+Compensation metadata participates in the definition fingerprint. Give changed
+definitions a new revision and retain the original plan for existing attempts.
+Unannotated requests omit the optional site. Inspection never guesses associations
+from generated IDs, contract names, payloads or timestamps.
+
+For a scope whose effects have typed corrections, use
+[`CompensateOnCancellation`](README.md#cancel-a-shipment-with-confirmed-receipts).
+Each request outcome declares a normal continuation and an optional `onCancellation`
+continuation. The compiler requires complete coverage and the `receiptCancellation`
+interpreter guarantee. Existing definitions omit this member.
+
+For a cancellable group the all-join owns a single `onCancellation` route and a role.
+Targets must also advertise `parallelReceiptCancellation`. Each member settles one
+request directly at that join. The fork must permit all branches to start within
+one activation so a deferred-admission cut cannot leave an empty set of waits.
+A ready forward member with no emission binds absence
+without fabricating a provider reply. An emitted member must settle against its original
+identity. The join selects recovery only after every member reaches the barrier.
+A correction group runs every member even while cancelling. A partial sweep shares
+its requests with the ordinary refusal path and switches only its remaining suffix.
+
+Acceptance retains the causal command, active requests and attempt in the continuation.
+During `Compensating`, the durable store admits only outstanding emissions.
+For a sequential step a reply selects
+one edge after normal contract validation. A late success binds its own receipt before
+undoing the current request. A refusal skips that correction. Both paths share the
+remaining reversals for earlier confirmed effects. For N consecutive paired effects,
+cancellation adds N late-receipt corrections and N − 1 shared corrections. Returning
+through that path closes control as `Cancelled`. Failure closes it as `CancellationFailed`.
+No additional scheduler or persisted stack is involved.
+
 Typed Request protocols can also project heterogeneous terminal outcomes into an ordinary closed C# family:
 
 ```csharp
