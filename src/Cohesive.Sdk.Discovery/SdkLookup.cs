@@ -11,7 +11,9 @@ namespace Cohesive.Sdk.Discovery;
 
 internal sealed record SdkMember(string Package, string Version, string Namespace, string Signature, string? Summary, bool Optional);
 internal sealed record SdkSearch(ImmutableArray<SdkMember> Items, int Total, int? NextOffset, int IndexedPackages,
-    ImmutableArray<SdkMember> Related);
+    ImmutableArray<SdkMember> Related,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Guidance);
 
 // Metadata only. Never probe the global cache, resolve caller paths or run code from the workspace.
 internal sealed class SdkLookup
@@ -75,8 +77,20 @@ internal sealed class SdkLookup
         var page = matches.Skip(offset).Take(limit).ToArray();
         return new([.. page.Select(Describe)], matches.Length,
             offset < matches.Length - page.Length ? offset + page.Length : null, current.Libraries.Count,
-            [.. Related(page, name).Select(Describe)]);
+            [.. Related(page, name).Select(Describe)],
+            offset == 0 && page.Any(hit => SuggestService(hit.Library.Pin.Id, hit.Member)) ? SdkCatalog.ServiceHint : null);
     }
+
+    // Suggest the service only on verified hits, never on arbitrary query text or later pages.
+    static bool SuggestService(string package, ISymbol member) => (package, member.Name) switch
+    {
+        ("Cohesive.Integrations", "BindIdempotentJson" or "RequestEffect") => true,
+        ("Cohesive.Adapters.Postgres.Integrations", "DeliverFrom") => true,
+        ("Cohesive.Transitions", "Requires" or "CreatesFrom") => true,
+        ("Cohesive.Adapters.Postgres", "InTransactionAsync" or "PrepareTransition" or "PostgresLocalTransaction") => true,
+        ("Cohesive.Adapters.Postgres", "ApplyAsync") => member.ContainingType?.Name == "PostgresLocalTransition",
+        _ => false
+    };
 
     static SdkMember Describe((Library Library, ISymbol Member) match)
     {
