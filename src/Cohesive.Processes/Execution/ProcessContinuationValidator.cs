@@ -1009,7 +1009,9 @@ public static class ProcessContinuationValidator
             // Authored cancellation closes normal tokens before the Process becomes terminal:
             // propagated children and the finalizer still own work. ValidateCancellationFinalization
             // independently checks the exact intent, phase, and closure of every normal token.
-            var attemptAllowsAbortedFork = state.CancellationFinalization is not null || state.Terminal is
+            // Receipt cancellation keeps the coordinator parked while parallel effects settle.
+            var attemptAllowsAbortedFork = (!plan.HasReceiptCancellation && state.CancellationFinalization is not null)
+                || state.Terminal is
             {
                 Kind: ExecutionTerminalOutcomeKind.Failed
                     or ExecutionTerminalOutcomeKind.Cancelled
