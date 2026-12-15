@@ -60,16 +60,21 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
 
     readonly Func<RelationQueryInputId, bool>? retainDependency;
 
-    internal ImmutableSortedDictionary<string, SourceQuery> SourceQueries
+    readonly bool sourceOnlyStore;
+    string Documents => sourceOnlyStore ? "cohesive_root_source_documents" : "cohesive_root_documents";
+
+    internal (ImmutableSortedDictionary<string, SourceQuery> Queries, bool SeparateDocuments) SourceStorage
     {
         init
         {
-            sourceQueries = value;
+            sourceQueries = value.Queries;
+            sourceOnlyStore = value.SeparateDocuments && !StoresDependencies;
             // A persisted writer must never bind to a generation that omitted its dependency rows.
-            if (value.Count == 0) return;
-            retainDependency = value.Count == routes.Count ? static _ => false : input => !value.ContainsKey(input.Value);
+            if (sourceQueries.Count == 0) return;
+            retainDependency = !StoresDependencies ? static _ => false : input => !sourceQueries.ContainsKey(input.Value);
+            var profile = sourceOnlyStore ? "cohesive/rooted/source/isolated/v1" : "cohesive/rooted/source/v1";
             revision = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-                new { Profile = "cohesive/rooted/source/v1", revision, Queries = value })));
+                new { Profile = profile, revision, Queries = sourceQueries })));
         }
     }
 
@@ -134,7 +139,11 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         keyColumn = rootKey;
         routes = CompileRoutes(relation.Plan.InputContract.Traversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
-            limits, schema, storageSchema, maxReplayRounds) { GroupDependenciesByRoot = GroupDependenciesByRoot, SourceQueries = sourceQueries };
+            limits, schema, storageSchema, maxReplayRounds)
+        {
+            GroupDependenciesByRoot = GroupDependenciesByRoot,
+            SourceStorage = (sourceQueries, sourceOnlyStore)
+        };
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
         view = name;
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
@@ -240,6 +249,17 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             throw new InvalidOperationException($"Unsupported rooted view schema version {version}.");
         if (GroupDependenciesByRoot && version is not 4)
             await InstallGroupedDependencies(ct);
+        // Keep the dependency FK on the standard table. Fully source-backed generations
+        // need only one cascade from the generation, with no per-document child probes.
+        if (sourceOnlyStore)
+        {
+            await using var install = Command($"""
+                create table if not exists {store}.cohesive_root_source_documents (
+                    scope uuid references {store}.cohesive_root_generations on delete cascade,
+                    root text collate "C", body jsonb, primary key(scope, root));
+                """);
+            await install.ExecuteNonQueryAsync(ct);
+        }
         await transaction.CommitAsync(ct);
     }
 
@@ -621,7 +641,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     {
         await using var command = Command($"""
             select d.body::text from {store}.cohesive_root_generations g
-            left join {store}.cohesive_root_documents d on d.scope=g.id and d.root=$3
+            left join {store}.{Documents} d on d.scope=g.id and d.root=$3
             where g.name=$1 and g.revision=$2 and g.last_root is null
             """, view, revision, root);
         return await command.ExecuteScalarAsync(ct) switch
@@ -748,10 +768,10 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         // missing documents so the foreign key retains dependencies for surviving roots.
         await using var batch = new NpgsqlBatch(sql);
         if (present.Count != ids.Count)
-            Add(batch, $"delete from {store}.cohesive_root_documents where scope=$1 and root=any($2)",
+            Add(batch, $"delete from {store}.{Documents} where scope=$1 and root=any($2)",
                 generation, ids.Except(present, StringComparer.Ordinal).ToArray());
         Add(batch, $"""
-            insert into {store}.cohesive_root_documents
+            insert into {store}.{Documents}
             select $1, root, body from jsonb_to_recordset($2::jsonb) d(root text, body jsonb)
             on conflict (scope, root) do update set body=excluded.body
             """, generation, JsonSerializer.Serialize(present.Select(root => new { root, body = bodies.GetValueOrDefault(root) })));

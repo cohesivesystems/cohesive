@@ -35,7 +35,7 @@ public sealed partial class PostgresRepositoryConformanceTests
                         return keys.Select(id => new LeftRow(id, label)).ToArray();
                     })
                     .Table<RightRow>("rights", r => r.Id);
-                if (direct) tables.UseSourceLookups();
+                if (direct) tables.UseSourceLookups(separateDocuments: true);
                 return tables.Open("mixed", plan, d => d.Id);
             }
             await Execute($"create index on {schema}.pairs(left_id,id)");
@@ -93,7 +93,9 @@ public sealed partial class PostgresRepositoryConformanceTests
                 .Table<LeftRow>("lefts", r => r.Id)
                 .Table<RightRow>("rights", r => r.Id);
             var partialView = Tables().UseSourceLookup<LeftRow>().Open("direct", plan, d => d.Id);
-            var view = Tables().UseSourceLookups().Open("direct", plan, d => d.Id);
+            var legacy = Tables().UseSourceLookups().Open("direct", plan, d => d.Id);
+            var view = Tables().UseSourceLookups(separateDocuments: true).Open("direct", plan, d => d.Id);
+            Assert.NotEqual(legacy.Revision, view.Revision);
             Assert.NotEqual(partialView.Revision, view.Revision);
             Assert.Equal(plan.TraversalInput<LeftRow>().Value, Assert.Single(partialView.SourceLookupInputs));
             await Execute($"""
@@ -106,7 +108,18 @@ public sealed partial class PostgresRepositoryConformanceTests
             await Execute($"insert into {schema}.rights values ('é:x','Stored')");
             Assert.Equal(1, await partialView.ApplyAsync<RightRow>(null, new("é:x", "Stored")));
             Assert.Equal("Stored", (await partialView.GetAsync("a"))!.Right);
+            Assert.Equal(5, await legacy.BackfillAsync());
+            await view.InitializeAsync();
+            Assert.Equal("Stored", (await legacy.GetAsync("a"))!.Right);
             Assert.Equal(5, await view.BackfillAsync());
+            Assert.Equal(5, await view.BackfillAsync());
+            await using var documents = new NpgsqlCommand($"select count(*) from {schema}.cohesive_root_source_documents", sql);
+            Assert.Equal(5L, await documents.ExecuteScalarAsync());
+            var orphan = await Assert.ThrowsAsync<PostgresException>(() => Execute($"""
+                insert into {schema}.cohesive_root_dependencies
+                select scope,'input','lookup',root from {schema}.cohesive_root_source_documents limit 1
+                """));
+            Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, orphan.SqlState);
             await Execute($"update {schema}.lefts set id='new'");
             Assert.Equal(5, await view.ApplyAsync<LeftRow>(new("é:x", "Left"), new("new", "Left")));
             Assert.Null((await view.GetAsync("a"))!.Left);
@@ -116,6 +129,8 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.Null((await view.GetAsync("b"))!.Left);
             await using var count = new NpgsqlCommand($"select count(*) from {schema}.cohesive_root_dependencies", sql);
             Assert.Equal(0L, await count.ExecuteScalarAsync());
+            Assert.Equal(5, await partialView.BackfillAsync());
+            Assert.Equal(0L, await documents.ExecuteScalarAsync());
         }
         finally
         {

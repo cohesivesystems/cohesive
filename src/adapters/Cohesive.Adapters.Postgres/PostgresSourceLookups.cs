@@ -16,10 +16,18 @@ public sealed partial class PostgresRootedTables<TRoot>
     /// Unsupported paths retain stored dependencies. Requires indexed source keys, stable mappings
     /// and reliable delivery of every owner change including both images of a move. A delayed event
     /// can leave the previous owner stale until that event arrives. Rebuild before switching writers.</summary>
-    public PostgresRootedTables<TRoot> UseSourceLookups()
+    public PostgresRootedTables<TRoot> UseSourceLookups() => UseSourceLookups(false);
+
+    bool separateDocuments;
+
+    /// <summary>As UseSourceLookups(), optionally isolate documents when every traversal
+    /// can use source lookups. Initialize and rebuild before switching writers.
+    /// Mixed plans continue to use the standard document and dependency tables.</summary>
+    public PostgresRootedTables<TRoot> UseSourceLookups(bool separateDocuments)
     {
         if (built) throw new InvalidOperationException("The view is already bound.");
         sourceLookups = true;
+        this.separateDocuments = separateDocuments;
         return this;
     }
 
