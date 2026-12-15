@@ -43,7 +43,7 @@ def inventory : Transition InventoryItem AdjustStock StockOutcome StockChanged w
   action := transition {
     require 1 <= cmd.quantity else .invalidQuantity;
     require cmd.change == .release || cmd.quantity <= entity.available else .insufficientStock;
-    require cmd.change == .reserve || cmd.quantity <= expr(.lit maxStock) - entity.available else .capacityExceeded;
+    require cmd.change == .reserve || cmd.quantity <= maxStock - entity.available else .capacityExceeded;
     emit { partition := entity.partition, sku := entity.sku, change := cmd.change, quantity := cmd.quantity };
     if cmd.change == .reserve then {
       set available := entity.available - cmd.quantity;
@@ -54,13 +54,12 @@ def inventory : Transition InventoryItem AdjustStock StockOutcome StockChanged w
     }
   }
 
-def items : EntityModule where
-  «schema» := InventoryItem.schema
-  root := InventoryItem
-  invariant := transitionExpr% 0 <= entity.available && entity.available <= expr(.lit maxStock)
-  seeds := [("sku1", "west", 5, ()), ("sku1", "east", maxStock, ())]
+def items : EntityModule := entityModule InventoryItem {
+  invariant := transitionExpr% 0 <= entity.available && entity.available <= maxStock
+  seeds := [row{ sku := "sku1", partition := "west", available := 5 }, row{ sku := "sku1", partition := "east", available := maxStock }]
   transitions := [inventory]
   queries := [inventoryRead.query]
+}
 
 def inventoryApp : Application where
   id := "examples/inventory"

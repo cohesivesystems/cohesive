@@ -491,7 +491,7 @@ source row supplies the partition. `Reference.same_partition` proves that a
 matching target has that partition. A reference denotes a typed key and
 makes no claim about whether the row exists.
 
-Declare the module root using `root := .declared Reservation [reservationOrder, reservationItem]`.
+Declare the module with `entityModule Reservation references [reservationOrder, reservationItem] { … }`.
 Its seeds are rows. The exporter derives each ID and collects the root and
 its direct targets in canonical ID order. Both export and runtime admission
 reject key writes, including writes in branches. The portable target currently
@@ -499,6 +499,42 @@ supports one root per module and no refinements on reference targets.
 See the [partitioned HTTP example](../rust/README.md#partitioned-entities).
 Run `lake build Examples.Fulfillment` followed by
 `lake env lean Tests/Entities.lean` for the positive and negative type checks.
+
+### Entity modules and named rows
+
+With `open Cohesive Cohesive.Portable`, use `entityModule` to infer the
+schema from a declared entity or an external binding. The module still
+checks the owner of each transition, query and creation template. For
+example, after importing [Inventory](Examples/Inventory.lean) and opening
+`Cohesive.TransitionSyntax`, a small module can reuse its command.
+
+```lean
+def demo := entityModule InventoryItem {
+  invariant := transitionExpr% 0 <= entity.available && entity.available <= maxStock
+  seeds := [
+    row{ sku := "sku1", partition := "west", available := 5 },
+    row{ partition := "east", available := maxStock, sku := "sku1" }]
+  transitions := [inventory]
+  queries := [inventoryRead.query]
+}
+```
+
+Write `row{` without a space before the opening brace. The surrounding
+`Record` type supplies the shape. Fields can appear in any order and each
+must occur exactly once. A seed on an external binding keeps its separate
+key, as in `("ready", row{ Active := false, RemainingBlockers := 0, Label := "pending" })`.
+Use the same syntax for an initializer or a standalone value with an
+explicit type. Refinement and invariant checks still run during export.
+
+```lean
+def west : Record InventoryItem.schema.shape :=
+  row{ available := 5, sku := "sku1", partition := "west" }
+
+example : west = ("sku1", "west", 5, ()) := rfl
+```
+
+[Authoring proofs](Examples/Proofs/Authoring.lean) check that these forms
+reduce to the ordinary records, modules and typed expressions.
 
 ### Inspect the entity before encoding
 
@@ -645,12 +681,11 @@ def markReleased : Transition Reservation MarkReleased ReleaseResult Reservation
     return .marked
   }
 
-def reservations : EntityModule where
-  schema := Reservation.schema
-  root := .declared Reservation [reservationOrder, reservationItem]
-  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= expr(.lit Int32.maxValue.toInt)
+def reservations := entityModule Reservation references [reservationOrder, reservationItem] {
+  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= lit(Int32.maxValue.toInt)
   seeds := [sample "west", sample "east"]
   transitions := [markReleased]
+}
 
 def markReleasedApp : Application where
   id := "examples/fulfillment"
@@ -839,7 +874,11 @@ Write paths are relative to the entity, as in
 `set address.city := cmd.destination.city;`.
 
 Expressions support Booleans, integers, strings, parentheses, `+`, `-`, `==`,
-`<=`, `&&` and `||`. Use `expr(predicate)` to splice an existing typed `Expr`.
+`<=`, `&&` and `||`. A bare name such as `maxStock` embeds a Lean scalar
+value (`Int`, `Nat` converted to `Int`, `Bool`, `String` or `Case`).
+Dotted names select fields. Use `lit(Int32.maxValue.toInt)` for a qualified
+value or `lit(...)` for a computed scalar. The portable model contains the
+resulting literal. Use `expr(predicate)` to splice an existing typed `Expr`.
 Named paths require concrete shapes with unambiguous field names at elaboration
 time. For abstract shapes, pass typed paths to the constructors directly.
 

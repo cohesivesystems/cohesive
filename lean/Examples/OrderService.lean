@@ -16,7 +16,7 @@ def orderRead : Get Order where
 def draftOrder : IR.Create Order where
   id := "orders/create"
   revision := 1
-  initial := ("", orderRead.partition, OrderStatus.member "draft", ())
+  initial := row{ id := "", partition := orderRead.partition, status := OrderStatus.member "draft" }
 
 /-- The standalone service also emits the submitted order key. -/
 def OrderSubmitted := shape {
@@ -37,14 +37,12 @@ def orderService : Transition Order Shape.nil SubmissionResult OrderSubmitted wh
     return .submitted
   }
 
-def orders : EntityModule where
-  schema := Order.schema
-  root := Order
+def orders := entityModule Order {
   invariant := .lit true
-  seeds := []
   transitions := [orderService]
   queries := [orderRead.query]
   creates := [draftOrder]
+}
 
 def orderServiceApp : Application where
   id := "examples/order-service"

@@ -17,17 +17,17 @@ the empty ID when it commits a new order in the local partition. -/
 def draft : IR.Create Order where
   id := "orders/create"
   revision := 1
-  initial := ("", "local", OrderStatus.member "draft", ())
+  initial := row{ id := "", partition := "local", status := OrderStatus.member "draft" }
 
 /-- Register the shared order summary once. The fulfillment workflow can
-check for an order through the same query served by both public adapters. -/
-def orders : EntityModule where
-  schema := Order.schema
-  root := Order
+check for an order through the same query served by both public adapters.
+The schema and operation ownership follow from the Order root. -/
+def orders := entityModule Order {
   invariant := .lit true
   transitions := [submit]
   queries := [orderSummary]
   creates := [draft]
+}
 
 abbrev maxUnits := Int32.maxValue.toInt
 
@@ -61,7 +61,7 @@ def reserve : Transition InventoryItem Adjust ReserveResult :=
 /-- Compensate a reservation within capacity. Only the workflow exposes this action. -/
 def release : Transition InventoryItem Adjust ReleaseResult :=
   transition "inventory/release" 1 fun item adjustment => do
-    require item.available <= expr(.lit maxUnits) - adjustment.quantity else .overflow
+    require item.available <= maxUnits - adjustment.quantity else .overflow
     set available := item.available + adjustment.quantity
     return .released
 
@@ -72,10 +72,9 @@ def stockSummary := query InventoryItem "inventory/summary" 1 {
   }
 }
 
-def stock : EntityModule where
-  schema := InventoryItem.schema
-  root := InventoryItem
-  invariant := transitionExpr% 0 <= entity.available && entity.available <= expr(.lit maxUnits)
-  seeds := [("sku1", "local", 5, ())]
+def stock := entityModule InventoryItem {
+  invariant := transitionExpr% 0 <= entity.available && entity.available <= maxUnits
+  seeds := [row{ sku := "sku1", partition := "local", available := 5 }]
   transitions := [reserve, release]
   queries := [stockSummary]
+}

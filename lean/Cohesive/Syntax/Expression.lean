@@ -58,7 +58,7 @@ declare_syntax_cat projectionFields
 syntax "{" (ident ":=" cohesiveExpr),* "}" : projectionFields
 /-- Build an object expression from a projection, including a record event. -/
 syntax projectionFields : cohesiveExpr
-/-- Select a field with a qualified path such as `cmd.quantity`. -/
+/-- A bare Lean value such as `maxStock`, or a field path such as `cmd.quantity`. -/
 syntax ident : cohesiveExpr
 /-- Resolve `.member` by semantic ID in the expected enum. -/
 syntax "." ident : cohesiveExpr
@@ -74,7 +74,7 @@ syntax &"true" : cohesiveExpr
 syntax &"false" : cohesiveExpr
 /-- Group an expression to override the default precedence. -/
 syntax "(" cohesiveExpr ")" : cohesiveExpr
-/-- Embed a typed expression term with `expr(...)`. Other function names are rejected. -/
+/-- Embed a Lean value with `lit(...)` or an existing typed expression with `expr(...)`. -/
 syntax ident "(" term ")" : cohesiveExpr
 /-- Add integer operands. Portable execution requires a safe intermediate result. -/
 syntax:65 cohesiveExpr:65 " + " cohesiveExpr:66 : cohesiveExpr
@@ -88,6 +88,23 @@ syntax:50 cohesiveExpr:51 " == " cohesiveExpr:51 : cohesiveExpr
 syntax:50 cohesiveExpr:51 " <= " cohesiveExpr:51 : cohesiveExpr
 /-- Short-circuit AND evaluates the second operand only if the first is true. -/
 syntax:35 cohesiveExpr:36 " && " cohesiveExpr:35 : cohesiveExpr
+
+/-- Infer the portable scalar from the Lean value, even on the left of equality
+where there may be no expected contract yet. The elaborated term is a literal. -/
+scoped elab "scalarLit% " v:term:max : term => withRef v do
+  let value ← elabTerm v none
+  let ty ← whnf (← inferType value)
+  let (kind, arg) ←
+    if ty.isConstOf ``Int then pure (Lean.mkConst ``integer, value)
+    else if ty.isConstOf ``Nat then pure (Lean.mkConst ``integer, ← mkAppM ``Int.ofNat #[value])
+    else if ty.isConstOf ``Bool then pure (Lean.mkConst ``flag, value)
+    else if ty.isConstOf ``String then pure (Lean.mkConst ``text, value)
+    else if ty.isAppOfArity ``Case 1 then pure (mkApp (Lean.mkConst ``enumeration) ty.appArg!, value)
+    else throwError "expected a scalar constant, got {ty}"
+  -- The enclosing transition, workflow or query supplies both row shapes.
+  let shape := Lean.mkConst ``Shape
+  return mkApp4 (Lean.mkConst ``Cohesive.Expr.lit) (← mkFreshExprMVar shape)
+    (← mkFreshExprMVar shape) kind arg
 
 /-- Lower an expression using the enclosing DSL's field resolution rule. -/
 partial def lowerWith (resolve : Ident → MacroM Term) (e : TSyntax `cohesiveExpr) :
@@ -107,9 +124,13 @@ partial def lowerWith (resolve : Ident → MacroM Term) (e : TSyntax `cohesiveEx
   | `(cohesiveExpr| - $v:num) => `(Expr.lit (k := integer) (-$v))
   | `(cohesiveExpr| $v:num) => `(Expr.lit (k := integer) $v)
   | `(cohesiveExpr| $fn:ident($v:term)) =>
-    if fn.getId.eraseMacroScopes == `expr then pure v else Macro.throwErrorAt fn "expected expr(...)"
+    match fn.getId.eraseMacroScopes with
+    | `lit => `(scalarLit% ($v))
+    | `expr => pure v
+    | _ => Macro.throwErrorAt fn "expected lit(...) or expr(...)"
   | `(cohesiveExpr| ($v:cohesiveExpr)) => go v
-  | `(cohesiveExpr| $id:ident) => resolve id
+  | `(cohesiveExpr| $id:ident) =>
+    if id.getId.eraseMacroScopes.isAtomic then `(scalarLit% $id) else resolve id
   | `(cohesiveExpr| $a:cohesiveExpr + $b:cohesiveExpr) => `(Expr.add $(← go a) $(← go b))
   | `(cohesiveExpr| $a:cohesiveExpr - $b:cohesiveExpr) => `(Expr.sub $(← go a) $(← go b))
   | `(cohesiveExpr| $a:cohesiveExpr || $b:cohesiveExpr) => `(Expr.choose $(← go a) (.lit true) $(← go b))

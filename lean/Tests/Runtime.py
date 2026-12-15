@@ -715,7 +715,9 @@ def store : Application""").replace("[check, fulfill, ready]", "[check, fulfill,
                     .replace("workflows := [check, fulfill, ready]", "workflows := [check, fulfill, ready, batch, eitherRow]")
                     .replace("endpoints := [", '''endpoints := [
     .post "batch" "/batch" batch, .post "either" "/either" eitherRow,''')
-                    .replace('("sku1", "local", 5, ())', '("sku1", "local", 5, ()), ("sku2", "local", 5, ())'))
+                    .replace('row{ sku := "sku1", partition := "local", available := 5 }',
+                             'row{ sku := "sku1", partition := "local", available := 5 }, '
+                             'row{ sku := "sku2", partition := "local", available := 5 }'))
     run(CLI, "build", "--browser", temp, alternate, error="workflow.units: unbounded integer")
     run(CLI, "build", temp, alternate)
     revision = json.loads(alternate.read_bytes())["sha256"]
@@ -992,7 +994,7 @@ def check_inventory(directory):
     # Rebind the same root, rename a projected field and change the route in Lean only.
     source = entry.read_text()
     alternate = directory / "East.lean"
-    alternate.write_text(source.replace('partition := "west"', 'partition := "east"')
+    alternate.write_text(source.replace('  partition := "west"\n', '  partition := "east"\n')
                          .replace('"/inventory/{id}"', '"/count/{id}"')
                          .replace("select { sku := entity.sku, available := entity.available }",
                                   "select { sku := entity.sku, units := entity.available }"))

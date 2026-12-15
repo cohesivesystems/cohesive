@@ -8,18 +8,22 @@ namespace Cohesive.RelationSyntax
 open Lean Elab Term Meta
 open scoped ExpressionSyntax
 
+/-- Collect the matching rows of an enrichment into a named projection. -/
 scoped syntax "collect" projectionFields : cohesiveExpr
+/-- Collect from a specified relation using a row predicate and projection. -/
 scoped syntax "collect" "from" ident "on" cohesiveExpr "select" projectionFields : cohesiveExpr
 
+/-- Select a value from the unique matching row. -/
 scoped syntax "lookup" "from" ident "on" cohesiveExpr "expect" "exactlyOne"
   "select" cohesiveExpr : cohesiveExpr
+/-- Use the fallback when no row matches and reject multiple matches. -/
 scoped syntax "lookup" "from" ident "on" cohesiveExpr "expect" "atMostOne"
   "select" cohesiveExpr "otherwise" cohesiveExpr : cohesiveExpr
+/-- Return the projected list of all matches, including an empty list. -/
 scoped syntax "lookup" "from" ident "on" cohesiveExpr "expect" "many"
   "select" projectionFields : cohesiveExpr
 
--- Report a misplaced label before it prevents inference of the input bindings.
--- For an inferred intermediate shape, the name instead determines the output.
+/-- Check output field order when an expected shape is known, otherwise infer the label. -/
 scoped elab "projectField% " id:ident "(" v:term ")" "(" tail:term ")" : term <= expected => do
   let key := Schema.label id
   let ty ← whnf (← instantiateMVars expected)
@@ -66,6 +70,7 @@ scoped macro "mapping" fs:projectionFields : term =>
 /-- A checked lookup with an explicit policy for missing rows. -/
 scoped syntax "enrichment" "{" "on" cohesiveExpr "expect" "exactlyOne"
   "select" projectionFields "}" : term
+/-- Use the second projection when the optional lookup has no match. -/
 scoped syntax "enrichment" "{" "on" cohesiveExpr "expect" "atMostOne"
   "select" projectionFields "otherwise" projectionFields "}" : term
 
@@ -149,9 +154,9 @@ private def joinFields (left : Ident) (right : Option Ident)
     (fs : TSyntax `projectionFields) : MacroM Term :=
   buildFields fs fun _ => projectWith (boundExpr left right)
 
--- Required fields see only the left row. The optional projection runs
--- on a matching pair, and therefore can safely read either binding.
+/-- The required and optional record projections of a left join. -/
 declare_syntax_cat joinOutput
+/-- Project the left row and name the optional match, defaulting to `matched`. -/
 scoped syntax "select" projectionFields &"optional" (ident)? projectionFields : joinOutput
 
 private def joinOutputTerms (l r : Ident) (output : TSyntax `joinOutput) :
@@ -174,8 +179,11 @@ scoped macro "relation" db:term:max "{"
 
 /- Parameterized catalog queries. A source plan receives the same parameters.
    A nested plan receives only the named argument projection at its binding. -/
+/-- Source of a parameterized catalog query. -/
 declare_syntax_cat catalogInput
+/-- Scan a declared entity in the current catalog. -/
 scoped syntax "in" term:max : catalogInput
+/-- Compose with a plan that accepts the same parameters. -/
 scoped syntax "of" term:max : catalogInput
 private def queryInput (db params : Term) (src : TSyntax `catalogInput) : MacroM Term := do
   let base ← match src with
@@ -184,16 +192,27 @@ private def queryInput (db params : Term) (src : TSyntax `catalogInput) : MacroM
     | _ => Macro.throwUnsupported
   `(($base : Catalog.Plan $db $params _))
 
+/-- How to observe a correlated subquery for each outer row. -/
 declare_syntax_cat catalogObservation
+/-- Require exactly one result row. -/
 scoped syntax "scalar" : catalogObservation
+/-- Preserve all result rows as a collection. -/
 scoped syntax "collect" : catalogObservation
+/-- Observe whether at least one row exists. -/
 scoped syntax "exists" : catalogObservation
+/-- A field of a grouped or global result. -/
 declare_syntax_cat catalogMeasure
+/-- Select a field from the group key. -/
 scoped syntax ident : catalogMeasure
+/-- Reduce the rows, optionally filtering inputs to this measure only. -/
 scoped syntax ident "(" (cohesiveExpr)? ")" ("where" cohesiveExpr)? : catalogMeasure
+/-- Final projection, join or aggregation of a catalog query. -/
 declare_syntax_cat catalogOutput
+/-- Project fields from each row. -/
 scoped syntax "select" projectionFields : catalogOutput
+/-- Preserve unmatched left rows with an absent right projection. -/
 scoped syntax "leftJoin" ident catalogInput "on" cohesiveExpr joinOutput : catalogOutput
+/-- Reduce groups or the entire input and optionally filter the summaries. -/
 scoped syntax ("groupBy" projectionFields &"into" ident)?
   "aggregate" "{" (ident ":=" catalogMeasure),+ "}"
   (&"having" ident "=>" cohesiveExpr)? : catalogOutput
@@ -225,28 +244,16 @@ private def reduction (row param : Ident) (key : Option Ident)
 
 -- Reorder only the invocation projection. Output order is part of the result
 -- contract, whereas arguments bind by name at both top-level and child calls.
+/-- Named inputs for a parameterized plan. -/
 declare_syntax_cat namedArguments
+/-- Associate each parameter name with a term for its argument. -/
 scoped syntax "{" (ident ":=" term),* "}" : namedArguments
+/-- Resolve named arguments in the parameter shape's declaration order. -/
 scoped elab "queryArgs%" fs:namedArguments : term <= expected => do
   let `(namedArguments| { $[$names:ident := $values:term],* }) := fs | throwUnsupportedSyntax
   let ty ← whnf (← instantiateMVars expected)
   unless ty.isAppOfArity ``Projection 2 do throwError "expected query arguments"
-  let mut cursor := ty.appArg!
-  let mut remaining := names.zip values
-  let mut ordered := #[]
-  while true do
-    let node ← whnf cursor
-    if node.isAppOf ``Shape.nil then break
-    unless node.isAppOfArity ``Shape.field 3 do throwError "expected a concrete parameter shape"
-    let #[label, _, tail] := node.getAppArgs | unreachable!
-    let .lit (.strVal key) ← whnf label | throwError "expected a named parameter"
-    let some i := remaining.findIdx? (fun (n, _) => Schema.label n == key)
-      | throwError "missing query argument '{key}'"
-    ordered := ordered.push remaining[i]!
-    remaining := remaining.eraseIdxIfInBounds i
-    cursor := tail
-  if let some (n, _) := remaining[0]? then
-    throwErrorAt n "unexpected query argument '{Schema.label n}'"
+  let ordered ← Schema.orderFields ty.appArg! names values "query argument"
   let mut result ← `(Projection.nil)
   for (name, value) in ordered.reverse do
     result ← `(Projection.cons (name := $(quote (Schema.label name))) $value $result)
@@ -328,9 +335,13 @@ scoped macro "runQuery" plan:term:max snapshot:term:max partition:term:max
     (ExpressionSyntax.lowerWith fun id => Macro.throwErrorAt id "expected a closed argument") args
   `(Catalog.Plan.run $plan $snapshot $partition $values)
 
+/-- A positive query over one snapshot. -/
 declare_syntax_cat relationBody
+/-- Read all input rows. -/
 scoped syntax "scan" : relationBody
+/-- Optionally filter the source before projecting its rows. -/
 scoped syntax "from" term:max ("where" cohesiveExpr)? "select" projectionFields : relationBody
+/-- Project pairs of rows satisfying the join predicate. -/
 scoped syntax "from" term:max "join" term:max "on" cohesiveExpr
   "select" projectionFields : relationBody
 

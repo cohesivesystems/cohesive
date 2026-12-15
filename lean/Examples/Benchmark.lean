@@ -36,16 +36,15 @@ def takeStock : Transition InventoryItem Adjustment ReserveResult :=
 
 def putBack : Transition InventoryItem Adjustment ReleaseResult :=
   transition "fulfillment/release" 1 fun item cmd => do
-    require 1 <= cmd.quantity && item.available <= expr(.lit maxUnits) - cmd.quantity else .overflow
+    require 1 <= cmd.quantity && item.available <= maxUnits - cmd.quantity else .overflow
     set available := item.available + cmd.quantity
     return .released
 
-def inventory : EntityModule where
-  schema := InventoryItem.schema
-  root := InventoryItem
+def inventory := entityModule InventoryItem {
   invariant := stock.invariant
   transitions := [takeStock, putBack]
   queries := [stockSummary]
+}
 
 def Created := enum "fulfillment/created" 1 { created => "Created", invalid => "InvalidQuantity" }
 
@@ -54,11 +53,12 @@ def Created := enum "fulfillment/created" 1 { created => "Created", invalid => "
 def initial : IR.Create Reservation where
   id := "fulfillment/initial"
   revision := 1
-  initial := ("", "local", "pending", "pending", 1, false, ())
+  initial := row{ id := "", partition := "local", orderId := "pending",
+                  sku := "pending", quantity := 1, released := false }
 
 def recordLine : Transition Reservation Request Created :=
   transition "fulfillment/record" 1 fun _ input => do
-    require 1 <= input.quantity && input.quantity <= expr(.lit maxUnits) else .invalid
+    require 1 <= input.quantity && input.quantity <= maxUnits else .invalid
     set orderId := input.orderId
     set sku := input.sku
     set quantity := input.quantity
@@ -68,13 +68,13 @@ def byId := query Reservation "fulfillment/by-id" 1 {
   select { id := entity.id }
 }
 
-def reservations : EntityModule where
-  schema := Reservation.schema
-  root := .declared Reservation [reservationOrder, reservationItem]
-  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= expr(.lit maxUnits)
+/-- Resolve both keys inside the reservation's own partition. -/
+def reservations := entityModule Reservation references [reservationOrder, reservationItem] {
+  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= maxUnits
   transitions := [recordLine]
   queries := [byId]
   creates := [initial]
+}
 
 open scoped Cohesive.RelationSyntax
 

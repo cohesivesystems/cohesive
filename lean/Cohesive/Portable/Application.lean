@@ -40,6 +40,9 @@ inductive Binding (s : Schema) where
 
 instance : Coe (Entity s) (Binding s) := ⟨fun root => .declared root⟩
 
+/-- Infer the module schema from a binding, including externally keyed roots. -/
+abbrev Binding.schema {s : Schema} (_ : Binding s) := s
+
 /-- A command names the root. Its module owns the reference list. -/
 abbrev Binding.owner : Binding s → Binding s
   | .external name => .external name

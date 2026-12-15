@@ -23,6 +23,18 @@ one compact model on stdout. Keep traces and examples behind a separate entry mo
 
 namespace Cohesive.Portable
 
+/-- Declare the root once. Ordinary structure fields retain EntityModule's
+dependent types, including ownership of transitions, reads and initializers. -/
+scoped syntax "entityModule" ident (&"references" term:max)? term:max : term
+
+open Lean Parser.Term in
+macro_rules
+  | `(entityModule $root:ident $[references $refs:term]? { $fields:structInstField,* }) => do
+    let binding ← match refs with
+      | none => `($root)
+      | some links => `(Binding.declared $root $links)
+    `(({ «schema» := ($root).schema, root := $binding, $fields:structInstField,* } : EntityModule))
+
 /-- Resolve HTTP cases from the expected outcome type and check the complete table. -/
 syntax "respond" "{" (ident "=>" num),+ "}" : term
 open Lean in
