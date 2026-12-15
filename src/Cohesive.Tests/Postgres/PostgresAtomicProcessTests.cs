@@ -147,6 +147,12 @@ public sealed class PostgresAtomicProcessTests
     public void RejectionPolicyIsPerInvocationAndRequiresAtomicity()
     {
         var plan = RejectionPlan();
+        var options = ExecutionDefinitionJsonSerializer.CreateOptions();
+        var calls = plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>().ToArray();
+        var strict = System.Text.Json.JsonSerializer.SerializeToElement(calls.Single(n => n.Transition == Reserve.Reference), options);
+        var attempt = System.Text.Json.JsonSerializer.SerializeToElement(calls.Single(n => n.Transition == Confirm.Reference), options);
+        Assert.False(strict.TryGetProperty("returnRejection", out _));
+        Assert.True(attempt.GetProperty("returnRejection").GetBoolean());
         var json = ExecutionDefinitionJsonSerializer.Serialize(plan.Document);
         Assert.True(ProcessDefinitionDocuments.TryDeserialize(json, out _, out var restored).IsValid);
         Assert.Equal(plan.Definition, restored);
