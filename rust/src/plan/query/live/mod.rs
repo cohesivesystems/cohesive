@@ -133,17 +133,19 @@ impl PhysicalPlan<'_> {
         limits: QueryLimits,
     ) -> Check<Statement> {
         self.check_pin(pin)?;
-        let Strategy::Statement(stage) = &self.strategy else {
+        let Strategy::Statement(dialect) = &self.strategy else {
             return Err("live query requires one admitted database statement".into());
         };
-        let Action::Statement {
+        let [stage] = self.manifest.stages.as_slice() else {
+            return Err("expected one stage for the statement strategy".into());
+        };
+        let Action::Statement(crate::plan::codec::placement::Statement {
             statement,
             parameters,
             aggregate,
-            dialect,
-        } = &stage.action
+        }) = &stage.action
         else {
-            unreachable!("statement strategy")
+            return Err("expected a SQL statement stage".into());
         };
         if stage.location != driver.domain() || *dialect != driver.dialect() {
             return Err("database domain or dialect mismatch".into());

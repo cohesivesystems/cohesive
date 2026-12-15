@@ -1,34 +1,16 @@
 //! Policy grants permission to consider a placement. Only a successful
 //! adapter lowering supplies evidence that a particular query fits it.
-use super::{access::Lookup, adapter::Binding, batch::Batch, *};
-use serde::Serialize;
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Deployment {
-    policy: Policy,
-    consistency: Consistency,
-    bindings: Vec<Binding>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum Policy {
-    Memory,
-    DatabaseOnly,
-    BoundedMixed(Limits),
-}
-
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-enum Consistency {
-    SingleSnapshot,
-    Independent,
-}
+use super::{access::Lookup, batch::Batch, *};
+pub(super) use crate::plan::codec::placement::{
+    Action, AggregateContract, Limits, Parameter, Stage,
+};
+use crate::plan::codec::placement::{
+    Candidate, Consistency, Decision, Deployment, Location, Manifest, Policy, Rejection, VERSION,
+};
+use std::sync::OnceLock;
 
 /// Stable, machine-readable rejection attached to an occurrence in the
 /// logical tree. The enclosing report carries the Lean declaration.
-#[derive(Serialize)]
 pub(super) struct Issue {
     code: &'static str,
     node: String,
@@ -42,17 +24,6 @@ pub(super) fn reject(code: &'static str, node: &str, reason: impl Into<String>) 
         node: node.to_owned(),
         reason: reason.into(),
     }
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Limits {
-    pub rows: usize,
-    pub bytes: usize,
-    pub batch_size: usize,
-    pub round_trips: usize,
-    pub fan_out: usize,
-    pub output_rows: usize,
 }
 
 impl Limits {
@@ -74,89 +45,20 @@ impl Limits {
     }
 }
 
-/// Scope and user arguments are separate namespaces even if an argument
-/// happens to use the same spelling as the host's partition.
-#[derive(Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(super) enum Parameter {
-    Partition,
-    Argument(String),
-}
-
-/// A pushed group returns one complete JSON result or one failure.
-/// The input probe protects both work and exact accumulator bounds.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct AggregateContract {
-    pub max_input_rows: usize,
-    pub bounded_inputs: Vec<String>,
-    pub correlation: Option<&'static str>,
-    pub accumulator: &'static str,
-    pub result: &'static str,
-}
-
-/// Stage roots identify the logical subtree they cover. Auxiliary transfer
-/// steps have no independent logical operator.
-#[derive(Serialize)]
-pub(super) struct Stage {
-    pub node: &'static str,
-    pub location: String,
-    #[serde(flatten)]
-    pub action: Action,
-}
-
-#[derive(Serialize)]
-#[serde(
-    tag = "operation",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub(super) enum Action {
-    Evaluate {
-        work_limit: usize,
-    },
-    Statement {
-        // The versioned adapter profile is already included in the pin.
-        #[cfg(feature = "host")]
-        #[serde(skip)]
-        dialect: sql::Dialect,
-        statement: String,
-        parameters: Vec<Parameter>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        aggregate: Option<AggregateContract>,
-    },
-    Transfer {
-        fields: Vec<String>,
-    },
-    DistinctKeys {
-        field: String,
-    },
-    PartitionBatch {
-        key: String,
-        batch_size: usize,
-        max_key_bytes: usize,
-        fields: Vec<String>,
-    },
-    OrderedLeftJoin {
-        limits: Limits,
-        work_limit: usize,
-    },
-}
-
 impl Stage {
     pub(super) fn local(node: &'static str, action: Action) -> Self {
         Self {
-            node,
+            node: node.into(),
             location: "memory".into(),
             action,
         }
     }
 
-    fn decision(&self) -> Option<&'static str> {
+    fn decision(&self) -> Option<Decision> {
         match self.action {
-            Action::Evaluate { .. } => Some("native"),
-            Action::Statement { .. } | Action::PartitionBatch { .. } => Some("constrained"),
-            Action::OrderedLeftJoin { .. } => Some("composed"),
+            Action::Evaluate { .. } => Some(Decision::Native),
+            Action::Statement(_) | Action::PartitionBatch { .. } => Some(Decision::Constrained),
+            Action::OrderedLeftJoin { .. } => Some(Decision::Composed),
             Action::Transfer { .. } | Action::DistinctKeys { .. } => None,
         }
     }
@@ -164,7 +66,7 @@ impl Stage {
 
 pub(super) enum Strategy {
     Memory,
-    Statement(Box<Stage>),
+    Statement(sql::Dialect),
     Split(Batch),
     Unavailable,
 }
@@ -174,13 +76,14 @@ pub(super) enum Strategy {
 pub struct PhysicalPlan<'q> {
     pub(super) query: &'q QueryPlan,
     pub(super) strategy: Strategy,
-    report: Json,
+    pub(super) manifest: Manifest,
+    report: OnceLock<Json>,
 }
 
 impl PhysicalPlan<'_> {
     /// Return deterministic, parameter-free evidence suitable for review.
     pub fn explain(&self) -> &Json {
-        &self.report
+        self.report.get_or_init(|| json!(self.manifest))
     }
 
     /// Whether the deployment satisfies the selected physical recipe.
@@ -198,7 +101,7 @@ impl PhysicalPlan<'_> {
 
     /// SHA-256 over logical identity, planning profile, policy, mappings and decision.
     pub fn fingerprint(&self) -> &str {
-        self.report["physical"].as_str().expect("planner digest")
+        &self.manifest.physical
     }
 }
 
@@ -217,9 +120,13 @@ impl QueryPlan {
             },
         };
         let mut bindings = BTreeMap::new();
-        for b in &deployment.bindings {
-            if bindings.insert(b.id.as_str(), b).is_some() {
-                return Err(format!("{}: duplicate binding '{}'", self.source, b.id));
+        for mut b in deployment.bindings {
+            b.adapter.normalize();
+            if let Some(previous) = bindings.insert(b.id.clone(), b) {
+                return Err(format!(
+                    "{}: duplicate binding '{}'",
+                    self.source, previous.id
+                ));
             }
         }
         let mut rejected = Vec::new();
@@ -242,12 +149,17 @@ impl QueryPlan {
                 return Ok(Strategy::Memory);
             }
             if let Some(plan) = aggregate::Plan::resolve(self, &bindings)? {
-                return Ok(Strategy::Statement(Box::new(plan.compile(self)?)));
+                let (dialect, stage) = plan.compile(self)?;
+                stages.push(stage);
+                return Ok(Strategy::Statement(dialect));
             }
             let access = Lookup::resolve(self, &bindings)?;
             match access.statement() {
-                Ok(stage) => return Ok(Strategy::Statement(Box::new(stage))),
-                Err(issue) => rejected.push(("database", issue)),
+                Ok((dialect, stage)) => {
+                    stages.push(stage);
+                    return Ok(Strategy::Statement(dialect));
+                }
+                Err(issue) => rejected.push((Candidate::Database, issue)),
             }
             let Policy::BoundedMixed(limits) = deployment.policy else {
                 return Err(reject(
@@ -268,62 +180,72 @@ impl QueryPlan {
             Ok(Strategy::Split(batch))
         };
         let strategy = select().unwrap_or_else(|issue| {
-            rejected.push(("deployment", issue));
+            rejected.push((Candidate::Deployment, issue));
             Strategy::Unavailable
         });
         let (location, decision) = match strategy {
-            Strategy::Memory => ("memory", "native"),
-            Strategy::Statement(_) => ("database", "constrained"),
-            Strategy::Split(_) => ("mixed", "composed"),
-            Strategy::Unavailable => ("unavailable", "unavailable"),
+            Strategy::Memory => (Location::Memory, Decision::Native),
+            Strategy::Statement(_dialect) => (Location::Database, Decision::Constrained),
+            Strategy::Split(_) => (Location::Mixed, Decision::Composed),
+            Strategy::Unavailable => (Location::Unavailable, Decision::Unavailable),
         };
-        // Execution and explanation consume the same typed statement. Never
-        // accept a serialized plan or parse SQL back out of a report.
-        let stages = match &strategy {
-            Strategy::Statement(stage) => std::slice::from_ref(stage.as_ref()),
-            _ => stages.as_slice(),
-        };
-        let rejected: Vec<_> = rejected
+        let rejected = rejected
             .into_iter()
-            .map(|(candidate, issue)| {
-                let mut detail = json!(issue);
-                detail["candidate"] = json!(candidate);
-                detail
+            .map(|(candidate, issue)| Rejection {
+                candidate,
+                code: issue.code.into(),
+                node: issue.node,
+                reason: issue.reason,
             })
             .collect();
-        let methods: BTreeMap<_, _> = bindings
+        let methods = bindings
             .iter()
-            .map(|(id, b)| (*id, b.adapter.methods()))
+            .map(|(id, b)| (id.clone(), b.adapter.methods()))
             .collect();
         let mut requirements = self.demands();
         // A statement covers its whole subtree. The local mixed join consumes
         // two remote subtrees. Keep the logical occurrence path on every stage.
         for node in &mut requirements {
-            let path = node["node"].as_str().expect("logical path");
             let covering = stages
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| path.starts_with(s.node))
+                .filter(|(_, s)| node.node.starts_with(&s.node))
                 .filter_map(|(i, s)| s.decision().map(|d| (i, s.node.len(), d)))
                 .max_by_key(|(_, length, _)| *length);
             if let Some((i, _, d)) = covering {
-                node["stage"] = json!(i);
-                node["decision"] = json!(d);
-            } else {
-                node["decision"] = json!("unavailable");
+                node.stage = Some(i);
+                node.decision = d;
             }
         }
-        let mut report = json!({
-            "planner":"catalog-placement-v4","query":self.target,"source":self.source,
-            "logical":self.revision,"policy":deployment.policy,"consistency":deployment.consistency,
-            "methods":methods,"bindings":bindings,"requirements":requirements,"location":location,
-            "decision":decision,"stages":stages,"rejected":rejected
-        });
-        report["physical"] = json!(super::super::fingerprint(&report.to_string()));
+        let mut manifest = Manifest {
+            planner: VERSION.into(),
+            query: self.target.clone(),
+            source: self.source.clone(),
+            logical: self.revision.clone(),
+            policy: deployment.policy,
+            consistency: deployment.consistency,
+            methods,
+            bindings,
+            requirements,
+            location,
+            decision,
+            stages,
+            rejected,
+            physical: String::new(),
+        };
+        // v4 hashes sorted object keys, independent of Rust declaration order.
+        // Only the host's freshly compiled stages can reach a live reader.
+        let mut evidence = json!(manifest);
+        evidence
+            .as_object_mut()
+            .expect("manifest object")
+            .remove("physical");
+        manifest.physical = super::super::fingerprint(&evidence.to_string());
         Ok(PhysicalPlan {
             query: self,
             strategy,
-            report,
+            manifest,
+            report: OnceLock::new(),
         })
     }
 }

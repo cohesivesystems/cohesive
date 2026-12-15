@@ -5,6 +5,7 @@ use super::{
     adapter::Binding,
     batch::Batch,
     placement::{Action, Admission, Limits, Stage, reject},
+    sql::Dialect,
     wire::{Columns, Path},
     *,
 };
@@ -64,7 +65,7 @@ pub(super) struct Lookup<'a> {
 impl<'a> Input<'a> {
     pub(super) fn resolve(
         q: &'a QueryPlan,
-        bindings: &BTreeMap<&str, &'a Binding>,
+        bindings: &'a BTreeMap<String, Binding>,
         n: &Prepared,
         key: usize,
         node: &str,
@@ -78,7 +79,7 @@ impl<'a> Input<'a> {
         };
         let source = &q.sources[*index];
         let id = &source.entity.id;
-        let binding = *bindings
+        let binding = bindings
             .get(id.as_str())
             .ok_or_else(|| reject("unboundSource", node, format!("unbound source '{id}'")))?;
         if source.entity.fields.0[key].1 != Kind::Text {
@@ -115,7 +116,7 @@ pub(super) fn equality(p: &Expr<Path>, node: &str) -> Admission<(usize, usize)> 
 }
 
 impl<'a> Lookup<'a> {
-    pub fn resolve(q: &'a QueryPlan, bindings: &BTreeMap<&str, &'a Binding>) -> Admission<Self> {
+    pub fn resolve(q: &'a QueryPlan, bindings: &'a BTreeMap<String, Binding>) -> Admission<Self> {
         use Node::*;
         let input = |n: &Prepared, key, node| Input::resolve(q, bindings, n, key, node);
         let unsupported = |n: &Prepared, path| match n {
@@ -224,7 +225,7 @@ impl<'a> Lookup<'a> {
         })
     }
 
-    pub fn statement(&self) -> Admission<Stage> {
+    pub fn statement(&self) -> Admission<(Dialect, Stage)> {
         let binding = self.left.binding;
         if let Some(j) = &self.join
             && (j.right.binding.domain != binding.domain
@@ -269,7 +270,7 @@ impl<'a> Lookup<'a> {
         }
         let left = self.left.transfer(&self.left_slots)?;
         let right = r.transfer(&self.right_slots)?;
-        let driver = self
+        let (_, driver) = self
             .left
             .binding
             .adapter
@@ -284,7 +285,7 @@ impl<'a> Lookup<'a> {
                 },
             ),
             Stage {
-                node: "root.right",
+                node: "root.right".into(),
                 location: r.binding.domain.clone(),
                 action: Action::PartitionBatch {
                     key: r.name(r.key).to_owned(),

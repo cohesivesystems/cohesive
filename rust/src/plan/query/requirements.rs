@@ -6,32 +6,34 @@ use super::{
     *,
 };
 
-type Features = BTreeSet<&'static str>;
+use crate::plan::codec::placement::{Decision, Demand, Feature, Requirement};
+
+type Features = BTreeSet<Feature>;
 
 impl Expr<Path> {
     fn features(&self, out: &mut Features) {
         use Expr::*;
         let feature = match self {
-            Lit(_) | Case(..) => "literal",
-            Entity(p) | Command(p) if p.len() > 1 => "nestedField",
-            Entity(_) => "firstBinding",
-            Command(_) => "secondBinding",
+            Lit(_) | Case(..) => Feature::Literal,
+            Entity(p) | Command(p) if p.len() > 1 => Feature::NestedField,
+            Entity(_) => Feature::FirstBinding,
+            Command(_) => Feature::SecondBinding,
             Eq(a, b) | Le(a, b) | Both(a, b) | Add(a, b) | Sub(a, b) => {
                 a.features(out);
                 b.features(out);
                 match self {
-                    Eq(..) => "scalarEquality",
-                    Le(..) => "integerOrder",
-                    Both(..) => "shortCircuitAnd",
-                    Add(..) => "checkedAdd",
-                    _ => "checkedSubtract",
+                    Eq(..) => Feature::ScalarEquality,
+                    Le(..) => Feature::IntegerOrder,
+                    Both(..) => Feature::ShortCircuitAnd,
+                    Add(..) => Feature::CheckedAdd,
+                    _ => Feature::CheckedSubtract,
                 }
             }
             Choose(p, a, b) => {
                 p.features(out);
                 a.features(out);
                 b.features(out);
-                "lazyChoice"
+                Feature::LazyChoice
             }
         };
         out.insert(feature);
@@ -42,18 +44,18 @@ impl Measure<Path> {
     fn features(&self, out: &mut Features) {
         use Measure::*;
         let (name, arg) = match self {
-            Key(_) => ("groupKey", None),
-            Count => ("count", None),
-            CountDistinct(e) => ("countDistinct", Some(e)),
-            Sum(e) => ("exactSumI64", Some(e)),
-            AvgFloor(e) => ("exactAvgFloorI64", Some(e)),
-            Min(e) => ("minOrError", Some(e)),
-            Max(e) => ("maxOrError", Some(e)),
-            Any(e) => ("any", Some(e)),
-            All(e) => ("all", Some(e)),
+            Key(_) => (Feature::GroupKey, None),
+            Count => (Feature::Count, None),
+            CountDistinct(e) => (Feature::CountDistinct, Some(e)),
+            Sum(e) => (Feature::ExactSumI64, Some(e)),
+            AvgFloor(e) => (Feature::ExactAvgFloorI64, Some(e)),
+            Min(e) => (Feature::MinOrError, Some(e)),
+            Max(e) => (Feature::MaxOrError, Some(e)),
+            Any(e) => (Feature::Any, Some(e)),
+            All(e) => (Feature::All, Some(e)),
             Filter(p, m) => {
                 m.features(out);
-                ("filteredMeasure", Some(p))
+                (Feature::FilteredMeasure, Some(p))
             }
         };
         out.insert(name);
@@ -78,7 +80,7 @@ impl QueryPlan {
         super::super::fingerprint(&json!([entity, enums]).to_string())
     }
 
-    pub(super) fn demands(&self) -> Vec<Json> {
+    pub(super) fn demands(&self) -> Vec<Requirement> {
         let mut nodes = Vec::new();
         self.plan.describe("root", self, &mut nodes);
         nodes
@@ -86,31 +88,37 @@ impl QueryPlan {
 }
 
 impl Prepared {
-    fn describe(&self, path: &str, q: &QueryPlan, nodes: &mut Vec<Json>) {
+    fn describe(&self, path: &str, q: &QueryPlan, nodes: &mut Vec<Requirement>) {
         use Node::*;
         let mut demands = Features::new();
         let mut child =
             |label: &str, n: &Prepared| n.describe(&format!("{path}.{label}"), q, nodes);
-        let op = match self {
+        let features = |set: Features| set.into_iter().collect();
+        let demand = match self {
             Scan(i) => {
                 let e = &q.sources[*i].entity;
-                nodes.push(
-                    json!({"node":path,"op":"scan","id":e.id,"revision":e.revision,
-                    "schema":q.schema(*i),"partition":e.fields.0[q.sources[*i].partition].0}),
-                );
-                return;
+                Demand::Scan {
+                    id: e.id.clone(),
+                    revision: e.revision,
+                    schema: q.schema(*i),
+                    partition: e.fields.0[q.sources[*i].partition].0.clone(),
+                }
             }
             Filter(input, p) => {
                 child("input", input);
                 p.features(&mut demands);
-                "filter"
+                Demand::Filter {
+                    requires: features(demands),
+                }
             }
             Project(input, cols) => {
                 child("input", input);
                 for (_, e) in cols {
                     e.features(&mut demands);
                 }
-                "project"
+                Demand::Project {
+                    requires: features(demands),
+                }
             }
             Group(input, keys, measures) => {
                 child("input", input);
@@ -121,9 +129,13 @@ impl Prepared {
                     m.features(&mut demands);
                 }
                 if keys.is_empty() {
-                    "globalAggregate"
+                    Demand::GlobalAggregate {
+                        requires: features(demands),
+                    }
                 } else {
-                    "groupByFirstOccurrence"
+                    Demand::GroupByFirstOccurrence {
+                        requires: features(demands),
+                    }
                 }
             }
             LeftJoin(_, left, right, p, required, matched) => {
@@ -133,7 +145,9 @@ impl Prepared {
                 for (_, e) in required.iter().chain(matched) {
                     e.features(&mut demands);
                 }
-                "orderedLeftJoin"
+                Demand::OrderedLeftJoin {
+                    requires: features(demands),
+                }
             }
             Bind(_, outer, inner, _, args, mode) => {
                 child("outer", outer);
@@ -142,12 +156,23 @@ impl Prepared {
                     e.features(&mut demands);
                 }
                 match mode {
-                    Mode::Scalar => "scalarOrCardinalityError",
-                    Mode::Collect => "collect",
-                    Mode::Exists => "exists",
+                    Mode::Scalar => Demand::ScalarOrCardinalityError {
+                        requires: features(demands),
+                    },
+                    Mode::Collect => Demand::Collect {
+                        requires: features(demands),
+                    },
+                    Mode::Exists => Demand::Exists {
+                        requires: features(demands),
+                    },
                 }
             }
         };
-        nodes.push(json!({"node":path,"op":op,"requires":demands}));
+        nodes.push(Requirement {
+            node: path.into(),
+            demand,
+            decision: Decision::Unavailable,
+            stage: None,
+        });
     }
 }

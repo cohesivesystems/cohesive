@@ -1,5 +1,6 @@
 """Conformance tests for the planner and its bounded fixture transport."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -12,6 +13,7 @@ def check(runtime, path, suites, package, postgres=False):
     database = json.loads((EXAMPLES / "postgres.json").read_text())
     split = json.loads((EXAMPLES / "split.json").read_text())
     config = path.with_suffix(".json")
+    reports = {}
 
     def explain(binding=None, reason=None):
         cmd = [runtime, "explain", path]
@@ -22,6 +24,10 @@ def check(runtime, path, suites, package, postgres=False):
         assert (p.returncode != 0) == bool(reason), (p, reason)
         report = json.loads(p.stdout)
         assert report["source"] and report["physical"] != report["logical"]
+        evidence = {k: v for k, v in report.items() if k != "physical"}
+        canonical = json.dumps(evidence, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        assert hashlib.sha256(canonical.encode()).hexdigest() == report["physical"]
+        reports[report["physical"]] = report
         if reason:
             assert all(r["node"].startswith("root") and r["code"] for r in report["rejected"])
             assert report["location"] == "unavailable" and not report["stages"]
@@ -41,7 +47,15 @@ def check(runtime, path, suites, package, postgres=False):
     cases = suites["historical"]["cases"]
     memory, sql, mixed = explain(), explain(database), explain(split)
     assert [x["location"] for x in [memory, sql, mixed]] == ["memory", "database", "mixed"]
-    assert len({x["physical"] for x in [memory, sql, mixed]}) == 3
+    # v4 pins from the pre-generation runtime at 6f832b92. Changing these
+    # affects existing approvals and durable histories for this exact artifact.
+    sqlite_plan = explain(json.loads((EXAMPLES / "sqlite.json").read_text()))
+    assert [x["physical"] for x in [memory, sql, sqlite_plan, mixed]] == [
+        "1ab1884b596d5758bf3f47c3ae6021fb16da39b5e67e8e2aa8aee06ac6dd7022",
+        "5ae57097c588bf1bc8f89f56dfd2e5447d477178d30696404551626b31c5fd65",
+        "7ab0bd07f0c8fc72975e4f4b3c3c35bdf74bb21e6498879d060fe0f6e1a1c6a4",
+        "df11e9af840c42b01d7057881a16a1eff35deb49b8583d183422859a520d6a84",
+    ]
     assert memory["logical"] == sql["logical"] == mixed["logical"] == json.loads(path.read_text())["sha256"]
     assert [n["stage"] for n in mixed["requirements"]] == [0, 0, 3, 4]
     assert all(n["decision"] == "constrained" for n in sql["requirements"])
@@ -49,6 +63,9 @@ def check(runtime, path, suites, package, postgres=False):
     assert sql == explain(database | {"bindings": database["bindings"][::-1]})
     permuted = copy.deepcopy(database)
     permuted["bindings"][0]["adapter"]["columns"].reverse()
+    permuted["bindings"][0]["guarantees"].reverse()
+    permuted["bindings"][0]["adapter"]["allowPartitionDriver"] = False
+    permuted["bindings"][0]["transfer"] = []
     assert sql == explain(permuted)
     assert mixed["stages"][1]["fields"] == ["id", "sku", "quantity", "released"]
     assert mixed["stages"][3]["fields"] == ["sku", "available"]
@@ -182,6 +199,14 @@ def check(runtime, path, suites, package, postgres=False):
     if postgres:
         check_postgres(pg_join, mixed["stages"][0]["statement"],
                        explain(narrow(database))["stages"][0]["statement"], cases)
+    # Exercise both directions against actual planner output, including
+    # correlated SQL, unavailable deployments and all six stage variants.
+    evidence_file = path.with_suffix(".reports.json")
+    evidence_file.write_text(json.dumps(list(reports.values())))
+    subprocess.run(["lake", "build", "Cohesive.Portable.PlacementWire"], check=True, timeout=120)
+    subprocess.run(["lake", "env", "lean", "--run", "Tests/PlacementCodecs.lean", evidence_file],
+                   check=True, timeout=120)
+    print(f"{len(reports)} physical manifests round-tripped through Lean.")
     print("Placement, transfer, pinning and mixed Lean comparisons passed.")
 
 

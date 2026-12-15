@@ -1,4 +1,5 @@
 import Cohesive.Portable.Process
+import Cohesive.Portable.PlacementWire
 import Lean.Data.Json.FromToJson.Extra
 
 /-!
@@ -15,9 +16,6 @@ open IR.Process (WaitObservation)
 
 /-- Opaque until the exact operation resolves its schema. -/
 abbrev Object := Std.TreeMap String Json
-
-/-- Query identity to physical fingerprint, ordered by query ID. -/
-abbrev Pins := Std.TreeMap String String
 
 /-- Zero-based positions and counts must fit the executing host's address space. -/
 abbrev Index := Nat
@@ -238,7 +236,7 @@ structure History where
   /-- Exact application deployment pin. -/
   revision : String
   /-- Physical query plan pins keyed by query identity. -/
-  pins : Pins
+  pins : Placement.QueryPins
   /-- Only the compacted profile contains a sealed prefix. -/
   checkpoint? : Option Checkpoint
   /-- Ordered tail after the checkpoint, or all events on the original profile. -/

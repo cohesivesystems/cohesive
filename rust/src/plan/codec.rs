@@ -1093,6 +1093,10 @@ pub(in crate::plan) mod process {
 }
 
 #[cfg(feature = "host")]
+/// Approved physical fingerprints by query identity.
+pub type QueryPins = std::collections::BTreeMap<String, String>;
+
+#[cfg(feature = "host")]
 pub(crate) mod journal {
     use super::Target;
     use crate::plan::Object;
@@ -1351,7 +1355,7 @@ pub(crate) mod journal {
         pub(crate) format: String,
         pub(crate) projection: String,
         pub(crate) revision: String,
-        pub(crate) pins: std::collections::BTreeMap<String, String>,
+        pub(crate) pins: super::QueryPins,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -1359,5 +1363,556 @@ pub(crate) mod journal {
         )]
         pub(crate) checkpoint: Option<Checkpoint>,
         pub(crate) events: Vec<Event>,
+    }
+}
+
+pub(in crate::plan) mod placement {
+    use super::Target;
+    use serde::{Deserialize, Serialize};
+    pub(in crate::plan) const VERSION: &str = "catalog-placement-v4";
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum Method {
+        #[serde(rename = "aggregateJoin")]
+        AggregateJoin,
+        #[serde(rename = "correlatedAggregate")]
+        CorrelatedAggregate,
+        #[serde(rename = "orderedLeftJoin")]
+        OrderedLeftJoin,
+        #[serde(rename = "partitionBatch")]
+        PartitionBatch,
+        #[serde(rename = "scopedAggregate")]
+        ScopedAggregate,
+        #[serde(rename = "scopedLookup")]
+        ScopedLookup,
+    }
+    impl TryFrom<String> for Method {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "aggregateJoin" => Ok(Self::AggregateJoin),
+                "correlatedAggregate" => Ok(Self::CorrelatedAggregate),
+                "orderedLeftJoin" => Ok(Self::OrderedLeftJoin),
+                "partitionBatch" => Ok(Self::PartitionBatch),
+                "scopedAggregate" => Ok(Self::ScopedAggregate),
+                "scopedLookup" => Ok(Self::ScopedLookup),
+                _ => Err(format!("unsupported Method token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum Feature {
+        #[serde(rename = "all")]
+        All,
+        #[serde(rename = "any")]
+        Any,
+        #[serde(rename = "checkedAdd")]
+        CheckedAdd,
+        #[serde(rename = "checkedSubtract")]
+        CheckedSubtract,
+        #[serde(rename = "count")]
+        Count,
+        #[serde(rename = "countDistinct")]
+        CountDistinct,
+        #[serde(rename = "exactAvgFloorI64")]
+        ExactAvgFloorI64,
+        #[serde(rename = "exactSumI64")]
+        ExactSumI64,
+        #[serde(rename = "filteredMeasure")]
+        FilteredMeasure,
+        #[serde(rename = "firstBinding")]
+        FirstBinding,
+        #[serde(rename = "groupKey")]
+        GroupKey,
+        #[serde(rename = "integerOrder")]
+        IntegerOrder,
+        #[serde(rename = "lazyChoice")]
+        LazyChoice,
+        #[serde(rename = "literal")]
+        Literal,
+        #[serde(rename = "maxOrError")]
+        MaxOrError,
+        #[serde(rename = "minOrError")]
+        MinOrError,
+        #[serde(rename = "nestedField")]
+        NestedField,
+        #[serde(rename = "scalarEquality")]
+        ScalarEquality,
+        #[serde(rename = "secondBinding")]
+        SecondBinding,
+        #[serde(rename = "shortCircuitAnd")]
+        ShortCircuitAnd,
+    }
+    impl TryFrom<String> for Feature {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "all" => Ok(Self::All),
+                "any" => Ok(Self::Any),
+                "checkedAdd" => Ok(Self::CheckedAdd),
+                "checkedSubtract" => Ok(Self::CheckedSubtract),
+                "count" => Ok(Self::Count),
+                "countDistinct" => Ok(Self::CountDistinct),
+                "exactAvgFloorI64" => Ok(Self::ExactAvgFloorI64),
+                "exactSumI64" => Ok(Self::ExactSumI64),
+                "filteredMeasure" => Ok(Self::FilteredMeasure),
+                "firstBinding" => Ok(Self::FirstBinding),
+                "groupKey" => Ok(Self::GroupKey),
+                "integerOrder" => Ok(Self::IntegerOrder),
+                "lazyChoice" => Ok(Self::LazyChoice),
+                "literal" => Ok(Self::Literal),
+                "maxOrError" => Ok(Self::MaxOrError),
+                "minOrError" => Ok(Self::MinOrError),
+                "nestedField" => Ok(Self::NestedField),
+                "scalarEquality" => Ok(Self::ScalarEquality),
+                "secondBinding" => Ok(Self::SecondBinding),
+                "shortCircuitAnd" => Ok(Self::ShortCircuitAnd),
+                _ => Err(format!("unsupported Feature token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum Candidate {
+        #[serde(rename = "database")]
+        Database,
+        #[serde(rename = "deployment")]
+        Deployment,
+    }
+    impl TryFrom<String> for Candidate {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "database" => Ok(Self::Database),
+                "deployment" => Ok(Self::Deployment),
+                _ => Err(format!("unsupported Candidate token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum Accumulator {
+        #[serde(rename = "numeric")]
+        Numeric,
+        #[serde(rename = "signedLimbs32")]
+        SignedLimbs32,
+    }
+    impl TryFrom<String> for Accumulator {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "numeric" => Ok(Self::Numeric),
+                "signedLimbs32" => Ok(Self::SignedLimbs32),
+                _ => Err(format!("unsupported Accumulator token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum Correlation {
+        #[serde(rename = "parentOccurrence")]
+        ParentOccurrence,
+    }
+    impl TryFrom<String> for Correlation {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "parentOccurrence" => Ok(Self::ParentOccurrence),
+                _ => Err(format!("unsupported Correlation token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum ResultEncoding {
+        #[serde(rename = "queryResult")]
+        QueryResult,
+    }
+    impl TryFrom<String> for ResultEncoding {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "queryResult" => Ok(Self::QueryResult),
+                _ => Err(format!("unsupported ResultEncoding token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Limits {
+        pub(in crate::plan) rows: usize,
+        pub(in crate::plan) bytes: usize,
+        #[serde(rename = "batchSize")]
+        pub(in crate::plan) batch_size: usize,
+        #[serde(rename = "roundTrips")]
+        pub(in crate::plan) round_trips: usize,
+        #[serde(rename = "fanOut")]
+        pub(in crate::plan) fan_out: usize,
+        #[serde(rename = "outputRows")]
+        pub(in crate::plan) output_rows: usize,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Policy {
+        #[serde(rename = "boundedMixed")]
+        BoundedMixed(Limits),
+        #[serde(rename = "databaseOnly")]
+        DatabaseOnly,
+        #[serde(rename = "memory")]
+        Memory,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum Consistency {
+        #[serde(rename = "independent")]
+        Independent,
+        #[serde(rename = "singleSnapshot")]
+        SingleSnapshot,
+    }
+    impl TryFrom<String> for Consistency {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "independent" => Ok(Self::Independent),
+                "singleSnapshot" => Ok(Self::SingleSnapshot),
+                _ => Err(format!("unsupported Consistency token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum Guarantee {
+        #[serde(rename = "partitionScope")]
+        PartitionScope,
+        #[serde(rename = "complete")]
+        Complete,
+        #[serde(rename = "orderedBag")]
+        OrderedBag,
+        #[serde(rename = "binaryText")]
+        BinaryText,
+        #[serde(rename = "exactI64")]
+        ExactI64,
+        #[serde(rename = "statementSnapshot")]
+        StatementSnapshot,
+    }
+    impl TryFrom<String> for Guarantee {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "partitionScope" => Ok(Self::PartitionScope),
+                "complete" => Ok(Self::Complete),
+                "orderedBag" => Ok(Self::OrderedBag),
+                "binaryText" => Ok(Self::BinaryText),
+                "exactI64" => Ok(Self::ExactI64),
+                "statementSnapshot" => Ok(Self::StatementSnapshot),
+                _ => Err(format!("unsupported Guarantee token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum Encoding {
+        #[serde(rename = "boolean")]
+        Boolean,
+        #[serde(rename = "int64")]
+        Int64,
+        #[serde(rename = "text")]
+        Text,
+        #[serde(rename = "zeroOne")]
+        ZeroOne,
+    }
+    impl TryFrom<String> for Encoding {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "boolean" => Ok(Self::Boolean),
+                "int64" => Ok(Self::Int64),
+                "text" => Ok(Self::Text),
+                "zeroOne" => Ok(Self::ZeroOne),
+                _ => Err(format!("unsupported Encoding token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Column {
+        pub(in crate::plan) field: String,
+        pub(in crate::plan) column: String,
+        pub(in crate::plan) encoding: Encoding,
+        pub(in crate::plan) nullable: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Ordinal {
+        pub(in crate::plan) column: String,
+        #[serde(rename = "uniqueWithinPartition")]
+        pub(in crate::plan) unique_within_partition: bool,
+        pub(in crate::plan) nullable: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Table {
+        pub(in crate::plan) namespace: String,
+        pub(in crate::plan) columns: Vec<Column>,
+        pub(in crate::plan) ordinal: Ordinal,
+        #[serde(rename = "maxAggregateRows")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) max_aggregate_rows: Option<usize>,
+        #[serde(rename = "allowPartitionDriver")]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub(in crate::plan) allow_partition_driver: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Reader {
+        #[serde(rename = "maxBatchKeys")]
+        pub(in crate::plan) max_batch_keys: usize,
+        #[serde(rename = "maxKeyBytes")]
+        pub(in crate::plan) max_key_bytes: usize,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields, tag = "profile")]
+    pub(crate) enum Adapter {
+        #[serde(rename = "partitionBatchV2")]
+        PartitionBatchV2(Reader),
+        #[serde(rename = "postgres16OrderedV2")]
+        Postgres16OrderedV2(Table),
+        #[serde(rename = "sqliteOrderedV1")]
+        SqliteOrderedV1(Table),
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Binding {
+        pub(in crate::plan) id: String,
+        pub(in crate::plan) schema: String,
+        pub(in crate::plan) domain: String,
+        pub(in crate::plan) relation: String,
+        pub(in crate::plan) adapter: Adapter,
+        pub(in crate::plan) indexes: std::collections::BTreeSet<Vec<String>>,
+        pub(in crate::plan) guarantees: std::collections::BTreeSet<Guarantee>,
+        #[serde(default)]
+        pub(in crate::plan) transfer: std::collections::BTreeSet<String>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Deployment {
+        pub(in crate::plan) policy: Policy,
+        pub(in crate::plan) consistency: Consistency,
+        pub(in crate::plan) bindings: Vec<Binding>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Parameter {
+        #[serde(rename = "argument")]
+        Argument(String),
+        #[serde(rename = "partition")]
+        Partition,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct AggregateContract {
+        #[serde(rename = "maxInputRows")]
+        pub(in crate::plan) max_input_rows: usize,
+        #[serde(rename = "boundedInputs")]
+        pub(in crate::plan) bounded_inputs: Vec<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub(in crate::plan) correlation: Option<Correlation>,
+        pub(in crate::plan) accumulator: Accumulator,
+        pub(in crate::plan) result: ResultEncoding,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Statement {
+        pub(in crate::plan) statement: String,
+        pub(in crate::plan) parameters: Vec<Parameter>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) aggregate: Option<AggregateContract>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields, tag = "operation")]
+    pub(crate) enum Action {
+        #[serde(rename = "distinctKeys")]
+        DistinctKeys { field: String },
+        #[serde(rename = "evaluate")]
+        Evaluate {
+            #[serde(rename = "workLimit")]
+            work_limit: usize,
+        },
+        #[serde(rename = "orderedLeftJoin")]
+        OrderedLeftJoin {
+            limits: Limits,
+            #[serde(rename = "workLimit")]
+            work_limit: usize,
+        },
+        #[serde(rename = "partitionBatch")]
+        PartitionBatch {
+            key: String,
+            #[serde(rename = "batchSize")]
+            batch_size: usize,
+            #[serde(rename = "maxKeyBytes")]
+            max_key_bytes: usize,
+            fields: Vec<String>,
+        },
+        #[serde(rename = "statement")]
+        Statement(Statement),
+        #[serde(rename = "transfer")]
+        Transfer { fields: Vec<String> },
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) struct Stage {
+        pub(in crate::plan) node: String,
+        pub(in crate::plan) location: String,
+        #[serde(flatten)]
+        pub(in crate::plan) action: Action,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum Decision {
+        #[serde(rename = "composed")]
+        Composed,
+        #[serde(rename = "constrained")]
+        Constrained,
+        #[serde(rename = "native")]
+        Native,
+        #[serde(rename = "unavailable")]
+        Unavailable,
+    }
+    impl TryFrom<String> for Decision {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "composed" => Ok(Self::Composed),
+                "constrained" => Ok(Self::Constrained),
+                "native" => Ok(Self::Native),
+                "unavailable" => Ok(Self::Unavailable),
+                _ => Err(format!("unsupported Decision token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(try_from = "String")]
+    pub(crate) enum Location {
+        #[serde(rename = "database")]
+        Database,
+        #[serde(rename = "memory")]
+        Memory,
+        #[serde(rename = "mixed")]
+        Mixed,
+        #[serde(rename = "unavailable")]
+        Unavailable,
+    }
+    impl TryFrom<String> for Location {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "database" => Ok(Self::Database),
+                "memory" => Ok(Self::Memory),
+                "mixed" => Ok(Self::Mixed),
+                "unavailable" => Ok(Self::Unavailable),
+                _ => Err(format!("unsupported Location token '{token}'")),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields, tag = "op")]
+    pub(crate) enum Demand {
+        #[serde(rename = "collect")]
+        Collect { requires: Vec<Feature> },
+        #[serde(rename = "exists")]
+        Exists { requires: Vec<Feature> },
+        #[serde(rename = "filter")]
+        Filter { requires: Vec<Feature> },
+        #[serde(rename = "globalAggregate")]
+        GlobalAggregate { requires: Vec<Feature> },
+        #[serde(rename = "groupByFirstOccurrence")]
+        GroupByFirstOccurrence { requires: Vec<Feature> },
+        #[serde(rename = "orderedLeftJoin")]
+        OrderedLeftJoin { requires: Vec<Feature> },
+        #[serde(rename = "project")]
+        Project { requires: Vec<Feature> },
+        #[serde(rename = "scalarOrCardinalityError")]
+        ScalarOrCardinalityError { requires: Vec<Feature> },
+        #[serde(rename = "scan")]
+        Scan {
+            id: String,
+            revision: u64,
+            schema: String,
+            partition: String,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) struct Requirement {
+        pub(in crate::plan) node: String,
+        #[serde(flatten)]
+        pub(in crate::plan) demand: Demand,
+        pub(in crate::plan) decision: Decision,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) stage: Option<usize>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Rejection {
+        pub(in crate::plan) candidate: Candidate,
+        pub(in crate::plan) code: String,
+        pub(in crate::plan) node: String,
+        pub(in crate::plan) reason: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Manifest {
+        pub(in crate::plan) planner: String,
+        pub(in crate::plan) query: Target,
+        pub(in crate::plan) source: String,
+        pub(in crate::plan) logical: String,
+        pub(in crate::plan) policy: Policy,
+        pub(in crate::plan) consistency: Consistency,
+        pub(in crate::plan) methods: std::collections::BTreeMap<String, Vec<Method>>,
+        pub(in crate::plan) bindings: std::collections::BTreeMap<String, Binding>,
+        pub(in crate::plan) requirements: Vec<Requirement>,
+        pub(in crate::plan) location: Location,
+        pub(in crate::plan) decision: Decision,
+        pub(in crate::plan) stages: Vec<Stage>,
+        pub(in crate::plan) rejected: Vec<Rejection>,
+        pub(in crate::plan) physical: String,
     }
 }

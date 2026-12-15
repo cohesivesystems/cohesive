@@ -3,54 +3,24 @@
 use super::{
     access::{Input, Lookup},
     placement::{Admission, Stage, reject},
-    sql::{Dialect, Table},
+    sql::Dialect,
     *,
 };
-use serde::Serialize;
-
-#[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-#[serde(rename_all = "camelCase")]
-enum Guarantee {
-    PartitionScope,
-    Complete,
-    OrderedBag,
-    BinaryText,
-    ExactI64,
-    StatementSnapshot,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Reader {
-    pub max_batch_keys: usize,
-    pub max_key_bytes: usize,
-}
-
-/// Select a versioned compiler or reader together with its own evidence.
-/// Adding a document reader need not introduce table or column concepts.
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "profile", rename_all = "camelCase")]
-pub(super) enum Adapter {
-    Postgres16OrderedV2(Table),
-    SqliteOrderedV1(Table),
-    PartitionBatchV2(Reader),
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Binding {
-    pub id: String,
-    schema: String,
-    pub domain: String,
-    pub relation: String,
-    pub adapter: Adapter,
-    indexes: BTreeSet<Vec<String>>,
-    guarantees: BTreeSet<Guarantee>,
-    #[serde(default)]
-    pub transfer: BTreeSet<String>,
-}
+pub(super) use crate::plan::codec::placement::Binding;
+use crate::plan::codec::placement::{Adapter, Guarantee, Method, Reader, Table};
 
 impl Adapter {
+    /// Binding order cannot change a pin. Keep duplicate fields so the
+    /// dialect can still diagnose ambiguous mappings at the exact scan.
+    pub(super) fn normalize(&mut self) {
+        match self {
+            Self::Postgres16OrderedV2(t) | Self::SqliteOrderedV1(t) => {
+                t.columns.sort_by(|a, b| a.field.cmp(&b.field));
+            }
+            Self::PartitionBatchV2(_) => {}
+        }
+    }
+
     pub(super) fn native(&self) -> Option<(Dialect, &Table)> {
         match self {
             Self::Postgres16OrderedV2(t) => Some((Dialect::Postgres, t)),
@@ -59,17 +29,17 @@ impl Adapter {
         }
     }
 
-    pub(super) fn methods(&self) -> &'static [&'static str] {
+    pub(super) fn methods(&self) -> Vec<Method> {
         if self.native().is_some() {
-            &[
-                "scopedLookup",
-                "orderedLeftJoin",
-                "scopedAggregate",
-                "aggregateJoin",
-                "correlatedAggregate",
+            vec![
+                Method::ScopedLookup,
+                Method::OrderedLeftJoin,
+                Method::ScopedAggregate,
+                Method::AggregateJoin,
+                Method::CorrelatedAggregate,
             ]
         } else {
-            &["partitionBatch"]
+            vec![Method::PartitionBatch]
         }
     }
 
@@ -90,7 +60,7 @@ impl Adapter {
         &self,
         plan: &Lookup<'_>,
         transfer: Option<(&BTreeSet<usize>, usize)>,
-    ) -> Admission<Stage> {
+    ) -> Admission<(Dialect, Stage)> {
         let (dialect, table) = self.native().ok_or_else(|| {
             reject(
                 "nativeUnavailable",
@@ -98,7 +68,7 @@ impl Adapter {
                 "a batch reader cannot compile a statement",
             )
         })?;
-        dialect.compile(table, plan, transfer)
+        Ok((dialect, dialect.compile(table, plan, transfer)?))
     }
 }
 

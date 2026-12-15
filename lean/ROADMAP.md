@@ -91,6 +91,9 @@ and scored evaluation remain open under #725.
    envelopes, endpoints, framed payloads, digest wrappers, capability tokens
    and manifests. [Journal contracts](Cohesive/Portable/JournalWire.lean)
    also generate the schedule and keyed replay records, including checkpoints.
+   [Query deployment contracts](Cohesive/Portable/PlacementWire.lean)
+   generate placement policies, source bindings, physical evidence and
+   the approved query pins shared with durable recovery.
    Rust recomputes application demands and checks each query's
    scope and result layout before choosing a physical plan.
 2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).

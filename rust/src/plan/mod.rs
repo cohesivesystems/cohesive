@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub(crate) mod application;
 mod codec;
 #[cfg(feature = "host")]
+pub use codec::QueryPins;
+#[cfg(feature = "host")]
 pub(crate) use codec::journal;
 #[cfg(test)]
 mod codec_tests;

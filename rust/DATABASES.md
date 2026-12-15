@@ -248,6 +248,9 @@ quantities again if capacity permits. For retries across restarts, use
   ID-to-fingerprint map. The application digest covers the composed model,
   including its scope and routes. A query pin covers its own model and
   placement. Check both when deploying a revision.
+- `Runtime::decode_query_pins` reads the generated `QueryPins` map. The CLI
+  rejects duplicate IDs even when the same name uses different JSON escapes.
+  The durable journal retains the same map and checks it on recovery.
 - `Runtime::with_queries` accepts one deployment and one trusted driver
   for all registered catalog queries. The CLI shares a pool of up to eight
   connections. Missing, stale, extra or mismatched bindings fail before

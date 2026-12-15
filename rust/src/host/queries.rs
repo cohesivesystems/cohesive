@@ -1,7 +1,7 @@
 //! Host-owned realizations, indexed by the same immutable operation slots
 //! used by routes and process steps. No SQL or credentials in application IR.
 use crate::{
-    QueryDriver, QueryLimits, QueryPlan,
+    QueryDriver, QueryLimits, QueryPins, QueryPlan,
     plan::{Row, application::Application, query::live::Statement},
 };
 use serde_json::Value as Json;
@@ -33,14 +33,14 @@ impl<D: QueryDriver + Send> Reader for Bound<D> {
 pub(super) struct Queries {
     readers: BTreeMap<usize, Box<dyn Reader>>,
     #[cfg(unix)]
-    pub(super) pins: BTreeMap<String, String>,
+    pub(super) pins: QueryPins,
 }
 
 impl Queries {
     pub(super) fn bind<D: QueryDriver + Send + 'static>(
         app: &Application,
         deployment: &[u8],
-        pins: BTreeMap<String, String>,
+        pins: QueryPins,
         driver: D,
         limits: QueryLimits,
     ) -> Result<Self, String> {

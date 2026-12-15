@@ -2,6 +2,7 @@
 //! whose arguments it uses, and a unique ordered occurrence in that invocation.
 //! A binding gives each parent its own child context, even for repeated keys.
 use super::*;
+use crate::plan::codec::placement::{Accumulator, Correlation, ResultEncoding};
 use crate::plan::query::{aggregate::Plan, placement::AggregateContract, wire::Mode};
 
 pub(super) struct Rows {
@@ -495,24 +496,22 @@ impl Dialect {
             probes.join(" OR ")
         );
         Ok(Stage {
-            node: "root",
+            node: "root".into(),
             location: domain.to_owned(),
-            action: Action::Statement {
-                #[cfg(feature = "host")]
-                dialect: self,
+            action: Action::Statement(Statement {
                 statement,
                 parameters: slots.0,
                 aggregate: Some(AggregateContract {
                     max_input_rows: plan.limit,
                     bounded_inputs,
-                    correlation: b.correlated.then_some("parentOccurrence"),
+                    correlation: b.correlated.then_some(Correlation::ParentOccurrence),
                     accumulator: match self {
-                        Self::Postgres => "numeric",
-                        Self::Sqlite => "signedLimbs32",
+                        Self::Postgres => Accumulator::Numeric,
+                        Self::Sqlite => Accumulator::SignedLimbs32,
                     },
-                    result: "queryResult",
+                    result: ResultEncoding::QueryResult,
                 }),
-            },
+            }),
         })
     }
 }

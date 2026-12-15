@@ -239,6 +239,7 @@ running Lean.
 | [Artifact frames](../Cohesive/Portable/FrameWire.lean) and [requirements](../Cohesive/Portable/Requirements.lean) | Digest envelope, manifest, profile constants and capability tokens | Header boundaries, canonical bytes, derived requirements, hashes and pin diagnostics |
 | [Application envelopes](../Cohesive/Portable/ApplicationWire.lean) | Modules, endpoints, status pairs, application catalog and framed payload | Target resolution, ordered response coverage, route collisions, capability and fingerprint checks |
 | [Workflow layout](../Cohesive/Portable/WorkflowWire.lean) | `Process<Flow>`, tasks, operands, branches and joins | Lexical bindings, exact dependencies, outcomes, continuation reachability and limits |
+| [Query placement](../Cohesive/Portable/PlacementWire.lean) | Deployment, versioned adapters, physical plan manifest and approved query pins | Binding normalization, capability checks, stage coverage, SQL compilation and pin verification |
 | [Durable journals](../Cohesive/Portable/JournalWire.lean) | Schedule records, keyed deliveries and events, bound waits, checkpoint cursors and journal profiles | Storage locks, canonical byte comparison, receipt digests, replay and compaction |
 | Process policies, effects and [schedule](../Cohesive/Portable/Schedule.lean) | Typed clauses, effects, observations and schedule specification | Adapter support, wait arbitration, replay and cleanup |
 
@@ -363,6 +364,39 @@ Lean emits the result as an ordered layout. Rust retains the submitted
 nested records. Only the inferred layout reaches execution. The runtime
 also checks the capability list independently of the generated grammar.
 
+#### Query deployment and physical manifests
+
+[PlacementWire](../Cohesive/Portable/PlacementWire.lean) describes three
+boundaries. A `Deployment` carries an operator's assertions about storage.
+The [planner](../../rust/src/plan/query/placement.rs) checks them against
+the admitted query and produces a `Manifest` even when no strategy succeeds.
+`QueryPins` maps query IDs to independently approved physical digests.
+The CLI and durable journal use the same map. Neither the application
+artifact nor the report grants access to a database.
+
+The v4 profile inlines the adapter `profile`, stage `operation` and demand
+`op` tags alongside their fields. For example, a partition reader provides
+key limits, while a SQL adapter provides columns and an ordering witness.
+An unavailable occurrence omits `stage`. A statement omits `aggregate` for
+a plain lookup. A global aggregate includes `correlation: null`. These
+differences affect the digest.
+
+The [generated Rust types](../../rust/src/plan/codec.rs) preserve v4 set
+semantics. Source IDs key the binding and method maps. Rust sorts columns
+by logical field and keeps duplicates for mapping diagnostics. It orders
+guarantees by Lean declaration order, expression features by token and
+index prefixes by their field sequences. The order *within* an index
+prefix, the order of SQL parameters and the evaluation order of stages
+are significant. Missing transfer grants become an empty set. A false
+partition driver grant is omitted. Rust hashes the compact, key-sorted
+UTF-8 report excluding `physical` itself.
+
+A new adapter case needs a planner implementation and independent
+qualification. The host replans from the query and deployment, checks the
+approved pin and verifies the domain and dialect of the live driver.
+The dialect stays on the internal strategy. Deserializing a report cannot
+create a [live statement](../../rust/src/plan/query/live/mod.rs).
+
 #### Workflow and process projection
 
 [Workflow projection](../Cohesive/Portable/WorkflowJson.lean) writes a
@@ -437,6 +471,13 @@ projection checks structure and is unsuitable for computing these byte pins.
 
 #### C# contracts and differences
 
+- C# separates [source placement](../../src/Cohesive.Relations/Physical/RelationQuerySourcePlacement.cs)
+  from the [physical stage graph](../../src/Cohesive.Relations/Physical/RelationQueryPhysicalPlan.cs)
+  and [fingerprints](../../src/Cohesive.Relations/Physical/RelationQueryPhysicalFingerprinters.cs)
+  their respective evidence. Portable v4 retains a single physical pin
+  covering the deployment and ordered recipe. Its three adapter profiles
+  support a subset of those realizations. See the [adapter comparison](../../rust/RELATIONS-PARITY.md).
+
 - The C# [checkpoint serializer](../../src/Cohesive.Storage/Processes/ProcessDurableCheckpointJsonSerializer.cs)
   checks canonical representation. Its [compatibility validator](../../src/Cohesive.Storage/Processes/ProcessCheckpointCompatibilityValidator.cs)
   and [operation replay host](../../src/Cohesive.Storage/Processes/ProcessOperationReplayHost.cs)
@@ -495,6 +536,7 @@ lake env lean Tests/ProcessCodecs.lean > ../rust/src/plan/process_vectors.json
 lake env lean Tests/QueryCodecs.lean > ../rust/src/plan/query_vectors.json
 lake env lean Tests/ApplicationCodecs.lean > ../rust/src/plan/application_vectors.json
 lake env lean --run Tests/JournalCodecs.lean > ../rust/src/plan/journal_vectors.json
+lake env lean --run Tests/PlacementCodecs.lean > ../rust/src/plan/placement_vectors.json
 cargo test --manifest-path ../rust/Cargo.toml --locked codec_tests
 cargo test --manifest-path ../rust/Cargo.toml --locked plan::frame
 ```
@@ -517,6 +559,11 @@ The [application fixture](../Tests/ApplicationCodecs.lean) verifies that
 both publication profiles contain the same model. [Rust application tests](../../rust/src/plan/codec_tests/application.rs)
 check dispatch, status order, state ownership, verification, exact nested
 query bytes and framed loading.
+[Placement vectors](../Tests/PlacementCodecs.lean) exercise the mixed
+recipe in [Rust](../../rust/src/plan/codec_tests/placement.rs).
+[Placement conformance](../Tests/Placement.py) verifies pre-generation pins,
+independently recomputes the digests and sends real Rust reports through
+Lean, including rejected and correlated plans.
 The [journal fixtures](../Tests/JournalCodecs.lean) exercise schedule actions,
 both application profiles and all child waits. [Rust tests](../../rust/src/plan/codec_tests/journal.rs)
 read the Lean examples. The [schedule](../Tests/Runtime.py) and

@@ -64,6 +64,8 @@ jobs:
           diff -u ../rust/src/plan/application_vectors.json "$generated"
           lake env lean --run Tests/JournalCodecs.lean > "$generated"
           diff -u ../rust/src/plan/journal_vectors.json "$generated"
+          lake env lean --run Tests/PlacementCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/placement_vectors.json "$generated"
           lake env lean --run Tests/SMT.lean
       - name: Check Lean SDK and Rust library documentation
         run: |

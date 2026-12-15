@@ -41,6 +41,33 @@ top-level profile string on each binding with the versioned `adapter`
 object shown in the examples and approve a fresh physical fingerprint.
 The Lean artifact and its logical identity are unchanged.
 
+## Inspect the contract in Lean
+
+Import `Cohesive.Portable.PlacementWire` to inspect deployments or reports
+without loading a database driver. This example prints the logical paths
+and stage indices of a previously saved explanation.
+
+```lean
+import Cohesive.Portable.PlacementWire
+open Cohesive.Portable.Wire.Placement
+
+def main : IO Unit := do
+  let json ← IO.ofExcept (Lean.Json.parse (← IO.FS.readFile "split-plan.json"))
+  let report : Manifest ← IO.ofExcept (Lean.fromJson? json)
+  for r in report.requirements do
+    IO.println s!"{r.node} → {r.stage?}"
+```
+
+The [wire declarations](../lean/Cohesive/Portable/PlacementWire.lean)
+generate the [Rust codecs](../lean/design/Encoding.md#query-deployment-and-physical-manifests).
+Lean's JSON reader supports inspection. Rust admits the deployment and
+computes the physical pin. The host accepts only a fresh plan matching
+the approved pin. SQL text in a saved explanation is never execution input.
+
+Valid v4 reports retain their fingerprints. Omit `maxAggregateRows` to use
+the planner bound. Explicit `null` is invalid. Supply consistency,
+guarantees and column encodings as string tokens.
+
 ## Read the evidence
 
 - `logical` pins the exact Lean artifact. `physical` also covers the planner

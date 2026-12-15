@@ -125,7 +125,7 @@ def check(application, deployment, env, suites, seed):
     approved = directory / "pins.json"
 
     def lines(values, requests=(), failure=None, artifact=app, **settings):
-        approved.write_text(json.dumps(values))
+        approved.write_text(values if isinstance(values, str) else json.dumps(values))
         cmd = [RUNTIME, "stdio", artifact, deployment, approved]
         data = "".join(json.dumps(r) + "\n" for r in requests)
         p = subprocess.run(cmd, env=env | settings, text=True, capture_output=True,
@@ -137,6 +137,9 @@ def check(application, deployment, env, suites, seed):
         return [json.loads(line) for line in p.stdout.splitlines()]
 
     name = next(iter(pins))
+    # A stale first approval must not disappear behind an escaped duplicate.
+    repeated = json.dumps(name).replace("/", "\\/")
+    lines("{" + repeated + ': "stale",' + json.dumps(pins)[1:], failure="duplicate property")
     lines({}, failure="missing physical pin")
     lines(pins | {"other": pins[name]}, failure="exactly")
     lines(pins | {name: "stale"}, failure="stale physical plan")

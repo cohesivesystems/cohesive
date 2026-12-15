@@ -8,7 +8,7 @@ use super::{
     wire::{Columns, Path},
     *,
 };
-use serde::Serialize;
+use crate::plan::codec::placement::{Encoding, Statement, Table};
 mod aggregate;
 mod compose;
 
@@ -19,64 +19,6 @@ pub enum Dialect {
     Postgres,
     /// SQLite with integer flags and signed integer parameters.
     Sqlite,
-}
-
-#[derive(Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-enum Encoding {
-    Text,
-    Int64,
-    Boolean,
-    ZeroOne,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Column {
-    field: String,
-    column: String,
-    encoding: Encoding,
-    nullable: bool,
-}
-
-/// The ordinal is a dedicated, non-null signed integer. Its uniqueness
-/// within a partition also makes it an unambiguous outer-join presence bit.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Ordinal {
-    column: String,
-    unique_within_partition: bool,
-    nullable: bool,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Table {
-    namespace: String,
-    #[serde(deserialize_with = "canonical_columns")]
-    columns: Vec<Column>,
-    ordinal: Ordinal,
-    #[serde(
-        default,
-        rename = "maxAggregateRows",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(super) max_aggregate_rows: Option<usize>,
-    /// A bare correlated parent may enumerate the authorized partition.
-    #[serde(
-        default,
-        rename = "allowPartitionDriver",
-        skip_serializing_if = "std::ops::Not::not"
-    )]
-    pub(super) allow_partition_driver: bool,
-}
-
-// Physical columns are keyed by logical field. Input order must not affect
-// either SQL or its physical fingerprint. Keep duplicates for diagnostics.
-fn canonical_columns<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Column>, D::Error> {
-    let mut columns = Vec::<Column>::deserialize(de)?;
-    columns.sort_by(|a, b| a.field.cmp(&b.field));
-    Ok(columns)
 }
 
 impl Dialect {
@@ -324,15 +266,13 @@ impl Dialect {
         let statement =
             format!("SELECT {select} FROM {from} WHERE {predicate} ORDER BY {order}{probe}");
         Ok(Stage {
-            node,
+            node: node.into(),
             location: plan.left.binding.domain.clone(),
-            action: Action::Statement {
-                #[cfg(feature = "host")]
-                dialect: self,
+            action: Action::Statement(Statement {
                 statement,
                 parameters: slots.0,
                 aggregate: None,
-            },
+            }),
         })
     }
 }

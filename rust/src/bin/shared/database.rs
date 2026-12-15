@@ -14,8 +14,7 @@ pub(super) fn bind(runtime: Runtime, files: &[String]) -> Result<Runtime, String
         [] => Ok(runtime),
         #[cfg(feature = "databases")]
         [deployment, pins] => {
-            let pins =
-                serde_json::from_slice(&read_file(pins)?).map_err(|_| "invalid query pins")?;
+            let pins = Runtime::decode_query_pins(&read_file(pins)?)?;
             let (driver, limits) = database(8)?;
             runtime.with_queries(&read_file(deployment)?, pins, driver, limits)
         }

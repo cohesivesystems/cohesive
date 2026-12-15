@@ -73,13 +73,25 @@ impl Runtime {
         Ok(Json::Object(reports))
     }
 
+    /// Decode an external map of approved query fingerprints. The caller
+    /// chooses a trusted file. Binding checks each approval against a fresh plan.
+    /// # Errors
+    /// Rejects duplicate query IDs (including equivalent JSON escapes), non-string
+    /// fingerprints and malformed JSON before the CLI opens a database pool.
+    pub fn decode_query_pins(bytes: &[u8]) -> Result<crate::QueryPins, String> {
+        use crate::plan::strict::Exact;
+        serde_json::from_slice(bytes)
+            .and_then(|Exact(value)| serde_json::from_value(value))
+            .map_err(|e| format!("invalid query pins: {e}"))
+    }
+
     /// Bind every catalog operation before serving or sharing this runtime.
     /// The host owns the trusted deployment, approved pins, driver and limits.
     /// Rejects missing, extra or stale pins and incompatible placements atomically.
     pub fn with_queries<D: crate::QueryDriver + Send + 'static>(
         mut self,
         deployment: &[u8],
-        pins: std::collections::BTreeMap<String, String>,
+        pins: crate::QueryPins,
         driver: D,
         limits: crate::QueryLimits,
     ) -> Result<Self, String> {

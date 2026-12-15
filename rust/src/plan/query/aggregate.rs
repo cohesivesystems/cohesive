@@ -66,16 +66,16 @@ fn demand(expr: &Expr<Path>, node: &str, x: &mut Fields, y: &mut Fields) -> Admi
     Ok(())
 }
 
-struct Resolve<'a, 'b> {
+struct Resolve<'a> {
     q: &'a QueryPlan,
-    bindings: &'b BTreeMap<&'a str, &'a Binding>,
+    bindings: &'a BTreeMap<String, Binding>,
     plan: Plan<'a>,
 }
 
 impl<'a> Plan<'a> {
     pub fn resolve(
         q: &'a QueryPlan,
-        bindings: &BTreeMap<&'a str, &'a Binding>,
+        bindings: &'a BTreeMap<String, Binding>,
     ) -> Admission<Option<Self>> {
         if !grouped(&q.plan) {
             return Ok(None);
@@ -102,15 +102,15 @@ impl<'a> Plan<'a> {
         Ok(Some(check.plan))
     }
 
-    pub fn compile(&self, q: &QueryPlan) -> Admission<Stage> {
+    pub fn compile(&self, q: &QueryPlan) -> Admission<(sql::Dialect, Stage)> {
         let first = self.scans.values().next().expect("a query has a scan");
         let binding = first.input.binding;
         let (dialect, _) = binding.adapter.native().expect("validated SQL profile");
-        dialect.aggregate(q, self, &binding.domain)
+        Ok((dialect, dialect.aggregate(q, self, &binding.domain)?))
     }
 }
 
-impl Resolve<'_, '_> {
+impl Resolve<'_> {
     fn scan(
         &mut self,
         n: &Prepared,
