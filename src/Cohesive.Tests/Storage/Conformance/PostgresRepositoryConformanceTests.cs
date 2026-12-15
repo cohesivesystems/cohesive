@@ -46,10 +46,14 @@ public sealed partial class PostgresRepositoryConformanceTests(ITestOutputHelper
             await bindings.PrepareSchemaAsync(db);
             var repository = bindings.Bind(db, "writes").Repository(item);
             var items = Enumerable.Range(1, 32).Select(i => new WriteItem($"id-{i}", $"tenant-{i % 3}", i)).ToArray();
-            var original = await Task.WhenAll(items.Select(row => repository.Upsert(context, row)));
+            var writes = items.Select(row => repository.Upsert(context, row)).ToArray();
+            var original = await Task.WhenAll(writes);
             var updated = items.Select(row => row with { Units = -row.Units }).ToArray();
             var current = await Task.WhenAll(updated.Select((row, i) =>
                 repository.Upsert(context, row, original[i].ConcurrencyToken)));
+
+            var conflict = repository.Upsert(context, items[0], original[0].ConcurrencyToken);
+            await Assert.ThrowsAsync<ObservationConcurrencyConflictException>(() => conflict);
 
             EntityBatchWriteRequest<WriteItem> stale = new(
                 [new(items[0]), new(items[1], original[1].ConcurrencyToken)], EntityBatchAtomicity.AllOrNothing);
@@ -61,6 +65,11 @@ public sealed partial class PostgresRepositoryConformanceTests(ITestOutputHelper
             await repository.Upsert(context, items[1]);
             Assert.Equal(items[0], await repository.TryGetEntity(context, items[0].Id));
             Assert.Equal(items[1], await repository.TryGetEntity(context, items[1].Id));
+
+            // A later successful write must leave earlier public tasks intact.
+            for (var i = 0; i < writes.Length; i++)
+                Assert.Same(original[i], await writes[i]);
+            await Assert.ThrowsAsync<ObservationConcurrencyConflictException>(() => conflict);
         }
         finally
         {
