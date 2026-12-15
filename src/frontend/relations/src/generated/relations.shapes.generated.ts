@@ -285,6 +285,66 @@ export interface ShapeGraph {
   hasErrors: boolean;
 }
 
+export type ShapeConstraint = {
+  readonly $constraint: 'required';
+} & RequiredConstraint | {
+  readonly $constraint: 'minLength';
+} & MinLengthConstraint | {
+  readonly $constraint: 'maxLength';
+} & MaxLengthConstraint | {
+  readonly $constraint: 'range';
+} & RangeConstraint | {
+  readonly $constraint: 'regex';
+} & RegexConstraint | {
+  readonly $constraint: 'allowedValues';
+} & AllowedValuesConstraint | {
+  readonly $constraint: 'occurrence';
+} & OccurrenceConstraint;
+
+export interface RequiredConstraint {
+  rejectEmptyStrings: boolean;
+  field?: FieldPath | null;
+  message?: string | null;
+}
+
+export interface MinLengthConstraint {
+  value: number;
+  field?: FieldPath | null;
+  message?: string | null;
+}
+
+export interface MaxLengthConstraint {
+  value: number;
+  field?: FieldPath | null;
+  message?: string | null;
+}
+
+export interface RangeConstraint {
+  minimum?: number | null;
+  maximum?: number | null;
+  field?: FieldPath | null;
+  message?: string | null;
+}
+
+export interface RegexConstraint {
+  pattern: string;
+  field?: FieldPath | null;
+  message?: string | null;
+}
+
+export interface AllowedValuesConstraint {
+  values: string[];
+  field?: FieldPath | null;
+  message?: string | null;
+}
+
+export interface OccurrenceConstraint {
+  minimum?: number | null;
+  maximum?: number | null;
+  field?: FieldPath | null;
+  message?: string | null;
+}
+
 export type TypeRef = {
   readonly $type: 'named';
 } & NamedTypeRef | {
@@ -759,14 +819,15 @@ export interface RelationDefinition {
   output: RelationOutputDefinition;
   invariants: InvariantDefinition[];
   body: LogicalQueryDefinition;
+  assembly?: NestedQueryResultAssembly | null;
 }
 
 export interface QueryDefinition {
   id: QueryId;
   name: QueryName;
   results: QueryResultDefinition[];
-  assembly?: NestedQueryResultAssembly | null;
   body: LogicalQueryDefinition;
+  assembly?: NestedQueryResultAssembly | null;
 }
 
 export interface RelationQueryDefinitionFingerprint {
@@ -884,65 +945,6 @@ export interface GraphFieldPath {
   path: FieldPath;
 }
 
-export type ShapeConstraint = {
-  readonly $constraint: 'required';
-} & RequiredConstraint | {
-  readonly $constraint: 'minLength';
-} & MinLengthConstraint | {
-  readonly $constraint: 'maxLength';
-} & MaxLengthConstraint | {
-  readonly $constraint: 'range';
-} & RangeConstraint | {
-  readonly $constraint: 'regex';
-} & RegexConstraint | {
-  readonly $constraint: 'allowedValues';
-} & AllowedValuesConstraint | {
-  readonly $constraint: 'occurrence';
-} & OccurrenceConstraint;
-
-export interface RequiredConstraint {
-  field?: FieldPath | null;
-  message?: string | null;
-}
-
-export interface MinLengthConstraint {
-  value: number;
-  field?: FieldPath | null;
-  message?: string | null;
-}
-
-export interface MaxLengthConstraint {
-  value: number;
-  field?: FieldPath | null;
-  message?: string | null;
-}
-
-export interface RangeConstraint {
-  minimum?: number | null;
-  maximum?: number | null;
-  field?: FieldPath | null;
-  message?: string | null;
-}
-
-export interface RegexConstraint {
-  pattern: string;
-  field?: FieldPath | null;
-  message?: string | null;
-}
-
-export interface AllowedValuesConstraint {
-  values: string[];
-  field?: FieldPath | null;
-  message?: string | null;
-}
-
-export interface OccurrenceConstraint {
-  minimum?: number | null;
-  maximum?: number | null;
-  field?: FieldPath | null;
-  message?: string | null;
-}
-
 export interface EnumValue {
   name: string;
   value?: string | null;
@@ -979,6 +981,10 @@ export interface GraphDiagnostic {
   shapeId?: ShapeId | null;
   fieldIdentity?: string | null;
   typeId?: TypeId | null;
+}
+
+export interface FieldPath {
+  segments: FieldPathSegment[];
 }
 
 export interface TypeInferenceDiagnostic {
@@ -1196,10 +1202,6 @@ export type RelationQueryContextEvidenceId = string;
 export type RelationQueryCompositionRuleId = string;
 
 export type RelationQueryRealizationOverrideId = string;
-
-export interface FieldPath {
-  segments: FieldPathSegment[];
-}
 
 export type EffectiveConfigurationOrigin = 'Explicit' | 'ScopedProfile' | 'AdapterConvention' | 'FrameworkDefault';
 
@@ -1606,7 +1608,7 @@ export const relationQueryUnavailableReasonLabels: Record<RelationQueryUnavailab
   PrerequisiteBlocked: 'PrerequisiteBlocked',
 };
 
-export type RelationQueryOperatingBoundaryKind = 'MaximumInputRows' | 'MaximumOutputRows' | 'MaximumFanOut' | 'MaximumPageSize' | 'MaximumFieldPathDepth' | 'MaximumExpressionDepth' | 'MaximumBatchSize' | 'SingleSource' | 'SinglePartition' | 'MaterializedInputs' | 'CompleteInputEvidence' | 'NonNullOperands' | 'ScalarOperands' | 'HomogeneousTemporalDomain' | 'FiniteTemporalBounds' | 'StableUniqueOrdering' | 'DeterministicProvider' | 'ExactNumericAggregateDomain' | 'ExactTemporalDomain' | 'SuppliedRelationRoot';
+export type RelationQueryOperatingBoundaryKind = 'MaximumInputRows' | 'MaximumOutputRows' | 'MaximumFanOut' | 'MaximumPageSize' | 'MaximumFieldPathDepth' | 'MaximumExpressionDepth' | 'MaximumBatchSize' | 'SingleSource' | 'SinglePartition' | 'MaterializedInputs' | 'CompleteInputEvidence' | 'NonNullOperands' | 'ScalarOperands' | 'HomogeneousTemporalDomain' | 'FiniteTemporalBounds' | 'StableUniqueOrdering' | 'DeterministicProvider' | 'ExactNumericAggregateDomain' | 'ExactTemporalDomain' | 'SuppliedRelationRoot' | 'RowPreservingTopology';
 
 export const relationQueryOperatingBoundaryKinds = {
   maximumInputRows: 'MaximumInputRows',
@@ -1629,6 +1631,7 @@ export const relationQueryOperatingBoundaryKinds = {
   exactNumericAggregateDomain: 'ExactNumericAggregateDomain',
   exactTemporalDomain: 'ExactTemporalDomain',
   suppliedRelationRoot: 'SuppliedRelationRoot',
+  rowPreservingTopology: 'RowPreservingTopology',
 } as const satisfies Record<string, RelationQueryOperatingBoundaryKind>;
 
 export const relationQueryOperatingBoundaryKindLabels: Record<RelationQueryOperatingBoundaryKind, string> = {
@@ -1652,6 +1655,7 @@ export const relationQueryOperatingBoundaryKindLabels: Record<RelationQueryOpera
   ExactNumericAggregateDomain: 'ExactNumericAggregateDomain',
   ExactTemporalDomain: 'ExactTemporalDomain',
   SuppliedRelationRoot: 'SuppliedRelationRoot',
+  RowPreservingTopology: 'RowPreservingTopology',
 };
 
 export type RelationDraftId = string;
@@ -1803,6 +1807,14 @@ export interface RelationOutputDefinition {
   key?: Expr | null;
 }
 
+export interface NestedQueryResultAssembly {
+  result: QueryResultId;
+  shape: QualifiedShapeId;
+  identity: FieldPath;
+  fields: QueryResultFieldMapping[];
+  collections: QueryResultCollectionAssembly[];
+}
+
 export type QueryId = string;
 
 export type QueryName = string;
@@ -1821,14 +1833,6 @@ export interface RowsQueryResultDefinition {
 export interface AggregationQueryResultDefinition {
   id: QueryResultId;
   input: QueryNodeId;
-}
-
-export interface NestedQueryResultAssembly {
-  result: QueryResultId;
-  shape: QualifiedShapeId;
-  identity: FieldPath;
-  fields: QueryResultFieldMapping[];
-  collections: QueryResultCollectionAssembly[];
 }
 
 export interface RelationshipDefinition {
@@ -1916,6 +1920,11 @@ export interface ComputeDefinition {
 }
 
 export type DiagnosticId = string;
+
+export interface FieldPathSegment {
+  kind: SegmentKind;
+  segment?: string | null;
+}
 
 export interface RelationQueryLogicalPlan {
   nodes: RelationQueryLogicalPlanNode[];
@@ -2048,11 +2057,6 @@ export interface RelationQueryEvaluationObservationFingerprint {
   algorithm: string;
   canonicalization: string;
   value: string;
-}
-
-export interface FieldPathSegment {
-  kind: SegmentKind;
-  segment?: string | null;
 }
 
 export type RelationQueryPhysicalLoweringRuleId = string;
@@ -2641,6 +2645,7 @@ export interface QueryResultCollectionAssembly {
   target: FieldPath;
   identity: FieldPath;
   fields: QueryResultFieldMapping[];
+  orderBy?: FieldPath | null;
 }
 
 export type RelationshipId = string;
@@ -2661,6 +2666,18 @@ export const sourceReferenceUniquenesses = {
 export const sourceReferenceUniquenessLabels: Record<SourceReferenceUniqueness, string> = {
   NotGuaranteed: 'NotGuaranteed',
   GloballyUnique: 'GloballyUnique',
+};
+
+export type SegmentKind = 'Field' | 'Element';
+
+export const segmentKinds = {
+  field: 'Field',
+  element: 'Element',
+} as const satisfies Record<string, SegmentKind>;
+
+export const segmentKindLabels: Record<SegmentKind, string> = {
+  Field: 'Field',
+  Element: 'Element',
 };
 
 export interface RelationQueryLogicalPlanNode {
@@ -2830,18 +2847,6 @@ export const relationRequirementGapResolutionKindLabels: Record<RelationRequirem
   ProvideValue: 'ProvideValue',
   ProvideCapability: 'ProvideCapability',
   CorrectConversion: 'CorrectConversion',
-};
-
-export type SegmentKind = 'Field' | 'Element';
-
-export const segmentKinds = {
-  field: 'Field',
-  element: 'Element',
-} as const satisfies Record<string, SegmentKind>;
-
-export const segmentKindLabels: Record<SegmentKind, string> = {
-  Field: 'Field',
-  Element: 'Element',
 };
 
 export type RelationQueryOutputReferenceKind = 'Relation' | 'QueryResult';
@@ -3259,6 +3264,7 @@ export interface ShapeGraphDocument {
 }
 
 export interface ValueContract {
+  constraints?: ShapeConstraint[] | null;
   type?: TypeRef | null;
   shape?: QualifiedShapeId | null;
   cardinality: FieldCardinality;

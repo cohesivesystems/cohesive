@@ -6,7 +6,7 @@ using CanonicalProcessDefinition = Cohesive.Processes.IR.ProcessDefinition;
 
 namespace Cohesive.Processes.Authoring;
 
-internal sealed record AuthoredProcessSource(string Reference, string Description);
+internal sealed record AuthoredProcessSource(string Reference, string Description, ExecutionSourceLocation? Location = null);
 
 internal sealed class ProcessAuthoringContext
 {
@@ -120,7 +120,7 @@ internal sealed class ProcessAuthoringContext
         var detail = file is null || sourceLine <= 0
             ? description
             : $"{description} ({file}:{sourceLine})";
-        return new(reference, detail);
+        return new(reference, detail, ExecutionSourceLocation.FromCompiler(sourceFile, sourceLine));
     }
 
     public void Register(object construct, AuthoredProcessSource source)
@@ -246,6 +246,8 @@ internal sealed class ProcessAuthoringContext
                 AddContinuation(entries, relation.Continuation, path.Add("continuation"), nodeSource);
                 break;
             case RequestProcessNode request:
+                if (request.SettledResult is { } settled)
+                    AddOutput(entries, settled, path.Add("settledResult"), nodeSource);
                 AddConstruct(entries, request.Payload, path.Add("payload"), nodeSource);
                 AddOutcomes(entries, request.Outcomes, path.Add("outcomes"), nodeSource);
                 break;
@@ -304,6 +306,8 @@ internal sealed class ProcessAuthoringContext
             case JoinProcessNode join:
                 AddConstruct(entries, join.Policy, path.Add("policy"), nodeSource);
                 AddEdge(entries, join.Next, path.Add("next"), nodeSource);
+                if (join.OnCancellation is { } recovery)
+                    AddEdge(entries, recovery.Edge, path.Add("onCancellation").Add("edge"), nodeSource);
                 if (join.Result is not null)
                 {
                     var resultPath = path.Add("result");
@@ -402,6 +406,8 @@ internal sealed class ProcessAuthoringContext
             var outcomePath = path.Add(Index(index));
             var source = AddConstruct(entries, outcome, outcomePath, fallback);
             AddContinuation(entries, outcome.Continuation, outcomePath.Add("continuation"), source);
+            if (outcome.OnCancellation is { } recovery)
+                AddContinuation(entries, recovery, outcomePath.Add("onCancellation"), source);
         }
     }
 
@@ -485,7 +491,7 @@ internal sealed class ProcessAuthoringContext
         List<ExecutionSourceProvenance> entries,
         AuthoredProcessSource source,
         ImmutableArray<string> path) =>
-        entries.Add(new(source.Reference, new(path), source.Description));
+        entries.Add(new(source.Reference, new(path), source.Description, source.Location));
 
     static string Index(int index) => index.ToString(System.Globalization.CultureInfo.InvariantCulture);
 }

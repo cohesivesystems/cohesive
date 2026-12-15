@@ -129,15 +129,15 @@ create an empty ledger and restart ingestion. Position and expected revision are
 selection and must not be refreshed because an acknowledgment was lost.
 
 - `IngestionCursorPosition` retains an exact opaque next token, its source format/revision and optional
-  expiry. Null token explicitly means source exhaustion. No entry means no committed progress. Values
-  are neither trimmed nor sorted; the source handles cycles, token validity, resumption and completeness.
+ expiry. Null token explicitly means source exhaustion. No entry means no committed progress. Values
+ are neither trimmed nor sorted; the source handles cycles, token validity, resumption and completeness.
 - `IngestionDateRangePosition` records a half-open forward date window. Its exclusive end is the next
-  forward boundary. Successive windows must abut; calendar coverage, confirmed gaps, source date-range
-  conversion, overlap reads and historical backfill are not inferred. Use a separately scoped flow for
-  a backfill. This first range representation uses dates, not arbitrary intraday timestamp windows.
+ forward boundary. Successive windows must abut; calendar coverage, confirmed gaps, source date-range
+ conversion, overlap reads and historical backfill are not inferred. Use a separately scoped flow for
+ a backfill. This first range representation uses dates, not arbitrary intraday timestamp windows.
 - The sink retains acquired evidence, domain coverage and original publication receipts. The ingestion
-  ledger records source progress. The Process owns outstanding work and recovery. These contracts do
-  not require separate physical databases.
+ ledger records source progress. The Process owns outstanding work and recovery. These contracts do
+ not require separate physical databases.
 
 `IngestionLedgerAdvance` is immutable control data, not a second envelope for application payloads.
 It binds the ledger address, exact flow definition, original expected revision, next position and
@@ -162,12 +162,12 @@ commit the new entry **and an independent original-result receipt atomically**. 
 owns the decision rules so adapters need not independently implement another replay/CAS algorithm:
 
 1. Check the original receipt under `(ledger address, publication ID)` **before** inspecting current
-   progress. Exact input returns that receipt, even after later work; different input is identity conflict.
+  progress. Exact input returns that receipt, even after later work; different input is identity conflict.
 2. Require the originally captured revision (zero means initial absence).
 3. Require the pinned definition and supported position transition; no implicit migration, skipped date
-   windows, cursor-format change or reset after source exhaustion.
+  windows, cursor-format change or reset after source exhaustion.
 4. Propose the next revision and original result. A physical interpreter must atomically persist both
-   before exposing `Advanced`. It must never apply that result on `Replayed` or `Conflict`.
+  before exposing `Advanced`. It must never apply that result on `Replayed` or `Conflict`.
 
 The reducer requires a definitive, atomic view. Weak visibility with an absent receipt is inconclusive:
 return `Unknown` without treating it as a precondition conflict. The storage adapter must serialize the
@@ -209,10 +209,10 @@ compensation, scheduling and native broker transports are outside this PR.
 container. It separates three immutable facts:
 
 1. `IngestionAcquisitionRequest`: flow scope, original operation and attempt, exact flow and transformation
-   references, source-selection content, original optional ledger revision, and selection observation.
+  references, source-selection content, original optional ledger revision, and selection observation.
 2. `IngestionAcquisitionReceipt`: exact request reference, acquired content and receipt observation time.
 3. `IngestionPreparedPublication`: exact acquisition and transformation references, authoritative sink
-   input, proposed optional source position, and preparation observation.
+  input, proposed optional source position, and preparation observation.
 
 `IngestionContentReference` binds an opaque locator, exact SHA-256, byte length and media type. `Describe`
 does not store bytes. `Matches` checks exact bytes after resolution; it does not infer metadata, parse
@@ -242,3 +242,708 @@ ambiguous acquisition reconciliation and application recovery parity still need 
 [the extraction plan](../../docs/architecture/ingestion-acquisition-extraction.md). The existing unqualified
 realization diagnostic remains in force. Records are draft producers; their persisted, validated documents
 are the inspectable authority. A fluent projection is unnecessary for these data-only boundaries.
+
+## Authoring contract properties and provider bindings
+
+`Cohesive.Contracts` implements the structural property coordinates from the
+[System Model §§3.5–3.5.1](https://app.notion.com/p/4098cf7881f981aeb90acf6750031641).
+A `ContractPropertyDefinition` declares kind, overlapping predicate classifications,
+exact domain predicate, structured scope, parameters and assumptions. A quantitative
+bound can reference an application context describing its limit, units, measurement
+interval and time basis. Property and context interpretation belongs to the declaring
+language and its qualified interpreters.
+
+`ContractProperty` supplies a role and an exact assertion reference. Requires, Provides,
+Effects, Coeffects, Guarantees, Assumptions and Evidence reuse this one assertion model.
+Property kinds use an open stable vocabulary. The built-in vocabulary includes temporal,
+resource, authority, epistemic and data-integrity kinds. Classifications support Safety,
+Liveness, Invariant, Aggregate and Hyperproperty. Invariants also declare Safety.
+
+```csharp
+var coverage = ContractPropertyDocuments.Declare(new("historical/accepted-coverage"), revision,
+    new(Kind: ContractPropertyKinds.DataIntegrity,
+        Classification: [ContractPredicateClassification.Safety, ContractPredicateClassification.Invariant],
+        Predicate: coveragePredicate.Reference,
+        Scope: new(["instrument/SPY"], "instrument/session-date", "publication-commit",
+            interval.Reference, "exchange-session valid time"),
+        Parameters: selection.Reference,
+        Assumptions: assumptions.Reference), provenance);
+
+var contract = new IngestionContract(ingestion.Reference,
+    [new(ContractRole.Requires, coverage.Reference)]);
+var source = contract.Bind(provider.Reference, resource: "tiingo/research-account",
+    consumer: new("research/eod", "tiingo", "research/bars", "SPY"));
+var binding = IngestionProviderBindingDocuments.DeclareBinding(
+    new("research/spy"), revision, source, provenance);
+```
+
+`DeclarePredicate` materializes a domain-owned structural predicate. `DeclareContext`
+materializes parameters, intervals, assumptions or bound annotations. `Declare` normalizes
+subject and classification ordering and persists source maps through the shared execution
+document envelope. Inspection resolves every exact reference and validates classification,
+role and scope structure. Domain predicate evaluation, implication between differing
+assertions, evidence admissibility and contract discharge require subsequent interpreters.
+
+The provider profile's `Properties` uses the same `ContractProperty` references. The example
+requires both accepted coverage and retained response bytes. Its acquisition handler offers
+retained bytes. The publication Request owns the coverage obligation. The binding's inspected
+properties retain these roles and the source predicate references for explanation and planning.
+
+The consumer address scopes independent progress. The resource identifies the external
+account and quota binding. Canonical documents carry all declared semantics across reopening.
+Physical runtime qualification remains explicit in the ingestion inspection diagnostics.
+This draft replaces the earlier coverage-specific binding schema; existing retained draft
+bindings require their original interpreter or an explicit migration.
+
+### Executable historical-data example
+
+[HistoricalMarketDataExamples](../Cohesive.Examples/Integrations/HistoricalMarketDataExamples.cs)
+authors a two-session SPY scope, the acquire/publish/ledger/settle Requests, the two properties,
+and a Tiingo binding shared by independent consumers. It persists and reopens the entire
+dependency closure, then inspects the exact property uses. The calendar, normalizer and
+predicate declarations are illustrative domain fixtures. The example exercises structural
+inspection and leaves predicate execution and physical qualification to domain interpreters.
+
+```sh
+dotnet test src/Cohesive.Examples/Cohesive.Examples.csproj \
+ --filter FullyQualifiedName~HistoricalMarketDataExamples
+```
+
+### Fluent application authoring
+
+`Cohesive.Integrations.Authoring.IntegrationModel<TSelection>` is the C# source surface.
+An application subclasses it, declares typed Requests, properties and an ingestion interaction
+in its constructor, and exposes the handles it wants callers to bind. The historical example's
+`HistoricalMarketData` class demonstrates the full declaration without manually assembling
+execution documents, reference catalogs or fingerprints.
+
+```csharp
+var model = new HistoricalMarketData();
+var tiingo = model.Collect
+    .Provider("tiingo-daily", operation: "GET /tiingo/daily/{symbol}/prices", medium: "HTTPS")
+    .Provides(model.RetainedResponse);
+
+var compiled = model.Collect.For(selection)
+    .Use(tiingo)
+    .WithAccount("tiingo/research-account")
+    .ForConsumer(new("research/eod", "tiingo", "research/bars", "SPY"))
+    .Compile();
+```
+
+Inside the model the composition is:
+
+```csharp
+Collect = Ingestion("collect")
+    .Acquire(acquire).Publish(publish).AdvanceProgress(advance).Settle(settle)
+    .Requires(AcceptedCoverage).Requires(RetainedResponse);
+```
+
+The base class owns source identity and lifecycle. Existing Request authoring, Contract property
+documents, binding inspection and ingestion-to-Process lowering remain the semantic authorities.
+`Compile()` returns the complete canonical document closure and structured diagnostics. Applications
+should check `IsSuccessful` and inspect `Validation` before using its binding or Process.
+
+The model is authored on one thread. `For(selection)` snapshots the selection and freezes all model
+builders. Predicate and assumption values are snapshotted when declared. Provider and consumer
+refinements return independent immutable source values. A frozen instance can be compiled repeatedly
+or concurrently, with identical documents for identical inputs. Agents can inspect persisted documents,
+compare exact references and fingerprints, and revise the C# source. A separate portable unbound
+source projection or patch protocol is not implemented yet.
+
+Conventions are deliberately small and explicit:
+
+- Declaration identities are model-relative; semantic revision comes from the base constructor.
+- Payload schema identities default to the CLR full name and model revision. `Payload<T>(id, revision)`
+ supplies stable application-owned identities; the historical example uses these overrides.
+- Selection-scoped property and provider identities incorporate the selection fingerprint. The full
+ selection becomes property parameters, retaining calendar, normalizer and expected-session evidence.
+- Direct and nested property selectors use the canonical JSON naming convention and `JsonPropertyName`.
+ Selectors lower to field paths and resolved values; executable selector expressions are rejected.
+- The current interval convenience supports `DateOnly` boundaries, with explicit end inclusion.
+ `Boundary(request)` identifies that exact Request's successful result.
+- The bounded Request profile observes late results, rejects stale results, escalates unresolved
+ outcomes and does not declare timeout or cancellation outcomes. Stable retry identity, ambiguity
+ reconciliation, duplicate disposition reuse and positive retention are explicit required choices.
+
+`.Requires(...)` and `.Provides(...)` retain distinct contract roles. Account/provider choices and
+naming conventions cannot remove requirements. This increment uses explicit provider selection;
+hierarchical defaults and enforced selection policy resolution remain separate future work.
+
+This first fluent surface supports the existing bounded ingestion profile. It performs structural
+validation and preserves the physical-realization warning. Predicate evaluation, offer implication,
+adapter execution and evidence qualification still require their owning interpreters. In particular,
+`.Provides(...)` records a claim; it does not establish that the provider has satisfied it.
+
+### Referencing an existing ingestion protocol
+
+An `IntegrationModel<TSelection>` may call `Ingestion(name, definition, dependencies)` to declare
+properties and provider bindings around a pinned protocol. The original Request/Reply documents and
+Process identities are preserved, and protocol-step mutation on this handle is rejected. Its
+`AcquisitionRequest` and `PublicationRequest` handles identify exact property boundaries.
+
+This supports incremental adoption by durable applications such as Ito, whose existing Requests
+carry retained-work locators while the model selection carries domain configuration. The dependency
+closure must validate under the existing ingestion compiler. It is a reference to existing authority,
+not a second reconstruction of its protocol. Requirements and binding are authored normally.
+
+Subject selectors accept custom scalar identity types whose canonical JSON representation is a
+string. Select the identity itself (for example `s => s.InstrumentId`); CLR members hidden by a
+custom JSON converter do not become portable nested field paths.
+
+### Offline coverage and evidence walkthrough
+
+[TiingoCoverageEvidenceExamples](../Cohesive.Examples/Integrations/TiingoCoverageEvidenceExamples.cs)
+reuses the fluent historical-data model and demonstrates source coverage, retained-byte integrity,
+publication receipt attribution and replayable ledger advancement. Complete, partial, empty and
+invalid responses are executable cases. See the [examples guide](../Cohesive.Examples/Integrations/README.md)
+for the run command and the explicit simulated source/sink boundaries.
+
+### Operation profiles, connections and runtime implementations
+
+`ProviderOperationProfile` describes a versioned provider operation and its medium, supported
+authentication, required entitlements, batch default and hard batch bound. `IntegrationConnection`
+describes configured access: provider, shared resource/account identity, endpoint, authentication
+reference, declared entitlements and hard connection bound. A resource can have several connections;
+one connection can serve several compatible profiles. These are immutable authoring sources lowering
+to exact canonical documents, with source maps and fingerprints. Secret values never belong in them.
+
+```csharp
+var logical = ConnectionReference.Named("market-data");
+var connections = new ConnectionBindings().Bind(logical, connection);
+var compiled = model.Collect.For(selection)
+    .Use(model.Collect.Provider(profile).Provides(model.RetainedResponse))
+    .Through(logical)
+    .ForConsumer(consumer)
+    .Compile(connections);
+
+// Host composition: the adapter constructs its client from the configured connection.
+var runtime = new IntegrationRuntime().Register(profile, connection, handler);
+var selectedHandler = runtime.Resolve<IMarketDataProvider>(compiled);
+```
+
+`IMarketDataProvider` above denotes an application-owned port. See the executable
+[HTTP runtime example](../Cohesive.Examples/Integrations/ConnectionRuntimeExamples.cs) for a concrete
+client and offline request. The host owns clients, lifetimes and secret resolution. The registry
+returns an implementation; Requests and Processes still own interaction execution and recovery.
+Registration is an explicit implementation claim, not automatic proof of adapter conformance.
+
+Compilation checks provider and medium identity, authentication compatibility, entitlement inclusion,
+and both batch bounds. `.WithBatchSize(n)` overrides the profile default but cannot exceed either
+hard limit. No clamping or provider fallback occurs. The resolution retains the exact profile and
+connection plus whether the effective batch value came from an explicit choice or the profile default.
+Hosts/interpreters must realize that admitted value; the registry itself does not batch requests.
+
+Runtime lookup uses exact references from the validated canonical closure, never a new lookup of the
+logical name. A changed connection requires a new admission; retained work needs its original binding
+or explicit migration. Rotating a secret value behind an unchanged reference does not alter semantic
+configuration. Host authorization/revocation checks remain separate from semantic fingerprinting.
+
+Explicit binding remains available. The scoped resolver below adds bounded hierarchical defaults and
+enforced policy checks. COH-135 owns broader offer qualification and physical capability proof.
+Authentication and medium names are open adapter identifiers, compared ordinally. Declaring FTP, Kafka,
+RPC or OAuth does not install an interpreter. The current concrete application path is Tiingo HTTPS
+with an API-key locator. Entitlements are host assertions; a matching label is not remote attestation.
+Legacy account-only declarations remain supported, without connection-backed runtime resolution.
+
+The source builders are the edit surface and canonical IR is derived. Agents can inspect and compare
+persisted revisions and structured diagnostics; a portable unbound authoring/patch surface remains
+explicitly deferred. Shared Configuration factories contain executable host behavior and are not copied
+into this semantic model. Contract properties continue to own behavioral requirements and evidence.
+
+### Scoped defaults and mandatory policy
+
+See [ScopedHistoricalDataExamples](../Cohesive.Examples/Integrations/ScopedHistoricalDataExamples.cs).
+The example starts with a system default, adds a tenant premium connection and an analyst preference,
+and keeps inherited provider, account, entitlement and batch restrictions enforced throughout.
+
+```csharp
+using Layer = Cohesive.Configuration.SelectionLayer<IntegrationChoice, IntegrationSelectionPolicy>;
+
+var system = Layer.Define("system/market-data", "v1", "platform-admin", new())
+    .Prefer(IntegrationChoice.Select(profile, standardConnection))
+    .Enforce(new(AllowedProviders: ["tiingo"], MaximumBatchSize: 8));
+var tenant = Layer.Define("research/market-data", "v1", "research-admin", new("research"))
+    .Prefer(IntegrationChoice.Select(profile, premiumConnection, batchSize: 4))
+    .Enforce(new(MaximumBatchSize: 6));
+
+var selected = IntegrationSelection.Resolve(logical, new("research", "analyst"),
+    [system.Document, tenant.Document], authenticatedGrants, profiles, connections);
+// Check selected.Resolution.Validation before using the selected source.
+var compiled = model.Collect.For(selection)
+    .Use(model.Collect.Provider(selected.Profile!).Provides(model.RetainedResponse))
+    .Through(logical).ForConsumer(consumer).Compile(selected.Bindings!);
+```
+
+The canonical connection resolution references the admitted configuration snapshot, and its dependency
+closure retains applicable layers and available profile/connection documents. Changing the profile or
+batch after scoped admission fails; express a different local choice through an authorized Local layer.
+Allowed sets intersect by conjunction, required entitlements accumulate, and every numeric bound holds.
+Null allowed sets are unrestricted; an empty set denies all choices. Sets normalize deterministically.
+A disallowed preference fails rather than falling back to a different provider. Contract requirements
+remain independent; entitlement labels are not evidence that historical coverage has been satisfied.
+
+At each new external-effect boundary use `runtime.ResolveForDispatch<THandler>(compiled, currentLayers,
+grants)`. It validates the original binding and current restrictions before returning the original
+handler. The host owns policy freshness and synchronization with actual dispatch. Ordinary `Resolve`
+is available for composition and reconciliation; it does not grant permission for new effects.
+Later defaults never select a replacement connection for retained work. Revocation can block new effects
+without invalidating the identity needed to reconcile prior outcomes.
+
+The policy vocabulary is deliberately bounded: provider/resource allow-lists, required entitlements and
+batch bounds. Authentication, medium and profile/connection physical limits still use the original
+eligibility validator. No authorized policy-exception mechanism is implemented; all ordinary local
+choices remain subject to policy. Hosts supply authenticated publication grants rather than allowing
+an untrusted request to grant itself permission. No secret values enter contribution or snapshot data.
+
+### Capability qualification and runtime evidence
+
+`IntegrationQualification.Qualify` consumes an existing configured compilation, an exact resource offer,
+a versioned domain interpreter and an explicit UTC assessment time. It reuses binding inspection,
+Contract properties and the existing ingestion-to-Process compiler. It does not discover providers,
+reconstruct Requests, or invent another workflow engine.
+
+```csharp
+var admission = IntegrationQualification.Qualify(compiled, resourceOffer, evaluator, atUtc);
+if (!admission.IsAdmissible)
+    return; // Report admission.Validation and its per-property Decisions.
+
+var plan = admission.Compilation!;
+var handler = runtime.ResolveQualifiedForDispatch<IMarketDataProvider>(plan, dispatchAtUtc);
+```
+
+For a scoped configuration use `ResolveForDispatch(plan, currentPolicies, grants, dispatchAtUtc)` instead;
+that path requires both current mandatory policy and fresh qualification. Reconciliation can resolve
+an original handler after an offer expires; that does not authorize a new effect. The host remains
+responsible for clock/policy freshness and synchronizing checks with actual dispatch.
+
+An offer pins the actual profile and connection, a domain capability schema and declaration, supporting
+evidence, and a half-open UTC validity interval. Capability data and evidence remain attributable source
+artifacts. Missing/expired evidence, a changed connection, an unknown schema, incomplete decisions or
+unsupported requirements prevent admission. Interpreter implementation stays outside IR; its exact
+semantic identity/revision is retained. Hosts must trust the selected interpreter and evidence issuer.
+A structurally valid evidence document is not automatically a remote attestation or proof.
+
+The admission plan references the original binding and Process, exact offer/evidence and evaluator
+revision, and every required Contract property. It is attached to `IntegrationCompilation.Qualification`
+and retained in that compilation's canonical closure. The original binding stays unchanged, avoiding a
+circular reference between binding and qualification. Native/composed/constrained classification reuses
+`CapabilityRealizationKind`. Status separately distinguishes Supported, RequiresRuntimeEvidence and
+Unsupported. Plans preserve existing physical-realization warnings. Structural reopening validates
+lineage and complete decisions; it does not reconstruct unavailable interpreter code or certify an
+arbitrarily supplied evaluator's correctness.
+
+`IntegrationCandidateSelection` implements Exactly, ExactlyOne and All over explicitly supplied,
+already configured candidates. Exactly never substitutes another binding. ExactlyOne diagnoses zero
+or multiple admissible candidates. All preserves every result and fails if any instance is unsupported;
+it does not silently drop failures. No preference ranking or authorization is inferred by the selector.
+
+The [historical qualification example](../Cohesive.Examples/Integrations/HistoricalQualificationExamples.cs)
+uses two offline resource offers for the same scoped predicates, including an incompatible adjusted-only
+fixture. Its bounded evaluator checks instrument/symbol, venue, currency, date envelope, raw/adjusted
+basis, exact calendar/normalizer, Request evidence retention, complete-response support and recovery.
+Both accepted coverage and retained-response properties remain RequiresRuntimeEvidence. The existing
+coverage example now starts from this admission and still blocks partial/empty results and requires a
+confirmed publication receipt before ledger progress.
+
+The capability and evidence records in the example belong to that domain fixture, not to the reusable
+Integrations vocabulary. The fixture's availability interval, 400-day limit and conformance evidence
+are declared test inputs, not live Tiingo service/account guarantees. Production resource discovery,
+remote evidence adapters and evidence trust policy remain follow-up work. Ito's durable Tiingo path
+now supplies an adapter-owned offer/evaluator from its actual client and normalizer, retaining the
+qualification closure at original admission. Its existing acquisition handler checks freshness before
+HTTP and retains a local rejection on expiry; reconciliation reuses original results after expiry.
+This is implementation qualification, not a live access or physical durability attestation. See
+[COH-135](https://linear.app/cohesive-ari/issue/COH-135) for cross-repository validation.
+
+## Local lifecycle admission and draining (COH-136 first slice)
+
+`InMemoryIntegrationLifecycle` controls admission for one stable `IngestionLedgerAddress`. It starts
+Paused. Active permits new sessions; Paused stops them and drains existing work. There is no separate
+Deactivated state until a distinct behavior requires one. Commands include a stable identity, expected
+revision, UTC observation and host-authenticated authorization evidence. The host callback authenticates
+and authorizes each lifecycle action; `ProcessControlAuthorizationContext` records that decision.
+
+Bind each immutable compilation once. The resulting controller-owned token is reused across admissions
+and cannot be used with another controller. A rejected binding throws `IntegrationBindingException`;
+its `Validation` property preserves every diagnostic from the failing validation stage (including
+locations and evidence), and its message includes all reported codes and messages. Multiple validated bindings can share one consumer's lifecycle,
+so new coverage scopes or provider revisions do not reset the admission fence or history.
+
+```csharp
+var control = new InMemoryIntegrationLifecycleScope().CreateConsumer(consumer, authorizeLifecycleAction).Receipt;
+var binding = control.Bind(compiled); // Validate catalogs, exact binding and Process lowering once.
+var activated = control.Change(new(
+    "activate/1", ExpectedRevision: 0, IntegrationDesiredState.Active, authorization, now));
+if (!activated.IsAccepted) return;
+
+var request = new IntegrationAdmissionRequest(
+    binding, continuation, activated.Receipt.Revision, authorization, now);
+var admitted = control.Admit(request);
+switch (admitted.Outcome)
+{
+    case IntegrationAdmissionOutcome.RevisionConflict:
+        // Inspect current control revision and reconcile intent before retrying.
+        return;
+    case IntegrationAdmissionOutcome.AdmissionStopped:
+        // A fresh revision alone is insufficient; await an authorized resume.
+        return;
+}
+if (!admitted.IsAccepted) return;
+var admission = admitted.Receipt;
+// Start/resume the exact Process; still check current policy and qualification at new effects.
+// After a trusted successful Process decision:
+var completed = control.Complete(new(admission, decision, authorization));
+```
+
+All lifecycle methods take one request and return `IntegrationLifecycleResult<TOutcome, TReceipt>`.
+Change, Admit and Complete use `IntegrationChangeOutcome`, `IntegrationAdmissionOutcome` and
+`IntegrationCompletionOutcome` respectively; each enum contains only that operation's reachable cases. Applied and
+replay outcomes carry a non-null `Receipt`; rejection has a typed outcome. Accessing Receipt on rejection
+throws rather than returning null. Change receipts contain only original command and resulting revision;
+call `Inspect()` separately for a current pending-work snapshot. Exact command retries return their
+original receipt, never a historical pending array. Changed intent under the same identity is rejected.
+
+Admission and pause use the same lock. A race either retains an already-admitted session or rejects the
+new one. Admission uses the bound token and constant-time identity/fence checks, with no catalog rebuilding
+or lowering. Retrieving an existing admission after pause or completion returns the original receipt and
+never permits repeating external effects. Pause stops **new sessions**, not steps of an admitted Process.
+Existing work drains and remains subject to dispatch policy. Individual Process suspension/cancellation
+still belongs to the existing Process control APIs. A new Process attempt needs a new admission.
+
+`Inspect()` visits and sorts only pending sessions, independent of completed history. Completion moves an
+admission from the pending index into retained completion history. `InspectCompletion` returns original
+execution and authorization evidence. A second authorized recorder receives
+`ReplayedWithOriginalRecorder` and the original receipt; attribution is never overwritten. Neither Active
+nor Draining claims execution liveness, provider health or complete data coverage. Failure, cancellation
+or ambiguity remains pending because terminal status alone cannot prove external effects are resolved.
+Explicit failed-session resolution is described below; cancellation remains pending.
+
+This is a **local reference controller**, not a durable/distributed fence. Hosts must route new sessions
+through it and protect inspection at their API boundary. Authorization freshness remains host-owned.
+Binding tokens are local validated handles, not portable authoring documents. Runtime lifecycle intent
+and observations remain separate from immutable integration/Process IR. Original change, completion and failed-session resolution
+receipts are retained for the controller lifetime: memory is linear in changes + admissions, not changes
+× pending sessions. Persistent storage, cleanup, cancelled-session resolution, bounded
+backfill and API/CLI projection remain follow-up work. Do not reset forward progress for backfill.
+
+Runbook: inspect → issue an authorized revision-checked pause → inspect pending sessions → let their
+Processes finish/reconcile → record exact successful completion or verify and explicitly resolve a failed
+session → inspect until Draining is false.
+Leave unresolved work visible; do not clear it or blindly retry. Resume with an authorized Active command
+at the current revision.
+
+## Evidence-based health inspection (COH-136)
+
+The prevalidated binding owns inspection: `binding.Inspect(now, evidence)` reads its own controller's
+lifecycle snapshot. Callers cannot pair a binding with another lifecycle or pass arbitrary pending data.
+No public consumer accessor or repeated validation of already-admitted sessions is needed.
+
+```csharp
+var evidence = new IntegrationHealthEvidence(
+    binding.Binding, adapterObservation, validUntilUtc: expiresAt);
+var view = binding.Inspect(now, evidence);
+// ProviderHealth/ProviderReadiness describe current provider evidence only.
+// Lifecycle.Accepting/Draining describe admission control, not provider health.
+// ConsumerPendingWork describes the whole consumer; BindingPendingWork describes only this exact binding.
+```
+
+`IntegrationInspectionHost` is an **internal experiment**, accessible only to this assembly and its
+friend test/example assemblies. It exercises evidence-store reads, TimeProvider and cancellable JSON
+export, but has no production consumer yet and is not a supported public hosting API. The historical
+example uses it to test composition rather than prescribing setup for an external application.
+
+The current binding owns a concrete `InMemoryIntegrationLifecycle`. Neither public bound inspection nor
+the experimental host supports a durable lifecycle store. A real durable adapter/host must establish the
+snapshot, ownership and storage contract before a corresponding abstraction is introduced. No speculative
+lifecycle-store interface is added by this slice; Ito remains out of scope.
+
+The experimental reader returns null for missing evidence and propagates failures rather than disguising
+them as health. Cancellation is passed through and output streams remain caller-owned. Its clock is sampled
+after evidence retrieval. A future real host must authenticate its evidence source and authorize inspection
+access; the experiment installs no route or access policy. Public inspection remains `binding.Inspect(...)`.
+
+Evidence belongs to the exact binding (scope/revision/fingerprint), reuses `ExecutionHealthObservation`
+and shared health/readiness enums, and is current only in `[ObservedAtUtc, ValidUntilUtc)`. Missing,
+future or expired evidence gives Unknown while retaining the original evidence. Host policy selects the
+current observation and expiry. Authentication/capability failures stay in the original structured
+provider diagnostics, without a parallel failure enum. Expired unhealthy evidence means Unknown, not
+recovered/healthy. Health does not authorize an operation or establish accepted coverage.
+
+Clock skew is an observation, not an inspection failure. Future pending timestamps remain visible and
+produce `integrations.inspection.admission-clock-skew`; each pending summary's `OldestAdmissionAge` clamps a negative age to zero.
+Future provider evidence produces `integrations.inspection.provider-clock-skew` and remains Unknown.
+Original admission and provider timestamps are never rewritten. Missing UTC offsets or foreign-binding
+evidence remain invalid caller input. Pending timestamps are scanned once to compute age/skew, not
+revalidated as independent caller-supplied admissions.
+
+`IntegrationHealthEvidence` deliberately uses reference identity (a sealed class, not a record).
+The shared observation contains collection-bearing nested evidence, so object equality must not be used
+for content deduplication across deserialization. When comparing persisted content, serialize both complete
+evidence objects under the same `InteractionEnvelopeJsonSerializer.CreateOptions()` conventions. The
+round-trip tests compare the whole wire representation, including diagnostics and provenance. This slice
+documents that boundary instead of introducing a second structural comparer for shared execution types.
+
+Provider readiness and lifecycle acceptance remain independent. A paused integration may have a healthy
+provider; an active integration may have unknown/unhealthy evidence. Pending work has two explicit scopes:
+
+- `ConsumerPendingWork`: all unresolved sessions for `Lifecycle.Consumer`, including other providers,
+  connection revisions and requested scopes. Do not attribute this population to the inspected provider.
+- `BindingPendingWork`: only admissions whose exact binding reference equals `Binding`. Its population
+  matches the scope of `ProviderEvidence`; an empty population has count zero and null time/age.
+
+Each object reports SessionCount, OldestAdmissionAtUtc and OldestAdmissionAge. Both are computed in one
+pass over the same controller snapshot, and the JSON export keeps them as separate named objects. The
+old ambiguous top-level pending fields are removed. Neither population counts queued jobs or ambiguous
+effects, and even binding-specific pending work does not prove its provider caused the delay. Determining
+a session's cause still requires Process/effect inspection.
+
+Coverage stays domain-owned: the historical view reports source rows and unresolved expected sessions,
+accepted sessions from digest-checked published bytes, publication receipt and source ledger progress
+independently. Healthy-but-empty or partial responses do not establish acceptance. Expiring health does
+not erase publication/ledger evidence. Source and sink remain deterministic local fixtures.
+
+Use bounded enum dimensions for metrics, such as health/readiness and desired lifecycle state. Report
+pending count/age as values. Binding fingerprints, symbols, sessions, actors and evidence references belong
+in inspection/traces, not labels. Deployment wiring, cancelled-session resolution, bounded backfill and
+history cleanup remain follow-up work; no durable or distributed store is introduced here.
+
+
+### Explicit failed-session resolution
+
+`ResolveFailure` closes lifecycle pending work after a host proves the exact admitted Process attempt
+failed and **every dispatched effect is accounted for**. A failed Process, missing acknowledgement,
+healthy provider or empty destination alone cannot establish this. The host supplies a trusted
+`verifyFailureResolution` callback when creating `InMemoryIntegrationLifecycle`; without it the
+operation returns `EvidenceRejected`. The callback resolves an immutable evidence reference and
+returns the authoritative failed decision only when effect accounting is complete. The controller
+checks the exact Process definition and continuation as well as its failed disposition. Authenticity,
+terminal-state freshness and domain-specific effect accounting remain the verifier's responsibility.
+
+```csharp
+var command = new IntegrationFailureResolutionRequest(
+    Id: "resolve/session-1",
+    Admission: admission,
+    ExpectedRevision: control.Inspect().Revision,
+    EvidenceReference: "evidence/coverage-failure/1",
+    Authorization: operatorAuthorization,
+    AtUtc: now);
+var result = control.ResolveFailure(command);
+if (result.IsAccepted)
+{
+    var originalEvidence = result.Receipt.Command.EvidenceReference;
+    var failedDecision = result.Receipt.Decision;
+}
+```
+
+The verifier runs outside the lock, after authorization and cheap command/admission checks. It may
+be called concurrently, must not dispatch effects, and must fail closed for missing or ambiguous
+evidence. Exceptions propagate without controller mutation. The controller rechecks the revision
+and admission after verification, so a concurrent pause/resume, completion or resolution cannot be
+silently overwritten. Host policy freshness is the same host-owned boundary as other lifecycle actions.
+
+Accepted resolution increments the shared **control revision**, as does a desired-state change.
+Admission and successful-completion recording do not increment it. `LastChange` remains the last
+desired-state command; `InspectFailureResolution` supplies resolution attribution. Resolution is
+allowed while paused and does not change the desired state. It neither grants redispatch permission
+nor advances coverage or the ledger. Successful completion and verified failed resolution are
+separate retained facts; `InspectCompletion` remains null for a resolved failure. Cancelled or still
+running decisions cannot be resolved by this operation.
+
+Exact command retry—including a serialized/reopened command—rechecks authorization and returns
+the original receipt without another verifier call, even after subsequent control changes. Changed
+intent or attribution under the same command identity is rejected. An admission retry still returns
+its original receipt after resolution; it cannot create new pending work or authorize another effect.
+Receipts remain in memory without automatic eviction to preserve these guarantees. This does not add
+durable/distributed storage, a production endpoint or an IR authoring surface; these are explicit
+runtime commands over an already-derived binding, not a second integration definition language.
+
+The historical example proves complete effect accounting for a coverage rejection: the source read
+returned, the Process followed its failure edge before publication, and no ledger advance occurred.
+It also tests stale/unauthorized/forged commands, unavailable or invalid evidence, exact concurrent
+replay, and a lifecycle change during verification. Trustworthy host evidence is a prerequisite;
+these local tests do not qualify a production evidence issuer.
+
+
+### Checking progress before new work
+
+Before dispatching a new acquisition or publication, read the intended consumer's ledger and call
+`IngestionLedgerReduction.ValidateSelection(current, retainedRequest, selectedPosition)` before acquisition.
+Before publication use `ValidatePublication(current, retainedRequest, retainedAcquisition, retainedPreparation)`.
+The request owns the address, definition and frozen revision; the linked preparation owns `NextPosition`.
+The five-scalar helper is internal. Invalid documents/identities/revisions/positions and progress conflicts
+all return diagnostics. Publication validation also checks lineage, so callers cannot silently substitute
+a preparation from another acquisition. Freeze the request before acquisition and reuse the selected
+position when preparing the publication; do not rebuild it separately at dispatch.
+An older, overlapping or skipped forward window, stale revision, foreign scope or changed definition
+produces the same progress diagnostic as commit evaluation. The returned validation is not a reservation:
+concurrent changes still require commit CAS and target-specific fencing. Unknown ledger reads must
+fail closed rather than be represented as an absent entry. Proposed progress is distinct from acquisition
+lookback scope; backfill uses a separate flow. Original retained-result reconciliation continues to use
+receipt-before-CAS semantics and must not be rejected by a new-work precheck.
+
+The historical backfill example checks before acquisition and again before publication. Tests prove
+known rewinds cause zero provider calls and zero publications, and that progress changing after
+acquisition rejects publication without silently refreshing the selected revision. The local cross-flow group
+pause below implements the initial [COH-163](https://linear.app/cohesive-ari/issue/COH-163) control scope.
+
+
+These methods are explicit host dispatch boundaries, not automatic interception of arbitrary clients.
+The reference example consumes them for new effects and retains separate acquisition/publication validation
+results. Retained-result reconciliation bypasses new-dispatch checks. Automatic integration with a general
+Process runtime is not claimed by this API; that runtime does not own domain request handlers or ledger I/O.
+
+
+### Group admission across forward and backfill consumers
+
+`InMemoryIntegrationAdmissionGroup` supplies one local control scope for independently progressing
+consumers. Create grouped members through `Register`; do not create separate standalone controllers
+for those consumers. Both the group and each new member start Paused. One authorization policy receives null for group commands and a consumer identity for member actions.
+Registration requires approval for both targets. A consumer may be registered once; exact registration replay
+returns the original controller and attribution. Changing registration intent cannot replace it.
+
+```csharp
+var ownership = new InMemoryIntegrationLifecycleScope();
+var group = ownership.CreateGroup(
+    "research/tiingo/SPY", authorize); // authorize(consumerOrNull, action, actor)
+var forward = group.Register(new(forwardAddress, 0, actor, now)).Receipt.Controller;
+var backfill = group.Register(new(backfillAddress, 1, actor, now)).Receipt.Controller;
+forward.Change(new("forward-active", 0, IntegrationDesiredState.Active, actor, now));
+backfill.Change(new("backfill-active", 0, IntegrationDesiredState.Active, actor, now));
+group.Change(new("partition-active", 2, IntegrationDesiredState.Active, actor, now));
+
+var intent = new IntegrationAdmissionRequest(
+    forward.Bind(forwardCompilation), session,
+    ExpectedRevision: 1, Authorization: actor, AtUtc: now);
+var admitted = forward.Admit(intent);
+group.Change(new("partition-pause", 3, IntegrationDesiredState.Paused, actor, now));
+```
+
+Group desired-state changes, registration and every member admission linearize on one shared lock.
+New membership increments the operator control revision, but does not invalidate member admission requests.
+Registration during a pause is allowed, but its controller remains governed by that pause even after
+local activation or binding a new provider. Local resume cannot bypass group pause; group resume does
+not override a local pause. Authorize callbacks run outside the lock; hosts own authentication and
+policy freshness and must authorize membership for the intended tenant/source/partition.
+
+Admission requires only the local expected revision. Under the shared admission lock the member reads
+current group policy itself; a paused group returns `GroupAdmissionStopped`. Registration of unrelated
+members cannot invalidate an in-flight admission request. The accepted receipt retains one optional `IntegrationAdmissionGroupReference` containing the group ID and
+revision actually observed at admission. Group and membership commands remain revision-fenced
+for operators. Exact admission replay remains available after group changes and rechecks consumer
+authorization; replay retrieves evidence and never authorizes repeated effects.
+
+Member inspection atomically returns local desired state plus a compact Group snapshot. `Accepting`
+requires both Active; `Draining` also reflects a group pause. Group inspection returns a cached immutable snapshot via a volatile read. A snapshot is allocated only
+when group state or membership changes; member inspection reuses it. Member ledger addresses and accepted coverage remain independent.
+Successful completion, verified failure resolution and retained-result reconciliation remain available
+while the group is paused; pause gates new sessions, not execution of already-admitted sessions.
+
+The implementation retains membership and replay receipts for its lifetime. Membership is append-only:
+no detach, controller transfer, nested groups or distributed/durable coordination is implemented.
+Public construction is through `InMemoryIntegrationLifecycleScope.CreateConsumer/CreateGroup`; controller
+constructors are internal. The scope rejects duplicate standalone creation and cross-group membership,
+including concurrent attempts. `CreateConsumer` and `Register` both return `AlreadyOwned` when another
+controller owns the consumer; `IdentityConflict` remains reserved for changed replay intent. Successful
+`CreateConsumer` returns an `Applied` result whose `Receipt` is the controller. A grouped consumer cannot acquire a second unfenced controller in that
+host scope. Use one scope per host control namespace; independent scopes intentionally represent separate
+authorities. No process-global registry or cross-host exclusivity is claimed.
+This is runtime control intent over existing canonical bindings, not a new integration authoring IR.
+The new internal desired-state helper centralizes Change semantics for groups and members.
+
+
+Concurrency/performance boundary: member Admit, Complete, ResolveFailure and Inspect still share the
+group lock. This reference deliberately retains a simple atomic pause/admission order. It is not the
+locking blueprint for a durable adapter, and no contention/throughput benchmark has been established.
+Cached group snapshots remove repeated group-snapshot allocation but do not remove member-lock contention.
+Replay returns one small `IntegrationLifecycleResult` class; it is not a
+zero-allocation API. The group regression ceiling is now 64 bytes/call, allowing object-layout headroom
+while ruling out an additional snapshot, and is exercised with zero and 1,000 other members.
+
+### Outbound HTTP requests with stable identity
+
+A declared Request with stable retry identity, ambiguity reconciliation, duplicate-result reuse
+and a retention horizon can bind to an HTTP provider with keyed lookup and idempotent JSON POST.
+
+```csharp
+var reservation = model.Reserve.BindIdempotentJson(partnerClient, "reservations", "reservations/by-key");
+var receipt = await reservation.ExecuteAsync(stored.ProviderKey, stored.Intent, ct);
+```
+
+The host persists an immutable key and payload before the first call. Lookup returning 200 reuses
+the original typed receipt. A 404 permits a single POST with that key. Other statuses, connection
+errors and unreadable replies leave recovery to the caller. A restarted host can invoke the binding
+with the same persisted key. The provider must preserve key identity across the recovery horizon.
+A caller that owns multiple intents must prevent reuse of a key with a different payload. The
+host remains responsible for committing the receipt together with its local business effect.
+
+A provider can also retain a terminal business failure. Declare its payload with
+`Failure<Decline>("declined")`, then bind the physical protocol with
+`BindIdempotentJson<Decline>(client, "authorizations", "authorizations/by-key", "declined", HttpStatusCode.UnprocessableEntity)`.
+Either submit or lookup can return the declared failure. Pattern matching the resulting
+`ProviderDecision<Receipt, Decline>` gives the application the typed receipt or reason.
+Other HTTP errors and unreadable outcomes propagate for reconciliation.
+
+For a deterministic external computation such as inference on an immutable feature snapshot with a pinned model,
+`request.BindRepeatableJsonQuery(client, "predict")` binds the declared Request to a single JSON POST.
+Recompute with the same input to reconcile an ambiguous reply. The provider must have no externally visible
+business side effects from duplicate calls. The application owns revision selection, concurrent calls, stale-result
+suppression and local result retention. A non-200 response or invalid JSON cannot become a successful score.
+
+When the provider replays a keyed POST and exposes a status-only terminal failure, bind the request with `BindIdempotentPost(client, "replacements", "no-stock", HttpStatusCode.UnprocessableEntity, new ReplacementFailure("NoStock"))`. The model declares `Failure<ReplacementFailure>("no-stock")` with the portable record `ReplacementFailure(string Reason)`. A retry sends the original key and payload again. A successful receipt is decoded as JSON and the named failure requires an empty response. The host retains the key across restart.
+
+For a provider calculation whose answer can vary between calls, declare the Request with
+`Request<Prompt>("sample").Result<Answer>("answer").SingleAttempt(responseHorizon)`.
+Bind the provider's typed SDK method with `BindSingleAttempt(client.SampleAsync)`.
+Each explicit invocation makes one attempt. Configure the provider client with retries disabled.
+Cancellation before dispatch skips the call, and a lost reply propagates to the caller; the host decides
+whether a new proposal is appropriate. The surrounding service owns the declared response horizon.
+
+## Entity request effects
+
+An entity can carry a durable obligation to make a keyed request. Declare the request on the entity and bind the transport and worker separately. For a publishing job, admission creates a render obligation. The user can request publication before rendering completes.
+
+```csharp
+var publish = jobs.RequestEffect(exports.Publish,
+    key: j => j.PublishKey, input: j => new(j.Rendered),
+    record: recordPublication, receipt: j => j.Published,
+    reference: r => r.Reference, outstanding: j => j.Publish);
+
+var status = publish.Definition.Inspect(ObservationValue.FromObject(job));
+```
+
+The flag records the obligation. Omit it only when every admitted row owes the request. The receipt is empty until completion. A transition guard such as `j.Publish && j.Rendered != "" && j.Published == ""` supplies the state conditions. A guard on the incoming receipt runs at completion. The definition retains the request and transition references, input field assignments, and guard origins. It contains no provider client, polling configuration or physical column names.
+
+- **Inspection** distinguishes no request, waiting for prerequisites, eligible to try, and locally recorded. A ready row may already have a result at the provider. Inspecting a snapshot never authorizes a commit.
+- **Scope** is existing entities, stable keyed requests with one result, direct field projections, Boolean flags and empty or nonempty text guards. Write dispatch requirements as independent AND terms. Only state conditions determine eligibility. Direct comparisons between state and receipt fields (equality, inequality and ordering) run when the receipt arrives, along with the full transition. Except for the same-receipt guard below, mixed ORs, conditional expressions combining both sources, unknown roots, unsupported state predicates and machine-bound transitions fail during setup.
+- **Recovery** requires latched intent and stable request inputs once eligible. Retain the key and provider disposition across worker replacement. For revocable work, retain attempted identities separately and reconcile with the bound provider's `LookupAsync` even after eligibility changes. A lookup miss never triggers a POST in that method. The application must resolve conflicts or escalate unknown outcomes. The polling worker alone does not support revocation.
+
+For example, a publication must be requested, have a rendered source and lack a URL. A provider receipt must identify the same source.
+
+```csharp
+.Requires((job, receipt) => job.Publish && job.Rendered != "" &&
+    job.Published == "" && job.Rendered == receipt.Source, (_, _) => false)
+```
+
+The first three terms determine whether to send. The last compares the response with the current state on completion. A rejected response cannot record the URL. A mixed comparison alone does not require that the source exists. Declare that prerequisite explicitly.
+
+For idempotent completion, allow the same reference to be recorded again.
+
+```csharp
+.Requires((job, receipt) => job.Publish && job.Rendered != "" &&
+    receipt.Reference != "" &&
+    (job.Published == "" || job.Published == receipt.Reference), (_, _) => false)
+```
+
+With `receipt: job => job.Published` and `reference: receipt => receipt.Reference`, the worker still requires an empty `Published` field before dispatch. The transition accepts an identical replay and rejects a different reference. Either equality and the OR can be written in either order. An OR involving another field, a computed expression or inequality fails at registration. General transition analysis has no declared receipt pair and still rejects this mixed OR.
+
+If the provider returns only a URL, use the original immutable request to construct the declared receipt. Preserve any source returned by the provider so a mismatch reaches the guard.
+
+```csharp
+var delivery = exports.Publish.BindIdempotentJson<ProviderReply>(
+    client, "publish", "publications",
+    (input, reply) => new Receipt(reply.Url, reply.Source ?? input.Source));
+```
+
+Both a new POST and a retained GET use the same projection. For reconciliation without a POST, use `delivery.LookupForInputAsync(key, originalInput, ct)`. A projected binding rejects key-only lookup before sending HTTP. The host must retain the original input and its key together.
+
+See the [PostgreSQL realization](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#deliver-from-an-existing-entity) for worker configuration.

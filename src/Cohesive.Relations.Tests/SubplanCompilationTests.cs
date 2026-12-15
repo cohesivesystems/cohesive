@@ -93,9 +93,11 @@ public sealed class SubplanCompilationTests
         var aggregate = q.Aggregate<FilterQueryNode, CountRow>(source.Node, result => result.Count(row => row.Count));
         var cut = q.Project(aggregate.Node, (CountRow row) => new CountRow(row.Count), aggregate.Binding);
         var terminal = q.Project(cut.Node, (CountRow row) => new CountRow(row.Count), cut.Binding);
-        var error = Assert.Throws<ArgumentException>(() =>
-            terminal.BuildArrayQuery(id: new("count"), name: new("Count"), parameter: id));
-        Assert.Contains("relationQuery.query.rowsResultNodeInvalid", error.Message);
+        var query = terminal.BuildArrayQuery(id: new("count"), name: new("Count"), parameter: id);
+        var error = Assert.Throws<RelationQueryPreparationException>(() =>
+            RelationQuerySubplan.Compile(query.CompilationRequest, cut.Node.Id));
+        Assert.True(error.Compilation.IsSuccessful);
+        Assert.Equal("relationQuery.subplan.resultUnsupported", error.Code);
     }
     [Fact]
     public void Aggregate_terminal_reaches_result_kind_rejection_after_successful_compilation()

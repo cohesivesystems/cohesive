@@ -496,6 +496,11 @@ created the slot, inspect the named slot and either adopt or remove it before re
 the physical slot is recreated, even when its name is unchanged. This bootstrap path is for a new slot; the ordinary
 `PostgresMaterializationSource` remains available for reconciliation rebuilds that do not require one MVCC snapshot.
 
+For a whole table with a string identity, `PostgresLogicalReplicationMaterializationChangeSource.CreateTableAsync<T>`
+compiles the typed row, placement and column mapping and runs the same preflight as `CreateAsync`.
+Give each table a stable runtime authority. Keep the data source alive for the feed lifetime.
+The provider disposes replication sessions after individual operations. The operator owns the slot.
+
 ### Delivery, durability, and settlement semantics
 
 The source captures opaque, authenticated WAL positions and returns complete committed PostgreSQL transactions in
@@ -523,7 +528,10 @@ covering the page's exact position and delivery identities, and only then call `
 with that checkpoint evidence. Settlement advances and confirms the dedicated slot position; replaying the same
 settlement identity is idempotent, while reusing it for different evidence is rejected. Use
 `PostgresLogicalReplicationMaterializationChangeSource.CreateSettlementId` for the conventional deterministic
-identity derived from the already-durable checkpoint and exact authenticated position. The required order remains:
+identity derived from the already-durable checkpoint and exact authenticated position. By default the feed caches receipts
+for its lifetime. A positive `MaximumCachedSettlements` limits that cache to the most recent settlements
+in insertion order and requires deterministic IDs from `CreateSettlementId`. After eviction, a retry
+rechecks confirmed slot progress and can return a fresh receipt timestamp. The required order remains:
 
 ```text
 apply effects -> commit application checkpoint -> settle PostgreSQL slot -> record settlement receipt

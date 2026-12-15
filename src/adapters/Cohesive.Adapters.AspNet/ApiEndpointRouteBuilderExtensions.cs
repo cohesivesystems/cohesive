@@ -114,7 +114,7 @@ public static class ApiEndpointRouteBuilderExtensions
         /// </summary>
         /// <param name="endpoint">Endpoint whose HTTP projection is mapped.</param>
         /// <param name="handler">Minimal API handler.</param>
-        /// <param name="endpointNameSelector">Optional selector for the ASP.NET endpoint name.</param>
+        /// <param name="endpointNameSelector">Optional selector for the ASP.NET endpoint name; defaults to the canonical operation ID.</param>
         /// <param name="configure">Optional callback that configures the mapped endpoint.</param>
         /// <param name="authorizationPolicyResolver">
         /// Optional interpreter from semantic requirements to ASP.NET policy names. It is required when the
@@ -160,7 +160,7 @@ public static class ApiEndpointRouteBuilderExtensions
         var http = operation.Http ?? throw new InvalidOperationException(
             $"API endpoint '{endpoint.Id}' does not declare an HTTP projection and cannot be mapped to ASP.NET.");
         var builder = endpoints.MapMethods(http.Route, [http.Method], handler);
-        var endpointName = endpointNameSelector?.Invoke(operation) ?? operation.Name;
+        var endpointName = endpointNameSelector?.Invoke(operation) ?? operation.Id.ToString();
         ApplyMetadata(builder, operation, http, endpointName: endpointName);
         configure?.Invoke(builder, operation);
 
@@ -218,8 +218,19 @@ public static class ApiEndpointRouteBuilderExtensions
         if (!string.IsNullOrWhiteSpace(operation.Description))
             builder.WithDescription(operation.Description);
 
-        if (http.Body is not null)
-            builder.Accepts(http.Body.BodyType, "application/json");
+        if (http.Body is { } body)
+        {
+            // Preserve the DTO for API Explorer. Content-type matching stays in the reader
+            // so routing cannot substitute a bodyless 415 before the handler runs.
+            if (operation.Results.Any(r => r.Kind == ApiResultKind.UnsupportedMediaType))
+                builder.Add(endpoint =>
+                {
+                    if (!endpoint.Metadata.OfType<Microsoft.AspNetCore.Http.Metadata.IAcceptsMetadata>().Any())
+                        endpoint.Metadata.Add(new Microsoft.AspNetCore.Http.Metadata.AcceptsMetadata([], body.BodyType));
+                });
+            else
+                builder.Accepts(body.BodyType, "application/json");
+        }
 
         if (http.Query is not null)
             builder.WithMetadata(http.Query);

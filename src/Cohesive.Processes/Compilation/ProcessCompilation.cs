@@ -14,6 +14,22 @@ namespace Cohesive.Processes.Compilation;
 public sealed class CompiledProcessPlan
 {
     readonly IReadOnlyDictionary<ExecutionNodeId, CanonicalProcessNode> nodes;
+    internal bool HasReceiptCancellation { get; }
+    internal ProcessCompensationIndex? Compensation { get; }
+
+    internal bool HasCancellationRoute(ExecutionNodeId node) =>
+        nodes.TryGetValue(node, out var value) && value is RequestProcessNode request
+        && (request.Outcomes.All(branch => branch.OnCancellation != null) || RecoveryJoin(node) != null);
+
+    // Validation proves that every outcome of a group member goes directly to
+    // its one all-join. This link is independent of branch names and reply order.
+    internal JoinProcessNode? RecoveryJoin(ExecutionNodeId node) =>
+        nodes.GetValueOrDefault(node) is RequestProcessNode { SettledResult: not null } request
+        && nodes.GetValueOrDefault(request.Outcomes[0].Continuation.Edge.Target) is JoinProcessNode { OnCancellation: not null } join
+            ? join : null;
+
+    /// <summary>Whether cancellation must settle authored work before closing the attempt.</summary>
+    public ProcessCancellationCompletionPolicy CancellationPolicy { get; }
     internal bool RequiresReadPolicy { get; }
     internal bool RequiresDurableReadProgress { get; }
 
@@ -22,10 +38,17 @@ public sealed class CompiledProcessPlan
         CanonicalProcessDefinition definition,
         ProcessDefinitionValidationContext validationContext,
         ProcessCompilationOptions options,
-        ProcessEffectSummary effectSummary)
+        ProcessEffectSummary effectSummary,
+        ProcessCompensationIndex? compensation)
     {
+        Compensation = compensation;
         Document = document;
         Definition = definition;
+        HasReceiptCancellation = definition.Nodes.Any(node => node is JoinProcessNode { OnCancellation: not null }
+            || node is RequestProcessNode request && request.Outcomes.Any(outcome => outcome.OnCancellation != null));
+        CancellationPolicy = HasReceiptCancellation || definition.Nodes.Any(node => node is CancellationFinalizerProcessNode)
+            ? ProcessCancellationCompletionPolicy.AuthoredFinalization
+            : ProcessCancellationCompletionPolicy.Immediate;
         RequiresDurableReadProgress = definition.Nodes.Any(node => node is EvaluateRelationProcessNode { Policy.Progress: ProcessReadProgress.Durable });
         RequiresReadPolicy = definition.Nodes.Any(node => node is EvaluateRelationProcessNode { Policy: not null });
         ValidationContext = validationContext;
@@ -103,3 +126,9 @@ public sealed class ProcessCompilationResult
     /// <summary>Whether compilation produced a complete executable plan.</summary>
     public bool IsSuccessful => Plan is not null && Validation.IsValid;
 }
+
+// Present only for plans with scoped requests. The validation context owns no
+// other references to these maps after compilation.
+internal sealed record ProcessCompensationIndex(
+    IReadOnlyDictionary<ExecutionNodeId, RequestContractReference> Protocols,
+    ILookup<ExecutionNodeId, ExecutionNodeId> Successors);

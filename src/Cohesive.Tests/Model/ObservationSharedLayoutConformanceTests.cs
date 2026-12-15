@@ -119,6 +119,92 @@ public sealed class ObservationSharedLayoutConformanceTests
         Assert.Throws<ArgumentException>(() => Read(otherShape, ObservationLayout.Create(shape), Json(4)));
     }
 
+    [Fact]
+    public void CompleteProjectionBindsExactRootFieldsAndReportsCanonicalFailures()
+    {
+        const int width = 65;
+        var shape = CreateShape(width);
+        var definition = shape.Graph.GetShape(shape.ShapeId);
+        var layout = ObservationLayout.Create(shape, definition.Fields.Reverse().Select(field => field.Name.Value));
+        var admission = new Observation.CompleteProjectionAdmission(layout);
+        var values = Enumerable.Range(0, width).Reverse().Select(index => ObservationValue.FromInt64(index)).ToArray();
+        values[0] = ObservationValue.Null;
+
+        admission.Validate(values);
+        Assert.Equal(Observation.Create(shape, AsObject()), admission.Admit([.. values]));
+
+        values[layout.GetOrdinal("field0")] = ObservationValue.FromBool(true);
+        values[layout.GetOrdinal("field1")] = ObservationValue.Null;
+        var canonical = Assert.Throws<ArgumentException>(() => Observation.Create(shape, AsObject()));
+        var prepared = Assert.Throws<ArgumentException>(() => admission.Validate(values));
+        Assert.Equal(canonical.Message, prepared.Message);
+
+        Assert.Throws<ArgumentException>(() => admission.Validate(values.AsSpan(1)));
+        Assert.Throws<ArgumentException>(() => new Observation.CompleteProjectionAdmission(
+            ObservationLayout.Create(shape, ["field0"])));
+        var nestedFields = definition.Fields.SetItem(0,
+            new FieldDefinition(new("field0"), new ScalarTypeRef(ScalarTypeKind.Bool)));
+        Assert.Throws<ArgumentException>(() => new Observation.CompleteProjectionAdmission(
+            ObservationLayout.CreateNested(shape, nestedFields)));
+
+        ObservationValue AsObject() => ObservationValue.FromObject(layout.FieldIdentities
+            .Select((name, index) => (name, value: values[index])).ToDictionary(
+                static item => item.name, static item => item.value, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void CompiledScalarGuardPreservesBoundariesNullabilityAndCanonicalFallback()
+    {
+        Shape definition = new(new("input"), [
+            new(new("id"), new ScalarTypeRef(ScalarTypeKind.String), nullability: FieldNullability.NonNullable),
+            new(new("count"), new ScalarTypeRef(ScalarTypeKind.Int32), nullability: FieldNullability.Nullable),
+            new(new("total"), new ScalarTypeRef(ScalarTypeKind.Int64), nullability: FieldNullability.NonNullable)]);
+        ShapeGraph graph = new(new("input-validation-test"), [definition]);
+        GraphShapeId shape = new(graph, definition.Id);
+        var layout = ObservationLayout.Create(shape, ["total", "count", "id"]);
+        var admission = new Observation.CompleteProjectionAdmission(layout);
+        var guard = Assert.IsType<Func<ObservationValue[], bool>>(ObservationValidator.CompileCompleteProjectionGuard(layout));
+        ObservationValue[] slots = [ObservationValue.FromInt64(long.MinValue), ObservationValue.Null, ObservationValue.FromString("a")];
+        Assert.True(guard(slots));
+        slots[0] = ObservationValue.FromInt64(long.MaxValue);
+        foreach (var number in new[] { int.MinValue, 0, int.MaxValue })
+        {
+            slots[1] = ObservationValue.FromInt64(number);
+            Assert.True(guard(slots));
+            Assert.Equal(CanonicalRow(), admission.Admit([.. slots]));
+        }
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 256; i++)
+            if (!guard(slots)) throw new InvalidOperationException();
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+
+        slots[1] = ObservationValue.FromString("42");
+        Assert.False(guard(slots));
+        Assert.Equal(CanonicalRow(), admission.Admit([.. slots]));
+        foreach (var number in new[] { (long)int.MinValue - 1, (long)int.MaxValue + 1 })
+        {
+            slots[1] = ObservationValue.FromInt64(number);
+            AssertCanonicalFailure();
+        }
+        slots[1] = ObservationValue.Null;
+        slots[2] = ObservationValue.Null;
+        AssertCanonicalFailure();
+        Assert.False(guard([]));
+        Assert.Throws<ArgumentException>(() => admission.Admit([]));
+        Assert.Throws<ArgumentException>(() => admission.Admit(default));
+
+        Observation CanonicalRow() => Observation.Create(shape, ObservationValue.FromObject(
+            layout.FieldIdentities.Select((name, i) => KeyValuePair.Create(name, slots[i])).ToDictionary()));
+
+        void AssertCanonicalFailure()
+        {
+            Assert.False(guard(slots));
+            var expected = Assert.Throws<ArgumentException>(() => CanonicalRow());
+            Assert.Equal(expected.Message, Assert.Throws<ArgumentException>(() => admission.Admit([.. slots])).Message);
+        }
+    }
+
     sealed class Segment : ReadOnlySequenceSegment<byte>
     {
         public Segment(ReadOnlyMemory<byte> memory) => Memory = memory;

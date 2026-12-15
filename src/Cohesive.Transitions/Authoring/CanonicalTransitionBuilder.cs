@@ -973,6 +973,16 @@ public sealed class TransitionBuilder<TEntity, TInput, TOutcome>
     readonly List<TransitionAdmissionRule> preconditions = [];
     readonly List<TransitionInvariant> invariants = [];
     TransitionSubjectCreation? subjectCreation;
+    EntityMachineEffect machineEffect;
+
+    /// <summary>Declares that every successful path preserves the entity's machine classification.</summary>
+    /// <returns>This builder. Runtime checks verify preservation; named movements cannot be combined with it.</returns>
+    public TransitionBuilder<TEntity, TInput, TOutcome> PreserveMachineState()
+    {
+        machineEffect = EntityMachineEffect.Preserve;
+        return this;
+    }
+
 
     internal TransitionBuilder(TransitionAuthoringContext<TEntity, TInput, TOutcome> context)
         : base(context, new(parent: null))
@@ -1103,7 +1113,7 @@ public sealed class TransitionBuilder<TEntity, TInput, TOutcome>
         [.. preconditions],
         BuildSequence(bodyId, rootSource),
         [.. invariants],
-        subjectCreation);
+        subjectCreation, Context.MachineBinding, machineEffect);
 }
 
 /// <summary>Authors ordered predicate cases and explicit completeness for one canonical Choice.</summary>
@@ -1147,6 +1157,14 @@ public sealed class TransitionChoiceBuilder<TEntity, TInput, TOutcome>
         [CallerMemberName] string sourceMember = "")
     {
         ArgumentNullException.ThrowIfNull(predicate);
+        return CaseExpression(id, context.Translate(predicate), configure, sourceFile, sourceLine, sourceMember);
+    }
+
+    internal TransitionChoiceBuilder<TEntity, TInput, TOutcome> CaseExpression(
+        ExecutionNodeId id, Expr predicate, Action<TransitionSequenceBuilder<TEntity, TInput, TOutcome>> configure,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "")
+    {
         ArgumentNullException.ThrowIfNull(configure);
         var source = context.Source(sourceFile, sourceLine, sourceMember, $"Choice case '{id.Value}'");
         var branch = new TransitionSequenceBuilder<TEntity, TInput, TOutcome>(
@@ -1154,7 +1172,7 @@ public sealed class TransitionChoiceBuilder<TEntity, TInput, TOutcome>
             new(parentScope));
         configure(branch);
         var body = branch.BuildSequence(TransitionAuthoringIdentities.BodyFor(id), source);
-        var choiceCase = new TransitionChoiceCase(id, context.Translate(predicate), body);
+        var choiceCase = new TransitionChoiceCase(id, predicate, body);
         cases.Add(choiceCase);
         context.Register(choiceCase, source);
         return this;
@@ -1354,7 +1372,7 @@ public sealed class TransitionMatchBuilder<TEntity, TInput, TOutcome, TValue>
     }
 }
 
-internal sealed record AuthoredTransitionSource(string Reference, string Description);
+internal sealed record AuthoredTransitionSource(string Reference, string Description, ExecutionSourceLocation? Location = null);
 
 internal sealed class TransitionAuthoringScope(TransitionAuthoringScope? parent)
 {
@@ -1409,6 +1427,9 @@ internal sealed class TransitionAuthoringContext<TEntity, TInput, TOutcome>
             typeRefMapper: typeRefMapper,
             memberPathResolver: memberPathResolver);
     }
+
+    public Cohesive.Transitions.Machines.EntityMachineBinding? MachineBinding =>
+        Cohesive.Transitions.Machines.EntityMachineBinding.Read(entityShape);
 
     public object Owner => this;
 
@@ -1556,7 +1577,7 @@ internal sealed class TransitionAuthoringContext<TEntity, TInput, TOutcome>
         var detail = file is null || sourceLine <= 0
             ? description
             : $"{description} ({file}:{sourceLine})";
-        return new(reference, detail);
+        return new(reference, detail, ExecutionSourceLocation.FromCompiler(sourceFile, sourceLine));
     }
 
     public void Register(object construct, AuthoredTransitionSource source)
@@ -1653,7 +1674,7 @@ internal sealed class TransitionAuthoringContext<TEntity, TInput, TOutcome>
             : new(
                 metadata.Provenance.Source.Reference,
                 "Canonical Transition construct produced by C# authoring");
-        entries.Add(new(source.Reference, new(path), source.Description));
+        entries.Add(new(source.Reference, new(path), source.Description, source.Location));
     }
 
     static string Index(int index) => index.ToString(System.Globalization.CultureInfo.InvariantCulture);

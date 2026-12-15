@@ -1,11 +1,62 @@
 using Cohesive.Transitions.Authoring;
 using Cohesive.Application;
+using Cohesive.Machines;
+using Cohesive.Transitions.Machines;
 using System.Text.Json.Serialization;
 
 namespace Cohesive.Tests.Modeling;
 
 public sealed class DomainDiscoveryTests
 {
+    sealed class PropertyDomain : DomainModel
+    {
+        public DomainEntity<Order> Orders { get; private set; } = null!;
+        public DomainEntity<Customer> Customers { get; private set; } = null!;
+        public PropertyDomain() : base("4") => DiscoverHandles(DomainDiscovery.For<Module>());
+    }
+
+    sealed class DuplicateProperties() : DomainModel("4")
+    {
+        public DomainEntity<Order>? First { get; private set; }
+        public DomainEntity<Order>? Second { get; private set; }
+        public void Register() => DiscoverHandles(DomainDiscovery.For<Module>());
+    }
+
+    [Fact]
+    public void Property_discovery_preserves_definition_ownership_and_rejects_duplicate_handles_atomically()
+    {
+        var first = new PropertyDomain();
+        var second = new PropertyDomain();
+        Assert.Equal("4", first.Definition.Version);
+        Assert.Contains(first.Definition.Entities, entity => ReferenceEquals(entity, first.Orders.Definition));
+        Assert.Contains(first.Definition.Entities, entity => ReferenceEquals(entity, first.Customers.Definition));
+        Assert.NotSame(first.Orders.Definition, second.Orders.Definition);
+        var duplicate = new DuplicateProperties();
+        Assert.Contains("Second", Assert.Throws<ArgumentException>(duplicate.Register).Message);
+        Assert.Null(duplicate.First);
+        Assert.Null(duplicate.Second);
+    }
+
+    [Fact]
+    public void Discovered_machine_is_shared_by_registration_and_typed_handles_only_in_the_selected_catalog()
+    {
+        var source = Machine.Define("order.quantity", "1");
+        var empty = source.State("empty").Initial();
+        var ready = source.State("ready").Final();
+        source.Edge("fill").From(empty).To(ready);
+        var binding = new MachineDiscriminatorBinding<Order, int>(source.Build(), order => order.Quantity)
+            .Map(empty, 0).Map(ready, 1);
+        var original = DomainDiscovery.For<Module>();
+        var bound = original.WithMachine(binding);
+        var builder = new DomainModelBuilder().Discover(bound);
+        var order = builder.Entity<Order>();
+        Assert.Equal(source.Build().Document.Reference, order.Definition.Machine!.Machine.Reference);
+        Assert.Same(order.Definition, builder.Build().Entities.Single(entity => entity.Name.Value == "order"));
+        Assert.Null(new DomainModelBuilder().Discover(original).Entity<Order>().Definition.Machine);
+        Assert.Throws<InvalidOperationException>(() => bound.WithMachine(binding));
+        Assert.Throws<ArgumentException>(() => original.Exclude<Order>("external").WithMachine(binding));
+    }
+
     [Fact]
     public void Discovery_reuses_explicit_projection_and_is_scoped_sorted_and_cached()
     {

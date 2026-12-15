@@ -21,6 +21,12 @@ public static class NestedQueryResultAssembler
         definition.Validate();
         cancellationToken.ThrowIfCancellationRequested();
         if (rows.IsDefaultOrEmpty) return ObservationValue.Null;
+        return AssembleValidated(definition, rows, cancellationToken);
+    }
+
+    static ObservationValue AssembleValidated(NestedQueryResultAssembly definition,
+        ImmutableArray<ObservationValue> rows, CancellationToken cancellationToken)
+    {
         var parentId = Key(rows[0], definition.Identity, required: true)!;
         var parent = Project(rows[0], definition.Fields);
         var children = definition.Collections.Select(_ => new SortedDictionary<string, ObservationValue>(StringComparer.Ordinal)).ToArray();
@@ -41,8 +47,51 @@ public static class NestedQueryResultAssembler
             }
         }
         for (var index = 0; index < definition.Collections.Length; index++)
-            parent = parent.WithField(definition.Collections[index].Target, ObservationValue.FromArray([.. children[index].Values]));
+        {
+            var collection = definition.Collections[index];
+            IEnumerable<ObservationValue> items = children[index].Values;
+            // The identity map has already deduplicated and ordered children. Stable sorting
+            // keeps ordinal ties even when the projection omits the identity property.
+            if (collection.OrderBy is { } order && children[index].Count > 1)
+                items = items.OrderBy(item => item.GetProperty(order.Segments[0].Segment!).GetInt64());
+            parent = parent.WithField(collection.Target, ObservationValue.FromArray([.. items]));
+        }
         return parent;
+    }
+
+    /// <summary>Assembles complete rooted relation rows independently, preserving input provenance and root identity.</summary>
+    /// <param name="definition">Canonical nested-result mappings on the relation.</param>
+    /// <param name="rows">Complete raw rows with retained root occurrences.</param>
+    /// <param name="cancellationToken">Cancellation between roots and rows.</param>
+    /// <returns>One nested object for each represented root; absent roots produce no object.</returns>
+    /// <exception cref="ArgumentNullException">The assembly is null.</exception>
+    /// <exception cref="ArgumentException">The assembly contract or contributing occurrence identities are inconsistent.</exception>
+    /// <exception cref="InvalidOperationException">Rows are incomplete, unrooted, or contain inconsistent parent/child data.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation was requested.</exception>
+    public static ImmutableArray<RelationQueryOutputRow> AssembleRoots(NestedQueryResultAssembly definition,
+        ImmutableArray<RelationQueryOutputRow> rows, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(definition);
+        definition.Validate();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (rows.IsDefaultOrEmpty) return [];
+        if (rows.Any(row => !row.IsComplete || row.Root?.ObservationIdentity is null))
+            throw new InvalidOperationException("Nested relation assembly requires complete rooted rows.");
+        var result = ImmutableArray.CreateBuilder<RelationQueryOutputRow>();
+        foreach (var group in rows.GroupBy(row => (row.Root!.Binding, row.Root.ObservationIdentity))
+                     .OrderBy(group => group.Key.Binding.Value, StringComparer.Ordinal)
+                     .ThenBy(group => group.Key.ObservationIdentity, StringComparer.Ordinal))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var first = group.First();
+            if (Key(first.Value, definition.Identity, required: true) != group.Key.ObservationIdentity)
+                throw new InvalidOperationException("Nested relation identity must match its root observation identity.");
+            var value = AssembleValidated(definition, [.. group.Select(row => row.Value)], cancellationToken);
+            var occurrences = group.SelectMany(row => row.InputOccurrences).ToImmutableArray();
+            result.Add(new(definition.Shape, value, ObservationValue.FromString(group.Key.ObservationIdentity!),
+                first.Root, occurrences, []));
+        }
+        return result.ToImmutable();
     }
 
     static string? Key(ObservationValue row, FieldPath path, bool required)

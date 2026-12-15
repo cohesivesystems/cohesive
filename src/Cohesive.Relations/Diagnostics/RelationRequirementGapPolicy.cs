@@ -206,6 +206,15 @@ public sealed class RelationRequirementGapPolicy : IRelationRequirementGapPolicy
                 ? RelationRequirementGapReportingKind.Report
                 : RelationRequirementGapReportingKind.Suppress));
 
+    /// <summary>Substitutes null for optional impacts and uses conventional decisions for required impacts.</summary>
+    /// <remarks>Each substitution remains subject to the output value contract.</remarks>
+    public static RelationRequirementGapPolicy OptionalNull { get; } = new(
+        new("cohesive.relations.requirement-gaps/optional-null-v1"),
+        RelationRequirementGapPolicySource.Explicit,
+        static (gap, impact) => impact.Requirement == IR.QueryInputRequirement.Optional
+            ? new(RelationRequirementGapDisposition.SubstituteNull, RelationRequirementGapReportingKind.Suppress, DiagnosticSeverity.Info)
+            : Conventional.Decide(gap, impact));
+
     /// <summary>Creates a delegate-backed policy.</summary>
     /// <param name="id">Stable policy identity including version.</param>
     /// <param name="source">Policy origin and precedence category.</param>

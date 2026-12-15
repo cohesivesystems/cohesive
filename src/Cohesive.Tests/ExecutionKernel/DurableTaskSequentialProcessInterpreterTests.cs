@@ -23,7 +23,8 @@ using CanonicalProcessDefinition = Cohesive.Processes.IR.ProcessDefinition;
 
 namespace Cohesive.Tests.ExecutionKernel;
 
-public sealed class DurableTaskSequentialProcessInterpreterTests
+[Collection(nameof(DurableTaskSequentialProcessInterpreterTests))]
+public sealed partial class DurableTaskSequentialProcessInterpreterTests
 {
     static readonly DateTimeOffset StartedAtUtc = new(2026, 8, 9, 12, 0, 0, TimeSpan.Zero);
     static readonly ValueContract StringContract = new(new ScalarTypeRef(ScalarTypeKind.String));
@@ -4174,6 +4175,64 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
     }
 
     [DurableTaskSchedulerFact]
+    public async Task SchedulerEmulator_RetainedQuotaSerializesDistinctStartsAndAllowsReplayAndConflictAtCapacity()
+    {
+        var run = Guid.NewGuid().ToString("N");
+        var plan = Compile(Definition("return", [new ReturnProcessNode(new("return"), Expr.BoundValue(ProcessBindingIds.Input))]),
+            definitionId: $"process/quota/{run}");
+        using var worker = SchedulerHost(Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")!,
+            new DurableTaskSequentialProcessPlanCatalog([Physical(plan)], maximumRetainedInstances: 1), RejectingHost.Instance);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await worker.StartAsync(timeout.Token);
+        var client = worker.Services.GetRequiredService<DurableTaskClient>();
+
+        DurableTaskProcessStartAdmission Admission(string id, string input)
+        {
+            var start = Start(plan, input, $"instance/{run}/{id}");
+            return StartAdmission(start, $"command/{run}/{id}", $"retry/{run}/{id}");
+        }
+
+        var ids = new[] { "alpha", "beta" };
+        var decisions = await Task.WhenAll(ids.Select(id => client.AdmitCohesiveProcessAsync(Admission(id, "same"), timeout.Token)));
+        Assert.Single(decisions, decision => decision.Disposition == ProcessStartDisposition.QuotaExceeded);
+        var winner = ids[Array.FindIndex(decisions, decision => decision.Disposition == ProcessStartDisposition.Accepted)];
+        Assert.Equal(ProcessStartDisposition.Replayed,
+            (await client.AdmitCohesiveProcessAsync(Admission(winner, "same"), timeout.Token)).Disposition);
+        Assert.Equal(ProcessStartDisposition.CommandIdentityConflict,
+            (await client.AdmitCohesiveProcessAsync(Admission(winner, "changed"), timeout.Token)).Disposition);
+        await worker.StopAsync(timeout.Token);
+        foreach (var (mismatchedLimit, prior) in new (int?, int?)[] { (null, null), (100, null), (100, 99) })
+        {
+            using var replacement = SchedulerHost(Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")!,
+                new DurableTaskSequentialProcessPlanCatalog([Physical(plan)], maximumRetainedInstances: mismatchedLimit, raiseQuotaFrom: prior), RejectingHost.Instance);
+            await replacement.StartAsync(timeout.Token);
+            var other = replacement.Services.GetRequiredService<DurableTaskClient>();
+            Assert.Equal(ProcessStartDisposition.QuotaPolicyMismatch,
+                (await other.AdmitCohesiveProcessAsync(Admission("new", "value"), timeout.Token)).Disposition);
+            await replacement.StopAsync(timeout.Token);
+        }
+
+        using var upgraded = SchedulerHost(Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")!,
+            new DurableTaskSequentialProcessPlanCatalog([Physical(plan)], maximumRetainedInstances: 2, raiseQuotaFrom: 1), RejectingHost.Instance);
+        await upgraded.StartAsync(timeout.Token);
+        var raised = upgraded.Services.GetRequiredService<DurableTaskClient>();
+        Assert.Equal(ProcessStartDisposition.Accepted, (await raised.AdmitCohesiveProcessAsync(Admission("new", "value"), timeout.Token)).Disposition);
+        Assert.Equal(ProcessStartDisposition.QuotaExceeded, (await raised.AdmitCohesiveProcessAsync(Admission("third", "value"), timeout.Token)).Disposition);
+        Assert.Equal(ProcessStartDisposition.Replayed, (await raised.AdmitCohesiveProcessAsync(Admission(winner, "same"), timeout.Token)).Disposition);
+        await upgraded.StopAsync(timeout.Token);
+
+        using var stale = SchedulerHost(Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")!,
+            new DurableTaskSequentialProcessPlanCatalog([Physical(plan)], maximumRetainedInstances: 1), RejectingHost.Instance);
+        await stale.StartAsync(timeout.Token);
+        var old = stale.Services.GetRequiredService<DurableTaskClient>();
+        Assert.Equal(ProcessStartDisposition.QuotaPolicyMismatch,
+            (await old.AdmitCohesiveProcessAsync(Admission("stale", "new"), timeout.Token)).Disposition);
+        Assert.Equal(ProcessStartDisposition.QuotaPolicyMismatch,
+            (await old.AdmitCohesiveProcessAsync(Admission(winner, "same"), timeout.Token)).Disposition);
+        await stale.StopAsync(timeout.Token);
+    }
+
+    [DurableTaskSchedulerFact]
     public async Task SchedulerEmulator_StartAdmissionIsLinearizableAndSurvivesWorkerReplacement()
     {
         var connectionString = Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")
@@ -4887,7 +4946,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
         await recoveredWorker.StopAsync(timeout.Token);
     }
 
-    static Microsoft.Extensions.Hosting.IHost SchedulerHost(
+    internal static Microsoft.Extensions.Hosting.IHost SchedulerHost(
         string connectionString,
         DurableTaskSequentialProcessPlanCatalog catalog,
         IProcessReferenceHost processHost,
@@ -4948,7 +5007,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
             + $"failure: {retained?.FailureDetails}.");
     }
 
-    static async Task<ExecutionStatus> WaitForActiveWait(
+    internal static async Task<ExecutionStatus> WaitForActiveWait(
         DurableTaskClient client,
         string instanceId,
         ProcessWaitKind kind,
@@ -4977,7 +5036,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
             + $"failure: {retained?.FailureDetails}.");
     }
 
-    static async Task<ExecutionStatus> WaitForControlStatus(
+    internal static async Task<ExecutionStatus> WaitForControlStatus(
         DurableTaskClient client,
         string instanceId,
         Func<ExecutionStatus, bool> predicate,
@@ -6150,7 +6209,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
         Assert.True(predicate(), "The expected asynchronous condition was not observed before the test deadline.");
     }
 
-    static DurableTaskProcessRealizationPlan Physical(CompiledProcessPlan plan)
+    internal static DurableTaskProcessRealizationPlan Physical(CompiledProcessPlan plan)
     {
         var result = DurableTaskProcessRealizationCompiler.CompileExecutable(plan);
         Assert.True(result.IsSuccessful, Format(result.Realization.Diagnostics));
@@ -6198,13 +6257,13 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
         nodes,
         recoveryPolicy);
 
-    static DurableTaskSequentialProcessStart Start(
+    internal static DurableTaskSequentialProcessStart Start(
         CompiledProcessPlan plan,
         string input,
         string instance = "process-instance/durable-task-sequential-tests") =>
         Start(plan, StringValue(input), instance);
 
-    static DurableTaskSequentialProcessStart Start(
+    internal static DurableTaskSequentialProcessStart Start(
         CompiledProcessPlan plan,
         PortableValue input,
         string instance)
@@ -6325,7 +6384,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
         return Assert.IsType<Cohesive.Execution.ProcessStartResult>(dispatched.Body);
     }
 
-    static ProcessActivation Activation(
+    internal static ProcessActivation Activation(
         ProcessContinuationState state,
         ProcessActivationCause cause,
         DurableTaskSequentialProcessStart start,
@@ -6376,11 +6435,11 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
         new(state.ProcessInstanceId, state.CurrentAttempt.AttemptId),
         state.Revision);
 
-    static ProcessControlExpectation Expectation(ExecutionStatus status) => new(
+    internal static ProcessControlExpectation Expectation(ExecutionStatus status) => new(
         new(status.ProcessInstanceId, status.CurrentAttemptId),
         status.ControlRevision);
 
-    static ProcessControlCommandContext ControlContext(
+    internal static ProcessControlCommandContext ControlContext(
         DurableTaskSequentialProcessStart start,
         string id,
         DateTimeOffset issuedAtUtc) => new(
@@ -6563,7 +6622,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
         document.Metadata.RevisionId,
         document.Metadata.Fingerprint);
 
-    static InteractionEnvelopeContext IncomingContext(
+    internal static InteractionEnvelopeContext IncomingContext(
         CompiledProcessPlan plan,
         ProcessContinuationIdentity continuation,
         TokenId token,
@@ -6586,7 +6645,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
             InteractionVisibilityDemand.AfterOriginCommit),
         Provenance());
 
-    static PortableValue StringValue(string value) =>
+    internal static PortableValue StringValue(string value) =>
         PortableValue.Concrete(StringContract, ObservationValue.FromString(value));
 
     static PortableValue InstantValue(DateTimeOffset value) =>
@@ -6693,7 +6752,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
 
     static string Serialize<T>(T value) => DurableTaskProcessDataConverter.Create().Serialize(value)!;
 
-    static string Format(IEnumerable<DocumentValidationDiagnostic> diagnostics) => string.Join(
+    internal static string Format(IEnumerable<DocumentValidationDiagnostic> diagnostics) => string.Join(
         Environment.NewLine,
         diagnostics.Select(static diagnostic =>
             $"{diagnostic.Code} at {diagnostic.Location}: {diagnostic.Message}"));
@@ -6832,13 +6891,15 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
         }
     }
 
-    sealed class WorkerStoppingDurableOperationAdapter(IDurableOperationAdapter inner)
+    internal sealed class WorkerStoppingDurableOperationAdapter(IDurableOperationAdapter inner)
         : IDurableOperationAdapter
     {
         readonly ConcurrentQueue<DurableOperationInvocation> invocations = [];
         WorkerStoppingGate? gate;
 
         public DurableOperationAdapterCapabilities Capabilities => inner.Capabilities;
+
+        internal DurableOperationInvocation? Interrupted { get; private set; }
 
         internal IReadOnlyList<DurableOperationInvocation> Invocations => invocations.ToArray();
 
@@ -6858,6 +6919,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
             var claimed = Interlocked.Exchange(ref gate, null);
             if (claimed is not null)
             {
+                Interrupted = invocation;
                 claimed.Enter();
                 try
                 {
@@ -6877,7 +6939,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
             DurableOperationReconciliationRequest request) => inner.ReconcileAsync(context, request);
     }
 
-    sealed class WorkerStoppingGate
+    internal sealed class WorkerStoppingGate
     {
         readonly TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource never = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -7205,7 +7267,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
         InteractionContractCatalog Catalog,
         DurableRequestBinding Binding);
 
-    sealed class RejectingHost : IProcessReferenceHost
+    internal sealed class RejectingHost : IProcessReferenceHost
     {
         internal static RejectingHost Instance { get; } = new();
 
@@ -7249,7 +7311,7 @@ public sealed class DurableTaskSequentialProcessInterpreterTests
             ProcessSignalTargetResult.Resolved(target);
     }
 
-    sealed class DurableTaskSchedulerFactAttribute : FactAttribute
+    internal sealed class DurableTaskSchedulerFactAttribute : FactAttribute
     {
         public DurableTaskSchedulerFactAttribute()
         {

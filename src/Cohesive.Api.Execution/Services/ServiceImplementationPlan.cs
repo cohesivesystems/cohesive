@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using Cohesive.Relations.Execution;
 using Cohesive.Relations.Compilation;
 using Cohesive.Execution;
+using Cohesive.Api.Services;
 using Cohesive.Model;
 using Cohesive.Model.Serialization;
 using Cohesive.Prelude;
@@ -110,7 +111,80 @@ public sealed class ServiceImplementationPlan
         ImplementCore(definition, endpoint, endpoint.Operation.TransitionReference, repository);
     }
 
-    void ImplementCore(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionReference? execution, ValueContract? repository)
+    /// <summary>Admits both operations of a fingerprint-pinned admission/result pair atomically.</summary>
+    /// <typeparam name="TRequest">Command input.</typeparam><typeparam name="TResult">Terminal result.</typeparam>
+    /// <param name="definition">Owning API.</param><param name="pair">Original pair retaining its exact service document.</param>
+    /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
+    public void ImplementProcess<TRequest, TResult, TReceipt>(ApiDefinition definition, ServiceAcceptedProcessApi<TRequest, TResult, TReceipt> pair) where TRequest : class
+    {
+        ArgumentNullException.ThrowIfNull(pair);
+        Contribute(definition, () =>
+        {
+            ImplementServiceOperation(definition, pair.Start, pair.Declaration, pair.StartOperationId);
+            ImplementServiceOperation(definition, pair.Result, pair.Declaration, pair.ResultOperationId);
+        });
+    }
+
+    /// <summary>Admits an atomic subject command and the repositories selected by its generated dependencies.</summary>
+    /// <typeparam name="T">The finite command outcomes.</typeparam>
+    /// <param name="definition">Owning API.</param>
+    /// <param name="command">Subject projection retaining the exact atomic process.</param>
+    public void ImplementProcess<T>(ApiDefinition definition, ServiceSubjectApi<T> command) where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        var process = command.AtomicModel;
+        var dependencies = new ServiceDependencies().Process(process);
+        Contribute(definition, () =>
+        {
+            var required = dependencies.RepositoryRequirements(process.Definition.Definition);
+            RequireRepositories(required);
+            RequireQueries(dependencies);
+            ImplementServiceOperation(definition, command.Responses.Endpoint, command.Declaration, command.OperationId, required);
+        });
+    }
+
+    /// <summary>Admits a typed terminal process endpoint against its exact service authority.</summary>
+    /// <typeparam name="TRequest">Command input.</typeparam><typeparam name="TResult">Terminal result.</typeparam>
+    /// <param name="definition">Owning API.</param><param name="endpoint">Original typed process endpoint.</param>
+    /// <param name="service">Exact canonical service document retained by the binding.</param>
+    /// <exception cref="ServiceBindingValidationException">The endpoint belongs to another service revision.</exception>
+    public void ImplementProcess<TRequest, TResult>(ApiDefinition definition, ServiceProcessEndpoint<TRequest, TResult> endpoint, ExecutionDefinitionDocument service)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint); ArgumentNullException.ThrowIfNull(service);
+        if (endpoint.Service != service.Reference)
+            throw Error("services.api.processMismatch", $"Endpoint '{endpoint.Id}' belongs to another service revision.");
+        ImplementServiceOperation(definition, endpoint, service, endpoint.OperationId);
+    }
+
+    /// <summary>Admit the exact entity repository for a protected subject read.</summary>
+    public void ImplementRead(ApiDefinition definition, ServiceSubjectRead read)
+    {
+        ArgumentNullException.ThrowIfNull(read);
+        Contribute(definition, () =>
+        {
+            RequireRepositories([read.Observation]);
+            ImplementCore(definition, read.Endpoint, read.Operation.Query, read.Observation, new(read.Declaration, read.Operation));
+        });
+    }
+
+    void ImplementServiceOperation(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionDocument service, string operationId,
+        ImmutableArray<ValueContract> atomicRepositories = default)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint); ArgumentNullException.ThrowIfNull(service);
+        var operation = service.GetDefinition<ServiceDefinition>().Operations.SingleOrDefault(item => item.Id == operationId);
+        var execution = operation switch
+        {
+            ServiceProcessOperation start => start.Process,
+            ServiceProcessResultOperation result => result.Process,
+            _ => throw Error("services.api.operationMismatch", $"'{operationId}' is not a process start or result operation.")
+        };
+        if (endpoint.Id.Value != ServiceApiProjection.OperationIdentity(service.Reference, operationId))
+            throw Error("services.api.operationMismatch", $"Endpoint '{endpoint.Id}' does not project service operation '{operationId}'.");
+        ImplementCore(definition, endpoint, execution, null, new(service, operation!), atomicRepositories);
+    }
+
+    void ImplementCore(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionReference? execution, ValueContract? repository, ServiceEndpointOperation? service = null,
+        ImmutableArray<ValueContract> atomicRepositories = default)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         state.Edit(() =>
@@ -119,7 +193,21 @@ public sealed class ServiceImplementationPlan
                 throw Error("services.api.foreignEndpoint", $"Endpoint '{endpoint.Id}' is not from the declared API.");
             if (!supplied.Add(endpoint.Id))
                 throw Error("services.api.duplicateImplementation", $"Endpoint '{endpoint.Id}' has competing implementations.");
-            implementations.Add(new(endpoint.Operation, execution, repository));
+            implementations.Add(new(endpoint.Operation, execution, repository) { Service = service, AtomicRepositories = atomicRepositories });
+            return this;
+        });
+    }
+
+    /// <summary>Includes native queries selected by a process service in storage admission.</summary>
+    /// <param name="dependencies">Exact process dependency selections.</param>
+    /// <exception cref="ServiceBindingValidationException">Query bounds, authority or consistency conflict.</exception>
+    /// <exception cref="ArgumentNullException">Dependencies are null.</exception>
+    public void RequireQueries(ServiceDependencies dependencies)
+    {
+        ArgumentNullException.ThrowIfNull(dependencies);
+        state.Edit(() =>
+        {
+            foreach (var selection in dependencies.Queries) queries = queries.Select(selection);
             return this;
         });
     }
@@ -135,12 +223,7 @@ public sealed class ServiceImplementationPlan
         state.Edit(() =>
         {
             var reference = ServiceQueryBinding.GetReference(revision, query.CompilationRequest);
-            var existing = queries.Queries.FirstOrDefault(item => item.Reference.DefinitionId == reference.DefinitionId);
-            if (existing is null) queries = queries.Query(query, revision, rows, bytes, consistency);
-            else if (existing.Reference != reference
-                || RelationQueryCompilationRequestReference.From(existing.Request) != RelationQueryCompilationRequestReference.From(query.CompilationRequest)
-                || existing.MaximumRows != rows || existing.MaximumBytes != bytes || existing.Consistency != consistency)
-                throw Error("services.api.querySelectionMismatch", "One query authority must have one revision, preparation bound and consistency requirement.");
+            queries = queries.Select(new(reference, query.CompilationRequest, rows, bytes, consistency), "services.api.querySelectionMismatch");
             return reference;
         });
 

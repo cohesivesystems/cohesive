@@ -12,15 +12,17 @@ namespace Cohesive.Adapters.Postgres;
 public sealed class PostgresEntityRepositoryMappingBuilder<T> where T : notnull
 {
     readonly EntityDefinition definition;
+    readonly PostgresEntityMappingConvention? convention;
     readonly List<PostgresEntityRepositoryFieldBinding> fields = [];
     SqlQualifiedTable? table;
     string? identity;
     string? partition;
 
-    internal PostgresEntityRepositoryMappingBuilder(EntityDefinition definition)
+    internal PostgresEntityRepositoryMappingBuilder(EntityDefinition definition, PostgresEntityMappingConvention? convention = null)
     {
         ArgumentNullException.ThrowIfNull(definition);
         this.definition = definition;
+        this.convention = convention;
     }
 
     /// <summary>Selects the physical table.</summary>
@@ -74,6 +76,14 @@ public sealed class PostgresEntityRepositoryMappingBuilder<T> where T : notnull
         return this;
     }
 
+    /// <summary>Uses the mapped identity as the partition key for a globally keyed table.</summary>
+    public PostgresEntityRepositoryMappingBuilder<T> PartitionByIdentity()
+    {
+        if (partition is not null) throw new InvalidOperationException("Partition is already selected.");
+        partition = identity ?? throw new InvalidOperationException("Select an identity before PartitionByIdentity.");
+        return this;
+    }
+
     /// <summary>Snapshots the declaration and validates complete canonical coverage and repository invariants.</summary>
     /// <param name="versionColumn">Physical observation-version column.</param>
     /// <param name="maximumBatchItems">Positive batch admission bound.</param>
@@ -83,12 +93,30 @@ public sealed class PostgresEntityRepositoryMappingBuilder<T> where T : notnull
     /// <exception cref="ArgumentOutOfRangeException">Batch bound is not positive.</exception>
     public PostgresEntityRepositoryMapping Build(string versionColumn = "observation_version", int maximumBatchItems = 1_000)
     {
+        var key = identity ?? convention?.Identity ?? throw new InvalidOperationException("Select an identity before Build.");
+        var scope = partition ?? convention?.Partition ?? throw new InvalidOperationException("Select a partition before Build.");
         var mapping = new PostgresEntityRepositoryMapping(
-            table ?? throw new InvalidOperationException("Select a table before Build."), fields,
-            identity ?? throw new InvalidOperationException("Select an identity before Build."),
-            partition ?? throw new InvalidOperationException("Select a partition before Build."), versionColumn, maximumBatchItems);
+            table ?? throw new InvalidOperationException("Select a table before Build."),
+            convention is null ? fields : DeriveColumns(convention, scope), key, scope, versionColumn, maximumBatchItems);
         PostgresEntityRepository.ValidateMapping(definition, mapping);
         return mapping;
+    }
+
+    /// <summary>Builds a transaction-aware replica writer. Supply a scope for a separate partition field,
+    /// or omit it when the mapped identity is the partition key.</summary>
+    public PostgresReplicaWriter<T> BuildReplicaWriter(string? partition = null, string versionColumn = "observation_version")
+    {
+        var mapping = Build(versionColumn);
+        if (mapping.PartitionField == mapping.IdentityField)
+        {
+            if (partition is not null)
+                throw new ArgumentException("An identity-partitioned writer takes its scope from each row.", nameof(partition));
+        }
+        else
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(partition);
+        }
+        return new(definition, mapping, partition);
     }
 
     string Add(Expression<Func<T, object?>> selector, string column)
@@ -98,10 +126,22 @@ public sealed class PostgresEntityRepositoryMappingBuilder<T> where T : notnull
             throw new ArgumentException("Entity repository mappings require a direct field selector.", nameof(selector));
         var field = definition.Fields.SingleOrDefault(candidate => candidate.Name.Value == name)
             ?? throw new ArgumentException($"Canonical entity does not contain field '{name}'.", nameof(selector));
+        fields.Add(Bind(field, column));
+        return name;
+    }
+
+    PostgresEntityRepositoryFieldBinding[] DeriveColumns(PostgresEntityMappingConvention policy, string scope)
+    {
+        var overrides = fields.ToDictionary(binding => binding.FieldName, StringComparer.Ordinal);
+        return definition.Fields.Select(field => overrides.TryGetValue(field.Name.Value, out var binding)
+            ? binding : Bind(field, policy.Column(field.Name.Value, scope))).ToArray();
+    }
+
+    static PostgresEntityRepositoryFieldBinding Bind(FieldDefinition field, string column)
+    {
         if (field.Cardinality != FieldCardinality.Single
             || !PostgresRelationQueryScalarCatalog.TryFromSemanticType(field.Type, out var scalar))
-            throw new ArgumentException($"Field '{name}' has no supported scalar encoding.", nameof(selector));
-        fields.Add(new(name, column, scalar));
-        return name;
+            throw new ArgumentException($"Field '{field.Name.Value}' has no supported scalar encoding.", nameof(field));
+        return new(field.Name.Value, column, scalar);
     }
 }

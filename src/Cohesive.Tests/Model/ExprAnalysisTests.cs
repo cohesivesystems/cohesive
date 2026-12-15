@@ -1673,6 +1673,20 @@ public sealed class ExprAnalysisTests
         Assert.False(Analyze(Expr.Call(ExprFunctionNames.Join, Expr.Const("PO")), scope, "arity").IsValid);
     }
 
+    [Fact]
+    public void IntegerWideningRequiresPresentIntegersAndCarriesInt64()
+    {
+        var integer = new ScalarTypeRef(ScalarTypeKind.Int32);
+        var widen = Expr.Call(ExprFunctionNames.WidenInt64, Expr.CurrentItem());
+        var result = Analyze(widen, Scope(currentItem: new(integer)), "widen");
+        Assert.True(result.IsValid);
+        Assert.Equal(Int64Type, result.KnownResult?.Type);
+        Assert.False(Analyze(widen, Scope(currentItem: new(StringType)), "text").IsValid);
+        Assert.False(Analyze(widen, Scope(currentItem: new(integer, presence: FieldPresence.Optional)), "missing").IsValid);
+        Assert.False(Analyze(widen, Scope(currentItem: new(integer, nullability: FieldNullability.Nullable)), "nullable").IsValid);
+        Assert.False(Analyze(Expr.Call(ExprFunctionNames.WidenInt64), ExprScope.Empty, "arity").IsValid);
+    }
+
     [Theory]
     [InlineData(ExprFunctionNames.ParseDecimal, ScalarTypeKind.Decimal)]
     [InlineData(ExprFunctionNames.ParseInt32, ScalarTypeKind.Int32)]

@@ -178,6 +178,10 @@ public static class ProcessExecutionExplainProjector
                 ExecutionExplainEvidenceAuthority.Declared,
                 plan.Options.AtomicScope.ToString(),
                 sourceReferences: [document.Metadata.Provenance.Source.Reference]));
+            if (plan.Definition.AtomicIsolation is { } isolation)
+                evidence.Add(new(ExecutionExplainStageNames.StaticCompilation, "process.guaranteeDemand.isolation",
+                    document.Metadata.DefinitionId.Value, ExecutionExplainEvidenceAuthority.Declared, isolation.ToString(),
+                    sourceReferences: [document.Metadata.Provenance.Source.Reference]));
             foreach (var effect in plan.EffectSummary.Effects)
             {
                 evidence.Add(new(

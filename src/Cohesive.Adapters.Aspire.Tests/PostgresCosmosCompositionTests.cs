@@ -74,7 +74,7 @@ public sealed class PostgresCosmosCompositionTests
         var missing = Assert.Throws<RelationQueryPreparationException>(() => orders.QueryComposed(model.Queries.OrderDetails,
             new EntityRelationQuerySourceCatalog([]), PostgresCosmosStorage.Policy(1000, 1_000_000)));
         Assert.Equal("postgres.composed.remoteMappingMissing", missing.Code);
-        var full = new FulfillmentStorage(model.Domain, new FulfillmentPostgresMappings(model.Domain), new()).Bindings.Bind(database, authority: "test/fulfillment");
+        var full = new FulfillmentStorage(model.Domain, new FulfillmentPostgresMappings(model.Domain), new(), model.Queries).Bindings.Bind(database, authority: "test/fulfillment");
         var ambiguous = Assert.Throws<RelationQueryPreparationException>(() => full.QueryComposed(model.Queries.OrderDetails,
             catalog, PostgresCosmosStorage.Policy(1000, 1_000_000)));
         Assert.Equal("postgres.composed.placementAmbiguous", ambiguous.Code);
@@ -112,8 +112,8 @@ public sealed class PostgresCosmosCompositionTests
         Assert.All(model.Endpoints.Plan.QueryDependencies.Queries,
             query => Assert.Equal(RelationQueryConsistency.IndependentSources, query.Consistency));
         var prepared = model.Storage.RequireComposition<PostgresComposedStorageComposition>().PrepareEvidence(model.Endpoints.Plan.QueryDependencies.Queries);
-        Assert.Equal(2, prepared.ExecutionEvidence.Length);
-        Assert.Equal(2, prepared.Postgres.Requirements.Length);
+        Assert.Equal(3, prepared.ExecutionEvidence.Length);
+        Assert.Equal(3, prepared.Postgres.Requirements.Length);
         var remote = Assert.Single(prepared.Sources).Value;
         Assert.Equal(2, remote.Requirements.Length);
         Assert.All(prepared.Requirements.Concat(prepared.Postgres.Requirements).Concat(remote.Requirements),

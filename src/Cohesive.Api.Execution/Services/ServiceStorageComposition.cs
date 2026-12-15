@@ -1,3 +1,7 @@
+using Cohesive.Api.Services;
+using Cohesive.Execution;
+using Cohesive.Processes.Authoring;
+using Cohesive.Processes.Execution;
 using System.Collections.Immutable;
 using Cohesive.Model;
 using Cohesive.Model.Serialization;
@@ -55,9 +59,11 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
         ArgumentNullException.ThrowIfNull(plans);
         var selected = plans.ToArray();
         Admit(selected.SelectMany(plan => plan.RepositoryRequirements),
-            selected.SelectMany(plan => plan.QueryDependencies.Queries).ToImmutableArray());
+            selected.SelectMany(plan => plan.QueryDependencies.Queries).ToImmutableArray(),
+            selected.SelectMany(plan => plan.Implementations).Where(item => !item.AtomicRepositories.IsDefault));
     }
-    void Admit(IEnumerable<ValueContract> required, ImmutableArray<ServiceQuerySelection> selections)
+    void Admit(IEnumerable<ValueContract> required, ImmutableArray<ServiceQuerySelection> selections,
+        IEnumerable<ServiceEndpointImplementation>? atomic = null)
     {
         if (!prepared.IsDefault) throw new InvalidOperationException("Storage admission is already complete.");
         List<DocumentValidationDiagnostic> diagnostics = [];
@@ -85,6 +91,16 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
         foreach (var contract in required.Distinct().Where(contract => !repositoryOwners.ContainsKey(contract)))
             Error("repositoryMissing", $"No storage model supplies observation '{contract}'. Candidates: {Names(Enumerable.Range(0, sources.Length))}.");
 
+        var placements = repositoryOwners.Where(pair => pair.Value.Count == 1)
+            .ToDictionary(pair => pair.Key, pair => pair.Value[0]);
+        foreach (var item in atomic ?? [])
+        {
+            // Missing and ambiguous repositories already have precise diagnostics above.
+            if (!item.AtomicRepositories.All(placements.ContainsKey)) continue;
+            try { SelectAtomicOwner(item.Service?.Operation.Id ?? item.Endpoint.Id.Value, item.AtomicRepositories, placements); }
+            catch (ServiceBindingValidationException error) { diagnostics.AddRange(error.Validation.Diagnostics); }
+        }
+
         // Resource identity, not binding object identity, owns the history policy.
         var histories = sources.SelectMany((source, index) => source.Storage.Bindings
             .OfType<IStorageHistoryBinding>()
@@ -108,7 +124,7 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
                 diagnostics.AddRange(compilation.Diagnostics);
                 continue;
             }
-            var key = Key(compilation, out var planReference);
+            var key = ServiceQueryIdentity.For(compilation, out var planReference);
             var revision = (selection.Reference.DefinitionId.Value, selection.Reference.RevisionId.Value);
             if (revisions.TryGetValue(revision, out var priorKey) && priorKey != key)
             {
@@ -151,24 +167,30 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
             }
         }
         if (diagnostics.Count > 0) throw new ServiceBindingValidationException(new([.. diagnostics]));
-        foreach (var (contract, owners) in repositoryOwners) repositories.Add(contract, owners[0]);
-        foreach (var entry in queryOwners) queries.Add(entry.Key, entry.Value);
-        prepared = admitted.ToImmutable();
-        explanation = new(
+        var preparations = admitted.ToImmutable();
+        for (var index = 0; index < explainedQueries.Count; index++)
+        {
+            var placement = explainedQueries[index];
+            var key = RelationQueryCompiledPlanReferenceFingerprinter.Compute(placement.Plan);
+            explainedQueries[index] = placement with { Read = preparations[queryOwners[key]].DescribeRead(identities[key])
+                ?? throw Failure("services.storage.readDescriptionMissing", "The admitted query must declare its serving backend and consistency.") };
+        }
+        var completedExplanation = new ServiceStorageExplanation(
             [.. explainedQueries.OrderBy(query => query.Query.DefinitionId.Value, StringComparer.Ordinal)],
             [.. repositoryOwners.OrderBy(pair => pair.Key.ToString(), StringComparer.Ordinal)
                 .Select(pair => new ServiceRepositoryPlacement(pair.Key, sources[pair.Value[0]].Name))]);
+        foreach (var entry in placements) repositories.Add(entry.Key, entry.Value);
+        foreach (var entry in queryOwners) queries.Add(entry.Key, entry.Value);
+        prepared = preparations;
+        explanation = completedExplanation;
     }
-    static RelationQueryPlanComponentFingerprint Key(RelationQueryCompilationResult compilation, out RelationQueryCompiledPlanReference reference)
+    /// <inheritdoc />
+    public ServiceQueryReadBinding DescribeRead(ServiceQuerySelection query)
     {
-        reference = RelationQueryCompiledPlanReference.From(compilation.Plan!);
-        return RelationQueryCompiledPlanReferenceFingerprinter.Compute(reference);
-    }
-    static RelationQueryPlanComponentFingerprint Key(RelationQueryCompilationRequest request)
-    {
-        var compiled = RelationQueryStaticCompiler.Compile(request);
-        if (!compiled.IsSuccessful) throw new RelationQueryPreparationException("storage ownership", compiled);
-        return Key(compiled, out _);
+        var key = ServiceQueryIdentity.For(query.Request);
+        if (prepared.IsDefault || !queries.TryGetValue(key, out var owner))
+            throw Failure("services.storage.queryMissing", "Admit the query before describing its read binding.");
+        return prepared[owner].DescribeRead(query);
     }
     /// <inheritdoc />
     public async ValueTask<IServicePersistence> BindAsync(IServiceProvider services, CancellationToken cancellationToken = default)
@@ -182,14 +204,41 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
     static ServiceBindingValidationException Failure(string code, string message) =>
         new(new([new(code, DiagnosticSeverity.Error, message, "/services/storage")]));
 
-    sealed class Persistence(ServiceStorageComposition owner, IServicePersistence[] sources) : IServicePersistence
+    int SelectAtomicOwner(string operation, ImmutableArray<ValueContract> required,
+        IReadOnlyDictionary<ValueContract, int> placements)
     {
+        if (required.IsEmpty)
+            throw Failure("services.storage.atomicPlacement",
+                $"Command '{operation}' has no repository from which to select its transaction owner.");
+        var owners = required.Select(contract => placements.TryGetValue(contract, out var index) ? index
+            : throw Failure("services.storage.repositoryMissing", $"No admitted storage supplies observation '{contract}'."))
+            .Distinct().ToArray();
+        if (owners.Length != 1)
+            throw Failure("services.storage.atomicPlacement",
+                $"Command '{operation}' spans stores: {string.Join(", ", owners.Select(index => sources[index].Name))}. One transaction requires one owner.");
+        return owners[0];
+    }
+
+    sealed class Persistence(ServiceStorageComposition owner, IServicePersistence[] sources) : IAtomicServicePersistence
+    {
+        public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
+            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization)
+        {
+            // Direct callers can supply a different model after offline admission. Verify the entire
+            // dependency set before allowing one native provider to own its transaction.
+            var required = new ServiceDependencies().Process(model).RepositoryRequirements(model.Definition.Definition);
+            var target = owner.SelectAtomicOwner(operation.Id, required, owner.repositories);
+            if (sources[target] is not IAtomicServicePersistence atomic)
+                throw Failure("services.binding.atomicityUnsupported", $"Command '{operation.Id}' requires one transactional provider.");
+            return atomic.BindAtomic(model, scope, operation, authorization);
+        }
+
         public IEntityRepository Repository(ValueContract observation) => owner.repositories.TryGetValue(observation, out var index)
             ? sources[index].Repository(observation)
             : throw Failure("services.storage.repositoryMissing", $"No admitted storage supplies observation '{observation}'.");
         public IRelationQueryReader<TInput, TResult> Query<TInput, TResult>(RelationQuery<TInput, TResult> query,
             int maximumRows, long maximumBytes, RelationQueryConsistency consistency) =>
-            owner.queries.TryGetValue(Key(query.CompilationRequest), out var index)
+            owner.queries.TryGetValue(ServiceQueryIdentity.For(query.CompilationRequest), out var index)
                 ? sources[index].Query(query, maximumRows, maximumBytes, consistency)
                 : throw Failure("services.storage.queryMissing", "The query has no admitted storage placement.");
     }
