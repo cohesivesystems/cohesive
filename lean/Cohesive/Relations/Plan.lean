@@ -25,28 +25,38 @@ private def sameKey : Projection (KeyField r a) k → Record k → Record k → 
   | .nil, _, _ => true
   | .cons (.scalar _) rest, (x, xs), (y, ys) => Scalar.equal _ x y && sameKey rest xs ys
 
-/-- A group exposes only key columns and reductions over its input rows. -/
-inductive Measure (row params key : Shape) : Contract → Type where
+/-- A group exposes only key columns and reductions over its input rows.
+The reference and portable interpreters share these operations. Each supplies
+its own scalar expressions and group-key selectors. -/
+inductive Reduction (term : Scalar → Type) (key : Contract → Type) : Contract → Type where
   /-- Select an already evaluated key component. -/
-  | keyField : Path key k → Measure row params key k
+  | keyField : key k → Reduction term key k
   /-- Count occurrences, including repeated rows. -/
-  | count : Measure row params key integer
+  | count : Reduction term key integer
   /-- Count unequal scalar values using the selector's exact scalar contract. -/
-  | countDistinct : Expr row params (.scalar k) → Measure row params key integer
+  | countDistinct : term k → Reduction term key integer
   /-- Exact sum with one range check on the final total. -/
-  | sum : Expr row params integer → Measure row params key integer
+  | sum : term .integer → Reduction term key integer
   /-- Smallest integer, undefined for an empty input. -/
-  | min : Expr row params integer → Measure row params key integer
+  | min : term .integer → Reduction term key integer
   /-- Largest integer, undefined for an empty input. -/
-  | max : Expr row params integer → Measure row params key integer
+  | max : term .integer → Reduction term key integer
   /-- Divide the exact total by the positive count, rounding toward negative infinity. -/
-  | avgFloor : Expr row params integer → Measure row params key integer
+  | avgFloor : term .integer → Reduction term key integer
   /-- Existential quantification, false on an empty input. -/
-  | any : Expr row params flag → Measure row params key flag
+  | any : term .flag → Reduction term key flag
   /-- Universal quantification, true on an empty input. -/
-  | all : Expr row params flag → Measure row params key flag
+  | all : term .flag → Reduction term key flag
   /-- Restrict just this measure, keeping the group and its other measures intact. -/
-  | filter : Expr row params flag → Measure row params key k → Measure row params key k
+  | filter : term .flag → Reduction term key k → Reduction term key k
+
+/-- Reference measures use typed paths and the full Lean expression language. -/
+abbrev Measure (row params key : Shape) :=
+  Reduction (fun k => Expr row params (.scalar k)) (Path key)
+
+namespace Measure
+export Reduction (keyField count countDistinct sum min max avgFloor any all filter)
+end Measure
 
 private def checked (name : String) (n : Int) : Except QueryError Int :=
   if Int64.minValue.toInt ≤ n && n ≤ Int64.maxValue.toInt then .ok n else .error (.overflow name)
@@ -70,13 +80,13 @@ private def Measure.eval (name : String) (args : Record a) (group : Record g)
     else checked name (rows.foldl (fun n row => n + (e.eval row args : Int)) 0 / (rows.length : Int))
   | .any e => .ok (rows.any fun row => e.eval row args)
   | .all e => .ok (rows.all fun row => e.eval row args)
-  | .filter pred m => m.eval name args group (rows.filter fun row => pred.eval row args)
+  | .filter pred m => Measure.eval name args group (rows.filter fun row => pred.eval row args) m
 
 private def summarize (args : Record a) (group : Record g) (rows : List (Record r)) :
     Projection (Measure r a g) out → Except QueryError (Record out)
   | .nil => .ok ()
   | .cons (name := name) m rest => do
-    return (← m.eval name args group rows, ← summarize args group rows rest)
+    return (← Measure.eval name args group rows m, ← summarize args group rows rest)
 
 -- Preserve first occurrence of each key and source order within the group.
 -- The empty key denotes global aggregation, even over an empty input.

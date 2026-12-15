@@ -18,7 +18,7 @@ private abbrev Target := IR.Ref
 -- A record update can change a definition while keeping its ID and revision.
 -- Compare portable semantics before erasing the typed reference to a Target.
 private inductive Definition where
-  | catalog (model : Json)
+  | catalog (model : IR.Query.Definition)
   | command (model : IR.Transition.Definition)
   | query (model : IR.ReadDefinition)
   | create (model : IR.Initializer)
@@ -55,9 +55,11 @@ private def querySymbol (q : IR.PointRead root) : Except String Symbol := do
   let (d, _) ← q.definition.run {}
   return ⟨d.target, .query d⟩
 
-private def catalogSymbol (q : CatalogQuery db params result) : Except String Symbol := do
-  let model ← q.plan.lowerQuery q.id q.revision q.source
-  return ⟨⟨q.id, q.revision⟩, .catalog model⟩
+private def queryDocumentSymbol (doc : IR.Query.Document) : Symbol :=
+  ⟨doc.target, .catalog doc.definition⟩
+
+private def catalogSymbol (q : CatalogQuery db params result) : Except String Symbol :=
+  queryDocumentSymbol <$> q.lower
 
 private def createSymbol {root : Entity s} (c : IR.Create root) : Except String Symbol := do
   let (d, _) ← c.definition.run {}
@@ -406,6 +408,7 @@ private def bindings (table : Symbols) (entries : List Endpoint) : Except String
 -- Pair each lowered module with the source needed for transition verification.
 private structure Linked where
   entities : Array (EntityModule × IR.EntityDefinition)
+  queries : Array IR.Query.Document
   workflows : Array IR.Process.Document
   endpoints : Array Json
 
@@ -431,11 +434,13 @@ private def link (app : Application) : Except String Linked := do
     for q in d.queries do result ← register result ⟨q.target, .query q⟩
     for c in d.creates do result ← register result ⟨c.target, .create c⟩
     entities := entities.push (group, d)
-  for .pack (db := db) q in app.queries do
-    for ⟨_, source⟩ in db.entries do
-      let (contract, _) ← (IR.entityContract source).run {}
-      contracts ← contract.register contracts
-    result ← register result (← catalogSymbol q)
+  let mut queries := #[]
+  for .pack q in app.queries do
+    let doc ← q.lower
+    for source in doc.definition.sources do
+      contracts ← source.register contracts
+    result ← register result (queryDocumentSymbol doc)
+    queries := queries.push doc
   let mut workflows := #[]
   let mut dependencies := []
   for w in app.workflows do
@@ -445,7 +450,7 @@ private def link (app : Application) : Except String Linked := do
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
-  return ⟨entities, workflows, ← bindings result app.endpoints⟩
+  return ⟨entities, queries, workflows, ← bindings result app.endpoints⟩
 
 private def moduleJson (app : Application) (group : EntityModule) (d : IR.EntityDefinition) : IO Json := do
   let mut transitions := #[]
@@ -473,6 +478,11 @@ entity ID resolves to one exact contract across roots, links and query sources. 
 def Application.entityDefinitions (app : Application) : Except String (Array IR.EntityDefinition) := do
   return (← link app).entities.map Prod.snd
 
+/-- Inspect catalog queries in application order with their declaration
+locations. Endpoint and workflow references compare semantic definitions. -/
+def Application.queryDefinitions (app : Application) : Except String (Array IR.Query.Document) := do
+  return (← link app).queries
+
 /-- Inspect linked process definitions in application order, before encoding.
 This performs the same local contract, link and route checks as export. -/
 def Application.processDefinitions (app : Application) : Except String (Array IR.Process.Document) := do
@@ -489,11 +499,11 @@ def Application.processModels (app : Application) : Except String Json := do
 compact application artifact. Linking and solver failures emit no partial model.
 The verification markers cover individual transitions, not workflow atomicity. -/
 def Application.exportVerified (app : Application) : IO Unit := do
-  let ⟨entities, workflows, endpoints⟩ ← IO.ofExcept (link app)
+  let ⟨entities, documents, workflows, endpoints⟩ ← IO.ofExcept (link app)
   let models ← IO.ofExcept (workflows.mapM IR.Process.Document.toJsonPair)
   let modules ← entities.mapM fun (group, d) => moduleJson app group d
-  let queries ← app.queries.mapM fun (.pack q) => IO.ofExcept (q.plan.lowerQuery q.id q.revision q.source)
-  IO.println (Json.mkObj [("queries", toJson queries), ("application", toJson (⟨app.id, app.revision⟩ : Target)),
+  let queries ← IO.ofExcept (documents.mapM IR.Query.Document.toJsonModel)
+  IO.println (Json.mkObj [("queries", .arr queries), ("application", toJson (⟨app.id, app.revision⟩ : Target)),
     ("partition", .str app.partition), ("entities", toJson modules),
     ("workflows", .arr models), ("endpoints", toJson endpoints)]).compress
 

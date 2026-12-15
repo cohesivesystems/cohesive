@@ -71,16 +71,21 @@ def layout (scalar : Scalar → Lower α) (items : List (String × α) → α)
   | .field name (.optional _) _ => throw s!"{name}: optional records require query runtime support"
   | .field name _ _ => throw s!"{name}: unsupported object field"
 
-private def checkNames : Shape → Std.TreeSet String → Lower Unit
+private def names : Shape → Std.TreeSet String → Lower Unit
   | .nil, _ => pure ()
   | .field name kind rest, seen => do
     if name.isEmpty || seen.contains name then throw s!"empty or duplicate field '{name}'"
-    if let .collection item := kind then checkNames item {}
-    checkNames rest (seen.insert name)
+    match kind with
+    | .collection item | .object item | .optional item => names item {}
+    | .scalar _ => pure ()
+    names rest (seen.insert name)
+
+/-- Require unambiguous paths at every level, including intermediate query rows. -/
+def checkNames (s : Shape) : Lower Unit := names s {}
 
 /-- Validate a layout and collect all enum dependencies without encoding. -/
 def admit (allowLists : Bool) (s : Shape) : Lower Unit := do
-  checkNames s {}
+  checkNames s
   let scalar : Scalar → Lower Unit := fun k => do
     if let .enumeration e := k then useEnum e
   discard (layout scalar (fun _ => ()) allowLists s)

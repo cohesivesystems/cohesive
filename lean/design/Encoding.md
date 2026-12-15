@@ -27,8 +27,18 @@ language. [Entity contracts](../Cohesive/Portable/EntityIR.lean) resolve
 selectors and [schema refinements](../Cohesive/Portable/SchemaIR.lean) before
 encoding. Point reads and initializers compare typed owners and payloads.
 [JSON projection](../Cohesive/Portable/EntityJson.lean) chooses where to
-place catalogs, field bindings and creation rows. Logical query plans,
-endpoint bindings and application framing still depend on JSON.
+place catalogs, field bindings and creation rows.
+
+[Query documents](../Cohesive/Portable/QueryIR.lean) retain typed operators,
+exact sources and shape-indexed projections. Like C# [logical nodes](../../src/Cohesive.Relations/IR/LogicalQueryNodes.cs)
+and [binding flow](../../src/Cohesive.Relations/IR/RelationQueryBindingFlowAnalyzer.cs),
+they separate expression scope and result contracts from execution placement.
+Lean's current profile is an ordered tree with explicit child arguments. It has
+no shared node IDs or general DAG, temporal joins, paging or Datalog transport.
+Preserve snapshot order, argument order, projection order and duplicates across
+codecs. [Query JSON](../Cohesive/Portable/Query.lean) alone selects transport
+tags and positional operands. Endpoint bindings and application framing
+still depend on JSON.
 
 ## Identity and framing
 

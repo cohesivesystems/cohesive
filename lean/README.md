@@ -330,8 +330,8 @@ checks the referenced body against the declaration before discarding the
 authoring closure. It checks input usage, terminal cases, continuation
 reachability, join ownership, thresholds and work limits. Branches and labeled
 blocks lower in stable identity order. Source locations still affect the
-packaged bytes. Commands, point reads and initializers use typed comparisons.
-Catalog queries still compare their serialized plans.
+packaged bytes. Commands, point reads, initializers and catalog queries also use typed
+comparisons. The registered declaration supplies the source location.
 
 | Scope | Available behavior |
 | --- | --- |
@@ -1031,6 +1031,42 @@ The Lean reference evaluator materializes rows and can take quadratic time
 for grouping and distinct counts. Run `lake build Examples.Proofs.Demand`
 for the [conformance cases](Examples/Proofs/Demand.lean).
 
+### Inspect a query before encoding
+
+`CatalogQuery.lower` returns an `Except String IR.Query.Document`. Use
+`Application.queryDefinitions` to inspect linked declarations in application
+order, including their exact sources and the arguments crossing into each child.
+
+```lean
+import Examples.Shared.Queries
+
+#eval Fulfillment.coverage.lower.map fun doc =>
+  (doc.target.id, doc.definition.params.names, doc.definition.result.names,
+   doc.definition.sources.map (·.id))
+-- Except.ok ("fulfillment/order-coverage", ["orderId", "minimum"],
+--   ["id", "lines"], ["example/reservation", "example/inventory", "example/order"])
+```
+
+The [reference plan](Cohesive/Relations/Plan.lean) proves each scan belongs
+to the catalog and each path is visible in its scope. [Lowering](Cohesive/Portable/QueryLower.lean)
+replaces snapshot slots with exact entity references and turns paths into
+segments. It checks intermediate layouts even when the final projection hides
+them. A field named `a.b` remains one segment. The [portable tree](Cohesive/Portable/QueryIR.lean)
+retains the parameter and result shapes at every operator. The reference and
+portable plans use the same reductions and child cardinality rules.
+
+For example, the `lines` child of `orderCoverage` receives the order ID from
+the outer row and the minimum from the request. It groups reservations before
+joining stock. The optional stock projection can use both rows. The required
+fields can use only the left row. See the [executable checks](Examples/Proofs/PortableQuery.lean)
+for how to match this tree, including the arguments and scan revisions.
+
+The linker checks target revision and structural equality. Moving a reference
+to another file preserves the link. Changing a child argument, a measure
+filter or a cardinality rule under the same ID and revision breaks it, even
+if the outer result shape is unchanged. The declared source location still
+contributes to the artifact digest.
+
 ### Export a catalog query
 
 [Queries](Examples/Queries.lean) is a standalone entry point. It imports the
@@ -1046,9 +1082,10 @@ def main : IO Unit :=
   Fulfillment.orderCoverage.exportQuery "fulfillment/order-coverage" 1 location%
 ```
 
-[Query lowering](Cohesive/Portable/Query.lean) derives entity selectors,
-enum definitions, input and result shapes and the plan tree. The supplied
-ID and positive revision identify the query. The compiler driver hashes
+The [JSON projection](Cohesive/Portable/Query.lean) encodes the same typed
+definition for standalone and embedded queries, including enums used only
+in predicates. The supplied ID and positive revision identify the query.
+The compiler driver hashes
 the exact compact model and checks it with the Rust loader before publishing.
 See [run a catalog query](../rust/README.md#run-a-catalog-query) for the
 complete request, response and supported numeric limits.

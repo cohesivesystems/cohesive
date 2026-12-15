@@ -1,54 +1,46 @@
+import Cohesive.Portable.QueryLower
 import Cohesive.Portable.Lower
-import Cohesive.Relations.Plan
 
-/-! Serialize the typed logical plan. A query document contains definitions only.
-Snapshot rows, partition and arguments arrive with each invocation. -/
-namespace Cohesive.Catalog
+/-!
+# JSON projection of checked logical queries
+
+Only the transport assigns operator tags and operand positions. Both an
+embedded query and its standalone export encode the same declaration,
+including the declaration's source for diagnostics and revision pins.
+-/
+namespace Cohesive.Portable.IR.Query
 open Lean (Json toJson)
-open Portable.Wire
 
 private def node (tag : String) (children : Array Json) :=
   Json.mkObj [(tag, .arr children)]
 
--- Preserve field boundaries even when a portable label contains a dot.
-private def segments : Path s k → List String
-  | .here (name := n) => [n]
-  | .next p => segments p
-  | .down p q => segments p ++ segments q
+private def term (e : Term k) := Wire.expression (Wire.selection toJson) e
 
--- Whole nested records can be selected by queries. Scalar terms share the
--- same checked IR and encoding as transitions and workflow predicates.
-private def expr : {k : Contract} → Expr s c k → Lower Json
-  | .scalar _, e => do
-    let term ← Portable.IR.Expression.lower
-      (fun p => pure (Portable.IR.Selection.left (segments p)))
-      (fun p => pure (Portable.IR.Selection.right (segments p))) Portable.IR.useEnum e
-    return expression (selection toJson) term
-  | _, .left p => pure (selection toJson (.left (segments p)))
-  | _, .right p => pure (selection toJson (.right (segments p)))
-  | _, _ => throw "unsupported object expression"
+private def column : {k : Contract} → Column k → Json
+  | .scalar _, e => term e
+  | .object _, field | .optional _, field | .collection _, field => Wire.selection toJson field
 
-private def projection (lower : ∀ {k}, f k → Lower Json) :
-    Projection f s → Lower (List (String × Json))
-  | .nil => pure []
-  | .cons (name := n) v rest => do return (n, ← lower v) :: (← projection lower rest)
+private def projection (encode : ∀ {k}, f k → Json) :
+    Projection f s → List (String × Json)
+  | .nil => []
+  | .cons (name := n) v rest => (n, encode v) :: projection encode rest
 
-private def key : KeyField r a k → Lower Json
-  | .scalar e => expr e
+private def key : Key k → Json
+  | .scalar e => term e
 
-private def measure : Measure r a g k → Lower Json
-  | .keyField path => pure (Json.mkObj [("key", toJson (segments path))])
-  | .count => pure (.str "count")
-  | .countDistinct e => do return Json.mkObj [("countDistinct", ← expr e)]
-  | .sum e => do return Json.mkObj [("sum", ← expr e)]
-  | .min e => do return Json.mkObj [("min", ← expr e)]
-  | .max e => do return Json.mkObj [("max", ← expr e)]
-  | .avgFloor e => do return Json.mkObj [("avgFloor", ← expr e)]
-  | .any e => do return Json.mkObj [("any", ← expr e)]
-  | .all e => do return Json.mkObj [("all", ← expr e)]
-  | .filter p m => do return node "filter" #[← expr p, ← measure m]
+private def measure : Measure k → Json
+  | .keyField path => Json.mkObj [("key", toJson path)]
+  | .count => .str "count"
+  | .countDistinct e => Json.mkObj [("countDistinct", term e)]
+  | .sum e => Json.mkObj [("sum", term e)]
+  | .min e => Json.mkObj [("min", term e)]
+  | .max e => Json.mkObj [("max", term e)]
+  | .avgFloor e => Json.mkObj [("avgFloor", term e)]
+  | .any e => Json.mkObj [("any", term e)]
+  | .all e => Json.mkObj [("all", term e)]
+  | .filter p m => node "filter" #[term p, measure m]
 
-private def observation : Observe s k → String
+private def observation : Catalog.Observe s k → String
   | .scalar => "scalar"
   | .collect => "collect"
   | .existsRow => "exists"
@@ -59,43 +51,50 @@ private def resultFields : Shape → Lower (List (String × Json))
   | .nil => pure []
   | .field name k rest => do
     let kind ← match k with
-      | .scalar kind => scalarKind kind
+      | .scalar kind => Wire.scalarKind kind
       | .object child => do pure (Json.mkObj [("object", toJson (← resultFields child))])
       | .collection child => do pure (Json.mkObj [("collection", toJson (← resultFields child))])
       | .optional child => do pure (Json.mkObj [("optional", toJson (← resultFields child))])
     return (name, kind) :: (← resultFields rest)
 
-private def tree : Plan db a r → Lower Json
-  | .scan root _ => pure (Json.mkObj [("scan", toJson (⟨root.id, root.revision⟩ : Portable.IR.Ref))])
-  | .filter input pred => do return node "filter" #[← tree input, ← expr pred]
-  | .project input cols => do return node "project" #[← tree input, toJson (← projection expr cols)]
-  | .leftJoin name left right pred required matched _ => do
-    return node "leftJoin" #[.str name, ← tree left, ← tree right, ← expr pred,
-      toJson (← projection expr required), toJson (← projection expr matched)]
+private def tree : Node a r → Lower Json
+  | .scan source => pure (Json.mkObj [("scan", toJson source)])
+  | .filter input pred => return node "filter" #[← tree input, term pred]
+  | .project input cols => return node "project" #[← tree input, toJson (projection column cols)]
+  | .leftJoin name left right pred required matched => do
+    return node "leftJoin" #[.str name, ← tree left, ← tree right, term pred,
+      toJson (projection column required), toJson (projection column matched)]
   | .group input keys measures => do
-    return node "group" #[← tree input, toJson (← projection key keys),
-      toJson (← projection measure measures)]
-  | .bind (b := childParams) name outer child args mode _ => do
-    return node "bind" #[.str name, ← tree outer, ← tree child, toJson (← Portable.Wire.fields false childParams),
-      toJson (← projection expr args), .str (observation mode)]
+    return node "group" #[← tree input, toJson (projection key keys),
+      toJson (projection measure measures)]
+  | .bind (b := childParams) name outer child args mode => do
+    return node "bind" #[.str name, ← tree outer, ← tree child, toJson (← Wire.fields false childParams),
+      toJson (projection column args), .str (observation mode)]
 
-/-- Derive a standalone query model with exact sources and ordered input and
-result contracts. This profile admits flat scalar inputs and nested results. -/
-def Plan.lowerQuery {db : Catalog} (q : Plan db a r) (id : String) (revision : Nat)
-    (source : String) : Except String Json := do
-  if id.isEmpty || revision == 0 || revision >= 2^53 || source.isEmpty then
-    throw "expected a named query, positive revision and source location"
+/-- Encode the pinned model. Retain dependencies used only by literals,
+which cannot be recovered by scanning the input and result shapes. -/
+def Document.toJsonModel (doc : Document) : Except String Json := do
+  let d := doc.definition
   let build : Lower Json := do
-    let entities ← db.entries.mapM fun ⟨s, root⟩ => do
-      unless s.fields.isEmpty do throw s!"{root.id}: query source refinements unsupported"
-      entitySpec (← Portable.IR.entityContract root)
+    let entities ← d.sources.mapM Wire.entitySpec
     return Json.mkObj [
-      ("query", toJson (⟨id, revision⟩ : Portable.IR.Ref)), ("source", .str source),
+      ("query", toJson doc.target), ("source", .str doc.source),
       ("requires", toJson ["catalog-query", "ordered-bags", "checked-i64"]),
-      ("entities", toJson entities), ("params", toJson (← Portable.Wire.fields false a)),
-      ("result", toJson (← resultFields r)), ("plan", ← tree q)]
-  let (model, enums) ← (build.run {}).mapError fun err => s!"{source}: {id}: {err}"
-  return model.setObjVal! "enums" (enumCatalog enums)
+      ("entities", toJson entities), ("params", toJson (← Wire.fields false d.params)),
+      ("result", toJson (← resultFields d.result)), ("plan", ← tree d.plan)]
+  let (model, enums) ← build.run d.enums
+  return model.setObjVal! "enums" (Wire.enumCatalog enums)
+
+end Cohesive.Portable.IR.Query
+
+namespace Cohesive.Catalog
+
+/-- Derive a standalone query artifact. Use `CatalogQuery.lower` to inspect
+the typed definition before selecting this transport. -/
+def Plan.lowerQuery {db : Catalog} (q : Plan db a r) (id : String) (revision : Nat)
+    (source : String) : Except String Lean.Json := do
+  let doc ← Portable.IR.Query.lower q id revision source
+  Portable.IR.Query.Document.toJsonModel doc
 
 /-- Print one compact definition for the compiler driver to hash and admit. -/
 def Plan.exportQuery (q : Plan db a r) (id : String) (revision : Nat) (source : String) : IO Unit := do
