@@ -54,7 +54,9 @@ def serve(directory, *args, environment=None):
     started = time.perf_counter()
     with log.open("w") as out, subprocess.Popen(args, env=env, stderr=out) as proc:
         try:
-            text = wait_for(proc, log, "listening")
+            # Rust can write the address in fragments. The startup timing
+            # follows the complete port, even when its digits arrive separately.
+            text = wait_for(proc, log, " startup=")
             print(text.strip(), f"process_to_observed_ready={time.perf_counter()-started:.3f}s")
             port = int(re.search(r"127\.0\.0\.1:(\d+)", text)[1])
             yield proc, log, port
