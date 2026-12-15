@@ -252,10 +252,33 @@ public static class EntityEffects
         Transition<TEntity,TDisposition,TOutcome> record, Func<TEntity,TDisposition> retained)
         where TEntity : class where TInput : notnull where TResult : notnull where TDisposition : notnull
     {
+        ArgumentNullException.ThrowIfNull(retained);
+        return Decision(entity, request, key, input, record, (state, _, _) => retained(state), consumesKey: false);
+    }
+
+    /// <summary>Consume a pending key at completion and verify the decision using the original key and input.</summary>
+    /// <remarks>The transition must leave the pending state and set the key to the empty string.
+    /// Reconstruct the result from persisted state. Use the original request only for correlation fields.
+    /// Give each newly admitted request a fresh key.</remarks>
+    public static EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome> DecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome>(
+        this DomainEntity<TEntity> entity, RequestHandle<TInput,TResult> request,
+        Expression<Func<TEntity,string>> key, Expression<Func<TEntity,TInput>> input,
+        Transition<TEntity,TDisposition,TOutcome> record, Func<TEntity,string,TInput,TDisposition> consumed)
+        where TEntity : class where TInput : notnull where TResult : notnull where TDisposition : notnull
+    {
+        ArgumentNullException.ThrowIfNull(consumed);
+        return Decision(entity, request, key, input, record, consumed, consumesKey: true);
+    }
+
+    static EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome> Decision<TEntity,TInput,TResult,TDisposition,TOutcome>(
+        DomainEntity<TEntity> entity, RequestHandle<TInput,TResult> request,
+        Expression<Func<TEntity,string>> key, Expression<Func<TEntity,TInput>> input,
+        Transition<TEntity,TDisposition,TOutcome> record, Func<TEntity,string,TInput,TDisposition> readback, bool consumesKey)
+        where TEntity : class where TInput : notnull where TResult : notnull where TDisposition : notnull
+    {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(record);
-        ArgumentNullException.ThrowIfNull(retained);
         var definition = record.Definition;
         if (!record.IsValid || definition.SubjectCreation != null || definition.MachineBinding != null ||
             definition.Observation != ValueContract.FromShape(entity.Definition.Shape))
@@ -272,7 +295,7 @@ public static class EntityEffects
         foreach (var condition in conditions)
             if (condition.Test is EffectFieldTest.True or EffectFieldTest.False)
                 RequireScalar(entity, condition.Field, ScalarTypeKind.Bool);
-        return new(entity, request.ForEntityEffect(decision: true), identity, fields, conditions, record, retained);
+        return new(entity, request.ForEntityEffect(decision: true), identity, fields, conditions, record, readback, consumesKey);
     }
 
     static void RequireScalar<TEntity>(DomainEntity<TEntity> entity, FieldPath path, ScalarTypeKind kind) where TEntity : notnull

@@ -8,11 +8,11 @@ namespace Cohesive.Integrations.Authoring;
 /// <summary>An entity request whose retained decision may have no receipt, for example a decline.</summary>
 public sealed class EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome> where TEntity : class
 {
-    readonly Func<TEntity,TDisposition> retained;
+    readonly Func<TEntity,string,TInput,TDisposition> readback;
 
     internal EntityDecisionEffect(DomainEntity<TEntity> entity, RequestContractReference request,
         FieldPath key, ImmutableArray<EffectInputField> input, ImmutableArray<EffectCondition> conditions,
-        Transition<TEntity,TDisposition,TOutcome> record, Func<TEntity,TDisposition> retained)
+        Transition<TEntity,TDisposition,TOutcome> record, Func<TEntity,string,TInput,TDisposition> readback, bool consumesKey)
     {
         Entity = entity;
         Request = request;
@@ -20,8 +20,12 @@ public sealed class EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOu
         Input = input;
         Conditions = conditions;
         Record = record;
-        this.retained = retained;
+        this.readback = readback;
+        ConsumesKey = consumesKey;
     }
+
+    /// <summary>Completion must clear the outstanding key and preserve the decision in entity state.</summary>
+    public bool ConsumesKey { get; }
 
     /// <summary>Owning entity.</summary>
     public DomainEntity<TEntity> Entity { get; }
@@ -48,11 +52,23 @@ public sealed class EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOu
         return (key, EntityRequestDefinition.Project(row, Input).Deserialize<TInput>()!);
     }
 
-    /// <summary>Require the same identity and exact decision, with delivery no longer pending.</summary>
+    /// <summary>Verify a decision with a retained key. For consumed keys the original input is required.</summary>
     public bool Retains(TEntity state, string key, TDisposition disposition)
     {
+        if (ConsumesKey)
+            throw new InvalidOperationException("Pass the original input to verify a consumed decision.");
+        return Retains(state, key, default!, disposition);
+    }
+
+    /// <summary>Verify the terminal key policy and decision against the original, fenced request.</summary>
+    public bool Retains(TEntity state, string key, TInput input, TDisposition disposition)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return false;
         var row = ObservationValue.FromObject(state);
-        return EntityRequestDefinition.Text(row, Key) == key && !IsPending(row)
-            && EqualityComparer<TDisposition>.Default.Equals(retained(state), disposition);
+        if (IsPending(row) || EntityRequestDefinition.Text(row, Key) != (ConsumesKey ? "" : key))
+            return false;
+        if (ConsumesKey) ArgumentNullException.ThrowIfNull(input);
+        var actual = readback(state, key, input);
+        return EqualityComparer<TDisposition>.Default.Equals(actual, disposition);
     }
 }
