@@ -12,7 +12,12 @@ def check : Workflow CheckRequest CheckResult :=
     require exists stockSummary(item.sku) else .unknown
     return .present
 
-def FulfillmentRequest := shape { order : text, sku : text }
+def StoreKeys := shape { order : text, sku : text }
+
+-- One validated quantity feeds both the reservation and its compensation.
+open scoped Cohesive.Schema in
+def FulfillmentRequest := schema { order : text, sku : text, quantity : Units }
+
 def FulfillmentResult := enum "store/fulfillment-result" 1 {
   submitted => "Submitted",
   released => "Released",
@@ -23,17 +28,17 @@ def FulfillmentResult := enum "store/fulfillment-result" 1 {
 
 /-- Independent commits. A failed submit requires an explicit release. -/
 def fulfill : Workflow FulfillmentRequest FulfillmentResult :=
-  workflow "store/fulfill" 1 fun request => do
+  workflow "store/fulfill" 2 fun request => do
     require exists orderSummary(request.order) else .unknownOrder
-    require call reserve(request.sku) { quantity := 2 } else .unavailable
+    require call reserve(request.sku) { quantity := request.quantity } else .unavailable
     require call submit(request.order) {} else do
-      require call release(request.sku) { quantity := 2 } else .releaseFailed
+      require call release(request.sku) { quantity := request.quantity } else .releaseFailed
       return .released
     return .submitted
 
 /-- Independent observations. This check neither reserves stock nor provides a
 transactional snapshot across roots. The subsequent commands still check guards. -/
-def ready : Workflow FulfillmentRequest CheckResult :=
+def ready : Workflow StoreKeys CheckResult :=
   workflow "store/ready" 1 fun keys => {
     parallel all limit 2 {
       order := { exists orderSummary(keys.order) }
@@ -44,7 +49,7 @@ def ready : Workflow FulfillmentRequest CheckResult :=
 
 def store : Application where
   id := "example/store"
-  revision := 1
+  revision := 2
   partition := "local"
   repository := .atomicEntity
   entities := [orders, stock]
@@ -89,10 +94,14 @@ def main (args : List String) : IO Unit := do
   let mut rows : Rows := Std.TreeMap.ofList [
     (Order.id, encode Order.schema.shape order),
     (InventoryItem.id, encode InventoryItem.schema.shape item)]
-  for _ in [:2] do
-    let (result, after) ← IO.ofExcept ((fulfill.run store.partition ("1", "sku1", ()) interpretStep).run rows)
-    rows := after
+  -- Run the same sequence through HTTP, JSON Lines and the generated client.
+  for q in [0, maxUnits + 1, maxUnits, 2, 1] do
+    let observation ← match (fulfill.run store.partition ("1", "sku1", q, ()) interpretStep).run rows with
+      | .error reason => pure ("error", Lean.Json.str reason)
+      | .ok (result, after) => do
+        rows := after
+        pure ("outcome", Lean.Json.str result.outcome.wire)
     let current ← IO.ofExcept (decode InventoryItem.schema.shape rows[InventoryItem.id]!)
     let read := stockSummary.eval [current] (InventoryItem.key current)
-    IO.println (Lean.Json.mkObj [("outcome", .str result.outcome.wire),
+    IO.println (Lean.Json.mkObj [("quantity", Lean.toJson q), observation,
       ("inventory", Lean.toJson (read.map (encode stockSummary.result)))]).compress

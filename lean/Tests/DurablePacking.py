@@ -179,6 +179,23 @@ def check(bundle, deployment, env, suites, seed, cases):
     def child_start(capacity):
         return {"start": start(capacity)["start"] | {"method": "packByChild"}}
 
+    # The coordinator must validate before query acquisition. A child input
+    # comes from a captured row, so all children (including later batches)
+    # must validate before registration publishes any work.
+    constrained = json.loads(app.read_bytes())["model"]
+    for index, field in [(1, "capacity"), (2, "units")]:
+        constrained["workflows"][index][1]["refinements"] = {
+            "schemas": [{"id": "packing/" + field, "revision": 1, "code": field + ".range",
+                         "message": "Outside packing bounds", "bounds": {"range": [1, 2]}}],
+            "command": [[field, "packing/" + field]], "state": []}
+    artifact = root / "refined.cohesive"
+    write_model(artifact, constrained)
+    refined = root / "refined"
+    send(child_start(0), folder=refined, artifact=artifact, error="capacity.range",
+         COHESIVE_QUERY_MAX_ROWS="1")
+    send(child_start(2), folder=refined, artifact=artifact, error="units.range")
+    assert not (refined / "application.journal").exists()
+
     # Different partition keys cannot alias the same slot via child inputs.
     send(child_start(5), folder=root / "alias", artifact=app.parent / "child-conflict.cohesive",
          error="positions 0 and 2")

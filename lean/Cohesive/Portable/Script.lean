@@ -45,7 +45,7 @@ structure Rows (i : Shape) (r : EnumSchema) (db : Catalog) (params row : Shape) 
 
 /-- Supply the symbolic input once when materializing either workflow syntax.
 The expected workflow type determines both schemas. -/
-def bindInput (build : Input i → Workflow i r) : Workflow i r := build ⟨⟩
+def bindInput {i : Schema} (build : Input i.shape → Workflow i r) : Workflow i r := build ⟨⟩
 
 /-- A scoped two-outcome request for the whole workflow input. The receipt
 schema identifies the value available on the accepted edge. -/
@@ -101,7 +101,8 @@ private def finish (value : Case r) : Block i r :=
 
 /-- Materialize a complete program. Its final value is the successful result.
 The entry body stays inline, as in a handwritten workflow. -/
-def workflowOf (id : String) (revision : Nat) (source : String) (program : Script i r (Case r)) :
+def workflowOf {i : Schema} (id : String) (revision : Nat) (source : String)
+    (program : Script i.shape r (Case r)) :
     Workflow i r :=
   let ((_, body), blocks) := (program.lower finish "entry").run {}
   {id, revision, source, body, continuations := blocks.toList}
@@ -125,13 +126,13 @@ def requireTrue (test : Expr i .nil flag) (otherwise : Case r) : Script i r Unit
 An authored failure or another case takes the parent's rejection exit.
 The child owns its continuation labels. Cancellation finalizers still require
 an adapter with cancellation support. -/
-def requireChild (child : Workflow params out) (args : Expr i .nil (object params))
+def requireChild (child : Workflow params out) (args : Expr i .nil (object params.shape))
     (accepted : Case out) (rejected : Case r)
     (_ : (child.recovery == .continueAttempt && child.finalizer.isNone) = true := by decide) : Script i r Unit :=
   ⟨fun k label => do
     let (_, next) ← k () (label ++ "_next")
     let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
-    return (label, .invokeProcess ⟨child.id, child.revision⟩ child.body
+    return (label, .invokeProcess (params := params) ⟨child.id, child.revision⟩ child.body
       (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) args accepted rejected next)⟩
 
 /-- Issue a request. Only acceptance supplies a receipt to the next statement. -/

@@ -99,7 +99,7 @@ the matching Rust host when moving from operation-level status tables.
 
 ### Register workflows and endpoints
 
-Workflow declarations own their identity, request shape and result enum.
+Workflow declarations own their identity, request schema and result enum.
 For example, Store registers `workflows := [check, fulfill, ready]` and binds
 `.post "fulfill" "/fulfill" fulfill` and `.jsonLines "fulfill" fulfill`.
 The first string in each HTTP binding names the generated client method.
@@ -125,7 +125,7 @@ def reporting : Application := {
 }
 
 #eval reporting.checkLinks
-#eval (fulfill.run (m := Except String) reporting.partition ("1", "sku1", ())
+#eval (fulfill.run (m := Except String) reporting.partition ("1", "sku1", 2, ())
   fun _ => pure true).map (·.outcome.wire)
 ```
 
@@ -139,21 +139,32 @@ declarations supply their own keys, argument types and revisions.
 Open `Cohesive.WorkflowSyntax` alongside `Cohesive.ExpressionSyntax`. The
 [syntax](Cohesive/Syntax/Workflow.lean) uses the Lean type
 [`Workflow input result`](Cohesive/Portable/Application.lean) to check
-the input shape and terminal enum. Declare them once on the definition.
+the input schema and terminal enum. Declare them once on the definition.
 Here is [Store's fulfillment workflow](Examples/Store.lean).
 
 ```lean
+open scoped Cohesive.Schema in
+def FulfillmentRequest := schema { order : text, sku : text, quantity : Units }
+
 def fulfill : Workflow FulfillmentRequest FulfillmentResult :=
-  workflow "store/fulfill" 1 fun request => do
+  workflow "store/fulfill" 2 fun request => do
     require exists orderSummary(request.order) else .unknownOrder
-    require call reserve(request.sku) { quantity := 2 } else .unavailable
+    require call reserve(request.sku) { quantity := request.quantity } else .unavailable
     require call submit(request.order) {} else do
-      require call release(request.sku) { quantity := 2 } else .releaseFailed
+      require call release(request.sku) { quantity := request.quantity } else .releaseFailed
       return .released
     return .submitted
 ```
 
-`request` is a symbolic handle of type `Workflow.Input FulfillmentRequest`.
+Pass a full `Schema` to keep its field constraints. A plain `Shape` also works
+for unconstrained requests such as `StoreKeys`. [Units](Examples/Shared/Store.lean)
+limits quantities to 1 through 2,147,483,647. Input checks run in schema order
+before the first task, even on branches that never invoke a command.
+The stock guard still decides whether a valid request can be satisfied.
+The standalone shipping schedule exporter rejects refined request schemas
+until its separate scheduler can enforce them.
+
+`request` is a symbolic handle of type `Workflow.Input FulfillmentRequest.shape`.
 Lean resolves it lexically. You can rename it, alias it with `let`, or
 pass it to a [script helper](Tests/References.lean). In workflow operands,
 `request.sku` selects a typed path. The runtime supplies the actual field
@@ -169,7 +180,9 @@ The same signature works with the explicit graph syntax. Store's readiness
 check observes two rows without reserving either one.
 
 ```lean
-def ready : Workflow FulfillmentRequest CheckResult :=
+def StoreKeys := shape { order : text, sku : text }
+
+def ready : Workflow StoreKeys CheckResult :=
   workflow "store/ready" 1 fun keys => {
     parallel all limit 2 {
       order := { exists orderSummary(keys.order) }

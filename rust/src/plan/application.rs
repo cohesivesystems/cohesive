@@ -307,19 +307,25 @@ impl Application {
                     return Err(format!("conflicting enum '{id}'"));
                 }
             }
-            let Action::Command(p) = &op.action else {
-                continue;
-            };
-            for entity in p.domain.iter().flat_map(|d| &d.domain.entities) {
-                if entities
-                    .insert(&entity.id, entity)
-                    .is_some_and(|old| old != entity)
-                {
-                    return Err(format!("conflicting entity '{}'", entity.id));
+            if let Action::Command(p) = &op.action {
+                for entity in p.domain.iter().flat_map(|d| &d.domain.entities) {
+                    if entities
+                        .insert(&entity.id, entity)
+                        .is_some_and(|old| old != entity)
+                    {
+                        return Err(format!("conflicting entity '{}'", entity.id));
+                    }
                 }
             }
-
-            for spec in &p.refinements.schemas {
+        }
+        for op in &linker.ops {
+            let input = match &op.action {
+                Action::Command(p) => &p.refinements,
+                #[cfg(feature = "host")]
+                Action::Workflow(w) => &w.refinements,
+                _ => continue,
+            };
+            for spec in &input.schemas {
                 if refinements
                     .insert(&spec.id, spec)
                     .is_some_and(|old| old != spec)

@@ -87,7 +87,7 @@ private def isInteger (field : String) : Shape → Bool
   | .field _ _ rest => isInteger field rest
 
 private def node (w : Workflow input result) (label : String) :
-    Except String (Workflow.Body input result) :=
+    Except String (Workflow.Body input.shape result) :=
   match w.continuations.lookup label with
   | some b => pure b
   | none => throw s!"unknown continuation '{label}'"
@@ -117,6 +117,7 @@ that the journal adapter cannot implement. The accepted outcome must lead to
 the fork and the refused outcome directly to a failure exit. -/
 def compile (w : Workflow input result) : Except String Json := do
   w.checkStandalone
+  unless input.fields.isEmpty do throw "schedule adapter does not support refined inputs"
   let some child := w.finalizer | throw "expected an explicit finalizer"
   unless w.recovery == .continueAttempt do throw "expected continueAttempt recovery"
   let .propagate := child.cancellation | throw "detached finalizer unsupported"
@@ -161,13 +162,13 @@ def compile (w : Workflow input result) : Except String Json := do
   let .timer due := timer.source | throw "expected a deadline"
   let [field] := due.fields | throw "expected a direct deadline field"
   unless binding.schema == signal && binding.name != receipt.name && incoming.next.target == joinId &&
-      due.binding == "input" && isInteger field input do throw "invalid wait binding or join"
+      due.binding == "input" && isInteger field input.shape do throw "invalid wait binding or join"
   let timedOut ← failure w timer.next.target
   let deliveryFirst := incoming.priority < timer.priority ||
     (incoming.priority == timer.priority && incoming.id < timer.id)
   return Json.mkObj [
     ("workflow", toJson (⟨w.id, w.revision⟩ : IR.Process.Ref)), ("source", toJson w.source),
-    ("input", ← lowerWorkflowInput input), ("request", toJson request), ("scope", toJson site.scope),
+    ("input", ← lowerWorkflowInput input.shape), ("request", toJson request), ("scope", toJson site.scope),
     ("accept", toJson yes.caseId), ("refuse", toJson no.caseId), ("receipt", toJson receipt.schema),
     ("event", toJson event), ("signal", toJson signal), ("deadline", toJson field),
     ("deliveryFirst", toJson deliveryFirst), ("retentionMs", toJson retention.retentionMs),

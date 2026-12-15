@@ -98,7 +98,7 @@ export async function submitDraft(origin: string) {
   return result.status;
 }
 
-import { app as store } from "./store.js";
+import { app as store, workflowInputs } from "./store.js";
 export async function checkout(origin: string) {
   const { id } = await store.createOrder(origin);
   const decision = await store.submit(origin, id);
@@ -108,10 +108,15 @@ export async function checkout(origin: string) {
   const readiness: "Present" | "Unknown" = (await store.ready(origin, { order: id, sku: "sku1" })).outcome;
   // @ts-expect-error Both branches require keys.
   await store.ready(origin, { sku: "sku1" });
-  const result = await store.fulfill(origin, { order: id, sku: "sku1" });
+  const bounds: readonly [1, 2147483647] = workflowInputs.fulfill.quantity.bounds.range;
+  const result = await store.fulfill(origin, { order: id, sku: "sku1", quantity: bounds[0] });
+  // @ts-expect-error The workflow requires the refined field.
+  await store.fulfill(origin, { order: id, sku: "sku1" });
+  // @ts-expect-error The wire representation of Units is numeric.
+  await store.fulfill(origin, { order: id, sku: "sku1", quantity: "2" });
   const status: "Submitted" | "Unavailable" | "UnknownOrder" | "Released" | "ReleaseFailed" = result.outcome;
   // @ts-expect-error A workflow requires every key, including keys on failure branches.
-  await store.fulfill(origin, { order: id });
+  await store.fulfill(origin, { order: id, quantity: 2 });
   // @ts-expect-error Release is an internal transition.
   await store.release(origin, "sku1", { quantity: 2 });
   // @ts-expect-error The quantity contract is numeric.

@@ -77,31 +77,37 @@ fn check_events(body: &Body<usize>) -> Check<()> {
     }
 }
 
+// The same exactness limits apply to command and workflow metadata.
+fn browser_scalar(spec: &validation::Refinement) -> Check<&'static str> {
+    let ty = match spec.bounds {
+        validation::Bounds::Range(lo, hi)
+            if lo.unsigned_abs() <= MAX_SAFE && hi.unsigned_abs() <= MAX_SAFE =>
+        {
+            "number"
+        }
+        validation::Bounds::Length(..) => "string",
+        _ => {
+            return Err(format!(
+                "{}: bounds exceed safe JavaScript integers",
+                spec.id
+            ));
+        }
+    };
+    if spec.revision > MAX_SAFE {
+        return Err(format!(
+            "{}: revision exceeds safe JavaScript integers",
+            spec.id
+        ));
+    }
+    Ok(ty)
+}
+
 impl Plan {
     fn browser_types(&self) -> Check<String> {
         // Emit number literals only if TypeScript tooling can read them exactly.
         let mut refined_values = String::new();
         for spec in &self.refinements.schemas {
-            let ty = match spec.bounds {
-                validation::Bounds::Range(lo, hi)
-                    if lo.unsigned_abs() <= MAX_SAFE && hi.unsigned_abs() <= MAX_SAFE =>
-                {
-                    "number"
-                }
-                validation::Bounds::Length(..) => "string",
-                _ => {
-                    return Err(format!(
-                        "{}: bounds exceed safe JavaScript integers",
-                        spec.id
-                    ));
-                }
-            };
-            if spec.revision > MAX_SAFE {
-                return Err(format!(
-                    "{}: revision exceeds safe JavaScript integers",
-                    spec.id
-                ));
-            }
+            let ty = browser_scalar(spec)?;
             refined_values.push_str(&format!(
                 "  readonly {}: {ty};\n",
                 serde_json::to_string(&spec.id).unwrap()
@@ -384,6 +390,8 @@ impl Application {
             quote(&self.revision),
             quote(super::ID_CHARS)
         );
+        #[cfg(feature = "host")]
+        let mut workflow_inputs = String::new();
         for route in &self.routes {
             let op = &self.ops[route.operation];
             let mut args = String::new();
@@ -431,7 +439,21 @@ impl Application {
                 Action::Create(_) => "{ readonly id: string }".into(),
                 #[cfg(feature = "host")]
                 Action::Workflow(program) => {
-                    check_numbers(&program.input, &[], None, "workflow")?;
+                    let refs = &program.refinements;
+                    check_numbers(&program.input, &refs.command, None, "workflow")?;
+                    if !refs.command.is_empty() {
+                        workflow_inputs.push_str(&format!("  [{}]: {{\n", quote(&route.name)));
+                        for (name, id) in &refs.command {
+                            let spec = refs.find(id).expect("linked workflow refinement");
+                            browser_scalar(spec)?;
+                            workflow_inputs.push_str(&format!(
+                                "    [{}]: {},\n",
+                                quote(name),
+                                serde_json::to_string(spec).unwrap()
+                            ));
+                        }
+                        workflow_inputs.push_str("  },\n");
+                    }
                     let params = fields(&program.input, None, &[], None);
                     args.push_str(&format!(", input: {{ {params} }}"));
                     body = "input";
@@ -452,6 +474,13 @@ impl Application {
             out.push_str(&format!("  [{}]: (origin: string{args}, signal?: AbortSignal) => callEndpoint<{ty}>(origin, revision, {}, {}, idChars, {id}, {body}, signal),\n",
                 quote(&route.name),quote(if route.get {"GET"} else {"POST"}),quote(&route.path)));
         }
-        Ok(out + "});\n")
+        out.push_str("});\n");
+        #[cfg(feature = "host")]
+        if !workflow_inputs.is_empty() {
+            out.push_str(&format!(
+                "export const workflowInputs = {{\n{workflow_inputs}}} as const;\n"
+            ));
+        }
+        Ok(out)
     }
 }

@@ -198,15 +198,31 @@ private def lowerSpec (r : Refinement) : Json :=
 private def references (s : Schema) : Lower (List (String × String)) :=
   s.fields.mapM fun f => do pure (← field f.path, f.spec.id)
 
--- The IR stores each definition once. Bindings carry only the field and schema ID.
-private def lowerRefinements (s c : Schema) : Lower Json := do
-  let mut specs : Std.TreeMap String Refinement := {}
-  for r in s.fields.map (·.spec) ++ c.fields.map (·.spec) do
+/-- All uses of a refinement ID in one application must agree on its exact
+revision, bounds and diagnostic, including uses across different operations. -/
+def registerRefinements (catalog : Std.TreeMap String Refinement) (s : Schema) :
+    Except String (Std.TreeMap String Refinement) := do
+  let mut specs := catalog
+  for field in s.fields do
+    let r := field.spec
     if let some prev := specs[r.id]? then
       unless prev = r do throw s!"conflicting definitions for refinement '{r.id}'"
     specs := specs.insert r.id r
+  return specs
+
+-- The IR stores each definition once. Bindings carry only the field and schema ID.
+private def lowerRefinements (s c : Schema) : Lower Json := do
+  let state ← ofExcept (registerRefinements {} s)
+  let specs ← ofExcept (registerRefinements state c)
   return Json.mkObj [("schemas", toJson (specs.toList.map (lowerSpec ·.2))),
     ("state", toJson (← references s)), ("command", toJson (← references c))]
+
+/-- Use the command binding format for workflow inputs. Omit the extension
+for plain shapes so existing workflow artifacts retain their wire layout. -/
+def lowerWorkflowRefinements (input : Schema) : Except String (List (String × Json)) := do
+  if input.fields.isEmpty then return []
+  let (refs, _) ← (lowerRefinements Shape.nil input).run {}
+  return [("refinements", refs)]
 
 -- Text equality uses abstract atoms in SMT. Check length preservation separately
 -- for every write, including both arms of branches, before claiming verification.

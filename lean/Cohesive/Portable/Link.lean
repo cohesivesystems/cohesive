@@ -134,12 +134,13 @@ private def checkResult (symbols : Symbols) (scope : Scope) (name : String)
   unless scope.context == .request && scope.bags.lookup name == some target do
     throw s!"unbound or incompatible query result '{name}'"
 
-private def workflowJson (input : Shape) (result : EnumSchema) (entry : Json)
+private def workflowJson (input : Schema) (result : EnumSchema) (entry : Json)
     (source : Json) (blocks : Array Json) (recovery : IR.Process.Recovery)
     (finalizer : Option IR.Process.Child) : Except String Json := do
-  return Json.mkObj [("source", source), ("input", ← lowerWorkflowInput input),
+  return Json.mkObj <| [("source", source), ("input", ← lowerWorkflowInput input.shape),
     ("outcomes", toJson (result.cases.map Prod.snd)), ("entry", entry), ("continuations", .arr blocks),
-    ("recovery", toJson recovery), ("finalizer", toJson (finalizer.map IR.Process.Effect.cancellationFinalizer))]
+    ("recovery", toJson recovery), ("finalizer", toJson (finalizer.map IR.Process.Effect.cancellationFinalizer))] ++
+    (← lowerWorkflowRefinements input)
 
 private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input result → FlowM Json
   | .fetch name q args next => do
@@ -179,7 +180,7 @@ private def flow (symbols : Symbols) (scope : Scope) : Workflow.Body input resul
       unless usage.children.isEmpty do throw "nested child workflows are unsupported"
       pure (toJson (labels[i], body))
     let model ← ofExcept (workflowJson params out child .null continuations.toArray .continueAttempt none)
-    let expected : Symbol := ⟨ref, .workflow params.names out model⟩
+    let expected : Symbol := ⟨ref, .workflow params.shape.names out model⟩
     modify fun s => {s with children := expected :: s.children, outcomes := rejected.wire :: s.outcomes}
     return Json.mkObj [("invokeProcess", .arr #[toJson ref, Json.mkObj (← arguments args),
       .str accepted.wire, .str rejected.wire])]
@@ -273,13 +274,13 @@ private def workflowSymbol (symbols : Symbols) : Workflow.Packed → Except Stri
     unless joins.isEmpty do throw s!"{w.id}: join without fork"
     if let some f := w.finalizer then
       let _ ← (IR.Process.Effect.cancellationFinalizer f).edges
-    unless input.names.eraseDups == input.names && input.names.all Get.validPartition &&
-        (input.names.mergeSort == use.keys.eraseDups.mergeSort) do
+    unless input.shape.names.eraseDups == input.shape.names && input.shape.names.all Get.validPartition &&
+        (input.shape.names.mergeSort == use.keys.eraseDups.mergeSort) do
       throw s!"{w.id}: invalid workflow inputs"
     unless (result.cases.map Prod.snd).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"
     let body ← workflowJson input result entry (.str w.source) blocks w.recovery w.finalizer
-    return (⟨⟨w.id, w.revision⟩, .workflow input.names result (body.setObjVal! "source" .null)⟩, body, use.children)
+    return (⟨⟨w.id, w.revision⟩, .workflow input.shape.names result (body.setObjVal! "source" .null)⟩, body, use.children)
 
 /-- Verify an exact typed dependency independently of declaration order. -/
 private def checkChildren (symbols : Symbols) (children : List Symbol) : Except String Unit := do
@@ -403,16 +404,22 @@ private def symbols (app : Application) : Except String (Symbols × Array Json) 
     throw "expected a named, versioned application with entities or queries and endpoints"
   let mut result := ({} : Symbols)
   let mut roots := ([] : List String)
+  let mut refinements := ({} : Std.TreeMap String Refinement)
   for group in app.entities do
     if roots.contains group.root.id then throw s!"duplicate entity '{group.root.id}'"
     roots := group.root.id :: roots
-    for .pack op in group.transitions do result ← register result (← commandSymbol op)
+    refinements ← registerRefinements refinements group.schema
+    for .pack (cmd := cmd) op in group.transitions do
+      refinements ← registerRefinements refinements cmd
+      result ← register result (← commandSymbol op)
     for q in group.queries do result ← register result (← readSymbol group.root q)
     for c in group.creates do result ← register result (← initializerSymbol group.root c)
   for .pack q in app.queries do result ← register result (← catalogSymbol q)
   let mut workflows := #[]
   let mut dependencies := []
   for w in app.workflows do
+    let .pack (input := input) _ := w
+    refinements ← registerRefinements refinements input
     let (sym, body, children) ← workflowSymbol result w
     dependencies := children ++ dependencies
     result ← register result sym

@@ -3,7 +3,8 @@
 mod waits;
 use super::{Action, Application, Linker, Target};
 use crate::plan::{
-    Bindings, Catalog, Check, Expr, Kind, Object, Row, Shape, Value, expect, valid_id,
+    Bindings, Catalog, Check, Expr, Failure, Kind, Object, Row, Shape, Value, expect, valid_id,
+    validation,
 };
 use futures_util::FutureExt;
 use serde::Deserialize;
@@ -16,6 +17,8 @@ pub(crate) use waits::{Observation, Wait};
 pub(super) struct Process {
     source: String,
     input: Shape,
+    #[serde(default)]
+    refinements: validation::Refinements,
     outcomes: Vec<String>,
     entry: Json,
     continuations: Vec<(String, Json)>,
@@ -210,6 +213,8 @@ enum Node {
 
 pub(crate) struct Prepared {
     pub(in crate::plan) input: Shape,
+    pub(in crate::plan) refinements: validation::Refinements,
+    validation: Option<validation::Prepared>,
     pub(in crate::plan) outcomes: Vec<String>,
     pub(in crate::plan) can_fail: bool,
     steps: Vec<Step>,
@@ -415,6 +420,9 @@ impl<'a> Compiler<'a> {
         self.outcomes.extend(child.outcomes.iter().cloned());
         self.can_fail |= child.can_fail;
         Ok(Box::new(Prepared {
+            // Lexical row scopes extend an already validated request.
+            refinements: Default::default(),
+            validation: None,
             blocks: BTreeMap::new(),
             steps: child.steps,
             outcomes: child.outcomes.into_iter().collect(),
@@ -606,6 +614,21 @@ impl Process {
             ));
         }
         self.input.validate(&Catalog::new(), false)?;
+        // The command binding format describes an input record without
+        // introducing another catalog. A workflow has no state fields.
+        self.refinements.validate()?;
+        if !self.refinements.state.is_empty() {
+            return Err("workflow cannot bind state refinements".into());
+        }
+        let validation = if self.refinements.command.is_empty() {
+            None
+        } else {
+            Some(validation::Contract::default().prepare(
+                &self.input,
+                &Catalog::new(),
+                &self.refinements,
+            )?)
+        };
         if self.input.0.iter().any(|(name, _)| !valid_id(name)) {
             return Err("invalid workflow field".into());
         }
@@ -642,6 +665,8 @@ impl Process {
         } = compiler;
         let program = Prepared {
             input: self.input,
+            refinements: self.refinements,
+            validation,
             outcomes: self.outcomes,
             can_fail,
             steps,
@@ -962,12 +987,36 @@ impl Prepared {
     /// Resolve and validate every argument before the first repository call.
     /// Reject unordered write/read and write/write aliases, including two
     /// different request fields whose values happen to identify the same row.
-    pub(crate) fn bind<'a>(&'a self, app: &Application, args: Object) -> Check<Request<'a>> {
+    pub(crate) fn bind_input<'a>(
+        &'a self,
+        app: &Application,
+        args: Object,
+    ) -> Result<Request<'a>, Failure> {
         if args.len() != self.input.0.len() {
-            return Err("invalid workflow fields".into());
+            return Err(Failure::Malformed("invalid workflow fields".into()));
         }
-        let input = self.input.read(args, &Catalog::new())?;
-        self.bind_row(app, input)
+        let input = self
+            .input
+            .decode(args, &Catalog::new(), self.validation.as_ref())
+            .map_err(|issues| {
+                if self.validation.is_some() {
+                    Failure::Input(issues)
+                } else {
+                    Failure::Malformed(issues.first())
+                }
+            })?;
+        self.bind_row(app, input).map_err(Failure::Malformed)
+    }
+
+    // Storage and journal callers return diagnostics without HTTP envelopes.
+    #[cfg(any(unix, feature = "databases"))]
+    pub(crate) fn bind<'a>(&'a self, app: &Application, args: Object) -> Check<Request<'a>> {
+        self.bind_input(app, args).map_err(|e| match e {
+            Failure::Input(issues) => serde_json::json!(issues).to_string(),
+            Failure::Malformed(message)
+            | Failure::Snapshot(message)
+            | Failure::Execution(message) => message,
+        })
     }
 
     fn bind_row<'a>(&'a self, app: &Application, input: Row) -> Check<Request<'a>> {
@@ -1418,8 +1467,11 @@ impl<'a> Request<'a> {
                 let mut input = self.input.clone();
                 input.extend_from_slice(row);
                 let bound = pass.action.bind_row(app, input)?;
-                children
-                    .push(child.bind_row(app, bound.payload(step).expect("child input").clone())?);
+                let args = bound.payload(step).expect("child input");
+                if let Some(validation) = &child.validation {
+                    validation.check_row(args)?;
+                }
+                children.push(child.bind_row(app, args.clone())?);
             }
             let Iteration::Partitioned { key, .. } = pass.policy else {
                 unreachable!()

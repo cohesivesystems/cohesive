@@ -82,7 +82,7 @@ and scored evaluation remain open under #725.
    semantic fingerprints from route, source and artifact identities, generate
    Rust codecs and check required capabilities before admission.
 2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
-   Store exercises a fixed two-unit command and explicit compensation.
+   Store validates a caller-supplied quantity and reuses it for compensation.
    Benchmark adds dynamic typed inputs and reservation creation. Resolve the order and existing reservation,
    read stock, guard reserve against current availability, submit, then create
    the reservation keyed by the order. Follow an explicit release edge on

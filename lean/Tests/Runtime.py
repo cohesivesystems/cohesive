@@ -438,21 +438,27 @@ def check_application(directory):
     assert json.loads(artifact.read_bytes())["sha256"] == revision
     fixtures = [json.loads(line) for line in run("lake", "env", "lean", "--run",
                                                 entry, "fixtures").stdout.splitlines()]
-    assert [f["outcome"] for f in fixtures] == ["Submitted", "Released"]
-    assert all(f["inventory"]["available"] == 3 for f in fixtures)
+    assert [f["quantity"] for f in fixtures] == [0, 2**31, 2**31 - 1, 2, 1]
+    assert [f.get("outcome") for f in fixtures] == [None, None, "Unavailable", "Submitted", "Released"]
+    assert [f["inventory"]["available"] for f in fixtures] == [5, 5, 5, 3, 3]
+    assert "refinements" not in model["workflows"][0][1]
+    contract = model["workflows"][1][1]["refinements"]
+    assert contract["command"] == [["quantity", "store/units"]]
 
     keys = {"order": "1", "sku": "sku1"}
+    request = keys | {"quantity": 2}
     lines = [{"method": "create", "revision": "stale"}, {"method": "create"},
              {"method": "inventory/release", "id": "sku1"}, {"method": "order", "id": "1"}]
-    for _ in fixtures:
-        lines.extend([{"method": "fulfill", "body": keys}, {"method": "stock", "id": "sku1"}])
+    for fixture in fixtures:
+        lines.extend([{"method": "fulfill", "body": keys | {"quantity": fixture["quantity"]}}, {"method": "stock", "id": "sku1"}])
     lines.append({"method": "ready", "body": keys})
     lines.append({"method": "create", "body": None})
     requests = "bad json\n" + "".join(json.dumps(msg) + "\n" for msg in lines)
     result = subprocess.run([RUNTIME, "stdio", artifact], input=requests, capture_output=True,
                             text=True, timeout=10, check=True, env=dict(os.environ, PATH=""))
     replies = [json.loads(line) for line in result.stdout.splitlines()]
-    assert [r["status"] for r in replies] == [400, 412, 201, 404, 200, 200, 200, 200, 200, 200, 400]
+    assert [r["status"] for r in replies] == [400, 412, 201, 404, 200, 422, 200, 422, 200,
+                                              200, 200, 200, 200, 200, 200, 200, 400]
     assert replies[-2]["body"] == {"outcome": "Present"}
     assert all(r["revision"] == revision for r in replies)
     assert replies[2]["body"] == {"id": "1"} and replies[4]["body"]["status"] == "Draft"
@@ -481,22 +487,29 @@ def check_application(directory):
         assert call("/ready", "POST", keys) == (200, replies[-2]["body"], revision)
         assert call("/ready", "POST", keys | {"sku": "missing"})[1] == {"outcome": "Unknown"}
         assert call("/ready", "POST", {"order": "1"})[0] == 400
-        assert call("/fulfill", "POST", keys, "stale")[0] == 412
-        for bad in [{"sku": "sku1"}, keys | {"order": ""}, keys | {"tenant": "other"}]:
+        assert call("/fulfill", "POST", request, "stale")[0] == 412
+        for bad in [keys, request | {"order": ""}, request | {"tenant": "other"}]:
             assert call("/fulfill", "POST", bad)[0] == 400
-        assert call("/fulfill", "POST", keys | {"order": "missing"})[1]["outcome"] == "UnknownOrder"
+        assert call("/fulfill", "POST", request | {"order": "missing"})[1]["outcome"] == "UnknownOrder"
         assert call("/inventory/sku1")[1]["available"] == 5
         for i, expected in enumerate(fixtures):
-            actual = call("/fulfill", "POST", keys)
-            assert actual == (200, replies[5 + i*2]["body"], revision)
-            assert actual[1]["outcome"] == expected["outcome"]
+            actual = call("/fulfill", "POST", keys | {"quantity": expected["quantity"]})
+            reply = replies[5 + i*2]
+            assert actual == (reply["status"], reply["body"], revision)
+            if "error" in expected:
+                code, message = expected["error"].split(": ", 1)
+                assert actual[:2] == (422, {"errors": [{"code": code, "message": message,
+                                                         "path": "/quantity"}], "truncated": False})
+                assert call("/orders/1")[1]["status"] == "Draft"
+            else:
+                assert actual[:2] == (200, {"outcome": expected["outcome"]})
             stock = call("/inventory/sku1")
             assert stock == (200, replies[6 + i*2]["body"], revision)
             assert stock[1] == expected["inventory"]
         assert call("/orders/1/submit", "POST")[:2] == (409, {"applied": False, "outcome": "OrderNotDraft"})
         assert call("/orders/1")[1]["status"] == "Submitted"
         assert call("/inventory/sku1/reserve", "POST", {"quantity": 3})[0] == 200
-        assert call("/fulfill", "POST", keys)[1]["outcome"] == "Unavailable"
+        assert call("/fulfill", "POST", request)[1]["outcome"] == "Unavailable"
         assert call("/inventory/sku1")[1]["available"] == 0
 
     # Mutate only compiler fixtures, with a new digest to reach link checks.
@@ -518,6 +531,29 @@ def check_application(directory):
     ]:
         write_model(invalid, model | {"endpoints": [{"http": [name, path, target, table]}]})
         run(RUNTIME, "run", invalid, error=message)
+    # Validate field bindings and identity even on a well-digested artifact.
+    def change_contract(delta):
+        altered = copy.deepcopy(model)
+        altered["workflows"][1][1]["refinements"].update(delta)
+        write_model(invalid, altered)
+
+    units, = contract["schemas"]
+    for delta, reason in [
+        ({"state": contract["command"]}, "cannot bind state"),
+        ({"command": [["order", units["id"]]]}, "incompatible bounds"),
+        ({"command": contract["command"] * 2}, "duplicate refinement binding"),
+        ({"schemas": [units | {"revision": 9}]}, "conflicting refinement"),
+        ({"schemas": []}, "unknown refinement"),
+    ]:
+        change_contract(delta)
+        run(RUNTIME, "run", invalid, error=reason)
+
+    # Native integers can exceed the exact browser range, even on a workflow
+    # whose nested commands use a narrower contract.
+    wide = units | {"id": "store/wide", "bounds": {"range": [1, 2**53]}}
+    change_contract({"schemas": [wide], "command": [["quantity", wide["id"]]]})
+    run(CLI, "types", invalid, error="store/wide: bounds exceed safe JavaScript integers")
+
     def broken_step(step):
         symbol, process = model["workflows"][0]
         node = {"perform": [step, {"return": "Present"}, {"return": "Unknown"}]}
@@ -583,6 +619,26 @@ def check_application(directory):
     assert [r["status"] for r in direct] == [201, 200, 200]
     assert [r["body"] for r in direct[1:]] == [applied, rejected]
 
+    # Workflow-only refinements without nested command checks. Validate both
+    # fields in declaration order before even looking up the empty key.
+    temp.write_text(source.replace("def StoreKeys := shape { order : text, sku : text }", """
+abbrev Name : Refinement where
+  id := "store/name"
+  revision := 1
+  code := "name.size"
+  message := "Expected one to four code units."
+  bounds := .length 1 4
+
+open scoped Cohesive.Schema in
+def StoreKeys := schema { order : Name, sku : Name }"""))
+    run(CLI, "build", "--browser", temp, alternate)
+    revision = json.loads(alternate.read_bytes())["sha256"]
+    with serve(directory, RUNTIME, "run", alternate) as (_, _, port):
+        status, body, _ = call("/ready", "POST", {"sku": "ab😀c", "order": ""})
+        assert status == 422 and [(e["path"], e["code"]) for e in body["errors"]] == [
+            ("/order", "name.size"), ("/sku", "name.size")]
+        assert call("/ready", "POST", keys)[1] == {"outcome": "Unknown"}
+
     # A real scheduled process links in Lean. The local runtime refuses to
     # publish it even if no endpoint currently exposes that workflow.
     temp.write_text(source.replace("def store : Application", """
@@ -622,7 +678,7 @@ def store : Application""").replace("[check, fulfill, ready]", "[check, fulfill,
 
     # Change each definition once. Every use must be pinned by lowering,
     # including nested steps and both protocol projections.
-    updated = source.replace('workflow "store/fulfill" 1', 'workflow "store/fulfill" 9')
+    updated = source.replace('workflow "store/fulfill" 2', 'workflow "store/fulfill" 9')
     updated = updated.replace('transition "inventory/reserve" 1',
                               'transition "inventory/reserve" 9')
     updated = updated.replace('query Order "orders/summary" 1', 'query Order "orders/summary" 9')
@@ -646,12 +702,12 @@ def store : Application""").replace("[check, fulfill, ready]", "[check, fulfill,
     run(CLI, "verify", temp, error="stale target")
     temp.write_text(source.replace('"/check"', '"/orders/one/submit"'))
     run(CLI, "verify", temp, error="ambiguous route")
-    temp.write_text(source.replace('call reserve(request.sku) { quantity := 2 }', 'call reserve(request.sku) { quantity := 0 }'))
+    temp.write_text(source.replace('call reserve(request.sku) { quantity := request.quantity }', 'call reserve(request.sku) { quantity := 0 }'))
     run(CLI, "verify", temp, error="invalid workflow command")
     temp.write_text(source)
     with serve(directory, CLI, "dev", temp) as (proc, log, port):
         revision = post(port, "", b"", "/orders")[2]
-        assert call("/fulfill", "POST", keys)[1]["outcome"] == "Submitted"
+        assert call("/fulfill", "POST", request)[1]["outcome"] == "Submitted"
         start = len(log.read_text())
         temp.write_text(source.replace('"/inventory/{id}"', '"/stock/{id}"'))
         wait_for(proc, log, "published", start)

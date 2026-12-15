@@ -344,12 +344,22 @@ requires a create and the corresponding read. Mixed catalogs fail browser
 generation. The native runtime can still serve them.
 
 ```ts
-import { app } from "./application.js"
+import { app, workflowInputs } from "./application.js"
 
+const [min, max] = workflowInputs.fulfill.quantity.bounds.range
 const { id } = await app.createOrder(origin)
-const result = await app.fulfill(origin, { order: id, sku: "sku1" })
+const result = await app.fulfill(origin, { order: id, sku: "sku1", quantity: 2 })
 const current = await app.inventory(origin, "sku1")
 ```
+
+Refined workflow inputs use the same ordered field bindings and validation
+rules as commands. The optional `refinements` object uses `command` for the
+request and an empty `state` list. Plain workflows omit it. A bound violation
+produces status 422 and field diagnostics before workflow tasks run.
+Generated clients expose the bounds and diagnostics by HTTP route name in
+`workflowInputs`. The wire value remains a scalar. TypeScript checks its type
+and the host enforces the bounds. Browser generation rejects integer ranges
+outside the JavaScript safe interval.
 
 See [both transports in use](../lean/Examples/README.md#run-one-catalog-through-two-protocols).
 

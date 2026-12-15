@@ -190,6 +190,14 @@ type Reply = (Status, Json);
 fn error(status: Status, message: &str) -> Reply {
     (status, json!({"error":message}))
 }
+fn failure_reply(failure: Failure) -> Reply {
+    match failure {
+        Failure::Input(issues) => (Status::UNPROCESSABLE_ENTITY, json!(issues)),
+        Failure::Malformed(message) => bad(&message),
+        Failure::Snapshot(message) => unavailable(&message),
+        Failure::Execution(message) => error(Status::INTERNAL_SERVER_ERROR, &message),
+    }
+}
 fn bad(message: &str) -> Reply {
     error(Status::BAD_REQUEST, message)
 }
@@ -298,14 +306,7 @@ impl Live {
                     .execute(body.unwrap_or_else(|| json!({})), || {
                         entry.write().map_err(|_| UNAVAILABLE.into())
                     })
-                    .map_err(|failure| match failure {
-                        Failure::Input(issues) => (Status::UNPROCESSABLE_ENTITY, json!(issues)),
-                        Failure::Malformed(message) => bad(&message),
-                        Failure::Snapshot(message) => unavailable(&message),
-                        Failure::Execution(message) => {
-                            error(Status::INTERNAL_SERVER_ERROR, &message)
-                        }
-                    })?;
+                    .map_err(failure_reply)?;
                 let status = http.map_or(Status::OK, |(route, _)| {
                     Status::from_u16(route.statuses[decision.outcome_index()])
                         .expect("admitted status")
@@ -334,7 +335,7 @@ impl Live {
                 let Some(Json::Object(args)) = body else {
                     return Err(bad("expected workflow input"));
                 };
-                let request = program.bind(&self.app, args).map_err(|e| bad(&e))?;
+                let request = program.bind_input(&self.app, args).map_err(failure_reply)?;
                 let (outcome, failed) = request
                     .run(
                         &self.app,

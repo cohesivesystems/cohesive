@@ -85,7 +85,9 @@ the order and inventory keys without modifying those entities.
 ## Run one catalog through two protocols
 
 [Store](Store.lean) declares `fulfill : Workflow FulfillmentRequest FulfillmentResult`.
-Its `else do` block releases stock when submission is rejected. Compile
+Its `quantity : Units` field supplies the amount for reservation and for
+release in the `else do` block. Zero gives a 422 `quantity.positive` error
+before the order lookup. Six against five available gives `Unavailable`. Compile
 once, then run the JSON Lines adapter from the SDK directory.
 
 ```sh
@@ -93,8 +95,8 @@ cohesive build --browser Examples/Store.lean store.cohesive
 cohesive-runtime stdio store.cohesive <<'EOF'
 {"method":"create"}
 {"method":"ready","body":{"order":"1","sku":"sku1"}}
-{"method":"fulfill","body":{"order":"1","sku":"sku1"}}
-{"method":"fulfill","body":{"order":"1","sku":"sku1"}}
+{"method":"fulfill","body":{"order":"1","sku":"sku1","quantity":2}}
+{"method":"fulfill","body":{"order":"1","sku":"sku1","quantity":2}}
 {"method":"stock","id":"sku1"}
 EOF
 ```
@@ -114,7 +116,7 @@ In another terminal try the same workflow and both point reads.
 base=http://127.0.0.1:8787
 curl -i -X POST "$base/orders"
 curl -i -H 'Content-Type: application/json' -d '{"order":"1","sku":"sku1"}' "$base/ready"
-curl -i -H 'Content-Type: application/json' -d '{"order":"1","sku":"sku1"}' "$base/fulfill"
+curl -i -H 'Content-Type: application/json' -d '{"order":"1","sku":"sku1","quantity":2}' "$base/fulfill"
 curl -i "$base/orders/1"
 curl -i "$base/inventory/sku1"
 ```

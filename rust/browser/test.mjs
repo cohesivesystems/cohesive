@@ -1,4 +1,4 @@
-import { app as store } from "./store.js";
+import { app as store, workflowInputs } from "./store.js";
 import { app as service } from "./orderservice.js";
 import { app as inventory } from "./inventory.js";
 import { app as reservations } from "./fulfillment.js";
@@ -87,9 +87,23 @@ async function run() {
   check((await store.ready(location.origin, args)).outcome === "Present", "parallel reads");
   check((await store.ready(location.origin, {...args, sku:"missing"})).outcome === "Unknown", "failed join");
   check((await store.order(location.origin, orderId)).status === "Draft", "linked read");
-  check((await store.fulfill(location.origin, args)).outcome === "Submitted", "workflow");
-  check((await store.fulfill(location.origin, args)).outcome === "Released", "compensation");
-  check((await store.inventory(location.origin, args.sku)).available === 3, "shared row");
+  const units = workflowInputs.fulfill.quantity;
+  check(units.id === "store/units" && units.revision === 1 &&
+    canonical(units.bounds.range) === canonical([1, 2147483647]), "workflow refinement");
+  const scenarios = await (await fetch("store.json")).json();
+  check(scenarios.length === 5, "missing workflow fixtures");
+  for (const {quantity, outcome, error, inventory} of scenarios) {
+    try {
+      const result = await store.fulfill(location.origin, {...args, quantity});
+      check(!error && result.outcome === outcome, "workflow outcome");
+    } catch (e) {
+      if (!error || !(e instanceof ValidationError)) throw e;
+      const issue = e.issues.errors[0];
+      check(issue.path === "/quantity" && issue.code === units.code &&
+        issue.message === units.message && error === issue.code + ": " + issue.message, "workflow diagnostic");
+    }
+    check(canonical(await store.inventory(location.origin, args.sku)) === canonical(inventory), "workflow stock");
+  }
   check(!(await store.submit(location.origin, orderId)).applied, "linked rejection");
   await rejects(() => store.reserve(location.origin, args.sku, {quantity:0}), /quantity/);
   await rejects(() => store.order(location.origin, "../bad"), /Invalid entity ID/);

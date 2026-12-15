@@ -321,10 +321,10 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
   /-- Invoke one exact child per keyed occurrence. Keep its body
   for reference execution and link-time equivalence, then emit only the
   target, input projection and typed terminal mapping. -/
-  | invokeProcess {params : Shape} {out : EnumSchema} (target : IR.Process.Ref)
-      (entry : Body params out) (labels : List String)
-      (block : Fin labels.length → Body params out)
-      (args : Expr input .nil (object params))
+  | invokeProcess {params : Schema} {out : EnumSchema} (target : IR.Process.Ref)
+      (entry : Body params.shape out) (labels : List String)
+      (block : Fin labels.length → Body params.shape out)
+      (args : Expr input .nil (object params.shape))
       (accepted : Case out) (rejected : Case result) (next : Body input result) : Body input result
   /-- Complete one iteration. Legal only in a row action. -/
   | advance : Body input result
@@ -344,17 +344,18 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
   /-- A scheduler or adapter instruction with labeled outgoing edges. -/
   | effect (spec : IR.Process.Effect) : Body input result
 
-/-- A workflow owns its public identity, request and result contracts.
-Binding a definition does not make an unsupported capability executable. -/
-structure Workflow (input : Shape) (result : EnumSchema) where
+/-- A workflow owns its public identity, request schema and result contract.
+Paths index the underlying shape. Preflight checks the schema's field
+refinements before any task. Plain shapes coerce to unconstrained schemas. -/
+structure Workflow (input : Schema) (result : EnumSchema) where
   /-- Stable name in the common namespace of executable definitions. -/
   id : String
   /-- Positive semantic revision. -/
   revision : Nat
   /-- First activation. -/
-  body : Workflow.Body input result
+  body : Workflow.Body input.shape result
   /-- Resumption bodies for external instructions and cancellation. -/
-  continuations : List (String × Workflow.Body input result) := []
+  continuations : List (String × Workflow.Body input.shape result) := []
   /-- Requested behavior on interruption. -/
   recovery : IR.Process.Recovery := .ephemeral
   /-- Optional cancellation cleanup process. -/
@@ -435,6 +436,13 @@ private def Workflow.checkAccess {i : Shape} (request : Record i) (task : Workfl
   unless Get.validPartition access.2.1 do throw "invalid workflow key"
   return some access
 
+-- The workflow owns admission even when no downstream command consumes the
+-- refined field. Child requests use the same check once their row is known.
+private def Workflow.checkInput (s : Schema) (request : Record s.shape) : Except String Unit := do
+  let contract : InputContract s := {}
+  if let rule :: _ := contract.violations request then
+    throw s!"{rule.code}: {rule.message}"
+
 -- Row-derived keys and payloads become available only after a complete read.
 private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Record i) (inParallelRow : Bool) :
     Workflow.Body i result → Except String (List Access)
@@ -443,10 +451,12 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
   | .forEach _ _ policy _ next => do
     discard policy.lower
     checkBody request inParallelRow next
-  | .invokeProcess _ entry blocks _ args _ _ next => do
+  | .invokeProcess (params := params) _ entry blocks _ args _ _ next => do
     unless blocks.isEmpty do throw "suspended child requires a scheduler"
     unless inParallelRow && (next matches .advance) do throw "expected a single partition child"
-    checkBody (args.eval request ()) true entry
+    let child := args.eval request ()
+    checkInput params child
+    checkBody child true entry
   | .one .. => pure [] -- The continuation is checked once its singleton is known.
   | .effect _ => throw "workflow requires a process adapter"
   | .perform task yes no => do
@@ -468,7 +478,8 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
 
 /-- Validate all local inputs and potential cross-branch write conflicts
 without invoking any adapter. Local forks may share read-only rows. -/
-def Workflow.preflight (w : Workflow input result) (request : Record input) : Except String Unit := do
+def Workflow.preflight (w : Workflow input result) (request : Record input.shape) : Except String Unit := do
+  checkInput input request
   unless w.recovery == .ephemeral && w.finalizer.isNone && w.continuations.isEmpty do
     throw "workflow requires a scheduler"
   discard <| checkBody request false w.body
@@ -506,7 +517,7 @@ The reference interpreter rejects durable instructions before executing them.
 `onKeyedBatch` observes the binding and original positions after a keyed
 batch drains, including a domain rejection. It does not run on a fault. -/
 def Workflow.run [Monad m] [MonadExceptOf String m] (w : Workflow input result) (partition : String)
-    (request : Record input) (step : Step → m Bool)
+    (request : Record input.shape) (step : Step → m Bool)
     (read : Reader m := fun _ _ _ => throwThe String "missing workflow query reader")
     (onKeyedBatch : String → Array Nat → m Unit := fun _ _ => pure ()) :
     m (Terminal result) := do
@@ -608,8 +619,8 @@ where
 
 /-- Keep each workflow's own indices when collecting heterogeneous definitions. -/
 inductive Workflow.Packed where
-  /-- Capture the request shape and result enum together with their body. -/
-  | pack {input : Shape} {result : EnumSchema} (definition : Workflow input result)
+  /-- Capture the full input schema, including refinements, alongside the result and body. -/
+  | pack {input : Schema} {result : EnumSchema} (definition : Workflow input result)
 
 instance : CoeOut (Workflow input result) Workflow.Packed := ⟨.pack⟩
 

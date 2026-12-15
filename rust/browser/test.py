@@ -74,7 +74,7 @@ def check(folder, fleet, stock, fulfillment, inventory, orderservice, store):
         shutil.copy(public / name, demo)
     for ext in ["js", "cohesive"]:
         shutil.copy(public / ("stock." + ext), demo / ("application." + ext))
-    for app, filename in [("Fleet", "fixtures.json"), ("Orders", "orders.json"), ("Stock", "stock.json"), ("Fulfillment", "fulfillment.json"), ("Inventory", "inventory.json"), ("OrderService", "orderservice.json")]:
+    for app, filename in [("Fleet", "fixtures.json"), ("Orders", "orders.json"), ("Stock", "stock.json"), ("Fulfillment", "fulfillment.json"), ("Inventory", "inventory.json"), ("OrderService", "orderservice.json"), ("Store", "store.json")]:
         fixtures = subprocess.check_output(["lake", "env", "lean", "--run", "Examples/" + app + ".lean", "fixtures"],
                                            cwd=ROOT / "lean", text=True)
         (public / filename).write_text(json.dumps([json.loads(s) for s in fixtures.splitlines()]))
