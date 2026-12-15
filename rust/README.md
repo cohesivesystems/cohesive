@@ -11,7 +11,7 @@ adds a custom HTTP adapter and PostgreSQL process-step receipts.
 | Module | Responsibility |
 | --- | --- |
 | [plan](src/plan/mod.rs) | Decode the envelope, check its digest and prepare one immutable revision |
-| [codec](src/plan/codec.rs) | Generated Serde types for references, schemas, entity catalogs, reads, expressions, validation, transition programs and host-only workflows and schedules |
+| [codec](src/plan/codec.rs) | Generated Serde types for references, schemas, entity catalogs, reads, expressions, validation, transition programs, logical queries and host-only workflows and schedules |
 | [model](src/plan/model.rs) and [expressions](src/plan/expressions.rs) | Resolve wire types and field slots, then evaluate expressions |
 | [entities](src/plan/entities.rs) and [reads](src/plan/reads.rs) | Resolve partitioned identities, link references and prepare the projected GET result |
 | [validation](src/plan/validation.rs) and [transitions](src/plan/transitions.rs) | Validate inputs and interpret decisions against snapshots |
@@ -57,6 +57,11 @@ and `checked-i64` in that order. Trust the artifact producer. The hash
 detects changes and supplies `plan.revision()`, without authenticating the
 producer. Source locations refer to the export declaration.
 
+- Lean generates [query codecs](../lean/design/Encoding.md#relational-query-projection)
+  for the whole logical tree. `Node<F, S>` shares the operator definitions
+  between decoding and execution. Admission replaces paths and source
+  references with dense column and table indices. The declared result is
+  checked against the inferred layout before placement.
 - The [loader](src/plan/query/mod.rs) accepts flat scalar source and argument
   shapes. Source refinements and constructed object expressions are unsupported.
   Output rows can contain required, optional and collection-valued records.
@@ -355,8 +360,8 @@ The workflow depends on the order summary, reservation, submit and
 compensation operations, the result enum and quantity refinement. Editing
 the submit guard changes the submit and fulfillment fingerprints. Moving
 a route changes only application identity. The [codec generator](../lean/Codegen/Codecs.lean)
-projects reference, schema, transition, workflow and process declarations
-into Rust. See the
+projects reference, schema, transition, query, workflow and process
+declarations into Rust. See the
 [regeneration and verification steps](../lean/design/Encoding.md#regenerate-and-verify)
 when extending the contracts.
 
@@ -860,7 +865,9 @@ Run `python3 Tests/Runtime.py` from `lean/` with the release binaries on PATH.
 The suite compares Lean decisions to HTTP, tests malformed artifacts, checks
 concurrent activation and exercises reload failures in a disposable directory.
 [Generated codecs](src/plan/codec.rs) decode schemas, references, validation,
-expression trees and transition programs on both native and Wasm targets.
+expression trees, logical queries and transition programs on both native
+and Wasm targets. The [query tests](src/plan/codec_tests/query.rs) execute
+re-encoded plans and compare them with Lean's ordered results.
 The [process tests](src/plan/codec_tests/process.rs) check host-only workflow
 and schedule contracts against Lean fixtures.
 [Admission](src/plan/mod.rs) still links and validates the model in Rust.

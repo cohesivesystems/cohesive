@@ -2,6 +2,7 @@
 //! and source targets on the wire to dense row paths and table indices.
 use super::super::expressions::{Field, Read};
 use super::*;
+pub(super) use crate::plan::codec::{Measure, Mode, Node};
 
 pub(super) type Path = Vec<usize>;
 pub(super) type Columns<T> = Vec<(String, T)>;
@@ -40,47 +41,7 @@ impl Read for Path {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Mode {
-    Scalar,
-    Collect,
-    Exists,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) enum Measure<F> {
-    Key(F),
-    Count,
-    CountDistinct(Expr<F>),
-    Sum(Expr<F>),
-    Min(Expr<F>),
-    Max(Expr<F>),
-    AvgFloor(Expr<F>),
-    Any(Expr<F>),
-    All(Expr<F>),
-    Filter(Expr<F>, Box<Self>),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) enum Node<F, S> {
-    Scan(S),
-    Filter(Box<Self>, Expr<F>),
-    Project(Box<Self>, Columns<Expr<F>>),
-    LeftJoin(
-        String,
-        Box<Self>,
-        Box<Self>,
-        Expr<F>,
-        Columns<Expr<F>>,
-        Columns<Expr<F>>,
-    ),
-    Group(Box<Self>, Columns<Expr<F>>, Columns<Measure<F>>),
-    Bind(String, Box<Self>, Box<Self>, Shape, Columns<Expr<F>>, Mode),
-}
-
+/// Evaluation, placement and SQL generation consume the same bound tree.
 pub(super) type Prepared = Node<Path, usize>;
 type Names = Vec<String>;
 

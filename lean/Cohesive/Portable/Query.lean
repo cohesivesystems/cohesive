@@ -1,6 +1,6 @@
 import Cohesive.Portable.QueryLower
 import Cohesive.Portable.Requirements
-import Cohesive.Portable.Lower
+import Cohesive.Portable.QueryWire
 
 /-!
 # JSON projection of checked logical queries
@@ -12,39 +12,38 @@ including the declaration's source for diagnostics and revision pins.
 namespace Cohesive.Portable.IR.Query
 open Lean (Json toJson)
 
-private def node (tag : String) (children : Array Json) :=
-  Json.mkObj [(tag, .arr children)]
+private abbrev Operand := Wire.Expr (List String)
 
-private def term (e : Term k) := toJson (Wire.expression Wire.selection e)
+private def term (e : Term k) : Operand := Wire.expression Wire.selection e
 
-private def column : {k : Contract} → Column k → Json
+private def column : {k : Contract} → Column k → Operand
   | .scalar _, e => term e
-  | .object _, field | .optional _, field | .collection _, field => toJson (Wire.selection field)
+  | .object _, field | .optional _, field | .collection _, field => Wire.selection field
 
-private def projection (encode : ∀ {k}, f k → Json) :
-    Projection f s → List (String × Json)
+private def projection (encode : ∀ {k}, f k → α) :
+    Projection f s → List (String × α)
   | .nil => []
   | .cons (name := n) v rest => (n, encode v) :: projection encode rest
 
-private def key : Key k → Json
+private def key : Key k → Operand
   | .scalar e => term e
 
-private def measure : Measure k → Json
-  | .keyField path => Json.mkObj [("key", toJson path)]
-  | .count => .str "count"
-  | .countDistinct e => Json.mkObj [("countDistinct", term e)]
-  | .sum e => Json.mkObj [("sum", term e)]
-  | .min e => Json.mkObj [("min", term e)]
-  | .max e => Json.mkObj [("max", term e)]
-  | .avgFloor e => Json.mkObj [("avgFloor", term e)]
-  | .any e => Json.mkObj [("any", term e)]
-  | .all e => Json.mkObj [("all", term e)]
-  | .filter p m => node "filter" #[term p, measure m]
+private def measure : Measure k → Wire.Relational.Measure (List String)
+  | .keyField path => .key path
+  | .count => .count
+  | .countDistinct e => .countDistinct (term e)
+  | .sum e => .sum (term e)
+  | .min e => .min (term e)
+  | .max e => .max (term e)
+  | .avgFloor e => .avgFloor (term e)
+  | .any e => .any (term e)
+  | .all e => .all (term e)
+  | .filter p m => .filter (term p) (measure m)
 
-private def observation : Catalog.Observe s k → String
-  | .scalar => "scalar"
-  | .collect => "collect"
-  | .existsRow => "exists"
+private def observation : Catalog.Observe s k → Wire.Relational.Mode
+  | .scalar => .scalar
+  | .collect => .collect
+  | .existsRow => .exists
 
 -- Nested output types are derived again at admission. They are never legal
 -- selectors for unchecked scalar equality or direct optional dereference.
@@ -58,33 +57,32 @@ private def resultFields : Shape → Lower Wire.Layout
       | .optional child => do pure (Wire.Kind.optional (← resultFields child))
     return (name, kind) :: (← resultFields rest)
 
-private def tree : Node a r → Lower Json
-  | .scan source => pure (Json.mkObj [("scan", toJson source)])
-  | .filter input pred => return node "filter" #[← tree input, term pred]
-  | .project input cols => return node "project" #[← tree input, toJson (projection column cols)]
+private def tree : Node a r → Lower (Wire.Relational.Node (List String) Ref)
+  | .scan source => pure (.scan source)
+  | .filter input pred => return .filter (← tree input) (term pred)
+  | .project input cols => return .project (← tree input) (projection column cols)
   | .leftJoin name left right pred required matched => do
-    return node "leftJoin" #[.str name, ← tree left, ← tree right, term pred,
-      toJson (projection column required), toJson (projection column matched)]
+    return .leftJoin name (← tree left) (← tree right) (term pred)
+      (projection column required) (projection column matched)
   | .group input keys measures => do
-    return node "group" #[← tree input, toJson (projection key keys),
-      toJson (projection measure measures)]
+    return .group (← tree input) (projection key keys) (projection measure measures)
   | .bind (b := childParams) name outer child args mode => do
-    return node "bind" #[.str name, ← tree outer, ← tree child, toJson (← Wire.fields false childParams),
-      toJson (projection column args), .str (observation mode)]
+    return .bind name (← tree outer) (← tree child) (← Wire.fields false childParams)
+      (projection column args) (observation mode)
 
 /-- Encode the pinned model. Retain dependencies used only by literals,
 which cannot be recovered by scanning the input and result shapes. -/
 def Document.toJsonModel (doc : Document) : Except String Json := do
   let d := doc.definition
-  let build : Lower Json := do
+  let build : Lower Wire.Relational.QuerySpec := do
     let entities ← d.sources.mapM Wire.entitySpec
-    return Json.mkObj [
-      ("query", toJson doc.target), ("source", .str doc.source),
-      ("requires", toJson requirements),
-      ("entities", toJson entities), ("params", toJson (← Wire.fields false d.params)),
-      ("result", toJson (← resultFields d.result)), ("plan", ← tree d.plan)]
-  let (model, enums) ← build.run d.enums
-  return model.setObjVal! "enums" (Wire.enumCatalog enums)
+    let params ← Wire.fields false d.params
+    let result ← resultFields d.result
+    let plan ← tree d.plan
+    return {
+      query := doc.target, source := doc.source, requires := requirements,
+      enums := (← get).toList.map Prod.snd, entities, params, result, plan }
+  return toJson (← build.run d.enums).1
 
 end Cohesive.Portable.IR.Query
 

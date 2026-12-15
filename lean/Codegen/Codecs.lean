@@ -1,5 +1,6 @@
 import Lean
 import Cohesive.Portable.Definitions
+import Cohesive.Portable.QueryWire
 import Cohesive.Portable.WorkflowWire
 import Cohesive.Portable.Schedule
 
@@ -21,7 +22,8 @@ private def names : List Name :=
    ``Cohesive.Refinement, ``Wire.Refinements, ``Wire.Entity, ``Wire.Reference,
    ``Wire.Domain, ``Wire.Read, ``Wire.Expr, ``Wire.Outputs, ``Wire.Emission,
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
-   ``Wire.Validation]
+   ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
+   ``Wire.Relational.QuerySpec]
 
 -- The native process reader shares the policy catalog with standalone
 -- schedules. The browser profile still excludes workflows entirely.
@@ -42,28 +44,30 @@ private def rustName (n : Name) : String :=
   else if n == ``Wire.Layout then "Shape"
   else n.getString!
 
--- A declaration may abstract over its field operand. The same tree binds
--- names to slots in Rust and admits a path type for query expressions.
-private partial def rustType (e : Expr) (param : Option Expr := none) : MetaM String := do
-  if some e == param then return "F"
+-- The first parameter binds fields, the second binds scan sources. Both
+-- change representation at admission without duplicating the logical tree.
+private def parameters := #["F", "S"]
+
+private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM String := do
+  for param in params, label in parameters do
+    if e == param then return label
   if e.isConstOf ``String || e.isConstOf ``Schedule.Phase then return "String"
   if e.isConstOf ``Process.Ref then return "Target"
   if e.isConstOf ``Bool then return "bool"
   if e.isConstOf ``Wire.Program.Arguments then return "std::collections::BTreeMap<String, Arg>"
-  if e.isAppOfArity ``Option 1 then return "Option<" ++ (← rustType e.appArg! param) ++ ">"
+  if e.isAppOfArity ``Option 1 then return "Option<" ++ (← rustType e.appArg! params) ++ ">"
   if e.isConstOf ``Nat then return "u64"
   if e.isConstOf ``Int then return "i64"
   -- Value only deserializes the three scalar cases. Row-only variants are skipped.
   if e.isConstOf ``Wire.Literal then return "super::model::Value"
-  if e.isAppOfArity ``List 1 then return "Vec<" ++ (← rustType e.appArg! param) ++ ">"
+  if e.isAppOfArity ``List 1 then return "Vec<" ++ (← rustType e.appArg! params) ++ ">"
   if e.isAppOfArity ``Prod 2 then
-    return "(" ++ (← rustType e.appFn!.appArg! param) ++ ", " ++ (← rustType e.appArg! param) ++ ")"
+    return "(" ++ (← rustType e.appFn!.appArg! params) ++ ", " ++ (← rustType e.appArg! params) ++ ")"
   if let .const n _ := e.getAppFn then
     if names.contains n || processNames.contains n then
-      match e.getAppArgs with
-      | #[] => return rustName n
-      | #[arg] => return rustName n ++ "<" ++ (← rustType arg param) ++ ">"
-      | _ => pure ()
+      let args ← e.getAppArgs.mapM fun arg => rustType arg params
+      if args.isEmpty then return rustName n
+      return rustName n ++ "<" ++ String.intercalate ", " args.toList ++ ">"
   throwError "unsupported Rust codec field {e}"
 
 private def derives (n : Name) : String :=
@@ -98,7 +102,7 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
   let mut lines := #[]
   for field in getStructureFields env info.name do
     let proj ← getConstInfo (info.name ++ field)
-    -- Stop after the type parameter and the record. A function-valued
+    -- Stop after the type parameters and the record. A function-valued
     -- field must reach rustType intact and be rejected.
     let some ty ← forallBoundedTelescope proj.type (some (info.numParams + 1)) (fun xs type => do
       if ← isProp type then return none
@@ -106,13 +110,18 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
       -- priority interval previously accepted for durable child waits.
       if info.name == ``Process.Clause && field == `priority && type.isConstOf ``Int then
         return some "i128"
-      return some (← rustType type (if info.numParams == 0 then none else some xs[0]!))) | continue
+      -- Input Shape deliberately excludes inferred optional/object fields.
+      -- Compare the complete claim with the inferred output at admission.
+      if info.name == ``Wire.Relational.QuerySpec && field == `result && type.isConstOf ``Wire.Layout then
+        return some "serde_json::Value"
+      return some (← rustType type (xs.extract 0 info.numParams))) | continue
     lines := lines.push (member info.name field ty "pub(in crate::plan) ")
   return lines
 
-private def operand (parent ctor : Name) (ty result : Expr) (param : Option Expr) : MetaM String := do
+private def operand (parent ctor : Name) (ty result : Expr) (params : Array Expr) : MetaM String := do
   if ty == result then return "Box<Self>"
   if parent == ``Wire.Program.Flow then
+    let param := params[0]?
     if some ty == param then return "Box<Self>"
     if ty.isAppOfArity ``Wire.Program.Join 1 && some ty.appArg! == param then
       return "Box<Join<Self>>"
@@ -120,8 +129,8 @@ private def operand (parent ctor : Name) (ty result : Expr) (param : Option Expr
   if parent == ``Workflow.Iteration && ty.isConstOf ``Nat then return "std::num::NonZeroU32"
   if [``Cohesive.Bounds.length, ``Wire.Test.length, ``Wire.Test.count].contains ctor &&
       ty.isConstOf ``Nat then return "u32"
-  if ← isDefEq ty (mkConst ``Wire.Layout) then return "Box<Shape>"
-  return ← rustType ty param
+  if parent == ``Wire.Kind && (← isDefEq ty (mkConst ``Wire.Layout)) then return "Box<Shape>"
+  return ← rustType ty params
 
 -- Retain exact persisted tags while avoiding repeated policy names in Rust.
 private def variantName (parent : Name) (tag : String) : String :=
@@ -134,13 +143,13 @@ private def variantName (parent : Name) (tag : String) : String :=
 private def variant (parent ctor : Name) : MetaM String := do
   let c ← getConstInfoCtor ctor
   let payload ← forallTelescope c.type fun xs result => do
-    let param := if c.numParams == 0 then none else some xs[0]!
+    let params := xs.extract 0 c.numParams
     let mut args := #[]
     for arg in xs[c.numParams:] do
       let ty ← inferType arg
       if ← isProp ty then continue
       let key := (← arg.fvarId!.getDecl).userName
-      args := args.push (key, ← operand parent ctor ty result param)
+      args := args.push (key, ← operand parent ctor ty result params)
     if args.isEmpty then return ""
     -- Match Lean's derived ToJson distinction between named constructor
     -- arguments and positional operands. Schema variants predate deriving.
@@ -167,10 +176,13 @@ private def declaration (n : Name) : MetaM String := do
     return derives n ++ "#[serde(transparent)]\npub(crate) struct " ++ rustName n ++
       "(pub(in crate::plan) " ++ (← rustType d.value) ++ ");\n"
   let info ← getConstInfoInduct n
-  if info.numParams > 1 || info.numIndices != 0 then throwError "unsupported codec parameters for {n}"
-  if info.numParams == 1 && info.type.bindingDomain! != mkSort Level.one then
-    throwError "expected a field type parameter for {n}"
-  let name := rustName n ++ (if info.numParams == 0 || n == ``Wire.Program.Flow then "" else "<F>")
+  if info.numParams > parameters.size || info.numIndices != 0 then
+    throwError "unsupported codec parameters for {n}"
+  forallBoundedTelescope info.type (some info.numParams) fun xs _ => do
+    for x in xs do
+      if (← inferType x) != mkSort Level.one then throwError "expected a type parameter for {n}"
+  let name := rustName n ++ (if info.numParams == 0 || n == ``Wire.Program.Flow then "" else
+    "<" ++ String.intercalate ", " (parameters.take info.numParams).toList ++ ">")
   if isStructure env n then
     let fields := String.intercalate "\n" (← recordFields env info).toList
     if n == ``Wire.Substitution then

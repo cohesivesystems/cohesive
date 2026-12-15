@@ -1123,6 +1123,12 @@ them. A field named `a.b` remains one segment. The [portable tree](Cohesive/Port
 retains the parameter and result shapes at every operator. The reference and
 portable plans use the same reductions and child cardinality rules.
 
+The [query wire layout](Cohesive/Portable/QueryWire.lean) drives both
+Lean export and [Rust codec generation](design/Encoding.md#relational-query-projection).
+Edit the Lean constructors to change operand order or tags. The
+[query fixtures](Tests/QueryCodecs.lean) pair each exported model with
+rows evaluated in Lean so Rust can check the result after a round trip.
+
 For example, the `lines` child of `orderCoverage` receives the order ID from
 the outer row and the minimum from the request. It groups reservations before
 joining stock. The optional stock projection can use both rows. The required

@@ -36,8 +36,9 @@ they separate expression scope and result contracts from execution placement.
 Lean's current profile is an ordered tree with explicit child arguments. It has
 no shared node IDs or general DAG, temporal joins, paging or Datalog transport.
 Preserve snapshot order, argument order, projection order and duplicates across
-codecs. [Query JSON](../Cohesive/Portable/Query.lean) selects relational
-operator tags and uses the shared expression codec for its operands.
+codecs. [Query projection](../Cohesive/Portable/Query.lean) maps these
+operators to a [wire layout](../Cohesive/Portable/QueryWire.lean) shared
+by JSON export and Rust code generation.
 
 [Application IR](../Cohesive/Portable/ApplicationIR.lean) completes the
 typed model for the current executable profile. Like C# [offline composition](../../src/Cohesive.Application/ApplicationModelBuilder.cs)
@@ -233,6 +234,7 @@ running Lean.
 | [Wire expressions](../Cohesive/Portable/TransitionWire.lean) | `Expr<F>` with boxed recursive operands | Lexical scope, scalar type, exact case ID and arithmetic permission |
 | Wire outputs, emission and body | Ordered event columns or text, branches and continuations | Key immutability, event layout and declared outcomes on every path |
 | Wire validation and [semantic triggers](../Cohesive/Portable/TransitionIR.lean) | Positional defaults, predicates, length and count | Trigger uniqueness, field type, enum token, bounds and rule identity |
+| [Relational layout](../Cohesive/Portable/QueryWire.lean) | `QuerySpec`, `Node<F, S>`, `Measure<F>` and `Mode` | Exact scans, binding scope, ordered arguments, inferred output and capability profile |
 | [Workflow layout](../Cohesive/Portable/WorkflowWire.lean) | `Process<Flow>`, tasks, operands, branches and joins | Lexical bindings, exact dependencies, outcomes, continuation reachability and limits |
 | Process policies, effects and [schedule](../Cohesive/Portable/Schedule.lean) | Typed clauses, effects, observations and schedule specification | Adapter support, wait arbitration, replay and cleanup |
 
@@ -245,8 +247,8 @@ admission. Generated records deny unknown properties. The `object` and
 `optional` variants serialize inferred query results, but a declared input
 cannot deserialize either variant. The query reader infers the result shape
 and compares it with the submitted result. The outer application and operation
-envelopes, runtime rows, relational operators, admission checks
-and evaluators still use handwritten Rust.
+envelopes, runtime rows, admission checks and evaluators still use
+handwritten Rust.
 
 #### Expression and transition projection
 
@@ -273,6 +275,29 @@ uses `Box<Self>`. The event payload is untagged for compatibility, so a text
 expression is an object and a record event is an ordered array of pairs.
 A prepared rule can carry a range from the catalog. Serde skips this
 runtime variant in both directions.
+
+#### Relational query projection
+
+The [wire layout](../Cohesive/Portable/QueryWire.lean) uses positional
+operands for scans, filters, projections, left joins, grouping and correlated
+bindings. Both standalone and embedded queries use `QuerySpec`. The
+[generator](../Codegen/Codecs.lean) preserves two independent parameters.
+Rust decodes `Node<Vec<String>, Target>` and [binds](../../rust/src/plan/query/wire.rs)
+it to `Node<Vec<usize>, usize>` once. A field path becomes a sequence of
+column slots. A scan target becomes a table index. The planner, SQL emitters
+and in-memory evaluator all consume this bound tree.
+
+For example, [order coverage](../Examples/Demand.lean) groups reservations
+and joins inventory inside a correlated `collect`. Its child receives
+`orderId` from the order row followed by `minimum` from the request.
+Swapping just these argument pairs invalidates the child contract. The
+join predicate and matched columns see both rows. Required columns see
+only the left row. A missing match still produces a line with absent stock.
+
+Lean emits the result as an ordered layout. Rust retains the submitted
+`result` as JSON until it compares it with the inferred layout, including
+nested records. Only the inferred layout reaches execution. The runtime
+also checks the capability list independently of the generated grammar.
 
 #### Workflow and process projection
 
@@ -308,6 +333,12 @@ between scheduler conventions.
 
 #### C# contracts and differences
 
+- C# [canonical ordering](../../src/Cohesive.Relations/Serialization/RelationCanonicalJsonArrayOrderings.cs)
+  sorts set-like collections such as nodes and groupings by ID. Lean's
+  ordered columns determine row slots. Reordering them can change both
+  meaning and fingerprints. The [C# query tests](../../src/Cohesive.Relations.Tests/RelationQueryIRTests.cs)
+  inform the discriminator and scope checks, while each profile retains
+  its own wire format.
 - C# [transition nodes](../../src/Cohesive.Transitions/IR/TransitionNodes.cs)
   have stable [discriminators](../../src/Cohesive.Transitions/IR/TransitionWireNames.cs)
   and [separate validation](../../src/Cohesive.Transitions/IR/TransitionDefinitionDocuments.cs).
@@ -345,10 +376,11 @@ rustfmt --edition 2024 ../rust/src/plan/codec.rs
 lake env lean --run Tests/SchemaCodecs.lean > ../rust/src/plan/codec_vectors.json
 lake env lean Tests/TransitionCodecs.lean > ../rust/src/plan/transition_vectors.json
 lake env lean Tests/ProcessCodecs.lean > ../rust/src/plan/process_vectors.json
+lake env lean Tests/QueryCodecs.lean > ../rust/src/plan/query_vectors.json
 cargo test --manifest-path ../rust/Cargo.toml --locked codec_tests
 ```
 
-CI regenerates the Rust source and all three fixtures and checks for drift.
+CI regenerates the Rust source and all four fixtures and checks for drift.
 The [schema fixture](../Tests/SchemaCodecs.lean) covers integer limits, a
 Unicode token, nested query output, selectors and a renamed read column.
 The [transition fixture](../Tests/TransitionCodecs.lean) verifies two models
@@ -358,6 +390,10 @@ the contracts, compare complete decisions and reject malformed inputs.
 The [process fixture](../Tests/ProcessCodecs.lean) exercises Store, Packing,
 Shipping and each effect. [Rust process tests](../../rust/src/plan/codec_tests/process.rs)
 check round trips, local effect restrictions, dependencies and required members.
+The [query fixture](../Tests/QueryCodecs.lean) covers the six operators,
+ten measure forms and three observations. [Rust query tests](../../rust/src/plan/codec_tests/query.rs)
+re-encode and execute the plans against Lean rows and distinguish malformed
+payloads from well-formed trees that violate binding rules.
 The [pin test](../Tests/DefinitionPins.lean) checks
 the reverse direction with Rust-produced references.
 

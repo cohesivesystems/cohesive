@@ -14,7 +14,8 @@ pub use placement::PhysicalPlan;
 mod wire;
 
 use super::{
-    Artifact, Bindings, Catalog, Check, EnumSchema, Expr, Kind, Object, Row, Shape, Value,
+    Artifact, Bindings, Catalog, Check, Expr, Kind, Object, Row, Shape, Value,
+    codec::QuerySpec,
     entities::Entity,
     model::{Target, check_target, enum_catalog},
 };
@@ -23,19 +24,8 @@ use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use wire::{Node, Prepared};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Spec {
-    query: Target,
-    source: String,
-    requires: Vec<String>,
-    enums: Vec<EnumSchema>,
-    entities: Vec<Entity>,
-    params: Shape,
-    result: Json,
-    plan: Node<Vec<String>, Target>,
-}
-
+// The runtime opts into a capability profile independently of the wire
+// grammar. A newly generated operator alone cannot expand this guarantee.
 pub(super) const REQUIREMENTS: [&str; 3] = ["catalog-query", "ordered-bags", "checked-i64"];
 
 struct Source {
@@ -83,12 +73,13 @@ impl QueryPlan {
     }
 
     fn decode(model: &str, digest: String) -> Check<Self> {
-        let spec: Spec = serde_json::from_str(model).map_err(|e| format!("query artifact: {e}"))?;
+        let spec: QuerySpec =
+            serde_json::from_str(model).map_err(|e| format!("query artifact: {e}"))?;
         let source = format!("{}: {}@{}", spec.source, spec.query.id, spec.query.revision);
         Self::prepare(spec, digest).map_err(|e| format!("{source}: {e}"))
     }
 
-    fn prepare(spec: Spec, revision: String) -> Check<Self> {
+    fn prepare(spec: QuerySpec, revision: String) -> Check<Self> {
         check_target(&spec.query)?;
         if spec.source.is_empty() || spec.requires != REQUIREMENTS {
             return Err("missing query source or unsupported capability profile".into());

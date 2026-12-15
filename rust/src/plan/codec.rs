@@ -228,6 +228,83 @@ pub(crate) struct Validation {
     pub(in crate::plan) rules: Vec<Rule<String>>,
 }
 
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Mode {
+    #[serde(rename = "collect")]
+    Collect,
+    #[serde(rename = "exists")]
+    Exists,
+    #[serde(rename = "scalar")]
+    Scalar,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Measure<F> {
+    #[serde(rename = "all")]
+    All(Expr<F>),
+    #[serde(rename = "any")]
+    Any(Expr<F>),
+    #[serde(rename = "avgFloor")]
+    AvgFloor(Expr<F>),
+    #[serde(rename = "count")]
+    Count,
+    #[serde(rename = "countDistinct")]
+    CountDistinct(Expr<F>),
+    #[serde(rename = "filter")]
+    Filter(Expr<F>, Box<Self>),
+    #[serde(rename = "key")]
+    Key(F),
+    #[serde(rename = "max")]
+    Max(Expr<F>),
+    #[serde(rename = "min")]
+    Min(Expr<F>),
+    #[serde(rename = "sum")]
+    Sum(Expr<F>),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum Node<F, S> {
+    #[serde(rename = "bind")]
+    Bind(
+        String,
+        Box<Self>,
+        Box<Self>,
+        Shape,
+        Vec<(String, Expr<F>)>,
+        Mode,
+    ),
+    #[serde(rename = "filter")]
+    Filter(Box<Self>, Expr<F>),
+    #[serde(rename = "group")]
+    Group(Box<Self>, Vec<(String, Expr<F>)>, Vec<(String, Measure<F>)>),
+    #[serde(rename = "leftJoin")]
+    LeftJoin(
+        String,
+        Box<Self>,
+        Box<Self>,
+        Expr<F>,
+        Vec<(String, Expr<F>)>,
+        Vec<(String, Expr<F>)>,
+    ),
+    #[serde(rename = "project")]
+    Project(Box<Self>, Vec<(String, Expr<F>)>),
+    #[serde(rename = "scan")]
+    Scan(S),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QuerySpec {
+    pub(in crate::plan) query: Target,
+    pub(in crate::plan) source: String,
+    pub(in crate::plan) requires: Vec<String>,
+    pub(in crate::plan) enums: Vec<EnumSchema>,
+    pub(in crate::plan) entities: Vec<Entity>,
+    pub(in crate::plan) params: Shape,
+    pub(in crate::plan) result: serde_json::Value,
+    pub(in crate::plan) plan: Node<Vec<String>, Target>,
+}
+
 #[cfg(feature = "host")]
 pub(in crate::plan) mod process {
     use super::{Expr, Refinements, Shape, Target};
