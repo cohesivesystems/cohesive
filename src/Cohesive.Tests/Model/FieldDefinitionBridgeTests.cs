@@ -122,6 +122,13 @@ public sealed class FieldDefinitionBridgeTests
         });
 
         Assert.Equal("acme:edi-logistics-mappings", entity.PartitionKey.Get(state));
+
+        // Even a complete scalar input must recompute the derived field.
+        var complete = definition.CreateState("dataset-2", new
+        {
+            Tenant = "acme", DatasetName = "routes", PartitionKey = "stale"
+        });
+        Assert.Equal("acme:routes", entity.PartitionKey.Get(complete));
     }
 
     [Fact]
