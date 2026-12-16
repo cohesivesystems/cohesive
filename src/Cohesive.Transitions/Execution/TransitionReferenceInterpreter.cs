@@ -162,10 +162,14 @@ public static class TransitionReferenceInterpreter
         readonly CompiledTransitionPlan plan;
         readonly TransitionActivation activation;
         readonly bool subjectAbsent;
-        readonly PortableExpressionReferenceEvaluator evaluator = new(
+        static readonly PortableExpressionReferenceEvaluator evaluator = new(
             TransitionExpressionLanguage.Capabilities,
             interpreterName: "Transition reference interpreter");
         readonly Dictionary<ValueBindingId, PortableExpressionValue> bindings = [];
+        readonly PortableExpressionEvaluationContext evaluationContext;
+        ExecutionNodeId evaluationNode;
+        bool evaluatingCandidate;
+        Dictionary<ValueBindingId, PortableExpressionValue> evaluationScope;
         readonly Dictionary<FieldPath, PortableExpressionValue> candidate = [];
         readonly Dictionary<TransitionObservationAccess, PortableValue> observedReads = [];
         readonly List<TransitionObservationAccess> observedReadOrder = [];
@@ -186,6 +190,13 @@ public static class TransitionReferenceInterpreter
             this.activation = activation;
             this.subjectAbsent = subjectAbsent;
             observation = activation.Observation;
+            evaluationScope = bindings;
+            evaluationContext = new()
+            {
+                ResolveBinding = binding => ResolveBinding(binding, evaluationNode, evaluatingCandidate, evaluationScope),
+                ResolveField = (binding, path) => ResolveField(binding, path, evaluationNode, evaluatingCandidate, evaluationScope),
+                ResolveParameter = ResolveParameter
+            };
         }
 
         public TransitionDecision Run()
@@ -196,7 +207,6 @@ public static class TransitionReferenceInterpreter
                 if (activationFailure is not null)
                     return Failure(TransitionDecisionKind.InfrastructureFailure, activationFailure);
 
-                bindings[TransitionBindingIds.Input] = PortableExpressionValue.FromPortable(activation.Input);
                 if (subjectAbsent)
                     InitializeSubject();
 
@@ -270,7 +280,9 @@ public static class TransitionReferenceInterpreter
                     throw Invalid(TransitionExecutionDiagnosticCodes.MachinePreservationViolated,
                         "The operation declared preservation but changed the entity machine classification.", plan.Definition.Body.Id);
 
-                var changed = executedPatches.Where(static patch => patch.Changed).ToImmutableArray();
+                var changed = executedPatches.Count == 0
+                    ? ImmutableArray<TransitionExecutedPatch>.Empty
+                    : executedPatches.Where(static patch => patch.Changed).ToImmutableArray();
                 var kind = terminal.Kind;
                 if (kind == TransitionDecisionKind.NoChange && !changed.IsDefaultOrEmpty)
                 {
@@ -748,7 +760,7 @@ public static class TransitionReferenceInterpreter
                     $"Compiled Machine edge '{movement.Edge.Value}' is unavailable.",
                     movement.Id);
 
-            var evaluation = CreateEvaluationContext(movement.Id, candidateState: false, scope);
+            var evaluation = EvaluationContextFor(movement.Id, candidateState: false, scope);
             var admitted = PortableExpressionReferenceEvaluator.RequireBoolean(
                 evaluator.Evaluate(link.SourceConfiguration, evaluation), "Machine source configuration");
             if (admitted && !link.AdmissionGuards.IsEmpty)
@@ -840,6 +852,9 @@ public static class TransitionReferenceInterpreter
 
         void RecomputeAffectedDerivedFields()
         {
+            if (plan.DerivedFields.IsEmpty)
+                return;
+
             HashSet<FieldPath> changed = [.. executedPatches.Where(static patch => patch.Changed).Select(static patch => patch.Path)];
             foreach (var derived in plan.DerivedFields)
             {
@@ -873,7 +888,7 @@ public static class TransitionReferenceInterpreter
             if (plan.Definition.MachineBinding is not { } binding) return null;
             try
             {
-                return binding.Classify(evaluator, CreateEvaluationContext(plan.Definition.Body.Id, candidateState, scope: null));
+                return binding.Classify(evaluator, EvaluationContextFor(plan.Definition.Body.Id, candidateState, scope: null));
             }
             catch (InvalidOperationException error) when (error is not TransitionRuntimeDecisionException)
             {
@@ -923,18 +938,17 @@ public static class TransitionReferenceInterpreter
             ExecutionNodeId node,
             bool candidateState,
             Dictionary<ValueBindingId, PortableExpressionValue>? scope = null) =>
-            evaluator.Evaluate(expression, CreateEvaluationContext(node, candidateState, scope));
+            evaluator.Evaluate(expression, EvaluationContextFor(node, candidateState, scope));
 
-        PortableExpressionEvaluationContext CreateEvaluationContext(ExecutionNodeId node, bool candidateState,
+        PortableExpressionEvaluationContext EvaluationContextFor(ExecutionNodeId node, bool candidateState,
             Dictionary<ValueBindingId, PortableExpressionValue>? scope)
         {
-            var visible = scope ?? bindings;
-            return new()
-            {
-                ResolveBinding = binding => ResolveBinding(binding, node, candidateState, visible),
-                ResolveField = (binding, path) => ResolveField(binding, path, node, candidateState, visible),
-                ResolveParameter = parameter => ResolveParameter(parameter)
-            };
+            // Evaluation is synchronous. Only this decision owns these resolvers, and
+            // each expression completes before the next node selects its scope.
+            evaluationNode = node;
+            evaluatingCandidate = candidateState;
+            evaluationScope = scope ?? bindings;
+            return evaluationContext;
         }
 
         bool EvaluateBoolean(
@@ -997,6 +1011,9 @@ public static class TransitionReferenceInterpreter
         {
             if (binding == TransitionBindingIds.Observation)
                 return candidateState ? ReadCandidateWhole(node) : ReadOriginal(access: TransitionObservationAccess.Whole, node);
+            // The compiler reserves Input. Like Observation, it is never a local binding.
+            if (binding == TransitionBindingIds.Input)
+                return PortableExpressionValue.FromPortable(activation.Input);
             if (scope.TryGetValue(binding, out var value))
                 return value;
             return PortableExpressionValue.Absent;
@@ -1098,11 +1115,8 @@ public static class TransitionReferenceInterpreter
             }
 
             AddTrace(TransitionTraceEventKind.ObservationRead, node, access: access);
-            if (!observedReads.ContainsKey(access))
-            {
-                observedReads.Add(access, portable);
+            if (observedReads.TryAdd(access, portable))
                 observedReadOrder.Add(access);
-            }
             return PortableExpressionValue.FromPortable(portable);
         }
 

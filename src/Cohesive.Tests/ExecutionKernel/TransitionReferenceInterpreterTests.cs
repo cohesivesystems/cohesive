@@ -16,6 +16,37 @@ public sealed class TransitionReferenceInterpreterTests
     static readonly ValueContract Int64Contract = new(new ScalarTypeRef(ScalarTypeKind.Int64));
 
     [Fact]
+    public void EmptyAndSingletonFramesPreserveExactAccessAndDoNotRebuildIndexes()
+    {
+        var access = TransitionObservationAccess.At(FieldPath.FromField("status"));
+        var value = PortableValue.Concrete(StringContract, ObservationValue.FromString("draft"));
+        var entry = new TransitionObservationEntry(access, value);
+        var sparse = TransitionObservationFrame.Sparse([entry]);
+        var full = TransitionObservationFrame.Full(value);
+        var empty = TransitionObservationFrame.Sparse([]);
+
+        Assert.True(sparse.TryGetExact(TransitionObservationAccess.At(FieldPath.FromField("status")), out var found));
+        Assert.Same(value, found);
+        Assert.False(sparse.TryGetExact(TransitionObservationAccess.Whole, out _));
+        Assert.False(sparse.TryGetExact(TransitionObservationAccess.At(FieldPath.FromField("other")), out _));
+        Assert.True(full.TryGetExact(TransitionObservationAccess.Whole, out var whole));
+        Assert.Same(value, whole);
+        Assert.False(full.TryGetExact(access, out _));
+        Assert.False(empty.TryGetExact(access, out _));
+        Assert.Throws<ArgumentException>(() => TransitionObservationFrame.Sparse([entry, entry]));
+        Assert.Throws<ArgumentException>(() => TransitionObservationFrame.Sparse(full.Entries));
+
+        // Full needs a frame, one entry and an array. Empty needs no per-decision index.
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 1024; i++)
+        {
+            GC.KeepAlive(TransitionObservationFrame.Full(value));
+            GC.KeepAlive(TransitionObservationFrame.Sparse([]));
+        }
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - start, 0, 192 * 1024);
+    }
+
+    [Fact]
     public void PreparedObservationContracts_ExtraSparsePathsRetainValidationAndEvidence()
     {
         var fixture = Ek01Fixture();

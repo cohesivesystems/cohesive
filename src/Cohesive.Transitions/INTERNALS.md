@@ -267,6 +267,12 @@ unobserved access, represented by no entry, from an observed `Absent`, `Null`, `
 Full-state evaluation resolves the same semantic field accesses from the supplied aggregate value, so both modes
 produce path-level actual-read evidence.
 
+Empty frames share immutable storage. Frames with one entry resolve by exact access equality, and larger
+frames retain sorted entries and an index. The compiler reserves the input binding, so it resolves directly
+from the activation even in nested scopes. Each decision owns its expression resolvers. Expressions run
+synchronously to completion before the interpreter selects another node, state view or scope. These
+resolvers cannot be retained by an asynchronous evaluator or shared across decisions.
+
 The interpreter performs no I/O, invokes no services or delegates, mutates no caller-owned state, and does not
 commit its result. `TransitionDecision` instead returns the typed outcome, evaluated sparse patch, pure emission
 intents, actual Machine movements, guarantee demands, conflicts, diagnostics, and a single ordered
