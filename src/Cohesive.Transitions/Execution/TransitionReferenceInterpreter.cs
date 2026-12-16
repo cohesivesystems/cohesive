@@ -818,12 +818,10 @@ public static class TransitionReferenceInterpreter
             OutcomeTransitionNode outcome,
             Dictionary<ValueBindingId, PortableExpressionValue> scope)
         {
-            var value = EvaluateTyped(
-                outcome.Value,
-                plan.Definition.Outcome,
-                outcome.Id,
-                candidateState: false,
-                scope);
+            // Keep expression capability checks and runtime validation on every return.
+            var result = Evaluate(outcome.Value, outcome.Id, candidateState: false, scope);
+            plan.LiteralOutcomes.TryGetValue(outcome.Value, out var literal);
+            var value = ValidateTyped(result, plan.Definition.Outcome, outcome.Id, literal);
             var kind = outcome.Disposition switch
             {
                 TransitionOutcomeDisposition.Applied => TransitionDecisionKind.Applied,
@@ -970,7 +968,8 @@ public static class TransitionReferenceInterpreter
         PortableValue ValidateTyped(
             PortableExpressionValue value,
             ValueContract contract,
-            ExecutionNodeId node)
+            ExecutionNodeId node,
+            PortableValue? literal = null)
         {
             if (value.State == PortableValueState.Failed && value.Failure is not null)
             {
@@ -988,7 +987,7 @@ public static class TransitionReferenceInterpreter
                     node);
             }
 
-            var portable = value.ToPortable(contract);
+            var portable = literal ?? value.ToPortable(contract);
             RequireValid(PortableExecutionValidator.Validate(portable, plan.ShapeGraph), node);
             return portable;
         }

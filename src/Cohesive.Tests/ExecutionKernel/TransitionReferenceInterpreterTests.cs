@@ -524,6 +524,43 @@ public sealed class TransitionReferenceInterpreterTests
             decision.Evidence.ActualReads.Select(access => access.Path!.Value.ToString()));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LiteralOutcomeSharesOnlyTheValueAcrossActivations(bool typed)
+    {
+        Expr result = typed
+            ? new LiteralExpr(StringContract.Type!, ObservationValue.FromString("ok"))
+            : Expr.Const("ok");
+        var plan = Compile(Definition(Sequence("root",
+            new OutcomeTransitionNode(new("done"), TransitionOutcomeDisposition.NoChange, result))));
+        TransitionDecision Run(string id) => TransitionReferenceInterpreter.DecideSparse(
+            plan, new(id), EmptyInput(plan.Definition.Input), []);
+
+        var first = Run("first");
+        var second = Run("second");
+        Assert.Equal("ok", first.Outcome?.Value?.String);
+        Assert.Same(first.Outcome, second.Outcome);
+        Assert.NotEqual(first.Evidence.Activation, second.Evidence.Activation);
+        Assert.Equal(TransitionTraceEventKind.OutcomeReturned, Assert.Single(first.Evidence.Trace).Kind);
+        Assert.Equal(first.Evidence.Trace.ToArray(), second.Evidence.Trace.ToArray());
+    }
+
+    [Fact]
+    public void InputDependentOutcomeRemainsLocalToEachActivation()
+    {
+        var plan = Compile(Definition(Sequence("root",
+            new OutcomeTransitionNode(new("done"), TransitionOutcomeDisposition.NoChange, Expr.Param("message"))),
+            input: ObjectContract(new ObjectFieldTypeDef("message", StringContract.Type!))));
+        TransitionDecision Run(string message) => TransitionReferenceInterpreter.DecideSparse(
+            plan, new(message), Object(plan.Definition.Input, ("message", ObservationValue.FromString(message))), []);
+
+        var first = Run("first");
+        var second = Run("second");
+        Assert.Equal("second", second.Outcome?.Value?.String);
+        Assert.Equal("first", first.Outcome?.Value?.String);
+    }
+
     [Fact]
     public void Decide_IdempotentAppliedPatchBecomesNoChange()
     {
