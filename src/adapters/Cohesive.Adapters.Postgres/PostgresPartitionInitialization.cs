@@ -60,6 +60,31 @@ public sealed class PostgresPartitionInitialization
 
 public sealed partial class PostgresPersistenceRegistration
 {
+    /// <summary>Check one required row in an already initialized partition without seeding or locking it.</summary>
+    /// <remarks>Probe every required partition separately. A startup declaration alone is not evidence of a persisted row.</remarks>
+    /// <param name="entity">Exact registered entity declaration.</param>
+    /// <param name="partitionKey">Trusted partition to verify.</param>
+    /// <param name="id">Required entity identity within this partition.</param>
+    /// <param name="cancellationToken">Cancels the repository read.</param>
+    /// <exception cref="PreparationException">The expected row was absent in this partition.</exception>
+    public async Task ValidatePartitionRowAsync<T>(DomainEntity<T> entity, string partitionKey, string id,
+        CancellationToken cancellationToken = default) where T : notnull
+    {
+        // EntityReadOptions normalizes blank keys to an unscoped read. Never permit that here.
+        ArgumentException.ThrowIfNullOrWhiteSpace(partitionKey);
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        var context = OperationContext.Create(cancellationToken: cancellationToken);
+        var snapshot = await Repository(entity).TryGet(context, id, new(partitionKey: partitionKey)).ConfigureAwait(false);
+        if (snapshot is null)
+            throw new MissingPartitionRow(typeof(T));
+    }
+
+    sealed class MissingPartitionRow(Type entity)
+        : PreparationException("storage", "postgres.partitionRowMissing",
+            $"Required {entity.Name} row is absent in the checked partition. " +
+            "Initialize each partition before serving, including when schema preparation is skipped. " +
+            "Use AddPostgresPartition with Ensure or InitializePartitionAsync for plain mappings.");
+
     /// <summary>Create absent initial rows in one local transaction and retain existing states and versions.</summary>
     /// <remarks>For trusted bootstrap of plain mappings. Prepare tables first. Concurrent starters share
     /// the mapped unique key. A later default does not migrate an existing row.</remarks>

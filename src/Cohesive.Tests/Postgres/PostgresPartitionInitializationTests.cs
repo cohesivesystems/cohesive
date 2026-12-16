@@ -20,6 +20,10 @@ public sealed class PostgresPartitionInitializationTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => store.InitializePartitionAsync("west", _ => { }));
         await Assert.ThrowsAsync<OperationCanceledException>(() =>
             store.InitializePartitionAsync("west", _ => throw new Exception("Should not run"), new(true)));
+        await Assert.ThrowsAsync<ArgumentException>(() => store.ValidatePartitionRowAsync(Orders, " ", "policy"));
+        await Assert.ThrowsAsync<ArgumentException>(() => store.ValidatePartitionRowAsync(Orders, "east", ""));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            store.ValidatePartitionRowAsync(Orders, "east", "policy", new(true)));
         var services = new ServiceCollection();
         services.AddPostgresPartition("west", _ => { });
         Assert.Throws<ArgumentException>(() => services.AddPostgresPartition("west", _ => { }));
@@ -47,10 +51,25 @@ public sealed class PostgresPartitionInitializationTests
                 p => p.Ensure(Orders, new("policy", p.Key, false))));
             Assert.Equal(1, (await Task.WhenAll(starters)).Sum());
 
+            await store.ValidatePartitionRowAsync(Orders, "west", "policy");
+            var checks = new Cohesive.Cli.ApplicationPreflight()
+                .Add("other", ct => store.ValidatePartitionRowAsync(Orders, "east", "policy", ct))
+                .Add("wrong-id", ct => store.ValidatePartitionRowAsync(Orders, "west", "private-key", ct));
+            foreach (var result in await checks.EvaluateAsync())
+            {
+                Assert.Equal("postgres.partitionRowMissing", result.Code);
+                Assert.Contains("AddPostgresPartition", result.Message);
+                Assert.DoesNotContain("private-key", result.Message);
+                Assert.DoesNotContain("east", result.Message);
+            }
+            await using var count = db.CreateCommand($"SELECT COUNT(*) FROM {table}");
+            Assert.Equal(1L, await count.ExecuteScalarAsync());
+
             await using var pause = db.CreateCommand($"""
                 UPDATE {table} SET reserved = true, observation_version = 9 WHERE tenant='west' RETURNING xmin
                 """);
             var fence = await pause.ExecuteScalarAsync();
+            await store.ValidatePartitionRowAsync(Orders, "west", "policy");
             Assert.Equal(0, await store.InitializePartitionAsync("west", p =>
             {
                 captured = p;

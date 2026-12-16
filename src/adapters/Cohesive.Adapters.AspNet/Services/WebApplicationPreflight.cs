@@ -46,7 +46,7 @@ public sealed class WebApplicationPreflight
     /// <summary>Prepare and map one expected service group, reporting a missing registration by binding type.</summary>
     public WebApplicationPreflight Service<TBindings>(string name) where TBindings : ApiBindingModel
     {
-        Checks.Add(name, ct => app.MapServicesAsync<TBindings>(ct));
+        Checks.Add(name, ct => ServiceApiDependencyInjection.MapServicesCore<TBindings>(app, preflight: true, ct));
         return this;
     }
 

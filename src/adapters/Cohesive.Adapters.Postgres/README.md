@@ -114,6 +114,12 @@ builder.Services.AddPostgresPartition(site, p => p.Ensure(domain.Policies,
     new WarehousePolicy("commitments", p.Key, Paused: false)));
 ```
 
+After startup, `await store.ValidatePartitionRowAsync(domain.Policies, site, "commitments", ct)`
+performs a read-only, exact-key probe through the mapped repository. Check each expected site.
+A row in another site cannot satisfy this probe. Missing tables and connectivity errors remain
+separate from an absent row. The [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-atomic-refusals-and-partition-prerequisites)
+runs before startup, so use it against existing state after a separate bootstrap.
+
 The generic host awaits initialization during `StartingAsync`, before workers and HTTP
 listeners enter `StartAsync`. Complete migrations before starting the host. A migration-only
 process that never starts the host does not run this declaration. For explicit bootstrap or
