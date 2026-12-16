@@ -82,9 +82,8 @@ public static class EntityRepositoryMappingExtensions
             EntityBatchAtomicity atomicity = EntityBatchAtomicity.None,
             Func<TEntity, string>? selectEntityId = null,
             Func<TEntity, long>? selectVersion = null) where TEntity : notnull
-            => MapBatch(repository, context, entities, atomicity,
-                entity => CreateWriteRequest(repository, entity, expectedConcurrencyToken: null,
-                    selectEntityId ??= PrepareIdentitySelector<TEntity>(repository.IdentityField), selectVersion));
+            => MapBatch(repository, context, entities, atomicity, selectEntityId, selectVersion,
+                static entity => (entity, null));
 
         /// <summary>Maps typed candidates and their per-write concurrency fences into one canonical batch.</summary>
         /// <typeparam name="TEntity">CLR candidate type.</typeparam>
@@ -106,17 +105,21 @@ public static class EntityRepositoryMappingExtensions
             Func<TEntity, long>? selectVersion = null) where TEntity : notnull
         {
             ArgumentNullException.ThrowIfNull(request);
-            return MapBatch(repository, context, request.Writes, request.Atomicity, write =>
-            {
-                ArgumentNullException.ThrowIfNull(write);
-                return CreateWriteRequest(repository, write.Entity, write.ExpectedConcurrencyToken,
-                    selectEntityId ??= PrepareIdentitySelector<TEntity>(repository.IdentityField), selectVersion);
-            });
+            return MapBatch(repository, context, request.Writes, request.Atomicity, selectEntityId, selectVersion,
+                static write =>
+                {
+                    ArgumentNullException.ThrowIfNull(write);
+                    return (write.Entity, write.ExpectedConcurrencyToken);
+                });
         }
     }
 
-    static Task<EntityBatchWriteResult> MapBatch<TItem>(IEntityRepository repository, OperationContext context,
-        IReadOnlyList<TItem> items, EntityBatchAtomicity atomicity, Func<TItem, EntityWriteRequest> map)
+    // Only the input shape varies. Keep selectors local to this call so both
+    // overloads reuse a static adapter without capturing the repository or batch.
+    static Task<EntityBatchWriteResult> MapBatch<TItem, TEntity>(IEntityRepository repository, OperationContext context,
+        IReadOnlyList<TItem> items, EntityBatchAtomicity atomicity, Func<TEntity, string>? selectEntityId,
+        Func<TEntity, long>? selectVersion, Func<TItem, (TEntity Entity, EntityConcurrencyToken? Token)> unpack)
+        where TEntity : notnull
     {
         ArgumentNullException.ThrowIfNull(repository);
         ArgumentNullException.ThrowIfNull(context);
@@ -132,7 +135,9 @@ public static class EntityRepositoryMappingExtensions
         for (var index = 0; index < writes.Length; index++)
         {
             context.ThrowIfCancellationRequested();
-            writes[index] = map(items[index]);
+            var (entity, token) = unpack(items[index]);
+            selectEntityId ??= PrepareIdentitySelector<TEntity>(repository.IdentityField);
+            writes[index] = CreateWriteRequest(repository, entity, token, selectEntityId, selectVersion);
         }
         return repository.UpsertBatch(context, new EntityBatchWriteRequest(writes, atomicity));
     }
