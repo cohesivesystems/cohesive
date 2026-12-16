@@ -39,6 +39,35 @@ public sealed class EphemeralProcessExecutorTests
         }
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(16)]
+    public async Task ConcurrentEvidenceReadsMatchEagerInterpretationWithoutReplayingOperations(int count)
+    {
+        var plan = Sequence(count);
+        var host = new Host();
+        var result = await Execute(new(plan), host);
+        var decision = result.Decision;
+        var copy = decision with { };
+        var hash = decision.GetHashCode();
+        var readers = await Task.WhenAll(Enumerable.Range(0, 16)
+            .Select(i => Task.Run(() => (i % 2 == 0 ? decision : copy).Evidence)));
+        Assert.All(readers, evidence => Assert.Same(decision.Evidence, evidence));
+        Assert.Equal(count, host.Writes);
+        Assert.Equal(hash, decision.GetHashCode());
+        Assert.Equal(copy, decision);
+
+        var state = ProcessReferenceInterpreter.Create(plan,
+            new(new("instance/1"), new("attempt/1")), Value("input"));
+        var activation = new ProcessActivation(new("ephemeral/0"), ProcessActivationCause.Start, DateTimeOffset.UtcNow,
+            new(new("tests", "tenant"), new("correlation/1"),
+                new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal), Provenance));
+        var eager = await ProcessReferenceInterpreter.ActivateAsync(OperationContext.Create(), plan, state, activation, new Host());
+        Assert.Equal(eager.Evidence with { Trace = decision.Evidence.Trace }, decision.Evidence);
+        Assert.Equal<ProcessTraceEvent>(eager.Evidence.Trace, decision.Evidence.Trace);
+    }
+
     [Fact]
     public async Task SequentialMutationExecutesOnceAndReturnsCanonicalEvidence()
     {
@@ -98,6 +127,10 @@ public sealed class EphemeralProcessExecutorTests
         var result = await Execute(new(compilation.Plan!), host);
         Assert.Equal(1, host.Writes);
         Assert.Equal(Value("approved"), Assert.Single(result.Evidence.CompletedOperations).Value.Value);
+        var completion = Assert.Single(result.Decision.Evidence.Trace,
+            item => item.Kind == ProcessTraceEventKind.OperationCompleted);
+        Assert.Equal(suppliesReceipt ? receipt : null, completion.ReceiptReference);
+        Assert.Equal(completion, result.Decision.Evidence.Trace[completion.Sequence]);
         if (suppliesReceipt)
         {
             Assert.Equal(ProcessActivationDisposition.Completed, result.Decision.Disposition);

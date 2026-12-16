@@ -426,10 +426,19 @@ share the document's attribution. Two documents with the same semantic fingerpri
 source maps, so this data stays with the exact plan. Concurrent first use may resolve a node more than
 once before publishing one result. No activation data or host outcomes are cached.
 
-The interpreter still creates every trace event eagerly. Local events share an empty immutable set of
-interaction fields. An event carrying any such field owns an additional record, including when the
-combination is invalid and must be diagnosed. The public flat event, checkpoint encoding, and trace
-ordering stay the same. A record copy that updates an interaction field also copies that small record.
+Ordinary reference interpretation and durable execution construct every trace event eagerly. Local
+events share an empty immutable set of interaction fields. An event carrying any such field owns an
+additional record, including when the combination is invalid and must be diagnosed.
+
+The ephemeral executor records the same ordered events as the reducer runs. Local entries store
+token, node, branch, detail, operation occurrence and resolved source references in small blocks.
+Their position supplies the sequence. Definition, continuation and activation are shared within the
+decision. Events carrying interactions or protected receipts are captured as complete records.
+The first read of `ProcessActivationDecision.Evidence` expands the public trace once and releases
+the blocks. Copies and concurrent readers share that result. Expansion needs no plan, host,
+transaction, clock or reducer. This saves allocations when callers only consume the outcome.
+Callers reading every trace pay for both the compact entries and expansion. The public event
+shape, projection, checkpoint encoding and trace ordering stay the same.
 
 Canonical Relations and hosted Queries bind their runtime handlers separately from their canonical documents:
 

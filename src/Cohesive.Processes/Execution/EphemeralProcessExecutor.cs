@@ -152,7 +152,8 @@ public sealed class EphemeralProcessExecutor
         var observedHost = new ObservedHost(session ?? host ?? throw new InvalidOperationException("Missing atomic session."), attribution);
         try
         {
-            var decision = await ProcessReferenceInterpreter.ReduceAsync(scoped, Plan, state, activation, observedHost).ConfigureAwait(false);
+            var decision = await ProcessReferenceInterpreter.ReduceAsync(
+                scoped, Plan, state, activation, observedHost, deferTrace: true).ConfigureAwait(false);
             if (!decision.Emissions.IsEmpty)
                 throw new InvalidOperationException("The ephemeral host produced interactions without a qualified delivery boundary; writes may already have committed.");
             if (decision.Disposition is not (ProcessActivationDisposition.Completed or ProcessActivationDisposition.Failed

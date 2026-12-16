@@ -39,7 +39,8 @@ public static partial class ProcessReferenceInterpreter
 
     // The ephemeral executor admits atomic plans only after the binding supplies the participant host.
     internal static async ValueTask<ProcessActivationDecision> ReduceAsync(OperationContext context,
-        CompiledProcessPlan plan, ProcessContinuationState state, ProcessActivation activation, IAsyncProcessReferenceHost host)
+        CompiledProcessPlan plan, ProcessContinuationState state, ProcessActivation activation, IAsyncProcessReferenceHost host,
+        bool deferTrace = false)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(plan);
@@ -50,7 +51,7 @@ public static partial class ProcessReferenceInterpreter
         context.ThrowIfCancellationRequested();
         if (plan.RequiresDurableReadProgress)
             throw new ArgumentException("processes.read.progress.unsupported: Host cannot retain read progress across restarts.", nameof(host));
-        return await new AsynchronousEngine(plan, state, activation, context, host).RunAsync().ConfigureAwait(false);
+        return await new AsynchronousEngine(plan, state, activation, context, host, deferTrace).RunAsync().ConfigureAwait(false);
     }
 
     static ProcessOperationResult RequireOperationResult(ProcessOperationResult? result, string operation)
@@ -63,8 +64,8 @@ public static partial class ProcessReferenceInterpreter
     }
 
     sealed class AsynchronousEngine(CompiledProcessPlan plan, ProcessContinuationState state,
-        ProcessActivation activation, OperationContext context, IAsyncProcessReferenceHost host)
-        : Engine(plan, state, activation)
+        ProcessActivation activation, OperationContext context, IAsyncProcessReferenceHost host, bool deferTrace)
+        : Engine(plan, state, activation, deferTrace)
     {
         protected override async ValueTask Invoke(ProcessTransitionInvocation request, Action<ProcessOperationResult> complete)
         {

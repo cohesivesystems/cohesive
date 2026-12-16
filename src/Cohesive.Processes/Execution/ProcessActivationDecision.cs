@@ -178,9 +178,15 @@ public sealed record ProcessTraceEvent(
         internal static readonly InteractionFields Empty = new();
     }
 
+    internal static bool HasInteraction(EmissionId? emission, InteractionEnvelopeContentFingerprint? fingerprint,
+        ProcessInputAdmissionDisposition? disposition, ProcessInputAdmissionReason? reason,
+        ProcessWaitRegistrationId? wait, ProcessTraceOccurrenceEvidence? occurrence, RequestTerminalOutcomeId? outcome) =>
+        emission is not null || fingerprint is not null || disposition is not null || reason is not null
+        || wait is not null || occurrence is not null || outcome is not null;
+
     readonly InteractionFields interaction =
-        Emission is null && EmissionFingerprint is null && InputDisposition is null && InputReason is null
-        && WaitRegistrationId is null && ProcessOccurrence is null && RequestOutcome is null
+        !HasInteraction(Emission, EmissionFingerprint, InputDisposition, InputReason, WaitRegistrationId,
+            ProcessOccurrence, RequestOutcome)
             ? InteractionFields.Empty
             : new(Emission, EmissionFingerprint, InputDisposition, InputReason, WaitRegistrationId,
                 ProcessOccurrence, RequestOutcome);
@@ -257,14 +263,16 @@ public sealed record ProcessActivationDecision
         ImmutableArray<InteractionEnvelope> emissions,
         ImmutableArray<ProcessInputReceipt> inputAdmissions,
         ImmutableArray<DocumentValidationDiagnostic> diagnostics,
-        ProcessExecutionEvidence evidence)
+        ProcessExecutionEvidence evidence,
+        EphemeralProcessTrace? deferredTrace = null)
     {
         Disposition = disposition;
         State = state;
         Emissions = emissions.IsDefault ? [] : emissions;
         InputAdmissions = inputAdmissions.IsDefault ? [] : inputAdmissions;
         Diagnostics = diagnostics.IsDefault ? [] : diagnostics;
-        Evidence = evidence;
+        this.evidence = evidence;
+        this.deferredTrace = deferredTrace;
     }
 
     /// <summary>Finite activation outcome.</summary>
@@ -282,6 +290,10 @@ public sealed record ProcessActivationDecision
     /// <summary>Structured interpreter diagnostics.</summary>
     public ImmutableArray<DocumentValidationDiagnostic> Diagnostics { get; }
 
+    readonly ProcessExecutionEvidence evidence;
+    readonly EphemeralProcessTrace? deferredTrace;
+
     /// <summary>Exact definition provenance, safe point, and ordered trace.</summary>
-    public ProcessExecutionEvidence Evidence { get; }
+    /// <remarks>Ephemeral decisions expand the complete trace once, on first access.</remarks>
+    public ProcessExecutionEvidence Evidence => deferredTrace?.Materialize(evidence) ?? evidence;
 }

@@ -393,7 +393,8 @@ public static partial class ProcessReferenceInterpreter
         readonly List<InteractionEnvelope> emissions = [];
         readonly List<ProcessInputReceipt> activationAdmissions = [];
         readonly List<DocumentValidationDiagnostic> diagnostics = [];
-        readonly List<ProcessTraceEvent> trace = [];
+        readonly List<ProcessTraceEvent>? trace;
+        readonly EphemeralProcessTrace? deferredTrace;
         readonly Dictionary<string, int> partitionStarts = new(StringComparer.Ordinal);
         readonly Dictionary<string, int> forkStarts = new(StringComparer.Ordinal);
         readonly CancellationFinalizerProcessNode? cancellationFinalizer;
@@ -405,8 +406,13 @@ public static partial class ProcessReferenceInterpreter
         protected Engine(
             CompiledProcessPlan plan,
             ProcessContinuationState state,
-            ProcessActivation activation)
+            ProcessActivation activation,
+            bool deferTrace = false)
         {
+            if (deferTrace)
+                deferredTrace = new(state.Continuation);
+            else
+                trace = [];
             this.plan = plan;
             original = state;
             this.activation = activation;
@@ -4252,8 +4258,18 @@ public static partial class ProcessReferenceInterpreter
             RequestTerminalOutcomeId? requestOutcome = null,
             PortableValue? receiptReference = null)
         {
-            trace.Add(new(
-                trace.Count,
+            var sources = plan.SourceReferences(node);
+            // Choose by field presence, never event kind. Even malformed combinations must
+            // survive intact for projection and validation.
+            if (deferredTrace is not null && receiptReference is null
+                && !ProcessTraceEvent.HasInteraction(emission, emissionFingerprint, inputDisposition, inputReason,
+                    waitRegistrationId, processOccurrence, requestOutcome))
+            {
+                deferredTrace.Append(new(kind, token.Id, node, branchOrClause, detail, sources, operationOccurrence));
+                return;
+            }
+            var item = new ProcessTraceEvent(
+                deferredTrace?.Count ?? trace!.Count,
                 kind,
                 plan.DefinitionReference,
                 original.Continuation,
@@ -4263,7 +4279,7 @@ public static partial class ProcessReferenceInterpreter
                 branchOrClause,
                 emission,
                 detail,
-                plan.SourceReferences(node),
+                sources,
                 emissionFingerprint,
                 operationOccurrence,
                 inputDisposition,
@@ -4271,7 +4287,11 @@ public static partial class ProcessReferenceInterpreter
                 waitRegistrationId,
                 processOccurrence,
                 requestOutcome,
-                receiptReference));
+                receiptReference);
+            if (deferredTrace is null)
+                trace!.Add(item);
+            else
+                deferredTrace.Append(new() { Complete = item });
         }
 
         static ProcessTraceOccurrenceEvidence ChildOccurrence(ProcessChildState child) => new(
@@ -4387,7 +4407,8 @@ public static partial class ProcessReferenceInterpreter
                     activation.Id,
                     activation.Cause,
                     safePointNode,
-                    [.. trace]));
+                    trace is null ? [] : [.. trace]),
+                deferredTrace);
         }
 
         ProcessActivationDisposition DispositionFromTerminal() => terminal.Kind switch
