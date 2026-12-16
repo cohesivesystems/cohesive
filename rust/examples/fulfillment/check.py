@@ -74,6 +74,11 @@ def check(url, sql):
     def request(method, path, code, body=None):
         return send(url, method, path, code, body)
 
+    # Match both reference hosts for invalid identities, including decode errors.
+    valid = dict(requestId="invalid", orderId="fault", sku="widget", quantity=2)
+    for overrides in [dict(requestId=""), dict(orderId=""), dict(sku=None)]:
+        assert request("POST", "/fulfillment", 400, valid | overrides) == {"code": "InvalidRequest"}
+
     def run(order, code, expected):
         req = dict(requestId=order, orderId=order, sku="widget", quantity=2)
         admission = request("POST", "/fulfillment", 202, req)

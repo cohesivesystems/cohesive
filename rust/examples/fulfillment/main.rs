@@ -33,6 +33,9 @@ fn reply(code: Code, body: Json) -> Response {
 fn error(code: Code, kind: &str) -> Response {
     reply(code, json!({"code":kind}))
 }
+fn invalid_request() -> Response {
+    error(Code::BAD_REQUEST, "InvalidRequest")
+}
 fn fault() -> Response {
     error(Code::INTERNAL_SERVER_ERROR, "ExecutionFailed")
 }
@@ -73,7 +76,7 @@ async fn read(h: Host, id: String, view: View) -> Response {
 async fn admit(State(h): State<Host>, body: Bytes) -> Response {
     match serde_json::from_slice(&body) {
         Ok(request) => h.queue.admit(request).await,
-        Err(_) => Code::BAD_REQUEST.into_response(),
+        Err(_) => invalid_request(),
     }
 }
 

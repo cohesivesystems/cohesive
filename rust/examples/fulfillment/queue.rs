@@ -94,7 +94,7 @@ impl Queue {
             .iter()
             .any(|s| s.trim().is_empty() || s.contains('\0'))
         {
-            return Code::BAD_REQUEST.into_response();
+            return super::invalid_request();
         }
         let admitted = match self {
             Self::Local(local) => local.admit(request),
