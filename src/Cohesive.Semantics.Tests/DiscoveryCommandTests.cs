@@ -214,6 +214,23 @@ public sealed class DiscoveryCommandTests
         Assert.Contains("atomic-service", lookup(related, 0).Guidance);
     }
 
+    [Theory]
+    [InlineData("PostgresDeliveryOptions", "DeliverFrom", "RequestTimeout + 250 ms")]
+    [InlineData("RequestTimeout", "DeliverFrom", "RequestTimeout + 250 ms")]
+    [InlineData("RetryAfter", "DeliverFrom", "RequestTimeout + 250 ms")]
+    [InlineData("MaximumRetryDelay", "DeliverFrom", "cap must cover")]
+    [InlineData("outstanding", "RequestEffect", "Use Requires for predicates")]
+    public async Task DeliveryAliasesExposeTheSameConstraintsInCliAndMcp(string alias, string example, string hint)
+    {
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        var cli = await Run("snippet", alias);
+        Assert.Equal(0, cli.Exit);
+        Assert.Contains(hint, cli.Output);
+        Assert.Equal(tools.Learn(example: example).Content, cli.Output);
+        Assert.Equal(cli.Output, tools.Learn(example: alias).Content);
+        Assert.Contains(alias, tools.Learn("entity-delivery").Content);
+    }
+
     [Fact]
     public void PreviewAndErrorsGroupAliasesAndPointToTheProcessSeparately()
     {

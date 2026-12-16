@@ -37,9 +37,10 @@ internal static class SdkCatalog
     [
         new(Delivery, "Cohesive.Adapters.Postgres.Integrations",
             "Deliver durable HTTP requests from persisted entity state with RequestEffect and DeliverFrom.",
-            "recover recovery lost replies reply retry retries worker external provider idempotent background scheduling",
-            "Keep each returned RequestEffect handle. Its receipt guards determine eligibility. Bind each handle to a transport inside DeliverFrom and register the returned worker with services.AddHostedService. Calling RequestEffect alone schedules nothing. " +
-            "The host admits immutable input and stable keys. The provider must deduplicate requests and retain results. For a separate immutable intent use PersistInPostgres.\n\n" +
+            "recover recovery lost replies reply retry retries worker external provider idempotent background scheduling PostgresDeliveryOptions RequestTimeout RetryAfter MaximumRetryDelay outstanding lease",
+            "Use Requires for eligibility. Only pass outstanding for a direct Boolean intent field. Bind handles in DeliverFrom, then AddHostedService. " +
+            "Set RequestTimeout alone or allow RetryAfter at least 250 ms longer. Keep inputs and keys stable. Providers must deduplicate and retain results.\n\n" +
+            "For a separate immutable intent use PersistInPostgres. " +
             "Use a .NET 10 console project with a Microsoft.AspNetCore.App framework reference and the listed package. Set STUDIO_DB to a disposable PostgreSQL database. This studio demo drives the worker manually and simulates a lost reply before a dependent request.",
             "EntityDelivery.cs"),
         new(ProviderRequests, "Cohesive.Integrations",
@@ -153,8 +154,9 @@ internal static class SdkCatalog
         new(AtomicService, "CreatesFrom", "Create the card from a member. The Issue transition returns a bool."),
         new(AtomicService, "Storage.Postgres", "Group participating mappings under one transaction owner."),
         new(Delivery, "Requires", "State guards drive eligibility. Receipt checks run when applying a reply."),
-        new(Delivery, "RequestEffect", "Keep both handles for DeliverFrom. The second request consumes the first receipt."),
-        new(Delivery, "DeliverFrom", "Bind the RequestEffect handles. In a host register the worker as a hosted service instead of disposing it here."),
+        new(Delivery, "RequestEffect", "Use Requires for predicates. Omit outstanding unless selecting a direct Boolean intent field. Keep the handles for DeliverFrom.", "outstanding"),
+        new(Delivery, "DeliverFrom", "Register the worker as a hosted service in an application. Set RequestTimeout alone to derive the lease.",
+            "PostgresDeliveryOptions", "RequestTimeout", "RetryAfter", "MaximumRetryDelay"),
         new(Delivery, "PostgresEntityRepositoryMapping", "Bind the job entity to its existing PostgreSQL table."),
         new(ProviderRequests, "Request", "Declare typed success, terminal rejection and keyed recovery."),
         new(ProviderRequests, "BindIdempotentJson", "Bind submission and lookup to the same contract, including its rejection code."),

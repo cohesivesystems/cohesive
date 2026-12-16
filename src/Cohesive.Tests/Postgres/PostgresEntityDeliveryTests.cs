@@ -196,6 +196,78 @@ public sealed class PostgresEntityDeliveryTests
         new(new Handler(send)) { BaseAddress = new("https://example.test/") };
 
     [Fact]
+    public void OmittedLeaseTracksTimeoutAcrossRecordCopies()
+    {
+        var baseline = new PostgresDeliveryOptions();
+        Assert.Equal(TimeSpan.FromSeconds(1), baseline.RequestTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(2), baseline.RetryAfter);
+        var slow = baseline with { RequestTimeout = TimeSpan.FromSeconds(2) };
+        Assert.Equal(TimeSpan.FromMilliseconds(2250), slow.RetryAfter);
+        Assert.Null(slow.MaximumRetryDelay);
+        Assert.Equal(baseline.RetryAfter, (slow with { RequestTimeout = TimeSpan.FromSeconds(1) }).RetryAfter);
+        var custom = baseline with { RetryAfter = TimeSpan.FromSeconds(4) };
+        Assert.Equal(custom.RetryAfter, (custom with { RequestTimeout = slow.RequestTimeout }).RetryAfter);
+    }
+
+    [Fact]
+    public async Task ExplicitScheduleConflictsExplainBothOverridesBeforeDispatch()
+    {
+        await using var fixture = new Fixture(live: false);
+        using var client = Client((_, _) => throw new InvalidOperationException());
+        var timeout = TimeSpan.FromSeconds(2);
+        var minimum = TimeSpan.FromMilliseconds(2250);
+        var original = new PostgresDeliveryOptions
+        {
+            RetryAfter = TimeSpan.FromMilliseconds(1250),
+            MaximumRetryDelay = TimeSpan.FromMilliseconds(1250),
+            RequestTimeout = timeout
+        };
+        var conflict = Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, original));
+        Assert.Equal(nameof(original.RetryAfter), conflict.ParamName);
+        Assert.Equal(original.RetryAfter, conflict.ActualValue);
+        Assert.Contains(minimum.ToString(), conflict.Message);
+        Assert.Contains("Omit RetryAfter and MaximumRetryDelay", conflict.Message);
+
+        var automatic = new PostgresDeliveryOptions { RequestTimeout = timeout };
+        using var derived = fixture.Worker(client, automatic);
+        using var exact = fixture.Worker(client, original with { RetryAfter = minimum, MaximumRetryDelay = minimum });
+        var capped = automatic with { MaximumRetryDelay = minimum - TimeSpan.FromTicks(1) };
+        var cap = Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, capped));
+        Assert.Equal(nameof(original.MaximumRetryDelay), cap.ParamName);
+        Assert.Contains(minimum.ToString(), cap.Message);
+        var shortLease = automatic with { RetryAfter = minimum - TimeSpan.FromTicks(1) };
+        Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, shortLease));
+        var overflow = automatic with { RequestTimeout = TimeSpan.MaxValue };
+        var invalid = Assert.Throws<ArgumentOutOfRangeException>(() => fixture.Worker(client, overflow));
+        Assert.Equal(nameof(original.RequestTimeout), invalid.ParamName);
+    }
+
+    [Fact]
+    public void OutstandingDistinguishesStoredIntentFromGuardPredicates()
+    {
+        var jobs = new DomainModelBuilder().Entity<Job>("studio/intent");
+        var api = new Exports();
+        var record = jobs.Transition<Receipt, bool>(new("studio/finish"), new("1"), t => t
+            .Requires((j, _) => j.Rendered != "" && j.Published == "", (_, _) => false)
+            .Set(new("store-url"), j => j.Published, (_, r) => r.Reference).Return(true));
+        EntityRequestDefinition Bind(System.Linq.Expressions.Expression<Func<Job, bool>>? flag) =>
+            jobs.RequestEffect(api.Publish, j => j.PublishKey, j => new Input(j.Rendered),
+                record, j => j.Published, r => r.Reference, outstanding: flag).Definition;
+
+        var error = Assert.Throws<ArgumentException>("outstanding", () => Bind(j => j.Rendered != "" && j.Published == ""));
+        Assert.Contains("Requires", error.Message);
+        Assert.Contains("omit outstanding", error.Message);
+        var job = new Job("a", "one", "source", "key", false, "", "");
+        var guarded = Bind(null);
+        Assert.Equal(EntityRequestStatus.Waiting, guarded.Inspect(ObservationValue.FromObject(job)));
+        var ready = job with { Rendered = "movie" };
+        Assert.Equal(EntityRequestStatus.Ready, guarded.Inspect(ObservationValue.FromObject(ready)));
+        var latched = Bind(j => j.Publish);
+        Assert.Equal(EntityRequestStatus.NotRequested, latched.Inspect(ObservationValue.FromObject(ready)));
+        Assert.Equal(EntityRequestStatus.Ready, latched.Inspect(ObservationValue.FromObject(ready with { Publish = true })));
+    }
+
+    [Fact]
     public async Task InvalidPoliciesAndAmbientTransactionsFailBeforeDispatch()
     {
         await using var fixture = new Fixture(live: false);

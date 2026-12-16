@@ -176,7 +176,7 @@ public enum EffectRetentionFailure
 /// <summary>Declare an entity-backed obligation independently of worker and transport.</summary>
 public static class EntityEffects
 {
-    /// <summary>Lower a keyed request and derive necessary observation tests from the receipt transition.</summary>
+    /// <summary>Derive delivery eligibility from state conditions in the receipt transition's Requires guards. Omit outstanding unless a separate stored Boolean flag records intent. Put predicates in Requires.</summary>
     /// <param name="entity">Owning entity.</param>
     /// <param name="request">Request with stable identity, reconciliation and retained outcomes.</param>
     /// <param name="key">Immutable provider key.</param>
@@ -184,7 +184,7 @@ public static class EntityEffects
     /// <param name="record">Completion transition on this entity.</param>
     /// <param name="receipt">Entity text field, empty until the receipt commits.</param>
     /// <param name="reference">Provider reference on the typed result.</param>
-    /// <param name="outstanding">Latched intent flag. Omit only if every admitted row owes the request.</param>
+    /// <param name="outstanding">Optional direct Boolean field for latched intent, such as row => row.Requested. Omit for guard-derived eligibility.</param>
     /// <returns>Inspectable definition and typed completion handle.</returns>
     /// <exception cref="ArgumentException">Fields or transition subject are incompatible.</exception>
     /// <exception cref="NotSupportedException">The request, projection or guard cannot be represented safely.</exception>
@@ -210,7 +210,21 @@ public static class EntityEffects
         var providerKey = Direct(key);
         var target = Direct(receipt);
         var response = Direct(reference);
-        FieldPath? intent = outstanding == null ? null : Direct(outstanding);
+        FieldPath? intent = null;
+        if (outstanding is not null)
+        {
+            try
+            {
+                intent = Direct(outstanding);
+            }
+            catch (ArgumentException error)
+            {
+                throw new ArgumentException(
+                    "Use a direct Boolean intent field such as row => row.Requested. " +
+                    "For a predicate, put the state conditions in the completion transition's Requires guards " +
+                    "and omit outstanding. Delivery derives eligibility from those guards.", nameof(outstanding), error);
+            }
+        }
         if (target == providerKey || fields.Any(f => f.Source == target))
             throw new ArgumentException("The receipt cannot supply its own key or input.", nameof(receipt));
 

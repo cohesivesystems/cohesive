@@ -9,7 +9,7 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres.Integrations;
 
-/// <summary>Scheduling policy for one mapped entity partition. The due column is unmapped timestamptz metadata.</summary>
+/// <summary>Set RequestTimeout alone to derive the claim lease. RetryAfter must cover RequestTimeout plus 250 ms. MaximumRetryDelay must cover RetryAfter.</summary>
 public sealed record PostgresDeliveryOptions
 {
     /// <summary>Physical retry timestamp, initialized by the application when admitting work.</summary>
@@ -18,11 +18,29 @@ public sealed record PostgresDeliveryOptions
     public bool PersistParkReason { get; init; }
     /// <summary>Maximum rows claimed and delivered concurrently in one pass.</summary>
     public int Parallelism { get; init; } = 32;
-    /// <summary>Time from claim until the same row can be claimed again.</summary>
-    public TimeSpan RetryAfter { get; init; } = TimeSpan.FromSeconds(2);
-    /// <summary>Optional upper bound on the claim delay, at least RetryAfter. Equal values disable backoff.</summary>
+
+    static readonly TimeSpan RecordingMargin = TimeSpan.FromMilliseconds(250);
+    static readonly TimeSpan DefaultLease = TimeSpan.FromSeconds(2);
+    readonly TimeSpan? explicitLease;
+
+    // Keep the distinction through object initializers and record copies. Invalid
+    // timeouts are diagnosed by Validate, even when adding the margin would overflow.
+    TimeSpan MinimumLease => RequestTimeout > TimeSpan.MaxValue - RecordingMargin
+        ? TimeSpan.MaxValue : RequestTimeout + RecordingMargin;
+
+    /// <summary>Lease before another claim. Defaults to the greater of 2 s and RequestTimeout + 250 ms.
+    /// An explicit value must cover RequestTimeout + 250 ms and fit within MaximumRetryDelay if set.</summary>
+    public TimeSpan RetryAfter
+    {
+        get => explicitLease ?? (MinimumLease > DefaultLease ? MinimumLease : DefaultLease);
+        init => explicitLease = value;
+    }
+
+    /// <summary>Optional cap on backoff. Must be at least RetryAfter, including its derived default.
+    /// Set equal to RetryAfter for a fixed lease. Omit both to adapt to RequestTimeout.</summary>
     public TimeSpan? MaximumRetryDelay { get; init; }
-    /// <summary>Combined timeout for provider lookup and submission.</summary>
+    /// <summary>Combined lookup and submission timeout (default 1 s). Set this alone for automatic scheduling.
+    /// If setting RetryAfter explicitly, allow at least RequestTimeout + 250 ms for recording.</summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(1);
     /// <summary>Time between scans when idle or recovering from a transient database error.</summary>
     public TimeSpan IdleDelay { get; init; } = TimeSpan.FromMilliseconds(100);
@@ -31,14 +49,17 @@ public sealed record PostgresDeliveryOptions
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(Parallelism, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(Parallelism, mapping.MaximumBatchItems);
-        foreach (var (name, duration) in new[] { (nameof(RetryAfter), RetryAfter),
-            (nameof(RequestTimeout), RequestTimeout), (nameof(IdleDelay), IdleDelay) })
+        foreach (var (name, duration) in new[] { (nameof(RequestTimeout), RequestTimeout),
+            (nameof(RetryAfter), RetryAfter), (nameof(IdleDelay), IdleDelay) })
             if (duration.TotalMilliseconds is < 1 or > int.MaxValue)
                 throw new ArgumentOutOfRangeException(name, "Use a positive duration in milliseconds within Int32 range.");
-        if (RetryAfter - RequestTimeout < TimeSpan.FromMilliseconds(250))
-            throw new ArgumentOutOfRangeException(nameof(RetryAfter), "Allow at least 250 ms beyond RequestTimeout for recording.");
+        if (RetryAfter < MinimumLease)
+            throw new ArgumentOutOfRangeException(nameof(RetryAfter), RetryAfter,
+                $"RequestTimeout {RequestTimeout} needs RetryAfter of at least {MinimumLease} (includes 250 ms for recording). " +
+                "Omit RetryAfter and MaximumRetryDelay to derive the lease.");
         if (MaximumRetryDelay is { } maximum && maximum < RetryAfter)
-            throw new ArgumentOutOfRangeException(nameof(MaximumRetryDelay), "The cap must cover the initial claim lease.");
+            throw new ArgumentOutOfRangeException(nameof(MaximumRetryDelay), maximum,
+                $"The cap must cover RetryAfter {RetryAfter}. Omit MaximumRetryDelay to use the default backoff.");
         var due = PostgresSqlDialect.Identifier(DueColumn);
         if (due.Value is "delivery_key" or "delivery_attempts" ||
             mapping.VersionColumn.Value is "delivery_key" or "delivery_attempts" ||
