@@ -437,26 +437,27 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
             {
                 var field = mapping.Fields[fieldIndex];
                 var observed = write.Entity.Observation.GetField(field.FieldName);
-                Bind(PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(field.ScalarType, array: false),
-                    ToPostgresValue(observed, field));
+                BindField(parameters, index, observed, field);
             }
             else if (name == PostgresEntityRepositorySql.ObservationVersionBinding)
-                Bind(NpgsqlDbType.Bigint, write.Entity.Version);
+                Bind<long?>(parameters, index, NpgsqlDbType.Bigint, write.Entity.Version);
             else if (name == PostgresEntityRepositorySql.ExpectedConcurrencyBinding
                 && write.ExpectedConcurrencyToken is { } expected)
-                Bind(NpgsqlDbType.Xid, ParseXid(name, expected.Value));
+                Bind<uint?>(parameters, index, NpgsqlDbType.Xid, ParseXid(name, expected.Value));
             else
                 throw new InvalidOperationException($"PostgreSQL entity write template contains unsupported binding '{name}'.");
-        }
-
-        void Bind(NpgsqlDbType type, object value)
-        {
-            if (index == parameters.Count)
-                parameters.Add(new NpgsqlParameter { NpgsqlDbType = type, Value = value });
-            else
-                parameters[index].Value = value;
             index++;
         }
+    }
+
+    // The template fixes the CLR type even on a first write of SQL NULL. Nullable
+    // slots also let the command release all inputs before it is published for reuse.
+    static void Bind<T>(NpgsqlParameterCollection parameters, int index, NpgsqlDbType type, T value)
+    {
+        if (index == parameters.Count)
+            parameters.Add(new NpgsqlParameter<T> { NpgsqlDbType = type, TypedValue = value });
+        else
+            ((NpgsqlParameter<T>)parameters[index]).TypedValue = value;
     }
 
     // Canonical storage is retained only as a differential benchmark/reference realization.
@@ -587,31 +588,54 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         }
     }
 
-    internal static object ToPostgresValue(
-        ObservationValue value,
-        PostgresEntityRepositoryFieldBinding binding)
+    internal static void BindField(NpgsqlParameterCollection parameters, int index,
+        ObservationValue value, PostgresEntityRepositoryFieldBinding binding)
     {
-        if (value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined)
-            return DBNull.Value;
+        var type = PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(binding.ScalarType, array: false);
+        var absent = value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined;
+        void Set<T>(T input) => Bind(parameters, index, type, input);
+
         try
         {
-            return binding.ScalarType switch
+            switch (binding.ScalarType)
             {
-                PostgresRelationQueryScalarType.Boolean => value.GetBoolean(),
-                PostgresRelationQueryScalarType.Int32 => value.GetInt32(),
-                PostgresRelationQueryScalarType.Int64 => value.GetInt64(),
-                PostgresRelationQueryScalarType.Numeric => value.GetDecimal(),
-                PostgresRelationQueryScalarType.Text => SqlUtf8.RequireText(value.GetRequiredString(), binding.FieldName),
-                PostgresRelationQueryScalarType.Uuid => Guid.ParseExact(value.GetRequiredString(), "D"),
-                PostgresRelationQueryScalarType.Date => value.GetDateOnly(),
-                PostgresRelationQueryScalarType.Timestamp => DateTime.SpecifyKind(
-                    DateTime.ParseExact(value.GetRequiredString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
-                    DateTimeKind.Unspecified),
-                PostgresRelationQueryScalarType.TimestampWithTimeZone => value.GetDateTimeOffset().ToUniversalTime(),
-                PostgresRelationQueryScalarType.Bytea when value.Kind == ObservationValueKind.Bytes => value.Bytes.ToArray(),
-                PostgresRelationQueryScalarType.Bytea => throw new InvalidOperationException("A PostgreSQL bytea field requires a bytes observation value."),
-                _ => throw new ArgumentOutOfRangeException(nameof(binding), binding.ScalarType, "Unsupported PostgreSQL scalar type.")
-            };
+                case PostgresRelationQueryScalarType.Boolean:
+                    Set<bool?>(absent ? null : value.GetBoolean());
+                    break;
+                case PostgresRelationQueryScalarType.Int32:
+                    Set<int?>(absent ? null : value.GetInt32());
+                    break;
+                case PostgresRelationQueryScalarType.Int64:
+                    Set<long?>(absent ? null : value.GetInt64());
+                    break;
+                case PostgresRelationQueryScalarType.Numeric:
+                    Set<decimal?>(absent ? null : value.GetDecimal());
+                    break;
+                case PostgresRelationQueryScalarType.Text:
+                    Set(absent ? null : SqlUtf8.RequireText(value.GetRequiredString(), binding.FieldName));
+                    break;
+                case PostgresRelationQueryScalarType.Uuid:
+                    Set<Guid?>(absent ? null : Guid.ParseExact(value.GetRequiredString(), "D"));
+                    break;
+                case PostgresRelationQueryScalarType.Date:
+                    Set<DateOnly?>(absent ? null : value.GetDateOnly());
+                    break;
+                case PostgresRelationQueryScalarType.Timestamp:
+                    Set<DateTime?>(absent ? null : DateTime.SpecifyKind(
+                        DateTime.ParseExact(value.GetRequiredString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                        DateTimeKind.Unspecified));
+                    break;
+                case PostgresRelationQueryScalarType.TimestampWithTimeZone:
+                    Set<DateTimeOffset?>(absent ? null : value.GetDateTimeOffset().ToUniversalTime());
+                    break;
+                case PostgresRelationQueryScalarType.Bytea:
+                    if (!absent && value.Kind != ObservationValueKind.Bytes)
+                        throw new InvalidOperationException("A PostgreSQL bytea field requires a bytes observation value.");
+                    Set(absent ? null : value.Bytes.ToArray());
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(binding), binding.ScalarType, "Unsupported PostgreSQL scalar type.");
+            }
         }
         catch (Exception exception) when (exception is FormatException or InvalidOperationException or OverflowException)
         {

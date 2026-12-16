@@ -27,6 +27,49 @@ public sealed partial class PostgresRepositoryConformanceTests(ITestOutputHelper
     public sealed record WriteItem(string Id, string Tenant, int Units);
 
     [PostgresFact]
+    public async Task MappedParametersRoundTripNullThenValueThenNullOnOnePreparedCommand()
+    {
+        var id = Guid.NewGuid();
+        var day = new DateOnly(2026, 1, 2);
+        var local = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Unspecified);
+        var instant = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.FromHours(2));
+        byte[] bytes = [0, 42, 255];
+        (PostgresRelationQueryScalarType Type, ObservationValue Input, object Expected)[] fields =
+        [
+            (PostgresRelationQueryScalarType.Boolean, ObservationValue.FromBool(true), true),
+            (PostgresRelationQueryScalarType.Int32, ObservationValue.FromInt64(-123), -123),
+            (PostgresRelationQueryScalarType.Int64, ObservationValue.FromInt64(long.MaxValue), long.MaxValue),
+            (PostgresRelationQueryScalarType.Numeric, ObservationValue.FromDecimal(1.25m), 1.25m),
+            (PostgresRelationQueryScalarType.Text, ObservationValue.FromString("café"), "café"),
+            (PostgresRelationQueryScalarType.Uuid, ObservationValue.FromString(id.ToString("D")), id),
+            (PostgresRelationQueryScalarType.Date, ObservationValue.FromDateOnly(day), day),
+            (PostgresRelationQueryScalarType.Timestamp, ObservationValue.FromString(local.ToString("O")), local),
+            (PostgresRelationQueryScalarType.TimestampWithTimeZone, ObservationValue.FromDateTimeOffset(instant), instant.UtcDateTime),
+            (PostgresRelationQueryScalarType.Bytea, ObservationValue.FromBytes(bytes), bytes)
+        ];
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable(ConnectionVariable)!);
+        await using var connection = await db.OpenConnectionAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT " + string.Join(", ", Enumerable.Range(1, fields.Length).Select(i => $"${i}"));
+        foreach (var present in new[] { false, true, false })
+        {
+            for (var i = 0; i < fields.Length; i++)
+                PostgresEntityRepository.BindField(command.Parameters, i,
+                    present ? fields[i].Input : ObservationValue.Null, new("Field", "field", fields[i].Type));
+            if (!command.IsPrepared)
+                await command.PrepareAsync();
+            await using (var reader = await command.ExecuteReaderAsync())
+            {
+                Assert.True(await reader.ReadAsync());
+                for (var i = 0; i < fields.Length; i++)
+                    Assert.Equal(present ? fields[i].Expected : DBNull.Value, reader.GetValue(i));
+            }
+            PostgresNpgsqlExecution.ClearInputs(command);
+            Assert.All(command.Parameters, parameter => Assert.Null(parameter.Value));
+        }
+    }
+
+    [PostgresFact]
     public async Task OverlappingWritesRebindAcrossConnectorsAndRollback()
     {
         var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable(ConnectionVariable)!)
