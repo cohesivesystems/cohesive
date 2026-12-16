@@ -1,11 +1,12 @@
 import Cohesive.Infra
+import Cohesive.Realization
 import Cohesive.Portable.ApplicationJson
 
 /-!
 # Deploy a verified application
 
 Keep deployment policy out of the application. This first construction runs
-optimistic entity updates and serial workflow replay on one PostgreSQL database.
+optimistic entity updates and serial workflow replay with a PostgreSQL coordinator.
 A bounded polling queue has a separate, explicitly accepted failure boundary.
 -/
 namespace Cohesive.Infra
@@ -82,8 +83,10 @@ structure Infrastructure where
   id : String
   /-- Positive exact revision of this composition. -/
   revision : Nat
-  /-- One database for all entities and step receipts. -/
+  /-- Coordinator and default authority for entities and their step receipts. -/
   storage : Postgres
+  /-- Optional secondary authority with co-located receipts and explicit mixed reads. -/
+  cosmos? : Option Realization.Cosmos := none
   /-- How entity writes are serialized. -/
   entities : EntityExecution
   /-- How workflow progress is recovered. -/
@@ -165,6 +168,16 @@ def Deployment.exportVerified (d : Deployment) : IO Unit := do
   let gaps := d.diagnostics
   unless gaps.isEmpty do
     throw (IO.userError s!"deployment blocked { (Lean.toJson gaps).compress }")
+  if let some remote := d.infrastructure.cosmos? then
+    let some module := d.application.entities.find? (·.root.id == remote.binding.subject.id)
+      | throw (IO.userError "unknown remote root")
+    let .declared entity _ := module.root | throw (IO.userError "expected declared remote entity")
+    if let .error why := Realization.qualify ⟨entity.id, entity.revision⟩ Realization.remoteStore [remote.binding] then
+      throw (IO.userError (Lean.toJson why).compress)
+    unless module.creates.isEmpty && Get.validPartition remote.database &&
+        Get.validPartition remote.container && 0 < remote.rows && remote.rows ≤ 1000 &&
+        0 < remote.bytes && remote.bytes ≤ 8388608 do
+      throw (IO.userError "unsupported remote creation, container or acquisition limit")
   let program ← d.application.verifiedModel
   IO.println (Lean.toJson (DeploymentSpec.mk deploymentProfile d.infrastructure program)).compress
 

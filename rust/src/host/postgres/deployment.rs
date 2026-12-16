@@ -73,6 +73,7 @@ pub struct PostgresDeployment {
     app: Application,
     rules: Vec<infra::Rule>,
     sources: super::Sources,
+    remote: Option<(String, Vec<usize>)>,
 }
 
 impl PostgresDeployment {
@@ -97,6 +98,12 @@ impl PostgresDeployment {
         let program = crate::plan::package_raw(spec.program)?;
         let app = Application::load(program.as_bytes())?;
         binding.validate(&app)?;
+        let remote = binding
+            .infrastructure
+            .cosmos
+            .as_ref()
+            .map(|r| app.remote_reads(r))
+            .transpose()?;
         let (app, rules) = qualification::bind(app)?;
         let sources = PostgresApplication::sources(&app)?;
         Ok(Self {
@@ -104,6 +111,7 @@ impl PostgresDeployment {
             app,
             rules,
             sources,
+            remote,
         })
     }
 
@@ -116,7 +124,46 @@ impl PostgresDeployment {
     /// # Errors
     /// Rejects unsupported connection settings.
     pub fn connect(self, url: &str) -> Result<PostgresApplication> {
+        if self.remote.is_some() {
+            return Err("missing Cosmos connection".into());
+        }
         PostgresApplication::connect(url, self.app, self.rules, self.sources, Some(self.binding))
+    }
+
+    /// Bind the secondary resource to a local emulator gateway.
+    /// # Errors
+    /// Rejects undeclared connections, missing resources and unsupported URLs.
+    pub fn connect_mixed(
+        self,
+        url: &str,
+        connection: &str,
+        port: u16,
+    ) -> Result<PostgresApplication> {
+        let (root, reads) = self.remote.ok_or("no secondary binding")?;
+        let mut app = PostgresApplication::connect(
+            url,
+            self.app,
+            self.rules,
+            self.sources,
+            Some(self.binding),
+        )?;
+        let spec = app
+            .deployment
+            .as_ref()
+            .and_then(|d| d.infrastructure.cosmos.as_ref())
+            .ok_or("missing placement")?;
+        if port == 0 || spec.binding.offer.connection != connection {
+            return Err("wrong Cosmos connection".into());
+        }
+        app.remote = Some(super::cosmos::Remote::new(
+            spec,
+            root,
+            app.pin(),
+            app.partition(),
+            reads,
+            port,
+        ));
+        Ok(app)
     }
 }
 

@@ -169,3 +169,91 @@ async fn live_workflow_replay() {
         1
     );
 }
+
+#[tokio::test]
+#[ignore = "requires the mixed deployment and injected lost reply in examples/realization.py"]
+async fn live_mixed_replay() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let model = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let port = std::env::var("COHESIVE_INVENTORY_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let open = || {
+        PostgresDeployment::load(&model)
+            .unwrap()
+            .connect_mixed(&url, "inventory", port)
+            .unwrap()
+    };
+    let database = open();
+    database.verify().await.unwrap();
+    let inventory = database.remote.as_ref().unwrap();
+    let (key, before) = inventory
+        .snapshot()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(_, row)| row["available"].as_i64().unwrap() > 0)
+        .unwrap();
+    // The inventory transition is intentionally private to the workflow.
+    // Exercise the same operation under a direct occurrence for this fault test.
+    let (index, plan) = database
+        .app
+        .ops
+        .iter()
+        .enumerate()
+        .find_map(|(i, op)| match &op.action {
+            Action::Command(plan) if plan.operation == "fulfillment/reserve" => Some((i, plan)),
+            _ => None,
+        })
+        .unwrap();
+    let adjust = |n| plan.command_row(json!({"quantity":n})).unwrap();
+    let one = adjust(1);
+    let two = adjust(2);
+    let id = Occurrence::direct("lost-mixed");
+    let error = database
+        .execute_step(id, index, &key, &one)
+        .await
+        .unwrap_err();
+    assert!(error.contains("publication unconfirmed"), "{error}");
+    database.pool.close().await;
+    drop(database);
+
+    let fresh = open();
+    fresh.verify().await.unwrap();
+    let result = fresh
+        .execute_step(id, index, &key, &one)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result["after"]["available"],
+        before["available"].as_i64().unwrap() - 1
+    );
+    assert_eq!(result["emissions"][0]["type"], "fulfillment/stock-reserved");
+    assert_eq!(
+        fresh
+            .remote
+            .as_ref()
+            .unwrap()
+            .point(&key)
+            .await
+            .unwrap()
+            .unwrap(),
+        result["after"]
+    );
+    assert!(
+        fresh
+            .execute_step(id, index, &key, &two)
+            .await
+            .unwrap_err()
+            .contains("different intent")
+    );
+    assert!(
+        fresh
+            .command_once(id.instance, "submit", "order", json!({}))
+            .await
+            .unwrap_err()
+            .contains("different authority")
+    );
+}

@@ -4,6 +4,8 @@ The [Lean application](../../../lean/Examples/Benchmark.lean) runs on PostgreSQL
 through a native Rust host. This is a development baseline for
 [#725](https://github.com/cohesivesystems/cohesive/issues/725).
 The service runs without Aspire, .NET, Lean or an evaluator at runtime.
+This page describes the PostgreSQL-only profile. For inventory in Cosmos,
+see [mixed storage and external requests](../REALIZATION.md).
 
 The [reserve transition](../../../lean/Examples/Shared/StockEvents.lean)
 records `StockReserved` and, on depletion, `StockDepleted` in the same

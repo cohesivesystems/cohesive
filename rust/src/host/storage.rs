@@ -152,8 +152,18 @@ pub(super) struct Occurrence<'a> {
 }
 
 impl<'a> Occurrence<'a> {
+    const DIRECT: i64 = -1;
+
     pub fn direct(instance: &'a str) -> Self {
-        Self { instance, step: -1 }
+        Self {
+            instance,
+            step: Self::DIRECT,
+        }
+    }
+
+    #[cfg(feature = "databases")]
+    pub fn is_direct(self) -> bool {
+        self.step == Self::DIRECT
     }
 }
 
@@ -168,6 +178,11 @@ pub(super) struct Request<'a> {
 /// The deployment pins operation revisions, root schema and partition.
 /// Values below are the remaining exact replay identity and retained result.
 #[derive(Clone)]
+#[cfg_attr(
+    feature = "databases",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub(super) struct Receipt {
     pub root: String,
     pub key: String,

@@ -27,6 +27,8 @@ mod model;
 pub(crate) mod query;
 mod reads;
 #[cfg(feature = "host")]
+pub(crate) mod realization;
+#[cfg(feature = "host")]
 pub(crate) mod schedule;
 pub(crate) mod strict;
 mod transitions;

@@ -32,6 +32,8 @@ pub struct StorageQualification {
     #[serde(skip_serializing_if = "Option::is_none")]
     deployment: Option<Binding>,
     settings: Settings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secondary: Option<Json>,
     drift: Vec<infra::Gap>,
 }
 
@@ -70,7 +72,8 @@ impl StorageQualification {
 const TABLES: &str = "
     WITH required(name, keys) AS (VALUES
         ('entities', ARRAY['root','key']), ('receipts', ARRAY['instance','step']),
-        ('invocations', ARRAY['instance']), ('deployment', ARRAY[]::text[]))
+        ('invocations', ARRAY['instance']), ('direct_routes', ARRAY['instance']),
+        ('deployment', ARRAY[]::text[]))
     SELECT r.name, c.oid IS NOT NULL AND (cardinality(r.keys) = 0 OR EXISTS (
         SELECT FROM pg_catalog.pg_index i
         WHERE i.indrelid = c.oid AND i.indisprimary AND i.indisvalid AND i.indimmediate
@@ -131,16 +134,21 @@ impl PostgresApplication {
         };
         tx.commit().await.map_err(database)?;
 
+        // Mixed deployments split invocation identity between workflow
+        // admissions and direct command routes. Both must survive replay.
+        let invocations = |probe: &dyn Fn(&str) -> bool| {
+            probe("invocations") && (self.remote.is_none() || probe("direct_routes"))
+        };
         let observed = |check: &Check| match check {
             Check::DeploymentPin => pinned,
             Check::Writable => settings.writable,
             Check::EntityKey => keyed("entities"),
             Check::ReceiptKey => keyed("receipts"),
-            Check::InvocationKey => keyed("invocations"),
+            Check::InvocationKey => invocations(&keyed),
             Check::LoggedDeployment => logged("deployment"),
             Check::LoggedEntities => logged("entities"),
             Check::LoggedReceipts => logged("receipts"),
-            Check::LoggedInvocations => logged("invocations"),
+            Check::LoggedInvocations => invocations(&logged),
             Check::Fsync => settings.fsync,
             Check::SynchronousCommit => settings.synchronous_commit == "on",
         };
@@ -157,7 +165,18 @@ impl PostgresApplication {
                 rule: rule.clone(),
             })
             .collect();
+        let secondary = if let Some(remote) = &self.remote {
+            let rows = remote.snapshot().await?;
+            Some(
+                serde_json::json!({"subject": remote.root, "observedRows": rows.len(),
+                "commit": "conditional-item-replace", "consistency": "independent",
+                "assumption": "dedicated Cosmos item retains acknowledged state and receipts"}),
+            )
+        } else {
+            None
+        };
         Ok(StorageQualification {
+            secondary,
             profile: infra::PROFILE,
             model: self.app.revision.clone(),
             partition: self.app.partition.clone(),

@@ -1,6 +1,7 @@
 //! PostgreSQL interpretation for a single pinned application on an isolated
 //! database. Each command commits independently with an immutable receipt.
-//! Catalog queries run in memory on one ordered, statement-consistent snapshot.
+//! Catalog queries run in memory over one PostgreSQL statement snapshot,
+//! optionally combined with an explicitly independent remote observation.
 //! This profile has no recovery scheduler or transparent mutation retries.
 use super::storage::{Candidate, Occurrence, Receipt, Request, Result, Store, object, opaque};
 use crate::{
@@ -26,6 +27,7 @@ fn database(error: sqlx::Error) -> String {
     )
 }
 
+mod cosmos;
 mod deployment;
 pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
@@ -43,6 +45,7 @@ pub struct PostgresApplication {
     rules: Vec<infra::Rule>,
     sources: Sources,
     deployment: Option<Binding>,
+    remote: Option<cosmos::Remote>,
 }
 
 impl PostgresApplication {
@@ -89,6 +92,7 @@ impl PostgresApplication {
             sources,
             rules,
             deployment,
+            remote: None,
         })
     }
 
@@ -98,17 +102,30 @@ impl PostgresApplication {
     }
 
     fn pin(&self) -> Json {
-        json!({"model":self.app.revision,"partition":self.app.partition,"format":2})
+        let mut pin = json!({"model":self.app.revision,"partition":self.app.partition,"format":2});
+        if let Some(spec) = self
+            .deployment
+            .as_ref()
+            .and_then(|d| d.infrastructure.cosmos.as_ref())
+        {
+            pin["cosmos"] = json!(spec);
+        }
+        pin
     }
 
-    /// Install dedicated tables and load rows atomically. Each tuple names a
+    /// Install the PostgreSQL tables atomically. Remote provisioning is separate. Each tuple names a
     /// point read for the root, the local identity and its complete state.
     /// A second initialization fails without replacing any existing data.
     pub async fn initialize(&self, rows: Vec<(&str, String, Json)>) -> Result<()> {
         let mut values = Vec::with_capacity(rows.len());
+        let mut secondary = Vec::new();
         for (method, id, value) in rows {
             let (root, body) = self.app.seed(method, &id, value)?;
-            values.push(json!({"root":root,"key":id,"body":body}));
+            if self.remote.as_ref().is_some_and(|r| r.root == root) {
+                secondary.push((id, body));
+            } else {
+                values.push(json!({"root":root,"key":id,"body":body}));
+            }
         }
         let mut tx = self.pool.begin().await.map_err(database)?;
         // Refuse a mismatched target before creating the first object.
@@ -161,6 +178,18 @@ impl PostgresApplication {
         .execute(&mut *tx)
         .await
         .map_err(database)?;
+        if let Some(remote) = &self.remote {
+            // Direct occurrence IDs share one namespace across stores. Fence the
+            // route before dispatch so a lost response cannot be retried elsewhere.
+            sqlx::query(
+                "CREATE TABLE cohesive.direct_routes (
+                instance text COLLATE \"C\" PRIMARY KEY, root text COLLATE \"C\" NOT NULL)",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+            remote.initialize(secondary).await?;
+        }
         tx.commit().await.map_err(database)
     }
 
@@ -184,18 +213,22 @@ impl PostgresApplication {
         };
         let plan = self.app.root(op.root);
         let value: Option<Json> =
-            sqlx::query_scalar("SELECT body FROM cohesive.entities WHERE root=$1 AND key=$2")
-                .bind(&plan.entity)
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(database)?;
+            if let Some(remote) = self.remote.as_ref().filter(|r| r.root == plan.entity) {
+                remote.point(key).await?
+            } else {
+                sqlx::query_scalar("SELECT body FROM cohesive.entities WHERE root=$1 AND key=$2")
+                    .bind(&plan.entity)
+                    .bind(key)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(database)?
+            };
         value
             .map(|v| Ok(json!(q.project(&self.app.decode(plan, key, v)?))))
             .transpose()
     }
 
-    /// Evaluate a named catalog query in memory over one statement snapshot.
+    /// Evaluate the catalog over a PostgreSQL snapshot and any approved independent read.
     /// Fail the whole read if its declared sources exceed 20,000 rows in total.
     pub async fn query(&self, method: &str, args: Json) -> Result<Vec<Json>> {
         let i = self.app.method(method)?;
@@ -214,6 +247,7 @@ impl PostgresApplication {
         let names: Vec<_> = roots
             .iter()
             .map(|&r| self.app.root(r).entity.as_str())
+            .filter(|id| !self.remote.as_ref().is_some_and(|r| r.root == *id))
             .collect();
         let mut tables = vec![Vec::new(); roots.len()];
         // Separate acquisition budget from endpoint result limits. Never
@@ -230,11 +264,24 @@ impl PostgresApplication {
             remaining = remaining
                 .checked_sub(1)
                 .ok_or_else(|| format!("{}: snapshot exceeds {SNAPSHOT_ROWS} rows", q.id()))?;
-            let j = names
+            let j = roots
                 .iter()
-                .position(|n| *n == root)
+                .position(|&r| self.app.root(r).entity == root)
                 .ok_or("unexpected query source")?;
             tables[j].push(self.app.decode(self.app.root(roots[j]), &key, body)?);
+        }
+        drop(stream);
+        if let Some(remote) = self.remote.as_ref().filter(|r| r.reads.contains(&i)) {
+            let j = roots
+                .iter()
+                .position(|&r| self.app.root(r).entity == remote.root)
+                .ok_or("unresolved remote scan")?;
+            for (key, body) in remote.snapshot().await? {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or("mixed snapshot row limit exceeded")?;
+                tables[j].push(self.app.decode(self.app.root(roots[j]), &key, body)?);
+            }
         }
         q.evaluate_rows(&args, &tables)
     }
@@ -296,10 +343,45 @@ impl PostgresApplication {
         args: Json,
     ) -> Result<Option<Json>> {
         let (i, cmd) = self.app.direct(method, args)?;
-        self.app
-            .operation(Occurrence::direct(instance), i, key, &cmd)?
-            .execute(self)
+        self.execute_step(Occurrence::direct(instance), i, key, &cmd)
             .await
+    }
+
+    async fn execute_step(
+        &self,
+        id: Occurrence<'_>,
+        index: usize,
+        key: &str,
+        cmd: &Row,
+    ) -> Result<Option<Json>> {
+        let op = self.app.operation(id, index, key, cmd)?;
+        if self.remote.is_some() && id.is_direct() {
+            let claimed = sqlx::query(
+                "INSERT INTO cohesive.direct_routes(instance,root)
+                VALUES ($1,$2) ON CONFLICT DO NOTHING",
+            )
+            .bind(id.instance)
+            .bind(op.request.root)
+            .execute(&self.pool)
+            .await
+            .map_err(database)?;
+            if claimed.rows_affected() == 0 {
+                let root: String =
+                    sqlx::query_scalar("SELECT root FROM cohesive.direct_routes WHERE instance=$1")
+                        .bind(id.instance)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(database)?;
+                if root != op.request.root {
+                    return Err("operation occurrence reused with different authority".into());
+                }
+            }
+        }
+        if let Some(remote) = self.remote.as_ref().filter(|r| r.root == op.request.root) {
+            op.execute(remote).await
+        } else {
+            op.execute(self).await
+        }
     }
 
     /// Run a finite serial workflow once under a durable occurrence. A
@@ -458,8 +540,7 @@ impl StepExecutor<String> for Execution<'_> {
         match command {
             Some(cmd) => Ok(self
                 .0
-                .app
-                .operation(
+                .execute_step(
                     Occurrence {
                         instance: self.1,
                         step: slot as i64,
@@ -467,8 +548,7 @@ impl StepExecutor<String> for Execution<'_> {
                     op,
                     key,
                     cmd,
-                )?
-                .execute(self.0)
+                )
                 .await?
                 .is_some_and(|v| v["applied"] == true)),
             None => Ok(self.0.point(op, key).await?.is_some()),

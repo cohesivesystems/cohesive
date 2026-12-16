@@ -1,6 +1,6 @@
 import Examples.Shared.StockEvents
 import Examples.Availability
-
+import Cohesive.Realization
 /-! Order fulfillment in a fixed local scope. The host supplies admission identity,
 receipt storage and the public HTTP envelopes. All business branches live here. -/
 open Cohesive Cohesive.Portable
@@ -129,5 +129,9 @@ def service : Application where
     .jsonLines "reservation" byId ]
 
 #guard service.checkLinks.isOk
+
+/-- Only the display query may combine independently observed order and stock data.
+The workflow guards require a single source. -/
+def independentReads := [Realization.independent details]
 
 end Benchmark

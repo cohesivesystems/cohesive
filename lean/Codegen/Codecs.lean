@@ -87,8 +87,12 @@ private def runtimeNames : List Name := dispatchNames ++ browserNames ++
    ``Wire.Runtime.Snapshot, ``Cohesive.Catalog.QueryError,
    ``Wire.Runtime.QueryFailure, ``Wire.Runtime.QueryResult, ``Wire.Runtime.Observed, ``Wire.Runtime.Simulation]
 
+private def realizationNames : List Name :=
+  [``Cohesive.Realization.Feature, ``Cohesive.Realization.Offer, ``Cohesive.Realization.Binding,
+   ``Cohesive.Realization.Rejection, ``Cohesive.Realization.HttpSpec]
+
 private def infraNames : List Name :=
-  [``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
+  [``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
    ``Cohesive.Infra.Durability, ``Cohesive.Infra.Isolation, ``Cohesive.Infra.Postgres,
    ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.LocalAdmission,
@@ -130,7 +134,7 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
     return "(" ++ (← rustType e.appFn!.appArg! params) ++ ", " ++ (← rustType e.appArg! params) ++ ")"
   if let .const n _ := e.getAppFn then
     if names.contains n || nativeName n || placementNames.contains n || runtimeNames.contains n ||
-        infraNames.contains n then
+        infraNames.contains n || realizationNames.contains n then
       let args ← e.getAppArgs.mapM fun arg => rustType arg params
       if args.isEmpty then return rustName n
       return rustName n ++ "<" ++ String.intercalate ", " args.toList ++ ">"
@@ -147,7 +151,7 @@ private def derives (n : Name) : String :=
         ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
     else if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
-    else if infraNames.contains n || [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
+    else if realizationNames.contains n || infraNames.contains n || [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
         ``Wire.Entity, ``Wire.Reference, ``Wire.Expr].contains n then "Clone, "
     else ""
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
@@ -232,7 +236,7 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
         return some "serde_json::Value"
       return some (← rustType type (xs.extract 0 info.numParams))) | continue
     let vis := if journalNames.contains info.name || runtimeNames.contains info.name ||
-        infraNames.contains info.name then "pub(crate) " else "pub(in crate::plan) "
+        infraNames.contains info.name || realizationNames.contains info.name then "pub(crate) " else "pub(in crate::plan) "
     lines := lines.push (member info.name field ty vis)
   return lines
 
@@ -441,8 +445,15 @@ private def runtimeModule : MetaM String := do
 -- supplied by a client can change which observations the host requires.
 private def infraModule : MetaM String := do
   let decls ← infraNames.mapM declaration
-  return "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
-    "use super::Capability;\nuse serde::{Deserialize, Serialize};\n" ++
+  let common ← realizationNames.mapM declaration
+  return "#[cfg(feature = \"host\")]\npub(crate) mod realization {\n" ++
+    "use super::Target;\nuse serde::{Deserialize, Serialize};\n" ++
+    "pub(crate) const HTTP: &str = " ++ reprStr Cohesive.Realization.httpProfile ++ ";\n" ++
+    "pub(crate) const REPEATABLE: &str = " ++ reprStr (toJson Cohesive.Realization.repeatable).compress ++ ";\n" ++
+    String.intercalate "\n" common ++ "}\n" ++
+    "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
+    "use super::{Capability,Target,realization::Binding};\nuse serde::{Deserialize, Serialize};\n" ++
+    "pub(crate) const REMOTE: &str = " ++ reprStr (toJson Cohesive.Realization.remoteStore).compress ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
     "pub(crate) const ADMISSION_LIMIT: u64 = " ++ toString Cohesive.Infra.admissionLimit ++ ";\n" ++
     "pub(crate) const PROFILE: &str = " ++ reprStr Cohesive.Infra.postgresProfile ++ ";\n" ++

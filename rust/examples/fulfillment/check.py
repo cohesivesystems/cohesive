@@ -108,6 +108,17 @@ def check(url, sql):
     print("PostgreSQL compensation, success, replay, admission limit and receipt rollback passed")
 
 
+def qualify(test, url, artifact):
+    result = subprocess.run(["cargo", "test", "--locked", "--features", "databases", "--lib",
+                             test, "--", "--ignored"], cwd=ROOT / "rust",
+                            env=dict(os.environ, COHESIVE_STORAGE_TEST_URL=url,
+                                     COHESIVE_STORAGE_TEST_MODEL=str(artifact.resolve())),
+                            stdout=subprocess.PIPE, text=True)
+    print(result.stdout)
+    result.check_returncode()
+    assert "1 passed" in result.stdout, test
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--storage", action="store_true", help="run the Rust operation conformance suite")
@@ -115,19 +126,9 @@ def main():
     parser.add_argument("--host", type=Path, default=ROOT / "rust/target/release/examples/fulfillment")
     parser.add_argument("--artifact", type=Path, default=ROOT / "rust/target/benchmark.cohesive")
     args = parser.parse_args()
-    def qualify(test, url):
-        result = subprocess.run(["cargo", "test", "--locked", "--features", "databases", "--lib",
-                                 test, "--", "--ignored"], cwd=ROOT / "rust",
-                                env=dict(os.environ, COHESIVE_STORAGE_TEST_URL=url,
-                                         COHESIVE_STORAGE_TEST_MODEL=str(args.artifact.resolve())),
-                                stdout=subprocess.PIPE, text=True)
-        print(result.stdout)
-        result.check_returncode()
-        assert "1 passed" in result.stdout, test
-
     if args.storage:
         with temporary_postgres("postgres:17-alpine") as (url, _):
-            qualify("live_storage_contract", url)
+            qualify("live_storage_contract", url, args.artifact)
     seed = dict(orders=[dict(id="submitted", status="Submitted"),
                         dict(id="Café 1", status="Submitted"), dict(id="fault", status="Draft")],
                 inventory=[dict(sku="widget", available=5)], reservations=[])
@@ -210,7 +211,7 @@ def main():
             with serve(args, tmp, url, seed, small) as base:
                 check(base, sql)
             if args.storage:
-                qualify("live_workflow_replay", url)
+                qualify("live_workflow_replay", url, args.artifact)
             refuse("--seed", file, setup=True)
             report = inspect()
             assert report == inspect()

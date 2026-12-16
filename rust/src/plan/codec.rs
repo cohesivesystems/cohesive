@@ -2652,14 +2652,88 @@ pub(crate) mod runtime {
     }
 }
 
+#[cfg(feature = "host")]
+pub(crate) mod realization {
+    use super::Target;
+    use serde::{Deserialize, Serialize};
+    pub(crate) const HTTP: &str = "repeatable-http/1";
+    pub(crate) const REPEATABLE: &str = "[\"sideEffectFree\",\"pinnedDataset\"]";
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Feature {
+        #[serde(rename = "boundedRead")]
+        BoundedRead,
+        #[serde(rename = "conditionalReceipt")]
+        ConditionalReceipt,
+        #[serde(rename = "pinnedDataset")]
+        PinnedDataset,
+        #[serde(rename = "retainedReceipts")]
+        RetainedReceipts,
+        #[serde(rename = "sideEffectFree")]
+        SideEffectFree,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Offer {
+        pub(crate) provider: Target,
+        pub(crate) connection: String,
+        pub(crate) provides: Vec<Feature>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Binding {
+        pub(crate) subject: Target,
+        pub(crate) offer: Offer,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Rejection {
+        #[serde(rename = "ambiguous")]
+        Ambiguous,
+        #[serde(rename = "incompatible")]
+        Incompatible,
+        #[serde(rename = "missing")]
+        Missing,
+        #[serde(rename = "unsupported")]
+        Unsupported,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>, S: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct HttpSpec<F, S> {
+        pub(crate) profile: String,
+        pub(crate) binding: Binding,
+        pub(crate) contract: F,
+        pub(crate) dataset: String,
+        pub(crate) path: String,
+        #[serde(rename = "timeoutMs")]
+        pub(crate) timeout_ms: u64,
+        pub(crate) bytes: u64,
+        pub(crate) program: S,
+    }
+}
 #[cfg(feature = "databases")]
 pub(crate) mod infra {
-    use super::Capability;
+    use super::{Capability, Target, realization::Binding};
     use serde::{Deserialize, Serialize};
+    pub(crate) const REMOTE: &str = "[\"conditionalReceipt\",\"retainedReceipts\",\"boundedRead\"]";
     pub(crate) const DEPLOYMENT: &str = "postgres-serial/1";
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/1";
     pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"}]";
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Cosmos {
+        pub(crate) binding: Binding,
+        pub(crate) database: String,
+        pub(crate) container: String,
+        pub(crate) independent: Vec<Target>,
+        pub(crate) rows: u64,
+        pub(crate) bytes: u64,
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) enum Check {
         #[serde(rename = "deploymentPin")]
@@ -2768,6 +2842,12 @@ pub(crate) mod infra {
         pub(crate) id: String,
         pub(crate) revision: u64,
         pub(crate) storage: Postgres,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) cosmos: Option<Cosmos>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,
         pub(crate) admission: LocalAdmission,

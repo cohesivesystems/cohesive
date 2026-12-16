@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+pub(crate) mod connection;
 mod http;
 #[cfg(unix)]
 mod journal;

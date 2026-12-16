@@ -95,17 +95,25 @@ private def projection {fields : Shape} (expr : Expr a b (object fields)) :
     throw "request mappings require arithmetic in a verified command"
   return Wire.columns (← IR.Transition.eventFields expr)
 
+/-- Lower the advertised operation independently of its client or provider. -/
+def schema (r : RequestContract) : Except String Wire.RequestSchema := do
+  let (contract, _) ← (lowerSchema r).run {}
+  return contract
+where
+  lowerSchema (r : RequestContract) : IR.Lower Wire.RequestSchema := do
+    for fields in [r.input, r.output, r.errors] do IR.admit false fields
+    let input ← Wire.fields false r.input
+    let output ← Wire.fields false r.output
+    let errors ← Wire.fields false r.errors
+    return ⟨⟨r.id, r.revision⟩, input, output, errors, (← get).toList.map Prod.snd⟩
+
 private def link (plan : Interaction root cmd result publishes r) (program : Lean.Json) :
     IR.Lower (Wire.InteractionSpec Lean.Json) := do
-  for fields in [r.input, r.output, r.errors] do IR.admit false fields
-  let input ← Wire.fields false r.input
-  let output ← Wire.fields false r.output
-  let errors ← Wire.fields false r.errors
-  let enums := (← get).toList.map Prod.snd
+  let contract ← liftM (schema r)
   let payload ← projection plan.payload
   let success ← projection plan.success.arguments
   let failure ← projection plan.failure.arguments
-  return ⟨Wire.requestProfile, ⟨⟨r.id, r.revision⟩, input, output, errors, enums⟩, plan.settlement,
+  return ⟨Wire.requestProfile, contract, plan.settlement,
     payload, success, failure, program⟩
 
 /-- Compile the three verified commands and their immutable bindings together.

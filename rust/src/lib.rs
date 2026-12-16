@@ -52,6 +52,8 @@ pub use plan::query::live::{
     LiveQuery, QueryCommand, QueryDialect, QueryDriver, QueryLimits, QueryParameter,
 };
 #[cfg(feature = "host")]
+pub use plan::realization::HttpInteraction;
+#[cfg(feature = "host")]
 pub use plan::schedule::Schedule;
 
 #[cfg(any(test, not(feature = "host")))]

@@ -3,9 +3,9 @@
 //! All commands go through the regular application linker and decision engine.
 use super::{
     Artifact, Bindings, Body, Catalog, Check, Expr, Plan, Row, Shape,
-    application::{Action, Application, check_target},
+    application::{Action, Application},
     codec::process::{InteractionSpec, REQUEST_PROFILE, REQUEST_STAGES, RequestSchema, Settlement},
-    frame::{package_application, semantic_hash},
+    frame::package_application,
     model::enum_catalog,
     transitions::payload,
 };
@@ -116,20 +116,14 @@ impl InteractionPlan {
                 return Err("invalid inline response contract".into());
             }
         }
-        let fingerprint = semantic_hash(b"cohesive/request/1/c14n/1\0", json!(&spec.contract))?;
+        let pin = super::realization::request_pin(&spec.contract)?;
         let RequestSchema {
-            target,
             input,
             output,
             errors,
             enums,
+            ..
         } = spec.contract;
-        check_target(&target)?;
-        let pin = RequestPin {
-            id: target.id,
-            revision: target.revision,
-            fingerprint,
-        };
         let enums = enum_catalog(enums)?;
         for shape in [&input, &output, &errors] {
             shape.validate(&enums, false)?;
@@ -305,6 +299,20 @@ impl InteractionRuntime {
             settled: None,
         });
         Ok(Turn::Waiting { request, committed })
+    }
+
+    pub(super) fn pending(&self, ticket: &RequestTicket) -> Check<()> {
+        if !Arc::ptr_eq(&self.owner, &ticket.owner) {
+            return Err("foreign reply channel".into());
+        }
+        if self
+            .entries
+            .get(ticket.slot)
+            .is_none_or(|e| e.settled.is_some())
+        {
+            return Err("request is not pending".into());
+        }
+        Ok(())
     }
 
     /// Consume a successful result or a declared domain failure. Transport

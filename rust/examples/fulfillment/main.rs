@@ -98,7 +98,14 @@ async fn main() -> Result<(), String> {
     let url = env::var("COHESIVE_POSTGRES_URL").map_err(|_| "missing COHESIVE_POSTGRES_URL")?;
     let deployment = PostgresDeployment::load(&bytes)?;
     let capacity = deployment.admission_capacity();
-    let pg = Arc::new(deployment.connect(&url)?);
+    let pg = Arc::new(match env::var("COHESIVE_INVENTORY_PORT") {
+        Ok(port) => deployment.connect_mixed(
+            &url,
+            "inventory",
+            port.parse().map_err(|_| "invalid inventory port")?,
+        )?,
+        Err(_) => deployment.connect(&url)?,
+    });
     if let Some(file) = seed {
         return seed::initialize(&pg, file).await;
     }
