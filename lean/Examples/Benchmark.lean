@@ -1,4 +1,4 @@
-import Examples.Shared.Store
+import Examples.Shared.StockEvents
 import Examples.Availability
 
 /-! Order fulfillment in a fixed local scope. The host supplies admission identity,
@@ -15,24 +15,6 @@ def Outcome := enum "fulfillment/outcome" 1 {
   invalid => "InvalidQuantity", insufficient => "InsufficientStock",
   rejected => "OrderRejected", failed => "ExecutionFailed"
 }
-
--- Signed input is intentional. Nonpositive quantities are domain rejections
--- after the existence checks, so they must survive request admission.
-abbrev Quantity : Refinement where
-  id := "fulfillment/quantity"
-  revision := 1
-  code := "quantity.range"
-  message := "Expected a signed 32-bit quantity."
-  bounds := .range Int32.minValue.toInt maxUnits
-
-open scoped Cohesive.Schema in
-def Adjustment := schema { quantity : Quantity }
-
-def takeStock : Transition InventoryItem Adjustment ReserveResult :=
-  transition "fulfillment/reserve" 1 fun item cmd => do
-    require 1 <= cmd.quantity && cmd.quantity <= item.available else .insufficient
-    set available := item.available - cmd.quantity
-    return .reserved
 
 def putBack : Transition InventoryItem Adjustment ReleaseResult :=
   transition "fulfillment/release" 1 fun item cmd => do
@@ -134,7 +116,7 @@ def fulfill : Workflow Request Outcome :=
 adapter is public. No caller can invoke the initializer or set a partition. -/
 def service : Application where
   id := "fulfillment/service"
-  revision := 2
+  revision := 3
   partition := "local"
   repository := .durableReceipts
   entities := [orders, inventory, reservations]

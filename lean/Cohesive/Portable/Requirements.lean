@@ -37,6 +37,8 @@ inductive Capability where
   | initializers
   /-- Line-delimited request bindings. -/
   | «json-lines»
+  /-- Ordered emission intents with independently versioned payloads. -/
+  | «named-events»
   /-- Query results preserve encounter order and multiplicity. -/
   | «ordered-bags»
   /-- Point projections over an entity row. -/
@@ -71,6 +73,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
       if op.requiresArithmetic then tags := tags.insert .«checked-i64»
       if !op.enums.isEmpty then tags := tags.insert .enums
       let t := op.document.definition
+      if let .closed (.named (_ :: _)) _ := t.outputs then tags := tags.insert .«named-events»
       if !t.observation.fields.isEmpty || !t.input.fields.isEmpty then
         tags := tags.insert .refinements
   for q in d.queries do

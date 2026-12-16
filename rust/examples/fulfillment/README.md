@@ -5,6 +5,23 @@ through a native Rust host. This is a development baseline for
 [#725](https://github.com/cohesivesystems/cohesive/issues/725).
 The service runs without Aspire, .NET, Lean or an evaluator at runtime.
 
+The [reserve transition](../../../lean/Examples/Shared/StockEvents.lean)
+records `StockReserved` and, on depletion, `StockDepleted` in the same
+PostgreSQL receipt as the decision. The G0 HTTP contract is unchanged.
+Inspect the stored decisions after a run with
+
+```sql
+SELECT jsonb_array_length(decision->'emissions') AS events,
+       count(*) AS decisions, avg(pg_column_size(decision)) AS mean_bytes
+FROM cohesive.receipts
+WHERE operation = 'fulfillment/reserve'
+GROUP BY 1 ORDER BY 1;
+```
+
+This measures the JSONB decision column alone. It excludes indexes, other
+receipt fields, WAL and any future delivery mechanism. A later release
+compensates the stock change and leaves the reservation receipt intact.
+
 ## Reproduce the development check
 
 From the repository root, use the checked-in Lean toolchain, Z3 on PATH,

@@ -66,8 +66,8 @@ def submit : Transition Order Shape.nil SubmissionResult :=
 The first binder selects the original entity and the second selects the
 normalized command. Rename them freely. `Shape.nil` gives `submit` an empty
 command, so it uses `_` for the unused binder. The order ID comes from the
-caller's key. To emit records, add the event shape as the fourth argument,
-as in the [typed emission test](Tests/References.lean).
+caller's key. The optional fourth argument declares the [events a successful
+transition may emit](#typed-events-and-closed-outcomes).
 
 A transition's `do` block uses a restricted grammar. Guards precede writes
 and emissions. Every branch ends in a return. A write updates the candidate,
@@ -697,6 +697,54 @@ safety for every supplied ID. The SMT check covers transition preservation.
 See the [HTTP walkthrough](Examples/README.md#create-and-submit-an-order).
 
 ## Typed events and closed outcomes
+
+The [fulfillment reservation](Examples/Shared/StockEvents.lean) declares two
+independently versioned facts. Their names, revisions and payload shapes are
+part of the transition signature. Both branches read the original stock.
+
+```lean
+def StockReserved := event "fulfillment/stock-reserved" 1 { sku : text, quantity : integer }
+def StockDepleted := event "fulfillment/stock-depleted" 1 { sku : text }
+
+/-- Every successful reservation stages a fact. Draining the last unit
+also stages a depletion fact, using the same pre-transition observation. -/
+def takeStock : Transition InventoryItem Adjustment ReserveResult [StockReserved, StockDepleted] :=
+  transition "fulfillment/reserve" 2 fun item cmd => do
+    require 1 <= cmd.quantity && cmd.quantity <= item.available else .insufficient
+    set available := item.available - cmd.quantity
+    emit StockReserved { sku := item.sku, quantity := cmd.quantity }
+    if cmd.quantity == item.available then {
+      emit StockDepleted { sku := item.sku }
+      return .reserved
+    } else {
+      return .reserved
+    }
+```
+
+With only `StockReserved` as the fourth argument, both forms below elaborate
+to the [same action](Examples/Proofs/Events.lean).
+
+```lean
+emit StockReserved { sku := item.sku, quantity := cmd.quantity }
+emit { sku := item.sku, quantity := cmd.quantity }
+```
+
+With several contracts, always name the event. Lean never guesses from
+fields, even if only one payload fits. A transition may emit the same event
+more than once. Omit the fourth argument when there are no events. Linking
+rejects duplicate IDs in one signature and inconsistent revisions or shapes
+across commands. The portable profile accepts flat scalar fields in declaration
+order, including enum values.
+
+Run `lake env lean --run Examples/Events.lean fixtures` from `lean/`. Starting
+with five units, reserving two emits one fact. Reserving four then fails
+without emitting anything. Reserving three emits both facts in source order.
+The [proof](Examples/Proofs/Benchmark.lean) covers every admissible positive
+quantity. Emissions describe a single decision. A later compensation can
+restore stock while the first decision and its events remain in the receipt.
+Broker delivery is outside the transition.
+
+### Anonymous records and closed outcomes
 
 [Fulfillment](Examples/Fulfillment.lean) uses a command shape, one record
 shape for ordered emissions and a closed result enum. Each occurrence of
@@ -1899,7 +1947,7 @@ Text round trips are exercised by executable examples.
   the first rejection. The admission theorem characterizes success. Each
   branch contains a complete body, so finite evaluation always produces a
   return. Set writes update a candidate while expressions read the original
-  snapshot. Emit accumulates ordered payloads for one event contract.
+  snapshot. Emit accumulates ordered payloads from the declared contracts.
   A successful decision describes candidate state and intents, without I/O.
 * [Relation](Cohesive/Relations/Relation.lean) evaluates scan, filter/project and inner
   join over a single table, including self-joins. Execution retains duplicates

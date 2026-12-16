@@ -144,7 +144,7 @@ def Get.eval {root : Entity s} (binding : Get root) (rows : List (Record s.shape
 
 /-- A transition with the state, seeds and guarantees required for verification.
 The linker assembles it from a command and the owning entity module. -/
-structure TransitionModel (s c : Schema) (event outcome : Contract) where
+structure TransitionModel (s c : Schema) (event : Events) (outcome : Contract) where
   /-- Select the root schema and how the host locates one mutable row. -/
   entity : Binding s
   /-- Logical name of the transition, independent of the POST route. -/
@@ -184,6 +184,11 @@ def TransitionModel.counterexample (app : TransitionModel s c e o) (commands : L
       | .error _ => none
       | .ok a => (app.counterexample commands depth a.after).map (cmd :: ·)
 
+private def encodeEmission : (e : Events) → e.Value → Json
+  | .plain k, v => encodeValue k v
+  | .named _, v => toJson (Wire.Runtime.NamedEvent.mk v.contract.id v.contract.revision
+      (encode v.contract.fields v.payload))
+
 /-- Produce a differential test case for a typed snapshot and normalized command.
 This runs the transition directly. The caller supplies valid inputs. Rejection retains
 the original row and produces no events. Reference keys describe the resulting row. -/
@@ -198,12 +203,12 @@ def TransitionModel.fixture (app : TransitionModel s c e o) (x : Record s.shape)
       let key := r.key result.2.1
       (r.field.directName.get r.valid.1, Wire.Runtime.Address.mk r.target.id r.target.revision key.partition key.id)
   let decision := Wire.Runtime.Decision.mk result.1 (encode s.shape result.2.1)
-    (result.2.2.1.map (encodeValue e)) (encodeValue o result.2.2.2) links
+    (result.2.2.1.map (encodeEmission e)) (encodeValue o result.2.2.2) links
   (toJson decision).mergeObj (Json.mkObj [("before", encode s.shape x), ("command", encode c.shape y)])
 
 /-- A named transition with the state owner and command, event and outcome
 contracts required to resolve references before execution. -/
-structure Command (root : Binding s) (command : Schema) (event outcome : Contract := text) where
+structure Command (root : Binding s) (command : Schema) (event : Events := .plain text) (outcome : Contract := text) where
   /-- Unique application-wide symbol, independent of any route. -/
   id : String
   /-- Exact revision used by endpoint and workflow references. -/
@@ -227,8 +232,8 @@ def createIfAbsent {root : Entity s} (initial : IR.Create root)
 
 /-- The usual command on a declared entity has record events and a closed outcome. -/
 abbrev Transition (root : Entity s) (command : Schema) (outcome : EnumSchema)
-    (event : Shape := .nil) :=
-  Command (.declared root) command (object event) (enumeration outcome)
+    (event : Events := .named []) :=
+  Command (.declared root) command event (enumeration outcome)
 
 /-- A selector for one symbolic row in a two-input expression. The source
 shape determines the available paths, even if the two rows share labels. -/
@@ -237,17 +242,17 @@ abbrev Transition.Binding (row state payload : Shape) :=
 
 /-- Supply lexical selectors for the snapshot and command at elaboration.
 Only the materialized decision survives in the portable definition. -/
-def Transition.define {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+def Transition.define {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
     (id : String) (revision : Nat) (source : String)
     (build : Binding s.shape s.shape cmd.shape → Binding cmd.shape s.shape cmd.shape →
-      Cohesive.Transition s.shape cmd.shape (object event) (enumeration result)) :
+      Cohesive.Transition s.shape cmd.shape event (enumeration result)) :
     Transition root cmd result event :=
   { id, revision, source, action := build (fun ⦃_⦄ p => .left p) (fun ⦃_⦄ p => .right p) }
 
 /-- Keep each command's indices when collecting transitions on a single root. -/
 inductive Command.Packed (root : Binding s) where
   /-- Carry the exact command contract through heterogeneous lists. -/
-  | pack {cmd : Schema} {event result : Contract} (definition : Command root cmd event result)
+  | pack {cmd : Schema} {event : Events} {result : Contract} (definition : Command root cmd event result)
 
 instance : CoeOut (Command root cmd event result) (Command.Packed root) := ⟨.pack⟩
 
@@ -318,7 +323,7 @@ inductive Workflow.Task (input : Shape) where
   | someRows {db : Catalog} {params result : Shape} (query : CatalogQuery db params result)
       (args : Expr input .nil (object params))
   /-- Apply one transition with a named argument expression. -/
-  | invoke {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+  | invoke {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (op : Transition root cmd result event) (key : Path input text)
       (command : Expr input .nil (object cmd.shape))
 
@@ -401,7 +406,7 @@ inductive Workflow.Step where
   /-- Test for a row in the supplied scope. -/
   | existsRow {s : Schema} {root : Entity s} (query : IR.PointRead root) (key : EntityKey root)
   /-- Evaluate and commit one typed command. -/
-  | call {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+  | call {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (op : Transition root cmd result event) (key : EntityKey root)
       (command : Record cmd.shape)
 
@@ -662,7 +667,7 @@ inductive Mutation where
   /-- Initialize a fresh identity under the application scope. -/
   | create {s : Schema} {root : Entity s} (definition : IR.Create root)
   /-- Invoke a single transition on the selected root. -/
-  | command {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Shape}
+  | command {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (definition : Transition root cmd result event)
   /-- Execute an entire finite workflow. -/
   | workflow (definition : Workflow.Packed)
@@ -694,10 +699,10 @@ abbrev Handler.Responses : Handler → Type
 inductive Endpoint where
   /-- Expose a full decision including the resulting state, events and references.
   Declared entities take the partition from the URL on this explicit binding only. -/
-  | decision {s : Schema} {root : Binding s} {cmd : Schema} {event outcome : Contract}
+  | decision {s : Schema} {root : Binding s} {cmd : Schema} {event : Events} {outcome : Contract}
       (name path : String) (op : Command root cmd event outcome) (responses : Responses outcome)
   /-- A bodyless command returning the projected row on success in the application scope. -/
-  | projected {s : Schema} {root : Entity s} {result : EnumSchema} {event : Shape}
+  | projected {s : Schema} {root : Entity s} {result : EnumSchema} {event : Events}
       (name path : String) (op : Transition root Shape.nil result event)
       (responses : ClosedResponses result) (query : IR.PointRead root)
   /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/

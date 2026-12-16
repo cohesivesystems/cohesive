@@ -106,18 +106,31 @@ impl Index {
                 }
             }
         }
+        // Event pins depend only on their own payload and referenced enums.
+        // The producing transition depends on the complete event pin.
+        if let Some(events) = doc["outputs"].get("events") {
+            for spec in list(events)? {
+                let enums = self.field_dependencies(&spec[1])?;
+                edges.insert(self.define(Kind::Event, target(&spec[0], "id")?, &spec[1], enums)?);
+            }
+        }
+        Ok(edges)
+    }
+
+    fn field_dependencies(&self, fields: &Value) -> Check<Edges> {
+        let mut edges = Edges::new();
+        for field in list(fields)? {
+            if let Some(id) = field[1]["enum"].as_str() {
+                edges.insert(self.get(Kind::Enumeration, id)?.clone());
+            }
+        }
         Ok(edges)
     }
 
     // Reference targets and relation sources carry unrefined contracts.
     // The root's field refinements live alongside each command on this wire.
     fn entity(&mut self, spec: &Value, bindings: &[Value]) -> Check<DefinitionRef> {
-        let mut edges = Edges::new();
-        for field in list(&spec["fields"])? {
-            if let Some(id) = field[1]["enum"].as_str() {
-                edges.insert(self.get(Kind::Enumeration, id)?.clone());
-            }
-        }
+        let mut edges = self.field_dependencies(&spec["fields"])?;
         for binding in bindings {
             let id = binding[1].as_str().ok_or("missing state refinement")?;
             edges.insert(self.get(Kind::Refinement, id)?.clone());

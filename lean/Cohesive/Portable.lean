@@ -72,16 +72,16 @@ scoped syntax "transition" term:max str num "{" hygieneInfo
   transitionProgram "}" : term
 macro_rules
   | `(transition $root:term $id:str $rev:num { $h:hygieneInfo
-        $[command $cmd:term]? $[emits $event:term]? returns $result:term
+        $[command $cmd:term]? $[emits $contracts:term]? returns $result:term
         $program:transitionProgram }) => do
     let command := cmd.getD (← `(Shape.nil))
-    let event := event.getD (← `(Shape.nil))
+    let contracts := contracts.getD (← `(Cohesive.Events.named []))
     -- Implicit binders belong to the declaration's scope, even when a
     -- generating macro supplies the entity or schema by antiquotation.
     let row := HygieneInfo.mkIdent h `entity
     let payload := HygieneInfo.mkIdent h `cmd
     `((transition $id $rev fun $row $payload => do
          $program:transitionProgram :
-       Cohesive.Portable.Transition $root $command $result $event))
+       Cohesive.Portable.Transition $root $command $result $contracts))
 
 end Cohesive.TransitionSyntax

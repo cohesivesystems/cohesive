@@ -632,6 +632,29 @@ rejection and HTTP mapping names a stable case ID in the outcome schema.
 response per declared case in order. The decision uses the catalog's JSON
 token. Earlier formats continue to use text emissions and outcomes.
 
+The `named-events` capability replaces the anonymous `outputs.event` layout
+on a command with `outputs.events`, a list of exact reference and field-layout
+pairs. The [admission pass](src/plan/transitions.rs) checks the selected
+reference and each expression before executing any branch. Indexed frames
+pin each event's payload and referenced enums. Producers depend on those pins.
+The application revision identifies the artifact used to interpret a decision.
+
+[Examples/Events.lean](../lean/Examples/Events.lean) exposes the same transition
+as the fulfillment worker. Its generated TypeScript `Event` is a union. For
+the last three units the ordered `emissions` array is
+
+```json
+[
+  {"type":"fulfillment/stock-reserved","revision":1,"payload":{"sku":"sku1","quantity":3}},
+  {"type":"fulfillment/stock-depleted","revision":1,"payload":{"sku":"sku1"}}
+]
+```
+
+Narrow on `event.type` to access `event.payload.quantity` on reservations.
+A Wasm preview computes the same intents locally. The PostgreSQL adapter
+saves them in the decision receipt with the state change. Replaying the same
+occurrence returns that decision. No adapter publishes these facts externally.
+
 Build the browser bundle with `bash rust/browser.sh rust/target/fulfillment.cohesive`
 from the repository root. The generated TypeScript exports `Command`, `Event`,
 `Outcome`, `domain`, `Key` and `References`. Given a same-origin host, a caller can use

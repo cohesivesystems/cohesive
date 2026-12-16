@@ -4,12 +4,21 @@ import Examples.Benchmark
 open Cohesive
 namespace Benchmark
 
+/-- The expected trace names each contract and fixes the order independently
+of the transition program. -/
+def reservationEvents (sku : String) (n q : Int) :
+    List (Events.Value (.named [StockReserved, StockDepleted])) :=
+  ⟨StockReserved, (sku, q, ()), by decide⟩ ::
+    if q = n then [⟨StockDepleted, (sku, ()), by decide⟩] else []
+
 /-- Given sufficient stock, reserving a positive quantity succeeds exactly once. -/
 theorem take_exact (sku part : String) (n q : Int) (pos : 1 ≤ q) (enough : q ≤ n) :
     takeStock.action.decide (sku, part, n, ()) (q, ()) =
-      .ok ⟨(sku, part, n - q, ()), [], ReserveResult.member "reserved"⟩ := by
-  simp [takeStock, Portable.Transition.define, Transition.decide, Expr.eval, Path.read, pos, enough,
-    List.find?, Body.run, Path.write]
+      .ok ⟨(sku, part, n - q, ()), reservationEvents sku n q, ReserveResult.member "reserved"⟩ := by
+  have remaining : 1 ≤ n := Int.le_trans pos enough
+  by_cases h : q = n <;>
+    simp [takeStock, Portable.Transition.define, Transition.decide, Expr.eval, Path.read, pos, enough,
+      List.find?, Body.run, Path.write, reservationEvents, Scalar.equal, h, remaining]
 
 /-- A release with room for the specified amount restores that amount. -/
 theorem release_exact (sku part : String) (n q : Int) (pos : 1 ≤ q) (room : n ≤ maxUnits - q) :

@@ -1,4 +1,5 @@
 import Cohesive.Portable.EntityIR
+import Cohesive.Transitions.Events
 
 /-!
 # Finite transition IR
@@ -16,13 +17,13 @@ abbrev Subject := IR.Subject
 the normalized command. Each selector identifies one direct scalar field. -/
 abbrev Term := Expression (Selection String)
 
-/-- A transition either uses text outputs or a record event and an exact
+/-- A transition either uses text outputs or record events and an exact
 closed outcome. The contract covers guards and every successful return. -/
 inductive Outputs where
   /-- Legacy text emissions and a vocabulary derived from all exits. -/
   | text
   /-- Ordered event fields and a domain-owned enum. -/
-  | closed (event : Shape) (result : EnumSchema)
+  | closed (event : Events) (result : EnumSchema)
   deriving DecidableEq
 
 /-- Portable exits are constants. A closed exit carries membership evidence. -/
@@ -51,7 +52,9 @@ inductive Emission : Outputs → Type where
   /-- A single computed text value. -/
   | text (value : Term .text) : Emission .text
   /-- Exactly one expression per event field in schema order. -/
-  | record (fields : Projection Column event) : Emission (.closed event result)
+  | record (fields : Projection Column event) : Emission (.closed (.plain (object event)) result)
+  /-- Each intent selects a declared contract and its own typed projection. -/
+  | named (value : Emitted events (Projection Column)) : Emission (.closed (.named events) result)
 
 private def sameFields : Projection Column s → Projection Column s → Bool
   | .nil, .nil => true
@@ -61,6 +64,8 @@ instance : BEq (Emission outputs) where
   beq
     | .text a, .text b => a == b
     | .record a, .record b => sameFields a b
+    | .named a, .named b =>
+      if h : b.contract = a.contract then sameFields a.payload (h ▸ b.payload) else false
 
 /-- A scalar assignment retaining the selected field's kind after path resolution. -/
 structure Write where

@@ -106,6 +106,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
                 .ok_or("expected command")?
                 .remove("verification");
             dependencies(op, &mut tags)?;
+            if op["outputs"].get("events").is_some() {
+                tags.insert(Capability::NamedEvents);
+            }
             if op["version"] == 7 {
                 tags.insert(Capability::CheckedI64);
             }

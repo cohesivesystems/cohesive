@@ -21,6 +21,8 @@ pub(crate) enum DefinitionKind {
     Entity,
     #[serde(rename = "enumeration")]
     Enumeration,
+    #[serde(rename = "event")]
+    Event,
     #[serde(rename = "initializer")]
     Initializer,
     #[serde(rename = "query")]
@@ -77,6 +79,8 @@ pub(crate) enum Capability {
     Initializers,
     #[serde(rename = "json-lines")]
     JsonLines,
+    #[serde(rename = "named-events")]
+    NamedEvents,
     #[serde(rename = "ordered-bags")]
     OrderedBags,
     #[serde(rename = "point-reads")]
@@ -104,6 +108,7 @@ impl TryFrom<String> for Capability {
             "http" => Ok(Self::Http),
             "initializers" => Ok(Self::Initializers),
             "json-lines" => Ok(Self::JsonLines),
+            "named-events" => Ok(Self::NamedEvents),
             "ordered-bags" => Ok(Self::OrderedBags),
             "point-reads" => Ok(Self::PointReads),
             "refinements" => Ok(Self::Refinements),
@@ -259,7 +264,18 @@ pub(crate) enum Expr<F> {
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Outputs {
-    pub(in crate::plan) event: Shape,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) event: Option<Shape>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) events: Option<Vec<(Target, Shape)>>,
     pub(in crate::plan) outcome: String,
 }
 
@@ -268,6 +284,7 @@ pub(crate) struct Outputs {
 pub(crate) enum Emission<F> {
     Text(Expr<F>),
     Record(Vec<(String, Expr<F>)>),
+    Named(Target, Vec<(String, Expr<F>)>),
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -2455,6 +2472,16 @@ pub(crate) mod runtime {
     pub(crate) struct Issues {
         pub(crate) errors: Vec<Issue>,
         pub(crate) truncated: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>, S: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct NamedEvent<F, S> {
+        #[serde(rename = "type")]
+        pub(crate) r#type: F,
+        pub(crate) revision: u64,
+        pub(crate) payload: S,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

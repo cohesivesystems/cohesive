@@ -53,6 +53,12 @@ async fn live_storage_contract() {
         .unwrap();
     assert_eq!(replay["after"]["available"], 1);
     assert_eq!(
+        replay["emissions"],
+        json!([
+            {"type":"fulfillment/stock-reserved","revision":1,"payload":{"sku":"sku","quantity":1}}
+        ])
+    );
+    assert_eq!(
         fresh.get("stock", "sku").await.unwrap().unwrap()["available"],
         1
     );
@@ -62,6 +68,22 @@ async fn live_storage_contract() {
             .await
             .unwrap_err()
             .contains("different intent")
+    );
+    // Draining the last unit commits both facts. Re-evaluating on the
+    // empty row would reject, so only a receipt can reproduce this reply.
+    let drain = || fresh.command_once("drain", "take", "sku", json!({"quantity":1}));
+    let decision = drain().await.unwrap().unwrap();
+    assert_eq!(
+        decision["emissions"],
+        json!([
+            {"type":"fulfillment/stock-reserved","revision":1,"payload":{"sku":"sku","quantity":1}},
+            {"type":"fulfillment/stock-depleted","revision":1,"payload":{"sku":"sku"}}
+        ])
+    );
+    assert_eq!(drain().await.unwrap().unwrap(), decision);
+    assert_eq!(
+        fresh.get("stock", "sku").await.unwrap().unwrap()["available"],
+        0
     );
 }
 

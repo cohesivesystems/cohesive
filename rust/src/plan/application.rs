@@ -332,6 +332,7 @@ impl Application {
         // A referenced entity in one root can also be independently hosted.
         // Identity must mean the same contract in every component.
         let mut entities = BTreeMap::new();
+        let mut events = BTreeMap::new();
         let mut enums: BTreeMap<_, _> = decoded.results.iter().collect();
         let mut refinements = BTreeMap::new();
         for op in &linker.ops {
@@ -349,6 +350,16 @@ impl Application {
                 }
             }
             if let Action::Command(p) = &op.action {
+                if let Some(specs) = p.outputs.as_ref().and_then(|o| o.events.as_ref()) {
+                    for spec in specs {
+                        if events
+                            .insert(&spec.0.id, spec)
+                            .is_some_and(|old| old != spec)
+                        {
+                            return Err(format!("conflicting event contract '{}'", spec.0.id));
+                        }
+                    }
+                }
                 for entity in p.domain.iter().flat_map(|d| &d.domain.entities) {
                     if entities
                         .insert(&entity.id, entity)

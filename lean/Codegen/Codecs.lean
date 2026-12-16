@@ -80,7 +80,7 @@ private def dispatchNames : List Name :=
 private def browserNames : List Name := [``Wire.Runtime.Preview, ``Wire.Runtime.Validated]
 
 private def runtimeNames : List Name := dispatchNames ++ browserNames ++
-  [``Wire.Runtime.InputCode, ``Wire.Runtime.IssueCode, ``Wire.Runtime.Issue, ``Wire.Runtime.Issues, ``Wire.Runtime.Address, ``Wire.Runtime.Decision,
+  [``Wire.Runtime.InputCode, ``Wire.Runtime.IssueCode, ``Wire.Runtime.Issue, ``Wire.Runtime.Issues, ``Wire.Runtime.NamedEvent, ``Wire.Runtime.Address, ``Wire.Runtime.Decision,
    ``Wire.Runtime.Snapshot, ``Cohesive.Catalog.QueryError,
    ``Wire.Runtime.QueryFailure, ``Wire.Runtime.QueryResult, ``Wire.Runtime.Observed, ``Wire.Runtime.Simulation]
 
@@ -153,7 +153,7 @@ private def positional (n : Name) :=
 -- revision or refusal receipt. Stored records also have a canonical byte check.
 private def member (owner : Name) (name : Name) (ty : String) (vis : String) : String := Id.run do
   let key := (name.getString!.dropEndWhile (· == '?')).copy
-  let ident := snake key
+  let ident := if key == "type" then "r#type" else snake key
   let mut attrs := ""
   if ident != key then attrs := "#[serde(rename = \"" ++ key ++ "\")]\n"
   if owner == ``Wire.Placement.Stage && key == "action" ||

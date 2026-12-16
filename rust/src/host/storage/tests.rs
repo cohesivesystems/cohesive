@@ -80,19 +80,95 @@ fn admission_rejects_weaker_or_inconsistent_bindings() {
     assert!(Application::load(package(&missing.to_string()).unwrap().as_bytes()).is_err());
 }
 
+fn pin(payload: &str, op: &str) -> Json {
+    let bytes = package_application(payload.trim()).unwrap();
+    let report = Application::inspect(bytes.as_bytes()).unwrap();
+    report["manifest"]["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["reference"]["target"]["id"] == op)
+        .unwrap()
+        .clone()
+}
 #[test]
-fn initializer_is_a_pinned_dependency_of_the_creation_command_only() {
-    fn pin(payload: &str, op: &str) -> Json {
-        let bytes = package_application(payload.trim()).unwrap();
-        let report = Application::inspect(bytes.as_bytes()).unwrap();
-        report["manifest"]["definitions"]
+fn event_pins_follow_payload_and_are_dependencies_of_the_producer() {
+    let reserved = pin(PAYLOAD, "fulfillment/stock-reserved");
+    assert_eq!(reserved["reference"]["kind"], "event");
+    let reserve = pin(PAYLOAD, "fulfillment/reserve");
+    assert!(
+        reserve["dependencies"]
             .as_array()
             .unwrap()
-            .iter()
-            .find(|d| d["reference"]["target"]["id"] == op)
-            .unwrap()
-            .clone()
+            .contains(&reserved["reference"])
+    );
+    let mut changed = serde_json::from_str::<Json>(PAYLOAD).unwrap();
+    let op = &mut changed["model"]["entities"][1]["transitions"][0];
+    op["outputs"]["events"][0][1][1][0] = json!("units");
+    op["body"]["set"][2]["emit"][0][1][1][0] = json!("units");
+    let changed = changed.to_string();
+    assert_ne!(reserved, pin(&changed, "fulfillment/stock-reserved"));
+    assert_ne!(reserve, pin(&changed, "fulfillment/reserve"));
+    assert_eq!(
+        pin(PAYLOAD, "fulfillment/stock-depleted"),
+        pin(&changed, "fulfillment/stock-depleted")
+    );
+}
+
+#[test]
+fn reject_inconsistent_event_declarations_and_projections_before_execution() {
+    let original = serde_json::from_str::<Json>(PAYLOAD).unwrap()["model"].take();
+    let reject = |bad: Json, reason: &str| {
+        let error = Application::load(package(&bad.to_string()).unwrap().as_bytes())
+            .err()
+            .unwrap();
+        assert!(error.contains(reason), "{error}");
+    };
+    for (path, value, reason) in [
+        ("/outputs/events/0/0/revision", json!(0), "invalid identity"),
+        (
+            "/outputs/events/1/0/id",
+            json!("fulfillment/stock-reserved"),
+            "duplicate event contract",
+        ),
+        (
+            "/body/set/2/emit/0/0/revision",
+            json!(2),
+            "undeclared event",
+        ),
+        ("/body/set/2/emit/0/1/0/0", json!("other"), "expected field"),
+        (
+            "/body/set/2/emit/0/1/1/1",
+            json!({"entity":"sku"}),
+            "event.quantity",
+        ),
+        (
+            "/body/set/2/emit/1/branch/1/emit/0/0/id",
+            json!("other"),
+            "undeclared event",
+        ),
+        ("/body/set/2/emit/0", json!([]), "expected a named event"),
+    ] {
+        let mut bad = original.clone();
+        *bad["entities"][1]["transitions"][0]
+            .pointer_mut(path)
+            .unwrap() = value;
+        reject(bad, reason);
     }
+    let mut mixed = original.clone();
+    mixed["entities"][1]["transitions"][0]["outputs"]["event"] = json!([]);
+    reject(mixed, "exactly one event contract form");
+
+    let mut conflict = original;
+    let ops = &mut conflict["entities"][1]["transitions"];
+    ops[1]["outputs"].as_object_mut().unwrap().remove("event");
+    ops[1]["outputs"]["events"] = ops[0]["outputs"]["events"].clone();
+    ops[1]["outputs"]["events"][0][0]["revision"] = json!(2);
+    reject(conflict, "conflicting event contract");
+}
+
+#[test]
+fn initializer_is_a_pinned_dependency_of_the_creation_command_only() {
     let mut changed = serde_json::from_str::<Json>(PAYLOAD).unwrap();
     changed["model"]["entities"][2]["creates"][0][1]["quantity"] = json!(2);
     let changed = changed.to_string();

@@ -449,6 +449,7 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
   let mut contracts : Std.TreeMap String IR.EntityContract := {}
   let mut entities := #[]
   let mut enums := ({} : Std.TreeMap String EnumSchema)
+  let mut events := ({} : Std.TreeMap String EventContract)
   let mut refinements := ({} : Std.TreeMap String Refinement)
   for group in app.entities do
     if roots.contains group.root.id then throw s!"duplicate entity '{group.root.id}'"
@@ -462,6 +463,11 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     for .pack op in group.transitions do
       if op.source.isEmpty then throw s!"{op.id}: missing transition source"
       let (doc, localEnums) ← (op.lowerIn.run stateEnums).mapError fun err => s!"{op.source}: {err}"
+      if let .closed (.named specs) _ := doc.definition.outputs then
+        for spec in specs do
+          if let some old := events[spec.id]? then
+            unless old == spec do throw s!"{op.source}: conflicting event contract {spec.id}"
+          events := events.insert spec.id spec
       enums ← mergeEnums enums localEnums
       let initial ← op.createIfAbsent.mapM (initialDefinition group.root.owner)
       let subject : Option IR.Application.SubjectCondition ← match initial with

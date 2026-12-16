@@ -40,6 +40,7 @@ private def columns : {s : Shape} → Projection IR.Transition.Column s → List
 private def emission : IR.Transition.Emission out → Emission String
   | .text v => .text (term v)
   | .record fields => .record (columns fields)
+  | .named v => .named ⟨v.contract.id, v.contract.revision⟩ (columns v.payload)
 
 -- Erase membership proofs while retaining the semantic outcome IDs.
 private def body : IR.Transition.Body out → Body String
@@ -64,7 +65,14 @@ def transition (source id : String) (d : IR.Transition.Definition) (version : Na
     (constraints : Option Refinements) : Lower CommandFields := do
   let outputs ← match d.outputs with
     | .text => pure none
-    | .closed event result => do pure (some (Outputs.mk (← fields false event) result.id))
+    | .closed (.plain (.object event)) result => do
+      pure (some (Outputs.mk (some (← fields false event)) none result.id))
+    | .closed (.named []) result => pure (some (Outputs.mk (some []) none result.id))
+    | .closed (.named es) result => do
+      let layouts ← es.mapM fun spec => do
+        return (IR.Ref.mk spec.id spec.revision, ← fields false spec.fields)
+      pure (some (Outputs.mk none (some layouts) result.id))
+    | .closed _ _ => throw "expected record events"
   let command ← fields true d.input.shape
   let enums := (← get).toList.map Prod.snd
   return {

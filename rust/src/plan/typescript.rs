@@ -54,7 +54,7 @@ fn check_events(body: &Body<usize>) -> Check<()> {
             check_events(a)?;
             check_events(b)
         }
-        Body::Emit(Emission::Record(fields), next) => {
+        Body::Emit(Emission::Record(fields) | Emission::Named(_, fields), next) => {
             for (name, value) in fields {
                 match value {
                     Expr::Lit(Value::Integer(n)) if n.unsigned_abs() > MAX_SAFE => {
@@ -153,7 +153,14 @@ impl Plan {
             .join("\n");
         let (event, outcomes) = match &self.outputs {
             Some(spec) => (
-                format!("{{ {} }}", shape(&spec.event, None, &[])),
+                match (&spec.event, &spec.events) {
+                    (Some(record), None) => format!("{{ {} }}", shape(record, None, &[])),
+                    (None, Some(events)) => events.iter().map(|(target, fields)| format!(
+                        "{{ readonly type: {}; readonly revision: {}; readonly payload: {{ {} }} }}",
+                        quote(&target.id), target.revision, shape(fields, None, &[]),
+                    )).collect::<Vec<_>>().join(" | "),
+                    _ => return Err("expected exactly one event contract form".into()),
+                },
                 format!("EnumValues[{}]", quote(&spec.outcome)),
             ),
             None => (

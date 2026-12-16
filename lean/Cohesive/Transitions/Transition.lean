@@ -1,13 +1,13 @@
-import Cohesive.Model.Core
+import Cohesive.Transitions.Events
 
 namespace Cohesive
 
 /-- Every branch has a terminal return by construction. -/
-inductive Body (s c : Shape) (event result : Contract) where
+inductive Body (s c : Shape) (event : Events) (result : Contract) where
   /-- Write a value computed from the original bindings to the private candidate. -/
   | set : Path s k → Expr s c k → Body s c event result → Body s c event result
   /-- Record an event in program order. Delivery belongs to the interpreter. -/
-  | emit : Expr s c event → Body s c event result → Body s c event result
+  | emit : event.Term s c → Body s c event result → Body s c event result
   /-- Evaluate the condition on the original snapshot and run exactly one continuation. -/
   | branch : Expr s c flag → Body s c event result → Body s c event result →
       Body s c event result
@@ -15,11 +15,11 @@ inductive Body (s c : Shape) (event result : Contract) where
   | ret : Expr s c result → Body s c event result
 
 /-- Successful transition decision before a repository has accepted or stored it. -/
-structure Applied (s : Shape) (e o : Contract) where
+structure Applied (s : Shape) (e : Events) (o : Contract) where
   /-- Candidate state after all selected writes. -/
   after : Record s
   /-- Events in execution order. An empty list means the decision emitted nothing. -/
-  emissions : List (Value e)
+  emissions : List e.Value
   /-- Domain result returned by the selected terminal expression. -/
   outcome : (Value o)
 
@@ -29,13 +29,13 @@ def Body.run (before : Record s) (cmd : Record c) :
   | .set f v rest, acc => rest.run before cmd (f.write (v.eval before cmd) acc)
   | .emit v rest, acc =>
     let a := rest.run before cmd acc
-    { a with emissions := v.eval before cmd :: a.emissions }
+    { a with emissions := Events.eval (e := e) before cmd v :: a.emissions }
   | .branch p yes no, acc =>
     if p.eval before cmd then yes.run before cmd acc else no.run before cmd acc
   | .ret v, acc => ⟨acc, [], v.eval before cmd⟩
 
 /-- A decision over state `s` and command `c`, with event contract `e` and outcome contract `o`. -/
-structure Transition (s c : Shape) (e o : Contract) where
+structure Transition (s c : Shape) (e : Events) (o : Contract) where
   /-- Ordered pairs of a required condition and the outcome to return if it fails. -/
   guards : List (Expr s c flag × Expr s c o)
   /-- Successful program, evaluated only after all guards pass. -/
