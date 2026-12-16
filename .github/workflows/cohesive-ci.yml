@@ -66,6 +66,8 @@ jobs:
           diff -u ../rust/src/plan/application_vectors.json "$generated"
           lake env lean Tests/StorageCodecs.lean > "$generated"
           diff -u ../rust/src/plan/storage_vectors.json "$generated"
+          lake env lean Tests/InteractionCodecs.lean > "$generated"
+          diff -u ../rust/src/plan/interaction_vectors.json "$generated"
           lake env lean --run Tests/JournalCodecs.lean > "$generated"
           diff -u ../rust/src/plan/journal_vectors.json "$generated"
           lake env lean --run Tests/PlacementCodecs.lean > "$generated"

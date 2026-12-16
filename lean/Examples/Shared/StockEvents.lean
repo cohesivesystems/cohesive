@@ -26,9 +26,9 @@ def takeStock : Transition InventoryItem Adjustment ReserveResult [StockReserved
   transition "fulfillment/reserve" 2 fun item cmd => do
     require 1 <= cmd.quantity && cmd.quantity <= item.available else .insufficient
     set available := item.available - cmd.quantity
-    emit StockReserved { sku := item.sku, quantity := cmd.quantity }
+    publish StockReserved { sku := item.sku, quantity := cmd.quantity }
     if cmd.quantity == item.available then {
-      emit StockDepleted { sku := item.sku }
+      publish StockDepleted { sku := item.sku }
       return .reserved
     } else {
       return .reserved

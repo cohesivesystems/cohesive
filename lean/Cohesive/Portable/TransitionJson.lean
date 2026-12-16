@@ -33,7 +33,8 @@ def expression (field : F → Expr G) : {k : Scalar} → IR.Expression F k → E
 
 private def term (e : IR.Transition.Term k) : Expr String := expression selection e
 
-private def columns : {s : Shape} → Projection IR.Transition.Column s → List (String × Expr String)
+/-- Erase the checked field indices at the wire boundary. -/
+def columns : {s : Shape} → Projection IR.Transition.Column s → List (String × Expr String)
   | .nil, .nil => []
   | .field name _ _, .cons (.scalar v) rest => (name, term v) :: columns rest
 

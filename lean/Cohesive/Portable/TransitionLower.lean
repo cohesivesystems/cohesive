@@ -50,7 +50,8 @@ def lowerDefault : InputDefault c → Lower Default
   | .missing (k := k) p v => do return ⟨← direct p, .missing, k, v⟩
   | .nullValue (k := k) p v => do return ⟨← direct p, .nullValue, k, v⟩
 
-private def eventFields : {shape : Shape} → Expr s c (object shape) → Lower (Projection Column shape)
+/-- Lower a flat record in declaration order for publication or interaction bindings. -/
+def eventFields : {shape : Shape} → Expr s c (object shape) → Lower (Projection Column shape)
   | .nil, .lit _ => pure .nil
   | .field _ (.scalar _) _, .cons v rest => do return .cons (.scalar (← term v)) (← eventFields rest)
   | _, _ => throw "expected a flat event record"

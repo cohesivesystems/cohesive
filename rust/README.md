@@ -215,6 +215,54 @@ problem may be decoded. Values and decisions from a different model are rejected
 `ValidationError` retains the ordered field issues. A named query failure
 is available as the thrown error's `cause`.
 
+### Request and reply example
+
+From the repository root with the Lean toolchain, Z3 and Rust on PATH, run
+the same [freight calculation](../lean/Examples/Shared/Freight.lean) through
+two commit policies. The demo adapter supplies a simulated 270 km reply.
+The argument to the Rust executable is delay in milliseconds. Append
+`fail` to simulate a domain failure.
+
+```sh
+(cd lean && lake build Examples.Freight)
+(cd rust && cargo build --locked --example freight)
+(cd lean && lake env lean --run Examples/Freight.lean inline) | rust/target/debug/examples/freight 0
+(cd lean && lake env lean --run Examples/Freight.lean deferred) | rust/target/debug/examples/freight 500
+(cd lean && lake env lean --run Examples/Freight.lean deferred) | rust/target/debug/examples/freight 0 fail
+```
+
+| Policy | While waiting | Successful reply | Failure reply |
+| --- | --- | --- | --- |
+| Inline | No visible change | Insert the stop, price it and publish once if the original version is current | Reject without committing |
+| Deferred | New stop and event committed, price pending | Price the matching pending route | Keep the stop and record the problem if the route is still pending |
+
+Both successful runs compute 420,000 mills ($420) using the example tariff.
+The delay affects only when the caller receives the answer.
+
+The [native profile](src/plan/interaction.rs) reads a digest envelope around
+`transition-request/1`. Its nested application supplies three verified command
+plans. Their JSON Lines method names are private links. Do not serve that
+nested catalog as a standalone API. The local owner binds exactly one logical
+receiver by request ID, revision and schema fingerprint. The demo creates a
+fake from the selected demand. A deployed adapter must independently declare
+its supported pin.
+
+`start` runs a new invocation. It returns a guard rejection or a request
+ticket and any initiating commit. Send the ticket to the bound adapter after
+the turn. The opaque reply channel is local to that runtime. `settle` accepts
+the ticket plus either an output or a declared error record. A transport
+failure leaves the request pending. Identical redelivery returns the recorded
+resolution. Conflicting, foreign or malformed replies fail without another
+commit. Replaying a receipt does not authorize another event publication.
+
+**Operational boundary.** One owner manages one seeded row and a fixed
+lifetime budget of accepted requests. Each accepted request retains its
+capture and settlement evidence until the owner is dropped. Exhaustion fails
+before publication. State, tickets and receipts do not survive restart.
+External delivery, timeout, retries, HTTP hosting, Wasm execution of requests
+and durable recovery require further infrastructure support. Ordinary
+one-way publications retain their existing browser and native formats.
+
 ### Local workflow execution
 
 The native host decodes [Lean workflow definitions](../lean/Cohesive/Portable/WorkflowWire.lean)

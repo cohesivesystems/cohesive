@@ -561,8 +561,11 @@ pub(crate) struct ApplicationPayload<F> {
 
 #[cfg(feature = "host")]
 pub(in crate::plan) mod process {
-    use super::{Expr, Refinements, Shape, Target};
+    use super::{EnumSchema, Expr, Refinements, Shape, Target};
     use serde::{Deserialize, Serialize};
+
+    pub(in crate::plan) const REQUEST_PROFILE: &str = "transition-request/1";
+    pub(in crate::plan) const REQUEST_STAGES: [&str; 3] = ["start", "success", "failure"];
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -1133,6 +1136,38 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) retention_ms: u64,
         pub(in crate::plan) cleanup: Child,
         pub(in crate::plan) machine: Table,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Settlement {
+        #[serde(rename = "deferred")]
+        Deferred,
+        #[serde(rename = "inlineReply")]
+        InlineReply,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RequestSchema {
+        pub(in crate::plan) target: Target,
+        pub(in crate::plan) input: Shape,
+        pub(in crate::plan) output: Shape,
+        pub(in crate::plan) errors: Shape,
+        pub(in crate::plan) enums: Vec<EnumSchema>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct InteractionSpec<F> {
+        pub(in crate::plan) profile: String,
+        pub(in crate::plan) contract: RequestSchema,
+        pub(in crate::plan) settlement: Settlement,
+        pub(in crate::plan) payload: Vec<(String, Expr<String>)>,
+        pub(in crate::plan) success: Vec<(String, Expr<String>)>,
+        pub(in crate::plan) failure: Vec<(String, Expr<String>)>,
+        pub(in crate::plan) program: F,
     }
 }
 

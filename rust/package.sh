@@ -11,6 +11,7 @@ export PATH="$out/release:$PATH"
   for entry in Examples/*.lean; do
     name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
     case "$name" in
+      freight) continue ;; # Single-request profile consumed by the freight example.
       availability|demand) continue ;; # Shared query definitions, no main.
       orderqueries|durablepacking|benchmark) cohesive build "$entry" "$out/$name.cohesive" ;;
       queries|reservationavailability|activedemand) cohesive query "$entry" "$out/$name.cohesive" ;;

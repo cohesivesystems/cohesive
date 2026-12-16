@@ -102,22 +102,23 @@ pub(super) fn statuses(
 impl Bindings<'_> {
     // Resolve references and check the entire projection once, including
     // emissions on branches that a particular input will never take.
-    fn event_fields(
+    pub(super) fn projection(
         &self,
+        role: &str,
         fields: Vec<(String, Expr<String>)>,
         shape: &Shape,
     ) -> Check<Vec<(String, Expr<usize>)>> {
         if fields.len() != shape.0.len() {
-            return Err("event field count does not match contract".into());
+            return Err(format!("{role} field count does not match contract"));
         }
         let mut bound = Vec::with_capacity(fields.len());
         for ((name, expr), (expected, kind)) in fields.into_iter().zip(&shape.0) {
             if &name != expected {
-                return Err(format!("event: expected field '{expected}', got '{name}'"));
+                return Err(format!("{role}: expected field '{expected}', got '{name}'"));
             }
             let expr = self
                 .checked(expr, kind.clone())
-                .map_err(|e| format!("event.{name}: {e}"))?;
+                .map_err(|e| format!("{role}.{name}: {e}"))?;
             bound.push((name, expr));
         }
         Ok(bound)
@@ -145,7 +146,7 @@ impl Bindings<'_> {
                     (Emission::Text(expr), None) => Emission::Text(self.checked(expr, Kind::Text)?),
                     (Emission::Record(fields), Some(spec)) => {
                         let shape = spec.event.as_ref().ok_or("expected a named event")?;
-                        Emission::Record(self.event_fields(fields, shape)?)
+                        Emission::Record(self.projection("event", fields, shape)?)
                     }
                     (Emission::Named(target, fields), Some(spec)) => {
                         let (_, shape) = spec
@@ -156,7 +157,7 @@ impl Bindings<'_> {
                             .ok_or_else(|| {
                             format!("undeclared event '{}@{}'", target.id, target.revision)
                         })?;
-                        Emission::Named(target, self.event_fields(fields, shape)?)
+                        Emission::Named(target, self.projection("event", fields, shape)?)
                     }
                     _ => return Err("emission does not match event contract".into()),
                 };
@@ -185,7 +186,7 @@ enum Event<'a> {
     Named(NamedEvent<&'a str, BTreeMap<&'a str, Value>>),
 }
 
-fn payload<'a>(
+pub(super) fn payload<'a>(
     fields: &'a [(String, Expr<usize>)],
     x: &Row,
     y: &Row,

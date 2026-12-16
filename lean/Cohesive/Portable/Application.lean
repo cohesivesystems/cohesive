@@ -230,10 +230,67 @@ def createIfAbsent {root : Entity s} (initial : IR.Create root)
     Command (.declared root) cmd event result :=
   { op with createIfAbsent := some initial }
 
-/-- The usual command on a declared entity has record events and a closed outcome. -/
+/-- One logical responder must settle with a success or a declared failure.
+The deployment supplies routing, never the payload or response definitions. -/
+structure RequestContract where
+  /-- Stable interaction identity. -/
+  id : String
+  /-- Exact contract revision. -/
+  revision : Nat
+  /-- Outbound payload. -/
+  input : Shape
+  /-- Successful reply fields. -/
+  output : Shape
+  /-- Domain failure fields. Transport failures do not synthesize these. -/
+  errors : Shape
+  /-- Same identity bounds as other portable definitions. -/
+  valid : id ≠ "" ∧ 0 < revision ∧ revision < 2^53 := by decide
+
+/-- A statically selected same-entity transition. Its input is built from
+the captured original command and the validated reply, never a caller-selected target. -/
+structure ResponseRoute (root : Entity s) (capture response : Shape) where
+  /-- Command schema including refinements. -/
+  command : Schema
+  /-- Closed domain outcome of this continuation. -/
+  result : EnumSchema
+  /-- Events the continuation can publish. -/
+  publishes : Events
+  /-- Exact local handler. -/
+  handler : Command (.declared root) command publishes (enumeration result)
+  /-- Closed expression over the two immutable bindings. -/
+  arguments : Expr capture response (object command.shape)
+
+/-- Which entity version the receiving transition may observe. -/
+inductive Settlement where
+  /-- The original guard and the continuation share one version. No earlier commit. -/
+  | inlineReply
+  /-- Commit before dispatch. The handler sees the latest committed row. -/
+  | deferred
+  deriving Lean.ToJson, BEq
+
+/-- One request boundary with two exhaustive continuations. This deliberately
+cannot be passed to a command-only host that would silently drop the request. -/
+structure Interaction (root : Entity s) (cmd : Schema) (result : EnumSchema)
+    (publishes : Events) (contract : RequestContract) where
+  /-- Guard-only admission for inline execution, or the initiating commit. -/
+  start : Command (.declared root) cmd publishes (enumeration result)
+  /-- Evaluate on the original state and normalized command. -/
+  payload : Expr s.shape cmd.shape (object contract.input)
+  /-- Controls the publication boundary, independently of elapsed time. -/
+  settlement : Settlement
+  /-- Selected only by a validated success. -/
+  success : ResponseRoute root cmd.shape contract.output
+  /-- Selected only by a validated failure. -/
+  failure : ResponseRoute root cmd.shape contract.errors
+
+/-- A plain transition can publish any number of declared events. The bounded
+request profile admits one request site with a mandatory reply channel. -/
 abbrev Transition (root : Entity s) (command : Schema) (outcome : EnumSchema)
-    (event : Events := .named []) :=
-  Command (.declared root) command event (enumeration outcome)
+    (publishes : Events := .named []) (requests : List RequestContract := []) : Type :=
+  match requests with
+  | [] => Command (.declared root) command publishes (enumeration outcome)
+  | [r] => Interaction root command outcome publishes r
+  | _ => Empty
 
 /-- A selector for one symbolic row in a two-input expression. The source
 shape determines the available paths, even if the two rows share labels. -/

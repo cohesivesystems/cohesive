@@ -67,7 +67,8 @@ The first binder selects the original entity and the second selects the
 normalized command. Rename them freely. `Shape.nil` gives `submit` an empty
 command, so it uses `_` for the unused binder. The order ID comes from the
 caller's key. The optional fourth argument declares the [events a successful
-transition may emit](#typed-events-and-closed-outcomes).
+transition may publish](#typed-events-and-closed-outcomes). For a required reply,
+see [request continuations](#request-continuations).
 
 A transition's `do` block uses a restricted grammar. Guards precede writes
 and emissions. Every branch ends in a return. A write updates the candidate,
@@ -698,6 +699,11 @@ See the [HTTP walkthrough](Examples/README.md#create-and-submit-an-order).
 
 ## Typed events and closed outcomes
 
+Use `publish` for a fact with zero or more interested receivers. The producer
+has no reply channel and never waits for subscribers. Publication stages the
+fact with a successful decision. A preview simply shows what would be published.
+The older spelling `emit` still elaborates to the same transition body.
+
 The [fulfillment reservation](Examples/Shared/StockEvents.lean) declares two
 independently versioned facts. Their names, revisions and payload shapes are
 part of the transition signature. Both branches read the original stock.
@@ -712,9 +718,9 @@ def takeStock : Transition InventoryItem Adjustment ReserveResult [StockReserved
   transition "fulfillment/reserve" 2 fun item cmd => do
     require 1 <= cmd.quantity && cmd.quantity <= item.available else .insufficient
     set available := item.available - cmd.quantity
-    emit StockReserved { sku := item.sku, quantity := cmd.quantity }
+    publish StockReserved { sku := item.sku, quantity := cmd.quantity }
     if cmd.quantity == item.available then {
-      emit StockDepleted { sku := item.sku }
+      publish StockDepleted { sku := item.sku }
       return .reserved
     } else {
       return .reserved
@@ -725,8 +731,8 @@ With only `StockReserved` as the fourth argument, both forms below elaborate
 to the [same action](Examples/Proofs/Events.lean).
 
 ```lean
-emit StockReserved { sku := item.sku, quantity := cmd.quantity }
-emit { sku := item.sku, quantity := cmd.quantity }
+publish StockReserved { sku := item.sku, quantity := cmd.quantity }
+publish { sku := item.sku, quantity := cmd.quantity }
 ```
 
 With several contracts, always name the event. Lean never guesses from
@@ -743,6 +749,75 @@ The [proof](Examples/Proofs/Benchmark.lean) covers every admissible positive
 quantity. Emissions describe a single decision. A later compensation can
 restore stock while the first decision and its events remain in the receipt.
 Broker delivery is outside the transition.
+
+### Request continuations
+
+Use `request` when correctness depends on a reply. One logical receiver owns
+the response obligation. The author declares success and domain failure
+records, then chooses the commit boundary in the transition body.
+
+```lean
+def CalculateDistance := request "routing/calculate-distance" 1 {
+  input := shape { origin : text, middle : text, destination : text },
+  output := shape { meters : integer },
+  errors := shape { reason : text }
+}
+```
+
+[Freight](Examples/Shared/Freight.lean) uses this signature for both policies.
+
+```lean
+def insertStop : Transition Load Insert Outcome
+    (publishes := [StopInserted]) (requests := [CalculateDistance]) := ...
+```
+
+In the **deferred** version, the first turn records the stop, clears stale
+pricing, marks calculation pending and publishes a fact. Both reply handlers
+receive the original route revision from the normalized command.
+
+```lean
+    publish StopInserted { loadId := load.id, stop := cmd.stop }
+    request CalculateDistance {
+      origin := load.origin, middle := cmd.stop, destination := load.destination
+    } reply to applyDistance {
+      routeRevision := cmd.routeRevision, meters := reply.meters
+    } on failure distanceFailed {
+      routeRevision := cmd.routeRevision, reason := error.reason
+    }
+    return .inserted
+```
+
+The request payload observes the original row, including after a `set`.
+The handlers see the current row. Each checks that the same route revision
+is still pending. A late reply for an older stop cannot alter the new price.
+See the [Lean checks](Examples/Proofs/Interactions.lean).
+
+In the **inline** version the entry guards run before dispatch. The two
+branches commit nothing until the response arrives. This is the beginning of
+the continuation in `insertMeasured`.
+
+```lean
+    let distance ← request CalculateDistance {
+      origin := load.origin, middle := cmd.stop, destination := load.destination
+    } else .failed
+    require 0 <= distance.meters && distance.meters <= maxMeters else .failed
+    set middle := cmd.stop
+    set routeRevision := cmd.routeRevision
+    set meters := distance.meters
+    set rateMills := baseMills + distance.meters
+```
+
+A failure or an invalid distance leaves the load unchanged. An intervening
+commit supersedes the inline wait. The elapsed time never changes the chosen
+policy. The adapter releases the entity between turns in both cases.
+
+The [local Rust example](../rust/README.md#request-and-reply-example) uses
+`Interaction.verified`. This first profile supports one unconditional request
+following guards, flat scalar fields and same-entity continuations. Put
+arithmetic in verified command bodies. Deferred requests follow the initiating
+writes and publications and precede the final return. Inline requests precede
+all writes and publications. The type system keeps request-bearing declarations
+out of ordinary command endpoints until those hosts can service the reply channel.
 
 ### Anonymous records and closed outcomes
 

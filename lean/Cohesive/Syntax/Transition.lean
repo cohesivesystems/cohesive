@@ -20,9 +20,9 @@ declare_syntax_cat transitionBody
 /-- Write to the candidate. Later expressions still see the original entity. -/
 scoped syntax "set" ident ":=" cohesiveExpr ";"? transitionBody : transitionBody
 /-- Append a typed event to the decision in program order. -/
-scoped syntax "emit" cohesiveExpr ";"? transitionBody : transitionBody
+scoped syntax ("publish" <|> "emit") cohesiveExpr ";"? transitionBody : transitionBody
 /-- Explicit event identity is mandatory for a multi-contract signature. -/
-scoped syntax "emit" ident projectionFields ";"? transitionBody : transitionBody
+scoped syntax ("publish" <|> "emit") ident projectionFields ";"? transitionBody : transitionBody
 /-- End a successful path with a value of the declared outcome type. -/
 scoped syntax "return" cohesiveExpr : transitionBody
 /-- Select one complete continuation. Both arms must supply a result. -/
@@ -45,7 +45,7 @@ scoped elab "inferredEvent% " value:term:max : term <= expected => do
     unless events.isAppOfArity ``List.cons 3 do
       throwError "this transition declares no events"
     unless (← whnf events.appArg!).isAppOf ``List.nil do
-      throwError "multiple event contracts declared, use emit EventName with a record payload"
+      throwError "multiple event contracts declared, use publish EventName with a record payload"
     elabTermEnsuringType (← `(Emitted.mk _ $value (by exact List.Mem.head _))) expected
   else
     elabTermEnsuringType value expected
@@ -58,9 +58,11 @@ private partial def body (resolve : TSyntax `cohesiveExpr → MacroM Term)
   match b with
   | `(transitionBody| set $p:ident := $v:cohesiveExpr $[;]? $rest:transitionBody) =>
     `(Body.set (path% $p) $(← resolve v) $(← go rest))
+  | `(transitionBody| publish $name:ident $fields:projectionFields $[;]? $rest:transitionBody)
   | `(transitionBody| emit $name:ident $fields:projectionFields $[;]? $rest:transitionBody) => do
     let v ← `(cohesiveExpr| $fields:projectionFields)
     `(Body.emit (Emitted.mk $name $(← resolve v) (by decide)) $(← go rest))
+  | `(transitionBody| publish $v:cohesiveExpr $[;]? $rest:transitionBody)
   | `(transitionBody| emit $v:cohesiveExpr $[;]? $rest:transitionBody) =>
     `(Body.emit (inferredEvent% ($(← resolve v))) $(← go rest))
   | `(transitionBody| return $v:cohesiveExpr) => `(Body.ret $(← resolve v))

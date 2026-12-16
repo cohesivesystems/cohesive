@@ -19,6 +19,8 @@ mod collection;
 mod entities;
 mod expressions;
 pub(crate) mod frame;
+#[cfg(feature = "host")]
+pub(crate) mod interaction;
 mod model;
 pub(crate) mod query;
 mod reads;

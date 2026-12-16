@@ -7,12 +7,12 @@ namespace EventTests
 
 private def implicitType : Transition InventoryItem Adjustment ReserveResult StockReserved :=
   transition "tests/implicit" 1 fun item cmd => do
-    emit { sku := item.sku, quantity := cmd.quantity }
+    publish { sku := item.sku, quantity := cmd.quantity }
     return .reserved
 
 private def explicitType : Transition InventoryItem Adjustment ReserveResult StockReserved :=
   transition "tests/explicit" 1 fun item cmd => do
-    emit StockReserved { sku := item.sku, quantity := cmd.quantity }
+    publish StockReserved { sku := item.sku, quantity := cmd.quantity }
     return .reserved
 
 -- The explicit name is a type check. It adds no executable step.
@@ -22,8 +22,8 @@ private def Other := event "tests/other" 1 { sku : text, quantity : integer }
 
 private def both : Transition InventoryItem Adjustment ReserveResult [StockReserved, Other] :=
   transition "tests/both" 1 fun item cmd => do
-    emit Other { sku := item.sku, quantity := cmd.quantity }
-    emit StockReserved { sku := item.sku, quantity := cmd.quantity }
+    publish Other { sku := item.sku, quantity := cmd.quantity }
+    publish StockReserved { sku := item.sku, quantity := cmd.quantity }
     return .reserved
 
 -- Identical payloads still identify distinct facts in program order.
@@ -36,27 +36,27 @@ example : True := by
   fail_if_success
     let _ : Transition InventoryItem Adjustment ReserveResult StockReserved :=
       transition "tests/unknown" 1 fun item cmd => do
-        emit Other { sku := item.sku, quantity := cmd.quantity }
+        publish Other { sku := item.sku, quantity := cmd.quantity }
         return .reserved
   fail_if_success
     let _ : Transition InventoryItem Adjustment ReserveResult [StockReserved, Other] :=
       transition "tests/ambiguous" 1 fun item cmd => do
-        emit { sku := item.sku, quantity := cmd.quantity }
+        publish { sku := item.sku, quantity := cmd.quantity }
         return .reserved
   fail_if_success
     let _ : Transition InventoryItem Adjustment ReserveResult StockReserved :=
       transition "tests/bad" 1 fun item _ => do
-        emit StockReserved { sku := item.sku, quantity := item.sku }
+        publish StockReserved { sku := item.sku, quantity := item.sku }
         return .reserved
   fail_if_success
     let _ : Transition InventoryItem Adjustment ReserveResult [StockReserved, StockDepleted] :=
       transition "tests/unambiguous-shape" 1 fun item _ => do
-        emit { sku := item.sku }
+        publish { sku := item.sku }
         return .reserved
   fail_if_success
     let _ : Transition InventoryItem Adjustment ReserveResult :=
       transition "tests/empty" 1 fun item _ => do
-        emit { sku := item.sku }
+        publish { sku := item.sku }
         return .reserved
   trivial
 

@@ -157,7 +157,7 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
 
 // Canonical JSON is a versioned hashing language, independent of the frame
 // codec. String keys sort by UTF-8 bytes. Integers never pass through f64.
-fn semantic_hash(domain: &[u8], mut value: Value) -> Check<String> {
+pub(super) fn semantic_hash(domain: &[u8], mut value: Value) -> Check<String> {
     value.sort_all_objects();
     let mut hash = Sha256::new();
     hash.update(domain);
