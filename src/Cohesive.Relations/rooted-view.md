@@ -130,6 +130,54 @@ field is null for a single key. Change matching covers only registered inputs
 on this page, including missing targets. Verify physical provider bindings,
 SQL limits, database indexes and transaction behavior separately.
 
+### Filter children and check changes
+
+Use `Children(...).Where(...)` with a direct Boolean property or its negation.
+Declare one filter per child source. Excluded children do not count toward
+the source row limit or drive downstream lookups. The parent remains visible.
+
+Call `PreviewAsync` directly on the compiled plan. Skip view construction and
+database setup. Each lookup exposes `Root`, `Source`, `Key.First` and `Key.Second`.
+`AffectedRoots(before, after)` returns a sorted `string[]` for this page.
+Use `.Length` or `.Any()` to check for matches.
+
+This standalone example sets a one-row source limit. Only the visible line
+requests a product, even though both lines reference the same SKU.
+
+```csharp
+using Cohesive.Relations.Authoring;
+
+var carts = RelationQuery.Expression().Rooted<Cart>(c => c.Id);
+var lines = carts.Children<Line>(l => l.CartId).Where(l => !l.Hidden);
+var product = lines.Optional<Product>(l => l.Sku);
+var plan = carts.Project(c => new Receipt(c.Id,
+    lines.Select(l => new CartItem(l.Id, product.Row.Name)))).BuildRelation(new("CartPreview"));
+
+var visible = new Line("1", "a", "p", false);
+var hidden = visible with { CartId = "b", Hidden = true };
+var samples = new RootedSamples()
+    .Add(visible, hidden with { Id = "2" })
+    .Add(new Product("p", "Pen"));
+var page = await plan.PreviewAsync(new[] { new Cart("a"), new Cart("b") }, samples, new(2, 1, 32));
+
+if (page.Rows.Single(r => r.Id == "a").Items.Single().Name != "Pen" ||
+    page.Rows.Single(r => r.Id == "b").Items.Any() ||
+    page.Lookups.Any(l => l.Root == "b" && l.Source == typeof(Product)) ||
+    !page.AffectedRoots(visible, hidden).SequenceEqual(["a"]) ||
+    !page.AffectedRoots(hidden, visible).SequenceEqual(["a"]) ||
+    page.AffectedRoots(hidden, hidden with { CartId = "a" }).Length != 0)
+    throw new Exception("Unexpected filtered page or change routing.");
+
+record Cart(string Id);
+record Line(string Id, string CartId, string Sku, bool Hidden);
+record Product(string Id, string Name);
+record CartItem(string Id, string? Name);
+record Receipt(string Id, IReadOnlyList<CartItem> Items);
+```
+
+Test provider bindings separately. If opening a PostgreSQL view with an
+operator data source, set both `Pooling=false` and `Enlist=false`.
+
 ## Apply a batch of changes
 
 When several committed changes for one input are already available, pass both
