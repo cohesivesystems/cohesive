@@ -145,11 +145,14 @@ public sealed class PostgresLocalTransactionTests
             {
                 captured = tx;
                 Assert.Null(await adjust.ApplyAsync(tx, ctx, "scope", "missing", new(3), new("missing")));
-                var debit = await adjust.ApplyAsync(tx, ctx, "scope", "a", new(-2), new("debit"));
+                var debitTask = adjust.ApplyAsync(tx, ctx, "scope", "a", new(-2), new("debit"));
+                var debit = await debitTask;
                 var credit = await adjust.ApplyAsync(tx, ctx, "scope", "b", new(2), new("credit"));
                 Assert.Equal(3, Assert.Single(await read.ReadAsync(tx, "a")).Units);
                 Assert.Equal(2, Assert.Single(await read.ReadAsync(tx, "b")).Units);
                 Assert.True(debit!.Outcome && credit!.Outcome);
+                Assert.Same(debit, await debitTask);
+                Assert.Equal(new Account("a", "scope", 3), debit.State);
                 Assert.False((await adjust.ApplyAsync(tx, ctx, "scope", "a", new(-99), new("rejected")))!.Outcome);
                 if (abort) throw new ApplicationException("after both changes");
                 return true;

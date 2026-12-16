@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Model;
 using Cohesive.Storage;
@@ -121,7 +122,10 @@ public sealed class PostgresLocalTransition<TEntity, TInput, TOutcome> where TEn
 
 public sealed partial class PostgresEntityRepository
 {
-    internal async Task<(TransitionDecision Decision, ObservationValue State)?> ApplyLocalAsync(
+    // Each internal operation is awaited exactly once by its immediate caller.
+    // Pool only suspended continuations. Public transaction APIs still expose reusable Tasks.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<(TransitionDecision Decision, ObservationValue State)?> ApplyLocalAsync(
         NpgsqlTransaction transaction, OperationContext context, string partition, string id,
         CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null, EntityConcurrencyToken? expected = null)
@@ -140,7 +144,8 @@ public sealed partial class PostgresEntityRepository
         return (decision, projected.Snapshot.Observation.Value);
     }
 
-    internal async Task<EntitySnapshot?> LockLocalRow(NpgsqlTransaction transaction, string partition, string id, CancellationToken token)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<EntitySnapshot?> LockLocalRow(NpgsqlTransaction transaction, string partition, string id, CancellationToken token)
     {
         var command = lockByPartition.Take();
         EntitySnapshot? snapshot;
@@ -163,7 +168,8 @@ public sealed partial class PostgresEntityRepository
 
     // A null decision means another creation won the identity fence. There is no
     // operation receipt in this binding, so identical input alone cannot prove replay.
-    internal async Task<TransitionDecision?> CreateLocalAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<TransitionDecision?> CreateLocalAsync(
         NpgsqlTransaction transaction, OperationContext context, string partition, string id,
         CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
