@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Immutable;
 using System.Text.Json;
 using System.Buffers.Binary;
@@ -9,6 +10,7 @@ using Cohesive.Adapters.Sql;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Compilation;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace Cohesive.Adapters.Postgres;
 
@@ -851,12 +853,59 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         await Persist(generation, ids, mode, present, bodies, page.Dependencies, ct);
     }
 
-    internal void AddDocuments(NpgsqlBatch batch, Guid generation, HashSet<string> present,
+    // One idle buffer per view. Active commands own their memory until Npgsql finishes
+    // writing the batch. A failed or cancelled batch never returns its buffer.
+    DocumentBuffer? idleDocuments;
+
+    internal sealed class DocumentBuffer
+    {
+        readonly ArrayBufferWriter<byte> bytes = new(32 * 1024);
+        readonly Utf8JsonWriter writer;
+
+        internal DocumentBuffer() => writer = new(bytes);
+
+        internal bool CanReuse => bytes.Capacity <= 128 * 1024;
+
+        internal ReadOnlyMemory<byte>?[] Encode(string[] roots, Dictionary<string, TDocument> bodies)
+        {
+            bytes.ResetWrittenCount();
+            var values = new ReadOnlyMemory<byte>?[roots.Length];
+            for (var i = 0; i < roots.Length; i++)
+            {
+                if (!bodies.TryGetValue(roots[i], out var document)) continue;
+                var offset = bytes.WrittenCount;
+                writer.Reset(bytes);
+                JsonSerializer.Serialize(writer, document);
+                writer.Flush();
+                // Each slice keeps its own backing array alive if a later document grows the buffer.
+                var value = bytes.WrittenMemory[offset..];
+                if (!value.Span.SequenceEqual("null"u8)) values[i] = value;
+            }
+            return values;
+        }
+    }
+
+    internal DocumentBuffer? AddDocuments(NpgsqlBatch batch, Guid generation, HashSet<string> present,
         Dictionary<string, TDocument> bodies, bool freshScan)
     {
-        // Keep both arrays aligned even for filtered roots. A missing body is SQL NULL,
-        // preserving the dependency anchor without producing a JSON null document.
+        // Only a new source-only generation scans keys exactly once before replay.
         var roots = present.ToArray();
+        var conflict = freshScan ? "" : "on conflict (scope, root) do update set body=excluded.body";
+        var command = Add(batch, $"""
+            insert into {store}.{Documents}
+            select $1, root, body::jsonb from unnest($2::text[], $3::text[]) d(root, body)
+            {conflict}
+            """, generation, roots);
+
+        // Raw text parameters bypass driver transcoding. Keep the string path for other
+        // session encodings. In both paths a filtered root retains a SQL NULL anchor.
+        if (sql.PostgresParameters.TryGetValue("client_encoding", out var encoding) && encoding == "UTF8")
+        {
+            var buffer = Interlocked.Exchange(ref idleDocuments, null) ?? new DocumentBuffer();
+            command.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Text, buffer.Encode(roots, bodies));
+            return buffer;
+        }
+
         var documents = new string?[roots.Length];
         for (var i = 0; i < roots.Length; i++)
             if (bodies.TryGetValue(roots[i], out var document))
@@ -864,14 +913,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
                 var json = JsonSerializer.Serialize(document);
                 documents[i] = json == "null" ? null : json;
             }
-
-        // Only a new source-only generation scans keys exactly once before replay.
-        var conflict = freshScan ? "" : "on conflict (scope, root) do update set body=excluded.body";
-        Add(batch, $"""
-            insert into {store}.{Documents}
-            select $1, root, body::jsonb from unnest($2::text[], $3::text[]) d(root, body)
-            {conflict}
-            """, generation, roots, documents);
+        command.Parameters.AddWithValue(documents);
+        return null;
     }
 
     async Task Persist(Guid generation, List<string> ids, WriteMode mode, HashSet<string> present,
@@ -885,7 +928,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (present.Count != ids.Count)
             Add(batch, $"delete from {store}.{Documents} where scope=$1 and root=any($2)",
                 generation, ids.Except(present, StringComparer.Ordinal).ToArray());
-        AddDocuments(batch, generation, present, bodies, mode == WriteMode.FreshScan);
+        var buffer = AddDocuments(batch, generation, present, bodies, mode == WriteMode.FreshScan);
 
         if (StoresDependencies)
             AddDependencies(batch, mode, generation, present, dependencies);
@@ -893,6 +936,8 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
             update {store}.cohesive_root_generations set last_root=$2 where id=$1 and last_root is not null
             """, generation, ids[^1]) : null;
         await batch.ExecuteNonQueryAsync(ct);
+        if (buffer is { CanReuse: true })
+            Interlocked.CompareExchange(ref idleDocuments, buffer, null);
         if (advance is not null && advance.Rows != 1)
             throw new InvalidOperationException("Cannot checkpoint an inactive build.");
         if (transaction != null)
