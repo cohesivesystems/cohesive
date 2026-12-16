@@ -393,29 +393,24 @@ private def http (name path : String) (op : IR.Application.Operation IR.Applicat
   if name.isEmpty || !valid then throw s!"invalid HTTP binding '{name}' at '{path}'"
   return .http ⟨name, segments, op⟩
 
-private def viewFields (fields : List (ViewField row)) (reserved : List String := []) :
+private def viewFields (name : String) (p : RecordProjection row) (reserved : List String := []) :
     Except String (List (String × IR.Selector)) := do
-  let mut names := reserved
-  let mut result := #[]
-  for field in fields do
-    if field.label.isEmpty || names.contains field.label then
-      throw s!"invalid or duplicate view field '{field.label}'"
-    names := field.label :: names
-    result := result.push (field.label, IR.Selector.lower field.source)
-  return result.toList
+  (p.checkLabels reserved).mapError fun reason => s!"{name}: {reason}"
+  return p.fields.map fun field => (field.label, IR.Selector.lower field.source)
 
 private def binding (table : Symbols) : Endpoint → Except String IR.Application.Endpoint
-  | .view name path query policy => do
+  | .view name path query projection limits => do
     let op ← handlerOperation table (.catalog query) ()
     unless Get.validPartition name && Get.validPath path && !path.contains "//" do
       throw s!"{name}: expected one view ID in '{path}'"
-    unless !policy.columns.isEmpty && [policy.maxRows, policy.maxBytes].all (fun n => 0 < n && n < 2^64) do
-      throw s!"{name}: expected view columns and positive 64-bit limits"
-    let parent ← policy.parent.mapM fun (label, fields) => do
+    if projection.columns.fields.isEmpty then throw s!"{name}: empty item projection"
+    unless [limits.maxRows, limits.maxBytes].all (fun n => 0 < n && n < 2^64) do
+      throw s!"{name}: expected positive 64-bit view limits"
+    let parent ← projection.parent.mapM fun (label, fields) => do
       if label.isEmpty then throw s!"{name}: empty view collection label"
-      return (label, ← viewFields fields [label])
-    return .view name path op.target ⟨policy.collection.segments, policy.orderBy.segments,
-      ← viewFields policy.columns, parent, policy.maxRows, policy.maxBytes⟩
+      return (label, ← viewFields name fields [label])
+    return .view name path op.target ⟨projection.collection.segments, projection.orderBy.segments,
+      ← viewFields name projection.columns, parent, limits.maxRows, limits.maxBytes⟩
   | .asyncWorkflow (input := input) (result := result) name path process policy => do
     let ⟨identity, pollName, pollPath, status⟩ := policy
     let op ← handlerOperation table (.mutation (.workflow (.pack process))) ()

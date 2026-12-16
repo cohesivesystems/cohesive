@@ -798,29 +798,9 @@ structure HttpAdmission (result : EnumSchema) where
 /-- Result shape for reusable projections, derived from the query declaration. -/
 abbrev CatalogQuery.output (_ : CatalogQuery db params result) := result
 
-/-- A labeled typed read. The output type belongs to the navigation,
-so callers cannot claim that an optional result is always present. -/
-structure ViewField (row : Shape) where
-  /-- Name in the public response. -/
-  label : String
-  /-- Inferred from the selector. -/
-  {output : SelectionType}
-  /-- Select only the requested value. -/
-  source : Navigation row output
-
-/-- Project one root or return 404. View integers must fit signed 32 bits.
-Limits reject the entire response, independently of query acquisition budgets. -/
-structure HttpView (root : Shape) where
-  /-- Element contract inferred from the collection selector. -/
-  {item : Shape}
-  /-- Collection on the root, possibly under required objects. -/
-  collection : Path root (.collection item)
-  /-- Stable ascending UTF-16 ordinal order. Preserve bag multiplicity. -/
-  orderBy : Path item text
-  /-- Nonempty public element projection. -/
-  columns : List (ViewField item)
-  /-- Omit for a bare array. Otherwise give the collection label and public root fields. -/
-  parent : Option (String × List (ViewField root)) := none
+/-- HTTP budgets apply to the complete projected response, independently
+of query acquisition limits. Exceeding either rejects the entire reply. -/
+structure ViewLimits where
   /-- Inclusive total across the sorted collection and any mapped items. -/
   maxRows : Nat
   /-- Inclusive maximum compact web JSON size in UTF-8 bytes. -/
@@ -849,9 +829,11 @@ inductive Endpoint where
       (name path : String) (process : Workflow input result)
       (policy : HttpAdmission result)
   /-- GET a projection of a single-root catalog query. The path ID supplies
-  the sole text parameter, regardless of its declared name. -/
+  the sole text parameter, regardless of its declared name. Missing roots
+  return 404. Projected integers must fit the signed 32-bit HTTP profile. -/
   | view {db : Catalog} {param : String} {result : Shape} (name path : String)
-      (query : CatalogQuery db (.field param text .nil) result) (policy : HttpView result)
+      (query : CatalogQuery db (.field param text .nil) result) (projection : OrderedView result)
+      (limits : ViewLimits)
   /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/
   | http (name path : String) (handler : Handler) (responses : handler.Responses)
   /-- Standard input/output method name and the definition to execute. -/

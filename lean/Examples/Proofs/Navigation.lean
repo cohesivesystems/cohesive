@@ -34,7 +34,71 @@ def dotted : Navigation (shape { «unit.cost» : integer }) (.scalar .integer) :
   path% «unit.cost»
 example : (IR.Selector.lower dotted).leaf = ["unit.cost"] := rfl
 
-open Benchmark in
+-- The same projection values work with ordinary records outside HTTP.
+def visible : RecordProjection Item :=
+  projection fun x => { amount := x.stock?.quantity }
+def mandatory : RecordProjection Item :=
+  projection fun x => { requiredAmount := x.stock!.quantity }
+
+example : (visible ++ mandatory).read (some (2, ()), ()) = .ok (some 2, 2, ()) := rfl
+example : (visible ++ mandatory).read (none, ()) = .error ["stock"] := rfl
+#guard (visible ++ mandatory).checkLabels.isOk
+#guard !(visible ++ visible).checkLabels.isOk
+
+open Benchmark
+
+-- Applying a composed value leaves precisely the same typed selections as a literal.
+def quantities :=
+  (projection lines fun r => { id := r.id }) ++
+  (projection lines fun r => { quantity := r.quantity })
+
+example :
+    (view details fun o => for r in o.reservations orderBy r.id => quantities r) =
+    (view details fun o => for r in o.reservations orderBy r.id => {
+      id := r.id, quantity := r.quantity
+    }) := rfl
+
+def header := projection details fun o => { id := o.id, status := o.status }
+
+example : orderDetails = (view details fun o => {
+    ..(header o)
+    reservations := for r in o.reservations orderBy r.id => {
+      ..(reservationLine "id" r)
+    }
+  }) := rfl
+
+example : (projection lines fun r => {
+    before := r.sku, ..(quantities r), after := r.stock?.available
+  }) = (projection lines fun r => {
+    before := r.sku, id := r.id, quantity := r.quantity, after := r.stock?.available
+  }) := rfl
+
+-- Neither a computed name nor a spread can overwrite another output.
+private def checkFields (label : String) :=
+  let api : Application := { service with endpoints := [
+    .getView "lines" "/lines/{id}" details readLimits fun o =>
+      for r in o.reservations orderBy r.id => {
+        ..(quantities r)
+        [label] := r.sku
+      } ] }
+  api.checkLinks
+
+#guard (checkFields "sku").isOk
+#guard !(checkFields "").isOk
+#guard (checkFields "id" matches .error "lines: invalid or duplicate projection field 'id'")
+
+-- Equality before linking also fixes the inputs to encoding and fingerprinting.
+example : viewApi = [
+  .getView "details" "/orders/{id}/details" details readLimits fun order => {
+    id := order.id
+    status := order.status
+    reservations := for line in order.reservations orderBy line.id =>
+      reservationLine "id" line
+  },
+  .getView "availability" "/orders/{id}/availability" details readLimits fun order =>
+    for line in order.reservations orderBy line.id =>
+      reservationLine "reservationId" line ] := rfl
+
 example : True := by
   fail_if_success
     let _ : Navigation Item (.scalar .integer) := path% stock.quantity
@@ -49,15 +113,29 @@ example : True := by
   fail_if_success
     let _ := view details fun order => for r in order.reservations orderBy r.id => {
       id := order.id
-    } maxRows 3 maxBytes 100
+    }
   fail_if_success
     let _ := view details fun order => for r in order.reservations orderBy r.quantity => {
       id := r.id
-    } maxRows 3 maxBytes 100
+    }
   fail_if_success
     let _ := view details fun order => for r in order.reservations orderBy r.id => {
       id := r.id, id := r.sku
-    } maxRows 3 maxBytes 100
+    }
+  fail_if_success
+    let _ := view details fun o => for r in o.reservations orderBy r.id => visible r
+  fail_if_success
+    let _ := view details fun o => for r in o.reservations orderBy r.id => quantities o
+  fail_if_success
+    let _ := visible ++ quantities
+  fail_if_success
+    let _ := projection lines fun line => { id := order.id }
+  fail_if_success
+    let _ := projection lines fun line => { bad := line.stock.available }
+  fail_if_success
+    let _ := projection lines fun r => { ..(header r) }
+  fail_if_success
+    let _ := projection lines fun r => { ..(quantities other) }
   trivial
 
 end NavigationExamples

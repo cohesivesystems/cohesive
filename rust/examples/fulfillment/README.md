@@ -74,6 +74,13 @@ receipt adapter rejects HTTP bindings.
 to the same typed `details` catalog query. The HTTP adapter passes the
 decoded key directly to the query. No JSON Lines alias is needed.
 
+The [Lean declarations](../../../lean/README.md#project-a-catalog-query-over-http)
+reuse one reservation projection with different identity labels. Named and
+inline GETs lower to the same ordered selectors and response limits. No
+projection function crosses the wire. The [client test](workflow_http.py)
+changes the routes and projections in Lean and exercises the generated
+TypeScript against the same Rust host.
+
 The [view syntax](../../../lean/README.md#how-paths-work) checks each
 receiver against its scope. The fulfillment projection selects
 `line.stock!.available`. A different view may choose `line.stock?.available`

@@ -121,24 +121,33 @@ def entityApi : List Endpoint := [
   .action "submit" "/orders/{id}/submit" submit (.fixed ())
     (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
 
-/-- Both resources observe the same query. Require the matching stock row
-rather than substituting zero or silently removing a reservation. -/
-def reservationView (idLabel : String) :=
+/-- Shared public fields. Missing inventory fails the projection. -/
+def reservationLine (idLabel : String) :=
+  projection lines fun line => {
+    [idLabel] := line.id
+    sku := line.sku
+    quantity := line.quantity
+    availableStock := line.stock!.available
+  }
+
+def orderDetails :=
   view details fun order => {
     id := order.id
     status := order.status
-    reservations := for line in order.reservations orderBy line.id => {
-      [idLabel] := line.id
-      sku := line.sku
-      quantity := line.quantity
-      availableStock := line.stock!.available
-    }
-  } maxRows 1000 maxBytes 1_000_000
+    reservations := for line in order.reservations orderBy line.id =>
+      reservationLine "id" line
+  }
+
+def availability :=
+  view details fun order =>
+    for line in order.reservations orderBy line.id =>
+      reservationLine "reservationId" line
+
+def readLimits : ViewLimits := { maxRows := 1000, maxBytes := 1_000_000 }
 
 def viewApi : List Endpoint := [
-  .view "details" "/orders/{id}/details" details (reservationView "id"),
-  .view "availability" "/orders/{id}/availability" details {
-    reservationView "reservationId" with parent := none } ]
+  .view "details" "/orders/{id}/details" details orderDetails readLimits,
+  .view "availability" "/orders/{id}/availability" details availability readLimits ]
 
 /-- Public workflow replies never expose a failed compensation as a domain decision. -/
 def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
@@ -179,15 +188,18 @@ def durableService := serviceFor 18 durableFulfill
 #guard service.checkLinks.isOk
 #guard service.lower.toOption.any (·.requirements.contains .«http-admission»)
 
-private def checkView (path : String) (policy : HttpView details.output) :=
-  ({ service with endpoints := entityApi ++ [.view "test" path details policy] } : Application).checkLinks
+private def checkView (path : String) (v : OrderedView details.output)
+    (limits := readLimits) :=
+  ({ service with endpoints := entityApi ++ [.view "test" path details v limits] } : Application).checkLinks
 
-#guard !(checkView "/bad" (reservationView "id")).isOk
-#guard !(checkView "/orders/{id}" (reservationView "id")).isOk
-#guard !(checkView "/test/{id}" (reservationView "sku")).isOk
-#guard !(checkView "/test/{id}" { reservationView "id" with maxBytes := 0 }).isOk
-#guard !(checkView "/test/{id}" { reservationView "id" with
-  parent := some ("reservations", [ViewField.mk "reservations" (path% id)]) }).isOk
+#guard !(checkView "/bad" orderDetails).isOk
+#guard !(checkView "/orders/{id}" orderDetails).isOk
+#guard !(checkView "/test/{id}" { availability with columns := ⟨[]⟩ }).isOk
+#guard !(checkView "/test/{id}" { availability with columns := reservationLine "sku" }).isOk
+#guard !(checkView "/test/{id}" orderDetails { readLimits with maxBytes := 0 }).isOk
+#guard !(checkView "/test/{id}" orderDetails { readLimits with maxRows := 0 }).isOk
+#guard !(checkView "/test/{id}" { orderDetails with
+  parent := some ("reservations", projection details fun o => { reservations := o.id }) }).isOk
 
 private def probe (identity path : String) :=
   ({ service with endpoints := entityApi ++ [

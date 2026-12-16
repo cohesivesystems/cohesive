@@ -75,6 +75,33 @@ sorting ran in storage or locally. Require a declared snapshot strategy for
 split reads. The 1,000-row limit and the 1,000,000-byte limit on each final
 projection are distinct. A SQL row limit cannot discharge the latter.
 
+### Composing projections for HTTP
+
+C# [nested projections](../../src/Cohesive.Relations/Authoring/NestedProjection.cs)
+lower constructor arguments and child bindings before execution. The
+[PostgreSQL adapter](../../src/adapters/Cohesive.Adapters.Postgres/PostgresNestedProjection.cs)
+binds the assembly once. The [API result](../../src/Cohesive.Api/ApiDefinition.cs)
+can bind HTTP metadata separately. The
+[conformance tests](../../src/Cohesive.Adapters.Aspire.Tests/NestedResultTests.cs)
+compare fingerprints across authoring forms and check identity conflicts.
+
+Lean [record projections](../Cohesive/Model/Navigation.lean) compose typed
+selectors. They can return nullable scalars or lists, which the relational
+`Projection` indexed by `Contract` cannot express directly. Lean checks
+the row shape, removes the lexical binder and specializes label parameters.
+The [linker](../Cohesive/Portable/Link.lean) checks final labels and combines
+the selections with the endpoint's explicit limits. The portable view
+policy, Rust slot resolution and TypeScript generator are unchanged.
+[Definitional equality](../Examples/Proofs/Navigation.lean) covers named
+and inline endpoint declarations before serialization.
+
+This profile projects one already collected bag. C# groups repeated flat
+join rows by identity during assembly. Applying that step here would drop
+legitimate duplicates. The [fulfillment example](../../rust/examples/fulfillment/README.md#order-details-and-availability)
+preserves multiplicity, distinguishes a missing parent from an empty array
+and charges each response independently. Projections introduce no further
+reads, grouping, or arbitrary computations.
+
 ## 3. Distinguish a failed attempt from an unknown commit
 
 The [retry policy](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Db/Retry.lean) separates success,

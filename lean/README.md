@@ -266,48 +266,87 @@ and the [design review](design/WorkflowHttp.md).
 
 ### Project a catalog query over HTTP
 
-Use `.view` for a keyed GET of one parent and a collected child list.
-The URL supplies the query's only text parameter. In
-[Benchmark](Examples/Benchmark.lean), the query already filters the
-order, collects reservations and left joins inventory. Both endpoints
-reference that exact query.
+In [Benchmark](Examples/Benchmark.lean), the `details` query filters the
+order, collects reservations and left joins inventory. Both GETs use that
+one query. The URL supplies its only text parameter. The projection chooses
+which fields to disclose from the rows the query already returned.
 
 ```lean
-def reservationView (idLabel : String) :=
+/-- Shared public fields. Missing inventory fails the projection. -/
+def reservationLine (idLabel : String) :=
+  projection lines fun line => {
+    [idLabel] := line.id
+    sku := line.sku
+    quantity := line.quantity
+    availableStock := line.stock!.available
+  }
+
+def orderDetails :=
   view details fun order => {
     id := order.id
     status := order.status
-    reservations := for line in order.reservations orderBy line.id => {
-      [idLabel] := line.id
-      sku := line.sku
-      quantity := line.quantity
-      availableStock := line.stock!.available
-    }
-  } maxRows 1000 maxBytes 1_000_000
+    reservations := for line in order.reservations orderBy line.id =>
+      reservationLine "id" line
+  }
+
+def availability :=
+  view details fun order =>
+    for line in order.reservations orderBy line.id =>
+      reservationLine "reservationId" line
+
+def readLimits : ViewLimits := { maxRows := 1000, maxBytes := 1_000_000 }
 
 def viewApi : List Endpoint := [
-  .view "details" "/orders/{id}/details" details (reservationView "id"),
-  .view "availability" "/orders/{id}/availability" details {
-    reservationView "reservationId" with parent := none } ]
+  .view "details" "/orders/{id}/details" details orderDetails readLimits,
+  .view "availability" "/orders/{id}/availability" details availability readLimits ]
 ```
 
-The bracketed label `[idLabel]` takes its name from the Lean argument.
-Use `id := line.id` for a fixed name. The linker checks output labels
-even when supplied as arguments. The nested object ends with one sorted
-collection. For a bare array, omit the outer record, as in this independent
-binding of the same query.
+`projection lines` infers the input shape from the relation plan. It also
+accepts a named query. For a standalone shape, give the definition a
+`RecordProjection Item` type and write `projection fun item => { ... }`.
+The result is a Lean value. Use `p.read row` to evaluate its selectors in
+declaration order. The typed tuple preserves optional values and lists.
+`p.checkLabels` checks the final public names. The linker runs this check
+automatically, including names passed as Lean arguments like `[idLabel]`.
+
+The final `line` in `reservationLine "id" line` identifies the current row.
+Lean checks the scope and input shape, then inserts the selected fields.
+Use `++` to concatenate projections on the same input or `..(p row)` to
+include one among other fields in a record. A collision is an error.
+For example, this view has exactly the fields of `orderDetails`.
 
 ```lean
-def quantities :=
-  view details fun order => for r in order.reservations orderBy r.id => {
-    reservationId := r.id
-    quantity := r.quantity
-    availableStock := r.stock?.available
-  } maxRows 1000 maxBytes 1_000_000
+def header := projection details fun o => { id := o.id, status := o.status }
+
+def composed := view details fun o => {
+  ..(header o)
+  reservations := for r in o.reservations orderBy r.id => reservationLine "id" r
+}
 ```
 
-The choice of `?.` above makes absent stock visible as null. The public
-fulfillment views use `!.` and fail the read if stock is absent.
+Use `.getView` to write either shape directly at the endpoint. The
+[Lean examples](Examples/Proofs/Navigation.lean) prove that the following
+list equals `viewApi` by reflexivity. The same limits apply to each response.
+
+```lean
+def inlineApi : List Endpoint := [
+  .getView "details" "/orders/{id}/details" details readLimits fun order => {
+    id := order.id
+    status := order.status
+    reservations := for line in order.reservations orderBy line.id =>
+      reservationLine "id" line
+  },
+  .getView "availability" "/orders/{id}/availability" details readLimits fun order =>
+    for line in order.reservations orderBy line.id =>
+      reservationLine "reservationId" line ]
+```
+
+**Migrating from the earlier syntax** — move the trailing `maxRows` and
+`maxBytes` into a `ViewLimits` value. Supply it last to `.view` or before
+`fun` in `.getView`. To return the array alone, start the body with `for`.
+The current profile supports one ordered collection, optionally inside a
+record. The public views require stock with `line.stock!.available`.
+Selecting `line.stock?.available` instead would return null on absence.
 A missing order returns an empty 404. An existing order without reservations
 returns an object with `reservations: []` for details and `[]` for availability.
 Both endpoints require the receipt deployment profile.

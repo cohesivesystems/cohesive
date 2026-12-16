@@ -2,9 +2,9 @@ import Cohesive.Portable.Application
 import Cohesive.Syntax.Expression
 import Cohesive.Syntax.Shape
 
-/-! HTTP projections introduce two lexical scopes. Paths in the outer record
-start at the root. The order key and each child field start at the item.
-The expansion contains typed selectors only, never a user callback. -/
+/-! Record projections and ordered views use the same scoped selections.
+The final argument of a named projection denotes a lexical row, never
+a runtime function call. Inline GETs expand to ordinary endpoint bindings. -/
 namespace Cohesive.Portable
 open Lean
 open scoped Cohesive.ExpressionSyntax
@@ -17,30 +17,54 @@ declare_syntax_cat viewEntry
 declare_syntax_cat viewItems
 /-- A nested object or the ordered array alone. -/
 declare_syntax_cat viewBody
+/-- A named projection specialized by Lean arguments and applied to a lexical row. -/
+declare_syntax_cat viewUse
+/-- The last argument must be the current binder. -/
+syntax ident (colGt term:arg)+ : viewUse
+/-- Include all fields of another projection at this point in the record. -/
+syntax ".." "(" viewUse ")" : viewColumn
 /-- Select a field using a literal output name. -/
 syntax ident ":=" ident ("[" "*" "]" "." ident)* : viewColumn
 /-- Use a label supplied by a reusable Lean declaration. -/
 syntax "[" ident "]" ":=" ident ("[" "*" "]" "." ident)* : viewColumn
 /-- Permit both comma-separated and vertical records. -/
 syntax viewColumn ","? : viewEntry
+/-- Literal selections or a reusable projection applied to the item binder. -/
+declare_syntax_cat viewResult
+/-- Select fields locally. -/
+syntax "{" viewEntry+ "}" : viewResult
+/-- Reuse an entire record projection. -/
+syntax viewUse : viewResult
 /-- Bind each collection element for ordering and projection. -/
-syntax "for" ident "in" ident &"orderBy" ident "=>" "{" viewEntry+ "}" : viewItems
+syntax "for" ident "in" ident &"orderBy" ident "=>" viewResult : viewItems
 /-- Return the projected array. -/
 syntax viewItems : viewBody
 /-- Return parent fields followed by one named array. -/
 syntax "{" (atomic(viewEntry))* ident ":=" viewItems "}" : viewBody
 
 private def viewKeyword := Parser.nonReservedSymbol "view" (includeIdent := true)
+private def projectionKeyword := Parser.nonReservedSymbol "projection" (includeIdent := true)
 
-/-- Build an HTTP view with a single ordered collection and explicit response limits. -/
-scoped syntax:lead atomic(viewKeyword ident "fun") ident "=>" viewBody
-  &"maxRows" term:max &"maxBytes" term:max : term
+/-- Infer the row from a plan or query, or from an expected RecordProjection type. -/
+scoped syntax:lead atomic(projectionKeyword (ident)? "fun") ident "=>" "{" viewEntry+ "}" : term
+/-- Select an ordered array, optionally nested inside a record. -/
+scoped syntax:lead atomic(viewKeyword ident "fun") ident "=>" viewBody : term
+/-- Bind an inline view to a keyed GET using the given response limits. -/
+scoped syntax:lead atomic("." &"getView") term:max term:max ident term:max "fun" ident "=>" viewBody : term
 
 private def scopedPath (binder source : Ident) : MacroM Ident := do
   let (receiver, path) ← ExpressionSyntax.splitField source "expected a scoped field selection"
   unless binder.getId == receiver.getId do
     Macro.throwErrorAt source s!"expected a field of '{binder.getId}'"
   return path
+
+private def applyProjection (binder : Ident) (use : TSyntax `viewUse) : MacroM Term := do
+  let `(viewUse| $fn:ident $args:term*) := use | Macro.throwUnsupported
+  let some row := args.back? | Macro.throwUnsupported
+  unless row.raw.isIdent && row.raw.getId == binder.getId do
+    Macro.throwErrorAt row s!"expected projection applied to '{binder.getId}'"
+  let params := args.pop
+  `($fn $params*)
 
 private def viewColumns (binder : Ident) (fields : Array (TSyntax `viewEntry)) : MacroM Term := do
   let mut names : Array Ident := #[]
@@ -49,6 +73,10 @@ private def viewColumns (binder : Ident) (fields : Array (TSyntax `viewEntry)) :
     let field ← match entry with
       | `(viewEntry| $field:viewColumn,) | `(viewEntry| $field:viewColumn) => pure field
       | _ => Macro.throwErrorAt entry "expected a view field"
+    if let `(viewColumn| ..($use:viewUse)) := field then
+      let p ← applyProjection binder use
+      columns := columns.push (← `(RecordProjection.fields $p))
+      continue
     let (label, source, more) ← match field with
       | `(viewColumn| $name:ident := $p:ident $[ [*].$tail:ident ]*) => do
         names := names.push name
@@ -58,25 +86,38 @@ private def viewColumns (binder : Ident) (fields : Array (TSyntax `viewEntry)) :
       | _ => Macro.throwUnsupported
     let p ← scopedPath binder source
     columns := columns.push (← withRef source
-      `(ViewField.mk $label (path% $p $[ [*].$more:ident ]*)))
+      `([ProjectedField.mk $label (path% $p $[ [*].$more:ident ]*)]))
   Schema.checkFieldNames names
-  `([$columns,*])
+  `(RecordProjection.mk (List.flatten [$columns,*]))
+
+private def itemProjection (item : Ident) (result : TSyntax `viewResult) : MacroM Term := do
+  match result with
+  | `(viewResult| { $[$fields:viewEntry]* }) => viewColumns item fields
+  | `(viewResult| $use:viewUse) => applyProjection item use
+  | _ => Macro.throwUnsupported
 
 macro_rules
-  | `(view $query:ident fun $root:ident => $body:viewBody maxRows $rows:term maxBytes $bytes:term) => do
+  | `(projection $[$query:ident]? fun $row:ident => { $[$fields:viewEntry]* }) => do
+    let columns ← viewColumns row fields
+    match query with
+    | some q => `(($columns : RecordProjection ($q).output))
+    | none => pure columns
+  | `(view $query:ident fun $root:ident => $body:viewBody) => do
     let (parent, items) ← match body with
       | `(viewBody| $items:viewItems) => do pure (← `(none), items)
       | `(viewBody| { $[$fields:viewEntry]* $name:ident := $items:viewItems }) => do
         let selected ← viewColumns root fields
         pure (← `(some ($(quote (Schema.label name)), $selected)), items)
       | _ => Macro.throwUnsupported
-    let `(viewItems| for $item:ident in $source:ident orderBy $key:ident =>
-        { $[$fields:viewEntry]* }) := items | Macro.throwErrorAt items "expected for ... in ... orderBy ..."
+    let `(viewItems| for $item:ident in $source:ident orderBy $key:ident => $result:viewResult) :=
+      items | Macro.throwErrorAt items "expected for ... in ... orderBy ..."
     if item.getId == root.getId then Macro.throwErrorAt item "view item shadows the root"
     let collection ← scopedPath root source
     let order ← scopedPath item key
-    let columns ← viewColumns item fields
+    let columns ← itemProjection item result
     `(({ collection := path% $collection, orderBy := path% $order, columns := $columns,
-         parent := $parent, maxRows := $rows, maxBytes := $bytes } : HttpView ($query).output))
+         parent := $parent } : OrderedView ($query).output))
+  | `(.getView $name:term $path:term $query:ident $limits:term fun $root:ident => $body:viewBody) =>
+    `(Endpoint.view $name $path $query (view $query fun $root => $body) $limits)
 
 end Cohesive.Portable

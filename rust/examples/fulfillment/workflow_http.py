@@ -34,20 +34,28 @@ def nestedPlan := relation Fulfillment.sources fun p : Benchmark.Key => {
 
 def nested := CatalogQuery.mk "test/nested" 1 location% nestedPlan
 
+def nullableLine := projection lines fun r => {
+  line := r.id
+  available := r.stock?.available
+}
+
+def orderState := projection nested fun order => { state := order.header.status }
+
 def summary :=
   view nested fun order => {
-    state := order.header.status
+    ..(orderState order)
     stocks := order.header.reservations[*].stock?.available
-    lines := for r in order.header.reservations orderBy r.id => {
-      line := r.id
-      available := r.stock?.available
-    }
-  } maxRows 2 maxBytes 1000
+    lines := for r in order.header.reservations orderBy r.id => nullableLine r
+  }
+
+def itemFields :=
+  (projection lines fun r => { line := r.id }) ++
+  (projection lines fun r => { availableStock := r.stock!.available })
 
 def itemList :=
-  view details fun order => for r in order.reservations orderBy r.id => {
-    line := r.id, availableStock := r.stock!.available
-  } maxRows 1 maxBytes 1000
+  view details fun order => for r in order.reservations orderBy r.id => itemFields r
+
+def limits : ViewLimits := { maxRows := 1, maxBytes := 1000 }
 
 def api : Application :=
   { durableService with
@@ -56,10 +64,11 @@ def api : Application :=
     endpoints := [
       job "start" "/jobs" "inspect" "/jobs/{id}/state",
       job "other" "/other" "observe" "/other/{id}",
-      .view "summary" "/jobs/{id}/summary" nested summary,
-      .view "lines" "/items/{id}" details itemList,
-      .view "small" "/small/{id}" details { itemList with maxBytes := 2 },
-      .view "limited" "/limited/{id}" nested { summary with maxRows := 1 },
+      .view "summary" "/jobs/{id}/summary" nested summary { limits with maxRows := 2 },
+      .getView "lines" "/items/{id}" details limits fun o =>
+        for r in o.reservations orderBy r.id => itemFields r,
+      .view "small" "/small/{id}" details itemList { limits with maxBytes := 2 },
+      .view "limited" "/limited/{id}" nested summary limits,
       .jsonLines "order" orderSummary, .jsonLines "stock" stockSummary,
       .jsonLines "reservation" byId ] }
 
