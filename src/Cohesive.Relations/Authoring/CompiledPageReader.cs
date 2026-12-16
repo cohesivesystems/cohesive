@@ -29,7 +29,7 @@ public sealed partial class RootedRelation<TResult>
         }
 
         // IndependentCollections has proved that every field is direct. Emit a local
-        // for each forward result and short-circuit on the first gap or invalid slot.
+        // for each forward result and short-circuit on invalid fields or slots.
         internal ReadBranch Compile(Branch branch)
         {
             var source = Expression.Parameter(typeof(ObservationValue));
@@ -84,14 +84,21 @@ public sealed partial class RootedRelation<TResult>
     {
         readonly int ordinal = layout.TryGetOrdinal(name, out var index) ? index : -1;
 
-        internal bool Copy(ObservationValue source, SlotCheck check, out ObservationValue value) =>
-            source.TryReadSnapshot(layout, ordinal, name, out value) && check.Accepts(value);
+        internal bool Copy(ObservationValue source, SlotCheck check, out ObservationValue value)
+        {
+            value = ObservationValue.Null;
+            if (source.Kind != ObservationValueKind.Null && !source.TryReadSnapshot(layout, ordinal, name, out value))
+                return false;
+            return check.Accepts(value);
+        }
 
         internal bool Follow(ObservationValue source, ForwardIndex target, out ObservationValue value)
         {
-            value = default;
-            return source.TryReadSnapshot(layout, ordinal, name, out var field)
-                && target.TryResolve(ReferenceKey(field), out value);
+            value = ObservationValue.Null;
+            if (source.Kind == ObservationValueKind.Null) return true;
+            if (!source.TryReadSnapshot(layout, ordinal, name, out var field)) return false;
+            value = target.ResolveOptional(ReferenceKey(field));
+            return true;
         }
     }
 
@@ -108,15 +115,10 @@ public sealed partial class RootedRelation<TResult>
             for (var i = 0; i < rows.Length; i++) positions.Add(rows[i].Id, i);
         }
 
-        internal bool TryResolve(string? key, out ObservationValue value)
-        {
-            if (key != null && positions.TryGetValue(key, out var position))
-            {
-                value = input.Rows[position].Value;
-                return true;
-            }
-            value = default;
-            return false;
-        }
+        // IndependentCollections admits only optional left traversals. A missing
+        // intermediate clears every downstream binding, including reused slots.
+        internal ObservationValue ResolveOptional(string? key) =>
+            key != null && positions.TryGetValue(key, out var position)
+                ? input.Rows[position].Value : ObservationValue.Null;
     }
 }
