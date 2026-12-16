@@ -198,6 +198,9 @@ public static class ApiEndpointRouteBuilderExtensions
         return builder;
     }
 
+    internal static AspNetAuthorizationPolicyResolver? HostPolicyResolver(IEndpointRouteBuilder endpoints) =>
+        endpoints.ServiceProvider.GetService<NamedPolicies>() is { } named ? named.Resolve : null;
+
     static IReadOnlyList<string> ResolveAuthorizationPolicies(
         IEndpointRouteBuilder endpoints,
         ApiOperation operation,
@@ -206,8 +209,7 @@ public static class ApiEndpointRouteBuilderExtensions
         var requirements = operation.AuthorizationRequirements;
         if (requirements.Count == 0)
             return [];
-        if (resolver is null && endpoints.ServiceProvider.GetService<NamedPolicies>() is { } named)
-            resolver = named.Resolve;
+        resolver ??= HostPolicyResolver(endpoints);
         if (resolver is null)
         {
             throw new InvalidOperationException(

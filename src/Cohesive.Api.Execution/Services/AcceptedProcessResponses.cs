@@ -113,6 +113,17 @@ public readonly record struct AcceptedProcessResponse(int Status, Type BodyType,
 /// <summary>Starts a typed accepted-process HTTP contract.</summary>
 public static class AcceptedProcessResponses
 {
+    /// <summary>Declares a location-only JSON receipt and compact error responses for admission followed by polling.</summary>
+    /// <remarks>Submission returns 202 with the local result path, 400 Invalid, 409 Conflict or empty 503.
+    /// Polling returns empty 202 or 404, 424 Rejected, 500 Failed or 503 Offline.
+    /// For bounded waits use an explicit contract with compatible submission and result error bodies.</remarks>
+    /// <returns>A fresh response declaration using the same rules as explicit fluent mappings.</returns>
+    public static AcceptedProcessResponses<string> Location() =>
+        Receipt(location => location.ResultLocation)
+            .InvalidRequest(400, "Invalid").IdentityConflict(409, "Conflict")
+            .AtCapacity(503).QuotaPolicyMismatch(503).Pending(202).Missing(404)
+            .ExecutionFailed(424, "Rejected").EngineFailed(500, "Failed").InfrastructureError(503, "Offline");
+
     /// <summary>Selects the public admission receipt type and its projection.</summary>
     public static AcceptedProcessResponses<T> Receipt<T>(Func<AcceptedProcessLocation, T> body) =>
         new(body ?? throw new ArgumentNullException(nameof(body)));

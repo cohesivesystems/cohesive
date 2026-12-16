@@ -16,6 +16,35 @@ namespace Cohesive.Adapters.AspNet.Services;
 /// <summary>ASP.NET policies for an accepted process and its result endpoint.</summary>
 public static class ServiceProcessHttpAuthorization
 {
+    // Resolve both operations before publishing either route. A shared requirement ID may select
+    // different policies on admission and polling. Only policy names are retained, never decisions.
+    internal static AspNetAuthorizationPolicyResolver? Prepare<TRequest, TResult, TReceipt>(
+        ServiceAcceptedProcessApi<TRequest, TResult, TReceipt> pair, AspNetAuthorizationPolicyResolver? resolver)
+        where TRequest : class
+    {
+        var start = pair.Start.Operation;
+        var result = pair.Result.Operation;
+        if (start.AuthorizationRequirements.Count == 0 && result.AuthorizationRequirements.Count == 0) return null;
+
+        Dictionary<(ApiOperation, ApiAuthorizationRequirement), string> names = [];
+        Resolve(start);
+        Resolve(result);
+        return (operation, requirement) => names.GetValueOrDefault((operation, requirement));
+
+        void Resolve(ApiOperation operation)
+        {
+            foreach (var requirement in operation.AuthorizationRequirements)
+            {
+                var name = resolver?.Invoke(operation, requirement);
+                if (string.IsNullOrWhiteSpace(name))
+                    throw ServiceImplementationPlan.Error("services.api.authorizationPolicyMissing",
+                        $"Operation '{operation.Id}' requires an ASP.NET policy for '{requirement.Id}'. " +
+                        "Supply authorizationPolicyResolver for the linked command and result.");
+                names.Add((operation, requirement), name.Trim());
+            }
+        }
+    }
+
     /// <summary>Registers separate admission and read policies using the service's own authorization.</summary>
     /// <remarks>Use the returned resolver only with this pair and the same authorization on its runtime.
     /// Initialize the trusted request OperationContext before authorization. The host remains responsible
