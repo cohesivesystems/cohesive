@@ -3951,8 +3951,28 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             return diagnostics.Fail(DuplicateExactIdentity, explicitId.Syntax.GetLocation(), value);
         }
 
-        bool TryLowerBlock(FlowBlock block, string? successor, out string? entry)
+        // Generated nodes link backwards. Compute facts forwards first, retaining a proof
+        // after a choice only when the absent branch unconditionally returns.
+        ImmutableHashSet<ISymbol> present = ImmutableHashSet.Create<ISymbol>(SymbolEqualityComparer.Default);
+
+        static ILocalSymbol? Guard(IfFlow choice, bool whenTrue)
         {
+            if (Strip(choice.Condition) is not IBinaryOperation
+                { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals } test ||
+                whenTrue != (test.OperatorKind == BinaryOperatorKind.NotEquals))
+                return null;
+            var left = Strip(test.LeftOperand);
+            var right = Strip(test.RightOperand);
+            var checkedValue = left.ConstantValue is { HasValue: true, Value: null } ? right :
+                right.ConstantValue is { HasValue: true, Value: null } ? left : null;
+            return checkedValue is IPropertyReferenceOperation { Instance: ILocalReferenceOperation local } member &&
+                IsOptionalResult(member.Property) ? local.Local : null;
+        }
+
+        bool TryLowerBlock(FlowBlock block, string? successor, out string? entry, ILocalSymbol? guarded = null)
+        {
+            var outer = present;
+            if (guarded is not null) present = present.Add(guarded);
             var bindings = BindDirectOutputs(block);
             try
             {
@@ -3961,6 +3981,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             }
             finally
             {
+                present = outer;
                 RestoreOutputs(bindings);
             }
         }
@@ -4119,8 +4140,19 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
         bool TryLowerBlockCore(FlowBlock block, string? successor, out string? entry)
         {
             entry = successor;
+            var before = new ImmutableHashSet<ISymbol>[block.Statements.Length];
+            for (var i = 0; i < before.Length; i++)
+            {
+                before[i] = present;
+                if (block.Statements[i] is not IfFlow choice) continue;
+                if (choice.WhenTrue.Statements.LastOrDefault() is ReturnFlow && Guard(choice, false) is { } afterTrue)
+                    present = present.Add(afterTrue);
+                if (choice.WhenFalse?.Statements.LastOrDefault() is ReturnFlow && Guard(choice, true) is { } afterFalse)
+                    present = present.Add(afterFalse);
+            }
             for (var index = block.Statements.Length - 1; index >= 0; index--)
             {
+                present = before[index];
                 var statement = block.Statements[index];
                 switch (statement)
                 {
@@ -4219,14 +4251,14 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                         break;
 
                     case IfFlow conditional:
-                        if (!TryLowerBlock(conditional.WhenTrue, entry, out var trueEntry))
+                        if (!TryLowerBlock(conditional.WhenTrue, entry, out var trueEntry, Guard(conditional, true)))
                         {
                             return false;
                         }
 
                         string? falseEntry = entry;
                         if (conditional.WhenFalse is not null
-                            && !TryLowerBlock(conditional.WhenFalse, entry, out falseEntry))
+                            && !TryLowerBlock(conditional.WhenFalse, entry, out falseEntry, Guard(conditional, false)))
                         {
                             return false;
                         }
@@ -5791,7 +5823,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 receiptOutputs,
                 patternOutputs,
                 resolvingPureLocals,
-                projectedParameters);
+                projectedParameters, present);
             if (!translator.TryEmit(operation, out var expression, out var failure))
             {
                 return diagnostics.Fail(UnsupportedPureExpression, operation.Syntax.GetLocation(), failure);
@@ -5828,6 +5860,11 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
 
     }
 
+    static bool IsOptionalResult(IPropertySymbol property) =>
+        (property.ContainingType.OriginalDefinition.ToDisplayString(), property.Name) is
+            ("Cohesive.Processes.Authoring.EntityPointReadResult<TEntity>", "Entity") or
+            ("Cohesive.Relations.Authoring.QueryMatch<TRow>", "Row");
+
     sealed class PureExpressionEmitter
     {
         readonly Compilation compilation;
@@ -5841,6 +5878,8 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
         readonly HashSet<ILocalSymbol> resolving;
         readonly IReadOnlyDictionary<IParameterSymbol, IOperation>? projectedParameters;
 
+        readonly ImmutableHashSet<ISymbol>? present;
+
         public PureExpressionEmitter(
             Compilation compilation,
             IMethodSymbol method,
@@ -5851,8 +5890,10 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             IReadOnlyDictionary<ISymbol, string> receiptOutputs,
             IReadOnlyDictionary<ISymbol, PatternOutput> patternOutputs,
             HashSet<ILocalSymbol> resolving,
-            IReadOnlyDictionary<IParameterSymbol, IOperation>? projectedParameters = null)
+            IReadOnlyDictionary<IParameterSymbol, IOperation>? projectedParameters = null,
+            ImmutableHashSet<ISymbol>? present = null)
         {
+            this.present = present;
             this.compilation = compilation;
             this.method = method;
             this.inputParameter = inputParameter;
@@ -5865,7 +5906,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             this.projectedParameters = projectedParameters;
         }
 
-        public bool TryEmit(IOperation operation, out string expression, out string failure)
+        public bool TryEmit(IOperation operation, out string expression, out string failure, bool explicitRequire = false)
         {
             operation = Strip(operation);
             if (TryResolveForkTupleElement(operation, out var tupleElement))
@@ -5877,7 +5918,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 && required.TargetMethod.Name == "RequireValue"
                 && required.TargetMethod.ContainingType.ToDisplayString() == "Cohesive.Processes.Authoring.ProcessContext")
             {
-                if (!TryEmit(required.Arguments[0].Value, out var value, out failure))
+                if (!TryEmit(required.Arguments[0].Value, out var value, out failure, explicitRequire: true))
                 {
                     expression = string.Empty;
                     return false;
@@ -5933,6 +5974,16 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
 
             if (TryEmitBindingPath(operation, out expression))
             {
+                // Reuse the portable runtime assertion, never change the binding's declared
+                // shape or promote optional child fields based on their parent's presence.
+                if (!explicitRequire && operation is IPropertyReferenceOperation
+                    {
+                        Instance: IPropertyReferenceOperation { Instance: ILocalReferenceOperation localResult } parent,
+                        Property: { NullableAnnotation: NullableAnnotation.NotAnnotated } field
+                    } && present?.Contains(localResult.Local) == true && outputs.ContainsKey(localResult.Local)
+                    && IsOptionalResult(parent.Property)
+                    && field.Type.OriginalDefinition.SpecialType != SpecialType.System_Nullable_T)
+                    expression = $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.RequireValue, [{expression}], {ReturnType(operation.Type)})";
                 failure = string.Empty;
                 return true;
             }
@@ -6325,7 +6376,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 receiptOutputs,
                 patternOutputs,
                 resolving,
-                projections)
+                projections, present)
             .TryEmit(operation, out expression, out failure);
 
         static IPropertySymbol? SemanticProperty(

@@ -13,6 +13,44 @@ namespace Cohesive.Tests.Analyzers;
 public sealed class ProcessComputationGeneratorCompileTimeTests
 {
     [Theory]
+    [InlineData("if (a.Row == null) return 0; return a.Row.Units;", 1)]
+    [InlineData("if (null != a.Row) return a.Row.Units; return 0;", 1)]
+    [InlineData("if (a.Row == null) return 0; else return a.Row.Units;", 1)]
+    [InlineData("if (a.Row != null) { if (a.Row.Held) return 0; return a.Row.Units; } return 0;", 2)]
+    [InlineData("if (a.Row == null) return 0; return p.RequireValue(a.Row.Units);", 1)]
+    [InlineData("if (a.Row == null) return 0; if (a.Row.State == Status.Open) return 1; return 0;", 1)]
+    [InlineData("if (a.Row == null) return 0; return b.Row!.Units;", 0)]
+    [InlineData("if (a.Row != null) return 0; return a.Row!.Units;", 0)]
+    [InlineData("if (a.Row != null) { if (input == 0) return 0; } return a.Row!.Units;", 0)]
+    [InlineData("if (a.Row == null) return 0; if (a.Row.Note == null) return 0; return 1;", 0)]
+    public void PresenceFollowsOnlyTheGuardedOutput(string body, int assertions)
+    {
+        var result = RunGenerator(CreateCompilation($$"""
+            using Cohesive.Processes.Authoring;
+            using Cohesive.Relations.Authoring;
+            public enum Status { Open, Closed }
+            public record Data(int Units, bool Held, Status State, string? Note);
+            public partial class Commands
+            {
+                readonly ProcessQuery<int, QueryMatch<Data>> Match = null!;
+                void Declare()
+                {
+                    Process.Atomic<int, int>("Probe", async (p, input) =>
+                    {
+                        var a = await p.Query(Match, input);
+                        var b = await p.Query(Match, input);
+                        {{body}}
+                    });
+                }
+            }
+            """), out var compilation);
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+        var code = Assert.Single(Assert.Single(result.Results).GeneratedSources).SourceText.ToString();
+        Assert.Equal(assertions, code.Split("ExprFunctionNames.RequireValue").Length - 1);
+    }
+
+    [Theory]
     [InlineData("dynamicName", "async (p, input) => { return input; }", "COHPC002")]
     [InlineData("\"class\"", "async (p, input) => { return input; }", "COHPC002")]
     [InlineData("\"Order\"", "async (p, input) => input", "COHPC002")]

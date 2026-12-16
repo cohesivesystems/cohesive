@@ -755,10 +755,13 @@ if (match.IsAmbiguous)
     return Outcome.Ambiguous;
 if (match.Row == null)
     return Outcome.Missing;
-var quantity = process.RequireValue(match.Row.Quantity);
+var quantity = match.Row.Quantity;
 ```
 
-Use RequireValue on projected fields after the null check. A normal return
+After a direct null check on a local result's Row or Entity, the generator
+requires presence for non-nullable fields on the proven branch, including
+after an early return. For nullable fields or indirect checks, handle absence
+explicitly. Use process.RequireValue only when absence should fail. A normal return
 commits preceding writes. Check cardinality before writing when a business
 refusal must leave state unchanged. Access denial or an exceeded byte limit
 aborts the atomic process. See AtomicLambdaTests for a live PostgreSQL example.

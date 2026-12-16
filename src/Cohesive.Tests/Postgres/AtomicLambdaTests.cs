@@ -70,7 +70,7 @@ internal sealed partial class OrderCommands : QueryModel
                 return Admission.Accepted;
             if (outcome != Cancellation.Applied)
                 return Admission.Conflict;
-            await process.Transition(Credit, process.RequireValue(line.Entity.Sku), process.RequireValue(line.Entity));
+            await process.Transition(Credit, line.Entity.Sku, process.RequireValue(line.Entity));
             return Admission.Accepted;
         }, id: "shop/cancel-remainder");
 
@@ -96,7 +96,7 @@ internal sealed partial class OrderCommands : QueryModel
                 return Admission.Conflict;
             if (match.Row == null)
                 return Admission.Missing;
-            if (process.RequireValue(match.Row.Units) < 0)
+            if (match.Row.Units < 0)
                 return Admission.Conflict;
             return Admission.Accepted;
         });
