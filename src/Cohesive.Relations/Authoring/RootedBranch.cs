@@ -13,6 +13,7 @@ public sealed partial class RelationQueryExpressionAuthoring
 /// the existing expression author. Use explicit traversal authoring for required or non-left joins.</summary>
 public sealed class RootedBranch<TRoot> where TRoot : notnull
 {
+    internal IRootedPair? Pair { get; set; }
     readonly RelationQueryExpressionAuthoring author;
     readonly Expression<Func<TRoot, string>> key;
     RelationQueryNodeHandle<LogicalQueryNode> tail;
@@ -31,8 +32,15 @@ public sealed class RootedBranch<TRoot> where TRoot : notnull
     /// <summary>Include zero or more children by their reference to the root.</summary>
     public RelationQueryExpressionBoundNode<TChild> Children<TChild>(Expression<Func<TChild, object?>> owner)
         where TChild : notnull
+        => Children(Root, owner);
+
+    /// <summary>Include children of an earlier binding. Their collection groups by the original root.</summary>
+    public RelationQueryExpressionBoundNode<TChild> Children<TParent, TChild>(
+        RelationQueryExpressionBoundNode<TParent> parent, Expression<Func<TChild, object?>> owner)
+        where TParent : notnull where TChild : notnull
     {
-        var child = author.TraverseInverse(tail, Root.Binding, author.Relationship<TChild, TRoot>(owner),
+        ArgumentNullException.ThrowIfNull(parent);
+        var child = author.TraverseInverse(tail, parent.Binding, author.Relationship<TChild, TParent>(owner),
             requirement: QueryInputRequirement.Optional);
         tail = child.StructuralNode;
         return child;
@@ -56,7 +64,7 @@ public sealed class RootedBranch<TRoot> where TRoot : notnull
     /// <summary>Project the current branch grouped by the original root key.</summary>
     public NestedQueryResultBuilder<TResult> Project<TResult>() where TResult : class
     {
-        var result = new NestedQueryResultBuilder<TResult>(author);
+        var result = new NestedQueryResultBuilder<TResult>(author) { Pair = Pair };
         result.Initialize(tail, Root, key);
         return result;
     }

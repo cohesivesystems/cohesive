@@ -31,22 +31,29 @@ public sealed partial class PostgresRootedTables<TRoot>
     // Freeze paths at Derive, but resolve physical providers only after all registrations.
     void BindDerived<TDocument>(RootedRelation<TDocument> relation) where TDocument : class
     {
-        if (derived == null)
+        var graph = derived;
+        if (relation.Pair != null)
+        {
+            if (relation.Pair is not IRootedPair<TRoot> pair || derived != null || composition != null)
+                throw new InvalidOperationException("A contextual relation supplies its own rooted inputs.");
+            graph = pair.Compile(relation.Plan);
+        }
+        if (graph == null)
         {
             if (inputBindings.Count != 0)
                 throw new InvalidOperationException("Derive the rooted input plan before opening the view.");
             return;
         }
-        var required = derived.Plan().Select(step => step.Source).ToHashSet();
+        var required = graph.Plan().Select(step => step.Source).ToHashSet();
         var missing = required.Except(inputBindings.Keys).Select(t => t.Name).Order().ToArray();
         var extra = inputBindings.Keys.Except(required).Select(t => t.Name).Order().ToArray();
         if (missing.Length != 0 || extra.Length != 0)
             throw new ArgumentException($"Check Input<T> registrations before Open. Missing [{string.Join(", ", missing)}], unexpected [{string.Join(", ", extra)}].");
-        if (derived.Outputs.Any(sources.Readers.ContainsKey))
+        if (graph.Outputs.Any(sources.Readers.ContainsKey))
             throw new ArgumentException("A derived traversal cannot also have a direct provider.");
-        relation.ValidateDerivedBindings([.. sources.Readers.Keys, .. derived.Outputs]);
-        var plan = new PagePlan(this, derived.Version);
-        var execute = derived.Compile(new InputBinder(this, plan));
+        relation.ValidateDerivedBindings([.. sources.Readers.Keys, .. graph.Outputs]);
+        var plan = new PagePlan(this, graph.Version);
+        var execute = graph.Compile(new InputBinder(this, plan));
         plan.Read(page => execute(page));
         composition = plan;
     }

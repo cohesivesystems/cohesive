@@ -428,7 +428,11 @@ public sealed partial class RootedRelation<TResult>
         var outcome = await evaluator.EvaluateAsync(evaluation, cancellationToken).ConfigureAwait(false);
         if (!outcome.IsSuccessful)
             throw new InvalidOperationException($"Page evaluation failed: {outcome.Status}. " +
-                string.Join(" ", outcome.Diagnostics.Select(d => d.Message)));
+                string.Join(" ", outcome.Diagnostics.Select(d => d.Message)
+                    .Concat(outcome.Realization?.Diagnostics.Select(d => d.Message) ?? [])
+                    .Concat(outcome.PhysicalPlanning?.Diagnostics.Select(d => d.Message) ?? [])
+                    .Concat(outcome.PhysicalExecution?.Diagnostics.Select(d => d.Message) ?? [])
+                    .Concat(outcome.Result?.Diagnostics.Select(d => d.Message) ?? [])));
         return new(Materialize(outcome, cancellationToken), retained, identities);
     }
 

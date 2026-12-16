@@ -1184,6 +1184,39 @@ memberships so a change refreshes every owner once. This requires one
 physical source per type and acyclic lookup order after grouping.
 Repeated inverse paths and multiple stores for one type are unsupported.
 
+### Children of children and contextual text
+
+An inverse path can feed a second collection on the same document. For example,
+`loads.Children<Shipment, Note>(shipments, n => n.ShipmentId)` requests notes by
+shipment ID. Each note stays grouped under the load. Empty shipments retain a
+membership for a future insert. Bind both tables with `Table<T>(name)`.
+
+For a child label that depends on the root context, declare the two optional
+targets and the exact pair on the branch before projecting the child.
+
+```csharp
+var buyer = loads.Optional<Customer>(l => l.CustomerId);
+var stops = loads.Children<Stop>(s => s.LoadId);
+var sites = loads.Optional<Stop, Facility>(stops, s => s.FacilityId);
+var names = loads.ResolveText(stops, s => s.Id, buyer, sites, f => f.Name,
+    new PairText<Alias>(a => a.CustomerId, a => a.FacilityId, a => a.Name),
+    exclude: s => s.Cancelled);
+// In the stops collection
+child.Field(i => i.FacilityName, names, n => n.Value);
+```
+
+Register the four physical sources with `Input<T>`. Open compiles the bindings
+into the existing bounded input plan and includes the pair specification in
+the view revision. A missing buyer or site suppresses the pair read. Missing
+or null overrides use the site field. Empty text wins. The optional exclusion
+applies to children before the row limit and to both change images.
+
+This PostgreSQL page feature supports one text override per rooted relation,
+distinct source types, direct properties and string identities. The typed
+rooted relation carries the pair definition. An exported projection alone
+expects already resolved rows. Do not combine this feature with Compose or
+Derive. Pause changes across incompatible revisions as for derived inputs.
+
 ### Deriving a read plan from rooted relationships
 
 Declare typed paths once in Cohesive.Relations. In this example an order has a

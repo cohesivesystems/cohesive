@@ -50,7 +50,8 @@ public sealed partial class RootedRelation<TResult>
             var nodes = plan.ExecutionSlice.Nodes.Select(n => n.CanonicalNode).ToArray();
             if (nodes[0] is not SourceQueryNode root || root.Binding != output.RootBinding
                 || nodes[^1] is not ProjectQueryNode project
-                || nodes.Skip(1).Where((node, i) => node.Inputs.Length != 1 || node.Inputs[0] != nodes[i].Id).Any())
+                || plan.ExecutionSlice.Nodes.Skip(1).Where((node, i) =>
+                    node.LogicalPlan.EffectiveInputs.Length != 1 || node.LogicalPlan.EffectiveInputs[0] != nodes[i].Id).Any())
                 return null;
 
             var parent = new Branch(root.Binding);
@@ -67,7 +68,9 @@ public sealed partial class RootedRelation<TResult>
                     return null;
                 if (traversal.Direction == RelationshipTraversalDirection.Inverse)
                 {
-                    if (traversal.From != root.Binding) return null;
+                    // An inverse chain retains exactly one root per child. A forward
+                    // hop can share a parent across roots and needs general evaluation.
+                    if (traversal.From != branch.Start) return null;
                     branch = new Branch(edge.Result);
                 }
                 else

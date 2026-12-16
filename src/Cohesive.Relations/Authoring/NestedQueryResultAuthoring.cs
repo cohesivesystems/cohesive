@@ -106,6 +106,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
 {
     readonly RelationQueryExpressionAuthoring author;
     readonly ClrAuthoringShape<TResult> shape;
+    internal IRootedPair? Pair { get; init; }
     readonly List<FieldDefinition> slots = [];
     readonly List<RelationQueryProjectionAssignment> assignments = [];
     readonly List<QueryResultFieldMapping> fields = [];
@@ -264,7 +265,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
                 || key.Path != FieldPath.FromField(pageIdentity)))
             throw new ArgumentException($"The root projection must use the page identity '{pageIdentity}'.", nameof(id));
         built = true;
-        return new(compilation, author.SnapshotSourceTypes(plan));
+        return new(compilation, author.SnapshotSourceTypes(plan)) { Pair = Pair };
     }
 
     /// <summary>Build a flat, parameter-free projection with a single declared root key.
