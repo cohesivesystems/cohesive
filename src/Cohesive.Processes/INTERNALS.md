@@ -414,6 +414,11 @@ once instead of rebuilding it N times. Read policies remain scoped to the read o
 suspended reducer nor its callbacks enter canonical state. Physical
 cancellation returns no partial Process decision and is distinct from authored semantic cancellation.
 
+Each reducer and each continuation validation pass owns its expression binding index and resolvers.
+Every expression checks the supplied bindings and applies any partition-local override. The index is
+cleared on success and failure before another token or host call can run. Only its capacity is retained
+until the end of the activation or validation pass. Compiled plans never own mutable evaluation state.
+
 For a single ready token the scheduler uses that token directly, then checks for newly created work.
 Multiple tokens still execute from an ordinal snapshot. The compiled plan indexes canonical node positions
 once. It lazily retains immutable source references for reached nodes so trace events and diagnostics

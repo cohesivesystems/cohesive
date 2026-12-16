@@ -5,8 +5,29 @@ using Cohesive.Processes.IR;
 namespace Cohesive.Processes.Execution;
 
 /// <summary>Evaluates a Process expression against retained coordination-local binding evidence.</summary>
-internal static class ProcessExpressionReferenceEvaluation
+/// <remarks>Owned by one reducer or validation pass. Evaluation is synchronous and non-reentrant.</remarks>
+internal sealed class ProcessExpressionReferenceEvaluation
 {
+    readonly Dictionary<ValueBindingId, PortableValue> values = [];
+    readonly PortableExpressionEvaluationContext context;
+
+    internal ProcessExpressionReferenceEvaluation()
+    {
+        context = new()
+        {
+            ResolveBinding = Resolve,
+            ResolveField = (binding, path) => values.TryGetValue(binding ?? ProcessBindingIds.Input, out var value)
+                ? PortableExpressionValue.FromPortable(value).Project(path)
+                : PortableExpressionValue.Absent,
+            ResolveParameter = static _ => PortableExpressionValue.Absent
+        };
+    }
+
+    PortableExpressionValue Resolve(ValueBindingId binding) =>
+        values.TryGetValue(binding, out var value)
+            ? PortableExpressionValue.FromPortable(value)
+            : PortableExpressionValue.Absent;
+
     /// <summary>Evaluates one expression with an optional local binding that overrides retained state.</summary>
     /// <param name="evaluator">Portable expression evaluator configured for the Process language closure.</param>
     /// <param name="expression">Canonical Process expression to evaluate.</param>
@@ -22,7 +43,7 @@ internal static class ProcessExpressionReferenceEvaluation
     /// Only one of <paramref name="localBinding"/> and <paramref name="localValue"/> is supplied, or
     /// <paramref name="bindings"/> contains a null or duplicate entry.
     /// </exception>
-    public static PortableExpressionValue Evaluate(
+    public PortableExpressionValue Evaluate(
         PortableExpressionReferenceEvaluator evaluator,
         Expr expression,
         ImmutableArray<ProcessBindingValue> bindings,
@@ -36,44 +57,39 @@ internal static class ProcessExpressionReferenceEvaluation
             throw new ArgumentException("A local Process expression binding requires both identity and value.");
         }
 
-        var capacity = checked(bindings.Length + (localBinding.HasValue ? 1 : 0));
-        Dictionary<ValueBindingId, PortableValue> values = new(capacity);
-        foreach (var binding in bindings)
+        // Reuse the index and delegates, never the contents. An expression can be
+        // followed by a different token, a partition override or a suspended host call.
+        try
         {
-            if (binding is null)
+            values.EnsureCapacity(checked(bindings.Length + (localBinding.HasValue ? 1 : 0)));
+            foreach (var binding in bindings)
             {
-                throw new ArgumentException(
-                    "Retained Process expression bindings cannot contain a null entry.",
-                    nameof(bindings));
+                if (binding is null)
+                {
+                    throw new ArgumentException(
+                        "Retained Process expression bindings cannot contain a null entry.",
+                        nameof(bindings));
+                }
+
+                ArgumentNullException.ThrowIfNull(binding.Value);
+                if (!values.TryAdd(binding.Binding, binding.Value))
+                {
+                    throw new ArgumentException(
+                        $"Retained Process expression binding '{binding.Binding.Value}' is duplicated.",
+                        nameof(bindings));
+                }
             }
 
-            ArgumentNullException.ThrowIfNull(binding.Value);
-            if (!values.TryAdd(binding.Binding, binding.Value))
+            if (localBinding is { } identity && localValue is { } value)
             {
-                throw new ArgumentException(
-                    $"Retained Process expression binding '{binding.Binding.Value}' is duplicated.",
-                    nameof(bindings));
+                values[identity] = value;
             }
-        }
 
-        if (localBinding is { } identity && localValue is { } value)
-        {
-            values[identity] = value;
+            return evaluator.Evaluate(expression, context);
         }
-
-        return evaluator.Evaluate(expression, new()
+        finally
         {
-            ResolveBinding = binding => values.TryGetValue(binding, out var value)
-                ? PortableExpressionValue.FromPortable(value)
-                : PortableExpressionValue.Absent,
-            ResolveField = (binding, path) =>
-            {
-                var selected = binding ?? ProcessBindingIds.Input;
-                return values.TryGetValue(selected, out var value)
-                    ? PortableExpressionValue.FromPortable(value).Project(path)
-                    : PortableExpressionValue.Absent;
-            },
-            ResolveParameter = _ => PortableExpressionValue.Absent
-        });
+            values.Clear();
+        }
     }
 }

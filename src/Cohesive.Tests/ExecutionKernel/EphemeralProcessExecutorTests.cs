@@ -15,6 +15,31 @@ public sealed class EphemeralProcessExecutorTests
         new(ExecutionDefinitionFingerprinter.Algorithm, ExecutionDefinitionFingerprinter.Canonicalization, new string('a', 64)));
 
     [Fact]
+    public async Task ExpressionsResolveCurrentTokenBindingsAcrossOperationsAndActivations()
+    {
+        var approved = new ProcessOutputBinding(new("approved"), Text);
+        var plan = Compile([
+            new InvokeTransitionProcessNode(new("first"), Transition, Expr.Const("proposal/1"),
+                Expr.BoundValue(ProcessBindingIds.Input), new(new(new("next"), new("second")), approved)),
+            new InvokeTransitionProcessNode(new("second"), Transition, Expr.BoundValue(ProcessBindingIds.Input),
+                Expr.BoundValue(approved.Binding), new(new(new("finish"), new("return")))),
+            new ReturnProcessNode(new("return"), Expr.BoundValue(approved.Binding))
+        ], false);
+        var executor = new EphemeralProcessExecutor(plan);
+        foreach (var output in new[] { Value("first-result"), Value("second-result") })
+        {
+            var seen = new List<ProcessTransitionInvocation>();
+            var result = await Execute(executor, new Host { Output = output, OnInvocation = seen.Add });
+            Assert.Equal(ProcessActivationDisposition.Completed, result.Decision.Disposition);
+            Assert.Equal(2, seen.Count);
+            Assert.Equal(Value("input"), seen[0].Input);
+            Assert.Equal(Value("input").Value, seen[1].Subject.Value);
+            Assert.Equal(output, seen[1].Input);
+            Assert.Equal(output, result.Decision.State.Terminal.Detail?.Value);
+        }
+    }
+
+    [Fact]
     public async Task SequentialMutationExecutesOnceAndReturnsCanonicalEvidence()
     {
         var executor = new EphemeralProcessExecutor(Plan(mutation: true));
@@ -307,12 +332,14 @@ public sealed class EphemeralProcessExecutorTests
         public PortableValue? Output { get; init; }
         public Exception? FailSecondWrite { get; init; }
         public bool WaitForCancellation { get; init; }
+        public Action<ProcessTransitionInvocation>? OnInvocation { get; init; }
         public Action? OnEntered { get; init; }
         public bool Exited { get; private set; }
         public async ValueTask<ProcessOperationResult> InvokeTransitionAsync(OperationContext context, ProcessTransitionInvocation invocation)
         {
             try
             {
+                OnInvocation?.Invoke(invocation);
                 OnEntered?.Invoke();
                 if (WaitForCancellation)
                     await Task.Delay(Timeout.InfiniteTimeSpan, context.CancellationToken);

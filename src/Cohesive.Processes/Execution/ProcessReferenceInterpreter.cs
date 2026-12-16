@@ -377,7 +377,8 @@ public static partial class ProcessReferenceInterpreter
         readonly CompiledProcessPlan plan;
         readonly ProcessContinuationState original;
         readonly ProcessActivation activation;
-        readonly PortableExpressionReferenceEvaluator evaluator = new(
+        ProcessExpressionReferenceEvaluation? expressions;
+        static readonly PortableExpressionReferenceEvaluator evaluator = new(
             ProcessExpressionLanguage.Capabilities,
             "Process reference interpreter");
         readonly List<ProcessTokenState> tokens;
@@ -3491,7 +3492,7 @@ public static partial class ProcessReferenceInterpreter
             Evaluate(expression, token).ToPortable(UntypedValueContract);
 
         PortableExpressionValue Evaluate(Expr expression, ProcessTokenState token) =>
-            ProcessExpressionReferenceEvaluation.Evaluate(evaluator, expression, token.Bindings);
+            (expressions ??= new()).Evaluate(evaluator, expression, token.Bindings);
 
         bool EvaluateBoolean(Expr expression, ProcessTokenState token, string operation) =>
             PortableExpressionReferenceEvaluator.RequireBoolean(Evaluate(expression, token), operation);
