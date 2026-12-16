@@ -22,6 +22,7 @@ internal sealed record Capability(string Topic, string Package, string Summary, 
 
 internal static class SdkCatalog
 {
+    internal const string Capture = "typed-capture";
     internal const string ExternalPostgres = "external-postgres";
     internal const string ProviderRequests = "provider-requests";
     internal const string RootedView = "rooted-view";
@@ -121,6 +122,21 @@ internal static class SdkCatalog
             "Bind an HTTP endpoint to an entity transition with FromBody.",
             "API route JSON DTO validation rejection ASP.NET",
             "Use FromBody() when the DTO already matches the transition input. Use FromBody<TBody>((ctx, body) => input) when the route supplies additional data. Classify invalid input separately from a domain conflict. For commands and reads on the same service see atomic-service."),
+        new(Capture, "Cohesive.Adapters.Postgres",
+            "Publish per-input query results with PostgresPerInputIndex, WatchMapped and WatchMappedThrough.",
+            "Elasticsearch search cutover capture mutable owner indirect changes view dependencies trigger CDC alias " +
+            "direct writers rebuild publish publication ElasticPerInputDocuments PrepareIndex DefinePerInput PublishOnDemand",
+            "Use Materialization.DefinePerInput(id, query). Declare Route<T>(row => row.Key) only for direct " +
+            "sources whose input key cannot be inferred. Call PrepareIndex(reader, inputs, target) with the prepared " +
+            "PostgreSQL reader, complete baseline keys and a generation-aware target such as ElasticPerInputDocuments.\n\n" +
+            "WatchMapped uses stored input keys. WatchMappedThrough registers the owner too. Omit its selector only " +
+            "for a single proven inner join to the mapped identity. For repeated uses, assert the same equality covers every use. " +
+            "Name the physical identity if the view renames it. Startup resolves ordinary single-layer view dependencies. " +
+            "Keys must be non-null text and the owner unique. Verify projections preserve values. For unsupported shapes " +
+            "use Watch and WatchThroughMutable with explicit physical writers. Changed bindings require a fresh baseline. " +
+            "Host the index once. For explicit cutover call PublishOnDemand with a transient retry predicate before startup, " +
+            "then RequestPublicationAsync. Serve source reads until StatusAsync reports Active > 0.",
+            "VenueCapture.cs"),
         new("materialization", "Cohesive.Adapters.Postgres",
             "Maintain a persisted view asynchronously with MaterializeAsyncRows.",
             "materialized projection async incremental worker checkpoint backfill PostgreSQL",
@@ -148,6 +164,8 @@ internal static class SdkCatalog
 
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
+        new(Capture, "WatchMapped", "Bind a direct page key through the prepared reader. Register each source once."),
+        new(Capture, "WatchMappedThrough", "The parent carries the page key. For a single proven join to its identity the selector is optional."),
         new(AtomicService, "Subjects", "BindAtomic serves two commands and protected reads."),
         new(AtomicService, "TryTransition", "Assign the result to a local in an atomic Process. Suspend returns false on replay. Transition would abort on rejection. Earlier writes can commit when the Process succeeds."),
         new(AtomicService, "GetMany", "List entities with a read grant. GetMany adds the scope filter from the same access policy passed to BindAtomic. Supply the business filter and projection."),
