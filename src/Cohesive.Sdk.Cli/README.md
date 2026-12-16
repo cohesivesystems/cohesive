@@ -1,6 +1,6 @@
 # Cohesive SDK discovery
 
-Install the .NET 10 tool with `dotnet tool install --global Cohesive.Sdk.Cli --prerelease`. Use a trusted feed or pin a published version. No MCP server, network connection or workspace export is needed to use the installed commands.
+Install the .NET 10 tool with `dotnet tool install --global Cohesive.Sdk.Cli --prerelease`. Use a trusted feed or pin a published version. No MCP server, network connection or workspace export is needed to use the discovery commands.
 
 ```sh
 cohesive capabilities
@@ -29,3 +29,29 @@ Start with a goal. Search ranks up to five topics by exact word overlap across p
 The catalog describes this tool release. Check signatures against the project's dependencies before adopting a capability. `lookup` reads a flat, local .NET 10 package feed and one NuGet lock. Its default paths are `packages` and `packages.lock.json`. Add an explicit release manifest for optional packages. A trusted manifest must contain `packageVersion` and a `packages` array of `file` and `sha256` entries. A lock takes precedence. The tool reads metadata only and never downloads or executes package code. An optional hit still needs a reference and restore. JSON includes `total`, `nextOffset`, signatures and related methods. Use `--offset` and `--limit` (1–10) to page.
 
 The [development MCP server](../adapters/Cohesive.Adapters.Mcp.Development/README.md) serves the same guides with `learn`. Its `lookup` uses the verified export. Only MCP inspects live workspace snapshots. Use `check` with an exact exported id to focus validation on a single definition.
+
+## Check an application before startup
+
+Run `cohesive check --project src/Host/Host.csproj` on a trusted, restored, single-target .NET 10 application. The CLI builds with no restore, then runs the opted-in assembly with `--cohesive-check` from its project directory. Build targets and the host execute local code with the caller's permissions. Use an isolated, already migrated database with read-only access. Allow two minutes for the whole command.
+
+Reference `Cohesive.Cli`, put `<CohesiveCheck>true</CohesiveCheck>` in a property group and branch after building the container, before migrations, network listeners or hosted services. For example, a host using a single delivery registration can write
+
+```csharp
+if (args is [ApplicationPreflight.Argument])
+{
+    PostgresDeliveryWorker Delivery() => app.Services.GetRequiredService<PostgresDeliveryWorker>();
+    Environment.ExitCode = await new ApplicationPreflight()
+        .Add("service", async ct => { await app.MapServicesAsync<OrdersApi>(); })
+        .Add("storage", ct => app.Services.GetRequiredService<PostgresPersistenceRegistration>()
+            .ValidateMappingsAsync(ct))
+        .Add("delivery", ct => { Delivery(); return Task.CompletedTask; })
+        .Add("delivery.schema", ct => Delivery().ValidateSchemaAsync(ct), requires: "delivery")
+        .RunAsync();
+    await app.DisposeAsync();
+    return;
+}
+```
+
+Use the same registration code as the serving path. Include each keyed worker. The host declares coverage and must keep checks free of side effects. No automatic DI enumeration, migrations, HTTP requests or claims are required. Each step reports its first error. Only explicit dependents skip. Keep argument and preparation messages safe for diagnostics. Other tools can call `EvaluateAsync` directly in a trusted host. The read-only MCP workspace check remains limited to exported documents.
+
+The CLI prints JSON. Exit 0 means every declared check passed. Exit 1 means a build error (checks skipped) or failed checks. Exit 2 means incomplete execution, including missing opt-in, timeouts and invalid host reports. A clean preflight says nothing about omitted registrations, runtime authorization decisions or business behavior.

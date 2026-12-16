@@ -163,6 +163,17 @@ public sealed class PostgresEntityDeliveryTests
                 record: record, receipt: j => j.Published, reference: r => r.Reference);
         }
 
+        internal Task CheckMappings() => storage.ValidateMappingsAsync();
+
+        internal void Duplicate(HttpClient client) =>
+            storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
+            {
+                var sameColumn = jobs.RequestEffect(model.Render, key: j => j.RenderKey, input: j => new(j.Id),
+                    record: publish, receipt: j => j.Published, reference: r => r.Reference, outstanding: j => j.Publish);
+                routes.Bind(sameColumn, model.Render.BindIdempotentJson(client, "render", "renders"));
+                routes.Bind(Publish(), model.Publish.BindIdempotentJson(client, "publish", "publications"));
+            });
+
         internal PostgresDeliveryWorker ReplayWorker(HttpClient client) =>
             storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
                 routes.Bind(ReplayablePublish(), model.Publish.BindIdempotentJson(client, "publish", "publications")));
@@ -758,6 +769,41 @@ public sealed class PostgresEntityDeliveryTests
         var (found, result) = await provider.LookupAsync("pk");
         Assert.Equal(committed, found);
         Assert.Equal(committed ? "stored" : null, result?.Reference);
+    }
+
+    [Fact]
+    public async Task DuplicateTargetNamesBothRequestsAndTheColumn()
+    {
+        await using var fixture = new Fixture(live: false);
+        using var client = Client((_, _) => throw new Xunit.Sdk.XunitException("Unexpected HTTP"));
+        var conflict = Assert.Throws<DuplicateDeliveryTargetException>(() => fixture.Duplicate(client));
+        Assert.Contains("render", conflict.Message);
+        Assert.Contains("publish", conflict.Message);
+        Assert.Contains("url", conflict.Message);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task PreflightReadsMappedAndWorkerColumnsWithoutStartingDelivery()
+    {
+        await using var fixture = new Fixture();
+        using var client = Client((_, _) => throw new Xunit.Sdk.XunitException("Unexpected HTTP"));
+        using var worker = fixture.Worker(client);
+        await Assert.ThrowsAsync<PostgresSchemaValidationException>(fixture.CheckMappings);
+        await fixture.Seed();
+        var before = await fixture.Status();
+        await fixture.CheckMappings();
+        await worker.ValidateSchemaAsync();
+        Assert.Equal(before, await fixture.Status());
+        Assert.Null(worker.ExecuteTask);
+        await fixture.Sql("ALTER TABLE #table DROP COLUMN next_attempt");
+        await fixture.CheckMappings();
+        var workerDrift = await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => worker.ValidateSchemaAsync());
+        Assert.Equal("next_attempt", workerDrift.Column);
+        await fixture.Sql("ALTER TABLE #table DROP COLUMN observation_version");
+        var missing = await Assert.ThrowsAsync<PostgresSchemaValidationException>(fixture.CheckMappings);
+        Assert.Equal("observation_version", missing.Column);
+        Assert.Contains("Missing column", missing.Message);
+        Assert.Equal(PostgresSchemaDiagnosticCodes.ColumnMismatch, missing.Code);
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]

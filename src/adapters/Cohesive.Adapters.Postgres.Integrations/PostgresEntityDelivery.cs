@@ -131,7 +131,7 @@ internal sealed record DeliveryRoute(string Predicate, string Key, Func<EntitySn
 public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
 {
     readonly List<DeliveryRoute> routes = [];
-    readonly HashSet<string> receipts = new(StringComparer.Ordinal);
+    readonly Dictionary<string, string> receipts = new(StringComparer.Ordinal);
     readonly PostgresPersistenceRegistration storage;
     readonly DomainEntity<TEntity> entity;
     readonly PostgresEntityRepositoryMapping mapping;
@@ -227,8 +227,9 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
                 throw new ArgumentException($"Unmapped provider input '{field.Source}'.", nameof(fields));
         var predicate = string.Join(" AND ", conditions.Select(Predicate));
         var transition = storage.PrepareTransition(entity, record);
-        if (!receipts.Add(target))
-            throw new ArgumentException($"Duplicate delivery receipt {target}.", nameof(fields));
+        var operation = request.Definition.Definition.DefinitionId.Value;
+        if (!receipts.TryAdd(target, operation))
+            throw new DuplicateDeliveryTargetException(receipts[target], operation, target);
         routes.Add(new(predicate, key, Deliver));
 
         async Task<bool> Deliver(EntitySnapshot claim, string pinnedKey, CancellationToken ct)
@@ -285,4 +286,12 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
             throw new ArgumentException($"Expected a directly mapped {type} field at '{path}'.", nameof(path));
         return field.Column.ToSql(PostgresSqlDialect.Instance);
     }
+}
+
+/// <summary>Two registered requests use the same terminal receipt or decision key.</summary>
+public sealed class DuplicateDeliveryTargetException : ArgumentException
+{
+    internal DuplicateDeliveryTargetException(string first, string second, string target)
+        : base($"Requests '{first}' and '{second}' both use {target}. " +
+            "Give each decision a distinct key column and each receipt a distinct target.") { }
 }

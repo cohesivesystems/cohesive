@@ -171,3 +171,7 @@ decision equals the projected one. Read outcome fields from the resulting entity
 original key and input only for correlation. A mismatch rolls back completion and triggers
 a fenced parking attempt. The reconstruction function is application code and is trusted
 to represent persisted state accurately. The provider still needs to deduplicate submissions.
+
+### Delivery preflight
+
+Resolve each registered worker to validate its bindings. Duplicate receipt targets name both operations and the mapped column. Call `PostgresDeliveryWorker.ValidateSchemaAsync(ct)` to inspect the current catalog without starting delivery, claiming work or suppressing the normal startup check. See [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-an-application-before-startup).

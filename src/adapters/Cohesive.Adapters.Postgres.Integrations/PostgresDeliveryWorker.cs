@@ -148,13 +148,16 @@ public sealed class PostgresDeliveryWorker : BackgroundService
         return new(reader.GetInt32(0), parked, eligible, pinned, matches) { ParkReason = reason };
     }
 
+    /// <summary>Recheck worker columns without starting delivery, claiming rows or calling the provider.</summary>
+    /// <exception cref="PostgresSchemaValidationException">The worker schema is incompatible.</exception>
+    /// <exception cref="NpgsqlException">The database could not be inspected.</exception>
+    public Task ValidateSchemaAsync(CancellationToken ct = default) =>
+        schema.ValidateProjectionAsync(database, ct);
+
     async Task EnsureSchemaAsync(CancellationToken ct)
     {
         if (validated) return;
-        await using var connection = await database.OpenConnectionAsync(ct).ConfigureAwait(false);
-        await using var tx = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
-        await schema.ValidateProjectionAsync(tx, ct).ConfigureAwait(false);
-        await tx.CommitAsync(ct).ConfigureAwait(false);
+        await ValidateSchemaAsync(ct).ConfigureAwait(false);
         validated = true;
     }
 

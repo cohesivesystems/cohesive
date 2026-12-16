@@ -10,7 +10,7 @@ internal static class Program
 
     internal static CliApplication Create(CommandIo? io = null)
     {
-        var app = new CliApplication($"Offline Cohesive SDK discovery {SdkCatalog.Version}", io)
+        var app = new CliApplication($"Cohesive SDK tools {SdkCatalog.Version}", io)
             .WithoutEnvironmentVariables();
         app.Command("capabilities", new Dictionary<string, CliOption>(), "List SDK topics and packages")
             .OnExecute(context => Print(context.Io, () => SdkCatalog.Index()));
@@ -24,6 +24,13 @@ internal static class Program
             var example = SdkCatalog.Get(topic).Source ?? throw new ArgumentException("No runnable example. See examples.");
             return SdkCatalog.Read(example);
         });
+
+        app.Command("check", new Dictionary<string, CliOption>
+        {
+            ["project"] = CliOption.For<string>(description: "Trusted, restored app project with CohesiveCheck enabled") with { Required = true }
+        }, "Build a project and run its declared preflight checks")
+            .OnExecute(async context => await ProjectCheck.RunAsync(
+                Required(context.Configuration, "project"), context.Io, context.CancellationToken));
 
         var lookup = app.Command("lookup", new Dictionary<string, CliOption>
         {

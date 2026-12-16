@@ -18,6 +18,84 @@ public sealed class DiscoveryCommandTests
     }
 
     [Fact]
+    public async Task PreflightSkipsDependentsButStillChecksIndependentBindings()
+    {
+        var plan = new ApplicationPreflight();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => plan.EvaluateAsync());
+        Assert.Throws<ArgumentException>(() => plan.Add("consumer", _ => Task.CompletedTask, "unknown"));
+        plan.Add("registration", _ => throw new ArgumentException("duplicate binding"))
+            .Add("worker", _ => throw new Exception("must not execute"), "registration")
+            .Add("catalog", _ => Task.CompletedTask)
+            .Add("unavailable", _ => throw new IOException("sensitive provider text"));
+        Assert.Throws<ArgumentException>(() => plan.Add("catalog", _ => Task.CompletedTask));
+        var results = await plan.EvaluateAsync();
+        Assert.Equal(["failed", "skipped", "passed", "failed"], results.Select(x => x.Status));
+        Assert.Equal("check.prerequisite", results[1].Code);
+        Assert.DoesNotContain("sensitive", results[3].Message);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => plan.EvaluateAsync(new(true)));
+    }
+
+    [Fact]
+    public async Task CheckBuildsAndRunsOnlyOptedInProjectsAndRejectsFalseSuccess()
+    {
+        var directory = Directory.CreateTempSubdirectory("preflight test ");
+        try
+        {
+            var project = Path.Combine(directory.FullName, "Example.csproj");
+            var program = Path.Combine(directory.FullName, "Program.cs");
+            var schema = """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <OutputType>Exe</OutputType>
+                    <NuGetAudit>false</NuGetAudit>
+                  </PropertyGroup>
+                </Project>
+                """;
+            File.WriteAllText(project, schema);
+            File.WriteAllText(Path.Combine(directory.FullName, "NuGet.config"),
+                "<configuration><packageSources><clear/></packageSources></configuration>");
+            File.WriteAllText(program, """System.IO.File.WriteAllText("started", "unexpected");""");
+            using var restore = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("dotnet")
+            {
+                WorkingDirectory = directory.FullName,
+                ArgumentList = { "restore", project },
+                UseShellExecute = false
+            })!;
+            await restore.WaitForExitAsync();
+            Assert.Equal(0, restore.ExitCode);
+
+            var unsupported = await Run("check", "--project", project);
+            Assert.Equal(2, unsupported.Exit);
+            Assert.Contains("check.unsupported", unsupported.Output);
+            Assert.False(File.Exists(Path.Combine(directory.FullName, "started")));
+
+            File.WriteAllText(project, schema.Replace("</PropertyGroup>", "<CohesiveCheck>true</CohesiveCheck></PropertyGroup>"));
+            File.WriteAllText(program, "return 0;");
+            var absent = await Run("check", "--project", project);
+            Assert.Equal(2, absent.Exit);
+            Assert.Contains("check.protocol", absent.Output);
+            File.WriteAllText(program, "this is invalid C#");
+            var broken = await Run("check", "--project", project);
+            Assert.Equal(1, broken.Exit);
+            Assert.Contains("check.build", broken.Output);
+
+            File.WriteAllText(program, """"
+                if (args is not ["--cohesive-check"]) return 3;
+                System.Console.WriteLine("host detail");
+                System.Console.WriteLine("""cohesive.check/v1 [{"name":"catalog","status":"passed"}]""");
+                return 0;
+                """");
+            var valid = await Run("check", "--project", project);
+            Assert.Equal(0, valid.Exit);
+            Assert.DoesNotContain("host detail", valid.Output);
+            using var result = JsonDocument.Parse(valid.Output);
+            Assert.Equal("catalog", result.RootElement.GetProperty("checks")[0].GetProperty("name").GetString());
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task CliAndMcpProduceIdenticalGuidanceWithoutAnExport()
     {
         var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "host guide"));
