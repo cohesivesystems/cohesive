@@ -7,16 +7,17 @@ public static partial class ObservationValidator
 {
     // Prepare a sufficient success check for an exact, complete layout. Other representations
     // (including numeric strings) and all diagnostics remain with canonical validation.
-    internal static Func<ObservationValue[], bool>? CompileCompleteProjectionGuard(ObservationLayout layout)
+    internal static Func<ObservationValue[], int, bool>? CompileCompleteProjectionGuard(ObservationLayout layout)
     {
         if (!RuntimeFeature.IsDynamicCodeSupported || !layout.Graph.GetShape(layout.ShapeId).Constraints.IsEmpty)
             return null;
 
         var slots = Expression.Parameter(typeof(ObservationValue[]), "slots");
+        var offset = Expression.Parameter(typeof(int), "offset");
         var result = Expression.Label(typeof(bool));
         var reject = Expression.Return(result, Expression.Constant(false));
         List<Expression> checks = [Expression.IfThen(
-            Expression.NotEqual(Expression.ArrayLength(slots), Expression.Constant(layout.Count)), reject)];
+            Expression.GreaterThan(offset, Expression.Subtract(Expression.ArrayLength(slots), Expression.Constant(layout.Count))), reject)];
 
         for (var ordinal = 0; ordinal < layout.Count; ordinal++)
         {
@@ -25,7 +26,7 @@ public static partial class ObservationValidator
                 || field.Type is not ScalarTypeRef { Format: PrimitiveFormat.None } scalar)
                 return null;
 
-            var value = Expression.ArrayIndex(slots, Expression.Constant(ordinal));
+            var value = Expression.ArrayIndex(slots, Expression.Add(offset, Expression.Constant(ordinal)));
             var kind = Expression.Property(value, nameof(ObservationValue.Kind));
             Expression matches;
             switch (scalar.Kind)
@@ -54,6 +55,6 @@ public static partial class ObservationValidator
         }
 
         checks.Add(Expression.Label(result, Expression.Constant(true)));
-        return Expression.Lambda<Func<ObservationValue[], bool>>(Expression.Block(checks), slots).Compile();
+        return Expression.Lambda<Func<ObservationValue[], int, bool>>(Expression.Block(checks), slots, offset).Compile();
     }
 }

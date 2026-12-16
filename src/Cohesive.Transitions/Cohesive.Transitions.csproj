@@ -1,5 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <Import Project="../../eng/PackageReadme.targets" />
+  <ItemGroup>
+    <None Update="INTERNALS.md;POCO_AUTHORING.md" Pack="true" />
+  </ItemGroup>
+
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -11,4 +16,9 @@
     <ProjectReference Include="..\Cohesive.Relations\Cohesive.Relations.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="machine-replay.md" Pack="true" PackagePath="/" />
+    <None Update="transition-admission.md" Pack="true" PackagePath="/" />
+    <None Update="caller-authorization.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
 </Project>

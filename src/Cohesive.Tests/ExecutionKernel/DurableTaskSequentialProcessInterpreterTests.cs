@@ -23,6 +23,7 @@ using CanonicalProcessDefinition = Cohesive.Processes.IR.ProcessDefinition;
 
 namespace Cohesive.Tests.ExecutionKernel;
 
+[Collection(nameof(DurableTaskSequentialProcessInterpreterTests))]
 public sealed partial class DurableTaskSequentialProcessInterpreterTests
 {
     static readonly DateTimeOffset StartedAtUtc = new(2026, 8, 9, 12, 0, 0, TimeSpan.Zero);
@@ -1172,6 +1173,81 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         Assert.Contains(
             result.Evidence.SelectMany(static item => item.Trace),
             static item => item.Kind == ProcessTraceEventKind.ChildCancellationSettled);
+    }
+
+    [Fact]
+    public async Task TwoChildScope_WaitsForBothClosuresBeforeSchedulingFinalizer()
+    {
+        var (fixture, child) = CancellationFinalizerDurabilityTestFixture.CreateTwoChildScope();
+        var start = new DurableTaskSequentialProcessStart(fixture.Start, fixture.ActivationContext);
+        var now = fixture.Start.AcceptedAtUtc;
+        var controls = Channel.CreateUnbounded<ProcessControlCommand>();
+        ConcurrentDictionary<EmissionId, PendingChild> pending = [];
+        ConcurrentQueue<ProcessChildCancellationIntent> cancellations = [];
+        ConcurrentQueue<DurableTaskSequentialProcessResult> observations = [];
+        var finalizerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var execution = DurableTaskSequentialProcessInterpreter.RunAsync(
+            fixture.Plan, start,
+            new DurableRequestBindingCatalog(
+            [
+                fixture.Binding,
+                child.BindDurably(maxAttempts: 3, claimLease: TimeSpan.FromMinutes(1),
+                    DurableOperationIdempotencyEvidence.TargetDeduplication,
+                    reconciliationTarget: new(child.Process.Reference, new("return")))
+            ]),
+            UnexpectedOperation, UnexpectedDurableOperation,
+            invocation =>
+            {
+                var target = Assert.IsType<ProcessChildRequestTarget>(invocation.Request.ChildTarget);
+                if (target.Definition == child.Process.Reference)
+                {
+                    var completion = new TaskCompletionSource<DurableTaskDurableOperationAttemptResult>(
+                        TaskCreationOptions.RunContinuationsAsynchronously);
+                    Assert.True(pending.TryAdd(invocation.Request.Context.EmissionId, new(target, completion)));
+                    return completion.Task;
+                }
+                Assert.Equal(fixture.Protocol.Process.Reference, target.Definition);
+                Assert.All(pending.Values, item => Assert.True(item.Completion.Task.IsCompleted));
+                Assert.True(finalizerStarted.TrySetResult());
+                return Task.FromResult(new DurableTaskDurableOperationAttemptResult(
+                    new DurableOperationOutcomeObservation(
+                        new RequestResultOutcome(target.OutcomeMapping.Completed,
+                            fixture.Acknowledgement(start.Receipt.Request.InitialContinuation.ProcessAttemptId)),
+                        replyOrigin: new ProcessInteractionOrigin(target.Definition, new("return"), target.Continuation,
+                            new("activation/scope-finalizer"), new("token/scope-finalizer"), outcome: new("return"))),
+                    deadlineElapsed: false));
+            },
+            UnexpectedReconciliation, UnexpectedInteraction, TestDurableTimer, () => now,
+            observations.Enqueue,
+            dispatchChildCancellation: intent =>
+            {
+                cancellations.Enqueue(intent);
+                return Task.CompletedTask;
+            },
+            waitForControl: () => controls.Reader.ReadAsync().AsTask());
+
+        await WaitUntilAsync(() => pending.Count == 2);
+        var running = await WaitForObservationAsync(observations,
+            result => result.Control.Mode == ProcessControlMode.Running && result.State.Children.Length == 2);
+        now = now.AddSeconds(1);
+        await controls.Writer.WriteAsync(new CancelProcessCommand(ProcessControlCommand.CurrentSchemaVersion,
+            ControlContext(start, "cancel/two-child-scope", now), Expectation(running.Control), new("operator.cancel")));
+        await WaitUntilAsync(() => cancellations.Count == 2);
+        Assert.False(finalizerStarted.Task.IsCompleted);
+        var ordered = pending.OrderBy(pair => pair.Key.Value, StringComparer.Ordinal).ToArray();
+        ordered[0].Value.Completion.SetResult(CancelledTypedProcessChild(ordered[0].Key, ordered[0].Value.Target));
+        Assert.False(execution.IsCompleted);
+        Assert.False(finalizerStarted.Task.IsCompleted);
+        now = now.AddSeconds(1);
+        ordered[1].Value.Completion.SetResult(CancelledTypedProcessChild(ordered[1].Key, ordered[1].Value.Target));
+        var result = await execution.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(finalizerStarted.Task.IsCompleted);
+        Assert.Equal(ProcessControlMode.Cancelled, result.Control.Mode);
+        Assert.Equal(ExecutionTerminalOutcomeKind.Cancelled, result.State.Terminal.Kind);
+        Assert.Equal(2, result.State.Children.Count(item => item.Disposition == ProcessChildDisposition.CancellationSettled));
+        Assert.Equal(2, cancellations.Select(item => item.IntentId).Distinct().Count());
+        Assert.All(result.State.Children.Where(item => item.Node.Value.StartsWith("child/", StringComparison.Ordinal)),
+            item => Assert.Equal(ExecutionTerminalOutcomeKind.Cancelled, item.CancellationClosure?.Outcome));
     }
 
     [Fact]
@@ -4945,7 +5021,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         await recoveredWorker.StopAsync(timeout.Token);
     }
 
-    static Microsoft.Extensions.Hosting.IHost SchedulerHost(
+    internal static Microsoft.Extensions.Hosting.IHost SchedulerHost(
         string connectionString,
         DurableTaskSequentialProcessPlanCatalog catalog,
         IProcessReferenceHost processHost,
@@ -5006,7 +5082,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             + $"failure: {retained?.FailureDetails}.");
     }
 
-    static async Task<ExecutionStatus> WaitForActiveWait(
+    internal static async Task<ExecutionStatus> WaitForActiveWait(
         DurableTaskClient client,
         string instanceId,
         ProcessWaitKind kind,
@@ -5035,7 +5111,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             + $"failure: {retained?.FailureDetails}.");
     }
 
-    static async Task<ExecutionStatus> WaitForControlStatus(
+    internal static async Task<ExecutionStatus> WaitForControlStatus(
         DurableTaskClient client,
         string instanceId,
         Func<ExecutionStatus, bool> predicate,
@@ -6208,7 +6284,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         Assert.True(predicate(), "The expected asynchronous condition was not observed before the test deadline.");
     }
 
-    static DurableTaskProcessRealizationPlan Physical(CompiledProcessPlan plan)
+    internal static DurableTaskProcessRealizationPlan Physical(CompiledProcessPlan plan)
     {
         var result = DurableTaskProcessRealizationCompiler.CompileExecutable(plan);
         Assert.True(result.IsSuccessful, Format(result.Realization.Diagnostics));
@@ -6256,13 +6332,13 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         nodes,
         recoveryPolicy);
 
-    static DurableTaskSequentialProcessStart Start(
+    internal static DurableTaskSequentialProcessStart Start(
         CompiledProcessPlan plan,
         string input,
         string instance = "process-instance/durable-task-sequential-tests") =>
         Start(plan, StringValue(input), instance);
 
-    static DurableTaskSequentialProcessStart Start(
+    internal static DurableTaskSequentialProcessStart Start(
         CompiledProcessPlan plan,
         PortableValue input,
         string instance)
@@ -6383,7 +6459,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         return Assert.IsType<Cohesive.Execution.ProcessStartResult>(dispatched.Body);
     }
 
-    static ProcessActivation Activation(
+    internal static ProcessActivation Activation(
         ProcessContinuationState state,
         ProcessActivationCause cause,
         DurableTaskSequentialProcessStart start,
@@ -6434,11 +6510,11 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         new(state.ProcessInstanceId, state.CurrentAttempt.AttemptId),
         state.Revision);
 
-    static ProcessControlExpectation Expectation(ExecutionStatus status) => new(
+    internal static ProcessControlExpectation Expectation(ExecutionStatus status) => new(
         new(status.ProcessInstanceId, status.CurrentAttemptId),
         status.ControlRevision);
 
-    static ProcessControlCommandContext ControlContext(
+    internal static ProcessControlCommandContext ControlContext(
         DurableTaskSequentialProcessStart start,
         string id,
         DateTimeOffset issuedAtUtc) => new(
@@ -6621,7 +6697,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         document.Metadata.RevisionId,
         document.Metadata.Fingerprint);
 
-    static InteractionEnvelopeContext IncomingContext(
+    internal static InteractionEnvelopeContext IncomingContext(
         CompiledProcessPlan plan,
         ProcessContinuationIdentity continuation,
         TokenId token,
@@ -6644,7 +6720,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             InteractionVisibilityDemand.AfterOriginCommit),
         Provenance());
 
-    static PortableValue StringValue(string value) =>
+    internal static PortableValue StringValue(string value) =>
         PortableValue.Concrete(StringContract, ObservationValue.FromString(value));
 
     static PortableValue InstantValue(DateTimeOffset value) =>
@@ -6751,7 +6827,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
 
     static string Serialize<T>(T value) => DurableTaskProcessDataConverter.Create().Serialize(value)!;
 
-    static string Format(IEnumerable<DocumentValidationDiagnostic> diagnostics) => string.Join(
+    internal static string Format(IEnumerable<DocumentValidationDiagnostic> diagnostics) => string.Join(
         Environment.NewLine,
         diagnostics.Select(static diagnostic =>
             $"{diagnostic.Code} at {diagnostic.Location}: {diagnostic.Message}"));
@@ -6890,13 +6966,15 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         }
     }
 
-    sealed class WorkerStoppingDurableOperationAdapter(IDurableOperationAdapter inner)
+    internal sealed class WorkerStoppingDurableOperationAdapter(IDurableOperationAdapter inner)
         : IDurableOperationAdapter
     {
         readonly ConcurrentQueue<DurableOperationInvocation> invocations = [];
         WorkerStoppingGate? gate;
 
         public DurableOperationAdapterCapabilities Capabilities => inner.Capabilities;
+
+        internal DurableOperationInvocation? Interrupted { get; private set; }
 
         internal IReadOnlyList<DurableOperationInvocation> Invocations => invocations.ToArray();
 
@@ -6916,6 +6994,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             var claimed = Interlocked.Exchange(ref gate, null);
             if (claimed is not null)
             {
+                Interrupted = invocation;
                 claimed.Enter();
                 try
                 {
@@ -6935,7 +7014,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             DurableOperationReconciliationRequest request) => inner.ReconcileAsync(context, request);
     }
 
-    sealed class WorkerStoppingGate
+    internal sealed class WorkerStoppingGate
     {
         readonly TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource never = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -7263,7 +7342,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
         InteractionContractCatalog Catalog,
         DurableRequestBinding Binding);
 
-    sealed class RejectingHost : IProcessReferenceHost
+    internal sealed class RejectingHost : IProcessReferenceHost
     {
         internal static RejectingHost Instance { get; } = new();
 
@@ -7307,7 +7386,7 @@ public sealed partial class DurableTaskSequentialProcessInterpreterTests
             ProcessSignalTargetResult.Resolved(target);
     }
 
-    sealed class DurableTaskSchedulerFactAttribute : FactAttribute
+    internal sealed class DurableTaskSchedulerFactAttribute : FactAttribute
     {
         public DurableTaskSchedulerFactAttribute()
         {

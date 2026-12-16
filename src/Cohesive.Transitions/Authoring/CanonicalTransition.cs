@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
@@ -143,6 +144,20 @@ public static class TransitionAuthoring
 {
     /// <summary>Stable producer identity for the canonical C# Transition frontend.</summary>
     public const string Producer = "cohesive.transitions.csharp/v1";
+
+    /// <summary>Sets a field from a portable expression with an authoring-order node identity.</summary>
+    /// <remarks>An extension keeps existing calls with a null constant bound to the instance method.
+    /// Supply an explicit node ID for edit-stable identity.</remarks>
+    public static TransitionSequenceBuilder<TEntity, TInput, TOutcome> Set<TEntity, TInput, TOutcome, TValue>(
+        this TransitionSequenceBuilder<TEntity, TInput, TOutcome> steps,
+        Expression<Func<TEntity, TValue>> field,
+        Expression<Func<TEntity, TInput, TValue>> value,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") where TEntity : notnull
+    {
+        ArgumentNullException.ThrowIfNull(steps);
+        return steps.Set(steps.Context.NextConventionId("set"), field, value, sourceFile, sourceLine, sourceMember);
+    }
 
     /// <summary>Authors a transition requiring no invocation payload, using the shared Unit contract.</summary>
     /// <typeparam name="TEntity">Observed entity type.</typeparam>

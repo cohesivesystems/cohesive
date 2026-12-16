@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json.Serialization;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
+using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
 
 namespace Cohesive.Adapters.DurableTask;
@@ -399,6 +400,10 @@ public sealed record DurableTaskSequentialProcessResult
 
     /// <summary>Complete canonical Process continuation.</summary>
     public ProcessContinuationState State { get; }
+
+    /// <summary>Inspect scoped receipts from the scheduler result and its operation evidence.</summary>
+    public ProcessCompensationEvidence InspectCompensation(CompiledProcessPlan plan) =>
+        plan.InspectCompensation(State, DurableOperations.Select(operation => operation.State));
 
     /// <summary>Complete canonical lifecycle-control state and attempt lineage.</summary>
     public ProcessControlState Control { get; }

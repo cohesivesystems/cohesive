@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Cohesive.Adapters.Postgres;
+using Cohesive.Model;
 using Cohesive.Model.Serialization;
 using Cohesive.Relations.Compilation;
 using Cohesive.Relations.Explain;
@@ -53,7 +54,7 @@ public sealed class PostgresRelationQueryCompilerTests
             var id = artifact.ResultFields.Single(field => field.Field.Path.ToString() == "id").Field.Path;
             Assert.True(rows[0].TryGetField(id, out var first));
             Assert.Equal("a", first.String);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => new PostgresQueryRowsReader(artifact, runtime, 1, 1024).ReadAsync(parameters));
+            await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() => new PostgresQueryRowsReader(artifact, runtime, 1, 1024).ReadAsync(parameters));
             await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => new PostgresQueryRowsReader(artifact, runtime, 2, 1).ReadAsync(parameters));
             using var cancelled = new CancellationTokenSource();
             cancelled.Cancel();
@@ -102,7 +103,7 @@ public sealed class PostgresRelationQueryCompilerTests
         var parameter = Assert.Single(artifact.Parameters);
         var parameters = new Dictionary<QueryParameterId, ObservationValue> { [parameter.Parameter] = ObservationValue.FromString("ready") };
         if (overflow)
-            await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(parameters));
+            await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() => reader.ReadAsync(parameters));
         else
         {
             var row = Assert.Single(await reader.ReadAsync(parameters));
@@ -111,12 +112,73 @@ public sealed class PostgresRelationQueryCompilerTests
         }
         Assert.NotNull(command);
         Assert.Equal(PostgresRelationQueryScalarType.Text, command.Parameters[parameter.Position - 1].ScalarType);
-        Assert.Equal(PostgresRelationQueryScalarType.Int32, command.Parameters[^1].ScalarType);
-        Assert.Equal(2, command.Parameters[^1].Value);
-        Assert.EndsWith("LIMIT $" + command.Parameters.Length, command.Text);
+        Assert.Equal(artifact.Statement.Parameters.Length, command.Parameters.Length);
+        Assert.EndsWith("LIMIT 2", command.Text);
         Assert.Equal(1, command.MaximumRows);
         Assert.False(command.PermitTemporalValues);
         Assert.Equal(artifact.ResultFields.Length + artifact.PresenceBindings.Length, command.ResultTypes.Length);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PreparedCommandReusesTextAndIsolatesConcurrentParameterValues(bool paged)
+    {
+        var fixture = CreateRowsAndAggregatesFixture(includePaging: paged);
+        var compiled = Compile(fixture.Plan, fixture.Realization, fixture.Placement.Placement, fixture.Storage);
+        var artifact = Assert.Single(compiled.Artifacts, a => a.Branch.Kind == RelationQueryNativeResultKind.QueryRows);
+        var binding = Assert.Single(artifact.Parameters);
+        await using var source = Npgsql.NpgsqlDataSource.Create("Host=localhost;Database=tests;Username=tests;Password=tests");
+        var runtime = new PostgresNpgsqlRuntimeBinding(artifact.StorageBinding.Database, source, "tests/command-reuse");
+        var captured = new System.Collections.Concurrent.ConcurrentBag<PostgresNpgsqlCommand>();
+        var reader = new PostgresQueryRowsReader(artifact, runtime, 17, 1024, async (command, token) =>
+        {
+            await Task.Yield();
+            token.ThrowIfCancellationRequested();
+            captured.Add(command);
+            return new([]);
+        });
+
+        Dictionary<QueryParameterId, ObservationValue> Input(string value) =>
+            new() { [binding.Parameter] = ObservationValue.FromString(value) };
+        var ids = Enumerable.Range(0, 32).Select(i => $"order-{i}'-$1-π").ToArray();
+        await Task.WhenAll(ids.Select(id => reader.ReadAsync(Input(id))));
+        var first = captured.First();
+        Assert.Equal(ids.Length, captured.Count);
+        Assert.Equal(ids.Order(), captured.Select(c => (string)c.Parameters[binding.Position - 1].Value).Order());
+        foreach (var command in captured)
+        {
+            Assert.Same(first.Text, command.Text);
+            var id = (string)command.Parameters[binding.Position - 1].Value;
+            Assert.DoesNotContain(id, command.Text);
+            var expected = artifact.Bind(Input(id));
+            Assert.Equal(expected.Parameters.Length, command.Parameters.Length);
+            for (var i = 0; i < expected.Parameters.Length; i++)
+                Assert.Equal(expected.Parameters[i].Value ?? DBNull.Value, command.Parameters[i].Value);
+            if (paged) Assert.Equal(expected.Text, command.Text);
+            else Assert.EndsWith("LIMIT 18", command.Text);
+        }
+
+        // An immutable dictionary takes the general path. Verify that its
+        // typed slots, including constants, are identical.
+        var sample = (string)first.Parameters[binding.Position - 1].Value;
+        await reader.ReadAsync(Input(sample).ToImmutableDictionary());
+        var control = Assert.Single(captured, c => !ReferenceEquals(c, first)
+            && Equals(c.Parameters[binding.Position - 1].Value, sample));
+        Assert.Same(first.Text, control.Text);
+        Assert.True(first.Parameters.SequenceEqual(control.Parameters));
+
+        var unknown = new Dictionary<QueryParameterId, ObservationValue> { [new("wrong")] = ObservationValue.FromString("x") };
+        await Assert.ThrowsAsync<ArgumentException>(() => reader.ReadAsync(unknown));
+        unknown.Add(binding.Parameter, ObservationValue.FromString("ready"));
+        await Assert.ThrowsAsync<ArgumentException>(() => reader.ReadAsync(unknown));
+        await Assert.ThrowsAsync<ArgumentException>(() => reader.ReadAsync(new Dictionary<QueryParameterId, ObservationValue>()));
+        await Assert.ThrowsAsync<ArgumentException>(() => reader.ReadAsync(
+            new Dictionary<QueryParameterId, ObservationValue> { [binding.Parameter] = ObservationValue.Undefined }));
+        await Assert.ThrowsAsync<ArgumentException>(() => reader.ReadAsync(
+            new Dictionary<QueryParameterId, ObservationValue> { [binding.Parameter] = ObservationValue.FromInt64(5) }));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(Input("ready"), new(true)));
+        Assert.Equal(ids.Length + 1, captured.Count);
     }
 
     static readonly PostgresRelationQueryTextSemantics OrdinalText = new(
@@ -224,7 +286,7 @@ public sealed class PostgresRelationQueryCompilerTests
         Assert.Contains("\"customer_id\"", artifact.Statement.Text, StringComparison.Ordinal);
         Assert.Contains("\"customer_name\"", artifact.Statement.Text, StringComparison.Ordinal);
         Assert.Contains("\"customer_type\"", artifact.Statement.Text, StringComparison.Ordinal);
-        Assert.Contains("\"LoadSearchDto_result\"", artifact.Statement.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"LoadSearchDto_result\"", artifact.Statement.Text, StringComparison.Ordinal);
         Assert.Contains("Load__customerId\"", artifact.Statement.Text, StringComparison.Ordinal);
         Assert.Contains("Customer__name\"", artifact.Statement.Text, StringComparison.Ordinal);
         Assert.Contains("AS \"customerName\"", artifact.Statement.Text, StringComparison.Ordinal);
@@ -998,10 +1060,8 @@ public sealed class PostgresRelationQueryCompilerTests
         var artifact = Assert.Single(result.Artifacts);
         Assert.Equal(2, artifact.Statement.Text.Split("LEFT JOIN", StringSplitOptions.None).Length - 1);
         Assert.Equal(2, artifact.PresenceBindings.Length);
-        Assert.Equal(
-            2,
-            artifact.Statement.Parameters.Count(static slot =>
-                slot.Constant is { Kind: SqlConstantKind.Boolean, Value: "true" }));
+        Assert.Equal(2, artifact.Statement.Text.Split("(1 = 1) AS", StringSplitOptions.None).Length - 1);
+        Assert.DoesNotContain(artifact.Statement.Parameters, static slot => slot.Constant?.Kind == SqlConstantKind.Boolean);
 
         var customerName = Assert.Single(
             artifact.ResultFields,
@@ -1061,6 +1121,21 @@ public sealed class PostgresRelationQueryCompilerTests
                 static decision => decision.Kind == PostgresRelationQueryLoweringDecisionKind.ExplicitJoin);
     }
 
+    [Theory]
+    [InlineData(JoinKind.Inner, false, false)]
+    [InlineData(JoinKind.Left, false, true)]
+    [InlineData(JoinKind.Inner, true, true)]
+    public void EqualityUsesStrictComparisonOnlyForPresentNonNullOperands(JoinKind kind, bool compareNull, bool nullSafe)
+    {
+        var fixture = CreateExplicitJoinFixture(kind, ambiguousOuterNullEquality: compareNull, compareJoinedField: !compareNull);
+        var result = Compile(fixture.Plan, fixture.Realization, fixture.Placement.Placement, fixture.Storage);
+        Assert.True(result.IsSuccessful, Format(result.Diagnostics));
+        var sql = Assert.Single(result.Artifacts).Statement.Text;
+        Assert.Contains(" WHERE ", sql);
+        var predicate = sql[sql.LastIndexOf(" WHERE ", StringComparison.Ordinal)..];
+        Assert.Contains(nullSafe ? " IS NOT DISTINCT FROM " : " = ", predicate);
+    }
+
     [Fact]
     public void Compile_EqualityFailsClosedWhenSqlNullWouldConflateOuterAbsenceAndExplicitNull()
     {
@@ -1091,6 +1166,86 @@ public sealed class PostgresRelationQueryCompilerTests
         Assert.Contains("COUNT(", artifact.Statement.Text, StringComparison.Ordinal);
         Assert.DoesNotContain("COUNT(*)", artifact.Statement.Text, StringComparison.Ordinal);
         Assert.Contains("\"quoted_amount\"", artifact.Statement.Text, StringComparison.Ordinal);
+    }
+
+    sealed record PageItem(int Id, int? Rank);
+
+    // The rank column is present on every row, including rows with SQL NULL.
+    sealed class PageColumns : IClrShapeMetadataProvider
+    {
+        public ClrShapeMetadata GetMetadata(ClrShapeMetadataContext context) =>
+            context.Property?.Name == nameof(PageItem.Rank)
+                ? new() { Presence = FieldPresence.Required, Nullability = FieldNullability.Nullable }
+                : ClrShapeMetadata.Empty;
+    }
+
+    static PostgresPersistenceBindings PageBindings(ClrAuthoringContext clr, string schema) =>
+        PostgresPersistenceBindings.Define(new("pages"), b => b.ReadTable(clr.Shape<PageItem>(), "items", table => table
+            .Identity(x => x.Id, new(ordering: PostgresRelationQueryOrderingCapability.Exact |
+                PostgresRelationQueryOrderingCapability.StableUnique))
+            .Column(x => x.Rank, new(ordering: PostgresRelationQueryOrderingCapability.Exact)), schema));
+
+    [Fact]
+    public void PhysicalPageOrderUsesTheIndexDirectionOnlyForNonNullKeys()
+    {
+        var clr = new ClrAuthoringContext(new("pages", "1", [new PageColumns()]));
+        var source = RelationQuery.Expression(clr).Source<PageItem>();
+        var ascending = source.OrderBy(x => x.Id).Take(8).BuildArrayQuery(new("asc"), new("Asc"));
+        var descending = source.OrderByDescending(x => x.Id).Take(8).BuildArrayQuery(new("desc"), new("Desc"));
+        var bindings = PageBindings(clr, "public");
+        var forward = bindings.Prepare(ascending).Statement.Text;
+        var backward = bindings.Prepare(descending).Statement.Text;
+        Assert.Contains("ASC NULLS LAST", forward);
+        Assert.DoesNotContain("ASC NULLS FIRST", forward);
+        Assert.Contains("DESC NULLS FIRST", backward);
+        Assert.DoesNotContain("DESC NULLS LAST", backward);
+    }
+
+    [NativePostgresFact]
+    public async Task NullablePageKeyKeepsDeclaredOrderBeforeTheUniqueTieBreaker()
+    {
+        await using var db = Npgsql.NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "page_" + Guid.NewGuid().ToString("N");
+        await using var setup = db.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.items (id integer PRIMARY KEY, rank integer);
+            INSERT INTO {schema}.items VALUES (4,NULL),(1,1),(3,NULL),(2,1);
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var clr = new ClrAuthoringContext(new("pages", "1", [new PageColumns()]));
+            var rows = RelationQuery.Expression(clr).Source<PageItem>();
+            var ascending = rows.OrderBy(x => x.Rank).ThenBy(x => x.Id).Take(3).BuildArrayQuery(new("asc"), new("Asc"));
+            var descending = rows.OrderByDescending(x => x.Rank).ThenByDescending(x => x.Id).Take(3)
+                .BuildArrayQuery(new("desc"), new("Desc"));
+            var store = PageBindings(clr, schema).Bind(db, "pages");
+            Assert.Equal([3, 4, 1], (await store.Query(ascending, 3, 1024).ReadAsync()).Select(r => r.Id));
+            Assert.Equal([2, 1, 4], (await store.Query(descending, 3, 1024).ReadAsync()).Select(r => r.Id));
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [Fact]
+    public void KeysetBoundaryRetainsLogicalNullOrderEvenWhenPhysicalSortIsIdentical()
+    {
+        var first = Sql(QueryNullPlacement.First);
+        var last = Sql(QueryNullPlacement.Last);
+        Assert.Contains("ASC NULLS LAST", first);
+        Assert.DoesNotContain("ASC NULLS FIRST", first);
+        Assert.Contains("ASC NULLS LAST", last);
+        Assert.NotEqual(first, last);
+
+        static string Sql(QueryNullPlacement placement)
+        {
+            var fixture = CreateTextSearchKeysetFixture(placement);
+            var result = Compile(fixture.Plan, fixture.Realization, fixture.Placement.Placement, fixture.Storage);
+            return Assert.Single(result.Artifacts).Statement.Text;
+        }
     }
 
     [Fact]
@@ -2151,7 +2306,8 @@ public sealed class PostgresRelationQueryCompilerTests
     static RowsAndAggregatesFixture CreateExplicitJoinFixture(
         JoinKind kind = JoinKind.Inner,
         bool valueCount = false,
-        bool ambiguousOuterNullEquality = false)
+        bool ambiguousOuterNullEquality = false,
+        bool compareJoinedField = false)
     {
         var author = RelationQuery.Expression();
         var loadShape = author.Clr.Shape<Load>();
@@ -2166,13 +2322,14 @@ public sealed class PostgresRelationQueryCompilerTests
             loads.Binding,
             quotes.Binding);
         RelationQueryAuthoringResult<QueryDefinition> query;
-        if (ambiguousOuterNullEquality)
+        if (ambiguousOuterNullEquality || compareJoinedField)
         {
             var filtered = author.Structural.Filter(
                 joined,
                 Expr.Eq(
                     quotes.Binding.Structural.Field("amount"),
-                    new LiteralExpr(new ScalarTypeRef(ScalarTypeKind.Decimal), ObservationValue.Null)));
+                    compareJoinedField ? quotes.Binding.Structural.Field("amount")
+                        : new LiteralExpr(new ScalarTypeRef(ScalarTypeKind.Decimal), ObservationValue.Null)));
             var projected = author.Project(
                 filtered,
                 (Load load, LoadQuote quote) => new LoadQuoteRow
@@ -2271,7 +2428,7 @@ public sealed class PostgresRelationQueryCompilerTests
         return new(plan, realization, placement, storage);
     }
 
-    static RowsAndAggregatesFixture CreateTextSearchKeysetFixture()
+    static RowsAndAggregatesFixture CreateTextSearchKeysetFixture(QueryNullPlacement nulls = QueryNullPlacement.Last)
     {
         var author = RelationQuery.Expression();
         var loadShape = author.Clr.Shape<TextLoad>();
@@ -2297,7 +2454,7 @@ public sealed class PostgresRelationQueryCompilerTests
         var ordered = author.Order(
             projected.Node,
             (TextLoadRow row) => row.Id,
-            projected.Binding);
+            projected.Binding, nullPlacement: nulls);
         var paged = author.Page(
             ordered,
             new KeysetPageDefinition(limit: 10, after: [Expr.Param(cursor.Id.Value)]));

@@ -69,8 +69,10 @@ entity creation, arbitrary SQL and interaction delivery still need their own qua
 ## Completion and evidence
 
 - The executor commits only after validating a completed activation and checking for cancellation.
-  Applied and unchanged transitions may continue. Admission or domain rejection, conflict and a missing
-  subject fail the operation. A successful value such as `false` carries no implicit failure semantics.
+  Applied and unchanged transitions may continue. Ordinary `Transition` fails on admission or domain rejection.
+  `TryTransition` lets the Process consume a non-writing rejection through the declared outcome contract.
+  Terminal success can commit earlier writes even when that outcome was `false`. Missing subjects and conflicts
+  always fail the operation. This policy belongs to the invocation and requires the typed rejection capability.
 - An authored failure, denied row, projection exception or interruption before commit abandons the
   transaction. Earlier host results are provisional evidence. They cannot certify a committed effect.
 - A lost commit acknowledgement leaves the outcome uncertain. No automatic retry or compensation runs.

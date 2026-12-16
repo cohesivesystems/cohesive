@@ -1,0 +1,331 @@
+//! A scoped lookup is a property of the admitted tree. Resolve the two
+//! bindings and their field dependencies once, independently of a provider.
+//! The only legal split in this subset is below the final ordered left join.
+use super::{
+    adapter::Binding,
+    batch::Batch,
+    placement::{Action, Admission, Limits, RejectionCode, Stage, reject},
+    sql::Dialect,
+    wire::{Columns, Path},
+    *,
+};
+
+pub(super) struct Input<'a> {
+    pub index: usize,
+    pub binding: &'a Binding,
+    pub shape: &'a Shape,
+    pub partition: usize,
+    pub key: usize,
+    pub node: String,
+}
+
+impl Input<'_> {
+    pub fn name(&self, index: usize) -> &str {
+        &self.shape.0[index].0
+    }
+
+    fn transfer(&self, slots: &BTreeSet<usize>) -> Admission<Vec<String>> {
+        slots
+            .iter()
+            .map(|&i| {
+                let field = self.name(i);
+                if !self.binding.transfer.contains(field) {
+                    return Err(reject(
+                        RejectionCode::TransferDenied,
+                        &self.node,
+                        format!("{}: transfer denied for '{field}'", self.binding.id),
+                    ));
+                }
+                Ok(field.to_owned())
+            })
+            .collect()
+    }
+}
+
+pub(super) struct Join<'a> {
+    pub right: Input<'a>,
+    pub left_key: usize,
+    pub label: &'a str,
+    pub matched: &'a Columns<Expr<Path>>,
+}
+
+pub(super) struct Lookup<'a> {
+    pub left: Input<'a>,
+    pub join: Option<Join<'a>>,
+    pub required: &'a Columns<Expr<Path>>,
+    pub arg: &'a str,
+    // A direct flag test stays at the source even for split acquisition.
+    pub flag: Option<(usize, bool)>,
+    // Include all intermediate result and correlation fields. Scope and
+    // filter-only fields stay at their source unless explicitly projected.
+    left_slots: BTreeSet<usize>,
+    right_slots: BTreeSet<usize>,
+}
+
+impl<'a> Input<'a> {
+    pub(super) fn resolve(
+        q: &'a QueryPlan,
+        bindings: &'a BTreeMap<String, Binding>,
+        n: &Prepared,
+        key: usize,
+        node: &str,
+    ) -> Admission<Self> {
+        let Node::Scan(index) = n else {
+            return Err(reject(
+                RejectionCode::DerivedInput,
+                node,
+                "no remote lowering for this derived input",
+            ));
+        };
+        let source = &q.sources[*index];
+        let id = &source.entity.id;
+        let binding = bindings.get(id.as_str()).ok_or_else(|| {
+            reject(
+                RejectionCode::UnboundSource,
+                node,
+                format!("unbound source '{id}'"),
+            )
+        })?;
+        if source.entity.fields.0[key].1 != Kind::Text {
+            return Err(reject(
+                RejectionCode::KeyType,
+                node,
+                "indexed lookup requires a text key",
+            ));
+        }
+        Ok(Input {
+            index: *index,
+            binding,
+            shape: &source.entity.fields,
+            partition: source.partition,
+            key,
+            node: node.to_owned(),
+        })
+    }
+}
+
+pub(super) fn equality(p: &Expr<Path>, node: &str) -> Admission<(usize, usize)> {
+    if let Expr::Eq(a, b) = p
+        && let (Expr::Entity(a), Expr::Command(b)) | (Expr::Command(b), Expr::Entity(a)) =
+            (&**a, &**b)
+        && let ([x], [y]) = (a.as_slice(), b.as_slice())
+    {
+        return Ok((*x, *y));
+    }
+    Err(reject(
+        RejectionCode::Predicate,
+        node,
+        "requires indexed equality between direct fields of both bindings",
+    ))
+}
+
+impl<'a> Lookup<'a> {
+    pub fn resolve(q: &'a QueryPlan, bindings: &'a BTreeMap<String, Binding>) -> Admission<Self> {
+        use Node::*;
+        let input = |n: &Prepared, key, node| Input::resolve(q, bindings, n, key, node);
+        let unsupported = |n: &Prepared, path| match n {
+            Bind(..) => reject(
+                RejectionCode::Correlation,
+                path,
+                "correlation outside a qualified aggregate query",
+            ),
+            Group(..) => reject(
+                RejectionCode::Aggregation,
+                path,
+                "unsupported aggregate input",
+            ),
+            _ => reject(
+                RejectionCode::Topology,
+                path,
+                "expected a scoped projection or left join without unrestricted scans",
+            ),
+        };
+        let (driver, required, join, path) = match &q.plan {
+            Project(driver, cols) => (driver, cols, None, "root.input"),
+            LeftJoin(label, driver, r, p, cols, matched) => {
+                let (left_key, key) = equality(p, "root")?;
+                let right = input(r, key, "root.right")?;
+                (
+                    driver,
+                    cols,
+                    Some(Join {
+                        right,
+                        left_key,
+                        label,
+                        matched,
+                    }),
+                    "root.left",
+                )
+            }
+            n => return Err(unsupported(n, "root")),
+        };
+        let Filter(scan, p) = &**driver else {
+            return Err(unsupported(driver, path));
+        };
+        // Preserve the mandatory indexed lookup. Only a conjunction with
+        // a direct Boolean equality can refine it, in either order.
+        let flag_test = |expr: &Expr<Path>| {
+            if let Expr::Eq(a, b) = expr
+                && let (Expr::Entity(p), Expr::Lit(Value::Flag(v)))
+                | (Expr::Lit(Value::Flag(v)), Expr::Entity(p)) = (&**a, &**b)
+                && let [slot] = p.as_slice()
+            {
+                Some((*slot, *v))
+            } else {
+                None
+            }
+        };
+        let (lookup, flag) = match p {
+            Expr::Both(a, b) => match (flag_test(a), flag_test(b)) {
+                (Some(f), None) => (&**b, Some(f)),
+                (None, Some(f)) => (&**a, Some(f)),
+                _ => (p, None),
+            },
+            _ => (p, None),
+        };
+        let (key, param) = equality(lookup, path)?;
+        let left = input(
+            scan,
+            key,
+            if join.is_some() {
+                "root.left.input"
+            } else {
+                "root.input.input"
+            },
+        )?;
+        let mut left_slots = BTreeSet::new();
+        let mut right_slots = BTreeSet::new();
+        for (_, expr) in required.iter().chain(join.iter().flat_map(|j| j.matched)) {
+            match expr {
+                Expr::Entity(p) => {
+                    left_slots.insert(p[0]);
+                }
+                Expr::Command(p) if join.is_some() => {
+                    right_slots.insert(p[0]);
+                }
+                _ => {
+                    return Err(reject(
+                        RejectionCode::Projection,
+                        "root",
+                        "requires direct column projections",
+                    ));
+                }
+            }
+        }
+        if let Some(j) = &join {
+            left_slots.insert(j.left_key);
+            right_slots.insert(j.right.key);
+            j.right.validate(q, &right_slots)?;
+        }
+        let filter_only = flag.filter(|(slot, _)| left_slots.insert(*slot));
+        left.validate(q, &left_slots)?;
+        if let Some((slot, _)) = filter_only {
+            left_slots.remove(&slot);
+        }
+        Ok(Self {
+            left,
+            join,
+            required,
+            arg: &q.params.0[param].0,
+            flag,
+            left_slots,
+            right_slots,
+        })
+    }
+
+    pub fn statement(&self) -> Admission<(Dialect, Stage)> {
+        let binding = self.left.binding;
+        if let Some(j) = &self.join
+            && (j.right.binding.domain != binding.domain
+                || !binding.adapter.can_join(&j.right.binding.adapter))
+        {
+            return Err(reject(
+                RejectionCode::CrossSourceJoin,
+                "root",
+                "left join needs one execution domain and native adapter profile",
+            ));
+        }
+        binding.adapter.compile(self, None)
+    }
+
+    pub fn split(self, limits: Limits) -> Admission<(Batch, Vec<Stage>)> {
+        limits
+            .validate()
+            .map_err(|e| reject(RejectionCode::Limits, "root", e))?;
+        let j = self.join.as_ref().ok_or_else(|| {
+            reject(
+                RejectionCode::Split,
+                "root",
+                "batch strategy requires a left join",
+            )
+        })?;
+        let r = &j.right;
+        let reader = r.binding.adapter.reader().ok_or_else(|| {
+            reject(
+                RejectionCode::BatchUnavailable,
+                &r.node,
+                "right input requires a bounded key reader",
+            )
+        })?;
+        if r.binding.domain == self.left.binding.domain {
+            return Err(reject(
+                RejectionCode::Domain,
+                &r.node,
+                "split acquisition requires independent execution domains",
+            ));
+        }
+        if reader.max_key_bytes == 0 || limits.batch_size > reader.max_batch_keys {
+            return Err(reject(
+                RejectionCode::ReaderLimits,
+                &r.node,
+                "batch width exceeds reader capacity or key byte limit is zero",
+            ));
+        }
+        let left = self.left.transfer(&self.left_slots)?;
+        let right = r.transfer(&self.right_slots)?;
+        let (_, driver) = self
+            .left
+            .binding
+            .adapter
+            .compile(&self, Some((&self.left_slots, limits.rows)))?;
+        let steps = vec![
+            driver,
+            Stage::local("root.left", Action::Transfer { fields: left }),
+            Stage::local(
+                "root",
+                Action::DistinctKeys {
+                    field: self.left.name(j.left_key).to_owned(),
+                },
+            ),
+            Stage {
+                node: "root.right".into(),
+                location: r.binding.domain.clone(),
+                action: Action::PartitionBatch {
+                    key: r.name(r.key).to_owned(),
+                    batch_size: limits.batch_size,
+                    max_key_bytes: reader.max_key_bytes,
+                    fields: right,
+                },
+            },
+            Stage::local(
+                "root",
+                Action::OrderedLeftJoin {
+                    limits,
+                    work_limit: QueryPlan::WORK_LIMIT,
+                },
+            ),
+        ];
+        Ok((
+            Batch {
+                limits,
+                left: self.left_slots,
+                right: self.right_slots,
+                left_key: j.left_key,
+                right_key: r.key,
+                source: r.index,
+                max_key_bytes: reader.max_key_bytes,
+            },
+            steps,
+        ))
+    }
+}

@@ -8,6 +8,22 @@ namespace Cohesive.Tests.Model;
 
 public sealed class ClrShapeGraphBuilderMetadataTests
 {
+    sealed record OmittedFlag([property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Enabled);
+
+    [Theory]
+    [InlineData(true, FieldPresence.Optional)]
+    [InlineData(false, FieldPresence.Required)]
+    public void OmissionOnlyAffectsPublicJsonPresence(bool publicJson, FieldPresence presence)
+    {
+        var builder = new ClrShapeGraphBuilder();
+        if (publicJson)
+            builder.UsePublicJsonContracts(JsonSerializerOptions.Default);
+        var graph = builder.AddShape<OmittedFlag>().Build(new("graph.omittedFlag"));
+        var flag = Assert.Single(Assert.Single(graph.Shapes).Fields);
+        Assert.Equal(presence, flag.Presence);
+        Assert.Equal(FieldNullability.NonNullable, flag.Nullability);
+    }
+
     [Theory]
     [InlineData(nameof(ConcurrentProfileEnvelope.Plain))]
     [InlineData(nameof(ConcurrentProfileEnvelope.Nested))]

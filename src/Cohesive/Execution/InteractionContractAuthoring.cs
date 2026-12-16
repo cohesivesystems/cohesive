@@ -8,8 +8,8 @@ namespace Cohesive.Execution;
 /// <summary>Typed C# handle for one canonical domain-event contract.</summary>
 /// <remarks>
 /// The CLR payload type is authoring input from which the portable payload contract is derived. The persisted
-/// <see cref="Document"/> remains the semantic authority; durable event identity, revisions, and provenance are
-/// always supplied explicitly rather than inferred from CLR names.
+/// <see cref="Document"/> remains the semantic authority; the caller supplies durable event identity and revision.
+/// Neither depends on CLR names.
 /// </remarks>
 /// <typeparam name="TPayload">CLR payload type projected into the portable event-value contract.</typeparam>
 public sealed class AuthoredDomainEventContract<TPayload>
@@ -49,6 +49,13 @@ public sealed class AuthoredDomainEventContract<TPayload>
 public static partial class InteractionContractAuthoring
 {
     static readonly IClrTypeRefMapper TypeMapper = new DefaultClrTypeRefMapper();
+
+    /// <summary>Authors an event with generated provenance and a payload revision matching its event revision.</summary>
+    /// <remarks>Use the explicit overload when the payload evolves independently or has its own provenance.</remarks>
+    public static AuthoredDomainEventContract<TPayload> CreateDomainEvent<TPayload>(
+        ExecutionDefinitionId definitionId, ExecutionRevisionId revisionId) =>
+        CreateDomainEvent<TPayload>(definitionId, revisionId, new(revisionId.Value),
+            new(new("cohesive.interactions.csharp/v1"), new(definitionId.Value), DocumentOrigin.Generated));
 
     /// <summary>Authors a canonical domain-event contract whose portable payload schema is derived from C#.</summary>
     /// <typeparam name="TPayload">CLR payload type projected into a portable value contract.</typeparam>

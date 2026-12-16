@@ -30,7 +30,8 @@ public static class PostgresServiceExtensions
         if (definition!.Operations is not [ServiceProcessOperation operation] || operation.Process != process.Reference)
             throw new ArgumentException("Expected one service operation referencing this exact Process.", nameof(declaration));
         var binding = storage.BindAtomic(process, scope, dependencies,
-            (context, snapshot) => authorization.AuthorizeResourceAsync(context, operation, snapshot));
+            (context, snapshot) => authorization.AuthorizeResourceAsync(context, operation, snapshot),
+            validateResource: entity => authorization.ValidateResource(operation, entity));
         return new ServiceRuntime(declaration, [new ServiceEphemeralProcessBinding(operation.Id, binding)], authorization);
     }
 

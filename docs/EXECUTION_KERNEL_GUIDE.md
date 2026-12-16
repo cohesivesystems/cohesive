@@ -85,9 +85,14 @@ Important adapter placements include:
 - `Cohesive.Adapters.Elastic` as a generation-isolated materialization target and read-alias
   activation boundary;
 - `Cohesive.Adapters.AspNet`, OpenAPI, GraphQL, and TypeScript as API interpretations; and
-- `Cohesive.Adapters.DurableTask` currently as a historical monitoring projection. The accepted future
-  [parallel interpreter](decisions/durable-task-process-interpreter.md) will execute exact compiled canonical plans
-  through Durable Task Scheduler without becoming another Process definition authority.
+- [Cohesive.Adapters.DurableTask](../src/adapters/Cohesive.Adapters.DurableTask/README.md) for a bounded
+  executable Process profile and monitoring of current and historical hubs. The retired Core hub reader
+  supports migration only. The compiled canonical plan remains authoritative.
+
+Check the exact plan offline with `DurableTaskProcessRealizationCompiler.CompileExecutable` and inspect
+`Realization.Diagnostics` before deployment. Whole-definition atomicity is unsupported. Running a supported
+plan requires a configured client, worker, bindings and a reachable Durable Task Scheduler or emulator.
+See [durable execution and recovery](../src/Cohesive.Processes/durable-execution.md).
 
 ## Canonical lifecycle
 

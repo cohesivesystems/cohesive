@@ -63,6 +63,9 @@ public sealed record ApiConflictProblem(
 /// <summary>Stable problem codes shared by semantic execution and transport adapters.</summary>
 public static class ApiProblemCodes
 {
+    /// <summary>The entire query result cannot fit within the selected read budgets.</summary>
+    public const string QueryResultLimitExceeded = "services.query.resultLimitExceeded";
+
     /// <summary>A conditional commit lost to a concurrent writer; no automatic retry is implied.</summary>
     public const string ConcurrencyConflict = "services.concurrency.conflict";
 }

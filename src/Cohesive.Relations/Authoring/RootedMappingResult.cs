@@ -27,7 +27,7 @@ public sealed class RootedMappingResult<TResult> where TResult : class
         detailed = new(() => Task.FromResult(outcome));
     }
 
-    /// <summary>Nested DTOs in canonical root order, empty on unsuccessful evaluation.</summary>
+    /// <summary>Nested DTOs in the requested presentation order (canonical by default), empty on unsuccessful evaluation.</summary>
     public IReadOnlyList<TResult> Rows { get; }
 
     /// <summary>Identity assigned when the snapshot was mapped.</summary>

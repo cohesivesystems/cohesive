@@ -75,7 +75,8 @@ internal sealed class DurableOperationTestFixture
             DurableOperationIdempotencyEvidence.TargetDeduplication,
         TimeSpan? timeoutAfter = null,
         bool supportsCancellation = false,
-        bool supportsChildOutcomes = false)
+        bool supportsChildOutcomes = false,
+        ValueContract? childCancellationContract = null)
     {
         List<RequestTerminalOutcomeDefinition> outcomes =
         [
@@ -95,7 +96,7 @@ internal sealed class DurableOperationTestFixture
         {
             outcomes.Add(new RequestFailureDefinition(
                 new("child-cancelled"),
-                StringSchema("child-cancelled/v1")));
+                new(childCancellationContract ?? StringContract, new("child-cancelled/v1"))));
             outcomes.Add(new RequestFailureDefinition(
                 new("child-terminated"),
                 StringSchema("child-terminated/v1")));

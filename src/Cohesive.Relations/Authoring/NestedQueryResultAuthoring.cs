@@ -29,8 +29,8 @@ public sealed partial class RelationQueryExpressionAuthoring
         return shape;
     }
 
-    internal Expr ResultValue<T, TValue>(RelationQueryNodeHandle<LogicalQueryNode> node,
-        RelationQueryExpressionValueBinding<T> binding, Expression<Func<T, TValue>> value) where T : notnull
+    internal Expr ResultValue<T>(RelationQueryNodeHandle<LogicalQueryNode> node,
+        RelationQueryExpressionValueBinding<T> binding, LambdaExpression value) where T : notnull
     {
         RequireBindingVisible(node, binding, nameof(binding));
         return lowerer.LowerValue(value, [binding], "nested-result/field").RequireValue().Value;
@@ -162,6 +162,10 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         return this;
     }
 
+    internal void MapField<TSource>(PropertyInfo target, IRelationQueryBinding<TSource> source, LambdaExpression value)
+        where TSource : notnull =>
+        fields.Add(new(AddSlot(source, value), shape.ResolveMemberPath([target])));
+
     /// <summary>Declares distinct child objects ordered by ordinal identity; absent identities produce an empty collection.</summary>
     /// <typeparam name="TChild">Child result POCO.</typeparam>
     /// <typeparam name="TSource">Source owning the child identity.</typeparam>
@@ -179,7 +183,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         var childKey = AddSlot(source, key);
         var child = new NestedQueryChildBuilder<TResult, TChild>(this, author.ResultShape<TChild>(), childKey);
         configure(child);
-        collections.Add(new(path, childKey, child.Complete()));
+        collections.Add(new(path, childKey, child.Complete()) { OrderBy = child.OrderField });
         return this;
     }
 
@@ -230,13 +234,13 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
             if (!ObservationValidator.TryValidateAgainstShape(result, shape.Document.Graph.GetShape(shape.Id.ShapeId), out _, shape.Document.Graph))
                 throw new InvalidOperationException("Nested result violates its declared output shape.");
             return materialize(result);
-        }, sourceTypes: author.SnapshotQueryTypes());
+        }, sourceTypes: author.SnapshotQueryTypes(), nestedResultGraph: shape.Document.Graph);
     }
 
     /// <summary>Declares one parameter-free rooted relation, retaining the same portable nested-result mappings.</summary>
     /// <param name="id">Stable relation identity; its name defaults to this identity.</param>
     /// <returns>A typed relation from which keyed live reads and materialization hydration can be derived.</returns>
-    /// <exception cref="ArgumentException">The key is not a direct root field or the declaration contains parameters.</exception>
+    /// <exception cref="ArgumentException">The key is not a direct root field, differs from the inferred page identity, or the declaration contains parameters.</exception>
     /// <exception cref="InvalidOperationException">This builder is complete.</exception>
     public RootedRelation<TResult> BuildRelation(RelationId id)
     {
@@ -254,8 +258,17 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         if (!compilation.IsSuccessful)
             throw new ArgumentException(string.Join("; ", compilation.Diagnostics.Select(diagnostic =>
                 $"{diagnostic.Code} at {diagnostic.Location}: {diagnostic.Message}")), nameof(id));
+        // Check the shared identity convention without requiring in-memory placement for keyed reads.
+        var plan = compilation.Plan!;
+        var rootShape = plan.InputContract.Sources.Single(s => s.Role == RelationQuerySourceInputRole.RelationRoot).Shape;
+        var graphSnapshot = plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == rootShape.GraphId).Graph;
+        var projection = (ProjectQueryNode)definition.Body.Nodes.Single(n => n.Id == definition.Output.Node);
+        if (RelationQueryInMemorySources.DefaultStringIdentity(graphSnapshot.GetShape(rootShape)) is { } pageIdentity
+            && (RootedRelation<TResult>.RootKey(definition, projection) is not FieldExpr key
+                || key.Path != FieldPath.FromField(pageIdentity)))
+            throw new ArgumentException($"The root projection must use the page identity '{pageIdentity}'.", nameof(id));
         built = true;
-        return new(compilation, author.SnapshotSourceTypes(compilation.Plan!));
+        return new(compilation, author.SnapshotSourceTypes(plan));
     }
 
     /// <summary>Build a flat, parameter-free projection with a single declared root key.
@@ -306,8 +319,8 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         return (graph, projected, rows, assembly);
     }
 
-    internal FieldPath AddSlot<TSource, TValue>(IRelationQueryBinding<TSource> source,
-        Expression<Func<TSource, TValue>> value) where TSource : notnull
+    internal FieldPath AddSlot<TSource>(IRelationQueryBinding<TSource> source,
+        LambdaExpression value) where TSource : notnull
     {
         RequireMutable();
         ArgumentNullException.ThrowIfNull(source);
@@ -315,7 +328,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         var expression = author.ResultValue(input!.Value, source.Binding, value);
         var name = "slot_" + slots.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var path = FieldPath.FromField(name);
-        slots.Add(new(new(name), author.Clr.GetTypeRef(typeof(TValue)), presence: FieldPresence.Optional, nullability: FieldNullability.Nullable));
+        slots.Add(new(new(name), author.Clr.GetTypeRef(value.ReturnType), presence: FieldPresence.Optional, nullability: FieldNullability.Nullable));
         assignments.Add(new(path, expression));
         return path;
     }
@@ -352,6 +365,22 @@ public sealed class NestedQueryChildBuilder<TResult, TChild> where TResult : cla
     internal NestedQueryChildBuilder(NestedQueryResultBuilder<TResult> owner, ClrAuthoringShape<TChild> shape, FieldPath identity)
     { this.owner = owner; this.shape = shape; this.identity = identity; }
 
+    internal FieldPath? OrderField { get; private set; }
+
+    /// <summary>Sort by a mapped Int32 field ascending, breaking ties by ordinal child identity.</summary>
+    public NestedQueryChildBuilder<TResult, TChild> OrderBy(Expression<Func<TChild, int>> key) => SetOrder(key);
+
+    /// <summary>Sort by a mapped Int64 field ascending, breaking ties by ordinal child identity.</summary>
+    public NestedQueryChildBuilder<TResult, TChild> OrderBy(Expression<Func<TChild, long>> key) => SetOrder(key);
+
+    NestedQueryChildBuilder<TResult, TChild> SetOrder<TKey>(Expression<Func<TChild, TKey>> key)
+    {
+        if (completed || OrderField is not null)
+            throw new InvalidOperationException("Specify child order once during collection configuration.");
+        OrderField = NestedQueryResultBuilder<TResult>.Target(shape, key);
+        return this;
+    }
+
     /// <summary>Maps the collection's selected identity without repeating its expression or projection slot.</summary>
     /// <param name="target">Direct string child property receiving the collection identity.</param>
     /// <returns>This child builder.</returns>
@@ -364,6 +393,10 @@ public sealed class NestedQueryChildBuilder<TResult, TChild> where TResult : cla
         fields.Add(new(identity, NestedQueryResultBuilder<TResult>.Target(shape, target)));
         return this;
     }
+
+    internal void MapField<TSource>(PropertyInfo target, IRelationQueryBinding<TSource> source, LambdaExpression value)
+        where TSource : notnull =>
+        fields.Add(new(owner.AddSlot(source, value), shape.ResolveMemberPath([target])));
 
     /// <summary>Maps a child field from a visible source expression.</summary>
     /// <typeparam name="TSource">Visible source type.</typeparam>

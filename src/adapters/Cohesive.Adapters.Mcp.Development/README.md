@@ -4,20 +4,50 @@ A local stdio MCP server for inspecting and checking Cohesive domain semantics w
 authoring source. It uses the official `ModelContextProtocol.Core` SDK (pinned to 1.3.0) and the shared
 [`Cohesive.Semantics`](../../Cohesive.Semantics/README.md) workspace. It adds no runtime application access or source mutation tools.
 
+Start with a topic preview such as `learn(topic: "entity-delivery")`. Request
+`learn(topic: "entity-delivery", full: true)` for the complete guide and runnable example.
+Search, the capability index and the host guide still return their original content.
+
+By default `workspace` lists 10 identities with `id`, `kind` and `displayName`. A name identical
+to the ID is null in the preview. Follow
+`nextOffset` for more. Use `resolve` for a specific identity or `workspace(full: true, limit: 20)`
+for the previous page format with source and fingerprint. Both modes retain snapshot
+identity, freshness, limitations and counts across the whole export.
+
 The `workspace` result begins with a compact `authoringCapabilities` index. Each entry names
-a semantic kind, counts all exported subjects of that kind across pages, and summarizes SDK
+a semantic kind and counts all exported subjects of that kind across pages. Consider the provider and table
 authoring options. A zero count means there are no such subjects in this export. For an entry
-with a `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
+with a non-null `learnTopic`, call `learn` with that `topic` for an overview. Guidance
 describes the server's catalog. Check the project's package references and versions before use.
 The index does not establish installation or target support and does not affect snapshot identity.
 
-For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
-bind keyed lookup and submit, and recover a typed business rejection. Check that Cohesive.Integrations is available.
+Use `learn(example: "Subjects")` for just the service binding or `learn(example: "AddCohesiveServices")`
+for the registration. Example names are case-insensitive. A topic preview lists its available snippets.
+An optional topic must match the example. Use search and full-guide requests separately.
+
+Use `workspace(kind: "transition")` to see only transitions. Match the exported kind exactly.
+Follow `nextOffset` with the same kind. The page total counts matches, while capability counts
+still cover the entire export. An absent kind returns an empty page.
+
+Use `learn(topic: "capabilities")` for the SDK index or `learn(query: "atomic database transaction")` to find a guide by goal.
+The standalone `cohesive find` and `cohesive learn` commands use the same catalog.
+
+Use `learn(query: "order children by sequence")` to find `rooted-view`. Start with
+`durable-execution` for workflow recovery or `processes` for compensation. Start with
+`transition-admission` for rejection or `caller-authorization` for host policy.
+
+Pass an exact definition `id` to `check` with the expected snapshot to validate just that subject.
+
+For an HTTP provider, use `learn(example: "Request")` for typed outcomes and
+`learn(example: "BindIdempotentJson")` for transport. For durable delivery from an entity,
+use `learn(example: "RequestEffect")` for the declaration and `learn(example: "DeliverFrom")`
+for worker binding. Request the full `entity-delivery` guide to run a lost-reply demo.
+An `optional: true` lookup hit requires adding the indicated package at the listed version and restoring.
 
 Use `lookup(symbol: "PostgresPersistenceBindings.ReadTables")` to check a method against
 the SDK version in this export. A type name also lists its public members. Exact names are
 case-sensitive. Use 1–180 characters, an offset starting at zero and a limit of 1–10
-(default 6). Follow `nextOffset` for more exact matches. Pages include package versions,
+(default 6). Follow `nextOffset` for more exact matches. The last page returns `nextOffset: null`. Pages include package versions,
 namespaces and available XML summaries.
 
 For exact method hits, `related` lists up to three public methods on the same declaring type.
@@ -26,18 +56,31 @@ up `ReadTable` can surface `ReadTables` when installed. These are naming hints, 
 representative overload per method. They do not count toward the page limit or total.
 Look up a suggested method by its qualified name to see its overloads.
 
-Only top-level public types in declared Cohesive packages with matching NuGet locks and
-`lib/net10.0/<package>.dll` are indexed. An empty page says nothing about unindexed packages.
+Use `learn(query: "atomic commands")` then `learn(topic: "atomic-service", full: true)` for the
+[library example](../../../eng/examples/atomic-service/Program.cs). It issues a card and debits one credit
+atomically. Use `learn(example: "TryTransition")` to see how the Process acknowledges a repeated suspension
+and `learn(example: "GetMany")` for a protected list scoped to the caller’s campus. Set `LIBRARY_DB` to a disposable
+PostgreSQL database and run `dotnet run --project eng/examples/atomic-service`.
+
+Run the [studio example](../../../eng/examples/entity-delivery/Program.cs) with
+`STUDIO_DB` set to a disposable PostgreSQL database and `dotnet run --project eng/examples/entity-delivery`.
+It creates and drops a unique table and simulates the provider in memory.
+
+Lookup indexes top-level public types from `lib/net10.0/<package>.dll`. Locked packages rank first.
+To include optional libraries, also export the release's root `dependency-manifest.json` with
+`packageVersion` and `packages` entries containing `file` and `sha256`. All Cohesive locks must
+match that version. Only exported packages matching the manifest hash qualify. A manifest entry
+cannot override a NuGet lock. An empty result says nothing about unindexed packages.
 Declare `packages.lock.json` and the corresponding local `.nupkg` files as export inputs.
 The server verifies export and NuGet hashes, uses Roslyn metadata without executing assemblies,
 and neither downloads packages nor reads the global NuGet cache. Application edits still appear
-in `changedInputs`. Lookup describes the exported locked SDK even while source or project files
+in `changedInputs`. Lookup describes the exported SDK even while source or project files
 are dirty. Restore and re-export to inspect a changed dependency set. A changed or missing
-declared lock or Cohesive package blocks lookup even on a cache hit. An explicit
+declared lock, release manifest or Cohesive package blocks lookup even on a cache hit. An explicit
 `expectedSnapshot` still pins the whole export.
 
 Conflicting locks for the same package require separate exports. The package index is keyed
-by producer version and declared lock and Cohesive package digests, with a 64 MiB decoded asset limit and a 16 MiB per-asset limit.
+by producer version and declared lock, manifest and Cohesive package digests, with a 64 MiB decoded asset limit and a 16 MiB per-asset limit.
 
 For a real application workflow with client configuration and an isolated source-change exercise, see
 [Orders development onboarding](../../../eng/examples/aspire-first/Development/README.md).
@@ -129,8 +172,8 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 | Tool | Required arguments | Result / use |
 | --- | --- | --- |
 | `lookup` | symbol | Public SDK signatures and summaries for a type, method, or Type.Method. Optional expectedSnapshot, offset and limit (1–10). |
-| `learn` | none | Versioned host guidance; no bundle required. |
-| `workspace` | none | Scope, current snapshot, declared-input freshness and subjects. |
+| `learn` | optional topic, query, full, example | Host guidance, search or topic preview. Set full for examples. |
+| `workspace` | optional offset, limit, full, kind | Scope, current snapshot, declared-input freshness and subjects. |
 | `resolve` | `query`, `expectedSnapshot` | Matching identities; resolve ambiguity before inspecting. |
 | `inspect` | `id`, `expectedSnapshot` | Selected JSON, child pointers and source attribution; `pointer` defaults to the root. |
 | `references` | `id`, `expectedSnapshot` | Direct consumers with reference evidence and incomplete coverage. |
@@ -279,7 +322,7 @@ oversized content and reconstruct objects with numeric property names without mi
 callback. Pin the same document and `expectedSnapshot` in that callback; the reader follows all child pages and
 preserves JSON shape. It requires the updated inspection contract rather than guessing the shape of older responses.
 
-Use `learn(topic: "external-postgres")` to retrieve the writer schema and a runnable
+Use `learn(topic: "external-postgres", full: true)` to retrieve the writer schema and a runnable
 .NET example that maps existing tables, sums readings per meter and channel, and
 left-joins rules on the composite key `(site, channel)`. A typed null check
 makes a missing rule fail the meter's all-channel check even for zero units.
@@ -292,3 +335,22 @@ keep the host's existing `Microsoft.AspNetCore.App` framework reference in the
 console project. This supplies the shared framework dependencies that such a feed
 can omit. The example runs with the published adapter package alone when its full
 NuGet dependency closure is available.
+
+### Trace an atomic POST
+
+After registering routes, include both documents in the trusted exporter.
+
+```csharp
+var posts = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
+    .Select(endpoint => endpoint.Metadata.GetMetadata<AtomicPostDocuments>())
+    .OfType<AtomicPostDocuments>();
+SemanticWorkspaceExport.Write(root, "workspace.json", inputs, version,
+    _ => SemanticWorkspaceExport.ExecutionCatalog(domain, [], posts));
+```
+
+Call workspace, then trace_post with its expectedSnapshot and the exact route
+template. Check changedInputs. Start at entry and follow next, cases and fallback
+by node index. Use inspect on the process ID at /definition/nodes/{index} for
+predicates and values. The compact view supports relation reads, transition
+invocations, choices, returns and failures up to 16 KiB. It describes possible
+paths. It cannot reveal which path a request took or inspect host callback code.

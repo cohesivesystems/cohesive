@@ -60,6 +60,9 @@ public static class ProcessContinuationDiagnosticCodes
     /// <summary>Authored cancellation-finalization state contradicts its declaration, child work, or terminal result.</summary>
     public const string CancellationFinalizationInvalid =
         "processes.execution.continuation.cancellationFinalizationInvalid";
+
+    /// <summary>Retained receipt cancellation does not match the causal command, wait or outcome.</summary>
+    public const string ReceiptCancellationInvalid = "processes.execution.continuation.receiptCancellationInvalid";
 }
 
 /// <summary>Validates a restored Process continuation before any host operation may execute.</summary>
@@ -711,6 +714,12 @@ public static class ProcessContinuationValidator
                 return;
             }
 
+            if (wait.IssuedDuringCancellation && (state.CancellationFinalization == null
+                || node is not RequestProcessNode { Compensation.Corrects: not null }))
+                Error(ProcessContinuationDiagnosticCodes.WaitShapeMismatch,
+                    "A correction issued during cancellation requires the retained intent and a scoped correction.",
+                    Child(location, "issuedDuringCancellation"), subject: wait.RegistrationId.Value);
+
             var kindMatches = (wait.Kind, node) switch
             {
                 (ProcessWaitKind.AwaitMatch, AwaitMatchProcessNode) => true,
@@ -997,7 +1006,12 @@ public static class ProcessContinuationValidator
             var ownerIsParked = ownerFound
                 && owner.Token.Node == fork.Join
                 && owner.Token.Disposition == ExecutionTokenDisposition.Waiting;
-            var attemptAllowsAbortedFork = state.Terminal is
+            // Authored cancellation closes normal tokens before the Process becomes terminal:
+            // propagated children and the finalizer still own work. ValidateCancellationFinalization
+            // independently checks the exact intent, phase, and closure of every normal token.
+            // Receipt cancellation keeps the coordinator parked while parallel effects settle.
+            var attemptAllowsAbortedFork = (!plan.HasReceiptCancellation && state.CancellationFinalization is not null)
+                || state.Terminal is
             {
                 Kind: ExecutionTerminalOutcomeKind.Failed
                     or ExecutionTerminalOutcomeKind.Cancelled
@@ -1345,7 +1359,7 @@ public static class ProcessContinuationValidator
 
                 Error(
                     ProcessContinuationDiagnosticCodes.ForkStateMismatch,
-                    $"Terminal unresolved Fork registration '{fork.RegistrationId}' retains an incomplete Join selection.",
+                    $"Aborted unresolved Fork registration '{fork.RegistrationId}' retains an incomplete Join selection.",
                     Child(location, "selectedBranches"),
                     subject: fork.RegistrationId);
                 return;
@@ -2448,6 +2462,43 @@ public static class ProcessContinuationValidator
                 observed: $"tokens={liveTokens}; waits={activeWaits}; forks={liveForks}; children={liveChildren}; partitions={livePartitions}; recurrences={liveRecurrences}; requests={state.OutstandingRequests.Length}; buffered={state.BufferedInputs.Length}");
         }
 
+        bool HasCompensatingWork()
+        {
+            if (state.OutstandingRequests.IsDefaultOrEmpty || state.OutstandingRequests[0] is not { } first
+                || !plan.HasCancellationRoute(first.Node)) return false;
+            var live = state.Tokens.Where(token => token != null && !IsTerminal(token.Disposition));
+            if (plan.RecoveryJoin(first.Node) is not { } join)
+                return state.OutstandingRequests.Length == 1 && live.Count() == 1;
+
+            // Fork membership and wait ownership are independently validated above.
+            // Cancellation may wait for any subset of exactly one active group.
+            var active = state.Forks.Where(fork => fork is { Resolved: false }).ToArray();
+            return active is [var group] && group.Join == join.Id
+                && state.OutstandingRequests.All(r => r != null && plan.RecoveryJoin(r.Node)?.Id == join.Id)
+                && live.All(t => t.Id == group.Owner || t.ForkMembership?.RegistrationId == group.RegistrationId);
+        }
+
+        void ValidateReceiptCancellation(ProcessCancellationFinalizationState finalization)
+        {
+            bool valid = finalization.Phase switch
+            {
+                ProcessCancellationFinalizationPhase.Compensating =>
+                    state.Terminal.Kind == ExecutionTerminalOutcomeKind.None &&
+                    HasCompensatingWork(),
+                ProcessCancellationFinalizationPhase.Acknowledged =>
+                    state.Terminal.Kind == ExecutionTerminalOutcomeKind.Cancelled && state.OutstandingRequests.IsEmpty,
+                ProcessCancellationFinalizationPhase.Failed =>
+                    state.Terminal.Kind == ExecutionTerminalOutcomeKind.Failed && state.OutstandingRequests.IsEmpty,
+                _ => false
+            };
+            if (!valid || finalization.Intent?.CommandId is null ||
+                finalization.Intent.AttemptId != state.Continuation.ProcessAttemptId ||
+                finalization.RequestedAtUtc == default || finalization.RequestedAtUtc.Offset != TimeSpan.Zero)
+                Error(ProcessContinuationDiagnosticCodes.ReceiptCancellationInvalid,
+                    "Receipt cancellation needs the exact attempt, causal command and scoped wait or terminal evidence.",
+                    "/cancellationFinalization");
+        }
+
         void ValidateCancellationFinalization()
         {
             var declaration = plan.Definition.Nodes
@@ -2470,6 +2521,11 @@ public static class ProcessContinuationValidator
                 return;
             }
 
+            if (plan.HasReceiptCancellation)
+            {
+                ValidateReceiptCancellation(finalization);
+                return;
+            }
             if (declaration is null
                 || finalization.Intent is null
                 || finalization.Intent.CommandId is null
@@ -2622,9 +2678,12 @@ public static class ProcessContinuationValidator
                         Add(contracts, relation.Continuation.Output);
                         break;
                     case RequestProcessNode request:
+                        Add(contracts, request.SettledResult);
                         foreach (var outcome in request.Outcomes)
                         {
                             Add(contracts, outcome.Continuation.Output);
+                            if (outcome.OnCancellation != null)
+                                Add(contracts, outcome.OnCancellation.Output);
                         }
                         break;
                     case InvokeProcessProcessNode child:

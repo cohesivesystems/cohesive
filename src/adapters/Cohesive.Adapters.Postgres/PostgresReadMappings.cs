@@ -134,6 +134,12 @@ public sealed class PostgresReadTableBuilder<T> where T : notnull
 
     internal PostgresReadTableBuilder(ClrAuthoringShape<T> shape) => this.shape = shape;
 
+    /// <summary>Declare one identity whose PostgreSQL ordering is exact, stable and unique for paging.</summary>
+    /// <remarks>This asserts storage capabilities. It does not create or inspect an index.</remarks>
+    public PostgresReadTableBuilder<T> OrderedIdentity<TValue>(Expression<Func<T, TValue>> field, string? column = null) =>
+        Identity(field, new(ordering: PostgresRelationQueryOrderingCapability.Exact |
+            PostgresRelationQueryOrderingCapability.StableUnique), column);
+
     /// <summary>Declares a single or composite key. Column may independently configure each key field.</summary>
     public PostgresReadTableBuilder<T> Identity<TValue>(Expression<Func<T, TValue>> field,
         PostgresRelationQueryColumnOptions? options = null, string? column = null)

@@ -158,6 +158,10 @@ public sealed class ProcessInterpreterRealizationTests
         var plans = new[]
         {
             RequestPlan(out _),
+            RequestPlan(out _, cancellable: true),
+            Postgres.PostgresAtomicProcessTests.RejectionPlan(),
+            ParallelCompensationTests.Shipping().Plan,
+            ParallelCompensationTests.Shipping(cancellable: true).Plan,
             ForkPlan(),
             DurableReadPlan(),
             Compile(
@@ -201,6 +205,92 @@ public sealed class ProcessInterpreterRealizationTests
             report.Decisions.Select(static decision => decision.Requirement));
         Assert.All(report.Decisions, static decision =>
             Assert.Equal(CapabilityRealizationKind.Native, decision.Realization));
+    }
+
+    [Fact]
+    public void SettledResultRequiresAnExplicitTargetGuarantee()
+    {
+        var key = ProcessInterpreterGuarantees.SettledRequestResult;
+        var ordinary = ProcessInterpreterRequirementCollector.Collect(RequestPlan(out _));
+        Assert.DoesNotContain(ordinary.Requirements, r => r.Key == key);
+        var (plan, _) = ParallelCompensationTests.Shipping();
+        var inventory = ProcessInterpreterRequirementCollector.Collect(plan);
+        var profile = Profile(inventory, requirement => requirement.Key == key ? null : Native(requirement.Key));
+        var report = ProcessInterpreterRealizationCompiler.Compile(plan, profile);
+        Assert.Equal(ProcessInterpreterRealizationStatus.NotRealizable, report.Status);
+        var missing = Assert.Single(report.Diagnostics, d => d.Requirement == key);
+        Assert.Equal(ProcessInterpreterRealizationDiagnosticCodes.RequirementMissing, missing.Code);
+        var expected = plan.Definition.Nodes.OfType<RequestProcessNode>().Where(r => r.SettledResult != null)
+            .Select(r => r.Id.Value).Order(StringComparer.Ordinal);
+        Assert.Equal(expected, missing.Nodes.Select(node => node.Value).Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("forkJoinChildLineage")]
+    [InlineData("durableRequestRecovery")]
+    public void OwnedChecksAndFinalizerRequireRecoveryAndLineage(string guarantee)
+    {
+        var plan = OwnedChildScopeTests.ParentPlan();
+        var key = ProcessInterpreterRequirementKey.ForGuarantee(guarantee);
+        var inventory = ProcessInterpreterRequirementCollector.Collect(plan);
+        var profile = Profile(inventory, r => r.Key == key ? null : Native(r.Key));
+        var report = ProcessInterpreterRealizationCompiler.Compile(plan, profile);
+        Assert.Equal(ProcessInterpreterRealizationStatus.NotRealizable, report.Status);
+        var missing = Assert.Single(report.Diagnostics, d => d.Requirement == key);
+        Assert.Equal(ProcessInterpreterRealizationDiagnosticCodes.RequirementMissing, missing.Code);
+        Assert.Equal(["checks", "withdraw"], missing.Nodes.Select(n => n.Value).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void ParallelCancellationRequiresExplicitTargetSupport()
+    {
+        var key = ProcessInterpreterGuarantees.ParallelReceiptCancellation;
+        var ordinary = ProcessInterpreterRequirementCollector.Collect(ParallelCompensationTests.Shipping().Plan);
+        Assert.DoesNotContain(ordinary.Requirements, r => r.Key == key);
+        var (plan, _) = ParallelCompensationTests.Shipping(cancellable: true);
+        var inventory = ProcessInterpreterRequirementCollector.Collect(plan);
+        var profile = Profile(inventory, r => r.Key == key ? null : Native(r.Key));
+        var report = ProcessInterpreterRealizationCompiler.Compile(plan, profile);
+        Assert.Equal(ProcessInterpreterRealizationStatus.NotRealizable, report.Status);
+        var missing = Assert.Single(report.Diagnostics, d => d.Requirement == key);
+        Assert.Equal(ProcessInterpreterRealizationDiagnosticCodes.RequirementMissing, missing.Code);
+    }
+
+    [Theory]
+    [InlineData("receiptCancellation")]
+    [InlineData("durableRequestRecovery")]
+    [InlineData("externalEffectDelivery")]
+    public void FulfillmentRequiresRecoveryGuaranteesAtAdmission(string guarantee)
+    {
+        var (plan, _) = ProcessCancellationCompensationTests.CancellableShippingPlan();
+        var key = ProcessInterpreterRequirementKey.ForGuarantee(guarantee);
+        var inventory = ProcessInterpreterRequirementCollector.Collect(plan);
+        var profile = Profile(inventory, r => r.Key == key ? null : Native(r.Key));
+        var report = ProcessInterpreterRealizationCompiler.Compile(plan, profile);
+        Assert.Equal(ProcessInterpreterRealizationStatus.NotRealizable, report.Status);
+        var missing = Assert.Single(report.Diagnostics, d => d.Requirement == key);
+        Assert.Equal(ProcessInterpreterRealizationDiagnosticCodes.RequirementMissing, missing.Code);
+        var protocols = missing.Nodes.Select(id => Assert.IsType<RequestProcessNode>(plan.GetNode(id))
+            .Contract.Definition.DefinitionId.Value).ToArray();
+        Assert.Contains("reserve", protocols);
+        Assert.Contains("authorize", protocols);
+        Assert.Contains("book", protocols);
+    }
+
+    [Fact]
+    public void ReceiptCancellationRequiresExplicitTargetSupport()
+    {
+        var ordinary = ProcessInterpreterRequirementCollector.Collect(RequestPlan(out _));
+        var key = ProcessInterpreterGuarantees.ReceiptCancellation;
+        Assert.DoesNotContain(ordinary.Requirements, r => r.Key == key);
+        var plan = RequestPlan(out _, cancellable: true);
+        var inventory = ProcessInterpreterRequirementCollector.Collect(plan);
+        var profile = Profile(inventory, requirement => requirement.Key == key ? null : Native(requirement.Key));
+        var report = ProcessInterpreterRealizationCompiler.Compile(plan, profile);
+        Assert.Equal(ProcessInterpreterRealizationStatus.NotRealizable, report.Status);
+        var diagnostic = Assert.Single(report.Diagnostics, d => d.Requirement == key);
+        Assert.Equal(ProcessInterpreterRealizationDiagnosticCodes.RequirementMissing, diagnostic.Code);
+        Assert.Equal(new ExecutionNodeId("request"), Assert.Single(diagnostic.Nodes));
     }
 
     [Fact]
@@ -350,7 +440,7 @@ public sealed class ProcessInterpreterRealizationTests
             ProcessRecoveryPolicy.ContinueAttempt),
         contracts: null);
 
-    static CompiledProcessPlan RequestPlan(out ExecutionDefinitionReference requestReference)
+    static CompiledProcessPlan RequestPlan(out ExecutionDefinitionReference requestReference, bool cancellable = false)
     {
         var requestDocument = RequestDocument();
         requestReference = Reference(requestDocument);
@@ -368,7 +458,8 @@ public sealed class ProcessInterpreterRealizationTests
                             new(
                                 new("request/accepted"),
                                 new("accepted"),
-                                new(Edge("edge/request-return", "return")))
+                                new(Edge("edge/request-return", "return")),
+                                cancellable ? new(Edge("edge/request-cancel", "return")) : null)
                         ]),
                     new ReturnProcessNode(new("return"), Expr.Const("done"))
                 ],
