@@ -722,3 +722,23 @@ operation belongs in Cohesive; product root policy and runtime adapter admission
 `ProcessQuery<TInput, TResult>` attaches an existing `RelationQuery<TInput, TResult>` to generated process authoring. It requires a projection revision, positive complete-result row/byte bounds and explicit consistency. Its derived observational hosted contract retains the exact native-query dependency and portable acquisition configuration. The typed result projection stays attached to the original native query.
 
 Use `await process.Query(read, input)` in a process computation. Generated dependencies contribute the native query to service storage admission. Hosts bind through `IServicePersistence` so existing adapter preparation owns placement, result completeness, consistency and limits. A repository-only binding fails explicitly for a process that requires a native query. Preparation rejects a foreign reader definition or a weaker consistency guarantee, and invocation forwards cancellation to the reader.
+
+## Exactly one relation row
+
+Use a direct array query for flat rows. Declare cardinality on the dependency
+and consume a scalar row in the generated process.
+
+```csharp
+ProcessQuery<string, ReservationRow> reservation =
+    ProcessQuery.ExactlyOne(queries.Reservations, new("1"), maximumBytes: 65536);
+// Inside the async process block
+var row = await process.Query(reservation, orderId);
+```
+
+The hosted contract records a distinct exactly-one implementation, the scalar
+output, query fingerprint and one-row budget. PostgreSQL checks for overflow
+and aborts the transaction on a missing or duplicate row. The prepared result
+reports IsCardinalityMismatch. A byte limit or authorization failure remains
+a fault. Use an ordinary collection read when the process must distinguish
+absence from ambiguity or continue after either. A point read is still needed
+when competing writers must serialize on the parent entity.

@@ -25,12 +25,18 @@ internal sealed partial class OrderCommands : QueryModel
 
     internal readonly ProcessQuery<string, Stock[]> Balance;
 
-    internal OrderCommands()
+    internal readonly ProcessQuery<string, Stock> SingleStock;
+
+    internal OrderCommands(long maximumBytes = 4096)
     {
         var balance = Queries.WithInput<string>("sku").Array("shop/balance-query", (q, sku) =>
             q.Source(Stocks).Where(s => s.Tenant == "local" && s.Id == sku.Value)
                 .Select(s => new Stock(s.Id, s.Tenant, s.Units)));
         Balance = new(balance, new("1"), 1, 4096, Cohesive.Relations.Execution.RelationQueryConsistency.SingleSnapshot);
+        var matches = Queries.WithInput<string>("key").Array("shop/matches", (q, key) =>
+            q.Source(Stocks).Where(s => s.Tenant == "local" && (s.Id == key.Value || s.Tenant == key.Value))
+                .Select(s => new Stock(s.Id, s.Tenant, s.Units)));
+        SingleStock = ProcessQuery.ExactlyOne(matches, new("1"), maximumBytes);
         Cancel = Lines.Transition<Cancellation>(new("shop/cancel"), new("1"), t => t
             .Requires(o => o.Cancelled == 0, _ => Cancellation.Replay)
             .Requires(o => o.Remaining > 0, _ => Cancellation.Conflict)
@@ -62,6 +68,13 @@ internal sealed partial class OrderCommands : QueryModel
             var reserved = await process.Transition(Reserve, sku);
             var balance = await process.Query(Balance, sku);
             return balance;
+        });
+
+        Process.Atomic<string, Stock>("ReserveAndReadOne", async (process, key) =>
+        {
+            var reserved = await process.Transition(Reserve, "sku");
+            var stock = await process.Query(SingleStock, key);
+            return stock;
         });
 
         Process.Atomic<string, bool>("ConfirmOrder", async (process, input) =>
@@ -137,11 +150,30 @@ public sealed class AtomicLambdaTests
                 Assert.False(result.IsTransitionRejected);
                 Assert.Equal(expected, result.RequireResult());
             }
+            PreparedAtomicProcess<string, Stock> PrepareSingle(OrderCommands owner) =>
+                storage.PrepareAtomic(owner.ReserveAndReadOne, scope, (_, _) => ValueTask.FromResult(true), timeout,
+                    authorizeQuery: (_, reference, _) => ValueTask.FromResult(reference == owner.SingleStock.Reference),
+                    receipts: AtomicReceiptPolicy.StateOnly);
+            var single = PrepareSingle(commands);
+            foreach (var key in new[] { "missing", "local" })
+            {
+                var mismatch = await single.ExecuteAsync(OperationContext.Create(), key);
+                Assert.True(mismatch.IsCardinalityMismatch);
+                Assert.False(mismatch.IsTransitionRejected);
+                Assert.Throws<InvalidOperationException>(() => mismatch.RequireResult());
+            }
+            var limited = new OrderCommands(maximumBytes: 1);
+            Assert.NotEqual(limited.SingleStock.Reference, commands.SingleStock.Reference);
+            var overflow = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+                PrepareSingle(limited).ExecuteAsync(OperationContext.Create(), "sku").AsTask());
+            Assert.IsType<PostgresNpgsqlResultByteLimitExceededException>(overflow.InnerException);
+            var accepted = await single.ExecuteAsync(OperationContext.Create(), "sku");
+            Assert.Equal(6, accepted.RequireResult().Units);
             var denied = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
                 BindRead(false).ExecuteAsync(OperationContext.Create(), "sku").AsTask());
             Assert.IsType<UnauthorizedAccessException>(denied.InnerException);
             var observed = await BindRead(true).ExecuteAsync(OperationContext.Create(), "sku");
-            Assert.Equal(6, Assert.Single(observed.RequireResult()).Units);
+            Assert.Equal(5, Assert.Single(observed.RequireResult()).Units);
             await Expect("missing", Admission.Missing);
             await Expect("done", Admission.Conflict);
             await Task.WhenAll(Expect("one", Admission.Accepted), Expect("one", Admission.Accepted));
@@ -157,7 +189,7 @@ public sealed class AtomicLambdaTests
                 SELECT string_agg(l.id || '/' || remaining || '/' || cancelled || '/' || units, ',' ORDER BY l.id)
                 FROM {lines} l JOIN {stock} s ON l.sku = s.id
                 """);
-            Assert.Equal("done/0/0/8,one/0/2/8,two/2/0/-1", await state.ExecuteScalarAsync());
+            Assert.Equal("done/0/0/7,one/0/2/7,two/2/0/-1", await state.ExecuteScalarAsync());
         }
         finally
         {

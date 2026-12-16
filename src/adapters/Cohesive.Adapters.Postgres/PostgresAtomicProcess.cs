@@ -79,7 +79,7 @@ public sealed partial class PostgresPersistenceRegistration
     }
 
     /// <summary>Failure code for an unhandled transition refusal in an atomic attempt.</summary>
-    public const string TransitionRejectedCode = "processes.atomic.transitionRejected";
+    public const string TransitionRejectedCode = ProcessExecutionDiagnosticCodes.AtomicTransitionRejected;
 
     // A rejection retaining effects cannot be acknowledged as a non-writing outcome.
     internal static ProcessOperationResult ProjectAtomicTransition(TransitionDecision decision, bool creates,
@@ -169,7 +169,17 @@ public sealed partial class PostgresPersistenceRegistration
                     throw new UnauthorizedAccessException("Access to the atomic relation query was denied.");
                 var value = evaluation.Input.Value ?? throw new InvalidOperationException("Missing query input.");
                 var input = value.Deserialize<TInput>() ?? throw new InvalidOperationException("Null query input.");
-                var result = await reader.ReadAsync(tx, input, context.CancellationToken).ConfigureAwait(false);
+                TResult result;
+                try
+                {
+                    result = await reader.ReadAsync(tx, input, context.CancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception error) when (query.Query.RequiresExactlyOne &&
+                    error is Cohesive.Relations.Authoring.QueryCardinalityException or PostgresNpgsqlResultRowLimitExceededException)
+                {
+                    return ProcessOperationResult.Failed(new(ProcessExecutionDiagnosticCodes.AtomicCardinalityMismatch,
+                        DiagnosticSeverity.Error, "The query requires exactly one matching row.", evaluation.Node.Value));
+                }
                 return ProcessOperationResult.Completed(PortableValue.Concrete(query.Contract.ResultContract,
                     ObservationValue.FromObject(result)));
             });

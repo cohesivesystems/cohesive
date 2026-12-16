@@ -14,6 +14,24 @@ namespace Cohesive.Relations.Authoring;
 /// presentation projection unless produced from canonical nested-result assembly metadata. No compiler, backend or runtime is retained here.</remarks>
 public sealed class RelationQuery<TInput, TResult>
 {
+    /// <summary>True for a flat projection requiring a single complete row.</summary>
+    public bool RequiresExactlyOne { get; private init; }
+
+    /// <summary>Project one canonical row without selecting an arbitrary first match.</summary>
+    /// <param name="rows">Direct array query preserving one result per source row.</param>
+    /// <returns>A scalar projection which rejects missing or duplicate rows during assembly.</returns>
+    /// <exception cref="ArgumentException">The query is missing or uses a custom projection.</exception>
+    public static RelationQuery<TInput, TResult> ExactlyOne(RelationQuery<TInput, TResult[]> rows)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        if (!rows.IsDirectRowArray)
+            throw new ArgumentException("ExactlyOne requires a direct row array.", nameof(rows));
+        var materialize = ObservationMaterializer.PrepareJsonValue<TResult>();
+        return new(rows.CompilationRequest, rows.InvocationParameter,
+            values => values.Length == 1 ? materialize(values[0])! : throw new QueryCardinalityException(),
+            sourceTypes: rows.sourceTypes) { RequiresExactlyOne = true };
+    }
+
     readonly Func<ImmutableArray<ObservationValue>, TResult> project;
 
     readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
@@ -257,4 +275,12 @@ public sealed partial class RelationQueryExpressionAuthoring
         var paged = Page(input.Node, new OffsetPageDefinition(limit: count));
         return new(paged, input.Binding, input.RelationRoot);
     }
+}
+
+
+/// <summary>The complete flat result does not contain exactly one row.</summary>
+public sealed class QueryCardinalityException : InvalidOperationException
+{
+    /// <summary>Creates a failure without disclosing row contents.</summary>
+    public QueryCardinalityException() : base("The query requires exactly one matching row.") { }
 }

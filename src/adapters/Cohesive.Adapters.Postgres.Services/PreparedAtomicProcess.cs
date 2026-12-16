@@ -80,25 +80,3 @@ public sealed class PreparedAtomicProcess<TInput, TResult>
         return new(execution);
     }
 }
-
-/// <summary>Typed access to a single atomic process decision.</summary>
-/// <typeparam name="TResult">Declared result.</typeparam>
-public sealed class AtomicProcessExecution<TResult>
-{
-    internal AtomicProcessExecution(EphemeralProcessResult execution) => Execution = execution;
-
-    /// <summary>Original terminal decision and protected operation evidence.</summary>
-    public EphemeralProcessResult Execution { get; }
-
-    /// <summary>True only for a failed attempt with a strict transition refusal. Handled TryTransition outcomes are ordinary results.</summary>
-    public bool IsTransitionRejected => Execution.Decision.Disposition == ProcessActivationDisposition.Failed
-        && Execution.Evidence.CompletedOperations.Values.Any(operation =>
-            operation.Failure?.Code == PostgresPersistenceRegistration.TransitionRejectedCode);
-
-    /// <summary>Decode the disclosed result after commit. Decoding failure does not undo the commit.</summary>
-    /// <returns>The typed terminal output.</returns>
-    /// <exception cref="InvalidOperationException">The attempt failed or no output was disclosed.</exception>
-    /// <exception cref="OperationCanceledException">The process was cancelled.</exception>
-    /// <exception cref="System.Text.Json.JsonException">Output is incompatible with the declared result.</exception>
-    public TResult RequireResult() => Execution.Decision.State.Terminal.RequireOutput<TResult>();
-}

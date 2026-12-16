@@ -11,6 +11,12 @@ namespace Cohesive.Processes.Execution;
 /// <summary>Stable diagnostics emitted by canonical Process reference interpretation.</summary>
 public static class ProcessExecutionDiagnosticCodes
 {
+    /// <summary>An atomic command aborted on an unhandled transition refusal.</summary>
+    public const string AtomicTransitionRejected = "processes.atomic.transitionRejected";
+
+    /// <summary>An atomic read requiring one row observed zero or multiple rows.</summary>
+    public const string AtomicCardinalityMismatch = "processes.atomic.cardinalityMismatch";
+
     /// <summary>Plan, continuation, or activation evidence is incompatible.</summary>
     public const string ActivationInvalid = "processes.execution.activation.invalid";
 
