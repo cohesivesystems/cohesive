@@ -229,7 +229,7 @@ public sealed partial class PostgresEntityRepository
         {
             var template = sql.LockByIdentityAndPartition;
             await using var command = new NpgsqlCommand(template.Text, connection, transaction);
-            AddReadParameters(command, template, id, partition);
+            BindReadParameters(command, template, id, partition);
             await using var reader = await command.ExecuteReaderAsync(context.CancellationToken).ConfigureAwait(false);
             snapshot = await reader.ReadAsync(context.CancellationToken).ConfigureAwait(false) ? ReadSnapshot(reader, selectedFields: null) : null;
             if (snapshot is not null && await reader.ReadAsync(context.CancellationToken).ConfigureAwait(false))

@@ -14,9 +14,35 @@ namespace Cohesive.Tests.Postgres;
 public sealed class PostgresEntityRepositoryTests
 {
     [Fact]
+    public void ReadCommandsReleaseValuesAndBoundRetentionWhenCallersOverlap()
+    {
+        using var source = DataSource();
+        var plan = new PostgresEntityCommand(PostgresEntityRepositorySql.Create(OrderMapping()).ReadByIdentity, source);
+        var held = Enumerable.Range(0, PostgresEntityCommand.Capacity + 2).Select(_ => plan.Take()).ToArray();
+        Assert.Equal(held.Length, held.Distinct().Count());
+        foreach (var command in held)
+        {
+            command.Parameters.Add(new NpgsqlParameter<string?> { TypedValue = "private id" });
+            plan.Return(command);
+        }
+        var next = held.Select(_ => plan.Take()).ToArray();
+        Assert.Equal(next.Length, next.Distinct().Count());
+        Assert.Equal(PostgresEntityCommand.Capacity, next.Intersect(held).Count());
+        foreach (var command in next)
+        {
+            using (command)
+            {
+                Assert.Equal(plan.Template.Text, command.CommandText);
+                if (held.Contains(command))
+                    Assert.Null(Assert.IsType<NpgsqlParameter<string?>>(command.Parameters[0]).TypedValue);
+            }
+        }
+    }
+
+    [Fact]
     public void SpareWriteCommandIsExclusiveAndReleasesInputs()
     {
-        var plan = new PostgresEntityWriteCommand(PostgresEntityRepositorySql.Create(OrderMapping()).Upsert);
+        var plan = new PostgresEntityCommand(PostgresEntityRepositorySql.Create(OrderMapping()).Upsert);
         using var connection = new NpgsqlConnection();
         var first = plan.Take();
         first.Connection = connection;

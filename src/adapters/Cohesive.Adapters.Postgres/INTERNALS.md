@@ -767,6 +767,14 @@ identity and partition fields, the semantic observation-version column, and a ba
 missing, extra, duplicated, or type-incompatible field binding, so the supplied `EntityDefinition` remains the sole
 semantic field authority.
 
+Each mapped repository keeps up to 16 idle commands per fixed SQL template. The limit bounds retention,
+not concurrency. Overlapping executions take independent commands, and excess commands are disposed.
+Ordinary reads use data-source commands with the configured connection reset policy. Local row locks
+and writes borrow the caller's connection and transaction. After a successful execution the reader
+closes, parameter values are cleared, borrowed connections and transactions are detached, and the
+command drops connector-specific preparation state. Failures discard the command. Each reuse still
+validates text and binds every positional input. No results, credentials or row locks are cached by this mechanism.
+
 Reads may be partition-scoped; an unscoped identity that occurs in more than one partition is rejected as ambiguous.
 Writes validate the complete observation through the entity definition and require the mapped identity field to equal
 the observation identity. PostgreSQL `xmin` is returned only as an opaque optimistic-concurrency token, while the

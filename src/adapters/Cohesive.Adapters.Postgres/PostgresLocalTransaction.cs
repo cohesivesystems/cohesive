@@ -142,11 +142,23 @@ public sealed partial class PostgresEntityRepository
 
     internal async Task<EntitySnapshot?> LockLocalRow(NpgsqlTransaction transaction, string partition, string id, CancellationToken token)
     {
-        var template = sql.LockByIdentityAndPartition;
-        await using var command = new NpgsqlCommand(template.Text, transaction.Connection, transaction);
-        AddReadParameters(command, template, id, partition);
-        await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
-        return await reader.ReadAsync(token).ConfigureAwait(false) ? ReadSnapshot(reader, null) : null;
+        var command = lockByPartition.Take();
+        EntitySnapshot? snapshot;
+        try
+        {
+            command.Connection = transaction.Connection;
+            command.Transaction = transaction;
+            BindReadParameters(command, lockByPartition.Template, id, partition);
+            await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            snapshot = await reader.ReadAsync(token).ConfigureAwait(false) ? ReadSnapshot(reader, null) : null;
+        }
+        catch
+        {
+            command.Dispose();
+            throw;
+        }
+        lockByPartition.Return(command);
+        return snapshot;
     }
 
     // A null decision means another creation won the identity fence. There is no
