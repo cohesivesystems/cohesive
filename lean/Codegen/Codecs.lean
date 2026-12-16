@@ -93,7 +93,7 @@ private def realizationNames : List Name :=
    ``Cohesive.Realization.Rejection, ``Cohesive.Realization.HttpSpec]
 
 private def infraNames : List Name :=
-  [``Cohesive.Storage.ImportSource, ``Cohesive.Storage.ImportPlan,
+  [``Cohesive.Storage.ImportPlan,
    ``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.Placement,
    ``Cohesive.Infra.Obligation, ``Cohesive.Infra.Strategy, ``Cohesive.Infra.Witness,
    ``Cohesive.Infra.ItemRule, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
@@ -156,7 +156,7 @@ private def derives (n : Name) : String :=
     else if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
     else if realizationNames.contains n || infraNames.contains n || [``Wire.Kind, ``Wire.Layout, ``Wire.SharedState, ``Wire.Domain,
-        ``Wire.Entity, ``Wire.Reference, ``Wire.Expr].contains n then "Clone, "
+        ``Wire.Entity, ``Wire.Reference, ``Wire.Expr, ``Cohesive.EnumSchema].contains n then "Clone, "
     else ""
   "#[derive(" ++ extra ++ "Debug, PartialEq, Eq, Deserialize, Serialize)]\n"
 
@@ -240,8 +240,11 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
       if info.name == ``Wire.Relational.QuerySpec && field == `result && type.isConstOf ``Wire.Layout then
         return some "serde_json::Value"
       return some (← rustType type (xs.extract 0 info.numParams))) | continue
+    -- The host retains import metadata for inspection. Only the planner
+    -- needs access to its unbound expressions and source layout.
     let vis := if journalNames.contains info.name || runtimeNames.contains info.name ||
-        infraNames.contains info.name || realizationNames.contains info.name then "pub(crate) " else "pub(in crate::plan) "
+        (infraNames.contains info.name && info.name != ``Cohesive.Storage.ImportPlan) ||
+        realizationNames.contains info.name then "pub(crate) " else "pub(in crate::plan) "
     lines := lines.push (member info.name field ty vis)
   return lines
 
@@ -461,7 +464,7 @@ private def infraModule : MetaM String := do
     "pub(crate) const REPEATABLE: &str = " ++ reprStr (toJson Cohesive.Realization.repeatable).compress ++ ";\n" ++
     String.intercalate "\n" common ++ "}\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
-    "use super::{Capability,Target,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
+    "use super::{Capability,Target,Shape,EnumSchema,Expr,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
     "pub(crate) const ITEM_RULES: &str = " ++ reprStr (toJson Cohesive.Infra.itemRules).compress ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
     "pub(crate) const PARTITION_LIMIT: usize = " ++ toString Cohesive.Infra.partitionLimit ++ ";\n" ++

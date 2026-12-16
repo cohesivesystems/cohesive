@@ -25,7 +25,8 @@ theorem fulfillment_realizable (e : Evidence)
     (item : ∀ rule ∈ itemRules, ∀ a ∈ rule.assumptions, e.assumes "inventory" a) :
     Satisfies mixed e := by
   refine ⟨expected, ?_, ?_, ?_⟩
-  · cbv
+  -- Finish the indexed record projection with full definitional unfolding.
+  · cbv <;> with_unfolding_all rfl
   · rfl
   · intro w hw
     simp only [expected, List.mem_cons, List.not_mem_nil, or_false] at hw

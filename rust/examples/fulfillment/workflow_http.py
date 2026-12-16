@@ -81,8 +81,10 @@ def db := { database with connection := "jobsDb" }
 def main : IO Unit := (realize api { localInfra with
   resources := [.postgres db]
   imports := [
-    Storage.seedFrom "lines" Reservation [.set (path% released) false],
-    Storage.seedFrom "products" InventoryItem [.fromKey (path% sku) "code"],
+    Storage.seedFrom "lines" Reservation initialLine,
+    Storage.seedFrom "products" InventoryItem
+      (input := shape { code : text, onHand : integer, held : integer })
+      (mapping { sku := source.code, available := source.onHand - source.held }),
     Storage.seedFrom "sales" Order ]
   processes := .postgres db
   admission := { capacity := 1 } }).exportVerified
@@ -231,9 +233,18 @@ def main():
         artifact = compile_client(tmp, args.bin.resolve() / "cohesive")
         seed = dict(sales=[dict(id="A", status="Draft"), dict(id="Café /?#", status="Draft"),
                            dict(id="B", status="Submitted")],
-                    products=[dict(code="X", available=3)],
+                    products=[dict(code="X", onHand=5, held=2)],
                     lines=[dict(id="seeded", orderId="B", sku="X", quantity=1)])
         with temporary_postgres("postgres:17-alpine") as (url, sql):
+            # A valid source can still overflow or produce an invalid entity.
+            # Even the earlier sales must remain unwritten in either case.
+            for count, held, reason in [(0, 1, b"invalid stored"), (-(2**63), 1, b"subtraction overflow")]:
+                bad = tmp / "invalid.json"
+                bad.write_text(json.dumps(dict(seed, products=[dict(code="X", onHand=count, held=held)])))
+                result = subprocess.run([args.host, "seed", artifact, bad], timeout=10, capture_output=True,
+                                        env=dict(os.environ, COHESIVE_RESOURCE_jobsDb=url, COHESIVE_SETUP="1"))
+                assert result.returncode and b"products[0]" in result.stderr and reason in result.stderr, result.stderr
+                assert sql("SELECT to_regnamespace('cohesive') IS NULL;") == "t"
             with serve(args, tmp, url, seed, artifact, crash=True, coordinator="jobsDb") as base:
                 assert send(base, "GET", "/jobs/B/summary", 200) == dict(
                     state="Submitted", stocks=[3], lines=[dict(line="seeded", available=3)])

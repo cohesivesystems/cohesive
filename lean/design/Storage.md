@@ -109,7 +109,7 @@ row check, lock identity and storage pin even for an identity-only route.
 A separate full decision route can carry a path partition. This model
 does not authenticate callers.
 
-The `postgres-serial/6` deployment carries the ordered components on each
+The `postgres-serial/7` deployment carries the ordered components on each
 explicit placement. A default coordinator scope route can be omitted.
 The [generated codec](../Codegen/Codecs.lean) projects the same closed
 component type and arity limit into Rust. The [host](../../rust/src/plan/realization.rs)
@@ -136,6 +136,33 @@ The [emulator profile](../../rust/examples/REALIZATION.md#two-storage-authoritie
 describes the two-pass scan, provider assumptions, capacity allocation and
 failure cases. A changing item aborts the scan. The independent PostgreSQL
 and Cosmos observations may be from different instants.
+
+## Import projections
+
+The [fresh-store importer](../../rust/examples/fulfillment/README.md#declare-the-import)
+uses `Mapping input (importShape entity)`. Removing the partition from the
+target makes an authored scope assignment ill-typed. The default is
+`Mapping.identity`. Named mappings can be composed with `Mapping.compose`
+and run on sample rows with `Mapping.apply`. The [differential fixtures](../Tests/ImportCodecs.lean)
+exercise both operations, including an unselected branch whose addition
+would overflow at the target.
+
+The C# [assignment model](../../src/Cohesive/Authoring/ExpressionProjectionAssignment.cs)
+pairs a target field with an expression. The [relation interpreter](../../src/Cohesive.Relations/Execution/RelationQueryInMemoryInterpreter.cs)
+evaluates each assignment against the original binding. Its
+[compiled path](../../src/Cohesive.Relations/Execution/CompiledFieldProjection.cs)
+prepares direct reads by layout. The portable host binds all supported
+expressions to input slots once at deployment admission. It uses the same
+expression codec, type checker and evaluator as event and interaction
+projections. Source rows are immutable and independent. Missing inputs,
+invalid enums or arithmetic overflow reject the whole import before writes.
+Nested inputs, relational lookups and partial observations are outside
+this flat profile.
+
+Rebuild deployments for `postgres-serial/7`. Replace earlier `.fromKey`
+and `.set` overrides with a complete mapping over the actual input shape.
+The deployment digest covers that shape, its enum contracts and the ordered
+expressions. Changing an import has no effect on already installed rows.
 
 ## Reconciliation with C# and Aspire First
 

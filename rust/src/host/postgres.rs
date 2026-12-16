@@ -164,9 +164,7 @@ impl PostgresApplication {
     /// incompatible authorities and storage failures. Discard partial stores.
     pub async fn initialize_json(&self, bytes: &[u8]) -> Result<()> {
         let binding = self.deployment.as_ref().ok_or("expected deployment")?;
-        let rows = self
-            .app
-            .import_rows(&binding.infrastructure.imports, bytes)?;
+        let rows = self.app.import_rows(&binding.imports, bytes)?;
         self.install_rows(rows).await
     }
 

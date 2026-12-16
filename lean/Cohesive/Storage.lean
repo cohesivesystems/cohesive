@@ -1,5 +1,6 @@
 import Cohesive.Portable.EntityLower
-import Cohesive.Portable.TransitionWire
+import Cohesive.Portable.TransitionJson
+import Cohesive.Relations.Mapping
 
 /-!
 # Entity storage
@@ -196,73 +197,67 @@ def plan (app : Application) (bindings : List Binding) (fallback : String) :
     unless decisions.any (·.subject == b.subject) do throw (.unknownSubject b.subject)
   return decisions.toList
 
-/-- Override one input column. Unmentioned fields use their own names.
-The logical partition always comes from the application. -/
-inductive Mapping (s : Shape) where
-  /-- Read a required member under a different name. -/
-  | fromKey {k : Contract} (path : Path s k) (key : String)
-  /-- Supply a typed scalar that input rows cannot override. -/
-  | set {k : Scalar} (path : Path s (.scalar k)) (value : k.Val)
+/-- Fields supplied by an import. Trusted scope is injected after projection. -/
+def importShape (entity : Entity s) : Shape :=
+  omitScope s.shape
+where
+  omitScope : Shape → Shape
+    | .nil => .nil
+    | .field name kind rest =>
+      if some name == entity.partition.directName then rest
+      else .field name kind (omitScope rest)
 
-/-- One named array in a fresh-store import, retaining the exact target schema. -/
+/-- One required array. Use ordinary relational mappings so the same source
+can be evaluated, composed and proved correct independently of deployment. -/
 structure Import where
-  /-- Index shared by the target and all overrides. -/
+  /-- Exact entity schema, retained through deployment linking. -/
   {schema : Schema}
   /-- Top-level JSON member. -/
   collection : String
   /-- Root to initialize, independent of any public operation. -/
   entity : Entity schema
-  /-- Typed overrides for the same-name convention. -/
-  mappings : List (Mapping schema.shape)
+  /-- Shape of one input object, before projection. -/
+  input : Shape
+  /-- Total projection in the target's field order, excluding scope. -/
+  project : Mapping input (importShape entity)
 
-/-- Declare one required collection, including when its initial contents are empty. -/
+/-- Import rows from a named array. With no explicit source or projection
+the input has the target's non-scope fields and uses the identity mapping. -/
 def seedFrom (collection : String) (entity : Entity s)
-    (mappings : List (Mapping s.shape) := []) : Import :=
-  { collection, entity, mappings }
+    {input : Shape}
+    (project : Mapping input (importShape entity) := by exact Mapping.identity _) : Import :=
+  { collection, entity, input, project }
 
-/-- A resolved input for one non-scope column. -/
-inductive ImportSource where
-  /-- Exact member of the input row. -/
-  | field : String → ImportSource
-  /-- Deployment-owned scalar, encoded using the entity wire representation. -/
-  | constant : Wire.Literal → ImportSource
-  deriving Lean.ToJson
+open scoped Portable.Wire
 
-/-- Portable complete mapping in entity field order, excluding trusted scope. -/
+/-- Portable, closed projection on a single required input row. The existing
+expression codec uses the left binding for the source and no right binding. -/
 structure ImportPlan where
   /-- Required JSON array. -/
   collection : String
   /-- Exact root and revision. -/
   subject : IR.Ref
-  /-- Target field and the sole source for its value. -/
-  fields : List (String × ImportSource)
+  /-- Ordered source layout, including required but unprojected members. -/
+  input : Wire.Layout
+  /-- Exact enum schemas for this mapping, including literal-only dependencies. -/
+  enums : List EnumSchema
+  /-- Target fields in declaration order, excluding trusted scope. -/
+  fields : List (String × Wire.Expr String)
   deriving Lean.ToJson
 
 private def Import.lower (i : Import) : Except String ImportPlan := do
-  let some scope := i.entity.partition.directName | throw "expected direct partition"
-  let targets := i.schema.shape.names.erase scope
-  let mut overrides : List (String × ImportSource) := []
-  for mapping in i.mappings do
-    let (name, source) ← match mapping with
-      | .fromKey path key => pure (path.directName, ImportSource.field key)
-      | .set (k := k) path value => do
-        if path.directName == i.entity.identity.directName then throw "import requires input identity"
-        let lit : Wire.Literal := ⟨k, value⟩
-        if let ⟨.integer, n⟩ := lit then
-          unless -(2^63) ≤ n ∧ n < 2^63 do throw "import constant exceeds i64"
-        pure (path.directName, ImportSource.constant lit)
-    let some target := name | throw "expected direct import field"
-    unless targets.contains target && !(overrides.lookup target).isSome do
-      throw s!"{i.collection}: reserved or duplicate target '{target}'"
-    overrides := (target, source) :: overrides
-  let fields := targets.map fun t => (t, (overrides.lookup t).getD (.field t))
-  let mut keys : List String := []
-  for (_, source) in fields do
-    if let .field key := source then
-      if key.isEmpty || key == scope || keys.contains key then
-        throw s!"{i.collection}: invalid or duplicate input '{key}'"
-      keys := key :: keys
-  return ⟨i.collection, ⟨i.entity.id, i.entity.revision⟩, fields⟩
+  let build : IR.Lower ImportPlan := do
+    let scope ← IR.direct i.entity.partition
+    let identity ← IR.direct i.entity.identity
+    if i.input.names.contains scope then throw s!"reserved scope field '{scope}'"
+    IR.checkNames i.input
+    let input ← Wire.fields false i.input
+    IR.admit false (importShape i.entity)
+    let fields := Wire.columns (← IR.Transition.recordFields i.project.record)
+    unless fields.any (fun (name, expr) => name == identity && (expr matches .entity _)) do
+      throw "import identity must come directly from the source"
+    return ⟨i.collection, ⟨i.entity.id, i.entity.revision⟩, input, (← get).toList.map Prod.snd, fields⟩
+  return (← build.run {} |>.mapError (fun err => s!"{i.collection}: {err}")).1
 
 /-- An import is optional. When enabled, require a bijection between named
 collections and declared roots so omitted data cannot mean an empty store. -/

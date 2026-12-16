@@ -246,7 +246,7 @@ cohesive build Examples/BenchmarkApplication.lean application.cohesive
 cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
 ```
 
-The generic database host requires a `postgres-serial/6` deployment. Rebuild
+The generic database host requires a `postgres-serial/7` deployment. Rebuild
 bundles with `bash rust/package.sh` and initialize fresh disposable stores.
 This profile carries [ordered partition components](../../../lean/design/Storage.md#executable-partitions).
 The durable example stores inventory by SKU and reservations by a tuple of
@@ -340,18 +340,48 @@ from committing through it. The calculation itself can still run, so
 
 [LocalInfra.lean](../../../lean/Examples/Shared/LocalInfra.lean) describes the input separately from storage placement.
 
+Each required array supplies one row shape. `seedFrom` uses an identity
+mapping by default. For a different source, supply the same typed
+[`Mapping`](../../../lean/Cohesive/Relations/Mapping.lean) used in relational
+programs. Lean infers the input shape from a named mapping.
+
 ```lean
+open Cohesive Cohesive.Storage
+open scoped Cohesive.RelationSyntax
+
+abbrev ReservationInput := shape {
+  id : text, orderId : text, sku : text, quantity : integer }
+
+def initialLine : Mapping ReservationInput (importShape Reservation) := mapping {
+  id := source.id, orderId := source.orderId, sku := source.sku,
+  quantity := source.quantity, released := false
+}
+
+-- Inside the infrastructure declaration
 imports := [
   seedFrom "orders" Order,
   seedFrom "inventory" InventoryItem,
-  seedFrom "reservations" Reservation [.set (path% released) false]]
+  seedFrom "reservations" Reservation initialLine]
 ```
 
-Each collection is a required array. Use `[]` for an empty collection. Fields
-match by name unless a typed override supplies a value or reads another key.
-For example, `seedFrom "products" InventoryItem [.fromKey (path% sku) "code"]`
-reads the inventory identity from `code`. The fixture cannot override a constant
-or the application's scope. Omit the entire declaration to disable file import.
+An inline mapping can rename a key and calculate a field. In the
+[alternate HTTP test](workflow_http.py), five units on hand with two held
+become three available. Replace the inventory entry above with
+
+```lean
+seedFrom "products" InventoryItem
+  (input := shape { code : text, onHand : integer, held : integer })
+  (mapping { sku := source.code, available := source.onHand - source.held })
+```
+
+Use `[]` for an empty collection. Omit the entire declaration to disable
+file import. All source fields are required, even if a projection ignores
+them. Extra input members fail validation. The identity must read a source
+field directly. The partition is absent from both layouts and always comes
+from the application. A projection supplies each remaining field exactly
+once in entity order. Flat scalar inputs support enum cases, checked integer
+addition and subtraction, comparisons and short-circuit Boolean expressions.
+Each evaluated intermediate must fit a signed 64-bit integer.
 
 [Lean](../../../lean/Cohesive/Storage.lean) checks the target contracts, keys
 and coverage and emits a complete mapping in root and field order.

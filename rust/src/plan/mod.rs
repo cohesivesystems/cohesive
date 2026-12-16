@@ -22,7 +22,7 @@ mod entities;
 mod expressions;
 pub(crate) mod frame;
 #[cfg(feature = "databases")]
-mod import;
+pub(crate) mod import;
 #[cfg(feature = "host")]
 pub(crate) mod interaction;
 mod model;

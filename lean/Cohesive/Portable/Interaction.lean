@@ -93,7 +93,7 @@ private def projection {fields : Shape} (expr : Expr a b (object fields)) :
     IR.Lower (List (String × Wire.Expr String)) := do
   if (Arithmetic.expression expr).isSome then
     throw "request mappings require arithmetic in a verified command"
-  return Wire.columns (← IR.Transition.eventFields expr)
+  return Wire.columns (← IR.Transition.recordFields expr)
 
 /-- Lower the advertised operation independently of its client or provider. -/
 def schema (r : RequestContract) : Except String Wire.RequestSchema := do

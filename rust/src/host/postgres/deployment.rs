@@ -20,6 +20,8 @@ pub(super) struct Binding {
     durable_workflows: Vec<crate::plan::Target>,
     #[serde(skip)]
     pub(super) primary: infra::Postgres,
+    #[serde(skip)]
+    pub(super) imports: Vec<crate::plan::import::Prepared>,
 }
 
 impl Binding {
@@ -147,10 +149,10 @@ impl PostgresDeployment {
             witnesses: spec.witnesses,
             profile: infra::DEPLOYMENT,
             fingerprint,
+            imports: app.prepare_imports(&spec.infrastructure.imports)?,
             infrastructure: spec.infrastructure,
         };
         binding.validate(&app)?;
-        app.check_imports(&binding.infrastructure.imports)?;
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;

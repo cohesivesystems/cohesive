@@ -97,4 +97,41 @@ private def wrongSchema : Entity Order.schema :=
 #guard failure (realize service { localInfra with resources := [pg, pg] }).storagePlan ==
   some .invalidResources
 
+-- An import is a total relational mapping to the non-scope fields.
+open Cohesive.Storage
+open scoped Cohesive.RelationSyntax
+
+private def checkImports (xs : List Import) : Bool :=
+  (planImports service xs).toOption.isSome
+
+#guard checkImports []
+#guard checkImports localInfra.imports
+#guard !checkImports (localInfra.imports.drop 1)
+#guard !checkImports (seedFrom "inventory" Order :: localInfra.imports.drop 1)
+
+private abbrev Sale := shape { number : text }
+#guard checkImports (seedFrom "sales" Order (input := Sale) (mapping {
+  id := source.number, status := .draft }) :: localInfra.imports.drop 1)
+#guard !checkImports (seedFrom "sales" Order (input := Sale) (mapping {
+  id := "fixed", status := .draft }) :: localInfra.imports.drop 1)
+
+#guard !checkImports (seedFrom "sales" Order (input := shape { number : text, partition : text })
+  (mapping { id := source.number, status := .draft }) :: localInfra.imports.drop 1)
+#guard !checkImports (seedFrom "stock" InventoryItem (input := shape { code : text })
+  (mapping { sku := source.code, available := 9223372036854775808 }) ::
+  [seedFrom "sales" Order, seedFrom "items" Reservation initialLine])
+
+-- The target includes all fields except scope, in entity order.
+example : True := by
+  fail_if_success
+    let _ := seedFrom "sales" Order (input := Sale) (mapping {
+      id := source.number, partition := "local", status := .draft })
+  fail_if_success
+    let _ := seedFrom "sales" Order (input := Sale) (mapping {
+      id := source.number, status := "Draft" })
+  fail_if_success
+    let _ := seedFrom "sales" Order (input := Sale) (mapping {
+      id := source.missing, status := .draft })
+  trivial
+
 end StorageTests

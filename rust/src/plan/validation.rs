@@ -207,11 +207,7 @@ pub(super) fn scalar(raw: Json, k: &Kind, enums: &Catalog) -> Result<Value, (Inp
 
 // Defaults are already decoded by the generated codec. Apply the same
 // kind and token checks to them as to scalars supplied by the caller.
-pub(super) fn check_scalar(
-    value: Value,
-    k: &Kind,
-    enums: &Catalog,
-) -> Result<Value, (InputCode, String)> {
+fn check_scalar(value: Value, k: &Kind, enums: &Catalog) -> Result<Value, (InputCode, String)> {
     if let Kind::Enum(id) = k {
         let Value::Text(token) = &value else {
             return Err((InputCode::Type, format!("expected {id} string")));

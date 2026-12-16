@@ -1,0 +1,46 @@
+import Examples.Shared.LocalInfra
+
+/-! Use Lean's ordinary Mapping.apply as an oracle for the native import path.
+The host inserts scope and validates addresses after computing these fields. -/
+open Cohesive Cohesive.Storage Benchmark
+open scoped Cohesive.RelationSyntax
+
+private abbrev Sale := shape { number : text }
+private abbrev Count := shape { code : text, counted : integer, incoming : integer, held : integer }
+private abbrev Total := shape { code : text, total : integer, held : integer }
+private def Marker := enum "test/marker" 1 { closed => "C", active => "A" }
+private abbrev Line := shape {
+  lineId : text, number : text, code : text, units : integer,
+  marker : enumeration Marker, adjustment : integer }
+
+private def sale : Mapping Sale (importShape Order) := mapping {
+  id := source.number, status := .draft }
+
+private def subtotal : Mapping Count Total := mapping {
+  code := source.code, total := source.counted + source.incoming, held := source.held }
+
+private def available : Mapping Total (importShape InventoryItem) := mapping {
+  sku := source.code, available := source.total - source.held }
+
+private def line : Mapping Line (importShape Reservation) := mapping {
+  id := source.lineId, orderId := source.number, sku := source.code,
+  quantity := source.units,
+  released := source.marker == .closed || 0 <= source.adjustment + 1 }
+
+private def rows (m : Mapping s t) (inputs : List (Record s)) :=
+  (inputs.map (encode s), inputs.map fun r => encode t (m.apply r))
+
+#eval do
+  let counts := subtotal.compose available
+  let plans ← IO.ofExcept (planImports service [
+    seedFrom "lines" Reservation line,
+    seedFrom "sales" Order sale,
+    seedFrom "counts" InventoryItem counts])
+  let (sales, orders) := rows sale [("O", ())]
+  let (stock, inventory) := rows counts [("X", 7, 3, 4, ()), ("Y", 8, 0, 8, ())]
+  let (items, reservations) := rows line [
+    ("L1", "O", "X", 1, Marker.member "closed", Int64.maxValue.toInt, ()),
+    ("L2", "O", "Y", 3, Marker.member "active", -2, ())]
+  let input := Lean.Json.mkObj [
+    ("sales", Lean.toJson sales), ("counts", Lean.toJson stock), ("lines", Lean.toJson items)]
+  IO.println (Lean.toJson (plans, input, orders ++ inventory ++ reservations)).compress

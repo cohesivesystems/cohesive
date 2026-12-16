@@ -6,7 +6,7 @@ use super::{Catalog, Check, Kind, Shape, Value, expect};
 pub(super) use super::codec::Expr;
 
 pub(super) struct Bindings<'a> {
-    // Only v7 transition expressions carry overflow verification.
+    // Imports and queries check overflow at evaluation. Transition arithmetic also requires v7 verification.
     pub(super) arithmetic: bool,
     pub(super) state: &'a Shape,
     pub(super) command: &'a Shape,
@@ -38,6 +38,29 @@ impl Read for usize {
 }
 
 impl Bindings<'_> {
+    /// Resolve all output slots once for events, interaction records and imports.
+    pub(super) fn projection(
+        &self,
+        role: &str,
+        fields: Vec<(String, Expr<String>)>,
+        shape: &Shape,
+    ) -> Check<Vec<(String, Expr<usize>)>> {
+        if fields.len() != shape.0.len() {
+            return Err(format!("{role} field count does not match contract"));
+        }
+        let mut bound = Vec::with_capacity(fields.len());
+        for ((name, expr), (expected, kind)) in fields.into_iter().zip(&shape.0) {
+            if &name != expected {
+                return Err(format!("{role}: expected field '{expected}', got '{name}'"));
+            }
+            let expr = self
+                .checked(expr, kind.clone())
+                .map_err(|e| format!("{role}.{name}: {e}"))?;
+            bound.push((name, expr));
+        }
+        Ok(bound)
+    }
+
     pub(super) fn checked<F: Field>(&self, e: Expr<F>, kind: Kind) -> Check<Expr<F::Slot>> {
         let (v, k) = self.bind(e)?;
         expect(k, kind)?;

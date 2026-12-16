@@ -233,13 +233,18 @@ def main():
                 (lambda m: m.pop(), b"one import per entity"),
                 (lambda m: m[1].update(collection="orders"), b"duplicate import collection"),
                 (lambda m: m[0]["subject"].update(revision=99), b"incompatible import"),
-                (lambda m: m[0]["fields"].pop(), b"incompatible import"),
-                (lambda m: m[0]["fields"][0][1].update(field="status"), b"duplicate import key"),
-                (lambda m: m[0]["fields"][0].__setitem__(1, {"constant": "A"}), b"input identity"),
-                (lambda m: m[2]["fields"][-1][1].update(constant="false"), b"invalid import constant"),
+                (lambda m: m[0]["fields"].pop(), b"field count"),
+                (lambda m: m[0]["input"].append(["id", "text"]), b"duplicate field"),
+                (lambda m: m[0]["input"].append(["partition", "text"]), b"reserved scope"),
+                (lambda m: m[0]["fields"][0][1].update(entity="status"), b"expected Text"),
+                (lambda m: m[0]["fields"][0].__setitem__(1, {"lit": "A"}), b"directly from the source"),
+                (lambda m: m[0]["fields"][0].__setitem__(1, {"command": "id"}), b"unknown field"),
+                (lambda m: m[0]["enums"][0].update(revision=99), b"conflicting import enum"),
+                (lambda m: m[2]["fields"][-1][1].update(lit="false"), b"expected Flag"),
             ]:
                 forged = variant("forged", lambda i: edit(i["imports"]))
-                assert reason in refuse("inspect-infra", artifact=forged)
+                error = refuse("inspect-infra", artifact=forged)
+                assert reason in error, error
             disabled = variant("disabled", lambda i: i.update(imports=[]))
             assert b"declares no imports" in refuse("seed", file, setup=True, artifact=disabled)
 
@@ -274,7 +279,7 @@ def main():
                 (dict(seed, reservations=[dict(line, quantity=1.0)]), b"floating point"),
                 (dict(seed, extra=[]), b"unexpected collection"),
                 (dict(orders=[], inventory=[]), b"reservations"),
-                (dict(seed, inventory=[dict(sku="widget")]), b"missing 'available'"),
+                (dict(seed, inventory=[dict(sku="widget")]), b"missing field 'available'"),
             ]:
                 file.write_text(json.dumps(fixture))
                 assert reason in refuse("seed", file, setup=True)

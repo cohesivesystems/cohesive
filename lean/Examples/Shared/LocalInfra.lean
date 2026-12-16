@@ -3,8 +3,17 @@ import Cohesive.Deployment
 
 /-! Operator-owned local environment for the public fulfillment benchmark. -/
 namespace Benchmark
-open Cohesive.Infra Cohesive.Storage
-open scoped Cohesive.ExpressionSyntax
+open Cohesive Cohesive.Infra Cohesive.Storage
+open scoped Cohesive.RelationSyntax
+
+/-- The public fixture omits the compensation marker and the logical scope. -/
+abbrev ReservationInput := shape { id : text, orderId : text, sku : text, quantity : integer }
+
+/-- A fixture line always starts active. Its identity and references come from the row. -/
+def initialLine : Mapping ReservationInput (importShape Reservation) := mapping {
+  id := source.id, orderId := source.orderId, sku := source.sku,
+  quantity := source.quantity, released := false
+}
 
 def database : Postgres where
   connection := "primary"
@@ -19,7 +28,7 @@ def localInfra : Infrastructure where
   imports := [
     seedFrom "orders" Order,
     seedFrom "inventory" InventoryItem,
-    seedFrom "reservations" Reservation [.set (path% released) false]]
+    seedFrom "reservations" Reservation initialLine]
   entities := .optimistic
   processes := .hostLocal
   admission := {
