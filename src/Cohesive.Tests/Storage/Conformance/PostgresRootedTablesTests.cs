@@ -38,6 +38,132 @@ public sealed partial class PostgresRepositoryConformanceTests
             x => x.Id, new(1, 1, 5, ConcurrentReads: 0)));
     }
 
+    [Fact]
+    public void RootedDocumentSlicesSurviveGrowthAndExcludeOversizedBuffersFromReuse()
+    {
+        var buffer = new PostgresRootedView<ParentRow, ParentDto>.DocumentBuffer();
+        var first = new ParentDto("a", "quote \" and Ω", []);
+        var large = new ParentDto("b", new string('x', 150_000), []);
+        Dictionary<string, ParentDto> bodies = new() { ["a"] = first, ["b"] = large };
+        var values = buffer.Encode(["a", "missing", "b", "a"], bodies);
+        Assert.False(buffer.CanReuse);
+        Assert.Null(values[1]);
+        foreach (var index in new[] { 0, 2, 3 })
+        {
+            var expected = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(index == 2 ? large : first);
+            Assert.Equal(expected, values[index]!.Value.ToArray());
+        }
+    }
+
+    [PostgresFact]
+    public async Task RootedDocumentArraysKeepFilteredAnchorsAndAlignedBodies()
+    {
+        var schema = "aligned_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        await using var transaction = await sql.BeginTransactionAsync();
+        await new NpgsqlCommand($"create schema {schema}", sql).ExecuteNonQueryAsync();
+        var view = PostgresRootedView.For<ParentRow>(sql, "parents", p => p.Id, new(3, 3, 10), schema)
+            .Table<ChildRow>("children", c => c.ParentId).Open("test", ParentPlan(), d => d.Id);
+        var generation = Guid.NewGuid();
+        await new NpgsqlCommand($"""
+            create table {schema}.cohesive_root_documents(
+                scope uuid, root text, body jsonb, primary key(scope, root))
+            """, sql).ExecuteNonQueryAsync();
+        await using var batch = new NpgsqlBatch(sql);
+        var first = view.AddDocuments(batch, generation, ["c", "b", "a"], new()
+        {
+            ["a"] = new("a", "quoted, Ω", []),
+            ["c"] = new("c", null, [])
+        }, freshScan: true);
+        Assert.NotNull(first);
+        Assert.True(first.CanReuse);
+        var second = view.AddDocuments(batch, generation, ["c"], new(), freshScan: false);
+        Assert.NotNull(second);
+        Assert.NotSame(first, second);
+        view.AddDocuments(batch, generation, [], new(), freshScan: false);
+        await batch.ExecuteNonQueryAsync();
+        await new NpgsqlCommand("set local client_encoding = 'LATIN1'", sql).ExecuteNonQueryAsync();
+        await using var fallback = new NpgsqlBatch(sql);
+        Assert.Null(view.AddDocuments(fallback, generation, ["d"], new()
+        {
+            ["d"] = new("d", "fallback", [])
+        }, freshScan: false));
+        await fallback.ExecuteNonQueryAsync();
+        await new NpgsqlCommand("set local client_encoding = 'UTF8'", sql).ExecuteNonQueryAsync();
+        await using var query = new NpgsqlCommand($"""
+            select root, body is null, body->>'Label'
+            from {schema}.cohesive_root_documents order by root
+            """, sql);
+        await using var reader = await query.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal("a", reader.GetString(0));
+        Assert.Equal("quoted, Ω", reader.GetString(2));
+        foreach (var id in new[] { "b", "c" })
+        {
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(id, reader.GetString(0));
+            Assert.True(reader.GetBoolean(1));
+        }
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal("d", reader.GetString(0));
+        Assert.Equal("fallback", reader.GetString(2));
+        Assert.False(await reader.ReadAsync());
+    }
+
+    [PostgresFact]
+    public async Task RootedViewRetriesAfterCancellingAnInFlightDocumentWrite()
+    {
+        var schema = "cancel_" + Guid.NewGuid().ToString("N");
+        var connection = Environment.GetEnvironmentVariable(ConnectionVariable);
+        await using var sql = new NpgsqlConnection(connection);
+        await using var blocker = new NpgsqlConnection(connection);
+        await sql.OpenAsync();
+        await blocker.OpenAsync();
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        await Execute($"create schema {schema}");
+        try
+        {
+            await Execute($"""
+                create table {schema}.parents(label text, id text collate "C" primary key);
+                create table {schema}.children(id text primary key, parent_id text, rank int);
+                insert into {schema}.parents values('before','a');
+                """);
+            var view = PostgresRootedView.For<ParentRow>(sql, "parents", p => p.Id, new(1, 3, 10), schema)
+                .Table<ChildRow>("children", c => c.ParentId).Open("test", ParentPlan(), d => d.Id);
+            await view.InitializeAsync();
+            await view.BackfillAsync();
+            var before = new ParentRow("a", "before");
+            var after = new ParentRow("a", "after");
+            await view.ApplyAsync(before, before);
+            await Execute($"update {schema}.parents set label='after'");
+            await using (var transaction = await blocker.BeginTransactionAsync())
+            {
+                // SHARE permits reads, but holds the document insert after its parameters are bound.
+                await new NpgsqlCommand($"lock table {schema}.cohesive_root_documents in share mode", blocker)
+                    .ExecuteNonQueryAsync();
+                await using var blocked = new NpgsqlCommand("select pg_backend_pid() = any(pg_blocking_pids($1))", blocker);
+                blocked.Parameters.AddWithValue(sql.ProcessID);
+                using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var write = view.ApplyAsync(before, after, stop.Token);
+                while (await blocked.ExecuteScalarAsync(stop.Token) is false)
+                {
+                    Assert.False(write.IsCompleted);
+                    await Task.Delay(10, stop.Token);
+                }
+                await stop.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write);
+            }
+            Assert.Equal("before", (await view.GetAsync("a"))!.Label);
+            await view.ApplyAsync(before, after);
+            Assert.Equal("after", (await view.GetAsync("a"))!.Label);
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
     [PostgresFact]
     public async Task RootedViewTestFaultsRequireMatchingStateAndRejectNoOps()
     {

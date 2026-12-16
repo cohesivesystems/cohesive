@@ -24,11 +24,73 @@ public sealed class LoadSearchPageTests
         IReadOnlyList<Item> Events, IReadOnlyList<Item> Notes);
 
     [Fact]
-    public void AdmittedRowsStayIndependentAcrossChunksAndCountUnderestimates()
+    public void CompiledSlotsKeepScalarBoundsPresenceAndConstraints()
+    {
+        ValueContract[] contracts =
+        [
+            new(new ScalarTypeRef(ScalarTypeKind.String)),
+            new(new ScalarTypeRef(ScalarTypeKind.String), constraints: [new MaxLengthConstraint(2)]),
+            new(new ScalarTypeRef(ScalarTypeKind.String), cardinality: FieldCardinality.Many),
+            new(new ScalarTypeRef(ScalarTypeKind.Guid)),
+            new(new ScalarTypeRef(ScalarTypeKind.Int32)),
+            new(new ScalarTypeRef(ScalarTypeKind.Int64), presence: FieldPresence.Optional, nullability: FieldNullability.Nullable)
+        ];
+        ObservationValue[] values =
+        [
+            ObservationValue.Null, ObservationValue.Undefined, ObservationValue.FromString("ok"),
+            ObservationValue.FromString("long"), ObservationValue.FromString(Guid.Empty.ToString()),
+            ObservationValue.FromInt64(int.MaxValue), ObservationValue.FromInt64(1L + int.MaxValue),
+            ObservationValue.FromDouble(1.5), ObservationValue.FromDouble(1),
+            ObservationValue.FromObject(new[] { "a", "b" })
+        ];
+        foreach (var contract in contracts)
+        {
+            var slot = new RootedRelation<Document>.SlotCheck(contract);
+            foreach (var value in values)
+                Assert.Equal(contract.IsSatisfiedByConstant(value), slot.Accepts(value));
+        }
+    }
+
+    [Fact]
+    public void SnapshotKeysRetainNestedOwnerPathsAndNamedFallback()
     {
         var shape = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
             .AddShape<Customer>().BuildResult().GetShape<Customer>();
-        var admit = RootedInputAdmission<Customer>.PrepareValue(shape, 1100);
+        var layout = ObservationLayout.Create(shape);
+        var nested = FieldPath.Capture<ShipmentOwner>(x => x.Customer.Id);
+        var owner = SnapshotKey.ForPath(layout, nested);
+        var row = ObservationValue.FromObject(new ShipmentOwner(new("c", "Customer")));
+        Assert.True(owner.TryRead(row, nested, out var key));
+        Assert.Equal("c", key.String);
+        var identity = new SnapshotKey(layout, "Id");
+        Assert.True(identity.TryRead(ObservationValue.FromObject(new Customer("other", "Name")), out key));
+        Assert.Equal("other", key.String);
+    }
+
+    sealed record ShipmentOwner(Customer Customer);
+
+    [Fact]
+    public void SnapshotFieldOrdinalsAreScopedToTheirLayout()
+    {
+        var graph = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
+            .AddShape<Customer>().AddShape<Shipment>().BuildResult();
+        var layout = ObservationLayout.Create(graph.GetShape<Customer>());
+        var ordinal = layout.GetOrdinal("Name");
+        var other = graph.GetShape<Shipment>();
+        Assert.NotEqual(ordinal, ObservationLayout.Create(other).GetOrdinal("Name"));
+        var row = RootedInputAdmission<Shipment>.PrepareValue(other, compact: true)(new("s", "l", "Cargo"));
+        Assert.True(row.TryReadSnapshot(layout, ordinal, "Name", out var name));
+        Assert.Equal("Cargo", name.String);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AdmittedRowsStayIndependentAcrossChunksAndCountUnderestimates(bool compact)
+    {
+        var shape = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
+            .AddShape<Customer>().BuildResult().GetShape<Customer>();
+        var admit = RootedInputAdmission<Customer>.PrepareValue(shape, 1100, compact);
         var rows = Enumerable.Range(0, 1102).Select(i => new Customer($"c{i}", $"name{i}")).ToArray();
         var snapshot = rows.Select(admit).ToArray();
         for (var i = 0; i < rows.Length; i++)
@@ -38,6 +100,71 @@ public sealed class LoadSearchPageTests
             foreach (var (name, value) in expected.Fields!)
                 Assert.Equal(value, snapshot[i].GetProperty(name));
         }
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(3, 3)]
+    [InlineData(1100, 1102)]
+    [InlineData(2, 4)]
+    public void PagePositionsAndExpandedEvidenceMatchAdmissionOrder(int capacity, int count)
+    {
+        var shape = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
+            .AddShape<Customer>().BuildResult().GetShape<Customer>();
+        var admit = RootedInputAdmission<Customer>.PrepareValue(shape, capacity, compact: true);
+        var builder = new AdmittedRows.Builder(capacity, "Id");
+        for (var i = 0; i < count; i++)
+        {
+            var id = $"c{count - i}";
+            builder.Add(id, admit(new(id, $"name{i}")));
+        }
+        var snapshot = builder.Finish();
+        var evidence = snapshot.Materialize();
+        Assert.Equal(count, snapshot.Length);
+        Assert.Equal(count, evidence.Length);
+        for (var i = 0; i < count; i++)
+        {
+            Assert.Equal($"c{count - i}", snapshot[i].Id);
+            Assert.Equal($"name{i}", snapshot[i].Value.GetProperty("Name").String);
+            Assert.Equal(snapshot[i], evidence[i]);
+        }
+        Assert.Throws<IndexOutOfRangeException>(() => snapshot[count]);
+    }
+
+    [Fact]
+    public void MixedRowsRetainTheCompactPrefixAndExplicitKeys()
+    {
+        var shape = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
+            .AddShape<Customer>().BuildResult().GetShape<Customer>();
+        var admit = RootedInputAdmission<Customer>.PrepareValue(shape, 3, compact: true);
+        var builder = new AdmittedRows.Builder(3, "Id");
+        var first = admit(new("b", "First"));
+        builder.Add("b", first);
+        builder.Add("a", ObservationValue.FromObject(new Customer("a", "Second")));
+        builder.Add("c", admit(new("c", "Third")));
+        var evidence = builder.Finish().Materialize();
+        Assert.Equal(["b", "a", "c"], evidence.Select(row => row.Id));
+        Assert.Equal(["First", "Second", "Third"], evidence.Select(row => row.Value.GetProperty("Name").String));
+
+        var custom = new AdmittedRows.Builder(1, null);
+        custom.Add("external", first);
+        Assert.Equal("external", custom.Finish()[0].Id);
+    }
+
+    [Fact]
+    public void CompactAdmissionPreservesValidationAndPreviouslyCapturedValues()
+    {
+        var shape = new ClrShapeGraphBuilder().UsePublicJsonContracts(System.Text.Json.JsonSerializerOptions.Default)
+            .AddShape<Customer>().BuildResult().GetShape<Customer>();
+        var admit = RootedInputAdmission<Customer>.PrepareValue(shape, 4, compact: true);
+        var first = admit(new("a", "Original"));
+        var invalid = new Customer("b", null!);
+        var expected = Assert.Throws<ArgumentException>(() => RootedInputAdmission<Customer>.PrepareValue(shape)(invalid));
+        var actual = Assert.Throws<ArgumentException>(() => admit(invalid));
+        Assert.Equal(expected.Message, actual.Message);
+        var third = admit(new("c", "Later"));
+        Assert.Equal("Original", first.GetProperty("Name").String);
+        Assert.Equal("Later", third.GetProperty("Name").String);
     }
 
     static RootedRelation<Document> Search()
@@ -95,8 +222,14 @@ public sealed class LoadSearchPageTests
             .BuildRelation(new("Search"));
     }
 
-    [Fact]
-    public async Task SnapshotPositionsPreserveSharedLeavesAndInterleavedOwners()
+    [Theory]
+    [InlineData(false, 1, true, false)]
+    [InlineData(true, 1, true, false)]
+    [InlineData(true, 3, true, false)]
+    [InlineData(true, 4, false, false)]
+    [InlineData(true, 4, true, true)]
+    public async Task SnapshotPositionsPreserveSharedLeavesAndInterleavedOwners(
+        bool typed, int concurrency, bool sharedSecondBatch, bool deferLeaves)
     {
         var sources = new RootedPageSources()
             .Bind<Customer>((_, _) => Task.FromResult<Customer[]>([new("c", "Alice")]))
@@ -110,9 +243,30 @@ public sealed class LoadSearchPageTests
             .Bind<Shipment>((_, _) => Task.FromResult<Shipment[]>([new("4", "b", "Mail"), new("5", "a", "Box")]))
             .Bind<TrackingEvent>((_, _) => Task.FromResult<TrackingEvent[]>([]))
             .Bind<DispatchNote>((_, _) => Task.FromResult<DispatchNote[]>([]));
-        var page = await Search().ReadPageAsync<Load>([new("b", "c", "r", "e"), new("a", "c", "r", "e")],
-            sources, new(2, 3, 100));
+        var individual = sources.Readers.ToDictionary();
+        var batches = new List<Type[]>();
+        RootedPageSources.Read combined = async (limit, requests, token) =>
+        {
+            batches.Add(requests.Select(r => r.Type).ToArray());
+            var results = await Task.WhenAll(requests.Select(r => individual[r.Type](limit, [r], token)));
+            return results.Select(r => r.Single()).ToArray();
+        };
+        foreach (var type in individual.Keys)
+            if (type != typeof(Facility) && type != typeof(Preferences) && type != typeof(Profile)
+                && (type != typeof(EquipmentType) || sharedSecondBatch))
+                sources.Readers[type] = combined;
+        var relation = Search();
+        relation.ProbeTypedPages = typed;
+        Assert.True(relation.SupportsTypedPages);
+        var page = await relation.ReadPageAsync<Load>([new("b", "c", "r", "e"), new("a", "c", "r", "e")],
+            sources, new(2, 3, 100, ConcurrentReads: concurrency));
+        Assert.Equal(sharedSecondBatch ? 2 : 1, batches.Count);
+        Assert.Contains(typeof(Stop), batches[0]);
+        foreach (var leaf in new[] { typeof(Shipment), typeof(DispatchNote), typeof(TrackingEvent) })
+            Assert.Contains(leaf, batches[deferLeaves ? 1 : 0]);
         Assert.Equal(["a", "b"], page.Rows.Select(row => row.Id));
+        Assert.All(page.Rows, row => Assert.Equal(("Alice", "Truck", "Van", "Morning", "Local"),
+            (row.Customer, row.Carrier, row.EquipmentType, row.Preferences, row.Profile)));
         Assert.Equal(new Item("1", "East"), Assert.Single(page.Rows[0].Stops));
         Assert.Equal([new Item("2", "West"), new Item("3", "East")], page.Rows[1].Stops);
         Assert.Equal(["Box", "Mail"], page.Rows.Select(row => Assert.Single(row.Shipments).Name));

@@ -7,6 +7,44 @@ namespace Cohesive.Tests.Storage.Conformance;
 public sealed partial class PostgresRepositoryConformanceTests
 {
     [PostgresFact]
+    public async Task SourceOnlyScanResumesWithRowsBeyondItsCheckpoint()
+    {
+        var schema = "resume_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        await CreatePairs(sql, schema);
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        try
+        {
+            var view = Pairs(sql, schema, grouped: false, sourceOnly: true);
+            await view.InitializeAsync();
+            await Execute($"""
+                create index on {schema}.pairs(left_id,id);
+                create index on {schema}.pairs(right_id,id);
+                alter table {schema}.cohesive_root_source_documents add constraint fail_second check (root <> 'c');
+                """);
+            var error = await Assert.ThrowsAsync<PostgresException>(() => view.BackfillAsync());
+            Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
+            // A replay before interruption can leave a row beyond the last scan key.
+            await Execute($"alter table {schema}.cohesive_root_source_documents drop constraint fail_second");
+            await using var seed = new NpgsqlCommand($"""
+                insert into {schema}.cohesive_root_source_documents(scope,root,body)
+                select id,'d',null from {schema}.cohesive_root_generations where last_root='b'
+                """, sql);
+            Assert.Equal(1, await seed.ExecuteNonQueryAsync());
+            Assert.Equal(3, await view.BackfillAsync());
+            Assert.Equal("Left", (await view.GetAsync("d"))!.Left);
+            // Retry after a successful publication whose acknowledgement was lost.
+            Assert.Equal(5, await view.BackfillAsync());
+            Assert.Equal("Left", (await view.GetAsync("d"))!.Left);
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
+    [PostgresFact]
     public async Task SourceLookupRebuildReplaysOldWriterAndKeepsOpaquePathsStored()
     {
         var schema = "routes_" + Guid.NewGuid().ToString("N");
@@ -35,7 +73,7 @@ public sealed partial class PostgresRepositoryConformanceTests
                         return keys.Select(id => new LeftRow(id, label)).ToArray();
                     })
                     .Table<RightRow>("rights", r => r.Id);
-                if (direct) tables.UseSourceLookups();
+                if (direct) tables.UseSourceLookups(separateDocuments: true);
                 return tables.Open("mixed", plan, d => d.Id);
             }
             await Execute($"create index on {schema}.pairs(left_id,id)");
@@ -93,7 +131,9 @@ public sealed partial class PostgresRepositoryConformanceTests
                 .Table<LeftRow>("lefts", r => r.Id)
                 .Table<RightRow>("rights", r => r.Id);
             var partialView = Tables().UseSourceLookup<LeftRow>().Open("direct", plan, d => d.Id);
-            var view = Tables().UseSourceLookups().Open("direct", plan, d => d.Id);
+            var legacy = Tables().UseSourceLookups().Open("direct", plan, d => d.Id);
+            var view = Tables().UseSourceLookups(separateDocuments: true).Open("direct", plan, d => d.Id);
+            Assert.NotEqual(legacy.Revision, view.Revision);
             Assert.NotEqual(partialView.Revision, view.Revision);
             Assert.Equal(plan.TraversalInput<LeftRow>().Value, Assert.Single(partialView.SourceLookupInputs));
             await Execute($"""
@@ -106,7 +146,18 @@ public sealed partial class PostgresRepositoryConformanceTests
             await Execute($"insert into {schema}.rights values ('é:x','Stored')");
             Assert.Equal(1, await partialView.ApplyAsync<RightRow>(null, new("é:x", "Stored")));
             Assert.Equal("Stored", (await partialView.GetAsync("a"))!.Right);
+            Assert.Equal(5, await legacy.BackfillAsync());
+            await view.InitializeAsync();
+            Assert.Equal("Stored", (await legacy.GetAsync("a"))!.Right);
             Assert.Equal(5, await view.BackfillAsync());
+            Assert.Equal(5, await view.BackfillAsync());
+            await using var documents = new NpgsqlCommand($"select count(*) from {schema}.cohesive_root_source_documents", sql);
+            Assert.Equal(5L, await documents.ExecuteScalarAsync());
+            var orphan = await Assert.ThrowsAsync<PostgresException>(() => Execute($"""
+                insert into {schema}.cohesive_root_dependencies
+                select scope,'input','lookup',root from {schema}.cohesive_root_source_documents limit 1
+                """));
+            Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, orphan.SqlState);
             await Execute($"update {schema}.lefts set id='new'");
             Assert.Equal(5, await view.ApplyAsync<LeftRow>(new("é:x", "Left"), new("new", "Left")));
             Assert.Null((await view.GetAsync("a"))!.Left);
@@ -116,6 +167,8 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.Null((await view.GetAsync("b"))!.Left);
             await using var count = new NpgsqlCommand($"select count(*) from {schema}.cohesive_root_dependencies", sql);
             Assert.Equal(0L, await count.ExecuteScalarAsync());
+            Assert.Equal(5, await partialView.BackfillAsync());
+            Assert.Equal(0L, await documents.ExecuteScalarAsync());
         }
         finally
         {
@@ -126,6 +179,13 @@ public sealed partial class PostgresRepositoryConformanceTests
     public sealed record RoutedStop(string Id, string LoadId, string FacilityId);
     public sealed record RoutedVisit(string Id, string? Name);
     public sealed record RoutedLoad(string Id, IReadOnlyList<RoutedVisit> Visits);
+
+    [Fact]
+    public void SourceLookupDirectOwnerHintPreservesRevisionPayload()
+    {
+        var query = new SourceQuery("one", "many") { DirectOwner = true };
+        Assert.Equal("""{"Single":"one","Multiple":"many"}""", System.Text.Json.JsonSerializer.Serialize(query));
+    }
 
     [PostgresFact]
     public async Task SourceLookupDeduplicatesCurrentOwnersAndConvergesAfterDelayedMove()
@@ -152,9 +212,14 @@ public sealed partial class PostgresRepositoryConformanceTests
                     child => child.Field(v => v.Name, facility, f => f.Name))
                 .BuildRelation(new("Visits"));
             var name = "Old";
+            Func<Task>? duringScan = null;
             var view = PostgresRootedView.For<ParentRow>(sql, "loads", r => r.Id, new(1, 2, 4), schema)
                 .Table<RoutedStop>("stops", s => s.LoadId)
-                .Bind<LeftRow>((keys, _, _) => Task.FromResult(keys.Select(id => new LeftRow(id, name)).ToArray()))
+                .Bind<LeftRow>(async (keys, _, _) =>
+                {
+                    if (duringScan != null && keys.Contains("last")) await duringScan();
+                    return keys.Select(id => new LeftRow(id, name)).ToArray();
+                })
                 .UseSourceLookups().Open("visits", plan, d => d.Id);
             Assert.Equal(2, view.SourceLookupInputs.Count());
             await view.InitializeAsync();
@@ -167,6 +232,40 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.All((await view.GetAsync("B"))!.Visits, visit => Assert.Equal("New", visit.Name));
             Assert.Equal(2, await view.ApplyAsync<RoutedStop>(new("a", "A", "f"), new("a", "Z", "f")));
             Assert.Empty((await view.GetAsync("A"))!.Visits);
+
+            name = "Latest";
+            Assert.Equal(1, await view.ApplyAsync<RoutedStop>(new("a", "Z", "f"), new("a", "Z", "f")));
+            Assert.Equal(name, Assert.Single((await view.GetAsync("Z"))!.Visits).Name);
+            // B is already on disk when the next non-empty page (Z) is read.
+            await Execute($"update {schema}.stops set facility_id='last' where id='a'");
+            duringScan = async () =>
+            {
+                duringScan = null;
+                name = "Replayed";
+                Assert.Equal(1, await view.ApplyAsync<RoutedStop>(new("b", "B", "f"), new("b", "B", "f")));
+            };
+            await view.BackfillAsync();
+            Assert.Equal("Replayed", (await view.GetAsync("B"))!.Visits.First().Name);
+
+            await Execute($"delete from {schema}.loads where id='Z'");
+            Assert.Equal(0, await view.ApplyAsync<RoutedStop>(new("a", "Z", "last"), null));
+            Assert.NotNull(await view.GetAsync("Z"));
+
+            // The first page includes a missing owner. A second page must still run.
+            var batched = PostgresRootedView.For<ParentRow>(sql, "loads", r => r.Id, new(2, 4, 8), schema)
+                .Table<RoutedStop>("stops", s => s.LoadId)
+                .Bind<LeftRow>((keys, _, _) => Task.FromResult(keys.Select(id => new LeftRow(id, "Batch")).ToArray()))
+                .UseSourceLookups().Open("visits", plan, d => d.Id);
+            var moved = new RoutedStop("b", "B", "f");
+            var missing = new RoutedStop("a", "Z", "last");
+            Assert.Equal(2, await batched.ApplyBatchAsync<RoutedStop>(
+                [(missing, moved), (moved, moved with { LoadId = "A" }), (missing, null)]));
+            Assert.All((await batched.GetAsync("B"))!.Visits, visit => Assert.Equal("Batch", visit.Name));
+            Assert.Empty((await batched.GetAsync("A"))!.Visits);
+            Assert.NotNull(await batched.GetAsync("Z"));
+            Assert.Equal(0, await batched.ApplyBatchAsync<RoutedStop>(
+                [(missing, null), (null, missing with { LoadId = "gone" })]));
+            Assert.NotNull(await batched.GetAsync("Z"));
         }
         finally
         {

@@ -95,8 +95,13 @@ public sealed partial class RootedRelation<TResult>
     /// fields as page admission. Supply both images for moves, only the surviving image for inserts or deletes.</summary>
     public string[] ChangeKeys<T>(T? before, T? after) where T : class
     {
+        return LookupKeys(before, after, ChangeOwner<T>());
+    }
+
+    internal FieldPath? ChangeOwner<T>() where T : class
+    {
         var route = ChangeRoute<T>();
-        return LookupKeys(before, after, route.Direction == RelationshipTraversalDirection.Inverse ? route.Key : null);
+        return route.Direction == RelationshipTraversalDirection.Inverse ? route.Key : null;
     }
 
     /// <summary>Resolve a rebuilding revision's lookup on the same source shape. A null owner
@@ -105,12 +110,20 @@ public sealed partial class RootedRelation<TResult>
     {
         if (before is null && after is null)
             throw new ArgumentException("At least one change image is required.");
+        var read = PrepareLookup<T>(ownerPath);
+        if (before == null) return [read(after!)];
+        var first = read(before);
+        if (after == null) return [first];
+        var last = read(after);
+        return first == last ? [first] : [first, last];
+    }
+
+    internal Func<T, string> PrepareLookup<T>(FieldPath? ownerPath) where T : class
+    {
         if (!sourceTypes.TryGetValue(typeof(T), out var shape))
             throw new ArgumentException($"Unknown source type {typeof(T)}.");
         var root = shape == Plan.InputContract.Sources.Single().Shape;
-        var admission = changeAdmission.Value;
-        return new[] { before, after }.OfType<T>()
-            .Select(row => admission.ChangeKey(shape, root, row, ownerPath)).Distinct(StringComparer.Ordinal).ToArray();
+        return changeAdmission.Value.PrepareChangeKey<T>(shape, root, ownerPath);
     }
 
     /// <summary>Hydrates one caller-selected page using the compiled relationships, then evaluates the original relation.
@@ -140,13 +153,18 @@ public sealed partial class RootedRelation<TResult>
             || shape != contract.Sources[0].Shape)
             throw new ArgumentException("Supply the single authored root type.", nameof(roots));
 
+        var typed = ProbeTypedPages && !NeedsEvaluationTelemetry ? typedPlan.Value : null;
+        if (RequireDirect && typed is null)
+            throw new InvalidOperationException("Benchmark requires an eligible typed page plan.");
         var sources = new RelationQueryInMemorySources(Plan, sourceTypes, limits.ExecutionRows, prepareScalarReaders: true)
+            { CompactSnapshots = typed is not null }
             .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull);
         var rootShape = sources.RootShape;
         var identity = sources.DefaultRootIdentity;
-        var identities = new HashSet<string>();
+        var identityKey = new SnapshotKey(typed is null ? null : ObservationLayout.Create(rootShape), identity);
         var capacity = roots switch { TRoot[] array => array.Length, List<TRoot> list => list.Count, _ => 0 };
-        var admit = RootedInputAdmission<TRoot>.PrepareValue(rootShape, capacity <= limits.Roots ? capacity : 0);
+        var identities = new HashSet<string>(Math.Min(capacity, 128), StringComparer.Ordinal);
+        var admit = RootedInputAdmission<TRoot>.PrepareValue(rootShape, capacity <= limits.Roots ? capacity : 0, typed is not null);
         var rootRows = ImmutableArray.CreateBuilder<(string Id, ObservationValue Value)>(
             capacity <= limits.Roots ? capacity : 0);
         foreach (var root in roots)
@@ -155,7 +173,7 @@ public sealed partial class RootedRelation<TResult>
             if (rootRows.Count == limits.Roots)
                 throw new ArgumentException("Root page exceeds its row limit.", nameof(roots));
             var row = admit(root);
-            row.TryGetProperty(identity, out var key);
+            identityKey.TryRead(row, out var key);
             var id = RelationQueryEvaluationBuilder.RequireRootIdentity(key, identity);
             if (!identities.Add(id))
                 throw new ArgumentException("Duplicate root identity.", nameof(roots));
@@ -163,7 +181,7 @@ public sealed partial class RootedRelation<TResult>
         }
 
         var admittedRoots = rootRows.DrainToImmutable();
-        var inputs = new Dictionary<ValueBindingId, PageInput> { [contract.Sources[0].Binding] = new(admittedRoots, null) };
+        var inputs = new Dictionary<ValueBindingId, PageInput> { [contract.Sources[0].Binding] = new(new AdmittedRows(admittedRoots), null) };
         List<RootDependency>? dependencies = null;
         var dependencyCount = 0;
         var pending = contract.Traversals.ToList();
@@ -183,7 +201,8 @@ public sealed partial class RootedRelation<TResult>
             if (groups.Length == 0)
                 throw new NotSupportedException("Page reads require a rooted traversal tree.");
 
-            var batch = groups.Select(group => (Read: group.Key, Items: group.Select(Prepare).ToArray())).ToArray();
+            var batch = groups.Select(group => (Read: group.Key,
+                Items: (groups.Length == 1 ? Schedule(group) : group).Select(Prepare).ToArray())).ToArray();
             var admissions = await Task.WhenAll(batch.Select(b => b.Read(limits.SourceRows,
                 b.Items.Select(item => item.Lookup).ToArray(), cancellationToken))).ConfigureAwait(false);
             for (var i = 0; i < batch.Length; i++)
@@ -198,20 +217,63 @@ public sealed partial class RootedRelation<TResult>
             }
         }
 
-        (RelationQueryTraversalInputContract Edge, RootedPageSources.Lookup Lookup, Dictionary<string, PageOwners> Requests)
+        IEnumerable<RelationQueryTraversalInputContract> Schedule(
+            IGrouping<RootedPageSources.Read, RelationQueryTraversalInputContract> group)
+        {
+            // Only split a sole first provider when it already has another batch alongside
+            // independent readers. Moving terminal requests there must not add a round trip.
+            if (inputs.Count != 1 || limits.ConcurrentReads == 1
+                || group.Count() < 2 || group.Count() == pending.Count)
+                return group;
+
+            var ready = group.Select(edge => edge.Result).ToHashSet();
+            HashSet<ValueBindingId> parents = [];
+            HashSet<RootedPageSources.Read> next = [];
+            foreach (var edge in pending)
+            {
+                if (!ready.Contains(edge.From)) continue;
+                parents.Add(edge.From);
+                next.Add(readers[types[edge.ResultShape]]);
+            }
+            return next.Count > 1 && next.Count <= limits.ConcurrentReads && next.Contains(group.Key)
+                ? group.Where(edge => parents.Contains(edge.Result)) : group;
+        }
+
+        static string[] SortedKeys(IEnumerable<string> distinctKeys)
+        {
+            // Both sources already enforce ordinal uniqueness. Each reader owns
+            // its copy, so sorting needs neither stable ties nor a second buffer.
+            var keys = distinctKeys.ToArray();
+            Array.Sort(keys, StringComparer.Ordinal);
+            return keys;
+        }
+
+        (RelationQueryTraversalInputContract Edge, RootedPageSources.Lookup Lookup, Dictionary<string, PageOwners>? Requests)
             Prepare(RelationQueryTraversalInputContract edge)
         {
             var retain = retainDependency?.Invoke(edge.Input.Id) ?? true;
-            // One request map per input. Its owners already identify unique (input, key, root)
-            // triples, including repeated visits to an absent target.
-            var requests = new Dictionary<string, PageOwners>();
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
+            // A direct inverse edge requests each admitted root exactly once, even
+            // when it has no children. Null requests tells Attach to use the root set.
+            if (inverse && edge.From == contract.Sources[0].Binding && !retain)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (identities.Count > limits.Dependencies - dependencyCount)
+                    throw new InvalidOperationException("Page dependency limit exceeded.");
+                dependencyCount += identities.Count;
+                return (edge, new(types[edge.ResultShape], SortedKeys(identities)), null);
+            }
+
             var parents = inputs[edge.From];
+            var reference = inverse ? default : SnapshotKey.ForPath(parents.Rows.Layout, edge.Definition.SourceReference);
+            // One lookup key at most per parent. Bound the reservation for sparse
+            // references and large batches whose parents share just a few keys.
+            var requests = new Dictionary<string, PageOwners>(Math.Min(parents.Rows.Length, 128));
             for (var i = 0; i < parents.Rows.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var parent = parents.Rows[i];
-                var key = inverse ? parent.Id : Reference(parent.Value, edge);
+                var key = inverse ? parent.Id : Reference(parent.Value, edge, reference);
                 if (key is null)
                     continue;
                 var owners = parents.Owners(i);
@@ -239,22 +301,38 @@ public sealed partial class RootedRelation<TResult>
                     (dependencies ??= []).Add(new(root, edge.Input.Id, key));
             }
 
-            return (edge, new(types[edge.ResultShape], requests.Keys.Order(StringComparer.Ordinal).ToArray()), requests);
+            return (edge, new(types[edge.ResultShape], SortedKeys(requests.Keys)), requests);
         }
 
-        void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, PageOwners> requests)
+        void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, PageOwners>? requests)
         {
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
-            var rows = sources.Snapshot(edge.Input.Id);
-            var owners = new PageOwners[rows.Length];
+            var rows = sources.PageRows(edge.Input.Id);
+            var reference = inverse ? SnapshotKey.ForPath(rows.Layout, edge.Definition.SourceReference) : default;
+            // Inverse rows feed collection grouping. Forward owners are consumed
+            // only by downstream edges, which must still be pending at this point.
+            var needsOwners = inverse;
+            if (!inverse)
+            {
+                foreach (var child in pending)
+                {
+                    if (child.From != edge.Result) continue;
+                    needsOwners = true;
+                    break;
+                }
+            }
+            var owners = needsOwners ? new PageOwners[rows.Length] : Array.Empty<PageOwners>();
             for (var i = 0; i < rows.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var (id, value) = rows[i];
-                var key = inverse ? Reference(value, edge) : id;
-                if (key is null || !requests.TryGetValue(key, out var affected))
+                var key = inverse ? Reference(value, edge, reference) : id;
+                PageOwners affected;
+                if (requests is null && key is not null && identities.Contains(key))
+                    affected = new(key);
+                else if (requests is null || key is null || !requests.TryGetValue(key, out affected))
                     throw new InvalidOperationException($"Reader for {edge.Input.Id.Value} returned a row outside its requested keys.");
-                owners[i] = affected;
+                if (needsOwners) owners[i] = affected;
             }
             inputs.Add(edge.Result, new(rows, owners));
         }
@@ -263,17 +341,12 @@ public sealed partial class RootedRelation<TResult>
         // Validate source coverage and placement even when projection bypasses the interpreter.
         var prepared = sources.PrepareEvaluation(Definition);
         // Reuse the admitted page on fallback. Neither provider reads nor dependencies are replayed.
-        if (!NeedsEvaluationTelemetry && independent.Value?.TryProject(inputs, limits.ExecutionRows, cancellationToken) is { } projected)
-        {
-            var documents = new TResult[projected.Length];
-            for (var i = 0; i < projected.Length; i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                documents[i] = ToDto(projected[i]);
-            }
+        if (!NeedsEvaluationTelemetry &&
+            independent.Value?.TryProject(inputs, limits.ExecutionRows, cancellationToken, typed, this) is { } documents)
             return new(documents, retained, identities);
-        }
 
+        if (RequireDirect)
+            throw new InvalidOperationException("Benchmark encountered a page requiring general evaluation.");
         // Only canonical evaluation needs portable, sorted evidence. Reuse validated
         // observations so fallback never re-enumerates roots or reads CLR members again.
         var evaluator = prepared.Bind();
@@ -293,16 +366,19 @@ public sealed partial class RootedRelation<TResult>
             : throw new InvalidOperationException("A direct child must belong to exactly one root.");
     }
 
-    // Keep the admitted snapshot authoritative. Only traversal owners need parallel storage.
-    sealed class PageInput(ImmutableArray<(string Id, ObservationValue Value)> rows, PageOwners[]? owners)
+    // Keep the admitted snapshot authoritative. Only consumers of ownership need parallel storage.
+    sealed class PageInput(AdmittedRows rows, PageOwners[]? owners)
     {
-        public ImmutableArray<(string Id, ObservationValue Value)> Rows => rows;
+        public AdmittedRows Rows => rows;
         public PageOwners Owners(int index) => owners is null ? new(rows[index].Id) : owners[index];
     }
 
-    static string? Reference(ObservationValue value, RelationQueryTraversalInputContract edge)
+    static string? Reference(ObservationValue value, RelationQueryTraversalInputContract edge, SnapshotKey reference = default) =>
+        reference.TryRead(value, edge.Definition.SourceReference, out var key) ? ReferenceKey(key) : null;
+
+    static string? ReferenceKey(ObservationValue key)
     {
-        if (!value.TryGetField(edge.Definition.SourceReference, out var key) || key.Kind == ObservationValueKind.Null)
+        if (key.Kind == ObservationValueKind.Null)
             return null;
         if (key.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(key.String))
             throw new NotSupportedException("Page reads require scalar string relationship keys.");

@@ -5,7 +5,11 @@ using Cohesive.Relations.IR;
 
 namespace Cohesive.Adapters.Postgres;
 
-internal sealed record SourceQuery(string Single, string Multiple);
+internal sealed record SourceQuery(string Single, string Multiple)
+{
+    // Derived execution hint. Keep it out of the serialized view revision.
+    internal bool DirectOwner { get; init; }
+}
 
 public sealed partial class PostgresRootedTables<TRoot>
 {
@@ -16,10 +20,18 @@ public sealed partial class PostgresRootedTables<TRoot>
     /// Unsupported paths retain stored dependencies. Requires indexed source keys, stable mappings
     /// and reliable delivery of every owner change including both images of a move. A delayed event
     /// can leave the previous owner stale until that event arrives. Rebuild before switching writers.</summary>
-    public PostgresRootedTables<TRoot> UseSourceLookups()
+    public PostgresRootedTables<TRoot> UseSourceLookups() => UseSourceLookups(false);
+
+    bool separateDocuments;
+
+    /// <summary>As UseSourceLookups(), optionally isolate documents when every traversal
+    /// can use source lookups. Initialize and rebuild before switching writers.
+    /// Mixed plans continue to use the standard document and dependency tables.</summary>
+    public PostgresRootedTables<TRoot> UseSourceLookups(bool separateDocuments)
     {
         if (built) throw new InvalidOperationException("The view is already bound.");
         sourceLookups = true;
+        this.separateDocuments = separateDocuments;
         return this;
     }
 
@@ -95,7 +107,8 @@ public sealed partial class PostgresRootedTables<TRoot>
             }
             string Page(string parameter) => $"select distinct {id} from {from} " +
                 $"where {lookup}={parameter} and {cursor} order by {id} limit $3";
-            queries.Add(edge.Input.Id.Value, new(Page("$2"), Page("any($2)")));
+            queries.Add(edge.Input.Id.Value, new(Page("$2"), Page("any($2)"))
+                { DirectOwner = edge.From == root && edge.Input.Direction == RelationshipTraversalDirection.Inverse });
         }
         return queries.ToImmutable();
     }

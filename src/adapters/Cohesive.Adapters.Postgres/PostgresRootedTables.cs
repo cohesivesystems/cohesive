@@ -149,7 +149,7 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
             reader.Map, documentId, limits, schema, storageSchema, operatorDataSource: operatorDataSource)
         {
             GroupDependenciesByRoot = grouped,
-            SourceQueries = CompileSourceQueries(relation, reader.Fields)
+            SourceStorage = (CompileSourceQueries(relation, reader.Fields), separateDocuments)
         };
         built = true;
         return view;

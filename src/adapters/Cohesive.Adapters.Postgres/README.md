@@ -1146,3 +1146,24 @@ Serve from the source until StatusAsync reports a nonzero Active. Applications t
 during source outages should retain the active routing decision or read the published alias directly.
 A fixed parent is still required for WatchThrough. A changing assignment table needs its own
 invalidation strategy.
+
+### Retiring source-backed generations
+
+`UseSourceLookups(separateDocuments: true)` places documents in
+`cohesive_root_source_documents` when every traversal uses source lookups.
+The generation foreign key still cascades on retirement and abort. PostgreSQL
+can delete the generation's documents without probing the dependency table
+for each root. Any stored traversal keeps the whole view on the standard
+tables with the existing document and dependency foreign keys.
+
+A newly registered source-only generation inserts its first scan pages
+directly. Registration must return the proposed generation ID. A resumed
+scan, replay or live update can revisit a root and still uses an upsert.
+Page writes and checkpoint advancement commit together. A duplicate on a
+fresh scan fails the page and leaves the previous checkpoint intact.
+
+The parameterless call retains existing storage. To switch, run
+`InitializeAsync` on the new binding to install the additional table, then
+`BackfillAsync`. Keep serving the published revision until cutover and rebind
+readers and writers on publication. The first switch still retires the old
+table's rows. Switching back also requires a rebuild.
