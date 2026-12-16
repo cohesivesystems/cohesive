@@ -10,6 +10,9 @@ namespace Cohesive.Processes.IR;
 /// <summary>Stable diagnostic codes emitted by <see cref="ProcessDefinitionValidator"/>.</summary>
 public static class ProcessDefinitionDiagnosticCodes
 {
+    /// <summary>Returning rejections requires an atomic scope and no commit receipt.</summary>
+    public const string InvalidRejectionPolicy = "processes.ir.invalidRejectionPolicy";
+
     /// <summary>A required Process IR member is missing.</summary>
     public const string RequiredMemberMissing = "processes.ir.requiredMemberMissing";
 
@@ -87,6 +90,9 @@ public static class ProcessDefinitionDiagnosticCodes
 
     /// <summary>A Request terminal outcome identity is missing or duplicated.</summary>
     public const string RequestOutcomeInvalid = "processes.ir.requestOutcomeInvalid";
+
+    /// <summary>Scoped request provenance conflicts with its receipt binding.</summary>
+    public const string CompensationSiteInvalid = "processes.ir.compensationSiteInvalid";
 
     /// <summary>A Request branch selects an outcome absent from the exact Request contract.</summary>
     public const string RequestOutcomeUnknown = "processes.ir.requestOutcomeUnknown";
@@ -199,6 +205,9 @@ public static class ProcessDefinitionDiagnosticCodes
     /// <summary>A cancellation-finalizer declaration is duplicated, graph-reachable, or contract-incompatible.</summary>
     public const string CancellationFinalizerInvalid = "processes.ir.cancellationFinalizerInvalid";
 
+    /// <summary>Receipt cancellation is incomplete or incompatible with the Process topology.</summary>
+    public const string ReceiptCancellationInvalid = "processes.ir.receiptCancellationInvalid";
+
     /// <summary>Durable recurrence limits are non-positive or internally inconsistent.</summary>
     public const string RecurrencePolicyInvalid = "processes.ir.recurrencePolicyInvalid";
 
@@ -257,11 +266,12 @@ public static class ProcessDefinitionValidator
     internal static DocumentValidationResult Validate(
         ProcessDefinition definition,
         ProcessDefinitionValidationContext? context,
-        ExecutionDefinitionReference currentDefinition)
+        ExecutionDefinitionReference currentDefinition,
+        Action<ProcessCompensationIndex>? capture = null)
     {
         ArgumentNullException.ThrowIfNull(definition);
         ArgumentNullException.ThrowIfNull(currentDefinition);
-        return new ValidationContext(definition, context, currentDefinition).Validate();
+        return new ValidationContext(definition, context, currentDefinition).Validate(capture);
     }
 
     sealed class ValidationContext(
@@ -278,6 +288,7 @@ public static class ProcessDefinitionValidator
         readonly Dictionary<ProcessEdgeId, string> edgeLocations = [];
         readonly List<EdgeInfo> edges = [];
         readonly Dictionary<ValueBindingId, BindingInfo> bindings = [];
+        readonly Dictionary<ExecutionNodeId, RequestContractReference> corrections = [];
         readonly Dictionary<ValueBindingId, string> localBindings = [];
         readonly List<ExpressionInfo> expressions = [];
         readonly List<RecurrenceDecisionExpressionInfo> recurrenceDecisionExpressions = [];
@@ -288,7 +299,7 @@ public static class ProcessDefinitionValidator
         readonly List<ChildReferenceInfo> childReferences = [];
         readonly List<NodeInfo> cancellationFinalizers = [];
 
-        public DocumentValidationResult Validate()
+        public DocumentValidationResult Validate(Action<ProcessCompensationIndex>? capture = null)
         {
             ValidateDefinition();
             ValidateProcessDependencies();
@@ -296,6 +307,10 @@ public static class ProcessDefinitionValidator
             ValidateGraph();
             ValidateBindingFlowAndExpressions();
             ValidateRequestObligationFlow();
+            // Reuse validated edges, including cancellation exits. No second
+            // traversal of the language or inference from generated names.
+            if (capture != null && nodes.Values.Any(n => n.Node is RequestProcessNode { Compensation: not null }))
+                capture(new(corrections, edges.ToLookup(e => e.Source, e => e.Edge.Target)));
             diagnostics.Sort(DocumentValidationDiagnosticComparer.Ordinal);
             return DocumentValidationResult.FromDiagnostics(diagnostics);
         }
@@ -305,6 +320,8 @@ public static class ProcessDefinitionValidator
             ValidateContract(definition.Input, "/input");
             ValidateContract(definition.Result, "/result");
             ValidateEnum(definition.RecoveryPolicy, "/recoveryPolicy");
+            if (definition.AtomicIsolation is { } isolation)
+                ValidateEnum(isolation, "/atomicIsolation");
 
             if (definition.Nodes.IsDefaultOrEmpty)
             {
@@ -331,6 +348,16 @@ public static class ProcessDefinitionValidator
                 if (node is CancellationFinalizerProcessNode)
                     cancellationFinalizers.Add(new(node, location));
             }
+
+            if (nodes.Values.Any(info => info.Node is JoinProcessNode { OnCancellation: not null } ||
+                    info.Node is RequestProcessNode request && !request.Outcomes.IsDefaultOrEmpty &&
+                    request.Outcomes.Any(branch => branch?.OnCancellation != null)) &&
+                nodes.Values.Any(info => info.Node is ForEachPartitionProcessNode or InvokeProcessProcessNode ||
+                    info.Node is ForkProcessNode fork && (!nodes.TryGetValue(fork.Join, out var target) ||
+                        target.Node is not JoinProcessNode { OnCancellation: not null })))
+                Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
+                    "Receipt cancellation permits only settled compensation groups and no partitions or child invocations.",
+                    "/nodes");
 
             if (cancellationFinalizers.Count > 1)
             {
@@ -511,6 +538,10 @@ public static class ProcessDefinitionValidator
 
         void ValidateInvocation(InvokeTransitionProcessNode invocation, string location)
         {
+            if (invocation.ReturnRejection && (definition.AtomicIsolation is null || invocation.Receipt is not null))
+                Error(ProcessDefinitionDiagnosticCodes.InvalidRejectionPolicy,
+                    "Returning a rejection requires an atomic Process without a receipt on this invocation.",
+                    Child(location, "returnRejection"));
             var link = ResolveDefinition(
                 invocation.Transition,
                 ProcessDefinitionLinkKind.Transition,
@@ -911,6 +942,43 @@ public static class ProcessDefinitionValidator
             return [.. identities.Keys];
         }
 
+        void ValidateSite(RequestProcessNode node, ProcessCompensationSite site, string location)
+        {
+            bool valid = !string.IsNullOrWhiteSpace(site.Scope.Value)
+                && (site.NestedScope == null || !string.IsNullOrWhiteSpace(site.NestedScope))
+                && Enum.IsDefined(site.Trigger)
+                && (site.Corrects == null) == (site.Trigger == ProcessCompensationTrigger.None);
+            if (site.Corrects is { } id)
+            {
+                valid &= nodes.TryGetValue(id, out var info)
+                    && info.Node is RequestProcessNode { Compensation: { Corrects: null } source } forward
+                    && source.Scope == site.Scope && source.NestedScope == site.NestedScope
+                    && UsesReceipt(node.Payload, forward);
+                if (valid && !corrections.TryAdd(id, node.Contract) && corrections[id] != node.Contract)
+                {
+                    Error(ProcessDefinitionDiagnosticCodes.CompensationSiteInvalid,
+                        "Every recovery path for the same effect must use the same correction protocol.",
+                        Child(location, "contract"), subject: node.Id.Value);
+                    return;
+                }
+            }
+
+            if (!valid)
+                Error(ProcessDefinitionDiagnosticCodes.CompensationSiteInvalid,
+                    "A scoped correction must consume the exact receipt of its declared forward request in the same scope.",
+                    Child(location, "compensation"), subject: node.Id.Value);
+
+            static bool UsesReceipt(Expr payload, RequestProcessNode forward) => payload switch
+            {
+                CallExpr { Function: ExprFunctionNames.RequireValue, Arguments: [BindingExpr settled] } =>
+                    forward.SettledResult?.Binding == settled.Binding,
+                BindingExpr receipt => !forward.Outcomes.IsDefaultOrEmpty && forward.Outcomes.Any(branch =>
+                    branch?.Continuation?.Output?.Binding == receipt.Binding ||
+                    branch?.OnCancellation?.Output?.Binding == receipt.Binding),
+                _ => false
+            };
+        }
+
         void ValidateRequest(
             ProcessNode owner,
             ProcessRequestSemanticView request,
@@ -965,6 +1033,33 @@ public static class ProcessDefinitionValidator
                 return;
             }
 
+            if (owner is RequestProcessNode { Compensation: { } site } scoped)
+                ValidateSite(scoped, site, location);
+            var settled = (owner as RequestProcessNode)?.SettledResult;
+            if (settled is not null)
+            {
+                var path = Child(location, "settledResult");
+                RegisterBinding(settled, path, owner.Id, edge: null);
+                if (contract is not null)
+                {
+                    var declarations = contract.Response.TerminalOutcomes;
+                    var results = declarations.OfType<RequestResultDefinition>().ToArray();
+                    if (results.Length != 1 || declarations.Any(o => o is not (RequestResultDefinition or RequestFailureDefinition))
+                        || results[0].Schema.Contract is not { Presence: FieldPresence.Required, Nullability: FieldNullability.NonNullable } result
+                        || settled.Contract != RequestProcessNode.SettlementContract(result))
+                        Error(ProcessDefinitionDiagnosticCodes.OutputContractMismatch,
+                            "A settled request must bind the nullable form of one required result and accept only definitive refusals.",
+                            path, subject: owner.Id.Value);
+                }
+            }
+
+            var compensating = request.Outcomes.Any(branch => branch?.OnCancellation != null);
+            if (compensating && (owner is not RequestProcessNode || cancellationFinalizers.Count != 0 ||
+                definition.AtomicIsolation != null || definition.RecoveryPolicy != ProcessRecoveryPolicy.ContinueAttempt ||
+                request.Outcomes.Any(branch => branch?.OnCancellation == null)))
+                Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
+                    "Receipt cancellation requires a continuing, non-atomic ordinary Request with cancellation routes for every outcome and no child finalizer.",
+                    location, subject: owner.Id.Value);
             Dictionary<RequestTerminalOutcomeId, string> outcomes = [];
             HashSet<RequestTerminalOutcomeId> observed = [];
             for (var index = 0; index < request.Outcomes.Length; index++)
@@ -1010,11 +1105,18 @@ public static class ProcessDefinitionValidator
                     observed.Add(branch.Outcome);
                 }
 
-                RegisterContinuation(
+                var normal = RegisterContinuation(
                     branch.Continuation,
                     Child(branchLocation, "continuation"),
                     owner.Id,
                     expected);
+                if (settled is not null) normal?.ProducedBindings.Add(settled.Binding);
+                if (branch.OnCancellation is { } recovery)
+                {
+                    var path = Child(branchLocation, "onCancellation");
+                    var alternate = RegisterContinuation(recovery, path, owner.Id, expected);
+                    if (settled is not null) alternate?.ProducedBindings.Add(settled.Binding);
+                }
             }
 
             if (contract is null)
@@ -1473,6 +1575,17 @@ public static class ProcessDefinitionValidator
                         expected: ProcessJoinTieBreak.BranchIdentity.ToString(),
                         observed: join.Policy.TieBreak.ToString());
                 }
+            }
+            if (join.OnCancellation is { } recovery)
+            {
+                RegisterEdge(recovery.Edge, Child(location, "onCancellation/edge"), join.Id);
+                if (recovery.Role is not (ProcessGroupRole.Forward or ProcessGroupRole.Correction)
+                    || join.Policy?.Mode != ProcessJoinMode.All || join.Result != null
+                    || cancellationFinalizers.Count != 0 || definition.AtomicIsolation != null
+                    || definition.RecoveryPolicy != ProcessRecoveryPolicy.ContinueAttempt)
+                    Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
+                        "Group cancellation requires a continuing non-atomic Process, a forward or correction all-join and no child finalizer.",
+                        location, subject: join.Id.Value);
             }
             var next = RegisterEdge(join.Next, Child(location, "next"), join.Id);
             if (join.Result is null)
@@ -2285,11 +2398,50 @@ public static class ProcessDefinitionValidator
             }
         }
 
+        // Recovery decisions may skip absent receipts, but can never resume forward
+        // work. Each request and join contributes its own cancellation roots.
+        void ValidateRecoveryRoutes(Dictionary<ExecutionNodeId, ImmutableArray<EdgeInfo>> outgoing)
+        {
+            Queue<ExecutionNodeId> pending = new();
+            foreach (var info in nodes.Values)
+            {
+                if (info.Node is JoinProcessNode { OnCancellation.Edge: { } route })
+                    pending.Enqueue(route.Target);
+                if (info.Node is RequestProcessNode request && !request.Outcomes.IsDefaultOrEmpty)
+                    foreach (var branch in request.Outcomes)
+                        if (branch?.OnCancellation?.Edge is { } edge) pending.Enqueue(edge.Target);
+            }
+            HashSet<ExecutionNodeId> seen = [];
+            while (pending.TryDequeue(out var id))
+            {
+                if (!seen.Add(id) || !nodes.TryGetValue(id, out var info)) continue;
+                switch (info.Node)
+                {
+                    case ReturnProcessNode or FailProcessNode:
+                    case RequestProcessNode request when !request.Outcomes.IsDefaultOrEmpty
+                        && request.Outcomes.All(o => o?.OnCancellation != null):
+                    case ForkProcessNode fork when nodes.TryGetValue(fork.Join, out var join)
+                        && join.Node is JoinProcessNode { OnCancellation.Role: ProcessGroupRole.Correction }:
+                        break;
+                    case ChoiceProcessNode:
+                        if (outgoing.TryGetValue(id, out var choices))
+                            foreach (var choice in choices) pending.Enqueue(choice.Edge.Target);
+                        break;
+                    default:
+                        Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
+                            "A cancellation route must end or continue with a cancellation-aware request or correction group.",
+                            info.Location, subject: id.Value);
+                        break;
+                }
+            }
+        }
+
         void ValidateGraph()
         {
             var outgoing = edges
                 .GroupBy(static edge => edge.Source)
                 .ToDictionary(static group => group.Key, static group => group.ToImmutableArray());
+            ValidateRecoveryRoutes(outgoing);
             var reachable = FindReachable(outgoing);
             foreach (var node in nodes)
             {
@@ -2438,6 +2590,28 @@ public static class ProcessDefinitionValidator
                             relatedLocations: [Child(joinInfo.Location, "fork")]);
                     }
 
+                    if (join.OnCancellation != null)
+                    {
+                        // A deferred-admission cut could otherwise park the process
+                        // between members without any active receipt to settle.
+                        if (fork.Limits?.MaximumStartsPerActivation < fork.Branches.Length)
+                            Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
+                                "A cancellable group must allow every branch to start within one activation.",
+                                pair.Value.Location, subject: fork.Id.Value);
+                        HashSet<ExecutionNodeId> members = [];
+                        foreach (var member in fork.Branches)
+                        {
+                            if (member?.Start is not { } start || !members.Add(start.Target)
+                                || !nodes.TryGetValue(start.Target, out var entry)
+                                || entry.Node is not RequestProcessNode { SettledResult: not null } request
+                                || request.Outcomes.IsDefaultOrEmpty
+                                || request.Outcomes.Any(o => o?.Continuation?.Edge?.Target != join.Id
+                                    || o?.Continuation?.Output != null || o?.OnCancellation != null))
+                                Error(ProcessDefinitionDiagnosticCodes.ReceiptCancellationInvalid,
+                                    "Each cancellable branch must settle one distinct request directly at the common join.",
+                                    joinInfo.Location, subject: join.Id.Value);
+                        }
+                    }
                     ValidateJoinThreshold(join, joinInfo.Location, fork.Branches.Length);
                     var branchAnalyses = ImmutableArray.CreateBuilder<BranchLineageInfo>(fork.Branches.Length);
                     var ownedIngress = new HashSet<EdgeInfo>();
@@ -2975,7 +3149,20 @@ public static class ProcessDefinitionValidator
                 expectation,
                 ProcessExpressionLanguage.Capabilities,
                 diagnosticLocation: location));
-            diagnostics.AddRange(analysis.Validation.Diagnostics);
+            if (analysis.Validation.Diagnostics.IsEmpty)
+                return;
+
+            // Preserve canonical codes and evidence. A node ID alone rarely identifies a field in authored code.
+            var paths = analysis.FieldUses.Select(use => use.Requirement.Path.ToString()).Distinct(StringComparer.Ordinal);
+            var fields = string.Join(", ", paths);
+            var context = fields.Length == 0 ? owner.Value : $"{owner.Value} ({fields})";
+            foreach (var diagnostic in analysis.Validation.Diagnostics)
+            {
+                var hint = expectedBoolean && expression is FieldExpr && diagnostic.Code == ExprAnalysisDiagnosticCodes.ResultTypeMismatch
+                    ? " For an optional flag, compare with true explicitly if null should not match."
+                    : "";
+                diagnostics.Add(diagnostic with { Message = $"{context}: {diagnostic.Message}{hint}" });
+            }
         }
 
         void ValidateRequestObligationFlow()

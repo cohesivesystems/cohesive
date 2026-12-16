@@ -157,6 +157,18 @@ public static class DurableTaskProcessTargetProfile
                 "canonical-control-over-external-events",
                 ["canonical-control-state-receipts-intents", "external-event", "custom-status"]),
             ComposedGuarantee(
+                ProcessInterpreterGuarantees.SettledRequestResult,
+                "bind-settled-request-at-join",
+                ["canonical-request-state", "sequential-interpreter"]),
+            ComposedGuarantee(
+                ProcessInterpreterGuarantees.ParallelReceiptCancellation,
+                "settle-issued-siblings-before-recovery",
+                ["canonical-request-state", "canonical-control-state", "sequential-interpreter"]),
+            ComposedGuarantee(
+                ProcessInterpreterGuarantees.ReceiptCancellation,
+                "settle-emitted-request-before-cancellation",
+                ["canonical-request-state", "external-event", "canonical-control-state"]),
+            ComposedGuarantee(
                 ProcessInterpreterGuarantees.DurableRequestRecovery,
                 "canonical-request-recovery",
                 ["activity", "canonical-request-state", "durable-timer", "external-event"]),
@@ -198,6 +210,7 @@ public static class DurableTaskProcessTargetProfile
                 "recovery-ContinuationRestoration", ["orchestration-history", "canonical-continuation"]),
             UnavailableGuarantee(ProcessInterpreterGuarantees.TransitionReceiptReplay, "external-transition-TransitionReceiptReplay"),
             UnavailableGuarantee(ProcessInterpreterGuarantees.TransitionEffectFencing, "external-transition-TransitionEffectFencing"),
+            UnavailableGuarantee(ProcessInterpreterGuarantees.TypedTransitionRejection, "typed-transition-rejection"),
             UnavailableGuarantee(
                 ProcessInterpreterGuarantees.WholeDefinitionAtomicity,
                 "multi-resource-atomicity")
@@ -291,6 +304,18 @@ public static class DurableTaskProcessTargetProfile
                 "canonical-lifecycle-control",
                 ["sequential-interpreter", "canonical-control-state", "external-event", "custom-status"]),
             ExecutableComposedGuarantee(
+                ProcessInterpreterGuarantees.SettledRequestResult,
+                "bind-settled-request-at-join",
+                ["canonical-request-state", "sequential-interpreter"]),
+            ExecutableComposedGuarantee(
+                ProcessInterpreterGuarantees.ParallelReceiptCancellation,
+                "settle-issued-siblings-before-recovery",
+                ["canonical-request-state", "canonical-control-state", "sequential-interpreter"]),
+            ExecutableComposedGuarantee(
+                ProcessInterpreterGuarantees.ReceiptCancellation,
+                "settle-emitted-request-before-cancellation",
+                ["canonical-request-state", "external-event", "canonical-control-state"]),
+            ExecutableComposedGuarantee(
                 ProcessInterpreterGuarantees.DurableRequestRecovery,
                 "canonical-request-recovery",
                 ["durable-operation-reference-executor", "durable-timer", "external-event"]),
@@ -332,6 +357,7 @@ public static class DurableTaskProcessTargetProfile
                 "recovery-ContinuationRestoration", ["orchestration-history", "canonical-continuation"]),
             ExecutableUnavailableGuarantee(ProcessInterpreterGuarantees.TransitionReceiptReplay, "external-transition-TransitionReceiptReplay"),
             ExecutableUnavailableGuarantee(ProcessInterpreterGuarantees.TransitionEffectFencing, "external-transition-TransitionEffectFencing"),
+            ExecutableUnavailableGuarantee(ProcessInterpreterGuarantees.TypedTransitionRejection, "typed-transition-rejection"),
             ExecutableUnavailableGuarantee(
                 ProcessInterpreterGuarantees.WholeDefinitionAtomicity,
                 "multi-resource-atomicity")

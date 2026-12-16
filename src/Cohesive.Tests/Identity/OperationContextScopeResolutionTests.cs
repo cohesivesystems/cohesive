@@ -17,6 +17,29 @@ public sealed class OperationContextScopeResolutionTests
         );
 
     [Fact]
+    public void TryGetIdentityContext_SuccessMakesActorAvailable()
+    {
+        var context = OperationContext.Create().WithIdentityContext(new IdentityContext(Actor));
+
+        if (!context.TryGetIdentityContext(out var identity))
+            throw new InvalidOperationException("Expected the attached identity.");
+
+        Assert.Equal(Actor, identity.Actor);
+    }
+
+    [Fact]
+    public void TryGetIdentityContext_RejectsMissingNullAndWrongType()
+    {
+        var context = OperationContext.Create();
+        const string key = OperationContextIdentityExtensions.IdentityContextItemKey;
+        foreach (var candidate in new[] { context, context.WithItem(key, null), context.WithItem(key, "invalid") })
+        {
+            Assert.False(candidate.TryGetIdentityContext(out var identity));
+            Assert.Null(identity);
+        }
+    }
+
+    [Fact]
     public void ResolveSelectedScopes_ThrowsWithScopeNameWhenSelectionIsMissing()
     {
         var context = CreateContext(effectiveScopes: []);

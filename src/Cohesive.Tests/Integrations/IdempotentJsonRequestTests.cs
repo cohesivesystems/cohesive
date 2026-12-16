@@ -25,6 +25,45 @@ public sealed class IdempotentJsonRequestTests
             Task.FromResult(send(request));
     }
 
+    [Fact]
+    public async Task OriginalInputProjectsBothNewAndReconciledResponsesWithoutSubmittingOnLookup()
+    {
+        int submits = 0;
+        using var client = new HttpClient(new Transport(request =>
+        {
+            if (request.Method == HttpMethod.Get && submits == 0) return new(HttpStatusCode.NotFound);
+            if (request.Method == HttpMethod.Post) submits++;
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { id = "123" }) };
+        })) { BaseAddress = new("https://partner.test") };
+        var binding = new Partner().Reserve.BindIdempotentJson<Wire>(client, "reserve", "lookup",
+            (input, wire) => new Receipt($"{input.Sku}/{wire.Id}"));
+        var intent = new Intent("widget");
+        await Assert.ThrowsAsync<NotSupportedException>(() => binding.LookupAsync("key"));
+        Assert.False((await binding.LookupForInputAsync("key", intent)).Found);
+        Assert.Equal(0, submits);
+        var expected = new Receipt("widget/123");
+        Assert.Equal(expected, await binding.ExecuteAsync("key", intent));
+        Assert.Equal(expected, await binding.ExecuteAsync("key", intent));
+        Assert.Equal(expected, (await binding.LookupForInputAsync("key", intent)).Result);
+        Assert.Equal(1, submits);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{}")]
+    public async Task ProjectedLookupRejectsMissingWireOrMappedReceiptWithoutPosting(string json)
+    {
+        using var client = new HttpClient(new Transport(request =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return new(HttpStatusCode.OK) { Content = new StringContent(json) };
+        })) { BaseAddress = new("https://partner.test") };
+        var binding = new Partner().Reserve.BindIdempotentJson<Wire>(client, "reserve", "lookup", (_, _) => null!);
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(() => binding.ExecuteAsync("key", new("widget")));
+    }
+
+    public sealed record Wire(string Id);
+
     public sealed record Decline(string Code);
 
     [Theory]

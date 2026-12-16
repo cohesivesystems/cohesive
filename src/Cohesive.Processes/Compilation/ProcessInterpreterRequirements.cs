@@ -92,6 +92,15 @@ public static class ProcessInterpreterGuarantees
     /// <summary>Preserve durable Request dispatch, recovery, arbitration, reconciliation, and terminal obligations.</summary>
     public static ProcessInterpreterRequirementKey DurableRequestRecovery { get; } = Guarantee("durableRequestRecovery");
 
+    /// <summary>Bind a typed nullable result from a definitively settled request.</summary>
+    public static ProcessInterpreterRequirementKey SettledRequestResult { get; } = Guarantee("settledRequestResult");
+
+    /// <summary>Drain all issued siblings and select the declared cancellation exit at an all-join.</summary>
+    public static ProcessInterpreterRequirementKey ParallelReceiptCancellation { get; } = Guarantee("parallelReceiptCancellation");
+
+    /// <summary>Settle a pending receipt and follow its declared cancellation continuation before closing control.</summary>
+    public static ProcessInterpreterRequirementKey ReceiptCancellation { get; } = Guarantee("receiptCancellation");
+
     /// <summary>Preserve external-effect identity and require idempotency or authored reconciliation when delivery repeats.</summary>
     public static ProcessInterpreterRequirementKey ExternalEffectDelivery { get; } = Guarantee("externalEffectDelivery");
 
@@ -112,6 +121,9 @@ public static class ProcessInterpreterGuarantees
 
     /// <summary>Preserve an explicitly requested whole-definition atomic scope.</summary>
     public static ProcessInterpreterRequirementKey WholeDefinitionAtomicity { get; } = Guarantee("wholeDefinitionAtomicity");
+
+    /// <summary>Explicitly selected atomic invocations can continue with their declared rejection outcomes.</summary>
+    public static ProcessInterpreterRequirementKey TypedTransitionRejection { get; } = Guarantee("typedTransitionRejection");
 
     /// <summary>Retain observational read attempts, deadlines and final evidence across restart.</summary>
     public static ProcessInterpreterRequirementKey DurableReadProgress { get; } = Guarantee("durableReadProgress");
@@ -138,6 +150,9 @@ public static class ProcessInterpreterGuarantees
         InputAdmissionAndDisposition,
         LifecycleControl,
         DurableRequestRecovery,
+        ReceiptCancellation,
+        ParallelReceiptCancellation,
+        SettledRequestResult,
         ExternalEffectDelivery,
         ForkJoinChildLineage,
         BoundedWorkAndRecurrence,
@@ -145,6 +160,7 @@ public static class ProcessInterpreterGuarantees
         StatusTraceAndExplain,
         SensitiveAndOversizedPayloads,
         WholeDefinitionAtomicity,
+        TypedTransitionRejection,
         CheckpointPersistence,
         ContinuationRestoration,
         TransitionReceiptReplay,
@@ -381,6 +397,15 @@ public static class ProcessInterpreterRequirementCollector
                 or ForEachPartitionProcessNode
                 or CancellationFinalizerProcessNode));
 
+        AddWhen(ProcessInterpreterGuarantees.SettledRequestResult,
+            plan.Definition.Nodes.Where(static node => node is RequestProcessNode { SettledResult: not null }));
+
+        AddWhen(ProcessInterpreterGuarantees.ParallelReceiptCancellation,
+            plan.Definition.Nodes.OfType<JoinProcessNode>().Where(join => join.OnCancellation != null));
+
+        AddWhen(ProcessInterpreterGuarantees.ReceiptCancellation,
+            plan.Definition.Nodes.Where(node => plan.HasCancellationRoute(node.Id)));
+
         var externalNodes = plan.EffectSummary.Effects
             .Where(static effect => effect.Kind == ProcessEffectKind.ExternalInteraction)
             .Select(static effect => effect.Node)
@@ -403,6 +428,9 @@ public static class ProcessInterpreterRequirementCollector
             plan.Definition.Nodes.Where(static node => node is ForkProcessNode
                 or ForEachPartitionProcessNode
                 or RepeatAcrossActivationProcessNode));
+
+        AddWhen(ProcessInterpreterGuarantees.TypedTransitionRejection,
+            plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>().Where(static n => n.ReturnRejection));
 
         if (plan.Options.AtomicScope == ProcessAtomicScopeDemand.WholeDefinition)
         {

@@ -1,11 +1,13 @@
 using Cohesive.Adapters.Sql;
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Model;
 using Cohesive.Storage;
 using Cohesive.Transitions.Model;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace Cohesive.Adapters.Postgres;
 
@@ -152,6 +154,9 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
     readonly PostgresNpgsqlRuntimeBinding runtime;
     readonly PostgresEntityRepositoryMapping mapping;
     readonly PostgresEntityRepositorySql sql;
+    readonly PostgresEntityWriteCommand upsert;
+    readonly PostgresEntityWriteCommand create;
+    readonly PostgresEntityWriteCommand replace;
     readonly ObservationLayout layout;
     readonly int identityOrdinal;
     readonly int partitionOrdinal;
@@ -189,6 +194,9 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         partitionOrdinal = layout.GetOrdinal(mapping.PartitionField);
         ValidateMapping(entityDefinition, mapping);
         sql = PostgresEntityRepositorySql.Create(mapping);
+        upsert = new(sql.Upsert);
+        create = new(sql.CreateIfAbsent);
+        replace = new(sql.Replace);
         BatchCapabilities = new(
             SupportsNativeBatching: true,
             SupportsSamePartitionAtomicity: true,
@@ -287,8 +295,9 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
             return new([], request.Atomicity);
 
         string? requiredPartition = null;
-        foreach (var write in writes)
+        for (var index = 0; index < writes.Count; index++)
         {
+            var write = writes[index];
             ValidateWrite(write);
             if (request.Atomicity != EntityBatchAtomicity.SamePartition)
                 continue;
@@ -336,42 +345,60 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         return new(snapshots, request.Atomicity);
     }
 
-    async Task<EntitySnapshot> UpsertCore(OperationContext context, NpgsqlConnection connection,
+    ValueTask<EntitySnapshot> UpsertCore(OperationContext context, NpgsqlConnection connection,
         NpgsqlTransaction? transaction, EntityWriteRequest write, bool createOnly = false)
     {
-        if (history is null) return await UpsertMapped(context, connection, transaction, write, createOnly).ConfigureAwait(false);
-        if (transaction is not null) return await UpsertWithHistory(context, connection, transaction, write, createOnly).ConfigureAwait(false);
+        if (history is null) return UpsertMapped(context, connection, transaction, write, createOnly);
+        return new(transaction is null
+            ? UpsertInHistoryTransaction(context, connection, write, createOnly)
+            : UpsertWithHistory(context, connection, transaction, write, createOnly));
+    }
+
+    async Task<EntitySnapshot> UpsertInHistoryTransaction(OperationContext context, NpgsqlConnection connection,
+        EntityWriteRequest write, bool createOnly)
+    {
         await using var owned = await connection.BeginTransactionAsync(context.CancellationToken).ConfigureAwait(false);
         var result = await UpsertWithHistory(context, connection, owned, write, createOnly).ConfigureAwait(false);
         await owned.CommitAsync(context.CancellationToken).ConfigureAwait(false);
         return result;
     }
 
-    async Task<EntitySnapshot> UpsertMapped(
+    // Only the inner operation is single-consumer. Await it once inside the repository
+    // so the public Task remains safe to retain and await again after the box is reused.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    async ValueTask<EntitySnapshot> UpsertMapped(
         OperationContext context,
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
         EntityWriteRequest write, bool createOnly = false)
     {
-        var template = createOnly ? sql.CreateIfAbsent
-            : write.ExpectedConcurrencyToken is null ? sql.Upsert : sql.Replace;
-        await using var command = new NpgsqlCommand(
-            template.Text,
-            connection,
-            transaction);
-        AddWriteParameters(command, template, write);
-
-        var token = await command.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false);
-        if (token is not uint transactionId)
+        var plan = createOnly ? create : write.ExpectedConcurrencyToken is null ? upsert : replace;
+        var command = plan.Take();
+        EntitySnapshot snapshot;
+        try
         {
-            throw new ObservationConcurrencyConflictException(
-                $"Observation '{EntityType}:{write.Entity.EntityId.Value}' failed optimistic concurrency validation.");
-        }
+            command.Connection = connection;
+            command.Transaction = transaction;
+            BindWriteParameters(command.Parameters, plan.Template, write);
+            var token = await command.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false);
+            if (token is not uint transactionId)
+            {
+                throw new ObservationConcurrencyConflictException(
+                    $"Observation '{EntityType}:{write.Entity.EntityId.Value}' failed optimistic concurrency validation.");
+            }
 
-        return new(
-            write.Entity,
-            GetPartitionKey(write.Entity),
-            new(transactionId.ToString(CultureInfo.InvariantCulture)));
+            snapshot = new(
+                write.Entity,
+                GetPartitionKey(write.Entity),
+                new(transactionId.ToString(CultureInfo.InvariantCulture)));
+        }
+        catch
+        {
+            command.Dispose();
+            throw;
+        }
+        plan.Return(command);
+        return snapshot;
     }
 
     static void AddReadParameters(
@@ -397,45 +424,41 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         }
     }
 
-    void AddWriteParameters(
-        NpgsqlCommand command,
+    void BindWriteParameters(
+        NpgsqlParameterCollection parameters,
         SqlCommandTemplate template,
         EntityWriteRequest write)
     {
+        var index = 0;
         foreach (var slot in template.Parameters)
         {
-            var bindingName = slot.Binding
+            var name = slot.Binding
                 ?? throw new InvalidOperationException("PostgreSQL entity write templates cannot contain constant parameters.");
-            if (sql.FieldIndexByBinding.TryGetValue(bindingName, out var fieldIndex))
+            if (sql.FieldIndexByBinding.TryGetValue(name, out var fieldIndex))
             {
-                var binding = mapping.Fields[fieldIndex];
-                var observed = write.Entity.Observation.GetField(binding.FieldName);
-                command.Parameters.Add(new NpgsqlParameter
-                {
-                    NpgsqlDbType = PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(binding.ScalarType, array: false),
-                    Value = ToPostgresValue(observed, binding)
-                });
-                continue;
+                var field = mapping.Fields[fieldIndex];
+                var observed = write.Entity.Observation.GetField(field.FieldName);
+                BindField(parameters, index, observed, field);
             }
-
-            switch (bindingName)
-            {
-                case PostgresEntityRepositorySql.ObservationVersionBinding:
-                    command.Parameters.Add(new NpgsqlParameter
-                    {
-                        NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Bigint,
-                        Value = write.Entity.Version
-                    });
-                    break;
-                case PostgresEntityRepositorySql.ExpectedConcurrencyBinding
-                    when write.ExpectedConcurrencyToken is { } expected:
-                    AddXidParameter(command, binding: bindingName, value: expected.Value);
-                    break;
-                default:
-                    throw new InvalidOperationException(
-                        $"PostgreSQL entity write template contains unsupported binding '{bindingName}'.");
-            }
+            else if (name == PostgresEntityRepositorySql.ObservationVersionBinding)
+                Bind<long?>(parameters, index, NpgsqlDbType.Bigint, write.Entity.Version);
+            else if (name == PostgresEntityRepositorySql.ExpectedConcurrencyBinding
+                && write.ExpectedConcurrencyToken is { } expected)
+                Bind<uint?>(parameters, index, NpgsqlDbType.Xid, ParseXid(name, expected.Value));
+            else
+                throw new InvalidOperationException($"PostgreSQL entity write template contains unsupported binding '{name}'.");
+            index++;
         }
+    }
+
+    // The template fixes the CLR type even on a first write of SQL NULL. Nullable
+    // slots also let the command release all inputs before it is published for reuse.
+    static void Bind<T>(NpgsqlParameterCollection parameters, int index, NpgsqlDbType type, T value)
+    {
+        if (index == parameters.Count)
+            parameters.Add(new NpgsqlParameter<T> { NpgsqlDbType = type, TypedValue = value });
+        else
+            ((NpgsqlParameter<T>)parameters[index]).TypedValue = value;
     }
 
     // Canonical storage is retained only as a differential benchmark/reference realization.
@@ -487,7 +510,7 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
     {
         ArgumentNullException.ThrowIfNull(write);
         ArgumentNullException.ThrowIfNull(write.Entity);
-        _ = EntityDefinition.CreateState(write.Entity);
+        EntityDefinition.ValidateObservation(write.Entity.Observation);
         var identity = write.Entity.Observation.GetField(mapping.IdentityField).GetRequiredString();
         if (!string.Equals(identity, write.Entity.EntityId.Value, StringComparison.Ordinal))
         {
@@ -566,31 +589,54 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
         }
     }
 
-    internal static object ToPostgresValue(
-        ObservationValue value,
-        PostgresEntityRepositoryFieldBinding binding)
+    internal static void BindField(NpgsqlParameterCollection parameters, int index,
+        ObservationValue value, PostgresEntityRepositoryFieldBinding binding)
     {
-        if (value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined)
-            return DBNull.Value;
+        var type = PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(binding.ScalarType, array: false);
+        var absent = value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined;
+        void Set<T>(T input) => Bind(parameters, index, type, input);
+
         try
         {
-            return binding.ScalarType switch
+            switch (binding.ScalarType)
             {
-                PostgresRelationQueryScalarType.Boolean => value.GetBoolean(),
-                PostgresRelationQueryScalarType.Int32 => value.GetInt32(),
-                PostgresRelationQueryScalarType.Int64 => value.GetInt64(),
-                PostgresRelationQueryScalarType.Numeric => value.GetDecimal(),
-                PostgresRelationQueryScalarType.Text => SqlUtf8.RequireText(value.GetRequiredString(), binding.FieldName),
-                PostgresRelationQueryScalarType.Uuid => Guid.ParseExact(value.GetRequiredString(), "D"),
-                PostgresRelationQueryScalarType.Date => value.GetDateOnly(),
-                PostgresRelationQueryScalarType.Timestamp => DateTime.SpecifyKind(
-                    DateTime.ParseExact(value.GetRequiredString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
-                    DateTimeKind.Unspecified),
-                PostgresRelationQueryScalarType.TimestampWithTimeZone => value.GetDateTimeOffset().ToUniversalTime(),
-                PostgresRelationQueryScalarType.Bytea when value.Kind == ObservationValueKind.Bytes => value.Bytes.ToArray(),
-                PostgresRelationQueryScalarType.Bytea => throw new InvalidOperationException("A PostgreSQL bytea field requires a bytes observation value."),
-                _ => throw new ArgumentOutOfRangeException(nameof(binding), binding.ScalarType, "Unsupported PostgreSQL scalar type.")
-            };
+                case PostgresRelationQueryScalarType.Boolean:
+                    Set<bool?>(absent ? null : value.GetBoolean());
+                    break;
+                case PostgresRelationQueryScalarType.Int32:
+                    Set<int?>(absent ? null : value.GetInt32());
+                    break;
+                case PostgresRelationQueryScalarType.Int64:
+                    Set<long?>(absent ? null : value.GetInt64());
+                    break;
+                case PostgresRelationQueryScalarType.Numeric:
+                    Set<decimal?>(absent ? null : value.GetDecimal());
+                    break;
+                case PostgresRelationQueryScalarType.Text:
+                    Set(absent ? null : SqlUtf8.RequireText(value.GetRequiredString(), binding.FieldName));
+                    break;
+                case PostgresRelationQueryScalarType.Uuid:
+                    Set<Guid?>(absent ? null : Guid.ParseExact(value.GetRequiredString(), "D"));
+                    break;
+                case PostgresRelationQueryScalarType.Date:
+                    Set<DateOnly?>(absent ? null : value.GetDateOnly());
+                    break;
+                case PostgresRelationQueryScalarType.Timestamp:
+                    Set<DateTime?>(absent ? null : DateTime.SpecifyKind(
+                        DateTime.ParseExact(value.GetRequiredString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                        DateTimeKind.Unspecified));
+                    break;
+                case PostgresRelationQueryScalarType.TimestampWithTimeZone:
+                    Set<DateTimeOffset?>(absent ? null : value.GetDateTimeOffset().ToUniversalTime());
+                    break;
+                case PostgresRelationQueryScalarType.Bytea:
+                    if (!absent && value.Kind != ObservationValueKind.Bytes)
+                        throw new InvalidOperationException("A PostgreSQL bytea field requires a bytes observation value.");
+                    Set(absent ? null : value.Bytes.ToArray());
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(binding), binding.ScalarType, "Unsupported PostgreSQL scalar type.");
+            }
         }
         catch (Exception exception) when (exception is FormatException or InvalidOperationException or OverflowException)
         {
@@ -626,23 +672,19 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
     {
         command.Parameters.Add(new NpgsqlParameter
         {
-            NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Text,
+            NpgsqlDbType = NpgsqlDbType.Text,
             Value = SqlUtf8.RequireText(value, binding)
         });
     }
 
-    static void AddXidParameter(NpgsqlCommand command, string binding, string value)
+    static uint ParseXid(string binding, string value)
     {
         if (!uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var transactionId))
         {
             throw new ObservationConcurrencyConflictException(
                 $"PostgreSQL concurrency binding '{binding}' contains invalid transaction identifier '{value}'.");
         }
-        command.Parameters.Add(new NpgsqlParameter
-        {
-            NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Xid,
-            Value = transactionId
-        });
+        return transactionId;
     }
 }
 

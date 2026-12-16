@@ -302,7 +302,7 @@ export type ShapeConstraint = {
 } & OccurrenceConstraint;
 
 export interface RequiredConstraint {
-  rejectEmptyStrings: boolean;
+  rejectEmptyStrings?: boolean;
   field?: FieldPath | null;
   message?: string | null;
 }
@@ -2645,6 +2645,7 @@ export interface QueryResultCollectionAssembly {
   target: FieldPath;
   identity: FieldPath;
   fields: QueryResultFieldMapping[];
+  orderBy?: FieldPath | null;
 }
 
 export type RelationshipId = string;

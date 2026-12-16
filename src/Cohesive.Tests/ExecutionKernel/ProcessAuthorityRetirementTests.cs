@@ -1,5 +1,7 @@
+extern alias analyzers;
+
 using Cohesive.Adapters.AspNet.Processes;
-using Cohesive.Analyzers;
+using analyzers::Cohesive.Analyzers;
 using Cohesive.Processes.IR;
 using Cohesive.Storage.Processes;
 

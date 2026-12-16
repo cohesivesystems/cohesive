@@ -7,11 +7,13 @@ using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 
-namespace Cohesive.Adapters.Mcp.Development;
+namespace Cohesive.Sdk.Discovery;
 
-internal sealed record SdkMember(string Package, string Version, string Namespace, string Signature, string? Summary);
+internal sealed record SdkMember(string Package, string Version, string Namespace, string Signature, string? Summary, bool Optional);
 internal sealed record SdkSearch(ImmutableArray<SdkMember> Items, int Total, int? NextOffset, int IndexedPackages,
-    ImmutableArray<SdkMember> Related);
+    ImmutableArray<SdkMember> Related,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Guidance);
 
 // Metadata only. Never probe the global cache, resolve caller paths or run code from the workspace.
 internal sealed class SdkLookup
@@ -20,7 +22,19 @@ internal sealed class SdkLookup
     internal const int MaxSymbolLength = 180;
     const int MaxRelated = 3;
 
-    sealed record Pin(string Id, string Version, string Hash);
+    sealed record Pin(string Id, string Version, string Hash, bool Optional = false)
+    {
+        public void Verify(byte[] package)
+        {
+            if (Optional)
+            {
+                if (!Convert.ToHexString(SHA256.HashData(package)).Equals(Hash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"Package content does not match the manifest for {Id} {Version}.");
+            }
+            else if (Convert.ToBase64String(SHA512.HashData(package)) != Hash)
+                throw new InvalidOperationException($"Package content does not match the lock for {Id} {Version}.");
+        }
+    }
     sealed record Library(Pin Pin, PortableExecutableReference Metadata, byte[]? Docs);
     sealed record Catalog(string Revision, CSharpCompilation Compilation, List<Library> Libraries);
     Catalog? current;
@@ -35,7 +49,7 @@ internal sealed class SdkLookup
     internal static bool IsPackageInput(string path)
     {
         var file = Path.GetFileName(path);
-        return file == "packages.lock.json" ||
+        return path == Manifest || file == "packages.lock.json" ||
             (file.StartsWith("Cohesive.", StringComparison.OrdinalIgnoreCase)
              && file.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase));
     }
@@ -57,19 +71,83 @@ internal sealed class SdkLookup
         var owner = split < 0 ? null : symbol[..split];
         var name = symbol[(split + 1)..];
         var matches = Search(current, owner, name)
-            .OrderBy(m => m.Member switch { INamedTypeSymbol => 0, IMethodSymbol => 1, _ => 2 })
+            .OrderBy(m => m.Library.Pin.Optional)
+            .ThenBy(m => m.Member switch { INamedTypeSymbol => 0, IMethodSymbol => 1, _ => 2 })
             .ToArray();
         var page = matches.Skip(offset).Take(limit).ToArray();
         return new([.. page.Select(Describe)], matches.Length,
             offset < matches.Length - page.Length ? offset + page.Length : null, current.Libraries.Count,
-            [.. Related(page, name).Select(Describe)]);
+            [.. Related(page, name).Select(Describe)],
+            offset == 0 ? Guidance(current, owner, name, page) : null);
     }
+
+    static readonly Lazy<string> Rollback = new(() =>
+        "Atomic rollback: if Confirm refuses, Transition aborts both writes. Check IsTransitionRejected before RequireResult(). " +
+        "TryTransition exposes refusal as data. Returning normally commits the earlier reservation. " +
+        "See cohesive learn atomic-service for a TryTransition example. Runnable PostgreSQL test: AtomicRollbackTests.\n" +
+        SdkCatalog.Excerpt(SdkCatalog.Read("AtomicRollback.cs"), "Rollback"));
+
+    static string? Guidance(Catalog catalog, string? owner, string name, (Library Library, ISymbol Member)[] page)
+    {
+        const string source = "For q.Source(domainEntity), add using Cohesive.Transitions.Authoring; " +
+            "to bring the DomainEntity<T> overload into scope.";
+        if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Transitions" &&
+            hit.Member is IMethodSymbol { Name: "Source", ContainingType.Name: "DomainModelDsl" }))
+            return source;
+        const string post = "Run cohesive learn atomic-post for a compact Process.Atomic example with " +
+            "ProcessQuery.Match, PrepareAtomic and MapAtomicPost. " + source;
+        if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
+            ("Cohesive.Processes", "Atomic" or "Process" or "ProcessContext") or
+            ("Cohesive.Adapters.Postgres.Services", "PrepareAtomic") or
+            ("Cohesive.Adapters.AspNet", "MapAtomicPost" or "AtomicHttpResponses")))
+            return post;
+
+        if ((owner is null or "ProcessQuery" or "ProcessContext" or "Cohesive.Processes.Authoring.ProcessQuery"
+                or "Cohesive.Processes.Authoring.ProcessContext") &&
+            (name.ToLowerInvariant() is "processquery" or "query" or "exactlyone" or "match" or "cardinality") &&
+            catalog.Libraries.Any(l => l.Pin.Id == "Cohesive.Processes" &&
+                catalog.Compilation.GetAssemblyOrModuleSymbol(l.Metadata) is IAssemblySymbol assembly &&
+                assembly.GetTypeByMetadataName("Cohesive.Processes.Authoring.ProcessQuery") is { } query &&
+                HasMethod(query, "Match")))
+            return post + " ProcessQuery.Match distinguishes missing and ambiguous rows. ExactlyOne aborts on either. " +
+                "Use an unpaged filtered array query without OrderBy or Take. Check before writing. " +
+                "Declare StockMatch = ProcessQuery.Match(matches, new(\"1\"), maximumBytes: 4096). " +
+                "PostgreSQL example from AtomicLambdaTests:\n" +
+                SdkCatalog.Excerpt(SdkCatalog.Read("AtomicMatch.cs"), "Match");
+
+        // Concept searches can have zero hits. Keep the metadata counts exact and verify both APIs first.
+        if ((owner is null or "ProcessContext" or "Cohesive.Processes.Authoring.ProcessContext") &&
+            (name.ToLowerInvariant() is "abort" or "abortatomic" or "rollback" or "trytransition" or "transition") &&
+            catalog.Libraries.Any(l => l.Pin.Id == "Cohesive.Processes" &&
+                catalog.Compilation.GetAssemblyOrModuleSymbol(l.Metadata) is IAssemblySymbol assembly &&
+                assembly.GetTypeByMetadataName("Cohesive.Processes.Authoring.ProcessContext") is { } context &&
+                HasMethod(context, "Transition") && HasMethod(context, "TryTransition")))
+            return Rollback.Value;
+
+        return page.Any(hit => SuggestService(hit.Library.Pin.Id, hit.Member)) ? SdkCatalog.ServiceHint : null;
+
+        static bool HasMethod(INamedTypeSymbol type, string method) =>
+            type.GetMembers(method).Any(m => m is IMethodSymbol { DeclaredAccessibility: Accessibility.Public });
+    }
+
+    // Suggest the service only on verified hits, never on arbitrary query text or later pages.
+    static bool SuggestService(string package, ISymbol member) => (package, member.Name) switch
+    {
+        ("Cohesive.Integrations", "BindIdempotentJson" or "RequestEffect") => true,
+        ("Cohesive.Adapters.Postgres.Integrations", "DeliverFrom") => true,
+        ("Cohesive.Transitions", "Requires" or "CreatesFrom") => true,
+        ("Cohesive.Processes", "Transition" or "TryTransition") => member.ContainingType?.Name == "ProcessContext",
+        ("Cohesive.Api.Execution", "Get" or "GetMany") => member.ContainingType?.Name == "ServiceSubjectBuilder",
+        ("Cohesive.Adapters.Postgres", "InTransactionAsync" or "PrepareTransition" or "PostgresLocalTransaction") => true,
+        ("Cohesive.Adapters.Postgres", "ApplyAsync") => member.ContainingType?.Name == "PostgresLocalTransition",
+        _ => false
+    };
 
     static SdkMember Describe((Library Library, ISymbol Member) match)
     {
         var (library, member) = match;
         return new(library.Pin.Id, library.Pin.Version, member.ContainingNamespace.ToDisplayString(),
-            member.ToDisplayString(Signature), Summary(library.Docs, member.GetDocumentationCommentId()));
+            member.ToDisplayString(Signature), Summary(library.Docs, member.GetDocumentationCommentId()), library.Pin.Optional);
     }
 
     // Suggest sibling methods only for exact method hits. Whole-type pages already list their members.
@@ -91,6 +169,8 @@ internal sealed class SdkLookup
     static bool Sibling(string left, string right)
     {
         var (stem, longer) = left.Length <= right.Length ? (left, right) : (right, left);
+        if (longer.StartsWith("Try", StringComparison.Ordinal) && longer.AsSpan(3).SequenceEqual(stem))
+            return true;
         if (stem.Length == longer.Length || !longer.StartsWith(stem, StringComparison.Ordinal))
             return false;
         return char.IsUpper(longer[stem.Length]) || longer.AsSpan(stem.Length).SequenceEqual("s");
@@ -127,6 +207,38 @@ internal sealed class SdkLookup
             foreach (var type in PublicTypes(child)) yield return type;
     }
 
+    const string Manifest = "dependency-manifest.json";
+
+    // Only the exported release inventory can supplement NuGet locks. A package
+    // name in the manifest never becomes a path to open on the host.
+    static void AddOptionalPackages(Dictionary<string, Pin> pins, string[] files, Func<string, byte[]> open)
+    {
+        if (!files.Contains(Manifest) || pins.Count == 0) return;
+        using var json = JsonDocument.Parse(open(Manifest));
+        var root = json.RootElement;
+        if (!root.TryGetProperty("packageVersion", out var release) ||
+            !root.TryGetProperty("packages", out var entries)) return;
+        var version = release.GetString();
+        if (string.IsNullOrWhiteSpace(version) || !pins.Values.All(p => p.Version == version)) return;
+
+        var declared = files.Select(Path.GetFileName).ToHashSet(StringComparer.Ordinal);
+        var suffix = $".{version}.nupkg";
+        foreach (var entry in entries.EnumerateArray())
+        {
+            var file = entry.GetProperty("file").GetString();
+            if (file is null || !file.StartsWith("Cohesive.", StringComparison.Ordinal) ||
+                !file.EndsWith(suffix, StringComparison.Ordinal) || !declared.Contains(file)) continue;
+            var id = file[..^suffix.Length];
+            if (pins.TryGetValue(id, out var existing))
+            {
+                if (existing.Optional) throw new InvalidDataException($"Duplicate optional package {id}.");
+                continue; // Never replace a NuGet content hash.
+            }
+            var digest = entry.GetProperty("sha256").GetString();
+            pins.Add(id, new(id, version, digest ?? throw new InvalidDataException($"Missing hash for {id}."), Optional: true));
+        }
+    }
+
     static Catalog Build(string revision, IEnumerable<string> paths, Func<string, byte[]> open)
     {
         var files = paths.Order(StringComparer.Ordinal).ToArray();
@@ -144,6 +256,7 @@ internal sealed class SdkLookup
                     throw new InvalidOperationException($"Conflicting locks for {pin.Id}. Export a single SDK version.");
             }
         }
+        AddOptionalPackages(pins, files, open);
         var libraries = new List<Library>();
         long remaining = 64 * 1024 * 1024;
         foreach (var pin in pins.Values.OrderBy(p => p.Id, StringComparer.Ordinal))
@@ -154,8 +267,7 @@ internal sealed class SdkLookup
             if (libraries.Count >= 64)
                 throw new InvalidDataException("Too many SDK assemblies for lookup.");
             var package = open(file);
-            if (Convert.ToBase64String(SHA512.HashData(package)) != pin.Hash)
-                throw new InvalidOperationException($"Package content does not match the lock for {pin.Id} {pin.Version}.");
+            pin.Verify(package);
             using var zip = new ZipArchive(new MemoryStream(package, writable: false));
             var asset = "lib/net10.0/" + pin.Id;
             if (zip.GetEntry(asset + ".dll") is not { } dll) continue;

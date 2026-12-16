@@ -90,6 +90,12 @@ public sealed class EntityTransitionClient
         Transition<TEntity, TInput, TOutcome> transition, string subjectId, TInput input,
         ActivationId operationId, OperationContext context, EntityConcurrencyToken? expectedConcurrencyToken = null)
         where TEntity : notnull
+        => ExecuteCoreAsync(transition, subjectId, input, operationId, context, expectedConcurrencyToken, null);
+
+    internal ValueTask<EntityTransitionExecutionResult> ExecuteCoreAsync<TEntity, TInput, TOutcome>(
+        Transition<TEntity, TInput, TOutcome> transition, string subjectId, TInput input,
+        ActivationId operationId, OperationContext context, EntityConcurrencyToken? expectedConcurrencyToken,
+        ExecutionDefinitionReference? replayFrom) where TEntity : notnull
     {
         ArgumentNullException.ThrowIfNull(transition);
         ArgumentNullException.ThrowIfNull(context);
@@ -99,8 +105,22 @@ public sealed class EntityTransitionClient
         var binding = prepared.Get(transition.Document, prepare);
         var value = input is null ? PortableValue.Null(binding.Input)
             : PortableValue.Concrete(binding.Input, ObservationValue.FromObject(input));
-        return binding.Executor.ExecuteAsync(context, operation,
-            new(new(repository.EntityType), new(subjectId)), value, expectedConcurrencyToken);
+        var subject = new InteractionEntityReference(new(repository.EntityType), new(subjectId));
+        var execution = binding.Executor.ExecuteAsync(context, operation, subject, value, expectedConcurrencyToken);
+        if (replayFrom is null) return execution;
+        return ResolvePriorAsync(execution, context, new(operation, authority, replayFrom, subject, value));
+    }
+
+    async ValueTask<EntityTransitionExecutionResult> ResolvePriorAsync(ValueTask<EntityTransitionExecutionResult> execution,
+        OperationContext context, EntityTransitionOperationRequest prior)
+    {
+        var current = await execution.ConfigureAwait(false);
+        if (current.Operation?.Disposition != EntityTransitionOperationDisposition.IdentityConflict) return current;
+        // Reuse the exact projected input. Never decide or write under the historical definition.
+        if (!await authorize(context, prior).ConfigureAwait(false)) return current;
+        var retained = await repository.TryGetTransitionOperation(context, prior).ConfigureAwait(false);
+        return retained.Disposition == EntityTransitionOperationDisposition.Replayed
+            ? EntityTransitionExecutor.Retained(retained) : current;
     }
 
     (DirectTransitionExecutor Executor, ValueContract Input) PrepareDocument(ExecutionDefinitionDocument document)

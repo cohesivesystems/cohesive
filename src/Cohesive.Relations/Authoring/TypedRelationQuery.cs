@@ -7,6 +7,24 @@ using Cohesive.Relations.Diagnostics;
 
 namespace Cohesive.Relations.Authoring;
 
+/// <summary>A singleton candidate. Ambiguous and missing results never expose an arbitrary row.</summary>
+/// <param name="IsAmbiguous">At least two rows matched.</param>
+/// <param name="Row">The sole match, or null when missing or ambiguous.</param>
+public sealed record QueryMatch<TRow>(bool IsAmbiguous, TRow? Row) where TRow : class
+{
+    /// <summary>Classify direct rows without changing query identity, ordering or source bindings.</summary>
+    public static RelationQuery<TInput, QueryMatch<TRow>> From<TInput>(RelationQuery<TInput, TRow[]> rows)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        if (!rows.IsDirectRowArray)
+            throw new ArgumentException("Match requires a direct row array.", nameof(rows));
+        var materialize = ObservationMaterializer.PrepareJsonValue<TRow>();
+        return new(rows.CompilationRequest, rows.InvocationParameter,
+            values => new(values.Length > 1, values.Length == 1 ? materialize(values[0]) : null),
+            sourceTypes: rows.SourceTypes) { ClassifiesMatches = true };
+    }
+}
+
 /// <summary>A typed invocation and local result projection attached to one canonical row query.</summary>
 /// <typeparam name="TInput">Type of the single canonical invocation parameter.</typeparam>
 /// <typeparam name="TResult">Public application result, including its explicit empty-result policy.</typeparam>
@@ -14,15 +32,41 @@ namespace Cohesive.Relations.Authoring;
 /// presentation projection unless produced from canonical nested-result assembly metadata. No compiler, backend or runtime is retained here.</remarks>
 public sealed class RelationQuery<TInput, TResult>
 {
+    /// <summary>True for a flat projection requiring a single complete row.</summary>
+    public bool RequiresExactlyOne { get; private init; }
+
+    /// <summary>
+    /// Project a direct row array to one scalar row. Assembly rejects both zero and multiple matches. Use QueryMatch
+    /// result when the caller needs to distinguish missing from duplicate rows.
+    /// </summary>
+    /// <param name="rows">Direct array query preserving one result per source row.</param>
+    /// <returns>A scalar projection which rejects missing or duplicate rows during assembly.</returns>
+    /// <exception cref="ArgumentException">The query is missing or uses a custom projection.</exception>
+    public static RelationQuery<TInput, TResult> ExactlyOne(RelationQuery<TInput, TResult[]> rows)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        if (!rows.IsDirectRowArray)
+            throw new ArgumentException("ExactlyOne requires a direct row array.", nameof(rows));
+        var materialize = ObservationMaterializer.PrepareJsonValue<TResult>();
+        return new(rows.CompilationRequest, rows.InvocationParameter,
+            values => values.Length == 1 ? materialize(values[0])! : throw new QueryCardinalityException(),
+            sourceTypes: rows.sourceTypes) { RequiresExactlyOne = true };
+    }
+
     readonly Func<ImmutableArray<ObservationValue>, TResult> project;
 
+    /// <summary>Two rows suffice to establish ambiguity. No particular two must be selected.</summary>
+    public bool ClassifiesMatches { get; internal init; }
+
+    internal ImmutableDictionary<Type, QualifiedShapeId> SourceTypes => sourceTypes;
     readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
     readonly Lazy<RelationQueryCompilationResult> localCompilation;
 
     internal RelationQuery(RelationQueryCompilationRequest request, QueryParameterId? parameter,
         Func<ImmutableArray<ObservationValue>, TResult> project, bool isDirectRowArray = false,
-        ImmutableDictionary<Type, QualifiedShapeId>? sourceTypes = null)
+        ImmutableDictionary<Type, QualifiedShapeId>? sourceTypes = null, ShapeGraph? nestedResultGraph = null)
     {
+        NestedResultGraph = nestedResultGraph;
         this.sourceTypes = sourceTypes ?? ImmutableDictionary<Type, QualifiedShapeId>.Empty;
         CompilationRequest = request;
         localCompilation = new(() => RelationQueryStaticCompiler.Compile(request));
@@ -30,6 +74,9 @@ public sealed class RelationQuery<TInput, TResult>
         this.project = project;
         IsDirectRowArray = isDirectRowArray;
     }
+
+    // Only the canonical nested builder opts in. Never substitute an arbitrary result callback.
+    internal ShapeGraph? NestedResultGraph { get; }
 
     /// <summary>True when typed assembly preserves each projected row without a custom result transformation.</summary>
     public bool IsDirectRowArray { get; }
@@ -253,4 +300,12 @@ public sealed partial class RelationQueryExpressionAuthoring
         var paged = Page(input.Node, new OffsetPageDefinition(limit: count));
         return new(paged, input.Binding, input.RelationRoot);
     }
+}
+
+
+/// <summary>The complete flat result does not contain exactly one row.</summary>
+public sealed class QueryCardinalityException : InvalidOperationException
+{
+    /// <summary>Creates a failure without disclosing row contents.</summary>
+    public QueryCardinalityException() : base("The query requires exactly one matching row.") { }
 }

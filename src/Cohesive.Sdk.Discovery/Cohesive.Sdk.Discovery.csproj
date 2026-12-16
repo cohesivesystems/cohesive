@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <EnableCohesiveGlobalUsings>false</EnableCohesiveGlobalUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Cohesive.Api/Cohesive.Api.csproj" />
+    <ProjectReference Include="../Cohesive.Processes/Cohesive.Processes.csproj" />
+    <ProjectReference Include="../Cohesive.Semantics/Cohesive.Semantics.csproj" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.0.0" />
+    <InternalsVisibleTo Include="Cohesive.Adapters.Mcp.Development" />
+    <InternalsVisibleTo Include="Cohesive.Sdk.Cli" />
+    <InternalsVisibleTo Include="Cohesive.Semantics.Tests" />
+    <EmbeddedResource Include="../Cohesive.Relations/rooted-view.md" LogicalName="rooted-view.md" />
+    <EmbeddedResource Include="../Cohesive.Processes/durable-execution.md" LogicalName="durable-execution.md" />
+    <EmbeddedResource Include="../Cohesive.Processes/processes.md" LogicalName="processes.md" />
+    <EmbeddedResource Include="../Cohesive.Transitions/transition-admission.md" LogicalName="transition-admission.md" />
+    <EmbeddedResource Include="../Cohesive.Transitions/caller-authorization.md" LogicalName="caller-authorization.md" />
+    <EmbeddedResource Include="../Cohesive.Transitions/machine-replay.md" LogicalName="machine-replay.md" />
+    <EmbeddedResource Include="../Cohesive.Relations/query-export.md" LogicalName="query-export.md" />
+    <EmbeddedResource Include="../adapters/Cohesive.Adapters.Postgres/postgres-transactions.md" LogicalName="postgres-transactions.md" />
+    <EmbeddedResource Include="../../eng/examples/external-postgres/Program.cs" LogicalName="ExternalPostgres.cs" />
+    <EmbeddedResource Include="../../eng/examples/external-postgres/writer.sql" LogicalName="writer.sql" />
+    <EmbeddedResource Include="../../eng/examples/provider-requests/Program.cs" LogicalName="ProviderRequests.cs" />
+    <EmbeddedResource Include="../../eng/examples/entity-delivery/Program.cs" LogicalName="EntityDelivery.cs" />
+    <EmbeddedResource Include="../Cohesive.Tests/Postgres/AtomicLambdaTests.cs" LogicalName="AtomicMatch.cs" />
+    <EmbeddedResource Include="../Cohesive.Tests/Postgres/AtomicRollbackTests.cs" LogicalName="AtomicRollback.cs" />
+    <EmbeddedResource Include="../../eng/examples/atomic-post/Program.cs" LogicalName="AtomicPost.cs" />
+    <EmbeddedResource Include="../../eng/examples/atomic-post/setup.sql" LogicalName="passes.sql" />
+    <EmbeddedResource Include="../../eng/examples/atomic-service/Program.cs" LogicalName="AtomicService.cs" />
+  </ItemGroup>
+</Project>

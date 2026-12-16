@@ -274,6 +274,7 @@ export const canonicalProcessNodeKinds = [
 ] as const satisfies readonly ProcessNode["$node"][];
 
 export interface InvokeTransitionProcessNode {
+  returnRejection?: boolean;
   transition: ExecutionDefinitionReference;
   subject: Expr;
   input: Expr;
@@ -294,6 +295,8 @@ export interface RequestProcessNode {
   id: ExecutionNodeId;
   contract: RequestContractReference;
   payload: Expr;
+  settledResult?: ProcessOutputBinding | null;
+  compensation?: ProcessCompensationSite | null;
   outcomes: ProcessRequestOutcomeBranch[];
 }
 
@@ -343,6 +346,7 @@ export interface JoinProcessNode {
   policy: ProcessJoinPolicy;
   next: ProcessEdge;
   result?: ProcessJoinResultProjection | null;
+  onCancellation?: ProcessJoinRecovery | null;
   id: ExecutionNodeId;
 }
 
@@ -450,6 +454,20 @@ export const processRecoveryPolicyLabels: Record<ProcessRecoveryPolicy, string> 
   Unspecified: 'Unspecified',
   ContinueAttempt: 'ContinueAttempt',
   RestartAttempt: 'RestartAttempt',
+};
+
+export type ProcessIsolation = 'ReadCommitted' | 'Snapshot' | 'Serializable';
+
+export const processIsolations = {
+  readCommitted: 'ReadCommitted',
+  snapshot: 'Snapshot',
+  serializable: 'Serializable',
+} as const satisfies Record<string, ProcessIsolation>;
+
+export const processIsolationLabels: Record<ProcessIsolation, string> = {
+  ReadCommitted: 'ReadCommitted',
+  Snapshot: 'Snapshot',
+  Serializable: 'Serializable',
 };
 
 export interface NormalizedExecutionTrace {
@@ -716,10 +734,18 @@ export interface RequestContractReference {
   definition: ExecutionDefinitionReference;
 }
 
+export interface ProcessCompensationSite {
+  scope: ExecutionNodeId;
+  nestedScope?: string | null;
+  corrects?: ExecutionNodeId | null;
+  trigger: ProcessCompensationTrigger;
+}
+
 export interface ProcessRequestOutcomeBranch {
   id: ExecutionNodeId;
   outcome: RequestTerminalOutcomeId;
   continuation: ProcessContinuation;
+  onCancellation?: ProcessContinuation | null;
 }
 
 export interface DomainEventContractReference {
@@ -809,6 +835,11 @@ export interface ProcessJoinResultProjection {
   output: ProcessOutputBinding;
   resultContract: ValueContract;
   branches: ProcessJoinBranchResult[];
+}
+
+export interface ProcessJoinRecovery {
+  role: ProcessGroupRole;
+  edge: ProcessEdge;
 }
 
 export type ProcessAwaitArbitration = 'Unspecified' | 'ExclusivePriorityThenClauseId';
@@ -1058,6 +1089,24 @@ export const processReadProgressLabels: Record<ProcessReadProgress, string> = {
   Durable: 'Durable',
 };
 
+export type ProcessCompensationTrigger = 'None' | 'Refusal' | 'Failure' | 'Explicit' | 'Cancellation';
+
+export const processCompensationTriggers = {
+  none: 'None',
+  refusal: 'Refusal',
+  failure: 'Failure',
+  explicit: 'Explicit',
+  cancellation: 'Cancellation',
+} as const satisfies Record<string, ProcessCompensationTrigger>;
+
+export const processCompensationTriggerLabels: Record<ProcessCompensationTrigger, string> = {
+  None: 'None',
+  Refusal: 'Refusal',
+  Failure: 'Failure',
+  Explicit: 'Explicit',
+  Cancellation: 'Cancellation',
+};
+
 export type RequestTerminalOutcomeId = string;
 
 export type ProcessEdgeId = string;
@@ -1142,6 +1191,20 @@ export interface ProcessJoinBranchResult {
   branch: ExecutionNodeId;
   result: Expr;
 }
+
+export type ProcessGroupRole = 'Unspecified' | 'Forward' | 'Correction';
+
+export const processGroupRoles = {
+  unspecified: 'Unspecified',
+  forward: 'Forward',
+  correction: 'Correction',
+} as const satisfies Record<string, ProcessGroupRole>;
+
+export const processGroupRoleLabels: Record<ProcessGroupRole, string> = {
+  Unspecified: 'Unspecified',
+  Forward: 'Forward',
+  Correction: 'Correction',
+};
 
 export type InteractionContractReference = {
   readonly $contract: 'domainEvent';
@@ -1270,6 +1333,7 @@ export interface ProcessDefinition {
   entry: ExecutionNodeId;
   nodes: ProcessNode[];
   recoveryPolicy: ProcessRecoveryPolicy;
+  atomicIsolation?: ProcessIsolation | null;
 }
 
 export interface ProcessExecutionTraceArtifact {

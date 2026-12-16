@@ -186,6 +186,55 @@ public static class ServiceApiProjection
         return new ServiceProcessEndpoint<TRequest, TResponse>(projected, declaration, process.Reference, operationId);
     }
 
+    /// <summary>Declare empty HTTP alternatives from every terminal enum value of a subject command.</summary>
+    /// <remarks>The semantic result kinds supply both the route metadata and the runtime status table.
+    /// This does not start a durable worker. Accepted means the application recorded the request.</remarks>
+    public static SubjectProcessResponses<TOutcome> ProjectSubjectResponses<TOutcome>(
+        ExecutionDefinitionDocument declaration, string operationId,
+        Cohesive.Processes.Authoring.Process<string, TOutcome> process, HttpBinding http,
+        IReadOnlyDictionary<TOutcome, ApiResultKind> outcomes) where TOutcome : struct, Enum =>
+        ProjectSubjectResponses<string, string, TOutcome>(declaration, operationId, process, http, outcomes, null);
+
+    internal static SubjectProcessResponses<TOutcome> ProjectSubjectResponses<TBody, TInput, TOutcome>(
+        ExecutionDefinitionDocument declaration, string operationId,
+        Cohesive.Processes.Authoring.Process<TInput, TOutcome> process, HttpBinding http,
+        IReadOnlyDictionary<TOutcome, ApiResultKind> outcomes, Func<string, TBody, TInput>? input,
+        Func<TBody, bool>? validate = null)
+        where TOutcome : struct, Enum where TBody : notnull where TInput : notnull
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(outcomes);
+        if ((http.Body is null) != (input is null) || http.Query is not null || http.Method != "POST"
+            || http.Parameters is not [{ Source: HttpParameterSource.Route, IsOptional: false } subject]
+            || subject.Type != typeof(string))
+            throw new ArgumentException("Expected a subject POST with a matching body projection.", nameof(http));
+        var original = ProjectEphemeralProcess<TBody, TOutcome, TInput, TOutcome>(
+            declaration, operationId, process, http).Operation;
+        if (GetOperation(declaration, operationId) is ServiceProcessOperation { ResultClassifier: not null })
+            throw new ArgumentException("The enum mapping must be the only classifier for this operation.", nameof(operationId));
+        var frozen = new Dictionary<TOutcome, ApiResultKind>(outcomes);
+        if (!Enum.GetValues<TOutcome>().ToHashSet().SetEquals(frozen.Keys))
+            throw new ArgumentException("Map every declared outcome and no undefined values.", nameof(outcomes));
+        var kinds = frozen.Values.Distinct().Order().ToArray();
+        if (kinds.Any(k => k is not (ApiResultKind.Accepted or ApiResultKind.NoContent or
+            ApiResultKind.NotFound or ApiResultKind.Conflict or ApiResultKind.PreconditionFailed))
+            || kinds.Count(k => k is ApiResultKind.Accepted or ApiResultKind.NoContent) != 1)
+            throw new ArgumentException("Declare one empty success kind and only supported business rejections.", nameof(outcomes));
+
+        var empty = kinds.Select(k => new ApiResultDefinition(k, typeof(void),
+            isPrimary: k is ApiResultKind.Accepted or ApiResultKind.NoContent,
+            http: new(ApiHttpResultConventions.DefaultStatusCode(k, typeof(void)), null))).ToArray();
+        var problems = original.Results.Where(r => r.Kind is ApiResultKind.Forbidden or ApiResultKind.ValidationFailed
+            or ApiResultKind.DomainError or ApiResultKind.InfrastructureError);
+        var operation = new ApiOperation(original.Name, original.Kind, original.RequestType, typeof(void),
+            http, original.Id, authorizationRequirements: original.AuthorizationRequirements,
+            results: [.. empty, .. problems]);
+        var statuses = empty.ToDictionary(r => r.Kind, r => r.Http!.StatusCode);
+        return new(new ApiEndpoint(operation), frozen.ToDictionary(pair => pair.Key, pair => statuses[pair.Value]),
+            input is null ? static (id, _) => id : (id, body) => input(id, (TBody)body!),
+            validate is null ? null : body => body is TBody typed && validate(typed));
+    }
+
     static ServiceOperation GetOperation(ExecutionDefinitionDocument declaration, string operationId)
     {
         ArgumentNullException.ThrowIfNull(declaration);
@@ -239,4 +288,48 @@ public static class ServiceApiProjection
         if (http is not null) projected = projected.WithHttp(http);
         return new ApiDefinition([projected]).Endpoints[0];
     }
+}
+
+/// <summary>Immutable registration-time projection of a subject command.</summary>
+public sealed class SubjectProcessResponses<TOutcome> where TOutcome : struct, Enum
+{
+    readonly Dictionary<TOutcome, int> statuses;
+
+    readonly Func<string, object?, object> bind;
+
+    readonly Func<object?, bool>? validate;
+
+    internal SubjectProcessResponses(ApiEndpoint endpoint, Dictionary<TOutcome, int> statuses,
+        Func<string, object?, object> bind, Func<object?, bool>? validate)
+    {
+        Endpoint = endpoint;
+        this.statuses = statuses;
+        this.bind = bind;
+        this.validate = validate;
+    }
+
+    /// <summary>Endpoint with the exact declared empty results and standard infrastructure failures.</summary>
+    public ApiEndpoint Endpoint { get; }
+
+    /// <summary>Prepare the Process input from the route and the declared, already decoded request body.</summary>
+    public object BindInput(string subject, object? body) =>
+        TryBindInput(subject, body, out var input) ? input :
+            throw new ArgumentException("The request body failed validation.", nameof(body));
+
+    /// <summary>Reject invalid decoded bodies before projecting route and body into a Process input.</summary>
+    public bool TryBindInput(string subject, object? body,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? input)
+    {
+        if (validate is not null && !validate(body))
+        {
+            input = null;
+            return false;
+        }
+        input = bind(subject, body) ?? throw new InvalidOperationException("A Process input projection returned null.");
+        return true;
+    }
+
+    /// <summary>Get the declared HTTP status or fail closed on an invalid enum value.</summary>
+    public int Status(TOutcome value) => statuses.TryGetValue(value, out var status)
+        ? status : throw new InvalidOperationException("The Process returned an undeclared outcome.");
 }

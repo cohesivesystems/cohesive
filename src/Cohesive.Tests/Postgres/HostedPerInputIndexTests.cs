@@ -1,3 +1,6 @@
+using System.Net.Http.Json;
+using Cohesive.Adapters.Elastic;
+using Elastic.Clients.Elasticsearch;
 using System.Runtime.CompilerServices;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Sql;
@@ -47,7 +50,15 @@ public sealed class HostedPerInputIndexTests
         public string? Active { get; private set; }
         public bool LoseReplaceAck { get; set; }
         public bool LosePromotionAck { get; set; }
-        public Task EnsureGenerationAsync(MaterializationGenerationId generation, CancellationToken ct) => Task.CompletedTask;
+        public volatile bool Offline;
+        public int Ensures { get; private set; }
+        public Task EnsureGenerationAsync(MaterializationGenerationId generation, CancellationToken ct)
+        {
+            Ensures++;
+            if (Offline) throw new IOException("target unavailable");
+            return Task.CompletedTask;
+        }
+
         public Task ReplaceAsync(MaterializationGenerationId generation, string key, Row[] rows, CancellationToken ct)
         {
             Values[(generation.Value, key)] = rows;
@@ -82,6 +93,136 @@ public sealed class HostedPerInputIndexTests
     }
 
     public sealed record Detail(string ParentLocation);
+
+    sealed class SearchFactAttribute : FactAttribute
+    {
+        public SearchFactAttribute()
+        {
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")) ||
+                string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("COHESIVE_ELASTIC_TEST_URL")))
+                Skip = "Requires disposable PostgreSQL and Elasticsearch stores.";
+        }
+    }
+
+    [SearchFact]
+    public async Task ServesSourceDuringBlockedElasticsearchPublicationThenCatchesUpWithoutRewritingOtherPages()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var name = "pick" + Guid.NewGuid().ToString("N");
+        await using var create = db.CreateCommand($"CREATE TABLE {name}(location text PRIMARY KEY,units int NOT NULL); INSERT INTO {name} VALUES('A',1),('B',2)");
+        await create.ExecuteNonQueryAsync();
+        var source = new Reader(db, name);
+        var url = new Uri(Environment.GetEnvironmentVariable("COHESIVE_ELASTIC_TEST_URL")!);
+        var client = new ElasticsearchClient(url);
+        var target = new ElasticPerInputPages<Row>(client, name);
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var worker = new PostgresPerInputIndex<Row[]>(db, Materialization.DefinePerInput(new("pick"), source.Definition)
+                .PrepareIndex(source, source.Keys, target))
+            .Watch<Stock>(new SqlQualifiedTable("public", name))
+            .PublishOnDemand(error =>
+            {
+                if (error is not ElasticMaterializationTransportException { Retryable: true }) return false;
+                blocked.TrySetResult();
+                return true;
+            }, TimeSpan.FromMilliseconds(50));
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = deadline.Token;
+        await target.EnsureGenerationAsync(new("g1"), ct);
+        using var http = new HttpClient { BaseAddress = url };
+        async Task SetBlock(bool enabled)
+        {
+            using var response = await http.PutAsJsonAsync($"{name}-g1/_settings", new { index = new { blocks = new { write = enabled } } }, ct);
+            response.EnsureSuccessStatusCode();
+        }
+
+        await SetBlock(true);
+        await worker.StartAsync(ct);
+        try
+        {
+            await worker.RequestPublicationAsync(ct);
+            await blocked.Task.WaitAsync(ct);
+            Assert.Equal(0, (await worker.StatusAsync(ct)).Active);
+            await using var change = db.CreateCommand($"UPDATE {name} SET units=units+1 WHERE location='A'");
+            await change.ExecuteNonQueryAsync(ct);
+            Assert.Equal(2, Assert.Single(await source.ReadAsync("A", ct)).Units);
+            await SetBlock(false);
+            while ((await worker.StatusAsync(ct)).Active == 0) await Task.Delay(20, ct);
+            Assert.Equal(2, Assert.Single((await target.ReadAsync("A", ct))!.Rows).Units);
+            var prior = await client.GetAsync<ElasticPerInputPages<Row>.Page>(name, "B", ct);
+            Assert.True(prior.Found);
+            await change.ExecuteNonQueryAsync(ct);
+            while (Assert.Single((await target.ReadAsync("A", ct))!.Rows).Units != 3) await Task.Delay(20, ct);
+            var after = await client.GetAsync<ElasticPerInputPages<Row>.Page>(name, "B", ct);
+            Assert.Equal(prior.Version, after.Version);
+        }
+        finally
+        {
+            await worker.StopAsync(ct);
+        }
+    }
+
+    [NativeFact]
+    public async Task AdmitsFirstPublicationDuringOutageAndRecoversWithoutAnotherRequest()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = "s_" + Guid.NewGuid().ToString("N");
+        await using var sql = db.CreateCommand($"CREATE TABLE {table}(location text PRIMARY KEY,units int NOT NULL); INSERT INTO {table} VALUES('A',1),('B',2)");
+        await sql.ExecuteNonQueryAsync();
+        var source = new Reader(db, table);
+        var target = new Target { Offline = true };
+        var retry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        PostgresPerInputIndex<Row[]> Build() =>
+            new PostgresPerInputIndex<Row[]>(db, Materialization.DefinePerInput(new("pages"), source.Definition)
+                .PrepareIndex(source, source.Keys, target))
+                .Watch<Stock>(new SqlQualifiedTable("public", table))
+                .PublishOnDemand(error =>
+                {
+                    retry.TrySetResult();
+                    return error is IOException;
+                }, TimeSpan.FromMilliseconds(20));
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = deadline.Token;
+        using (var first = Build())
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => first.RequestPublicationAsync(ct));
+            await first.InitializeAsync(ct);
+            Assert.False(await first.RunOnceAsync(ct));
+            Assert.False(await first.BeginAsync(20, ct));
+            Assert.Equal(new PerInputIndexStatus(0, null, 0, 0), await first.StatusAsync(ct));
+            await Task.WhenAll(first.RequestPublicationAsync(ct), first.RequestPublicationAsync(ct));
+            Assert.Equal(new PerInputIndexStatus(0, 1, 0, 0), await first.StatusAsync(ct));
+            Assert.Equal(0, target.Ensures);
+            await Assert.ThrowsAsync<IOException>(() => first.RunOnceAsync(ct));
+            Assert.Equal(1, target.Ensures);
+        }
+
+        using var worker = Build();
+        await worker.StartAsync(ct);
+        try
+        {
+            await retry.Task.WaitAsync(ct);
+            await using var update = db.CreateCommand($"UPDATE {table} SET units=9 WHERE location='A'");
+            await update.ExecuteNonQueryAsync(ct);
+            target.Offline = false;
+            while ((await worker.StatusAsync(ct)).Active == 0) await Task.Delay(10, ct);
+            await worker.RequestPublicationAsync(ct);
+            Assert.Equal(new PerInputIndexStatus(1, null, 2, 0), await worker.StatusAsync(ct));
+        }
+        finally
+        {
+            await worker.StopAsync(ct);
+        }
+        Assert.Equal("g1", target.Active);
+        Assert.Equal(9, Assert.Single(target.Values[("g1", "A")]).Units);
+        Assert.Equal(2, Assert.Single(target.Values[("g1", "B")]).Units);
+        using var restart = Build();
+        await restart.InitializeAsync(ct);
+        await restart.RequestPublicationAsync(ct);
+        Assert.False(await restart.RunOnceAsync(ct));
+        Assert.Equal(1, (await restart.StatusAsync(ct)).Active);
+    }
 
     [NativeFact]
     public async Task CapturesOldAndNewParentsAndDiscardsRolledBackWrites()

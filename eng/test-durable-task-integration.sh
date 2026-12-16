@@ -34,5 +34,5 @@ fi
 
 dotnet test "$repo_root/src/Cohesive.Tests/Cohesive.Tests.csproj" \
   --configuration Release \
-  --filter "FullyQualifiedName~DurableTaskSequentialProcessInterpreterTests.SchedulerEmulator_|FullyQualifiedName~DurableServiceProcessProviderTests.SchedulerEmulator_" \
+  --filter "FullyQualifiedName~.SchedulerEmulator_" \
   --logger "console;verbosity=minimal"

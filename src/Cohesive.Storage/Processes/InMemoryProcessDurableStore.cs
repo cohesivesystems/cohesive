@@ -643,7 +643,7 @@ public sealed class InMemoryProcessDurableStore : IProcessDurableStore, IProcess
             }
 
             if ((!physicalAdmissionIsOpen
-                    && !IsCancellationProtocolOperation(current, emission.EmissionId))
+                    && !current.IsCancellationProtocolOperation(emission.EmissionId))
                 || IsAttributedToClosedAttempt(
                     emission.Envelope,
                     replacementClosedOperationEmissions,
@@ -665,7 +665,7 @@ public sealed class InMemoryProcessDurableStore : IProcessDurableStore, IProcess
             }
 
             if (!physicalAdmissionIsOpen
-                && !IsCancellationProtocolOperation(current, operation.OperationId))
+                && !current.IsCancellationProtocolOperation(operation.OperationId))
             {
                 return true;
             }
@@ -679,34 +679,6 @@ public sealed class InMemoryProcessDurableStore : IProcessDurableStore, IProcess
             }
         }
         return false;
-    }
-
-    static bool IsCancellationProtocolOperation(
-        ProcessDurableCheckpoint checkpoint,
-        EmissionId operationId)
-    {
-        if (checkpoint.Control.Mode != ProcessControlMode.Cancelling
-            || checkpoint.Continuation.Terminal.Kind != ExecutionTerminalOutcomeKind.None)
-        {
-            return false;
-        }
-
-        var operation = checkpoint.DurableOperations.FirstOrDefault(candidate =>
-            candidate.OperationId == operationId);
-        if (operation?.Request.ChildTarget is not { } target)
-        {
-            return false;
-        }
-        var phase = checkpoint.Continuation.CancellationFinalization?.Phase;
-        return checkpoint.Continuation.Children.Any(child =>
-            child.RequestEmission == operationId
-            && child.Process == target.Definition
-            && child.Continuation == target.Continuation
-            && (phase == ProcessCancellationFinalizationPhase.FinalizerActive
-                    && child.Purpose == ProcessChildPurpose.Compensation
-                    && child.Disposition == ProcessChildDisposition.Active
-                || phase == ProcessCancellationFinalizationPhase.WaitingForPropagatedChildren
-                    && child.Disposition == ProcessChildDisposition.CancellationRequested));
     }
 
     static bool AppendsEvidenceToClosedAttempt(

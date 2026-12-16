@@ -1,0 +1,146 @@
+"""Run the local PostgreSQL checks and optionally the pinned public G0 suite."""
+from contextlib import contextmanager
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "lean/Tests"))
+from Live import temporary_postgres
+
+PIN = "2859341b0836965113c317177d35351e05facae5"
+TEST = "cross-layer/order-fulfillment/conditions/conventional/tests/contract_tests.py"
+
+
+def visible(repo, tmp):
+    """Materialize just the shared visible suite and its two transport modules."""
+    for path in (TEST, "cohesive_evals/errors.py", "cohesive_evals/http_client.py"):
+        dest = tmp / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(subprocess.check_output(["git", "-C", repo, "show", f"{PIN}:{path}"]))
+
+    def run(argument):
+        output = subprocess.check_output([sys.executable, tmp / TEST, argument],
+                                         env=dict(os.environ, PYTHONPATH=str(tmp)), timeout=120)
+        return json.loads(output)
+    return run
+
+
+@contextmanager
+def serve(args, tmp, url, seed):
+    file = tmp / "seed.json"
+    file.write_text(json.dumps(seed))
+    command = [args.host, args.artifact]
+    env = dict(os.environ, COHESIVE_ADDR="127.0.0.1:0", COHESIVE_POSTGRES_URL=url)
+    env.pop("FULFILLMENT_SETUP", None)
+    subprocess.run([*command, "--seed", file], env=dict(env, FULFILLMENT_SETUP="1"),
+                   check=True, timeout=60)
+    with subprocess.Popen(command, stdout=subprocess.PIPE, env=env, text=True) as process:
+        try:
+            line = process.stdout.readline().strip()
+            assert line.startswith("listening http://127.0.0.1:"), line
+            yield line.split()[1]
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
+
+def check(url, sql):
+    def request(method, path, code, body=None):
+        conn = http.client.HTTPConnection(url.removeprefix("http://"), timeout=10)
+        try:
+            conn.request(method, path, None if body is None else json.dumps(body),
+                         {"Content-Type": "application/json"})
+            r = conn.getresponse()
+            value = json.loads(r.read() or b"null")
+            assert r.status in (code if isinstance(code, tuple) else (code,)), (path, r.status, value)
+            return value
+        finally:
+            conn.close()
+
+    def run(order, code, expected):
+        req = dict(requestId=order, orderId=order, sku="widget", quantity=2)
+        admission = request("POST", "/fulfillment", 202, req)
+        for _ in range(200):
+            state = request("GET", admission["resultUrl"], (202, code))
+            if state:
+                break
+            time.sleep(0.02)
+        assert state == expected, state
+        assert request("POST", "/fulfillment", 202, req) == admission
+        assert request("GET", admission["resultUrl"], code) == expected
+        return admission["operationId"]
+
+    def stock():
+        return request("GET", "/inventory/widget", 200)["available"]
+
+    # The PostgreSQL profile accepts opaque keys outside the ASCII route
+    # subset used by the development host.
+    run("Café 1", 200, dict(status="Rejected", outcome="OrderRejected"))
+    assert stock() == 5
+    run("submitted", 200, dict(status="Rejected", outcome="OrderRejected"))
+    assert stock() == 5
+    key = request("POST", "/orders", 201)["id"]
+    run(key, 200, dict(status="Submitted", outcome="ReservedAndSubmitted"))
+    assert stock() == 3
+    assert request("GET", f"/orders/{key}/availability", 200) == [
+        dict(reservationId=key, sku="widget", quantity=2, availableStock=3)]
+    # Fault the receipt insert after a reservation insert. Both must roll
+    # back while the earlier stock and order transactions remain committed.
+    sql("ALTER TABLE cohesive.receipts ADD CHECK (operation <> 'fulfillment/record') NOT VALID;")
+    op = run("fault", 500, dict(code="ExecutionFailed"))
+    assert stock() == 1
+    assert request("GET", "/orders/fault/details", 200) == dict(
+        id="fault", status="Submitted", reservations=[])
+    receipts = sql("SELECT instance FROM cohesive.receipts ORDER BY step;").splitlines()
+    assert receipts.count(op) == 2
+    print("PostgreSQL compensation, success, replay and receipt rollback passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--evals", type=Path, help="checkout containing the pinned G0 commit")
+    parser.add_argument("--host", type=Path, default=ROOT / "rust/target/release/examples/fulfillment")
+    parser.add_argument("--artifact", type=Path, default=ROOT / "rust/target/benchmark.cohesive")
+    args = parser.parse_args()
+    seed = dict(orders=[dict(id="submitted", status="Submitted"),
+                        dict(id="Café 1", status="Submitted"), dict(id="fault", status="Draft")],
+                inventory=[dict(sku="widget", available=5)], reservations=[])
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        with temporary_postgres("postgres:17-alpine") as (url, sql):
+            env = dict(os.environ, COHESIVE_POSTGRES_URL=url, COHESIVE_ADDR="127.0.0.1:0")
+            env.pop("FULFILLMENT_SETUP", None)
+
+            def refuse(*options, setup=False):
+                result = subprocess.run([args.host, args.artifact, *options], timeout=10,
+                                        env=dict(env, FULFILLMENT_SETUP="1") if setup else env,
+                                        capture_output=True)
+                assert result.returncode != 0, options
+                return result.stderr
+
+            file = tmp / "seed.json"
+            file.write_text(json.dumps(seed))
+            assert b"FULFILLMENT_SETUP" in refuse("--seed", file)
+            file.write_text(json.dumps(dict(seed, inventory=[dict(sku="widget", available=-1)])))
+            assert b"invalid stored" in refuse("--seed", file, setup=True)
+            with serve(args, tmp, url, seed) as base:
+                check(base, sql)
+            refuse("--seed", file, setup=True)
+            sql("UPDATE cohesive.deployment SET pin = '{}'::jsonb;")
+            assert b"deployment mismatch" in refuse()
+        if args.evals:
+            run = visible(args.evals, tmp)
+            with temporary_postgres("postgres:17-alpine") as (url, _):
+                with serve(args, tmp, url, run("--seed")) as base:
+                    print(f"G0 public suite at {PIN} passed ({len(run(base))} observations)")
+
+
+if __name__ == "__main__":
+    main()

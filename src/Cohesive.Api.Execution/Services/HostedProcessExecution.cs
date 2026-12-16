@@ -37,7 +37,9 @@ public static class ProcessOutputExtensions
     {
         RespectRequiredConstructorParameters = true,
         RespectNullableAnnotations = true,
-        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        // Generated Process expressions disclose enum constants by name, as in the HTTP terminal projection.
+        Converters = { new JsonStringEnumConverter() }
     };
 
     /// <summary>Decodes a completed output without substituting a default for missing or redacted values.</summary>

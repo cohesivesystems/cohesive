@@ -20,7 +20,7 @@ using Microsoft.DurableTask.Worker.AzureManaged;
 
 namespace Cohesive.Tests.Api;
 
-[Collection("Durable Task scheduler")]
+[Collection(nameof(DurableTaskSequentialProcessInterpreterTests))]
 public sealed class DurableServiceProcessProviderTests
 {
     [Fact]
@@ -142,7 +142,7 @@ public sealed class DurableServiceProcessProviderTests
 
     public sealed record Command(string Id, string Text);
 
-    [DurableTaskSchedulerFact]
+    [DurableTaskSequentialProcessInterpreterTests.DurableTaskSchedulerFact]
     public async Task SchedulerEmulator_RetainedIdentityAndResultSurviveServiceRestart()
     {
         var scheduler = Environment.GetEnvironmentVariable("DURABLE_TASK_SCHEDULER_CONNECTION_STRING")!;

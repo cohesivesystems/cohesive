@@ -96,6 +96,10 @@ public sealed class PostgresNpgsqlRuntimeBinding
 
         Database = database;
         this.dataSource = dataSource;
+        // Only this exact data source establishes the provider decoder.
+        // A borrowed transaction can have a different encoding.
+        var settings = new NpgsqlConnectionStringBuilder(dataSource.ConnectionString);
+        UsesUtf8 = settings.Encoding == "UTF8" && settings.ClientEncoding is null or "UTF8";
         Authority = RequireNonSecretAuthority(authority);
         DataSourceFingerprint = PostgresNpgsqlDataSourceFingerprinter.Compute(dataSource);
         logicalReplicationAffinityFingerprint =
@@ -150,6 +154,7 @@ public sealed class PostgresNpgsqlRuntimeBinding
         && Equals(DataSourceFingerprint, PostgresNpgsqlDataSourceFingerprinter.Compute(candidate));
 
     internal NpgsqlDataSource DataSource => dataSource;
+    internal bool UsesUtf8 { get; }
 
     internal bool SupportsLogicalReplication => logicalReplicationConnectionFactory is not null;
 

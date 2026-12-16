@@ -14,6 +14,27 @@ namespace Cohesive.Tests.Postgres;
 public sealed class PostgresEntityRepositoryTests
 {
     [Fact]
+    public void SpareWriteCommandIsExclusiveAndReleasesInputs()
+    {
+        var plan = new PostgresEntityWriteCommand(PostgresEntityRepositorySql.Create(OrderMapping()).Upsert);
+        using var connection = new NpgsqlConnection();
+        var first = plan.Take();
+        first.Connection = connection;
+        var parameter = first.Parameters.AddWithValue("private payload");
+        var overlapping = plan.Take();
+        Assert.NotSame(first, overlapping);
+        Assert.Empty(overlapping.Parameters);
+        plan.Return(first);
+        plan.Return(overlapping);
+
+        using var next = plan.Take();
+        Assert.Same(first, next);
+        Assert.Null(next.Connection);
+        Assert.Same(parameter, next.Parameters[0]);
+        Assert.Null(parameter.Value);
+    }
+
+    [Fact]
     public void MappingRetainsCanonicalAuthorityAndProducesInjectionSafeCommands()
     {
         var entity = OrderEntity();
