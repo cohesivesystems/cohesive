@@ -84,6 +84,52 @@ children reached through multiple traversals. The compiler validates constructor
 and initializer assignments and lowers the fields to the same portable assembly
 as `Field` and `Collection`. No projection delegate runs on each document.
 
+## Verify a compiled relation offline
+
+Use `PreviewAsync` on the same relation you pass to `Open`. It runs derived
+acquisition (including filters and composite joins), child correlation and
+projection against immutable sample rows. Register each physical input once.
+Use `.Add<Product>()` for an empty Product table. No connection is needed.
+
+```csharp
+using Cohesive.Relations.Authoring;
+
+var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);
+var lines = baskets.Children<Line>(l => l.BasketId);
+var price = baskets.Optional<Price>()
+    .On(baskets.Root, b => b.Region, p => p.Region)
+    .On(lines, l => l.Sku, p => p.Sku)
+    .For(lines, l => l.Id);
+var plan = baskets.Project(b => new Receipt(b.Id,
+    lines.Select(l => new Entry(l.Id, price.Row.Amount))))
+    .BuildRelation(new("Receipts"));
+
+var west = new Price("west", "p", "5");
+var east = west with { Region = "east" };
+var samples = new RootedSamples()
+    .Add(new Line("1", "a", "p"), new Line("2", "b", "p"))
+    .Add(west);
+var page = await plan.PreviewAsync(
+    new[] { new Basket("a", "west"), new Basket("b", "east") },
+    samples, new RootedPageLimits(2, 100, 1000));
+
+var missing = page.Rows.Single(r => r.Id == "b").Items.Single().Amount; // null
+var requests = page.Lookups.Where(l => l.Source == typeof(Price)); // both pairs
+var insert = page.AffectedRoots(null, east); // ["b"]
+var move = page.AffectedRoots(west, east);   // ["a", "b"]
+
+record Basket(string Id, string Region);
+record Line(string Id, string BasketId, string Sku);
+record Price(string Region, string Sku, string Amount);
+record Entry(string Id, string? Amount);
+record Receipt(string Id, IReadOnlyList<Entry> Items);
+```
+
+Each lookup contains a root ID, source type and ordered key fields. The second
+field is null for a single key. Change matching covers only registered inputs
+on this page, including missing targets. Verify physical provider bindings,
+SQL limits, database indexes and transaction behavior separately.
+
 ## Apply a batch of changes
 
 When several committed changes for one input are already available, pass both

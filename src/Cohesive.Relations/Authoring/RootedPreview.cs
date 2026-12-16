@@ -1,0 +1,182 @@
+using Cohesive.Relations.Compilation;
+using Cohesive.Relations.Execution;
+using LookupKey = (string First, string? Second);
+
+namespace Cohesive.Relations.Authoring;
+
+/// <summary>Physical sample tables for one offline page. Supply empty tables explicitly.</summary>
+public sealed class RootedSamples
+{
+    internal readonly Dictionary<Type, ITable> Tables = [];
+
+    /// <summary>Register one table of immutable sample rows, including any unrelated rows.</summary>
+    /// <typeparam name="T">Physical row type.</typeparam>
+    /// <param name="rows">Complete sample data. Only matching rows count toward read limits.</param>
+    /// <returns>This sample set.</returns>
+    /// <exception cref="ArgumentException">The type was already registered.</exception>
+    public RootedSamples Add<T>(params T[] rows) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        Tables.Add(typeof(T), new Table<T>([.. rows]));
+        return this;
+    }
+
+    internal interface ITable
+    {
+        Func<object, LookupKey?> Bind(RootedPageSources sources, RootedChangeRoute route);
+    }
+
+    internal sealed class Table<T>(T[] rows) : ITable where T : class
+    {
+        internal T[] Rows => rows;
+
+        public Func<object, LookupKey?> Bind(RootedPageSources sources, RootedChangeRoute route)
+        {
+            var key = RootedJoinCompiler<T>.Field<T>(route.Key).Compile();
+            sources.Bind<T>((keys, token) =>
+            {
+                var requested = keys.ToHashSet(StringComparer.Ordinal);
+                return Task.FromResult(rows.Where(row => requested.Contains(key(row))).ToArray());
+            });
+            return row => (key((T)row), null);
+        }
+    }
+}
+
+/// <summary>One distinct physical lookup per root, including absent targets.</summary>
+/// <param name="Root">Root identity within this page.</param>
+/// <param name="Source">Physical input type.</param>
+/// <param name="Key">First field and optional second field in declaration order.</param>
+public sealed record RootedLookup(string Root, Type Source, LookupKey Key);
+
+/// <summary>Documents and physical dependencies for a single offline sample page.</summary>
+/// <typeparam name="TResult">Projected document type.</typeparam>
+public sealed class RootedPreview<TResult> where TResult : class
+{
+    readonly Dictionary<Type, Func<object, LookupKey?>> selectors;
+    internal RootedPreview(IReadOnlyList<TResult> rows, HashSet<RootedLookup> lookups,
+        Dictionary<Type, Func<object, LookupKey?>> selectors)
+        => (Rows, Lookups, this.selectors) = (rows, lookups.ToArray(), selectors);
+
+    /// <summary>Projected documents from the compiled page reader.</summary>
+    public IReadOnlyList<TResult> Rows { get; }
+    /// <summary>Physical requests before deduplication across roots.</summary>
+    public IReadOnlyList<RootedLookup> Lookups { get; }
+
+    /// <summary>Match both change images against this page's physical requests, including misses.
+    /// This does not query other pages or simulate a persistent index.</summary>
+    /// <typeparam name="T">Registered physical input type.</typeparam>
+    /// <param name="before">Old row, or null for insertion.</param>
+    /// <param name="after">New row, or null for deletion.</param>
+    /// <returns>Distinct matching root IDs in ordinal order.</returns>
+    /// <exception cref="ArgumentException">Both images are absent or the input is unregistered.</exception>
+    public string[] AffectedRoots<T>(T? before, T? after) where T : class
+    {
+        if (before == null && after == null) throw new ArgumentException("Supply a change image.");
+        if (!selectors.TryGetValue(typeof(T), out var key))
+            throw new ArgumentException($"No sample table for {typeof(T)}.");
+        var oldKey = before == null ? null : key(before);
+        var newKey = after == null ? null : key(after);
+        return Lookups.Where(l => l.Source == typeof(T) && (l.Key == oldKey || l.Key == newKey))
+            .Select(l => l.Root).Distinct().Order(StringComparer.Ordinal).ToArray();
+    }
+}
+
+public sealed partial class RootedRelation<TResult>
+{
+    /// <summary>Run derived acquisition, correlation and projection offline. Supply one immutable
+    /// page and one sample table per physical input. No provider, SQL or persistence is exercised.</summary>
+    /// <typeparam name="TRoot">Declared root type.</typeparam>
+    /// <param name="roots">Selected root rows.</param>
+    /// <param name="samples">Physical rows keyed by their CLR type.</param>
+    /// <param name="limits">Bounds for the sample page and its evaluation.</param>
+    /// <param name="cancellationToken">Cancels acquisition or evaluation.</param>
+    /// <returns>Documents, requested keys and page-local change matching.</returns>
+    /// <exception cref="ArgumentException">Invalid bindings, roots or limits.</exception>
+    /// <exception cref="InvalidOperationException">Nonunique lookup or page budget exceeded.</exception>
+    public async Task<RootedPreview<TResult>> PreviewAsync<TRoot>(IReadOnlyList<TRoot> roots,
+        RootedSamples samples, RootedPageLimits limits, CancellationToken cancellationToken = default)
+        where TRoot : class
+    {
+        ArgumentNullException.ThrowIfNull(roots);
+        ArgumentNullException.ThrowIfNull(samples);
+        ArgumentNullException.ThrowIfNull(limits);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (roots.Count > limits.Roots) throw new ArgumentException("Too many roots.", nameof(roots));
+        var page = new SamplePage<TRoot>(roots, samples, limits, cancellationToken)
+        { Identity = RootedJoinCompiler<TRoot>.Field<TRoot>(ChangeRoute<TRoot>().Key).Compile() };
+        var graph = Operations.IsEmpty ? null : CompileInputs<TRoot>();
+        if (graph != null) await graph.Compile(page)(page);
+        Dictionary<RelationQueryInputId, Type> direct = [];
+        foreach (var (type, table) in samples.Tables)
+        {
+            if (page.Selectors.ContainsKey(type)) continue;
+            var route = ChangeRoute(type);
+            direct.Add(route.Input, type);
+            page.Selectors.Add(type, table.Bind(page.Sources, route));
+        }
+        if (graph != null) ValidateDerivedBindings(page.Sources.Readers.Keys, graph.Correlated);
+        if (page.Requests.Count >= limits.Dependencies)
+            throw new InvalidOperationException("Page dependency limit exceeded.");
+        var result = await ReadPageAsync(roots, page.Sources,
+            limits with { Dependencies = limits.Dependencies - page.Requests.Count },
+            direct.ContainsKey, cancellationToken);
+        foreach (var dep in result.Dependencies)
+            page.Requests.Add(new(dep.Root, direct[dep.Input], (dep.Key, null)));
+        return new(result.Rows, page.Requests, page.Selectors);
+    }
+
+    sealed class SamplePage<R>(IReadOnlyList<R> roots, RootedSamples samples, RootedPageLimits limits,
+        CancellationToken token) : IRootedInputPage<R>, IRootedInputBinder<R> where R : class
+    {
+        internal readonly RootedPageSources Sources = new();
+        internal readonly HashSet<RootedLookup> Requests = [];
+        internal readonly Dictionary<Type, Func<object, LookupKey?>> Selectors = [];
+        public IReadOnlyList<R> Roots => roots;
+        public int RowLimit => limits.SourceRows;
+
+        public void Bind<T>(IEnumerable<T> rows) where T : class
+        {
+            var snapshot = rows.ToArray();
+            Sources.Bind<T>((_, _) => Task.FromResult(snapshot));
+        }
+
+        public void BindMatches<T>(ChildMatch<T>[] matches) where T : class =>
+            Sources.Readers.Add(typeof(T), (_, _, _) =>
+                Task.FromResult<Action<RelationQueryInMemorySources>[]>([s => s.BindMatches(matches)]));
+
+        public ReadInput<R, T, K> Bind<T, K>(RootedInputs<R>.Source<T, K> source)
+            where T : class where K : notnull
+        {
+            if (!samples.Tables.TryGetValue(typeof(T), out var table))
+                throw new ArgumentException($"Missing sample table for {typeof(T)}.");
+            var exclude = source.Exclude?.Compile();
+            static LookupKey Lookup(K key) => key switch
+            {
+                string single => (single, null),
+                ValueTuple<string, string> pair => pair,
+                _ => throw new ArgumentException($"Invalid key for {typeof(T)}.")
+            };
+            Selectors.Add(typeof(T), row => exclude?.Invoke((T)row) == true ? null : Lookup(source.identify((T)row)));
+            return (_, keys) =>
+            {
+                token.ThrowIfCancellationRequested();
+                HashSet<K> requested = [];
+                foreach (var root in roots)
+                foreach (var key in keys(root))
+                {
+                    requested.Add(key);
+                    Requests.Add(new(Identity(root), typeof(T), Lookup(key)));
+                    if (Requests.Count > limits.Dependencies)
+                        throw new InvalidOperationException("Page dependency limit exceeded.");
+                }
+                var rows = ((RootedSamples.Table<T>)table).Rows.Where(row =>
+                    exclude?.Invoke(row) != true && requested.Contains(source.identify(row))).ToArray();
+                if (rows.Length > RowLimit) throw new InvalidOperationException($"Too many rows for {typeof(T)}.");
+                return Task.FromResult(rows);
+            };
+        }
+
+        internal required Func<R, string> Identity { get; init; }
+    }
+}

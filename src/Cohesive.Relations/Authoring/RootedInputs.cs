@@ -97,7 +97,7 @@ public sealed class RootedInputs<TRoot> where TRoot : class
         internal readonly Expression<Func<T, bool>>? Exclude;
         readonly RootedInputs<TRoot> graph;
         readonly ReadNode node;
-        readonly Func<T, TKey> identify;
+        internal readonly Func<T, TKey> identify;
         readonly List<Func<State, Dictionary<TRoot, List<TKey>>, Action<ILookup<TKey, T>>>> joins = [];
 
         internal Source(RootedInputs<TRoot> graph, bool many, Expression<Func<T, string>> first,

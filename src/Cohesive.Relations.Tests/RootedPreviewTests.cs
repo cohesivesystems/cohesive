@@ -1,0 +1,85 @@
+namespace Cohesive.Relations.Tests;
+
+public sealed class RootedPreviewTests
+{
+    public sealed record Basket(string Id, string Region, string StoreId);
+    public sealed record Store(string Id, string Name);
+    public sealed record Line(string Id, string BasketId, string Sku, bool Hidden = false);
+    public sealed record Price(string Region, string Sku, string Amount);
+    public sealed record Entry(string Id, string? Amount);
+    public sealed record Receipt(string Id, string? Store, IReadOnlyList<Entry> Items);
+
+    static RootedRelation<Receipt> Plan()
+    {
+        var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);
+        var store = baskets.Optional<Store>(b => b.StoreId);
+        var lines = baskets.Children<Line>(l => l.BasketId).Where(l => !l.Hidden);
+        var price = baskets.Optional<Price>()
+            .On(baskets.Root, b => b.Region, p => p.Region)
+            .On(lines, l => l.Sku, p => p.Sku)
+            .For(lines, l => l.Id);
+        return baskets.Project(b => new Receipt(b.Id, store.Row.Name,
+            lines.Select(l => new Entry(l.Id, price.Row.Amount)))).BuildRelation(new("Receipts"));
+    }
+
+    static readonly Basket[] Roots = [new("a", "west", "x"), new("b", "east", "x")];
+    static readonly Price West = new("west", "p", "5");
+    static readonly Price East = West with { Region = "east" };
+    static RootedSamples Samples(params Price[] prices) => new RootedSamples()
+        .Add(new Store("x", "shop"))
+        .Add(new Line("1", "a", "p"), new Line("2", "b", "p"), new Line("3", "a", "q", true))
+        .Add(prices);
+
+    [Fact]
+    public async Task PreviewRetainsMissingPairsAndDirectOwners()
+    {
+        var page = await Plan().PreviewAsync(Roots, Samples(West, new("west","q","8")), new(2,2,32));
+        Assert.Equal(["shop","shop"], page.Rows.Select(r => r.Store));
+        Assert.Equal("5", Assert.Single(page.Rows.Single(r => r.Id == "a").Items).Amount);
+        Assert.Null(Assert.Single(page.Rows.Single(r => r.Id == "b").Items).Amount);
+        Assert.Equal(2, page.Lookups.Count(l => l.Source == typeof(Price)));
+        Assert.Contains(new RootedLookup("b", typeof(Price), ("east","p")), page.Lookups);
+        Assert.Equal(["b"], page.AffectedRoots(null, East));
+        Assert.Equal(["a","b"], page.AffectedRoots(West, East));
+        Assert.Equal(["a","b"], page.AffectedRoots(new Store("x","old"), null));
+        Assert.Empty(page.AffectedRoots(null, new Line("4","a","q",true)));
+        Assert.Equal(["a"], page.AffectedRoots(null, new Line("4","a","q")));
+    }
+
+    [Fact]
+    public async Task ResolvedTargetsMustExistBeforeRequestingPairs()
+    {
+        var baskets = RelationQuery.Expression().Rooted<Basket>(b => b.Id);
+        var store = baskets.Optional<Store>(b => b.StoreId);
+        var lines = baskets.Children<Line>(l => l.BasketId);
+        var product = lines.Optional<Product>(l => l.Sku);
+        var price = baskets.Optional<Price>()
+            .On(store, s => s.Name, p => p.Region)
+            .On(product, p => p.Id, p => p.Sku)
+            .For(lines, l => l.Id);
+        var plan = baskets.Project(b => new Receipt(b.Id, store.Row.Name,
+            lines.Select(l => new Entry(l.Id, price.Row.Amount ?? product.Row.Default))))
+            .BuildRelation(new("Resolved"));
+        var samples = new RootedSamples().Add(new Store("x","west"))
+            .Add(new Line("1","a","p"), new Line("2","b","q"))
+            .Add(new Product("p","7")).Add(West with { Amount = "" });
+        var page = await plan.PreviewAsync(Roots, samples, new(2,2,32));
+        Assert.Equal("", Assert.Single(page.Rows.Single(r => r.Id == "a").Items).Amount);
+        Assert.Null(Assert.Single(page.Rows.Single(r => r.Id == "b").Items).Amount);
+        Assert.Equal(["b"], page.AffectedRoots(null, new Product("q","3")));
+        Assert.Equal(["a"], page.AffectedRoots(null, West));
+        Assert.Empty(page.AffectedRoots(null, West with { Sku = "q" }));
+    }
+
+    public sealed record Product(string Id, string Default);
+
+    [Fact]
+    public async Task PreviewRejectsIncompleteOrAmbiguousInputs()
+    {
+        var plan = Plan();
+        await Assert.ThrowsAsync<ArgumentException>(() => plan.PreviewAsync(Roots, new(), new(2,2,32)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => plan.PreviewAsync(Roots, Samples(West,West), new(2,2,32)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => plan.PreviewAsync(Roots, Samples(), new(2,1,32)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => plan.PreviewAsync(Roots, Samples(), new(2,2,1)));
+    }
+}
