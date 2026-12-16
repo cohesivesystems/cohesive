@@ -1,11 +1,11 @@
-# What Lean on Lanes teaches us about fulfillment
+# Workflow admission, polling and assurance for fulfillment
 
 **Next step for [#700](https://github.com/cohesivesystems/cohesive/issues/700)** — declare
 workflow admission and result lookup together in Lean. Give the result route
 one typed identity. Derive the server matcher, receipt link and client poll
 method from it. Keep the admission lifetime explicit.
 
-The [independent Lanes application](https://github.com/cohesivesystems/cohesive-evals/blob/1f9f7fe3a56aaefe68775a5a25a4832e78909506/cross-layer/order-fulfillment/probes/lean-lanes/README.md)
+The [independent Lean service](https://github.com/cohesivesystems/cohesive-evals/blob/c27d3b54f824f5a15e6bed140601078126bd8215/cross-layer/order-fulfillment/probes/lean-service/README.md)
 runs its web handlers and transactions in Lean. Cohesive needs the same
 declaration to support a Lean reference interpreter, Rust execution, generated
 clients, placement and inspection. Keep [the linked application](../Cohesive/Portable/ApplicationIR.lean)
@@ -14,16 +14,16 @@ An arbitrary closure cannot travel in the artifact.
 
 ## What the experiment establishes
 
-At [the reviewed Lanes revision](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/TRUST.md), the probe
+At [the reviewed SDK revision](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/TRUST.md), the probe
 matched **52 HTTP observations** from both saved C# baselines. Three seeded
 sequences of 60 commands matched the independent model and persisted
 inventory and reservations on PostgreSQL. The host admitted 1,000 distinct
 identities, then rejected new work while retaining replay and conflict handling.
-See the [runner](https://github.com/cohesivesystems/cohesive-evals/blob/1f9f7fe3a56aaefe68775a5a25a4832e78909506/cross-layer/order-fulfillment/probes/lean-lanes/verify.py) and [recorded results](https://github.com/cohesivesystems/cohesive-evals/blob/1f9f7fe3a56aaefe68775a5a25a4832e78909506/cross-layer/order-fulfillment/probes/lean-lanes/evidence/report.json).
+See the [runner](https://github.com/cohesivesystems/cohesive-evals/blob/c27d3b54f824f5a15e6bed140601078126bd8215/cross-layer/order-fulfillment/probes/lean-service/verify.py) and [recorded results](https://github.com/cohesivesystems/cohesive-evals/blob/c27d3b54f824f5a15e6bed140601078126bd8215/cross-layer/order-fulfillment/probes/lean-service/evidence/report.json).
 
 Two failures explain why the distinction between application and realization matters.
 
-- The initial Lanes router returned text for an unmatched `POST /seed`. The
+- The default router returned text for an unmatched `POST /seed`. The
   shared client expects an empty 404. A handler's response type alone cannot
   specify what happens before dispatch.
 - Rejecting the final reservation receipt rolled back the line insert. The
@@ -38,12 +38,12 @@ already exists.
 
 ## 1. Derive routes, links and authority from the same operation
 
-Lanes [routes](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Web/Http/Route.lean) print and match captures.
+The SDK’s [typed routes](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Web/Http/Route.lean) print and match captures.
 Its [read handlers](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Web/Http/Router/Endpoint.lean) exclude
 database commands via `NoCmd`. They can still call a configured service. In the
-[probe](https://github.com/cohesivesystems/cohesive-evals/blob/1f9f7fe3a56aaefe68775a5a25a4832e78909506/cross-layer/order-fulfillment/probes/lean-lanes/Orders/Web.lean), both polling and admission inhabit the
+[probe](https://github.com/cohesivesystems/cohesive-evals/blob/c27d3b54f824f5a15e6bed140601078126bd8215/cross-layer/order-fulfillment/probes/lean-service/Orders/Web.lean), both polling and admission inhabit the
 same `QueueCall` family. The polling code uses only `poll`, but the type would
-also allow `admit`. A GET method alone proves even less. Lanes supports a
+also allow `admit`. The HTTP method alone cannot establish authority. The SDK supports a
 separate `writeGet` for cases such as sign-in callbacks.
 
 Follow the [C# API](../../src/Cohesive.Api/README.md) and
@@ -60,7 +60,7 @@ and authorization failures through the actual listener.
 
 ## 2. Give each database operation a reference meaning
 
-Lanes [table operations](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Db/DbM.lean) connect typed row
+The SDK’s [table operations](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Db/DbM.lean) connect typed row
 semantics to a modeled SQL interpreter
 ([agreement theorem](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Db/DbMSound.lean)). The theorem's scope
 ends before the physical driver. Cohesive already has a
@@ -77,7 +77,7 @@ projection are distinct. A SQL row limit cannot discharge the latter.
 
 ## 3. Distinguish a failed attempt from an unknown commit
 
-[Lanes retry policy](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Db/Retry.lean) separates success,
+The [retry policy](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Db/Retry.lean) separates success,
 domain abort, known failure and unknown outcome. A dropped connection after
 sending COMMIT can leave the client uncertain. The constraint fault above
 tests a known rollback. It cannot establish behavior after a lost acknowledgement.
@@ -110,7 +110,7 @@ Report the missing guarantee, affected binding and any accepted risk.
 
 ## 5. Simulate the service boundary
 
-[Lanes service exploration](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Check/Service.lean) models
+The [service model](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Check/Service.lean) models
 interleaving tasks, store failures, outside replies and crashes. Extend the
 [simulation approach](../../src/Cohesive.Simulation/README.md) using the same
 linked operations and [journal observations](../Cohesive/Portable/JournalWire.lean)
@@ -124,8 +124,8 @@ establish all interleavings.
 
 ## 6. Bind each proof to the code that ran
 
-[Lanes' example axiom checks](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/examples/counter/Proofs/Axioms.lean)
-inspired the probe's [two theorems](https://github.com/cohesivesystems/cohesive-evals/blob/1f9f7fe3a56aaefe68775a5a25a4832e78909506/cross-layer/order-fulfillment/probes/lean-lanes/Checks.lean). Successful debit
+The SDK’s [example axiom checks](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/examples/counter/Proofs/Axioms.lean)
+inspired the probe's [two theorems](https://github.com/cohesivesystems/cohesive-evals/blob/c27d3b54f824f5a15e6bed140601078126bd8215/cross-layer/order-fulfillment/probes/lean-service/Checks.lean). Successful debit
 preserves nonnegative stock and adding the amount back restores it. The
 printed polling path recovers its slug given a decoded request with that
 method and path. Neither result proves that the worker executes compensation
@@ -144,7 +144,7 @@ source semantics, lowering, Rust interpretation and live adapter behavior.
 ## 7. Make the trust boundary visible during development
 
 The [trust ledger](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/TRUST.md) separates proofs, bounded checks,
-tests, measurements and assumptions. [Lanes tooling](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/AGENTS.md)
+tests, measurements and assumptions. The [application checker](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/AGENTS.md)
 also checks whether the application reaches the commands its evidence names.
 Extend Cohesive inspection from the [definition index](Encoding.md#definition-index-1)
 through each endpoint to its private targets, selected adapter, obligations
@@ -169,5 +169,5 @@ still owns composite views, admission and polling. Start with admission and poll
 First run the unchanged G0 suite with host-lifetime admission and remove the
 handwritten route pair. Then exercise the durable profile with an abrupt
 restart and uncertain writes. The second run needs its own evidence. Keep
-the two composite reads as a separate projection task. No Lanes dependency
-is required by Cohesive.
+the two composite reads as a separate projection task. Cohesive needs no new
+dependency for this work.
