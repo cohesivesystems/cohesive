@@ -13,6 +13,30 @@ namespace Cohesive.Tests.Model;
 
 public sealed class ObservationValueTests
 {
+    sealed class AliasedProperties(List<string> reads)
+    {
+        [JsonPropertyName("z")]
+        public int First { get { reads.Add(nameof(First)); return 1; } }
+
+        [JsonPropertyName("a")]
+        public string? Middle { get { reads.Add(nameof(Middle)); return null; } }
+
+        [JsonPropertyName("z")]
+        public int Last { get { reads.Add(nameof(Last)); return 2; } }
+    }
+
+    [Fact]
+    public void ClrProjectionReadsAllGettersBeforeOrderingAndKeepsLastAlias()
+    {
+        var reads = new List<string>();
+        var fields = ObservationValue.FromObject(new AliasedProperties(reads)).Fields!;
+        Assert.Equal(["First", "Middle", "Last"], reads);
+        Assert.Equal(["a", "z"], fields.Keys);
+        Assert.Equal(ObservationValue.Null, fields["a"]);
+        Assert.Equal(2, fields["z"].Int64);
+        Assert.False(fields.ContainsKey("Z"));
+    }
+
     public sealed record SequencedRow(string Id, [property: JsonPropertyName("sequence")] int Sequence);
     public sealed record OptionalSequence(int? Sequence);
     public sealed class UnreadableSequence

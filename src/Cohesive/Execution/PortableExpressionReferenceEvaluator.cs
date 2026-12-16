@@ -484,15 +484,29 @@ internal sealed class PortableExpressionReferenceEvaluator
 
     PortableExpressionValue EvaluateObject(CallExpr call, PortableExpressionEvaluationContext context)
     {
-        var fields = ImmutableSortedDictionary.CreateBuilder<string, ObservationValue>(StringComparer.Ordinal);
+        var count = call.Arguments.Length / 2;
+        var fields = count > SmallObservationFields.ProjectionLimit
+            ? ImmutableSortedDictionary.CreateBuilder<string, ObservationValue>(StringComparer.Ordinal)
+            : null;
+        var compact = fields is null ? new KeyValuePair<string, ObservationValue>[count] : [];
         for (var index = 0; index < call.Arguments.Length; index += 2)
         {
             var key = RequireString(Evaluate(call.Arguments[index], context), call.Function);
-            if (string.IsNullOrWhiteSpace(key) || fields.ContainsKey(key))
+            var slot = index / 2;
+            // A duplicate must fail before evaluating its value expression.
+            if (string.IsNullOrWhiteSpace(key) || (fields is not null
+                ? fields.ContainsKey(key)
+                : SmallObservationFields.FindSlot(compact.AsSpan(0, slot), key) != slot))
                 throw InvalidOperand($"Expression function 'object' requires unique non-empty string keys; received '{key}'.");
-            fields.Add(key, Evaluate(call.Arguments[index + 1], context).RequireEmbeddable(call.Function));
+            var value = Evaluate(call.Arguments[index + 1], context).RequireEmbeddable(call.Function);
+            if (fields is not null)
+                fields.Add(key, value);
+            else
+                compact[slot] = new(key, value);
         }
-        return PortableExpressionValue.Concrete(ObservationValue.FromObject(fields.ToImmutable()));
+        return PortableExpressionValue.Concrete(ObservationValue.FromObject(fields is not null
+            ? fields.ToImmutable()
+            : SmallObservationFields.FromOwnedProperties(compact, count)));
     }
 
     PortableExpressionValue EvaluateElementAt(CallExpr call, PortableExpressionEvaluationContext context)

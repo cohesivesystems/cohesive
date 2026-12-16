@@ -1166,6 +1166,21 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
             if (properties.Length == 0)
                 return FromObject(EmptyObjectValues);
 
+            if (properties.Length <= SmallObservationFields.ProjectionLimit)
+            {
+                // Read every getter in source order, even when JSON aliases collide.
+                // As with the sorted builder below, the last property wins.
+                var fields = new KeyValuePair<string, ObservationValue>[properties.Length];
+                var count = 0;
+                foreach (var property in properties)
+                {
+                    var index = SmallObservationFields.FindSlot(fields.AsSpan(0, count), property.Name);
+                    fields[index] = new(property.Name, FromPropertyValue(value, property, ref visited));
+                    if (index == count) count++;
+                }
+                return FromObject(SmallObservationFields.FromOwnedProperties(fields, count));
+            }
+
             var values = ImmutableSortedDictionary.CreateBuilder<string, ObservationValue>(StringComparer.Ordinal);
             foreach (var property in properties)
                 values[property.Name] = FromPropertyValue(value, property, ref visited);
