@@ -1,0 +1,253 @@
+//! PostgreSQL journal for finite serial workflows. One deployment owns one
+//! admission namespace and one active dispatcher. An admitted input and the
+//! deployment pin determine every task address. Only task decisions are
+//! nondeterministic here. A completed observation is durable before the
+//! interpreter follows the selected edge.
+use super::{
+    Action, Execution, Json, PgPool, Postgres, PostgresApplication, Result, Transaction, database,
+    infra::ProcessExecution, object,
+};
+use sqlx::types::Json as Payload;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::{host::storage::opaque, plan::journal::SerialObservation};
+
+pub(super) async fn install(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query(
+        "ALTER TABLE cohesive.invocations
+        ADD COLUMN request_id text COLLATE \"C\" NOT NULL,
+        ADD COLUMN arrival bigint GENERATED ALWAYS AS IDENTITY,
+        ADD COLUMN history jsonb NOT NULL DEFAULT '[]',
+        ADD COLUMN failed boolean NOT NULL DEFAULT false,
+        ADD CHECK (NOT failed OR outcome IS NULL)",
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(database)?;
+    Ok(())
+}
+
+// A matching deployment pin cannot substitute for a live journal. Keep
+// inspection read-only even when the database has not been provisioned.
+pub(super) async fn installed(tx: &mut Transaction<'_, Postgres>) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT count(*) = 4 FROM pg_catalog.pg_attribute
+         WHERE attrelid=to_regclass('cohesive.invocations') AND attnotnull AND NOT attisdropped
+           AND ((attname='request_id' AND atttypid='text'::regtype)
+             OR (attname='arrival' AND atttypid='bigint'::regtype AND attidentity='a')
+             OR (attname='history' AND atttypid='jsonb'::regtype)
+             OR (attname='failed' AND atttypid='boolean'::regtype))",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(database)
+}
+
+/// The durable admission transaction always checks identity before capacity.
+pub enum Admission {
+    /// Stable polling identity, including for a retry after a lost reply.
+    Accepted(String),
+    /// The request ID already names different input or a different method.
+    Conflict,
+    /// All retained slots are occupied. Existing requests still replay.
+    Full,
+}
+
+/// Retained business results and engine failures have distinct meanings.
+pub enum WorkflowStatus {
+    /// The scheduler can resume this invocation.
+    Pending,
+    /// Includes business rejections.
+    Completed(String),
+    /// The interpreter reached an authored failure exit.
+    Failed,
+}
+
+/// One walk owns this cursor. The database profile rejects loops, children
+/// and forks, so each observed slot is visited at most once per walk.
+pub(super) struct Replay {
+    saved: Vec<SerialObservation>,
+    next: AtomicUsize,
+}
+
+impl Replay {
+    pub(super) async fn observe(
+        &self,
+        pool: &PgPool,
+        instance: &str,
+        slot: usize,
+        action: impl Future<Output = Result<bool>> + Send,
+    ) -> Result<bool> {
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        if let Some(saved) = self.saved.get(index) {
+            if saved.slot != slot {
+                return Err("workflow observation diverged from pinned program".into());
+            }
+            return Ok(saved.passed);
+        }
+
+        // If the process dies after an entity commit but before this append,
+        // invoke reuses the atomic (instance, slot) receipt on the next walk.
+        let passed = action.await?;
+        let record = SerialObservation { slot, passed };
+        let written = sqlx::query("UPDATE cohesive.invocations
+            SET history = history || jsonb_build_array($3::jsonb)
+            WHERE instance=$1 AND jsonb_array_length(history)=$2 AND outcome IS NULL AND NOT failed")
+            .bind(instance).bind(index as i64).bind(Payload(record))
+            .execute(pool).await.map_err(database)?;
+        if written.rows_affected() != 1 {
+            return Err("concurrent workflow progress".into());
+        }
+        Ok(passed)
+    }
+}
+
+impl PostgresApplication {
+    /// Whether the pinned deployment retains admission and requires a dispatcher.
+    pub fn automatic_recovery(&self) -> bool {
+        self.deployment
+            .as_ref()
+            .is_some_and(|d| d.infrastructure.processes == ProcessExecution::AutomaticRecovery)
+    }
+
+    /// Admit one logical request. A successful response survives host restart.
+    /// Retry an uncertain acknowledgment with exactly the same key and input.
+    /// # Errors
+    /// Rejects invalid inputs, unsupported profiles and database failures.
+    pub async fn admit_workflow(
+        &self,
+        method: &str,
+        request: &str,
+        input: Json,
+    ) -> Result<Admission> {
+        if !self.automatic_recovery() || !opaque(request) {
+            return Err("expected durable deployment and nonempty request identity".into());
+        }
+        let Action::Workflow(w) = &self.app.ops[self.app.method(method)?].action else {
+            return Err("expected workflow".into());
+        };
+        w.bind(&self.app, object(input.clone())?)?;
+        let capacity = self
+            .deployment
+            .as_ref()
+            .expect("automatic deployment")
+            .infrastructure
+            .admission
+            .capacity;
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        // Serialize admission alone on the singleton deployment row. At Read
+        // Committed the next statement sees a preceding admitter's commit.
+        // A bounded scan avoids imposing a B-tree key size on HTTP IDs.
+        sqlx::query_scalar::<_, Json>("SELECT pin FROM cohesive.deployment FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(database)?;
+        let prior: Option<(String, String, Json)> = sqlx::query_as(
+            "SELECT instance,workflow,input FROM cohesive.invocations WHERE request_id=$1",
+        )
+        .bind(request)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database)?;
+        let admission = if let Some((id, workflow, args)) = prior {
+            if workflow == method && args == input {
+                Admission::Accepted(id)
+            } else {
+                Admission::Conflict
+            }
+        } else {
+            let used: i64 = sqlx::query_scalar("SELECT count(*) FROM cohesive.invocations")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(database)?;
+            if used as u64 >= capacity {
+                Admission::Full
+            } else {
+                let id = sqlx::query_scalar(
+                    "INSERT INTO cohesive.invocations
+                    (instance,workflow,input,request_id) VALUES (gen_random_uuid()::text,$1,$2,$3)
+                    RETURNING instance",
+                )
+                .bind(method)
+                .bind(input)
+                .bind(request)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(database)?;
+                Admission::Accepted(id)
+            }
+        };
+        tx.commit().await.map_err(database)?;
+        Ok(admission)
+    }
+
+    /// Read the retained result without rescheduling or repeating work.
+    /// # Errors
+    /// Storage faults are separate from an engine failure or unknown ID.
+    pub async fn workflow_status(&self, instance: &str) -> Result<Option<WorkflowStatus>> {
+        if !self.automatic_recovery() {
+            return Err("expected durable admission".into());
+        }
+        let row: Option<(Option<String>, bool)> =
+            sqlx::query_as("SELECT outcome, failed FROM cohesive.invocations WHERE instance=$1")
+                .bind(instance)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(database)?;
+        Ok(row.map(|(outcome, failed)| match (outcome, failed) {
+            (_, true) => WorkflowStatus::Failed,
+            (Some(value), false) => WorkflowStatus::Completed(value),
+            (None, false) => WorkflowStatus::Pending,
+        }))
+    }
+
+    /// Resume the oldest outstanding invocation. Call from one active worker.
+    /// Returns false if idle. Completion and public result publication share a write.
+    /// # Errors
+    /// A failed observation or storage call leaves the invocation pending.
+    /// The caller should retry with backoff. No later command runs on that walk.
+    pub async fn dispatch_pending(&self) -> Result<bool> {
+        if !self.automatic_recovery() {
+            return Err("expected durable admission".into());
+        }
+        let next = sqlx::query_as::<_, (String, String, Json, Payload<Vec<SerialObservation>>)>(
+            "SELECT instance,workflow,input,history FROM cohesive.invocations
+             WHERE outcome IS NULL AND NOT failed ORDER BY arrival LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database)?;
+        let Some((instance, method, input, Payload(saved))) = next else {
+            return Ok(false);
+        };
+        let Action::Workflow(w) = &self.app.ops[self.app.method(&method)?].action else {
+            return Err("missing durable workflow".into());
+        };
+        let request = w.bind(&self.app, object(input)?)?;
+        let replay = Replay {
+            saved,
+            next: AtomicUsize::new(0),
+        };
+        let (outcome, failed) = request
+            .walk(
+                &self.app,
+                &Execution(self, &instance, Some(&replay)),
+                &|i, args| self.acquire(i, args),
+                &std::convert::identity,
+            )
+            .await?
+            .ok_or("missing workflow outcome")?;
+        let count = replay.next.into_inner();
+        if count < replay.saved.len() {
+            return Err("workflow observation past exit".into());
+        }
+        let written = sqlx::query("UPDATE cohesive.invocations SET outcome=$2,failed=$3
+            WHERE instance=$1 AND outcome IS NULL AND NOT failed AND jsonb_array_length(history)=$4")
+            .bind(instance).bind((!failed).then_some(outcome)).bind(failed).bind(count as i64)
+            .execute(&self.pool).await.map_err(database)?;
+        if written.rows_affected() != 1 {
+            return Err("concurrent workflow completion".into());
+        }
+        Ok(true)
+    }
+}

@@ -12,7 +12,7 @@ def deployment := realize service localInfra
   processes := .automaticRecovery
   admission := { capacity := 0 } }).diagnostics ==
   [.durabilityConflict, .exclusiveTurnsUnavailable, .schedulerUnavailable,
-   .invalidCapacity, .admissionLossUnaccepted]
+   .invalidCapacity]
 
 end Benchmark
 

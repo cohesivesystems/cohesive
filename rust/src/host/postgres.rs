@@ -2,7 +2,8 @@
 //! database. Each command commits independently with an immutable receipt.
 //! Catalog queries run in memory over one PostgreSQL statement snapshot,
 //! optionally combined with an explicitly independent remote observation.
-//! This profile has no recovery scheduler or transparent mutation retries.
+//! Automatic recovery retains serial observations. Direct commands always
+//! leave uncertain mutation retries to the caller with a stable occurrence.
 use super::storage::{Candidate, Occurrence, Receipt, Request, Result, Store, object, opaque};
 use crate::{
     Application, Plan,
@@ -33,7 +34,11 @@ pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
 mod concurrency;
 mod qualification;
+mod recovery;
+#[cfg(test)]
+mod recovery_tests;
 use concurrency::Step;
+pub use recovery::{Admission, WorkflowStatus};
 type Sources = BTreeMap<usize, Vec<usize>>;
 pub use qualification::StorageQualification;
 #[cfg(test)]
@@ -122,6 +127,10 @@ impl PostgresApplication {
             );
             pin["placements"] = json!(i.placements);
             pin["coordinator"] = json!(binding.primary.connection);
+            if self.automatic_recovery() {
+                pin["journal"] = json!(crate::plan::journal::SERIAL);
+                pin["capacity"] = json!(i.admission.capacity);
+            }
         }
         pin
     }
@@ -181,6 +190,9 @@ impl PostgresApplication {
         .execute(&mut *tx)
         .await
         .map_err(database)?;
+        if self.automatic_recovery() {
+            recovery::install(&mut tx).await?;
+        }
         sqlx::query("INSERT INTO cohesive.deployment VALUES ($1)")
             .bind(self.pin())
             .execute(&mut *tx)
@@ -414,6 +426,9 @@ impl PostgresApplication {
     /// completed invocation replays its outcome. An interrupted traversal
     /// requires recovery and must never re-evaluate reads or pick new steps.
     pub async fn workflow(&self, method: &str, instance: &str, args: Json) -> Result<String> {
+        if self.automatic_recovery() {
+            return Err("use admit_workflow for automatic recovery".into());
+        }
         let Action::Workflow(w) = &self.app.ops[self.app.method(method)?].action else {
             return Err("expected workflow".into());
         };
@@ -436,7 +451,7 @@ impl PostgresApplication {
         let (outcome, failed) = request
             .walk(
                 &self.app,
-                &Execution(self, instance),
+                &Execution(self, instance, None),
                 &|i, a| self.acquire(i, a),
                 &std::convert::identity,
             )
@@ -496,12 +511,27 @@ async fn record(
         == 1)
 }
 
-struct Execution<'a>(&'a PostgresApplication, &'a str);
+struct Execution<'a>(
+    &'a PostgresApplication,
+    &'a str,
+    Option<&'a recovery::Replay>,
+);
 
 impl StepExecutor<String> for Execution<'_> {
     fn immediate(&self) -> bool {
         false
     }
+    async fn observe<F: Future<Output = Result<bool>> + Send>(
+        &self,
+        slot: usize,
+        action: F,
+    ) -> Result<bool> {
+        match self.2 {
+            Some(replay) => replay.observe(&self.0.pool, self.1, slot, action).await,
+            None => action.await,
+        }
+    }
+
     async fn invoke(
         &self,
         slot: usize,

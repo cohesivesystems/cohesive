@@ -6,7 +6,7 @@ import Cohesive.Portable.ApplicationJson
 
 Keep deployment policy out of the application. This first construction runs
 optimistic or individually serialized entity commands and serial workflow replay with a PostgreSQL coordinator.
-A bounded polling queue has a separate, explicitly accepted failure boundary.
+Serial replay uses a bounded local queue. Automatic recovery persists admissions and decisions.
 -/
 namespace Cohesive.Infra
 open Portable
@@ -86,7 +86,7 @@ inductive EntityExecution where
 inductive ProcessExecution where
   /-- A caller can replay the same occurrence and input in step order. -/
   | serialReplay
-  /-- A scheduler must discover unfinished invocations and resume them. -/
+  /-- Retain admissions, resume pending workflows on restart and serve results by stable ID. -/
   | automaticRecovery
   deriving BEq, Lean.ToJson
 
@@ -99,11 +99,11 @@ structure AcceptAdmissionLoss where
   reason : String
   deriving Lean.ToJson
 
-/-- In-process admission with a lifetime bound on distinct requests. -/
-structure LocalAdmission where
+/-- Bound on distinct identities retained by the selected process interpreter. -/
+structure Admission where
   /-- Count completed requests too, so retries keep their identity. -/
   capacity : Nat
-  /-- Without explicit acceptance, deployment is blocked. -/
+  /-- Required for host-local admission and forbidden for automatic recovery. -/
   acceptLoss? : Option AcceptAdmissionLoss := none
   deriving Lean.ToJson
 
@@ -122,7 +122,7 @@ structure Infrastructure where
   /-- How workflow progress is recovered. -/
   processes : ProcessExecution
   /-- Queue retention and risk owner. -/
-  admission : LocalAdmission
+  admission : Admission
   deriving Lean.ToJson
 
 /-- Stable deployment diagnostics, distinct from the underlying receipt checks. -/
@@ -143,8 +143,10 @@ inductive Gap where
   | serializedCommandsUnavailable
   /-- Transaction locks cannot establish non-overlap across a failed session. -/
   | exclusiveTurnsUnavailable
-  /-- This adapter has no background recovery scheduler. -/
+  /-- Automatic recovery requires durable receipts, one PostgreSQL authority and no queue loss waiver. -/
   | schedulerUnavailable
+  /-- The installed invocation table lacks the required journal columns. -/
+  | recoveryStorageMismatch
   /-- Choose a positive lifetime bound within the host limit. -/
   | invalidCapacity
   /-- Explicitly accept the host-local queue boundary with owner and rationale. -/
@@ -180,6 +182,9 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
   let accepted := i.admission.acceptLoss?.any fun a =>
     !a.owner.trimAscii.isEmpty && !a.reason.trimAscii.isEmpty
   let needsFlush := d.application.repository matches .durableReceipts
+  let automatic := i.processes == .automaticRecovery
+  let recoverable := needsFlush && i.placements.isEmpty && i.admission.acceptLoss?.isNone &&
+    i.coordinator?.any (·.durability == .synchronous)
   let checks : List (Gap × Bool) := [
     (.invalidIdentity, i.id.trimAscii.isEmpty || i.revision == 0 || i.revision >= 2^53),
     (.invalidCoordinator, i.coordinator?.isNone),
@@ -190,9 +195,9 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
     (.serializedCommandsUnavailable, i.entities != .keyedTransactions &&
       d.application.entities.any (·.concurrency == .serialized)),
     (.exclusiveTurnsUnavailable, i.entities == .exclusiveTurns),
-    (.schedulerUnavailable, i.processes != .serialReplay),
+    (.schedulerUnavailable, automatic && !recoverable),
     (.invalidCapacity, i.admission.capacity == 0 || i.admission.capacity > admissionLimit),
-    (.admissionLossUnaccepted, !accepted)]
+    (.admissionLossUnaccepted, !automatic && !accepted)]
   (checks.filter Prod.snd).map Prod.fst
 
 /-- Resolve a demand against a single selected resource. The provider cannot

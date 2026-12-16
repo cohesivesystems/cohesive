@@ -101,7 +101,7 @@ def test(directory):
     payload["model"]["entities"][0]["transitions"][0]["verification"] = "pending"
     reissue(path, first["manifest"], payload)
     run(CLI, "inspect", path, error="unsupported verification")
-    for example in ["Store", "Benchmark", "DurablePacking"]:
+    for example in ["Store", "BenchmarkApplication", "DurablePacking"]:
         run(CLI, "build", "--framed", f"Examples/{example}.lean", path)
         report, payload = check(path)
         assert "workflows" in payload["requires"] and payload["results"]

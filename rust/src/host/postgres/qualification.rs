@@ -105,7 +105,7 @@ impl PostgresApplication {
             .await
             .map_err(database)?;
         let settings = Settings::read(&mut tx).await?;
-        let drift = self
+        let mut drift = self
             .deployment
             .as_ref()
             .map_or_else(Vec::new, |binding| settings.gaps(binding));
@@ -132,6 +132,9 @@ impl PostgresApplication {
         } else {
             false
         };
+        if self.automatic_recovery() && !super::recovery::installed(&mut tx).await? {
+            drift.push(infra::Gap::RecoveryStorageMismatch);
+        }
         tx.commit().await.map_err(database)?;
 
         // Mixed deployments split invocation identity between workflow

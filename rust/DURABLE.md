@@ -1,5 +1,9 @@
 # Resume a keyed workflow after a restart
 
+For automatic discovery of admitted serial workflows on PostgreSQL see
+[Durable fulfillment](RECOVERY.md). This guide covers explicit delivery
+and partitioned children using the Unix journal.
+
 [DurablePacking](../lean/Examples/DurablePacking.lean) uses the same
 [packing loop](../lean/Examples/Shared/Packing.lean) as the HTTP example.
 

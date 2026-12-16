@@ -891,6 +891,17 @@ pub(crate) struct Request<'a> {
 // within one compiled workflow and identifies a receipt for a non-looping task.
 pub(crate) trait StepExecutor<E>: Sync {
     fn immediate(&self) -> bool;
+
+    // The interpreter, including local journal execution, owns branching.
+    // A serial journal may return a captured decision without polling the
+    // future. Other executors keep the existing execution path.
+    fn observe<F: Future<Output = Result<bool, E>> + Send>(
+        &self,
+        _slot: usize,
+        action: F,
+    ) -> impl Future<Output = Result<bool, E>> + Send {
+        action
+    }
     fn invoke(
         &self,
         slot: usize,
@@ -1256,7 +1267,7 @@ impl<'a> Request<'a> {
                 }
                 Node::Decide(test, yes, no) => {
                     let ok = match test {
-                        Test::Task(i) => task(*i).await?,
+                        Test::Task(i) => apply.observe(*i, task(*i)).await?,
                         Test::Nonempty(slot) => !bags[slot].is_empty(),
                         Test::Predicate(p) => {
                             p.test(&self.input, &[]).expect("total workflow predicate")

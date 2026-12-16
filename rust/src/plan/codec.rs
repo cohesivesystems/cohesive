@@ -1208,10 +1208,20 @@ pub(crate) mod journal {
     use super::Target;
     use crate::plan::Object;
     use serde::{Deserialize, Serialize};
+    #[cfg(feature = "databases")]
+    pub(crate) const SERIAL: &str = "serial-observations/1";
     #[cfg(unix)]
     pub(crate) const FORMAT: &str = "keyed-batches-v1";
     #[cfg(unix)]
     pub(crate) const COMPACTED: &str = "keyed-batches-v2";
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SerialObservation {
+        pub(crate) slot: usize,
+        pub(crate) passed: bool,
+    }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -2907,7 +2917,7 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct LocalAdmission {
+    pub(crate) struct Admission {
         pub(crate) capacity: u64,
         #[serde(rename = "acceptLoss")]
         #[serde(
@@ -2927,7 +2937,7 @@ pub(crate) mod infra {
         pub(crate) placements: Vec<Placement>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,
-        pub(crate) admission: LocalAdmission,
+        pub(crate) admission: Admission,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -2960,6 +2970,8 @@ pub(crate) mod infra {
         InvalidVersion,
         #[serde(rename = "receiptsRequired")]
         ReceiptsRequired,
+        #[serde(rename = "recoveryStorageMismatch")]
+        RecoveryStorageMismatch,
         #[serde(rename = "schedulerUnavailable")]
         SchedulerUnavailable,
         #[serde(rename = "serializedCommandsUnavailable")]

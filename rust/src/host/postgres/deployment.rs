@@ -52,17 +52,22 @@ impl Binding {
         if i.entities == EntityExecution::ExclusiveTurns {
             gaps.push(Gap::ExclusiveTurnsUnavailable);
         }
-        if i.processes != ProcessExecution::SerialReplay {
+        let automatic = i.processes == ProcessExecution::AutomaticRecovery;
+        if automatic
+            && (!app.receipts.as_ref().is_some_and(|r| r.durable)
+                || self.primary.durability != Durability::Synchronous
+                || !i.placements.is_empty()
+                || i.admission.accept_loss.is_some())
+        {
             gaps.push(Gap::SchedulerUnavailable);
         }
         if !(1..=infra::ADMISSION_LIMIT).contains(&i.admission.capacity) {
             gaps.push(Gap::InvalidCapacity);
         }
-        if !i
-            .admission
-            .accept_loss
-            .as_ref()
-            .is_some_and(|a| !a.owner.trim_ascii().is_empty() && !a.reason.trim_ascii().is_empty())
+        if !automatic
+            && !i.admission.accept_loss.as_ref().is_some_and(|a| {
+                !a.owner.trim_ascii().is_empty() && !a.reason.trim_ascii().is_empty()
+            })
         {
             gaps.push(Gap::AdmissionLossUnaccepted);
         }

@@ -72,7 +72,7 @@ async fn read(h: Host, id: String, view: View) -> Response {
 }
 async fn admit(State(h): State<Host>, body: Bytes) -> Response {
     match serde_json::from_slice(&body) {
-        Ok(request) => h.queue.admit(request),
+        Ok(request) => h.queue.admit(request).await,
         Err(_) => Code::BAD_REQUEST.into_response(),
     }
 }
@@ -117,7 +117,7 @@ async fn main() -> Result<(), String> {
         return report.verify();
     }
     pg.verify().await?;
-    let queue = queue::Queue::start(pg.clone(), pg.identity().await?, capacity);
+    let queue = queue::Queue::start(pg.clone(), capacity).await?;
     let router = Router::new()
         .route("/orders", post(draft))
         .route(
@@ -140,7 +140,9 @@ async fn main() -> Result<(), String> {
         .route("/fulfillment", post(admit))
         .route(
             "/fulfillment/results/{id}",
-            get(|State(h): State<Host>, Path(id): Path<String>| async move { h.queue.result(&id) }),
+            get(|State(h): State<Host>, Path(id): Path<String>| async move {
+                h.queue.result(&id).await
+            }),
         )
         .with_state(Host { pg, queue });
     let addr = env::var("COHESIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());

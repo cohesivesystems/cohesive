@@ -1,0 +1,131 @@
+# Durable fulfillment
+
+An HTTP client can keep its original polling URL across a host crash.
+[DurableFulfillment.lean](../lean/Examples/DurableFulfillment.lean)
+selects automatic recovery for the [same workflow](../lean/Examples/Benchmark.lean)
+used by the host-local example.
+
+```lean
+def durableFulfillment := realize service { localInfra with
+  id := "fulfillment/durable"
+  processes := .automaticRecovery
+  admission := { capacity := 1000 } }
+```
+
+Both Lean and Rust reject a loss waiver, asynchronous acknowledgment,
+non-durable receipts or remote placements for this profile. The PostgreSQL
+interpreter admits only finite serial workflows. No extra scheduler service
+or new dependency is required.
+
+## Run and verify
+
+From the repository root with the [fulfillment prerequisites](examples/fulfillment/README.md)
+and a local copy of the evaluator, run
+
+```sh
+bash rust/package.sh
+python3 -B rust/examples/fulfillment/check.py --storage --evals ../cohesive-evals
+```
+
+Omit `--evals` for the local crash suite. To run manually, use
+`rust/target/release/examples/fulfillment` and
+`rust/target/durablefulfillment.cohesive` in the [service instructions](examples/fulfillment/README.md#run-the-service).
+Initialize a dedicated fresh database once. The serving role also needs
+permission to lock the deployment row with `SELECT FOR UPDATE` and to use the
+invocation identity sequence. Restart with the same database and artifact
+without `--seed`. Poll the previously returned URL before submitting again.
+The storage pin covers the application, authority, journal format and retained
+capacity. Inspection checks the required journal columns. There is no migration
+from the local queue, which has no durable record of the public IDs.
+
+## What a restart does
+
+1. [Admission](src/host/postgres/recovery.rs) locks the singleton deployment row.
+   A second statement under Read Committed sees the previous admitter's commit.
+   An exact method and input match wins before the capacity check. Reusing the
+   request key with different intent yields 409. A new request at capacity
+   yields 503. The public operation ID is also the workflow occurrence ID.
+   Only a committed admission earns a 202. Retry an uncertain acknowledgment
+   with the same request ID and input.
+2. The [worker](examples/fulfillment/queue.rs) checks for pending work on startup
+   and after completion. A wakeup reduces latency. A one-second idle poll
+   covers lost notifications. One active host runs one dispatcher and drains
+   pending invocations in admission order. Concurrent admissions are supported.
+3. [Request.walk](src/plan/application/process.rs) owns predicates, branching
+   and compensation. At each task it gives the executor the compiled slot
+   and a lazy operation. The journal checks the next saved slot and returns
+   its branch result without polling the operation. Pure predicates are
+   recomputed from the pinned input. A new result must be appended before
+   following its edge. Each append and terminal update compare the expected
+   history length. A mismatched slot or trailing history stops execution.
+4. A crash can separate an entity commit from the journal append. The atomic
+   receipt at `(instance, slot)` lets a retry recover the original decision
+   and event list. For example, if stock reached zero before the crash,
+   re-evaluating the reserve guard would incorrectly reject the order.
+   Replaying the receipt preserves the successful reservation. Compensation
+   calls the ordinary release transition with its own stable occurrence.
+   An unrecorded read may run again because no dependent operation has begun.
+5. The final write both finishes the workflow and publishes its public result.
+   A business rejection completes normally. An authored failure exit retains
+   a failed status and releases the worker. Database inspection failures
+   return 503 on polling. Execution errors leave pending work for retry after
+   250 ms. A persistent error can block subsequent orders. There is no
+   automatic dead-letter policy.
+
+The [crash tests](examples/fulfillment/recovery.py) interrupt journal writes
+using a rollback trigger and a sequence marker in disposable databases.
+After observing the marker they kill the host, remove the fault and restart.
+They cover admission before the first branch is persisted, committed reserve,
+submit, record and compensation, and interruption just before completion.
+A previously missing order becomes present during downtime to detect an
+incorrect repeat read. Six orders also compete for six units by requesting two each,
+with concurrent duplicates and a second restart at capacity.
+[Adapter tests](src/host/postgres/recovery_tests.rs) discard an admission
+reply, check divergent history, retain a terminal failure and reject schema
+drift. These are development checks. The independent evaluator's barrier,
+failure injection and mutation qualification remain separate work.
+
+## Reconciliation with C# and the Unix journal
+
+| Existing mechanism | Decision carried forward |
+|---|---|
+| [C# durable runtime](../src/Cohesive.Storage/Processes/ProcessDurableRuntime.cs) | Keep one interpreter and continue from retained observations at safe points. The finite subset consumes just a Boolean for each task. |
+| [C# Durable Task admission](../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskProcessStartAdmission.cs) | Retain the first intent and its scheduling identity. A single PostgreSQL row is both the admission and the discoverable work item here. |
+| [C# PostgreSQL store](../src/adapters/Cohesive.Adapters.Postgres/PostgresProcessDurableStore.cs) and [worker fence](../src/adapters/Cohesive.Adapters.Postgres/PostgresProcessWorkerFence.cs) | Separate logical identity from worker ownership. This prototype requires a single active worker. Multi-host takeover would require validating a worker epoch in every effect commit. |
+| [Unix journal](src/host/runtime/durable.rs) | Pin the program and retain the observation that determines continuation. Both interpreters use the compiled workflow and [Lean journal contracts](../lean/Cohesive/Portable/JournalWire.lean). The file journal also persists query rows, child positions, waits and checkpoints. Its state and effects publish together by file replacement. |
+| [PostgreSQL receipts](src/host/storage.rs) | Keep entity and receipt publication atomic. Serial progress uses a separate, replayable append. Never run a second task before that append commits. |
+
+The Unix format stays intact. A serial slot alone cannot address a repeated
+loop iteration or a child wait. Supporting those on PostgreSQL requires
+parent capture, batch, position and continuation identity plus typed row and
+wait observations. There is no implicit fallback. The serial profile trusts
+database integrity and dedicated writers. It retains all identities and
+updates a JSONB array per task. Admission scans the bounded invocation set.
+This favors short G0 workflows. Multiple active workers, arbitrary external
+effects, database loss, journal migration and automatic pruning are out of scope.
+
+## Restate as a second target
+
+This is a design for a separate adapter. No Restate server or SDK ships in
+this prototype. The [Rust workflow API](https://docs.rs/restate-sdk/latest/restate_sdk/#workflows)
+provides a keyed run handler and shared handlers. Its
+[journaled actions](https://docs.rs/restate-sdk/latest/restate_sdk/context/trait.ContextSideEffects.html)
+inspired the lazy observation boundary. A previously recorded value can
+satisfy the step without executing its I/O again.
+
+| Cohesive requirement | Proposed Restate realization | Remaining evidence |
+|---|---|---|
+| Stable admission | Keep the bounded request ledger. Submit a workflow keyed by deployment authority and operation ID. Retry a lost dispatch with that same key. | Kill after admission and after dispatch before acknowledgment. Check conflicting input and retained capacity. |
+| Deterministic walk | Reuse the compiled workflow. Implement the task boundary with one named `ctx.run` per task, returning the versioned serial observation. Validate its slot on replay. | Pin handler version and program digest. Test the changed-read counterexample. |
+| Atomic business effect | Call the existing PostgreSQL command adapter inside the action using the original occurrence. Keep its receipt. | Kill after the database commit before the action result reaches the journal. Verify one debit, one event and one compensation where applicable. |
+| Terminal status | Map business rejection, terminal error and retryable inspection failure separately. Reconcile completed results back to the public ledger. | Prove completion remains retrievable across the public retry horizon and a second restart. |
+
+The SDK forbids nested context operations inside a journaled action. Keep
+workflow calls, timers and signals at the handler level. A Restate journal
+entry cannot atomically commit an external PostgreSQL transaction. The
+receipt closes that gap. A workflow key identifies one invocation and
+does not serialize unrelated orders sharing an SKU. Preserve the existing
+entity concurrency obligation independently. Match
+[completion, journal and idempotency retention](https://docs.rs/restate-sdk/latest/restate_sdk/configuration/index.html)
+to the campaign before enabling this target. Run the same crash matrix
+against both targets and measure admission, recovery time and retry work.

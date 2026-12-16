@@ -34,36 +34,45 @@ def visible(repo, tmp):
 
 
 @contextmanager
-def serve(args, tmp, url, seed, artifact=None):
-    file = tmp / "seed.json"
-    file.write_text(json.dumps(seed))
+def serve(args, tmp, url, seed, artifact=None, *, crash=False):
+    """Launch a verified deployment, optionally reopening the same store without setup."""
     command = [args.host, artifact or args.artifact]
     env = dict(os.environ, COHESIVE_ADDR="127.0.0.1:0", COHESIVE_POSTGRES_URL=url)
     env.pop("FULFILLMENT_SETUP", None)
-    subprocess.run([*command, "--seed", file], env=dict(env, FULFILLMENT_SETUP="1"),
-                   check=True, timeout=60)
+    if seed is not None:
+        file = tmp / "seed.json"
+        file.write_text(json.dumps(seed))
+        subprocess.run([*command, "--seed", file], env=dict(env, FULFILLMENT_SETUP="1"),
+                       check=True, timeout=60)
     with subprocess.Popen(command, stdout=subprocess.PIPE, env=env, text=True) as process:
         try:
             line = process.stdout.readline().strip()
             assert line.startswith("listening http://127.0.0.1:"), line
             yield line.split()[1]
         finally:
-            process.terminate()
+            if crash:
+                process.kill()
+            else:
+                process.terminate()
             process.wait(timeout=10)
+
+
+def send(url, method, path, code, body=None):
+    conn = http.client.HTTPConnection(url.removeprefix("http://"), timeout=10)
+    try:
+        conn.request(method, path, None if body is None else json.dumps(body),
+                     {"Content-Type": "application/json"})
+        r = conn.getresponse()
+        value = json.loads(r.read() or b"null")
+        assert r.status in (code if isinstance(code, tuple) else (code,)), (path, r.status, value)
+        return value
+    finally:
+        conn.close()
 
 
 def check(url, sql):
     def request(method, path, code, body=None):
-        conn = http.client.HTTPConnection(url.removeprefix("http://"), timeout=10)
-        try:
-            conn.request(method, path, None if body is None else json.dumps(body),
-                         {"Content-Type": "application/json"})
-            r = conn.getresponse()
-            value = json.loads(r.read() or b"null")
-            assert r.status in (code if isinstance(code, tuple) else (code,)), (path, r.status, value)
-            return value
-        finally:
-            conn.close()
+        return send(url, method, path, code, body)
 
     def run(order, code, expected):
         req = dict(requestId=order, orderId=order, sku="widget", quantity=2)
@@ -198,8 +207,7 @@ def main():
             # Same combination and diagnostics as BenchmarkDeployment.lean.
             bad = variant("blocked", unsupported)
             error = refuse("--inspect-infra", artifact=bad)
-            for code in [b"durabilityConflict", b"exclusiveTurnsUnavailable", b"schedulerUnavailable", b"invalidCapacity",
-                         b"admissionLossUnaccepted"]:
+            for code in [b"durabilityConflict", b"exclusiveTurnsUnavailable", b"schedulerUnavailable", b"invalidCapacity"]:
                 assert code in error, error
             blank = variant("blank", lambda i: i["admission"]["acceptLoss"].update(owner=" "))
             assert b"admissionLossUnaccepted" in refuse("--inspect-infra", artifact=blank)
@@ -266,8 +274,17 @@ def main():
                     assert not decision["missing"] and "transactionLocks" in decision["rule"]["checks"]
                     if run:
                         print(f"Serialized G0 public suite passed ({len(run(base))} observations)")
+        durable = ROOT / "rust/target/durablefulfillment.cohesive"
+        if args.storage:
+            from recovery import exercise
+            with temporary_postgres("postgres:17-alpine") as (url, _):
+                qualify("live_durable_admission", url, durable)
+            exercise(args, tmp, durable, serve, send, temporary_postgres)
         if args.evals:
             run = visible(args.evals, tmp)
+            with temporary_postgres("postgres:17-alpine") as (url, _):
+                with serve(args, tmp, url, run("--seed"), durable) as base:
+                    print(f"Durable G0 public suite passed ({len(run(base))} observations)")
             with temporary_postgres("postgres:17-alpine") as (url, _):
                 with serve(args, tmp, url, run("--seed")) as base:
                     print(f"G0 public suite at {PIN} passed ({len(run(base))} observations)")

@@ -95,6 +95,14 @@ recovery scheduler. The [Lean proof](../../../lean/Examples/Proofs/Benchmark.lea
 covers the durability diagnostic. Live checks and adapter tests cover separate
 premises. Approval authentication, expiry and revocation remain external.
 
+## Recover after a host crash
+
+The default benchmark keeps the original host-lifetime queue. To retain
+HTTP identities and continue admitted work automatically, provision a fresh
+database and use `rust/target/durablefulfillment.cohesive` from the package
+build in place of `benchmark.cohesive`. The [recovery guide](../../RECOVERY.md)
+covers the Lean deployment, PostgreSQL permissions, crash tests and limitations.
+
 ## Serialize commands on selected keys
 
 The default `concurrency := .optimistic` lets commands evaluate concurrently and fences
@@ -206,7 +214,7 @@ curl -sS "$base/orders/$ORDER_ID/details"
   to named application methods. JSON Lines names serve as local handles.
   There is no public JSON Lines listener. [views.rs](views.rs) sorts by UTF-16
   ordinal ID and encodes each response for its own size check.
-* [queue.rs](queue.rs) uses the declared capacity of 1,000 admitted request identities and
+* In the default deployment [queue.rs](queue.rs) uses the declared capacity of 1,000 admitted request identities and
   results for this host lifetime. A single worker survives caller disconnects.
   Duplicate input returns the same operation even after failure or at capacity.
   A conflicting reuse returns 409. Physical failures surface as execution
@@ -241,7 +249,7 @@ cannot waive a failed check by editing a saved report. Normal startup always
 snapshot. The checks do not run on every order. They cover neither subsequent
 drift nor every table permission, trigger, writer or provider failure mode.
 
-Under the default optimistic policy, concurrent attempts can evaluate
+Under the default local admission and optimistic policy, concurrent attempts can evaluate
 the same subject. A version check controls publication. Exclusive turns,
 durable HTTP admission, automatic workflow recovery, external delivery and
 replica failover each need their own evidence.
@@ -280,7 +288,7 @@ scopes and creation-intent lookup across occurrences. This profile leaves
 cross-occurrence business matching to Lean. It offers no replacement mode,
 outbox delivery or cross-partition commit.
 
-A public polling ID is local to the HTTP process. The worker allocates a
+In the default deployment a public polling ID is local to the HTTP process. The worker allocates a
 separate database invocation ID before executing the workflow. Reusing a
 completed invocation with identical input returns its stored outcome.
 An incomplete invocation fails closed, including after a crash between the

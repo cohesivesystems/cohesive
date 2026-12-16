@@ -51,7 +51,7 @@ private def processNames : List Name :=
 -- The host consumes these types directly. The local filesystem profiles
 -- are Unix only. Waits are also used by the native workflow planner.
 private def journalNames : List Name :=
-  [``Wire.Journal.Action, ``Wire.Journal.Record, ``Wire.Journal.ScheduleDelivery,
+  [``Wire.Journal.SerialObservation, ``Wire.Journal.Action, ``Wire.Journal.Record, ``Wire.Journal.ScheduleDelivery,
    ``Wire.Journal.ScheduleJournal, ``Wire.Journal.Wait, ``Process.WaitObservation,
    ``Wire.Journal.Start, ``Wire.Journal.Ticket, ``Wire.Journal.Delivery,
    ``Wire.Journal.Registration, ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep,
@@ -97,7 +97,7 @@ private def infraNames : List Name :=
    ``Cohesive.Infra.ItemRule, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
    ``Cohesive.Infra.Durability, ``Cohesive.Infra.Isolation, ``Cohesive.Infra.Postgres,
    ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
-   ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.LocalAdmission,
+   ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.Admission,
    ``Cohesive.Infra.Infrastructure, ``Cohesive.Infra.DeploymentSpec, ``Cohesive.Infra.Gap]
 
 private def nativeName (n : Name) := processNames.contains n || journalNames.contains n
@@ -386,11 +386,13 @@ private def frameConstants : String :=
 
 private def journalModule : MetaM String := do
   let declarations ← journalNames.mapM fun n => do
-    let guard := if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Record,
+    let guard := if n == ``Wire.Journal.SerialObservation then "#[cfg(feature = \"databases\")]\n"
+      else if [``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Record,
         ``Wire.Journal.Action, ``Wire.Journal.Pending, ``Wire.Journal.ScheduleStatus].contains n then "" else "#[cfg(unix)]\n"
     return guard ++ (← declaration n)
   return "#[cfg(feature = \"host\")]\npub(crate) mod journal {\n" ++
     "use super::Target;\nuse crate::plan::Object;\nuse serde::{Deserialize, Serialize};\n" ++
+    "#[cfg(feature = \"databases\")]\npub(crate) const SERIAL: &str = " ++ reprStr Wire.Journal.serialFormat ++ ";\n" ++
     "#[cfg(unix)]\npub(crate) const FORMAT: &str = " ++ reprStr Wire.Journal.originalFormat ++ ";\n" ++
     "#[cfg(unix)]\npub(crate) const COMPACTED: &str = " ++ reprStr Wire.Journal.compactedFormat ++ ";\n\n" ++
     String.intercalate "\n" declarations ++ "}\n"
