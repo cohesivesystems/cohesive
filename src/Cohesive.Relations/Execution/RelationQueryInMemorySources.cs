@@ -338,6 +338,13 @@ public sealed class RelationQueryInMemorySources
         return new(graph, input.Shape.ShapeId);
     }
 
+    internal void ValidatePageIdentity(QualifiedShapeId shape, Type type)
+    {
+        var input = FindInput(shape, false, nameof(shape));
+        if (DefaultStringIdentity(GetGraphShape(input).Graph.GetShape(shape)) == null)
+            throw new ArgumentException($"Traversal row {type.Name} requires a string Id or a declared string identity. A child collection key does not declare a row identity.");
+    }
+
     string DefaultIdentityField(MemoryInput input)
     {
         var identity = DefaultStringIdentity(GetGraphShape(input).Graph.GetShape(input.Shape));

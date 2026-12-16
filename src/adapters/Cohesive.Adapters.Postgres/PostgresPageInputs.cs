@@ -97,7 +97,18 @@ public sealed class PostgresRootPage<TRoot> : IRootedInputPage<TRoot> where TRoo
         return rows;
     }
 
-    /// <summary>Supply one traversal's rows to normal page admission, validation and projection.</summary>
+    /// <summary>Bind a shared lookup keyed by string row identity to a forward traversal.
+    /// Only requested keys are exposed. The complete physical lookup retains its change routes.</summary>
+    public void BindLookup<T>(IReadOnlyDictionary<string, T> rows) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        if (rows.Count > limits.SourceRows)
+            throw new InvalidOperationException($"Reader for {typeof(T)} exceeded the source row limit.");
+        var snapshot = rows.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        Sources.Bind<T>((keys, _) => Task.FromResult(keys.Where(snapshot.ContainsKey).Select(key => snapshot[key]).ToArray()));
+    }
+
+    /// <summary>Supply exactly one traversal's rows. Use BindLookup for a union of forward lookup keys.</summary>
     public void Bind<T>(IEnumerable<T> rows) where T : class
     {
         var snapshot = rows.Take(checked(limits.SourceRows + 1)).ToArray();
@@ -116,7 +127,7 @@ public sealed partial class PostgresRootedTables<TRoot>
     public PagePlan Compose(string version)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
-        if (built || composition != null) throw new InvalidOperationException("The page plan is already bound.");
+        if (built || composition != null || derived != null) throw new InvalidOperationException("The page plan is already bound.");
         return composition = new(this, version);
     }
 

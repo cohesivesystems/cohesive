@@ -4,7 +4,7 @@ namespace Cohesive.Adapters.Postgres;
 
 public sealed partial class PostgresRootedTables<TRoot>
 {
-    Type[]? supplied;
+    RootedInputs<TRoot>? derived;
     readonly Dictionary<Type, (string Name, Delegate? Read)> inputBindings = [];
 
     /// <summary>Locate a physical relation from the input graph in this view's schema.</summary>
@@ -17,18 +17,38 @@ public sealed partial class PostgresRootedTables<TRoot>
         return this;
     }
 
-    /// <summary>Lower a rooted input graph to the same bounded reads and change routes as Compose.</summary>
+    /// <summary>Freeze the input graph. Register its physical inputs before or after Derive, up to Open.</summary>
     public PostgresRootedTables<TRoot> Derive(RootedInputs<TRoot> inputs)
     {
         ArgumentNullException.ThrowIfNull(inputs);
-        var steps = inputs.Plan();
-        if (!inputBindings.Keys.ToHashSet().SetEquals(steps.Select(step => step.Source)))
-            throw new ArgumentException("Bind exactly the declared physical inputs before deriving the page plan.");
-        var plan = Compose(inputs.Version);
-        var execute = inputs.Compile(new InputBinder(this, plan));
-        plan.Read(page => execute(page));
-        supplied = inputs.Outputs.ToArray();
+        if (built || composition != null || derived != null)
+            throw new InvalidOperationException("The page plan is already bound.");
+        inputs.Plan();
+        derived = inputs;
         return this;
+    }
+
+    // Freeze paths at Derive, but resolve physical providers only after all registrations.
+    void BindDerived<TDocument>(RootedRelation<TDocument> relation) where TDocument : class
+    {
+        if (derived == null)
+        {
+            if (inputBindings.Count != 0)
+                throw new InvalidOperationException("Derive the rooted input plan before opening the view.");
+            return;
+        }
+        var required = derived.Plan().Select(step => step.Source).ToHashSet();
+        var missing = required.Except(inputBindings.Keys).Select(t => t.Name).Order().ToArray();
+        var extra = inputBindings.Keys.Except(required).Select(t => t.Name).Order().ToArray();
+        if (missing.Length != 0 || extra.Length != 0)
+            throw new ArgumentException($"Check Input<T> registrations before Open. Missing [{string.Join(", ", missing)}], unexpected [{string.Join(", ", extra)}].");
+        if (derived.Outputs.Any(sources.Readers.ContainsKey))
+            throw new ArgumentException("A derived traversal cannot also have a direct provider.");
+        relation.ValidateDerivedBindings([.. sources.Readers.Keys, .. derived.Outputs]);
+        var plan = new PagePlan(this, derived.Version);
+        var execute = derived.Compile(new InputBinder(this, plan));
+        plan.Read(page => execute(page));
+        composition = plan;
     }
 
     sealed class InputBinder(PostgresRootedTables<TRoot> tables, PagePlan plan) : IRootedInputBinder<TRoot>

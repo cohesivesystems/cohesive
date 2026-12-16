@@ -1192,6 +1192,32 @@ an exact pair declare `graph.Pair<Label>(a => a.BuyerId, a => a.SiteId)` and
 pass a tuple selector to Optional. A null component skips that edge. Supply a
 source directly to expose its fetched rows independently of path multiplicity.
 
+Register physical providers with Input before or after Derive. Derive fixes
+the paths and Open checks provider coverage, traversal outputs and row
+identities. Each projected row needs a string Id or a declared string
+identity. For LineLabel above use the line ID, even if the output collection
+also selects a separate business key. Registering Product alone supplies
+neither Preferred nor LineLabel.
+
+With manual composition, a single product read can cover both paths while
+a forward traversal needs only the preferred products. Use the dictionary
+keyed by product ID to scope that traversal.
+
+```csharp
+var items = await page.Children(lines, order => [order.Id]);
+var all = await page.Lookup(products, order =>
+    items[order.Id].Select(line => line.ProductId).Append(order.ProductId));
+page.BindLookup(all);
+page.Bind(items.SelectMany(group => group.Select(line =>
+    new LineLabel(line.Id, line.OrderId, all.GetValueOrDefault(line.ProductId)?.Name))));
+```
+
+This variant assumes the preferred traversal consumes Product directly.
+BindLookup snapshots the dictionary and exposes only requested identities.
+The physical reader still rejects unrequested keys. Every requested product,
+including missing line products, remains a dependency. Ordinary Bind expects
+exact traversal rows and rejects extra rows.
+
 Use one source per physical CLR type. Each source and each expanded path is
 bounded by SourceRows. Cycles requiring another read of the same source fail
 at plan construction. Steps run serially on the page session. Use Input with

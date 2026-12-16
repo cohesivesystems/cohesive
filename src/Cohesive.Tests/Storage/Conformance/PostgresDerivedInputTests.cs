@@ -6,6 +6,97 @@ namespace Cohesive.Tests.Storage.Conformance;
 
 public sealed partial class PostgresRepositoryConformanceTests
 {
+    public sealed record UnidentifiedStop(string Owner, string Sequence, string Label);
+
+    [Fact]
+    public void RootedViewChecksInputsAndTraversalIdentitiesAtOpen()
+    {
+        using var sql = new NpgsqlConnection();
+        var graph = new RootedInputs<Load>("1");
+        var legs = graph.Many<Leg>(l => l.Owner);
+        graph.Supply(graph.Root.Children(legs, r => r.Id, (_, leg) =>
+            new UnidentifiedStop(leg.Owner, leg.Id, leg.Location)));
+        var loads = RelationQuery.Expression().Rooted<Load>(l => l.Id);
+        var visits = loads.Children<UnidentifiedStop>(s => s.Owner);
+        var relation = loads.Project<Route>().Identity(r => r.Id)
+            .Collection(r => r.Stops, visits, s => s.Sequence, i => i.Id,
+                child => child.Field(i => i.Label, visits, s => s.Label)).BuildRelation(new("Visits"));
+        var tables = PostgresRootedView.For<Load>(sql, "loads", r => r.Id, new(2, 3, 20)).Derive(graph);
+        Assert.Throws<InvalidOperationException>(() => tables.Compose("2"));
+        var missing = Assert.Throws<ArgumentException>(() => tables.Open("view", relation, r => r.Id));
+        Assert.Contains(nameof(Leg), missing.Message);
+        tables.Input<Leg>("legs");
+        var identity = Assert.Throws<ArgumentException>(() => tables.Open("view", relation, r => r.Id));
+        Assert.Contains(nameof(UnidentifiedStop), identity.Message);
+        Assert.Contains("string Id", identity.Message);
+        var output = Assert.Throws<ArgumentException>(() => tables.Open("view", Routes(false), r => r.Id));
+        Assert.Contains("missing traversal [Stop]", output.Message);
+    }
+
+    public sealed record Choice(string Id, string? Label);
+
+    [PostgresFact]
+    public async Task RootedViewScopesSharedLookupWithoutLosingSecondaryDependencies()
+    {
+        var schema = "shared_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        Task Execute(string statement) => new NpgsqlCommand(statement, sql).ExecuteNonQueryAsync();
+        var roots = RelationQuery.Expression().Rooted<Leg>(l => l.Id);
+        var site = roots.Optional<Location>(l => l.Location);
+        var relation = roots.Project<Choice>().Identity(r => r.Id)
+            .Field(r => r.Label, site, s => s.Label).BuildRelation(new("Choice"));
+        Location[] available = [new("primary", "Dock"), new("extra", "Gate")];
+        PostgresRootedView<Leg, Choice> View(bool scoped)
+        {
+            var tables = PostgresRootedView.For<Leg>(sql, "legs", r => r.Id, new(2, 3, 20), schema);
+            var plan = tables.Compose("locations");
+            var sites = plan.External<Location>("sites", l => l.Id, (keys, _, _) =>
+            {
+                Assert.Equal(["extra", "primary"], keys);
+                return Task.FromResult(available);
+            });
+            plan.Read(async page =>
+            {
+                var rows = await page.Lookup(sites, l => [l.Location, l.Owner]);
+                if (scoped) page.BindLookup(rows);
+                else page.Bind(rows.Values);
+            });
+            return tables.Open("choice", relation, r => r.Id);
+        }
+
+        try
+        {
+            await Execute($"""
+                create schema {schema};
+                create table {schema}.legs(id text collate "C" primary key, owner text, location text, disabled bool);
+                insert into {schema}.legs values ('a','extra','primary',false)
+                """);
+            var strict = View(false);
+            await strict.InitializeAsync();
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => strict.BackfillAsync());
+            Assert.Contains(nameof(Location), error.Message);
+            var view = View(true);
+            await view.BackfillAsync();
+            Assert.Equal("Dock", (await view.GetAsync("a"))!.Label);
+            var primary = available[0];
+            var extra = available[1];
+            available = [extra];
+            Assert.Equal(1, await view.ApplyAsync(primary, null));
+            Assert.Null((await view.GetAsync("a"))!.Label);
+            available = [];
+            Assert.Equal(1, await view.ApplyAsync(extra, null));
+            available = [extra];
+            Assert.Equal(1, await view.ApplyAsync(null, extra));
+            available = [new("unrequested", "Bad")];
+            await Assert.ThrowsAsync<InvalidOperationException>(() => view.ApplyAsync(extra, null));
+        }
+        finally
+        {
+            await Execute($"drop schema if exists {schema} cascade");
+        }
+    }
+
     [PostgresFact]
     public async Task RootedViewDerivesSharedLookupsAndConditionalPairs()
     {
@@ -27,13 +118,13 @@ public sealed partial class PostgresRepositoryConformanceTests
         Location[] available = [];
         PostgresRootedView<Load, Route> View() =>
             PostgresRootedView.For<Load>(sql, "loads", r => r.Id, new(2, 2, 32), schema)
-                .Input<Leg>("legs").Input<LabelOverride>("labels")
+                .Input<Leg>("legs").Derive(graph).Input<LabelOverride>("labels")
                 .Input<Location>("sites", (ids, _, _) =>
                 {
                     requests.Add(ids.ToArray());
                     return Task.FromResult(available);
                 })
-                .Derive(graph).Open("derived", Routes(false), r => r.Id);
+                .Open("derived", Routes(false), r => r.Id);
         try
         {
             await Execute($"""

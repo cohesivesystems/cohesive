@@ -60,6 +60,18 @@ public sealed class RootedPageSources
 
 public sealed partial class RootedRelation<TResult>
 {
+    internal void ValidateDerivedBindings(ICollection<Type> bindings)
+    {
+        var missing = sourceTypes.Where(pair => !bindings.Contains(pair.Key) &&
+            Plan.InputContract.Traversals.Any(edge => edge.ResultShape == pair.Value))
+            .Select(pair => pair.Key.Name).Order().ToArray();
+        if (missing.Length != 0)
+            throw new ArgumentException($"Supply a path or bind a reader for each missing traversal [{string.Join(", ", missing)}]. Registering a physical input alone does not supply traversal rows.");
+        ValidatePageBindings(bindings);
+        foreach (var type in bindings)
+            changeAdmission.Value.ValidatePageIdentity(sourceTypes[type], type);
+    }
+
     internal void ValidatePageBindings(ICollection<Type> bindings)
     {
         var pending = Plan.InputContract.Traversals;
@@ -337,7 +349,7 @@ public sealed partial class RootedRelation<TResult>
                 if (requests is null && key is not null && identities.Contains(key))
                     affected = new(key);
                 else if (requests is null || key is null || !requests.TryGetValue(key, out affected))
-                    throw new InvalidOperationException($"Reader for {edge.Input.Id.Value} returned a row outside its requested keys.");
+                    throw new InvalidOperationException($"Reader for {types[edge.ResultShape].Name} ({edge.Input.Id.Value}) returned a row outside its requested keys. Supply only this traversal’s rows or bind a shared lookup scoped to the requested keys.");
                 if (needsOwners) owners[i] = affected;
             }
             inputs.Add(edge.Result, new(rows, owners));
