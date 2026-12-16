@@ -119,7 +119,7 @@ public sealed partial class RootedRelation<TResult>
         }
 
         // Count traversal occurrences, including repeated uses of shared targets. Tight bounds
-        // and missing forward targets go through canonical acquisition and gap analysis.
+        // still go through canonical acquisition and gap analysis.
         internal TResult[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
             int limit, CancellationToken token, TypedPlan? typed, RootedRelation<TResult> relation)
         {
@@ -187,15 +187,18 @@ public sealed partial class RootedRelation<TResult>
                 bound[branch.Start] = source;
                 foreach (var edge in branch.Lookups)
                 {
-                    var key = Reference(bound[edge.From], edge);
-                    if (!targets[edge.Result].TryResolve(key, out var target)) return false;
-                    bound[edge.Result] = target;
+                    var from = bound[edge.From];
+                    var key = from.Kind == ObservationValueKind.Null ? null : Reference(from, edge);
+                    bound[edge.Result] = targets[edge.Result].ResolveOptional(key);
                 }
                 for (var i = 0; i < branch.Slots.Count; i++)
                 {
                     var slot = branch.Slots[i];
-                    if (!bound[slot.Binding].TryGetField(slot.Path, out var value)
-                        || !slot.Contract.IsSatisfiedByConstant(value)) return false;
+                    var input = bound[slot.Binding];
+                    var value = ObservationValue.Null;
+                    if (input.Kind != ObservationValueKind.Null && !input.TryGetField(slot.Path, out value))
+                        return false;
+                    if (!slot.Contract.IsSatisfiedByConstant(value)) return false;
                     slots[i] = value;
                 }
                 return true;
