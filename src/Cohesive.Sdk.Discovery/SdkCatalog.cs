@@ -66,7 +66,7 @@ internal static class SdkCatalog
         new(AtomicService, "Cohesive.Adapters.Postgres.Services",
             "Atomic commands and protected reads. Subjects, CreatesFrom, Storage.Postgres, TryTransition, GetMany. Approvals use PostAs and ParticipantGrant.",
             "service composition group routes existing endpoints transactional creation create insert repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants " +
-            "handle rejected transition rejection outcome refusal continue idempotent collection collections list results array query membership PostgresMembershipDirectory IActorCommand approval approve participant second separation duties",
+            "handle rejected transition rejection outcome refusal continue idempotent collection collections list results array query membership PostgresMembershipDirectory IActorCommand ApproveCard approval approve participant second separation duties",
             "Existing ASP.NET host? Reuse the data source and group participating mappings under one transaction owner. " +
             "Pass the API binding and persistence.ForServices() to AddCohesiveServices, then call MapServicesAsync<CardApi>(). No root ApplicationModel is required. " +
             "Every resource needs the exact logical string field named by the identity policy, including JSON aliases. The database column can differ.\n\n" +
@@ -75,7 +75,7 @@ internal static class SdkCatalog
             "Suspend returns false for an inactive card. A repeat still succeeds without a second write. Missing subjects and storage errors still abort, so check existence separately.\n\n" +
             "GetMany binds an entity filter and projection or a typed collection query. Pass the binding policy for automatic scope filtering. " +
             "Results inherit the service revision and limits (10,000 rows and 16 MiB by default). Override maximumRows or maximumBytes per operation. Exceeding a limit returns HTTP 422 without partial results.\n\n" +
-            "For approvals use PostAs with IActorCommand and PostgresMembershipDirectory. ParticipantGrant.On checks a distinct user from the locked row at the selected transition. Return earlier for an accepted replay that needs only current caller authorization. The separate ApprovalApi below is constructed but not hosted.\n\n" +
+            "Use snippet PostAs for the binding with IActorCommand and PostgresMembershipDirectory, and ApproveCard for the Process. ParticipantGrant.On checks a distinct user from the locked row at the selected transition. Return earlier for an accepted replay that needs only current caller authorization. The separate ApprovalApi below is constructed but not hosted.\n\n" +
             "For external work after commit see entity-delivery. For individual existing-row updates see postgres-transactions.\n\n" +
             "Use a .NET 10 Web project with Cohesive.Adapters.Postgres.Services, Cohesive.Adapters.AspNet and Cohesive.Analyzers (process generator) at matching versions. " +
             "Replace Program.cs with this source. Set LIBRARY_DB to a disposable database with schema creation rights and run dotnet run. " +
@@ -124,23 +124,27 @@ internal static class SdkCatalog
         _ => null
     };
 
-    internal const string ServiceHint = "See atomic-service (Subjects, BindAtomic, ForServices, TryTransition, GetMany, PostAs, ParticipantGrant).";
+    internal const string ServiceHint = "See atomic-service (Subjects, BindAtomic, ForServices, TryTransition, GetMany). PostAs covers ParticipantGrant.";
 
     // Region names come from the compiled examples. Resolve only this catalog, never a user path.
-    internal sealed record Example(string Topic, string Name, string Guidance, string? Region = null)
+    internal sealed record Example(string Topic, string Name, string Guidance, params string[] Aliases)
     {
-        internal string Snippet => $"{Get(Topic).Card}\n{Guidance}\n{Code}";
+        internal string Label => Aliases.Length == 0 ? Name : $"{Name} (also {string.Join(", ", Aliases)})";
+        string Hint => Aliases.Length == 0 ? Guidance : $"One snippet: {Label}. {Guidance}";
+        internal string Snippet => $"{Get(Topic).Card}\n{Hint}\n{Code}";
         internal string Code => Excerpt(Read(Get(Topic).Source
-            ?? throw new InvalidOperationException($"No example source for {Topic}.")), Region ?? Name);
+            ?? throw new InvalidOperationException($"No example source for {Topic}.")), Name);
     }
 
-    const string Approval = "POST {}. Check the caller on every attempt and a distinct requester on the locked row at Approve. See atomic-service for the replay path.";
+    internal static string ExampleList(string? topic = null) =>
+        string.Join(", ", Examples.Where(e => topic is null || e.Topic == topic).Select(e => e.Label));
+
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
-        new(AtomicService, "PostAs", Approval),
-        new(AtomicService, "ParticipantGrant", Approval, "PostAs"),
-        new(AtomicService, "IActorCommand", Approval, "PostAs"),
-        new(AtomicService, "PostgresMembershipDirectory", Approval, "PostAs"),
+        new(AtomicService, "PostAs",
+            "POST {}. Check the caller on every attempt and a distinct requester at Approve. For replay see snippet ApproveCard.",
+            "ParticipantGrant", "IActorCommand", "PostgresMembershipDirectory"),
+        new(AtomicService, "ApproveCard", "Process for PostAs. Returning before the guarded transition skips the participant check. This library permits any authorized approver to replay."),
         new(AtomicService, "Subjects", "BindAtomic serves two commands and protected reads."),
         new(AtomicService, "TryTransition", "Assign the result to a local in an atomic Process. Suspend returns false on replay. Transition would abort on rejection. Earlier writes can commit when the Process succeeds."),
         new(AtomicService, "GetMany", "List entities with a read grant. GetMany adds the scope filter from the same access policy passed to BindAtomic. Supply the business filter and projection."),
@@ -161,9 +165,10 @@ internal static class SdkCatalog
     ]);
 
     internal static Example FindExample(string name, string? topic = null) =>
-        Examples.SingleOrDefault(e => e.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
-            && (topic is null || topic == e.Topic))
-        ?? throw new ArgumentException($"No matching example. Available: {string.Join(", ", Examples.Select(e => e.Name))}.");
+        Examples.SingleOrDefault(e => (topic is null || topic == e.Topic)
+            && (e.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+                || e.Aliases.Contains(name, StringComparer.OrdinalIgnoreCase)))
+        ?? throw new ArgumentException($"No matching example. Available (one snippet per group): {ExampleList(topic)}.");
 
     static readonly Lazy<string> Declaration = new(() => FindExample("Subjects").Code);
     static readonly Lazy<string> Registration = new(() => FindExample("AddCohesiveServices").Code);

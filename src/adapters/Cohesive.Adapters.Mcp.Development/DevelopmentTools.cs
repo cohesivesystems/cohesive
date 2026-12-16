@@ -123,7 +123,7 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
     [McpServerTool(Name = "learn", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Use example for a focused SDK snippet. Preview a topic to see its example names, or search by query. Use full=true with a topic for the entire runnable guide. Omit all for host guidance.")]
+    [Description("Use example for one SDK snippet. Names grouped together are aliases for the same code. Preview a topic or search by query. Use full=true with a topic for the entire runnable guide. Omit all for host guidance.")]
     public DevelopmentGuide Learn(string? topic = null, string? query = null, bool full = false,
         [Description("One API name such as Subjects, PointRead, RequestEffect, DeliverFrom, BindIdempotentJson or GroupBy. Can be used alone.")] string? example = null) =>
         topic is null && query is null && example is null

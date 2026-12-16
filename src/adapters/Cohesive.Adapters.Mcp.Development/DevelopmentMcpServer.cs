@@ -46,8 +46,7 @@ public static class DevelopmentMcpServer
         // Runnable examples start with an authoring note before their setup instructions.
         if (entry.Source is not null)
         {
-            var names = SdkCatalog.Examples.Where(e => e.Topic == topic).Select(e => e.Name);
-            preview += $"\nFor one snippet use learn(example: …). Choose from {string.Join(", ", names)}.";
+            preview += $"\nUse learn(example: …) once per group. {SdkCatalog.ExampleList(topic)}.";
             preview += "\n" + entry.Details.Split("\n\n", 2)[0];
         }
         if (SdkCatalog.ServiceContext(topic) is { } context)

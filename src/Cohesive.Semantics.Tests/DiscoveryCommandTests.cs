@@ -215,6 +215,25 @@ public sealed class DiscoveryCommandTests
     }
 
     [Fact]
+    public void PreviewAndErrorsGroupAliasesAndPointToTheProcessSeparately()
+    {
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        var names = SdkCatalog.Examples.SelectMany(e => e.Aliases.Prepend(e.Name)).ToArray();
+        Assert.Equal(names.Length, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        const string label = "PostAs (also ParticipantGrant, IActorCommand, PostgresMembershipDirectory)";
+        Assert.Contains(label, tools.Learn("atomic-service").Content);
+        var error = Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn(example: "Unknown"));
+        Assert.Contains(label, error.Message);
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("entity-delivery", example: "ParticipantGrant"));
+        var binding = tools.Learn(example: "participantgrant").Content;
+        Assert.Contains(label, binding);
+        Assert.Contains("snippet ApproveCard", binding);
+        var process = tools.Learn(example: "ApproveCard").Content;
+        Assert.Contains("process.Transition(Approve", process);
+        Assert.DoesNotContain(".PostAs(", process);
+    }
+
+    [Fact]
     public void ApprovalLookupsLeadToOneBindingAndDistinguishCallerFromParticipant()
     {
         var lookup = PackageLookup(typeof(Cohesive.Api.Execution.Services.ParticipantGrant));

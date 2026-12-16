@@ -56,7 +56,12 @@ up `ReadTable` can surface `ReadTables` when installed. These are naming hints, 
 representative overload per method. They do not count toward the page limit or total.
 Look up a suggested method by its qualified name to see its overloads.
 
-Use `learn(query: "atomic commands")` then `learn(topic: "atomic-service", full: true)` for the
+Use `learn(example: "PostAs")` once for the binding. `IActorCommand`, `ParticipantGrant` and
+`PostgresMembershipDirectory` are aliases for the same snippet. Use `learn(example: "ApproveCard")`
+for the Process and replay path. The CLI equivalents are `cohesive snippet PostAs` and
+`cohesive snippet ApproveCard`.
+
+For the complete host use `learn(topic: "atomic-service", full: true)` for the
 [library example](../../../eng/examples/atomic-service/Program.cs). It issues a card and debits one credit
 atomically. Use `learn(example: "TryTransition")` to see how the Process acknowledges a repeated suspension
 and `learn(example: "GetMany")` for a protected list scoped to the caller’s campus. Set `LIBRARY_DB` to a disposable

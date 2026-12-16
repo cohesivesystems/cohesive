@@ -131,6 +131,7 @@ sealed class LibraryApp : ApplicationModel
 // Separate binding example. Map Requests on the same primary as the membership directory.
 record CardRequest(string Id, string Campus, string RequestedBy, string ApprovedBy);
 
+#region ApproveCard
 [Process("library/approve", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
 sealed partial class ApproveCard : ProcessModel<Approval, Admission>
 {
@@ -150,6 +151,8 @@ sealed partial class ApproveCard : ProcessModel<Approval, Admission>
         return Admission.Accepted;
     }
 }
+
+#endregion ApproveCard
 
 #region PostAs
 record Approval(string Id, string Actor) : IActorCommand;
