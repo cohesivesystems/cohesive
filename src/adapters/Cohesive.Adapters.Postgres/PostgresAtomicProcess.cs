@@ -1,4 +1,5 @@
 using System.Data;
+using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Model;
 using Cohesive.Model.Serialization;
@@ -86,11 +87,13 @@ public sealed partial class PostgresPersistenceRegistration
     sealed class Participants(PostgresPersistenceRegistration storage, string partition,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize, Action<EntityDefinition>? validateResource) : IProcessDependencyReceiver
     {
+        // The reducer consumes each participant result once. Forward its ValueTask
+        // through the session so suspended operations can reuse their state machines.
         internal readonly List<ProcessDefinitionLink> Links = [];
         internal readonly Dictionary<ExecutionDefinitionReference,
-            Func<Session, OperationContext, ProcessTransitionInvocation, Task<ProcessOperationResult>>> Writes = [];
+            Func<Session, OperationContext, ProcessTransitionInvocation, ValueTask<ProcessOperationResult>>> Writes = [];
         internal readonly Dictionary<ExecutionDefinitionReference,
-            Func<Session, OperationContext, ProcessRelationEvaluation, Task<ProcessOperationResult>>> Reads = [];
+            Func<Session, OperationContext, ProcessRelationEvaluation, ValueTask<ProcessOperationResult>>> Reads = [];
 
         public void Transition<TEntity, TInput, TResult>(Transition<TEntity, TInput, TResult> transition) where TEntity : notnull
         {
@@ -99,7 +102,10 @@ public sealed partial class PostgresPersistenceRegistration
             validateResource?.Invoke(repository.EntityDefinition);
             var creation = plan.Definition.SubjectCreation is null ? null : repository.PrepareLocalCreation();
             Links.Add(new(transition.Reference, ProcessDefinitionLinkKind.Transition, plan.Definition.Input, plan.Definition.Outcome));
-            Writes.Add(transition.Reference, async (session, context, invocation) =>
+            Writes.Add(transition.Reference, Apply);
+
+            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+            async ValueTask<ProcessOperationResult> Apply(Session session, OperationContext context, ProcessTransitionInvocation invocation)
             {
                 using var operation = session.Enter();
                 var tx = session.Transaction;
@@ -127,7 +133,7 @@ public sealed partial class PostgresPersistenceRegistration
 
                 ProcessOperationResult Failure(string code, string message) =>
                     ProcessOperationResult.Failed(new(code, DiagnosticSeverity.Error, message, invocation.Node.Value));
-            });
+            }
         }
 
         public void PointRead<TEntity, TInput, TResult>(EntityPointRead<TEntity, TInput, TResult> read)
@@ -139,7 +145,10 @@ public sealed partial class PostgresPersistenceRegistration
             validateResource?.Invoke(mapping.Entity);
             var repository = new PostgresEntityRepository(mapping.Entity, storage.runtime, mapping.Mapping);
             Links.Add(read.Query.CreateProcessDefinitionLink());
-            Reads.Add(read.Reference, async (session, context, evaluation) =>
+            Reads.Add(read.Reference, Read);
+
+            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+            async ValueTask<ProcessOperationResult> Read(Session session, OperationContext context, ProcessRelationEvaluation evaluation)
             {
                 using var operation = session.Enter();
                 var value = evaluation.Input.Value ?? throw new InvalidOperationException("Missing point-read input.");
@@ -154,7 +163,7 @@ public sealed partial class PostgresPersistenceRegistration
                     ObservationValue.FromObject(projected)));
                 session.Remember(mapping.Entity, key, row);
                 return result;
-            });
+            }
         }
     }
 
@@ -250,10 +259,10 @@ public sealed partial class PostgresPersistenceRegistration
         }
 
         public ValueTask<ProcessOperationResult> InvokeTransitionAsync(OperationContext context, ProcessTransitionInvocation invocation) =>
-            new(operations.Writes[invocation.Definition](this, context, invocation));
+            operations.Writes[invocation.Definition](this, context, invocation);
 
         public ValueTask<ProcessOperationResult> EvaluateRelationAsync(OperationContext context, ProcessRelationEvaluation evaluation) =>
-            new(operations.Reads[evaluation.Definition](this, context, evaluation));
+            operations.Reads[evaluation.Definition](this, context, evaluation);
 
         public ValueTask<ProcessSignalTargetResult> ResolveSignalTargetAsync(OperationContext context, ProcessSignalTargetResolution resolution) =>
             throw new NotSupportedException("An atomic PostgreSQL Process cannot emit signals.");

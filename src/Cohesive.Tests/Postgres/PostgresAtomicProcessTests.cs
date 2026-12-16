@@ -443,10 +443,18 @@ public sealed class PostgresAtomicProcessTests
             Assert.Equal(PostgresErrorCodes.CheckViolation, Assert.IsType<PostgresException>(rejected.InnerException).SqlState);
 
             var calls = 0;
-            var denied = storage.BindAtomic(process, Scope, model.Dependencies, (_, _) => ValueTask.FromResult(++calls == 1));
+            // Suspend both participant kinds. The read succeeds, then creation
+            // fails after suspension. Later attempts must see only their own evidence.
+            var denied = storage.BindAtomic(process, Scope, model.Dependencies, async (_, _) =>
+            {
+                await Task.Yield();
+                return ++calls == 1;
+            });
             var failure = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run("ready", denied));
             Assert.IsType<UnauthorizedAccessException>(failure.InnerException);
             Assert.Equal(2, calls);
+            Assert.Single(failure.Evidence.CompletedOperations);
+            Assert.NotNull(failure.Evidence.InterruptedOperation);
 
             // Reject at creation, then reject after both the insert and its first update.
             foreach (var (id, steps) in new[] { ("invalid", 2), ("empty", 4) })

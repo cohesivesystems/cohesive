@@ -783,6 +783,19 @@ creation on another table whose triggers might change the locked row. Authorizat
 and the write still checks the original `xmin`. The slot belongs to one serialized transaction
 attempt. Caller-managed local transactions keep reading their own state afresh.
 
+The atomic session forwards single-consumer `ValueTask` results for point reads and transitions.
+The participant keeps its operation lease across authorization and PostgreSQL awaits. The reducer
+awaits each result once before it can issue another command. The runtime can reuse completed
+state machines without retaining a second task per operation.
+
+For a dedicated Linux worker, benchmark the
+[.NET inline socket completion setting](https://learn.microsoft.com/en-us/dotnet/core/runtime-config/networking#socket-inline-completions)
+by starting a separate process with `DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1`.
+This can avoid a thread pool dispatch on the path from each PostgreSQL reply to the next command.
+It also lets application code run on socket event threads. Slow callbacks or heavy computation
+can delay unrelated sockets. Compare tail latency and throughput under the intended concurrency
+with the default process configuration. The adapter leaves this process-wide setting to the host.
+
 Reads may be partition-scoped; an unscoped identity that occurs in more than one partition is rejected as ambiguous.
 Writes validate the complete observation through the entity definition and require the mapped identity field to equal
 the observation identity. PostgreSQL `xmin` is returned only as an opaque optimistic-concurrency token, while the
