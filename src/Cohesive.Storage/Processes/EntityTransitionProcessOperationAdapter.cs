@@ -318,14 +318,27 @@ public sealed class EntityTransitionProcessOperationAdapter : IProcessTransition
             subject,
             invocation.Input);
 
-        var execution = await EntityTransitionExecutor.ExecuteAsync(context, binding.Repository, binding.Plan,
-            binding.SubjectReadOptions, request, expectedConcurrencyToken, decision =>
-            {
-                var validation = ProcessTransitionEmissionEnvelopeLowerer.TryLower(invocation, subject, decision,
-                    binding.InteractionContracts, (intent, index) => binding.CreateRequestTarget(invocation, intent, index),
-                    out var envelopes);
-                return (validation, envelopes);
-            }).ConfigureAwait(false);
+        // Only an unfenced update can decide against a newer snapshot. A conditional conflict
+        // confirms no publication. Re-enter through receipt lookup with the same occurrence,
+        // never resubmit the stale write or retry an ambiguous exception.
+        const int maxAttempts = 16;
+        var canRefresh = expectedConcurrencyToken is null && binding.Plan.Definition.SubjectCreation is null;
+        EntityTransitionExecutionResult execution;
+        for (var attempt = 1; ; attempt++)
+        {
+            context.ThrowIfCancellationRequested();
+            execution = await EntityTransitionExecutor.ExecuteAsync(context, binding.Repository, binding.Plan,
+                binding.SubjectReadOptions, request, expectedConcurrencyToken, decision =>
+                {
+                    var validation = ProcessTransitionEmissionEnvelopeLowerer.TryLower(invocation, subject, decision,
+                        binding.InteractionContracts, (intent, index) => binding.CreateRequestTarget(invocation, intent, index),
+                        out var envelopes);
+                    return (validation, envelopes);
+                }).ConfigureAwait(false);
+            if (!canRefresh || attempt >= maxAttempts
+                || execution.Operation?.Disposition != EntityTransitionOperationDisposition.ConcurrencyConflict)
+                break;
+        }
         if (execution.Operation is { Receipt: null } operationResult) RecordFailure(context, operationResult);
         return execution.Result;
     }
