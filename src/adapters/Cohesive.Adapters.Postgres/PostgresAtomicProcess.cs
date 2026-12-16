@@ -97,9 +97,7 @@ public sealed partial class PostgresPersistenceRegistration
             var repository = storage.ResolveRepository(transition.Definition.Observation);
             var plan = storage.PrepareLocalPlan(repository.EntityDefinition, transition);
             validateResource?.Invoke(repository.EntityDefinition);
-            var creates = plan.Definition.SubjectCreation is not null;
-            if (creates)
-                repository.CreationCapabilities.Require(EntityCreationPolicy.IfAbsent);
+            var creation = plan.Definition.SubjectCreation is null ? null : repository.PrepareLocalCreation();
             Links.Add(new(transition.Reference, ProcessDefinitionLinkKind.Transition, plan.Definition.Input, plan.Definition.Outcome));
             Writes.Add(transition.Reference, async (session, context, invocation) =>
             {
@@ -109,9 +107,9 @@ public sealed partial class PostgresPersistenceRegistration
                 var id = invocation.Subject.Value?.GetRequiredString();
                 ArgumentException.ThrowIfNullOrWhiteSpace(id);
                 TransitionDecision? decision;
-                if (creates)
+                if (creation is not null)
                 {
-                    decision = await repository.CreateLocalAsync(tx, context, partition, id, plan,
+                    decision = await creation.ExecuteAsync(tx, context, partition, id, plan,
                         invocation.Input, invocation.Activation, authorize).ConfigureAwait(false);
                     if (decision is null)
                         return Failure("processes.atomic.conflict", "The subject already exists in the admitted partition.");
@@ -125,7 +123,7 @@ public sealed partial class PostgresPersistenceRegistration
                         return Failure("processes.atomic.subjectMissing", "The subject does not exist in the admitted partition.");
                     decision = result.Decision;
                 }
-                return ProjectAtomicTransition(decision, creates, invocation.ReturnRejection, invocation.Node.Value);
+                return ProjectAtomicTransition(decision, creation is not null, invocation.ReturnRejection, invocation.Node.Value);
 
                 ProcessOperationResult Failure(string code, string message) =>
                     ProcessOperationResult.Failed(new(code, DiagnosticSeverity.Error, message, invocation.Node.Value));

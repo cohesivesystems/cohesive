@@ -754,7 +754,15 @@ internal sealed record PostgresEntityRepositorySql(
                 .ToImmutableDictionary(StringComparer.Ordinal));
     }
 
-    static SqlCommandTemplate CreateInsert(PostgresEntityRepositoryMapping mapping, bool createOnly)
+    internal static SqlCommandTemplate CreateLocalInsert(PostgresEntityRepositoryMapping mapping) =>
+        Insert(mapping, createOnly: true).BuildTemplate(PostgresSqlDialect.Instance);
+
+    static SqlCommandTemplate CreateInsert(PostgresEntityRepositoryMapping mapping, bool createOnly) =>
+        Insert(mapping, createOnly)
+            .Returning(SqlExpression.UnqualifiedColumn(ConcurrencyColumn), ConcurrencyResultAlias)
+            .BuildTemplate(PostgresSqlDialect.Instance);
+
+    static SqlInsertBuilder Insert(PostgresEntityRepositoryMapping mapping, bool createOnly)
     {
         var identity = mapping.FieldByName[mapping.IdentityField];
         var partition = mapping.FieldByName[mapping.PartitionField];
@@ -780,11 +788,7 @@ internal sealed record PostgresEntityRepositorySql(
                 .. mapping.Fields.Select(static field => field.Column.Value),
                 mapping.VersionColumn.Value
             ]);
-        insert.Returning(
-            expression: SqlExpression.UnqualifiedColumn(ConcurrencyColumn),
-            alias: ConcurrencyResultAlias);
-
-        return insert.BuildTemplate(PostgresSqlDialect.Instance);
+        return insert;
     }
 
     static SqlCommandTemplate CreateRead(

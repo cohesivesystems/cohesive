@@ -168,35 +168,61 @@ public sealed partial class PostgresEntityRepository
         return snapshot;
     }
 
-    // A null decision means another creation won the identity fence. There is no
-    // operation receipt in this binding, so identical input alone cannot prove replay.
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<TransitionDecision?> CreateLocalAsync(
-        NpgsqlTransaction transaction, OperationContext context, string partition, string id,
-        CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
-        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
+    internal LocalCreation PrepareLocalCreation()
     {
-        var decision = TransitionReferenceInterpreter.DecideCreation(plan, invocation, input);
-        if (!decision.Emissions.IsEmpty)
-            throw new NotSupportedException("Local creation cannot dispatch emitted interactions.");
-        if (decision.Kind != TransitionDecisionKind.Applied)
-            return decision;
+        CreationCapabilities.Require(EntityCreationPolicy.IfAbsent);
+        return new(this);
+    }
 
-        var candidate = TransitionStateProjector.ApplyToEntity(EntityDefinition, id, decision).Snapshot;
-        var write = new EntityWriteRequest(candidate);
-        ValidateLocalWrite(partition, write);
-        // Authorization sees the complete candidate before any SQL. Only a persisted
-        // row has a PostgreSQL concurrency token.
-        if (!await authorize(context, new(candidate, partition, default)).ConfigureAwait(false))
-            throw new UnauthorizedAccessException("Access to the proposed entity was denied.");
-        try
+    // The atomic binding consumes only the decision. Keep the count-only command
+    // on that binding, separate from repository creates that must return xmin.
+    internal sealed class LocalCreation(PostgresEntityRepository repository)
+    {
+        readonly PostgresEntityCommand insert = new(PostgresEntityRepositorySql.CreateLocalInsert(repository.mapping));
+
+        // A null decision means another creation won the identity fence. There is no
+        // operation receipt in this binding, so identical input alone cannot prove replay.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        internal async ValueTask<TransitionDecision?> ExecuteAsync(
+            NpgsqlTransaction transaction, OperationContext context, string partition, string id,
+            CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
+            Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize)
         {
-            await UpsertCore(context, transaction.Connection!, transaction, write, createOnly: true).ConfigureAwait(false);
-            return decision;
-        }
-        catch (ObservationConcurrencyConflictException)
-        {
-            return null;
+            var decision = TransitionReferenceInterpreter.DecideCreation(plan, invocation, input);
+            if (!decision.Emissions.IsEmpty)
+                throw new NotSupportedException("Local creation cannot dispatch emitted interactions.");
+            if (decision.Kind != TransitionDecisionKind.Applied)
+                return decision;
+
+            var candidate = TransitionStateProjector.ApplyToEntity(repository.EntityDefinition, id, decision).Snapshot;
+            var write = new EntityWriteRequest(candidate);
+            repository.ValidateLocalWrite(partition, write);
+            // Authorization sees the complete candidate before any SQL. Only a persisted
+            // row has a PostgreSQL concurrency token.
+            if (!await authorize(context, new(candidate, partition, default)).ConfigureAwait(false))
+                throw new UnauthorizedAccessException("Access to the proposed entity was denied.");
+
+            var command = insert.Take();
+            int affected;
+            try
+            {
+                command.Connection = transaction.Connection;
+                command.Transaction = transaction;
+                repository.BindWriteParameters(command.Parameters, insert.Template, write);
+                affected = await command.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                command.Dispose();
+                throw;
+            }
+            insert.Return(command);
+            return affected switch
+            {
+                1 => decision,
+                0 => null,
+                _ => throw new InvalidOperationException($"Unexpected local insert count {affected}.")
+            };
         }
     }
 

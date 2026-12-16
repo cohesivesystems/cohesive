@@ -89,6 +89,19 @@ public sealed class PostgresEntityRepositoryTests
     }
 
     [Fact]
+    public void AtomicCreationRetainsTheRepositoryConflictTargetAndBindingsWithoutRequestingAToken()
+    {
+        var mapping = OrderMapping();
+        var snapshot = PostgresEntityRepositorySql.Create(mapping).CreateIfAbsent;
+        var local = PostgresEntityRepositorySql.CreateLocalInsert(mapping);
+        Assert.Contains("ON CONFLICT (\"tenant_id\", \"order_id\") DO NOTHING", local.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("RETURNING", local.Text, StringComparison.Ordinal);
+        Assert.Equal(local.Text + " RETURNING \"xmin\" AS \"concurrency_token\"", snapshot.Text);
+        Assert.Equal(snapshot.Parameters.Select(slot => (slot.Binding, slot.Position, slot.Placeholder, slot.Kind)),
+            local.Parameters.Select(slot => (slot.Binding, slot.Position, slot.Placeholder, slot.Kind)));
+    }
+
+    [Fact]
     public void MappingRejectsMissingAndIncompatibleSemanticFields()
     {
         var entity = OrderEntity();

@@ -433,10 +433,14 @@ public sealed class PostgresAtomicProcessTests
         {
             await using var setup = db.CreateCommand($"""
                 CREATE TABLE {stock}(id text, tenant text, units integer, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
-                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
-                INSERT INTO {stock} VALUES ('invalid','local',-1,0), ('empty','local',0,0), ('ready','local',5,0);
+                CREATE TABLE {orders}(id text CHECK (id <> 'blocked'), tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {stock} VALUES ('blocked','local',2,0), ('invalid','local',-1,0), ('empty','local',0,0), ('ready','local',5,0);
                 """);
             await setup.ExecuteNonQueryAsync();
+
+            // An unrelated SQL failure must escape the process, not become a duplicate.
+            var rejected = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run("blocked", binding));
+            Assert.Equal(PostgresErrorCodes.CheckViolation, Assert.IsType<PostgresException>(rejected.InnerException).SqlState);
 
             var calls = 0;
             var denied = storage.BindAtomic(process, Scope, model.Dependencies, (_, _) => ValueTask.FromResult(++calls == 1));
