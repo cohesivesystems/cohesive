@@ -12,6 +12,9 @@ def journalInfra : Infrastructure := { localInfra with
 def durableFulfillment := realize durableService journalInfra
 
 #guard durableFulfillment.diagnostics.isEmpty
+-- An explicit coordinator binding keeps the same atomic journal boundary.
+#guard (realize durableService { journalInfra with placements := [
+  store Reservation (.postgres database) (partitionBy := .fixed "local")] }).assurance.isOk
 -- A stronger target may also host workflows that permit admission loss.
 #guard (realize service journalInfra).diagnostics.isEmpty
 #guard (realize durableService localInfra).diagnostics ==

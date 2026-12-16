@@ -3065,12 +3065,13 @@ pub(crate) mod infra {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
     #[serde(deny_unknown_fields)]
-    pub(crate) struct Infrastructure {
+    pub(crate) struct Infrastructure<F> {
         pub(crate) id: String,
         pub(crate) revision: u64,
         pub(crate) resources: Vec<Resource>,
-        pub(crate) placements: Vec<Placement>,
+        pub(crate) placements: Vec<F>,
         pub(crate) entities: EntityExecution,
         pub(crate) processes: ProcessExecution,
         pub(crate) admission: Admission,
@@ -3081,7 +3082,7 @@ pub(crate) mod infra {
     #[serde(deny_unknown_fields)]
     pub(crate) struct DeploymentSpec<F> {
         pub(crate) profile: String,
-        pub(crate) infrastructure: Infrastructure,
+        pub(crate) infrastructure: Infrastructure<Placement>,
         pub(crate) witnesses: Vec<Witness>,
         pub(crate) program: F,
     }

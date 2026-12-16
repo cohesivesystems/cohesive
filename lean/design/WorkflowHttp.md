@@ -249,6 +249,8 @@ resolve an exact partition and validate the returned snapshot. The
 [lookup tests](../../src/Cohesive.Tests/Api/ServiceLookupBindingTests.cs)
 reject bindings with insufficient placement evidence. The Lean prototype
 currently combines the logical scope and its fixed binding in one string.
+[Storage routing](Storage.md) now checks physical partition expressions
+separately for each entity before deployment.
 
 **Proposed next step.** Have the application declare the scope it requires.
 Bind the concrete fixed value once at deployment, including for standalone

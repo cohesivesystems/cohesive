@@ -328,7 +328,8 @@ private def declaration (n : Name) : MetaM String := do
     throwError "unsupported codec parameters for {n}"
   forallBoundedTelescope info.type (some info.numParams) fun xs _ => do
     for x in xs do
-      if (← inferType x) != mkSort Level.one then throwError "expected a type parameter for {n}"
+      -- Reduce optParam on source defaults before checking the wire type parameter.
+      if (← whnf (← inferType x)) != mkSort Level.one then throwError "expected a type parameter for {n}"
   let name := rustName n ++ (if info.numParams == 0 || n == ``Wire.Program.Flow then "" else
     "<" ++ String.intercalate ", " (parameters.take info.numParams).toList ++ ">")
   if isStructure env n then

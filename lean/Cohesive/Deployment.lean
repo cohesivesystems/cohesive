@@ -1,4 +1,5 @@
 import Cohesive.Assurance
+import Cohesive.Storage
 import Cohesive.Portable.ApplicationJson
 
 /-!
@@ -68,9 +69,12 @@ structure Placement where
   independent : List IR.Ref
   deriving Lean.ToJson
 
-/-- Derive the subject and connection from typed definitions. -/
-def place (entity : Entity s) (resource : Resource) (independent : List IR.Ref := []) : Placement :=
-  ⟨⟨entity.id, entity.revision⟩, resource.name, independent⟩
+/-- Bind an entity to a named resource. The default physical partition follows
+its logical scope. Keep both selectors typed until application admission. -/
+def store (entity : Entity s) (resource : Resource)
+    (partitionBy : Storage.Partition s.shape := .field entity.partition)
+    (independent : List IR.Ref := []) : Storage.Binding :=
+  { entity, resource := resource.name, partitionBy, independent }
 
 /-- Execution protocol for writers of a single entity. -/
 inductive EntityExecution where
@@ -113,8 +117,9 @@ structure Admission where
   acceptLoss? : Option AcceptAdmissionLoss := none
   deriving Lean.ToJson
 
-/-- One versioned composition, reusable across compatible applications. -/
-structure Infrastructure where
+/-- One versioned composition. Source declarations retain typed storage bindings.
+Only a checked deployment projects them into host placements. -/
+structure Infrastructure (P : Type := Storage.Binding) where
   /-- Stable identity scoped by the operator. -/
   id : String
   /-- Positive exact revision of this composition. -/
@@ -122,7 +127,7 @@ structure Infrastructure where
   /-- Named storage resources, including exactly one PostgreSQL coordinator. -/
   resources : List Resource
   /-- At most one placement per declared root. -/
-  placements : List Placement := []
+  placements : List P := []
   /-- How entity writes are serialized. -/
   entities : EntityExecution
   /-- How workflow progress is recovered. -/
@@ -180,7 +185,7 @@ structure Deployment where
 def realize (app : Application) (infra : Infrastructure) : Deployment := ⟨app, infra⟩
 
 /-- The coordinator also owns workflow identities when every entity is remote. -/
-def Infrastructure.coordinator? (i : Infrastructure) : Option Postgres :=
+def Infrastructure.coordinator? (i : Infrastructure P) : Option Postgres :=
   match i.resources.filterMap (fun | .postgres p => some p | _ => none) with
   | [p] => some p
   | _ => none
@@ -195,7 +200,8 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
   let journal := match i.processes with
     | .hostLocal => none
     | .postgresJournal name => some name
-  let recoverable := needsFlush && i.placements.isEmpty && i.admission.acceptLoss?.isNone &&
+  let recoverable := needsFlush && i.placements.all (fun b => some b.resource == journal) &&
+    i.admission.acceptLoss?.isNone &&
     i.coordinator?.any (fun p => some p.connection == journal && p.durability == .synchronous)
   let checks : List (Gap × Bool) := [
     (.invalidIdentity, i.id.trimAscii.isEmpty || i.revision == 0 || i.revision >= 2^53),
@@ -240,39 +246,57 @@ def Resource.discharge (resource : Resource) (need : Obligation) : Except String
       throw (failFor s!"{(Lean.toJson why).compress} missing {(Lean.toJson missing).compress}")
     return ⟨need, resource.name, .conditionalItem⟩
 
-/-- Resolve every obligation in application order. Unused items, ambiguous
-owners and stale references fail before any external connection is opened. -/
-def Infrastructure.witnesses (i : Infrastructure) (needs : List Obligation) :
-    Except String (List Witness) := do
-  let some pg := i.coordinator? | throw "expected one coordinator"
+-- Resolve names once. Witness selection and the host projection consume
+-- these same resources, including the implicit coordinator bindings.
+private def Deployment.resolveStorage (d : Deployment) :
+    Except Storage.Error (List (Storage.Decision × Resource)) := do
+  let i := d.infrastructure
+  let some pg := i.coordinator? | throw .invalidResources
   let names := i.resources.map Resource.name
   unless names.all Get.validPartition && names.eraseDups.length == names.length do
-    throw "invalid or duplicate resource"
-  for p in i.placements do
-    unless needs.any (·.subject == p.subject) do throw s!"{p.subject.id}: incompatible placement"
-    unless names.contains p.resource do throw s!"{p.resource}: missing resource"
-    if p.resource == pg.connection && !p.independent.isEmpty then throw "unexpected independent reads"
+    throw .invalidResources
+  let decisions ← Storage.plan d.application i.placements pg.connection
+  let routes ← decisions.mapM fun choice => do
+    let some resource := i.resources.find? (·.name == choice.resource)
+      | throw (.missingResource choice.subject choice.resource)
+    -- The current host addresses both adapters by the application scope.
+    -- Only erase a literal if it is identical to that scope.
+    unless choice.components == [.scope] || choice.components == [.fixed choice.scope] do
+      throw (.unsupportedPartition choice)
+    if choice.resource == pg.connection && !choice.independent.isEmpty then
+      throw (.unexpectedConsent choice.subject)
+    return (choice, resource)
   for r in i.resources do
     if let .cosmos c := r then
-      unless (i.placements.filter (·.resource == r.name)).length == 1 do
-        throw s!"{r.name}: expected one item owner"
+      let owners := decisions.filter (·.resource == r.name)
+      unless owners.length == 1 do throw (.itemOwners r.name (owners.map (·.subject)))
       unless Get.validPartition c.database && Get.validPartition c.container &&
           0 < c.rows && c.rows ≤ 1000 && 0 < c.bytes && c.bytes ≤ 8388608 do
-        throw s!"{r.name}: invalid secondary placement"
-  needs.mapM fun n => do
-    if n.requirement == .«serialized-commands» && i.entities != .keyedTransactions then
-      throw s!"{n.subject.id}: serializedCommandsUnavailable"
-    match i.placements.filter (·.subject == n.subject) with
-    | [] => Resource.discharge (.postgres pg) n
-    | [p] =>
-      let some resource := i.resources.find? (·.name == p.resource) | throw "missing resource"
-      resource.discharge n
-    | _ => throw s!"{n.subject.id}: ambiguous placement"
+        throw (.invalidItem r.name)
+  return routes
+
+/-- Inspect effective routing before solving obligations or opening connections.
+Exact independent read consent is checked separately against linked scans. -/
+def Deployment.storagePlan (d : Deployment) : Except Storage.Error (List Storage.Decision) := do
+  return (← d.resolveStorage).map Prod.fst
+
+/-- Project checked decisions into the existing host profile. Explicit and
+inherited coordinator placements share the same transaction and journal. -/
+private def Deployment.prepare (d : Deployment) : Except String (Infrastructure Placement × List Witness) := do
+  unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
+  let routes ← d.resolveStorage.mapError (fun e => s!"storage blocked {(Lean.toJson e).compress}")
+  let ws ← (← obligations d.application).mapM fun need => do
+    let some (_, resource) := routes.find? (fun (c, _) => c.subject == need.subject)
+      | throw s!"{need.subject.id}: unresolved storage obligation"
+    resource.discharge need
+  let placements := routes.filterMap fun
+    | (_, .postgres _) => none
+    | (c, .cosmos _) => some (Placement.mk c.subject c.resource c.independent)
+  return ({ d.infrastructure with placements }, ws)
 
 /-- Compile the static part of the assurance report independently of live observations. -/
-def Deployment.assurance (d : Deployment) : Except String (List Witness) := do
-  unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
-  d.infrastructure.witnesses (← obligations d.application)
+def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
+  d.prepare.map Prod.snd
 
 /-- Conditional storage satisfaction. The exact witnesses must cover all obligations
 in order and their runtime checks and residual premises must hold. This makes no
@@ -287,7 +311,7 @@ structure DeploymentSpec (M : Type) where
   /-- Versioned deployment protocol. -/
   profile : String
   /-- Binding and scoped acceptance. -/
-  infrastructure : Infrastructure
+  infrastructure : Infrastructure Placement
   /-- Checked resource and rule for every entity obligation, in application order. -/
   witnesses : List Witness
   /-- Verified application model. -/
@@ -296,14 +320,13 @@ structure DeploymentSpec (M : Type) where
 
 /-- Export only after deployment diagnostics, linking and verification succeed. -/
 def Deployment.exportVerified (d : Deployment) : IO Unit := do
-  let ws ← IO.ofExcept d.assurance
+  let (infra, ws) ← IO.ofExcept d.prepare
   let (linked, program) ← d.application.verifiedDefinition
-  for p in d.infrastructure.placements do
-    if ws.any (fun w => w.resource == p.resource && w.strategy == .conditionalItem) then
-      let actual := linked.queries.toList.filterMap fun q =>
-        if scans p.subject q.definition.plan then some q.target else none
-      unless actual.length == p.independent.length && actual.all (p.independent.contains ·) do
-        throw (IO.userError s!"{p.subject.id}: expected exact independent read consent")
-  IO.println (Lean.toJson (DeploymentSpec.mk deploymentProfile d.infrastructure ws program)).compress
+  for p in infra.placements do
+    let actual := linked.queries.toList.filterMap fun q =>
+      if scans p.subject q.definition.plan then some q.target else none
+    unless actual.length == p.independent.length && actual.all (p.independent.contains ·) do
+      throw (IO.userError s!"{p.subject.id}: expected exact independent read consent")
+  IO.println (Lean.toJson (DeploymentSpec.mk deploymentProfile infra ws program)).compress
 
 end Cohesive.Infra

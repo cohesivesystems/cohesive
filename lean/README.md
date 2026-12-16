@@ -294,8 +294,10 @@ and the [design review](design/WorkflowHttp.md).
 The fixed `partition` scopes ordinary reads, writes and workflows. The
 `repository` field requires a commit guarantee. Storage providers and
 scheduling are selected by [infrastructure](Examples/Shared/LocalInfra.lean).
-See [application scope and storage realization](design/WorkflowHttp.md#application-scope-and-storage-realization)
-for the boundary and the proposed deployment binding.
+See [storage routing](design/Storage.md) for typed per-entity placement,
+point lookup diagnostics and the mixed PostgreSQL/Cosmos example. The
+[scope design](design/WorkflowHttp.md#application-scope-and-storage-realization)
+explains what remains fixed at application level.
 
 ### Project a catalog query over HTTP
 

@@ -43,14 +43,24 @@ from entity placements. The application still owns its semantic demands.
 [Mixed.lean](../../lean/Examples/Mixed.lean) changes only the deployment.
 
 ```lean
+open scoped Cohesive.ExpressionSyntax
+open Cohesive.Infra Cohesive.Realization Benchmark
+
 def mixed := realize service { localInfra with
   id := "fulfillment/mixed"
   resources := [.postgres database, stockAccount]
-  placements := [place InventoryItem stockAccount independentReads] }
+  placements := [
+    store Order (.postgres database),
+    store InventoryItem stockAccount
+      (partitionBy := .field (path% partition))
+      (independent := independentReads),
+    store Reservation (.postgres database)] }
 ```
 
-A placement names the entity revision and the connection derived from its typed
-resource. Unplaced roots use the single PostgreSQL coordinator. Each Cosmos
+[Storage routing](../../lean/design/Storage.md) checks the typed contract and
+point route before exporting the entity revision and connection. Inspect
+`mixed.storagePlan` for all roots. Unplaced roots use the single PostgreSQL
+coordinator. Equivalent explicit coordinator placements are implicit on the wire. Each Cosmos
 resource owns exactly one pre-seeded root. The Rust library's
 `connect_resources(("primary", url), &[("inventory", port)])` resolves gateways by
 name. The fulfillment binary binds just these two names. Adding another account

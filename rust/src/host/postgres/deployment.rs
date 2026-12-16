@@ -13,7 +13,7 @@ use sqlx::{Postgres, Transaction};
 pub(super) struct Binding {
     profile: &'static str,
     fingerprint: String,
-    pub(super) infrastructure: Infrastructure,
+    pub(super) infrastructure: Infrastructure<infra::Placement>,
     witnesses: Vec<infra::Witness>,
     // Reconstructed from the linked application for inspection, never supplied by the operator.
     #[serde(rename = "durableWorkflows")]
