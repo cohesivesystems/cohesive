@@ -12,6 +12,21 @@ namespace Cohesive.Adapters.Postgres;
 /// <summary>Bind a PostgreSQL rooted view over flat records with snake_case columns.</summary>
 public static class PostgresRootedView
 {
+    /// <summary>Use grouped dependencies and indexed owner lookups. Requires a grouped store,
+    /// indexed source keys and reliable delivery of both images of moves. Use For for other layouts.
+    /// The default dependency budget is 32 times the larger of the root and source row limits.</summary>
+    public static PostgresRootedTables<T> ForIndexedSources<T>(NpgsqlConnection sql, string table,
+        Expression<Func<T, string>> key, int roots, int sourceRows = 100, int concurrentReads = 4,
+        int? dependencies = null, string schema = "public") where T : class
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(roots);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sourceRows);
+        var budget = dependencies ?? checked(32 * Math.Max(roots, sourceRows));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(budget);
+        return For(sql, table, key, new(roots, sourceRows, budget, ConcurrentReads: concurrentReads), schema)
+            .GroupDependenciesByRoot().UseSourceLookups();
+    }
+
     /// <summary>Start a single-session table reader. The root key must be unique C-collated text.
     /// Ready tables share one batch. ConcurrentReads above one allows independent external providers to overlap it.</summary>
     public static PostgresRootedTables<T> For<T>(NpgsqlConnection sql, string table,

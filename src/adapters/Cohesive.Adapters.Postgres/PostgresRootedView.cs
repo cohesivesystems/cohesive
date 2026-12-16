@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using Cohesive.Relations.IR;
+using Cohesive.Relations.Execution;
 using Cohesive.Model;
 using Cohesive.Adapters.Sql;
 using Cohesive.Relations.Authoring;
@@ -47,7 +48,7 @@ public sealed class RootedViewOperatorMismatchException : InvalidOperationExcept
 
 /// <summary>PostgreSQL document index for one rooted relation over a table with a unique nonempty text key.
 /// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
-public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class where TDocument : class
+public sealed class PostgresRootedView<TRoot, TDocument> : IMaterializedView<TDocument> where TRoot : class where TDocument : class
 {
     enum WriteMode { FreshScan, Scan, Replay, Atomic }
 
@@ -107,6 +108,14 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
     /// <summary>Whether this view consumes changes to this physical source.</summary>
     public bool HandlesChange<T>() where T : class => typeof(T) == typeof(TRoot) ||
         sources.Readers.ContainsKey(typeof(T)) || composition?.Routes.ContainsKey(typeof(T)) == true;
+
+    // Broadcast delivery is opt-in. The concrete writer still rejects misrouted changes.
+    Task<long> IMaterializedView<TDocument>.ApplyAsync<T>(T? before, T? after, CancellationToken ct)
+        where T : class
+    {
+        if (ct.IsCancellationRequested) return Task.FromCanceled<long>(ct);
+        return HandlesChange<T>() ? ApplyAsync(before, after, ct) : Task.FromResult(0L);
+    }
 
     readonly Func<NpgsqlDataReader, TRoot> read;
     readonly Func<TDocument, string> documentId;

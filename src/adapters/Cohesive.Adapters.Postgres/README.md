@@ -1115,6 +1115,37 @@ The parameterless call retains existing storage. To switch, run
 readers and writers on publication. The first switch still retires the old
 table's rows. Switching back also requires a rebuild.
 
+### Delivering one change stream to several views
+
+Use the `Cohesive.Relations.Execution.IMaterializedView<TDocument>` interface when the
+stream includes types the view does not consume. For example, a product change can
+update order search while a shipping-only view ignores it without opening a transaction.
+
+```csharp
+IMaterializedView<OrderDocument> search = PostgresRootedView
+    .ForIndexedSources<Order>(sql, "orders", o => o.Id, roots: 50)
+    .Table<Product>("products")
+    .Open("orders", relation, d => d.Id, operators);
+await search.InitializeAsync(ct);
+await search.BackfillAsync(ct);
+await search.ApplyAsync(previousProduct, currentProduct, ct);
+var order = await search.GetAsync(orderId, ct);
+```
+
+Dispatch uses the generic physical type. Pass typed images, including the old image
+of a move. Cancellation still applies to unrelated changes. The concrete
+`PostgresRootedView` writer keeps strict routing and exposes batching and operator APIs.
+Use one session at a time per connection. The caller owns connections and data sources.
+
+`ForIndexedSources` opts into grouped dependency storage and indexed reverse lookups.
+Use it only with a compatible grouped schema, indexed source keys and reliable change
+delivery. Migrate existing flat stores offline and rebuild before switching writers.
+Defaults are 100 rows per source, four concurrent reads and a dependency budget
+of 32 times the larger of the root and source limits. Override these with
+`sourceRows`, `concurrentReads` and `dependencies`. Use `For` for other layouts or
+custom execution limits. The separate `Cohesive.Adapters.MongoDB` package provides
+bounded string ID lookups for external sources.
+
 ### Composing inputs on a rooted page
 
 Use a normal table binding for a single edge. Use `Compose` when the keys for one

@@ -1,5 +1,6 @@
 using Cohesive.Adapters.Postgres;
 using Cohesive.Relations.Authoring;
+using Cohesive.Relations.Execution;
 using Npgsql;
 
 namespace Cohesive.Tests.Storage.Conformance;
@@ -117,7 +118,7 @@ public sealed partial class PostgresRepositoryConformanceTests
         var requests = new List<string[]>();
         Location[] available = [];
         PostgresRootedView<Load, Route> View() =>
-            PostgresRootedView.For<Load>(sql, "loads", r => r.Id, new(2, 2, 32), schema)
+            PostgresRootedView.ForIndexedSources<Load>(sql, "loads", r => r.Id, 2, sourceRows: 2, dependencies: 32, schema: schema)
                 .Input<Leg>("legs").Derive(graph).Input<LabelOverride>("labels")
                 .Input<Location>("sites", (ids, _, _) =>
                 {
@@ -139,13 +140,18 @@ public sealed partial class PostgresRepositoryConformanceTests
             var view = View();
             Assert.True(view.HandlesChange<Location>());
             Assert.False(view.HandlesChange<Stop>());
-            await view.InitializeAsync();
-            await view.BackfillAsync();
+            IMaterializedView<Route> broadcast = view;
+            var unrelated = new Stop("s", "a", "stop", "p");
+            Assert.Equal(0, await broadcast.ApplyAsync(null, unrelated));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                broadcast.ApplyAsync(null, unrelated, new CancellationToken(true)));
+            await broadcast.InitializeAsync();
+            await broadcast.BackfillAsync();
             Assert.Equal(["p"], Assert.Single(requests));
             var label = new LabelOverride("a", "p", "west");
             Assert.Equal(0, await view.ApplyAsync(null, label));
             available = [new("p", "dock")];
-            Assert.Equal(2, await View().ApplyAsync(null, available[0]));
+            Assert.Equal(2, await broadcast.ApplyAsync(null, available[0]));
             Assert.Equal("west", Assert.Single((await view.GetAsync("a"))!.Stops).Label);
             Assert.Equal("dock", Assert.Single((await view.GetAsync("b"))!.Stops).Label);
             await Execute($"update {schema}.labels set owner='b'");
