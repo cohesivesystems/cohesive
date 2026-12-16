@@ -381,6 +381,7 @@ impl PostgresApplication {
         let (i, cmd) = self.app.direct(method, args)?;
         self.execute_step(Occurrence::direct(instance), i, key, &cmd)
             .await
+            .map_err(TaskError::message)
     }
 
     async fn execute_step(
@@ -389,8 +390,13 @@ impl PostgresApplication {
         index: usize,
         key: &str,
         cmd: &Row,
-    ) -> Result<Option<Json>> {
-        let op = self.app.operation(id, index, key, cmd)?;
+    ) -> TaskResult<Option<Json>> {
+        // Preparation is a pure function of pinned input and the command contract.
+        // Once storage is involved a lost reply may hide a committed effect.
+        let op = self
+            .app
+            .operation(id, index, key, cmd)
+            .map_err(TaskError::Terminal)?;
         if !self.remotes.is_empty() && id.is_direct() {
             let claimed = sqlx::query(
                 "INSERT INTO cohesive.direct_routes(instance,root)
@@ -409,18 +415,20 @@ impl PostgresApplication {
                         .await
                         .map_err(database)?;
                 if root != op.request.root {
-                    return Err("operation occurrence reused with different authority".into());
+                    return Err(TaskError::Deferred(
+                        "operation occurrence reused with different authority".into(),
+                    ));
                 }
             }
         }
         if let Some(remote) = self.remotes.get(op.request.root) {
-            op.execute(remote).await
+            op.execute(remote).await.map_err(TaskError::Deferred)
         } else {
             let mut step = Step::new(&self.pool);
             if self.app.serialized_root(self.app.ops[index].root) {
                 step.acquire(self.partition(), op.request.root, key).await?;
             }
-            op.execute(step).await
+            op.execute(step).await.map_err(TaskError::Deferred)
         }
     }
 
@@ -454,10 +462,11 @@ impl PostgresApplication {
             .walk(
                 &self.app,
                 &Execution(self, instance, None),
-                &|i, a| self.acquire(i, a),
-                &std::convert::identity,
+                &|i, a| async move { Ok(self.acquire(i, a).await?) },
+                &TaskError::Deferred,
             )
-            .await?
+            .await
+            .map_err(TaskError::message)?
             .ok_or("missing workflow outcome")?;
         if failed {
             return Err("workflow failed".into());
@@ -513,21 +522,45 @@ async fn record(
         == 1)
 }
 
+/// Only a definitive task failure may close a durable invocation. Storage,
+/// inspection and journal errors leave the original occurrence pending.
+#[derive(Debug)]
+enum TaskError {
+    Terminal(String),
+    Deferred(String),
+}
+
+type TaskResult<T> = std::result::Result<T, TaskError>;
+
+impl From<String> for TaskError {
+    fn from(reason: String) -> Self {
+        Self::Deferred(reason)
+    }
+}
+
+impl TaskError {
+    fn message(self) -> String {
+        match self {
+            Self::Terminal(reason) | Self::Deferred(reason) => reason,
+        }
+    }
+}
+
 struct Execution<'a>(
     &'a PostgresApplication,
     &'a str,
     Option<&'a recovery::Replay>,
 );
 
-impl StepExecutor<String> for Execution<'_> {
+impl StepExecutor<TaskError> for Execution<'_> {
     fn immediate(&self) -> bool {
         false
     }
-    async fn observe<F: Future<Output = Result<bool>> + Send>(
+    async fn observe<F: Future<Output = TaskResult<bool>> + Send>(
         &self,
         slot: usize,
         action: F,
-    ) -> Result<bool> {
+    ) -> TaskResult<bool> {
         match self.2 {
             Some(replay) => replay.observe(&self.0.pool, self.1, slot, action).await,
             None => action.await,
@@ -540,7 +573,7 @@ impl StepExecutor<String> for Execution<'_> {
         op: usize,
         key: &str,
         command: Option<&Row>,
-    ) -> Result<bool> {
+    ) -> TaskResult<bool> {
         match command {
             Some(cmd) => Ok(self
                 .0

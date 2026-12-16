@@ -327,7 +327,8 @@ async fn live_mixed_replay() {
     let error = database
         .execute_step(id, index, &key, &one)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .message();
     assert!(error.contains("publication unconfirmed"), "{error}");
     database.pool.close().await;
     drop(database);
@@ -357,6 +358,7 @@ async fn live_mixed_replay() {
             .execute_step(id, index, &key, &two)
             .await
             .unwrap_err()
+            .message()
             .contains("different intent")
     );
     assert!(

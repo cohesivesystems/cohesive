@@ -4,8 +4,8 @@
 //! nondeterministic here. A completed observation is durable before the
 //! interpreter follows the selected edge.
 use super::{
-    Action, Execution, Json, PgPool, Postgres, PostgresApplication, Result, Transaction, database,
-    object,
+    Action, Execution, Json, PgPool, Postgres, PostgresApplication, Result, TaskError, TaskResult,
+    Transaction, database, object,
 };
 use sqlx::types::Json as Payload;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,13 +76,18 @@ impl Replay {
         pool: &PgPool,
         instance: &str,
         slot: usize,
-        action: impl Future<Output = Result<bool>> + Send,
-    ) -> Result<bool> {
-        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        action: impl Future<Output = TaskResult<bool>> + Send,
+    ) -> TaskResult<bool> {
+        // The final compare-and-set counts committed observations. A task
+        // failing before its effect never consumes a position.
+        let index = self.next.load(Ordering::Relaxed);
         if let Some(saved) = self.saved.get(index) {
             if saved.slot != slot {
-                return Err("workflow observation diverged from pinned program".into());
+                return Err(TaskError::Deferred(
+                    "workflow observation diverged from pinned program".into(),
+                ));
             }
+            self.next.store(index + 1, Ordering::Relaxed);
             return Ok(saved.passed);
         }
 
@@ -96,8 +101,9 @@ impl Replay {
             .bind(instance).bind(index as i64).bind(Payload(record))
             .execute(pool).await.map_err(database)?;
         if written.rows_affected() != 1 {
-            return Err("concurrent workflow progress".into());
+            return Err(TaskError::Deferred("concurrent workflow progress".into()));
         }
+        self.next.store(index + 1, Ordering::Relaxed);
         Ok(passed)
     }
 }
@@ -203,6 +209,7 @@ impl PostgresApplication {
 
     /// Resume the oldest outstanding invocation. Call from one active worker.
     /// Returns false if idle. Completion and public result publication share a write.
+    /// Definitive task failures retain Failed and allow the next dispatch.
     /// # Errors
     /// A failed observation or storage call leaves the invocation pending.
     /// The caller should retry with backoff. No later command runs on that walk.
@@ -228,26 +235,71 @@ impl PostgresApplication {
             saved,
             next: AtomicUsize::new(0),
         };
-        let (outcome, failed) = request
+        let result = request
             .walk(
                 &self.app,
                 &Execution(self, &instance, Some(&replay)),
-                &|i, args| self.acquire(i, args),
-                &std::convert::identity,
+                &|i, args| async move { Ok(self.acquire(i, args).await?) },
+                &TaskError::Deferred,
             )
-            .await?
-            .ok_or("missing workflow outcome")?;
+            .await;
+        let outcome = match result {
+            Ok(Some((value, failed))) => (!failed).then_some(value),
+            Ok(None) => return Err("missing workflow outcome".into()),
+            Err(TaskError::Deferred(reason)) => return Err(reason),
+            Err(TaskError::Terminal(reason)) => {
+                eprintln!("terminal workflow task failure: {reason}");
+                None
+            }
+        };
         let count = replay.next.into_inner();
         if count < replay.saved.len() {
             return Err("workflow observation past exit".into());
         }
         let written = sqlx::query("UPDATE cohesive.invocations SET outcome=$2,failed=$3
             WHERE instance=$1 AND outcome IS NULL AND NOT failed AND jsonb_array_length(history)=$4")
-            .bind(instance).bind((!failed).then_some(outcome)).bind(failed).bind(count as i64)
+            .bind(instance).bind(outcome).bind(outcome.is_none()).bind(count as i64)
             .execute(&self.pool).await.map_err(database)?;
         if written.rows_affected() != 1 {
             return Err("concurrent workflow completion".into());
         }
         Ok(true)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pre_effect_failure_leaves_the_journal_cursor_at_the_committed_prefix() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .unwrap();
+    let replay = Replay {
+        saved: vec![SerialObservation {
+            slot: 2,
+            passed: true,
+        }],
+        next: AtomicUsize::new(0),
+    };
+    assert!(
+        replay
+            .observe(&pool, "test", 2, async { panic!("must replay") })
+            .await
+            .unwrap()
+    );
+    let error = replay
+        .observe(&pool, "test", 3, async {
+            Err(TaskError::Terminal("before command".into()))
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TaskError::Terminal(_)));
+    assert_eq!(replay.next.load(Ordering::Relaxed), 1);
+    let error = replay
+        .observe(&pool, "test", 3, async {
+            Err("lost reply".to_string().into())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TaskError::Deferred(_)));
+    assert_eq!(replay.next.into_inner(), 1);
 }

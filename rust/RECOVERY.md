@@ -96,8 +96,12 @@ from the local queue, which has no durable record of the public IDs.
    An unrecorded read may run again because no dependent operation has begun.
 5. The final write both finishes the workflow and publishes its public result.
    A business rejection completes normally. An authored failure exit retains
-   a failed status and releases the worker. Database inspection failures
-   return 503 on polling. Execution errors leave pending work for retry after
+   a failed status and releases the worker. A definitive error preparing a
+   command from pinned inputs also terminates the invocation. It consumes no
+   observation slot. The same conditional completion write retains the failure
+   without exposing diagnostics to the client. Earlier effects remain committed.
+   A crash before this write may retry the task. Database inspection failures
+   return 503 on polling. Storage and journal errors leave pending work for retry after
    250 ms. A persistent error can block subsequent orders. There is no
    automatic dead-letter policy.
 
@@ -134,6 +138,17 @@ database integrity and dedicated writers. It retains all identities and
 updates a JSONB array per task. Admission scans the bounded invocation set.
 This favors short G0 workflows. Multiple active workers, arbitrary external
 effects, database loss, journal migration and automatic pruning are out of scope.
+
+## Terminal task failures
+
+The [C# Durable Task interpreter](../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskSequentialProcessInterpreter.cs)
+has a scheduler that can report a failed execution. Here the serial worker
+owns that classification. It distinguishes a definitive failure before
+command I/O from a domain refusal and a deferred attempt. A SQL error,
+lost publication reply or inconsistent journal never selects a domain
+branch or marks the instance failed. A persistent deferred error can still
+block the queue. The evaluator tests the pre-effect path separately from
+authored failure exits.
 
 ## Restate as a second target
 
