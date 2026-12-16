@@ -178,12 +178,24 @@ Register `StagedImportCursor.Map(b, "picking_import_jobs")` alongside the two en
 same PostgreSQL bindings. Bind the prepared storage and generated command once:
 
 ```csharp
-var worker = new PostgresStagedImport<Ticket>(
-    storage, commands.ImportTicket, new("warehouse", "local"), authorize,
-    TimeSpan.FromSeconds(5), new("public", "picking_history"),
-    static (position, row) => new Ticket(position, (string)row["order_id"]), maximumRate: 128);
-services.AddHostedService(_ => worker);
+// Using Cohesive.Adapters.Postgres.Services and Cohesive.Adapters.AspNet.Services
+builder.Services.AddStagedImport(db => new PostgresStagedImport<Ticket>(
+    BindStorage(db), commands.ImportTicket, new("warehouse", "local"), authorize,
+    source: new("public", "picking_history"), maximumRate: 128));
+var app = builder.Build();
+app.MapImport<Ticket>("/picking-imports/{batch}").RequireAuthorization("warehouse");
 ```
+
+Register one singleton NpgsqlDataSource and one import per input type. The positional record
+`Ticket(StagedPosition Position, string OrderId)` receives the selected position and `order_id`.
+Use one public constructor with one StagedPosition. Other parameters map to non-null snake_case
+columns with matching Npgsql CLR types. Startup checks names and types. Null values fail on read.
+For conversions, nullable fields or alternate names pass the explicit reader and timeout instead.
+The default command timeout is five seconds.
+
+The route group exposes GET status, PUT with `{"rowsPerSecond": 16}` and POST to `/pause` and
+`/resume`. Missing jobs return 404 and out-of-range rates return 400. Apply a policy covering the
+selected batch. Non-HTTP hosts can resolve `IStagedImport<Ticket>` from Cohesive.Api.Execution.Services.
 
 Startup creates the cursor table if missing. Provision the domain schema and grant access before
 starting. The host prepares the command with resource authorization and checks for the shared Advance

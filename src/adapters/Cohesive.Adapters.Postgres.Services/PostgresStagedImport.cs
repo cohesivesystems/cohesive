@@ -1,3 +1,4 @@
+using Cohesive.Api.Execution.Services;
 using Cohesive.Adapters.Sql;
 using Cohesive.Execution;
 using Cohesive.Prelude;
@@ -9,20 +10,12 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres.Services;
 
-/// <summary>Committed progress and the last requested per-worker rate.</summary>
-/// <param name="BatchId">Stable batch identity.</param>
-/// <param name="State">Running, Paused or Completed.</param>
-/// <param name="Imported">Committed rows.</param>
-/// <param name="Total">Rows in the immutable batch.</param>
-/// <param name="RowsPerSecond">Configured ceiling for this worker.</param>
-public sealed record StagedImportStatus(string BatchId, string State, int Imported, int Total, int RowsPerSecond);
-
 /// <summary>Hosts one ordered PostgreSQL source. All durable progress belongs to the application command.</summary>
 /// <typeparam name="T">Command input created from one staged row.</typeparam>
 /// <remarks>Use one worker per dedicated source and job table. The caller authorizes control requests.
 /// Source rows are immutable and complete before admission. Failed attempts stop the worker. A fresh host
 /// reselects from committed progress, including when the previous commit response was lost.</remarks>
-public sealed class PostgresStagedImport<T> : BackgroundService where T : class, IStagedRow
+public sealed class PostgresStagedImport<T> : BackgroundService, IStagedImport<T> where T : class, IStagedRow
 {
     readonly NpgsqlDataSource db;
     readonly string jobs;
@@ -31,6 +24,29 @@ public sealed class PostgresStagedImport<T> : BackgroundService where T : class,
     readonly Func<StagedPosition, NpgsqlDataReader, T> read;
     readonly PreparedAtomicProcess<T, bool> command;
     const string Columns = "batch_id,state,imported,total,rate";
+
+    readonly StagedSource<T>? mapping;
+
+    /// <summary>Bind a positional record by snake_case column name and inject its StagedPosition.</summary>
+    /// <param name="storage">Application registration including StagedImportCursor.Map.</param>
+    /// <param name="model">First try Advance with the original position. On rejection return false without writes.</param>
+    /// <param name="scope">Trusted authority and partition of all writes.</param>
+    /// <param name="authorize">Resource grant checked inside each execution.</param>
+    /// <param name="timeout">Budget per command, defaulting to five seconds.</param>
+    /// <param name="source">Schema-qualified source with unique (batch_id text, ordinal integer) keys.</param>
+    /// <param name="maximumRate">Maximum admitted rows per second.</param>
+    /// <exception cref="ArgumentException">Missing cursor dependency, unqualified source or invalid configuration.</exception>
+    public PostgresStagedImport(PostgresPersistenceRegistration storage, ProcessModel<T, bool> model,
+        InteractionAuthorityScope scope, Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize,
+        SqlQualifiedTable source, int maximumRate, TimeSpan? timeout = null)
+        : this(storage, model, scope, authorize, timeout ?? TimeSpan.FromSeconds(5), source,
+            new StagedSource<T>(), maximumRate) { }
+
+    PostgresStagedImport(PostgresPersistenceRegistration storage, ProcessModel<T, bool> model,
+        InteractionAuthorityScope scope, Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorize,
+        TimeSpan timeout, SqlQualifiedTable source, StagedSource<T> mapping, int maximumRate)
+        : this(storage, model, scope, authorize, timeout, source, mapping.Read, maximumRate) =>
+        this.mapping = mapping;
 
     /// <summary>Prepare the command and bind its existing cursor mapping.</summary>
     /// <param name="storage">Application registration including StagedImportCursor.Map.</param>
@@ -82,6 +98,12 @@ public sealed class PostgresStagedImport<T> : BackgroundService where T : class,
         {
             if (reader.GetFieldType(0) != typeof(string) || reader.GetFieldType(1) != typeof(int))
                 throw new InvalidOperationException("Staging requires a text batch_id and an int32 ordinal.");
+        }
+        if (mapping is not null)
+        {
+            await using var payload = db.CreateCommand($"SELECT * FROM {source} LIMIT 0");
+            await using var reader = await payload.ExecuteReaderAsync(cancellationToken);
+            mapping.Validate(reader);
         }
         await base.StartAsync(cancellationToken);
     }

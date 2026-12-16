@@ -1,3 +1,10 @@
+using System.Net;
+using System.Net.Http.Json;
+using Cohesive.Adapters.AspNet.Services;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Cohesive.Api.Execution.Services;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Postgres.Services;
 using Cohesive.Prelude;
@@ -8,7 +15,7 @@ using Npgsql;
 
 namespace Cohesive.Tests.Postgres;
 
-internal sealed record ImportInput(StagedPosition Position) : IStagedRow;
+internal sealed record ImportInput(StagedPosition Position, string OrderId = "sample") : IStagedRow;
 
 internal sealed partial class ImportCommands
 {
@@ -26,6 +33,68 @@ internal sealed partial class ImportCommands
 
 public sealed class StagedImportTests
 {
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task TypedImportChecksColumnsAndServesOneHostedWorker()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = deadline.Token;
+        string schema = "typed_" + Guid.NewGuid().ToString("N");
+        var storage = PostgresPersistenceBindings.Define(new("tests"), b =>
+            StagedImportCursor.Map(b, "jobs", schema)).Bind(db, authority: "tests");
+        PostgresStagedImport<ImportInput> Bind(NpgsqlDataSource _) => new(storage, new ImportCommands().Accept,
+            new("tests", "local"), (_, _) => ValueTask.FromResult(true), new(schema, "staging"), maximumRate: 128);
+
+        async Task Execute(string sql)
+        {
+            await using var statement = db.CreateCommand(sql);
+            await statement.ExecuteNonQueryAsync(ct);
+        }
+
+        try
+        {
+            await Execute($"CREATE SCHEMA {schema}; CREATE TABLE {schema}.staging(ordinal int, batch_id text)");
+            foreach (var alteration in new[] { "ADD order_id int", "ALTER order_id TYPE text" })
+            {
+                using var invalid = Bind(db);
+                var error = await Assert.ThrowsAsync<InvalidOperationException>(() => invalid.StartAsync(ct));
+                Assert.Contains("order_id", error.Message);
+                await Execute($"ALTER TABLE {schema}.staging {alteration}");
+            }
+            await Execute($"INSERT INTO {schema}.staging VALUES (-3,'sample','ticket')");
+
+            var builder = WebApplication.CreateBuilder();
+            builder.Services.AddSingleton(db).AddStagedImport(Bind);
+            Assert.Throws<InvalidOperationException>(() => builder.Services.AddStagedImport(Bind));
+            await using var app = builder.Build();
+            Assert.Throws<ArgumentException>(() => app.MapImport<ImportInput>("/imports"));
+            app.MapImport<ImportInput>("/imports/{batch}");
+            app.Urls.Add("http://127.0.0.1:0");
+            await app.StartAsync(ct);
+            var jobs = app.Services.GetRequiredService<IStagedImport<ImportInput>>();
+            Assert.Contains(app.Services.GetServices<IHostedService>(), worker => ReferenceEquals(worker, jobs));
+            using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/imports/sample", ct)).StatusCode);
+            foreach (int rate in new[] { 0, 129 })
+            {
+                using var response = await client.PutAsJsonAsync("/imports/sample", new { rowsPerSecond = rate }, ct);
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            }
+            Assert.Null(await jobs.StatusAsync("sample", ct));
+            using var accepted = await client.PutAsJsonAsync("/imports/sample", new { rowsPerSecond = 128 }, ct);
+            accepted.EnsureSuccessStatusCode();
+            while ((await jobs.StatusAsync("sample", ct))?.State != "Completed")
+                await Task.Delay(20, ct);
+            Assert.Equal(new StagedImportStatus("sample", "Completed", 1, 1, 128),
+                await client.GetFromJsonAsync<StagedImportStatus>("/imports/sample", ct));
+            await app.StopAsync(ct);
+        }
+        finally
+        {
+            await Execute($"DROP SCHEMA IF EXISTS {schema} CASCADE");
+        }
+    }
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task PauseFencesSelectedRowsAndRestartResumesFromDurableProgress()
     {
