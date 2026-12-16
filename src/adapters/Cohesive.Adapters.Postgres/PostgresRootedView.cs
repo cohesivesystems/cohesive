@@ -160,7 +160,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         table = Quote(schema) + "." + Quote(rootTable);
         key = Quote(rootKey);
         keyColumn = rootKey;
-        routes = CompileRoutes(relation.Plan.InputContract.Traversals);
+        routes = CompileRoutes(relation.PageTraversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
             limits, schema, storageSchema, maxReplayRounds)
         {

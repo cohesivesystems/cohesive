@@ -1165,6 +1165,25 @@ deliveries for a cross-revision rebuild with composition, then rebind and
 retry after cutover. Arbitrary application selectors cannot be translated
 between revisions. Older writers must also be stopped for this transition.
 
+### Sharing a target across rooted paths
+
+Declare each forward relationship where it belongs in the projection.
+
+```csharp
+var primary = loads.Optional<Equipment>(l => l.EquipmentId);
+var links = loads.Children<EquipmentAssignment>(a => a.LoadId);
+var assigned = loads.Optional<EquipmentAssignment, Equipment>(links, a => a.EquipmentId);
+tables.Table<Equipment>("equipment").Table<EquipmentAssignment>("equipment_assignments");
+```
+
+At Open the relation supplies the target identity and inverse owner column.
+The page waits for both key sets and reads their union once under one source
+row limit. Each path sees only its own matches. A missing ID still creates
+a dependency. Even with UseSourceLookups, shared targets retain stored
+memberships so a change refreshes every owner once. This requires one
+physical source per type and acyclic lookup order after grouping.
+Repeated inverse paths and multiple stores for one type are unsupported.
+
 ### Deriving a read plan from rooted relationships
 
 Declare typed paths once in Cohesive.Relations. In this example an order has a

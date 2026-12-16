@@ -49,7 +49,7 @@ public sealed class RelationQueryInMemorySources
     internal string DefaultRootIdentity => DefaultIdentityField(new(plan.InputContract.Sources.Single(), null));
     internal RootedChangeRoute ChangeRoute(QualifiedShapeId shape)
     {
-        var matches = Inputs.Where(input => input.Shape == shape).Take(2).ToArray();
+        var matches = BindingInputs.Where(input => input.Shape == shape).Take(2).ToArray();
         if (matches.Length != 1)
             throw new ArgumentException($"Shape '{shape}' must select exactly one change input.", nameof(shape));
         var input = matches[0];
@@ -323,9 +323,20 @@ public sealed class RelationQueryInMemorySources
     IEnumerable<MemoryInput> Inputs => plan.InputContract.Sources.Select(static s => new MemoryInput(s, null))
         .Concat(plan.InputContract.Traversals.Select(static t => new MemoryInput(null, t)));
 
+    internal ImmutableArray<RelationQueryTraversalInputContract>? PageTraversals { get; init; }
+
+    IEnumerable<MemoryInput> BindingInputs => PageTraversals is { } readers
+        ? plan.InputContract.Sources.Select(static s => new MemoryInput(s, null))
+            .Concat(readers.Select(static t => new MemoryInput(null, t)))
+        : Inputs;
+
+    internal void ScopePageRows(RelationQueryInputId id,
+        ImmutableArray<(string Id, ObservationValue Value)> rows, Func<string, bool> requested) =>
+        sources[id] = new(new AdmittedRows([.. rows.Where(row => requested(row.Id))]), null);
+
     MemoryInput FindInput(QualifiedShapeId shape, bool root, string parameterName)
     {
-        var matches = Inputs.Where(input => input.Shape == shape
+        var matches = BindingInputs.Where(input => input.Shape == shape
             && (input.Source?.Role == RelationQuerySourceInputRole.RelationRoot) == root).ToArray();
         if (matches.Length != 1)
             throw new ArgumentException($"Shape '{shape}' must select exactly one {(root ? "root" : "acquired")} input.", parameterName);

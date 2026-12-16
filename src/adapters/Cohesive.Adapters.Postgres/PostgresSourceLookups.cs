@@ -69,6 +69,10 @@ public sealed partial class PostgresRootedTables<TRoot>
         var id = $"r.{Quote(key)}";
         foreach (var edge in contract.Traversals)
         {
+            // A single reverse SQL path cannot cover every owner of a shared input.
+            if (relation.SharesLookup(edge.ResultShape) ||
+                (parents.TryGetValue(edge.From, out var parentEdge) && relation.SharesLookup(parentEdge.ResultShape)))
+                continue;
             if (!sourceLookups && !requested.Contains(edge.Input.Id)) continue;
             var from = $"{Quote(schema)}.{Quote(table)} r";
             var cursor = $"{id}>$1";

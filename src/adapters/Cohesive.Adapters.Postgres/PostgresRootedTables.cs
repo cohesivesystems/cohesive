@@ -72,10 +72,27 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
 
     static string Quote(string value) => PostgresSqlDialect.Identifier(value).ToSql(PostgresSqlDialect.Instance);
 
+    readonly Dictionary<Type, Action<RootedChangeRoute>> inferredTables = [];
+
+    /// <summary>Infer the lookup column from the relation's target identity or inverse owner at Open.</summary>
+    public PostgresRootedTables<TRoot> Table<T>(string table) where T : class
+    {
+        if (built) throw new InvalidOperationException("The view is already bound.");
+        inferredTables.Add(typeof(T), route =>
+        {
+            var column = Column(RecordReader<T>.Create().Fields, route.Key)
+                ?? throw new ArgumentException($"No direct lookup column for {typeof(T)} at {route.Key}.");
+            RegisterTable<T>(table, column);
+        });
+        return this;
+    }
+
     /// <summary>Read records by target ID or inverse owner ID in a single bounded array lookup.</summary>
     public PostgresRootedTables<TRoot> Table<T>(string table, Expression<Func<T, string>> lookup) where T : class
+        => RegisterTable<T>(table, Column(lookup));
+
+    PostgresRootedTables<TRoot> RegisterTable<T>(string table, string column) where T : class
     {
-        var column = Column(lookup);
         var read = RecordReader<T>.Create();
         var query = $"select {string.Join(",", read.Columns.Select(Quote))} from {Quote(schema)}.{Quote(table)} " +
             $"where {Quote(column)}=any($1) limit $2";
@@ -146,6 +163,9 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
         string? storageSchema = null) where TDocument : class
     {
         if (built) throw new InvalidOperationException("The view is already bound.");
+        foreach (var (type, register) in inferredTables)
+            register(relation.ChangeRoute(type));
+        inferredTables.Clear();
         BindDerived(relation);
         composition?.Validate();
         var reader = RecordReader<TRoot>.Create();
