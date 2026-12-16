@@ -1146,3 +1146,7 @@ Serve from the source until StatusAsync reports a nonzero Active. Applications t
 during source outages should retain the active routing decision or read the published alias directly.
 A fixed parent is still required for WatchThrough. A changing assignment table needs its own
 invalidation strategy.
+
+### Check a migrated database
+
+Call `PostgresPersistenceRegistration.ValidateMappingsAsync(ct)` before startup to read catalog metadata without applying DDL. An owned schema uses its existing validation policy. For ordinary entity registrations this checks projected columns, version and keys while allowing extra columns. Check external read tables and worker attachments separately. See [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-an-application-before-startup).

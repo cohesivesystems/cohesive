@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Cohesive.Adapters.Sql;
+using Cohesive.Execution;
 using Cohesive.Integrations.Authoring;
 using Cohesive.Model;
 using Cohesive.Storage;
@@ -131,7 +132,8 @@ internal sealed record DeliveryRoute(string Predicate, string Key, Func<EntitySn
 public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
 {
     readonly List<DeliveryRoute> routes = [];
-    readonly HashSet<string> receipts = new(StringComparer.Ordinal);
+    readonly Dictionary<string, RequestContractReference> receipts = new(StringComparer.Ordinal);
+    readonly HashSet<RequestContractReference> required = [];
     readonly PostgresPersistenceRegistration storage;
     readonly DomainEntity<TEntity> entity;
     readonly PostgresEntityRepositoryMapping mapping;
@@ -158,8 +160,34 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         this.context = context;
     }
 
-    internal DeliveryRoute[] Build() => routes.Count > 0
-        ? [.. routes] : throw new InvalidOperationException("Declare at least one delivery request.");
+    /// <summary>Require this worker to handle every request in an integration, including its exact revision and fingerprint.</summary>
+    /// <remarks>Opt in for models owned by this worker. Repeated requirements combine. Bind order still controls priority.</remarks>
+    /// <param name="model">The independent request inventory, frozen by this call.</param>
+    /// <exception cref="ArgumentException">The integration has no requests.</exception>
+    /// <exception cref="InvalidOperationException">The integration is incomplete.</exception>
+    public void RequireAll<TSelection>(IntegrationModel<TSelection> model) where TSelection : class
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        var requests = model.RequestContracts;
+        if (requests.IsEmpty)
+            throw new ArgumentException("The integration declares no requests.", nameof(model));
+        required.UnionWith(requests);
+    }
+
+    internal DeliveryRoute[] Build()
+    {
+        // Compare contracts after every binding, including when no routes survived configuration.
+        if (required.Count > 0)
+        {
+            var missing = required.Except(receipts.Values)
+                .OrderBy(request => request.Definition.DefinitionId.Value, StringComparer.Ordinal)
+                .ThenBy(request => request.Definition.RevisionId.Value, StringComparer.Ordinal)
+                .ToArray();
+            if (missing.Length > 0)
+                throw new MissingDeliveryHandlerException(missing);
+        }
+        return routes.Count > 0 ? [.. routes] : throw new InvalidOperationException("Declare at least one delivery request.");
+    }
 
     /// <summary>Bind an entity request to an exact keyed provider contract.</summary>
     /// <param name="effect">Portable request and completion declaration.</param>
@@ -227,8 +255,9 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
                 throw new ArgumentException($"Unmapped provider input '{field.Source}'.", nameof(fields));
         var predicate = string.Join(" AND ", conditions.Select(Predicate));
         var transition = storage.PrepareTransition(entity, record);
-        if (!receipts.Add(target))
-            throw new ArgumentException($"Duplicate delivery receipt {target}.", nameof(fields));
+        if (!receipts.TryAdd(target, request.Definition))
+            throw new DuplicateDeliveryTargetException(receipts[target].Definition.DefinitionId.Value,
+                request.Definition.Definition.DefinitionId.Value, target);
         routes.Add(new(predicate, key, Deliver));
 
         async Task<bool> Deliver(EntitySnapshot claim, string pinnedKey, CancellationToken ct)
@@ -285,4 +314,24 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
             throw new ArgumentException($"Expected a directly mapped {type} field at '{path}'.", nameof(path));
         return field.Column.ToSql(PostgresSqlDialect.Instance);
     }
+}
+
+/// <summary>Two registered requests use the same terminal receipt or decision key.</summary>
+public sealed class DuplicateDeliveryTargetException : ArgumentException
+{
+    internal DuplicateDeliveryTargetException(string first, string second, string target)
+        : base($"Requests '{first}' and '{second}' both use {target}. " +
+            "Give each decision a distinct key column and each receipt a distinct target.") { }
+}
+
+/// <summary>One or more required integration contracts have no matching route on this worker.</summary>
+public sealed class MissingDeliveryHandlerException : Cohesive.Prelude.PreparationException
+{
+    internal MissingDeliveryHandlerException(RequestContractReference[] missing)
+        : base("delivery", "delivery.missingHandler", "Missing delivery handlers for " +
+            string.Join(", ", missing.Select(r => $"{r.Definition.DefinitionId.Value}@{r.Definition.RevisionId.Value}")) +
+            ". Bind each required request to its matching provider.") => Missing = Array.AsReadOnly(missing);
+
+    /// <summary>Exact missing contracts, ordered by operation and revision.</summary>
+    public IReadOnlyList<RequestContractReference> Missing { get; }
 }
