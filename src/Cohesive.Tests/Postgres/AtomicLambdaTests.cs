@@ -70,6 +70,23 @@ internal sealed partial class OrderCommands : QueryModel
                 return Admission.Accepted;
             if (outcome != Cancellation.Applied)
                 return Admission.Conflict;
+            await process.Transition(Stocks.Mutation<Line>("shop/credit",
+                static (s, line) => s.Units >= 0 && line.Remaining > 0,
+                static t => t.Set(new("credit"), s => s.Units, (s, line) => s.Units + line.Remaining)),
+                line.Entity.Sku, process.RequireValue(line.Entity));
+            return Admission.Accepted;
+        }, id: "shop/cancel-remainder");
+
+        Process.Atomic<string, Admission>("NamedCancellation", async (process, id) =>
+        {
+            var line = await process.PointRead(Lines, id);
+            if (line.Entity == null)
+                return Admission.Missing;
+            var outcome = await process.TryTransition(Cancel, id);
+            if (outcome == Cancellation.Replay)
+                return Admission.Accepted;
+            if (outcome != Cancellation.Applied)
+                return Admission.Conflict;
             await process.Transition(Credit, line.Entity.Sku, process.RequireValue(line.Entity));
             return Admission.Accepted;
         }, id: "shop/cancel-remainder");
@@ -132,6 +149,16 @@ public sealed class AtomicLambdaTests
         Assert.Equal(2, model.Dependencies.Length);
         Assert.Equal(ProcessIsolation.ReadCommitted, commands.CancelRemainder.Definition.Definition.AtomicIsolation);
         Assert.Equal(3, commands.CancelRemainder.Dependencies.Length);
+    }
+
+    [Fact]
+    public void InlineCreditPreservesProcessAndTransitionReferences()
+    {
+        var commands = new OrderCommands();
+        var inline = commands.CancelRemainder;
+        var named = commands.NamedCancellation;
+        Assert.Equal(named.Definition.Reference, inline.Definition.Reference);
+        Assert.Equal(named.Dependencies.Select(d => d.Reference), inline.Dependencies.Select(d => d.Reference));
     }
 
     sealed class AttemptClock : TimeProvider

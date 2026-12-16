@@ -243,9 +243,15 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             sourceText: SourceText.From(source, Encoding.UTF8));
     }
 
+    sealed class InlineMutations(string processName)
+    {
+        public List<string> Members { get; } = [];
+        public string NextName => $"__{processName}Mutation{Members.Count}";
+    }
+
     static bool TryLower(SourceProductionContext productionContext, SemanticModel semanticModel,
         IMethodSymbol method, IParameterSymbol inputParameter, ITypeSymbol resultType,
-        BlockSyntax block, out GeneratedDefinition definition)
+        BlockSyntax block, out GeneratedDefinition definition, InlineMutations? mutations = null)
     {
         definition = default!;
         var parser = new FlowParser(
@@ -275,7 +281,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             parser.Awaits,
             parser.AuthoredOutputs,
             parser.PatternOutputs,
-            parser.RequestObligations);
+            parser.RequestObligations, mutations);
         return emitter.TryEmit(body, out definition);
     }
 
@@ -3528,6 +3534,8 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
         readonly HashSet<ILocalSymbol> resolvingPureLocals = new(SymbolEqualityComparer.Default);
         int valueOrdinal;
 
+        readonly InlineMutations? mutations;
+
         public DefinitionEmitter(
             SourceProductionContext productionContext,
             Compilation compilation,
@@ -3539,8 +3547,9 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             IReadOnlyList<AwaitFlow> awaits,
             IReadOnlyList<AuthoredOutput> authoredOutputs,
             IReadOnlyList<PatternOutput> patternOutputs,
-            IReadOnlyList<BranchObligation> requestObligations)
+            IReadOnlyList<BranchObligation> requestObligations, InlineMutations? mutations)
         {
+            this.mutations = mutations;
             this.productionContext = productionContext;
             this.compilation = compilation;
             this.method = method;
@@ -4741,7 +4750,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                         || transitionInput is null
                         || !TryEmitValue(subject.Value, subject.Value.Type!, action.Source, out var subjectValue)
                         || !TryEmitValue(transitionInput.Value, transitionInput.Value.Type!, action.Source, out var transitionInputValue)
-                        || !TryEmitExactArgument(transition, action.Syntax, out var transitionReference)
+                        || !TryEmitTransitionArgument(transition, action.Syntax, out var transitionReference)
                         || !TryEmitRole(action.Invocation, "nextRole", "next", action.Syntax, out var transitionRole))
                     {
                         return StatementFailure(
@@ -5617,6 +5626,48 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             } named
             && named.ContainingNamespace.ToDisplayString() == "Cohesive.Transitions.Authoring";
 
+        bool TryEmitTransitionArgument(IArgumentOperation argument, SyntaxNode syntax, out string reference)
+        {
+            if (mutations is null || Strip(argument.Value) is not IInvocationOperation call
+                || call.TargetMethod.Name != "Mutation"
+                || !SymbolEqualityComparer.Default.Equals(call.TargetMethod.ContainingType.OriginalDefinition,
+                    compilation.GetTypeByMetadataName("Cohesive.Transitions.Authoring.DomainEntity`1")))
+                return TryEmitExactArgument(argument, syntax, out reference);
+
+            reference = string.Empty;
+            if (call.Syntax is not InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax } invocation || call.Instance is null
+                || Argument(call, "id")?.Value.ConstantValue is not { HasValue: true, Value: string id }
+                || Argument(call, "revision")?.Value.ConstantValue is not { HasValue: true, Value: string revision }
+                || call.Arguments.Any(a => !a.IsImplicit && a.Parameter?.Ordinal >= 4)
+                || !StaticLambda("guard") || !StaticLambda("writes"))
+                return StatementFailure(syntax, "inline Mutation needs constant identity and revision, static guard and writes lambdas, and implicit source locations. Pass runtime values as transition input");
+
+            if (!TryRewriteExactOperation(call.Instance, syntax, new HashSet<ILocalSymbol>(SymbolEqualityComparer.Default), out var receiver))
+                return false;
+
+            // Bind once on the owner so the process reference and host dependency share one authority.
+            var source = SourceLocation(invocation);
+            var name = mutations.NextName;
+            var type = FormatType(call.Type!);
+            var guard = Argument(call, "guard")!.Value.Syntax;
+            var writes = Argument(call, "writes")!.Value.Syntax;
+            var member = (MemberAccessExpressionSyntax)invocation.Expression;
+            mutations.Members.Add($$"""
+                private {{type}}? {{name}};
+                private {{type}} {{name}}Handle => global::System.Threading.LazyInitializer.EnsureInitialized(
+                    ref {{name}}, () =>
+                #line {{source.Line}} {{Literal(source.File)}}
+                    {{receiver}}.{{member.Name}}({{Literal(id)}}, {{guard}}, {{writes}}, {{Literal(revision)}}, {{SourceArguments(source, method.Name)}}));
+                #line default
+                """);
+            reference = name + "Handle";
+            return true;
+
+            bool StaticLambda(string parameter) =>
+                Argument(call, parameter)?.Value.Syntax is LambdaExpressionSyntax lambda
+                && lambda.Modifiers.Any(SyntaxKind.StaticKeyword);
+        }
+
         bool TryEmitTransition(AwaitFlow awaited, string successor)
         {
             var transition = Argument(awaited.Invocation, "transition");
@@ -5633,7 +5684,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 return StatementFailure(awaited.Syntax, "Transition requires an exact definition, portable subject, and portable input");
             }
 
-            if (!TryEmitExactArgument(transition, awaited.Syntax, out var transitionReference)
+            if (!TryEmitTransitionArgument(transition, awaited.Syntax, out var transitionReference)
                 || !TryEmitRole(awaited.Invocation, "nextRole", "next", awaited.Syntax, out var nextRole))
             {
                 return false;
