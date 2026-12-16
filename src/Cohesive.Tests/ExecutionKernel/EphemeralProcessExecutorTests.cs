@@ -1,4 +1,5 @@
 using Cohesive.Execution;
+using System.Collections.Immutable;
 using Cohesive.Model.Serialization;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Authoring;
@@ -72,6 +73,51 @@ public sealed class EphemeralProcessExecutorTests
         var eager = await ProcessReferenceInterpreter.ActivateAsync(OperationContext.Create(), plan, state, activation, new Host());
         Assert.Equal(eager.Evidence with { Trace = decision.Evidence.Trace }, decision.Evidence);
         Assert.Equal<ProcessTraceEvent>(eager.Evidence.Trace, decision.Evidence.Trace);
+    }
+
+    [Fact]
+    public void DeferredTracePreservesEachOccurrenceAcrossContextChangesAndPartialRuns()
+    {
+        ProcessContinuationIdentity continuation = new(new("instance"), new("attempt"));
+        ProcessExecutionEvidence header = new(Transition, new("activation"), ProcessActivationCause.Start, null, []);
+        ImmutableArray<string> sources = ["source"];
+        ProcessTraceEvent entered = new(0, ProcessTraceEventKind.NodeEntered, Transition, continuation,
+            header.Activation, new("root"), new("node"), null, null, null, sources);
+        var operation = entered with { Kind = ProcessTraceEventKind.OperationCompleted, OperationOccurrence = 0 };
+        var advance = entered with { Kind = ProcessTraceEventKind.TokenAdvanced, Detail = "next" };
+        var branch = entered with { Kind = ProcessTraceEventKind.BranchSelected, BranchOrClause = new ExecutionNodeId("choice") };
+        ProcessTraceEvent[] events =
+        [
+            entered, operation, advance,
+            entered, branch, advance,
+            entered, advance,
+            entered, entered, entered,
+            entered, operation with { Token = new("other") }, advance,
+            entered, branch with { Node = new("other") }, advance,
+            entered, operation with { SourceReferences = ["other"] }, advance,
+            entered with { Detail = "retain" }, operation, advance with { Detail = null },
+            entered with { OperationOccurrence = 0 }, branch, advance with { BranchOrClause = default(ExecutionNodeId) },
+            entered, operation with { ReceiptReference = Value("protected") }, advance,
+            advance, advance, entered
+        ];
+        // Every prefix can be the endpoint of a failure or interruption.
+        for (int length = 0; length <= events.Length; length++)
+        {
+            var buffer = new EphemeralProcessTrace(continuation);
+            var expected = events.Take(length).Select((e, i) => e with { Sequence = i }).ToArray();
+            foreach (var e in expected)
+            {
+                if (e.ReceiptReference is not null)
+                    buffer.Append(new() { Complete = e });
+                else
+                    buffer.Append(new(e.Kind, e.Token, e.Node, e.BranchOrClause, e.Detail,
+                        e.SourceReferences, e.OperationOccurrence));
+            }
+            Assert.Equal(length, buffer.Count);
+            var result = buffer.Materialize(header);
+            Assert.Equal<ProcessTraceEvent>(expected, result.Trace);
+            Assert.Same(result, buffer.Materialize(header));
+        }
     }
 
     [Fact]

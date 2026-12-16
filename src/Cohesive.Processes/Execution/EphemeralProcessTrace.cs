@@ -22,17 +22,75 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
         long? OperationOccurrence,
         ProcessTraceEvent? Complete = null);
 
-    // Grow by small blocks. Geometric array growth would copy the much larger value entries.
+    // A node often records entry, one operation or branch, then advancement.
+    // Store the two surrounding events only when actually appended. The middle
+    // event remains independent, including when either neighbor is absent.
+    struct Slot(Entry item)
+    {
+        readonly ProcessTraceEventKind kind = item.Kind;
+        readonly TokenId token = item.Token;
+        readonly ExecutionNodeId node = item.Node;
+        readonly ImmutableArray<string> sources = item.SourceReferences;
+        readonly string? detail = item.Detail;
+        readonly ProcessTraceEvent? complete = item.Complete;
+
+        // Keep presence separate from the value. Zero occurrences and even a
+        // present default branch must round-trip without a sentinel.
+        readonly bool hasBranch = item.BranchOrClause.HasValue;
+        readonly ExecutionNodeId branch = item.BranchOrClause.GetValueOrDefault();
+        readonly bool hasOccurrence = item.OperationOccurrence.HasValue;
+        readonly long occurrence = item.OperationOccurrence.GetValueOrDefault();
+
+        bool entered;
+        string? advance;
+
+        internal bool TryExtend(in Entry next)
+        {
+            if (advance is not null || complete is not null || next.Complete is not null
+                || token != next.Token || node != next.Node || sources != next.SourceReferences)
+                return false;
+
+            if (next.Kind == ProcessTraceEventKind.TokenAdvanced && next.Detail is not null
+                && next.BranchOrClause is null && next.OperationOccurrence is null)
+            {
+                advance = next.Detail;
+                return true;
+            }
+
+            if (entered || kind != ProcessTraceEventKind.NodeEntered || detail is not null
+                || hasBranch || hasOccurrence)
+                return false;
+
+            this = new Slot(next) { entered = true };
+            return true;
+        }
+
+        internal readonly void Expand(ImmutableArray<ProcessTraceEvent>.Builder trace,
+            ProcessExecutionEvidence header, ProcessContinuationIdentity continuation)
+        {
+            if (entered)
+                trace.Add(new(trace.Count, ProcessTraceEventKind.NodeEntered, header.Definition, continuation,
+                    header.Activation, token, node, null, null, null, sources));
+            trace.Add(complete ?? new ProcessTraceEvent(trace.Count, kind, header.Definition, continuation,
+                header.Activation, token, node, hasBranch ? branch : null, null, detail, sources,
+                OperationOccurrence: hasOccurrence ? occurrence : null));
+            if (advance is not null)
+                trace.Add(new(trace.Count, ProcessTraceEventKind.TokenAdvanced, header.Definition, continuation,
+                    header.Activation, token, node, null, null, advance, sources));
+        }
+    }
+
     const int BlockSize = 4;
     [InlineArray(BlockSize)]
-    struct Entries
+    struct Slots
     {
-        Entry first;
+        Slot first;
     }
 
     sealed class Block
     {
-        internal Entries Items;
+        internal Slots Items;
+        internal int Used;
         internal Block? Next;
     }
 
@@ -44,15 +102,17 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
 
     internal void Append(Entry entry)
     {
-        var offset = Count % BlockSize;
-        if (offset == 0)
+        if (last is null || !last.Items[last.Used - 1].TryExtend(entry))
         {
-            var block = new Block();
-            if (last is null) first = block;
-            else last.Next = block;
-            last = block;
+            if (last is null || last.Used == BlockSize)
+            {
+                var block = new Block();
+                if (last is null) first = block;
+                else last.Next = block;
+                last = block;
+            }
+            last.Items[last.Used++] = new Slot(entry);
         }
-        last!.Items[offset] = entry;
         Count++;
     }
 
@@ -67,15 +127,8 @@ internal sealed class EphemeralProcessTrace(ProcessContinuationIdentity continua
             var trace = ImmutableArray.CreateBuilder<ProcessTraceEvent>(Count);
             for (var block = first; block is not null; block = block.Next)
             {
-                var length = Math.Min(BlockSize, Count - trace.Count);
-                for (var i = 0; i < length; i++)
-                {
-                    ref readonly var entry = ref block.Items[i];
-                    trace.Add(entry.Complete ?? new ProcessTraceEvent(
-                        trace.Count, entry.Kind, header.Definition, continuation, header.Activation,
-                        entry.Token, entry.Node, entry.BranchOrClause, null, entry.Detail,
-                        entry.SourceReferences, OperationOccurrence: entry.OperationOccurrence));
-                }
+                for (var i = 0; i < block.Used; i++)
+                    block.Items[i].Expand(trace, header, continuation);
             }
             var result = header with { Trace = trace.MoveToImmutable() };
             Volatile.Write(ref expanded, result);
