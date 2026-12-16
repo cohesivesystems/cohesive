@@ -778,6 +778,18 @@ inductive ErrorBody where
   | problem
   deriving BEq, Lean.ToJson
 
+/-- A public request identity and its observation contract. The request
+identity travels alongside the workflow input and never enters its body. -/
+structure HttpAdmission (result : EnumSchema) where
+  /-- Required request field for retry identity in the deployment scope. -/
+  identity : String
+  /-- Generated client method for the read-only operation. -/
+  pollName : String
+  /-- A single {id} captures the operation ID returned at admission. -/
+  pollPath : String
+  /-- Publish a status for this outcome or mask it as an execution failure. -/
+  status : Case result → Option String
+
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
   /-- Expose a full decision including the resulting state, events and references.
@@ -793,6 +805,13 @@ inductive Endpoint where
   | action {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (name path : String) (op : Transition root cmd result event) (input : HttpInput cmd)
       (responses : ClosedResponses result) (query : IR.PointRead root) (errors : ErrorBody)
+  /-- Admit a flat JSON request under a separate text identity and expose one
+  read-only polling route. The HTTP profile accepts nonblank text and signed
+  32-bit integers. Lowering evaluates the projection once per result case.
+  A missing status masks the case as an execution failure. -/
+  | admission {input : Schema} {result : EnumSchema}
+      (name path : String) (process : Workflow input result)
+      (policy : HttpAdmission result)
   /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/
   | http (name path : String) (handler : Handler) (responses : handler.Responses)
   /-- Standard input/output method name and the definition to execute. -/

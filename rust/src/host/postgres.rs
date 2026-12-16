@@ -28,6 +28,7 @@ fn database(error: sqlx::Error) -> String {
     )
 }
 
+mod admission;
 mod cosmos;
 mod deployment;
 mod http;
@@ -51,6 +52,7 @@ mod tests;
 /// The embedding service controls the named methods exposed to callers.
 pub struct PostgresApplication {
     app: Application,
+    dispatcher: tokio::sync::OnceCell<admission::Dispatcher>,
     pool: PgPool,
     rules: Vec<infra::Rule>,
     sources: Sources,
@@ -102,6 +104,7 @@ impl PostgresApplication {
             .max_connections(6)
             .connect_lazy_with(options);
         Ok(Self {
+            dispatcher: tokio::sync::OnceCell::new(),
             app,
             pool,
             sources,
@@ -440,10 +443,21 @@ impl PostgresApplication {
     /// completed invocation replays its outcome. An interrupted traversal
     /// requires recovery and must never re-evaluate reads or pick new steps.
     pub async fn workflow(&self, method: &str, instance: &str, args: Json) -> Result<String> {
+        self.workflow_at(self.app.method(method)?, method, instance, args)
+            .await
+    }
+
+    async fn workflow_at(
+        &self,
+        operation: usize,
+        method: &str,
+        instance: &str,
+        args: Json,
+    ) -> Result<String> {
         if self.automatic_recovery() {
             return Err("use admit_workflow for automatic recovery".into());
         }
-        let Action::Workflow(w) = &self.app.ops[self.app.method(method)?].action else {
+        let Action::Workflow(w) = &self.app.ops[operation].action else {
             return Err("expected workflow".into());
         };
         if !opaque(instance) {

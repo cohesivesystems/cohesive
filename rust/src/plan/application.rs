@@ -64,7 +64,19 @@ pub(crate) enum Projection {
     Row(usize),
 }
 
+/// One validated pair. Both routes reference the same operation and policy.
+/// The journal key is private to this binding, independent of JSON Lines exposure.
+#[cfg(feature = "databases")]
+pub(crate) struct WorkflowHttp {
+    pub(crate) key: String,
+    pub(crate) identity: String,
+    pub(crate) poll_path: String,
+    pub(crate) results: Vec<(String, Option<String>)>,
+}
+
 pub(crate) struct Route {
+    #[cfg(feature = "databases")]
+    pub(crate) admission: Option<Arc<WorkflowHttp>>,
     pub(crate) projection: Projection,
     pub(crate) name: String,
     pub(crate) path: String,
@@ -143,6 +155,88 @@ fn overlaps(a: &str, b: &str, opaque: bool) -> bool {
         && a.split('/')
             .zip(b.split('/'))
             .all(|(a, b)| a == b || (key(a) && (key(b) || literal(b))) || (key(b) && literal(a)))
+}
+
+fn register_route(routes: &mut Vec<Route>, route: Route, receipts: bool) -> Check<()> {
+    if route.name.is_empty()
+        || routes.iter().any(|r| {
+            r.name == route.name || (route.get == r.get && overlaps(&r.path, &route.path, receipts))
+        })
+    {
+        return Err(format!(
+            "duplicate name or ambiguous route '{}' at '{}'",
+            route.name, route.path
+        ));
+    }
+    routes.push(route);
+    Ok(())
+}
+
+fn literal_post(path: &str) -> bool {
+    path.strip_prefix('/')
+        .is_some_and(|p| p.split('/').all(valid_id))
+}
+
+#[cfg(feature = "databases")]
+fn bind_admission(
+    routes: &mut Vec<Route>,
+    linker: &Linker,
+    name: String,
+    path: String,
+    target: Target,
+    policy: super::codec::AdmissionPolicy,
+) -> Check<()> {
+    let operation = linker.resolve(target)?;
+    let Action::Workflow(w) = &linker.ops[operation].action else {
+        return Err(format!("{name}: admission requires a workflow"));
+    };
+    w.check_serial()?;
+    validate_path("GET", &policy.poll_path, false)?;
+    if !literal_post(&path)
+        || !valid_id(&name)
+        || !valid_id(&policy.poll_name)
+        || policy.poll_path.contains("//")
+        || !valid_id(&policy.identity)
+        || w.input.0.iter().any(|(field, _)| *field == policy.identity)
+        || !policy
+            .results
+            .iter()
+            .map(|(token, _)| token)
+            .eq(&w.outcomes)
+        || policy
+            .results
+            .iter()
+            .any(|(_, status)| status.as_ref().is_some_and(|s| s.trim_ascii().is_empty()))
+    {
+        return Err(format!("{name}: invalid workflow HTTP binding"));
+    }
+    let pair = Arc::new(WorkflowHttp {
+        key: format!("http:{name}"),
+        identity: policy.identity,
+        poll_path: policy.poll_path.clone(),
+        results: policy.results,
+    });
+    for (get, name, path) in [
+        (false, name, path),
+        (true, policy.poll_name, policy.poll_path),
+    ] {
+        register_route(
+            routes,
+            Route {
+                name,
+                path,
+                operation,
+                get,
+                admission: Some(pair.clone()),
+                statuses: vec![],
+                projection: Projection::Standard,
+                fixed: None,
+                errors: ErrorBody::Code,
+            },
+            true,
+        )?;
+    }
+    Ok(())
 }
 
 impl Application {
@@ -336,7 +430,10 @@ impl Application {
                 .iter()
                 .filter_map(|endpoint| match endpoint {
                     Endpoint::JsonLines(_, target) => Some((target.id.as_str(), target.revision)),
-                    Endpoint::Http(..) | Endpoint::Decision(..) | Endpoint::Action(..) => None,
+                    Endpoint::Http(..)
+                    | Endpoint::Decision(..)
+                    | Endpoint::Action(..)
+                    | Endpoint::Admission(..) => None,
                 })
                 .collect();
             let scope = |target: &Target| {
@@ -427,6 +524,18 @@ impl Application {
         let mut lines = BTreeMap::new();
         for endpoint in spec.endpoints {
             let (name, path, target, responses, projection, input, _errors) = match endpoint {
+                #[cfg(not(feature = "databases"))]
+                Endpoint::Admission(..) => {
+                    return Err("workflow admission requires the databases feature".into());
+                }
+                #[cfg(feature = "databases")]
+                Endpoint::Admission(name, path, target, policy) => {
+                    if !receipts {
+                        return Err("workflow HTTP admission requires a receipt repository".into());
+                    }
+                    bind_admission(&mut routes, &linker, name, path, target, policy)?;
+                    continue;
+                }
                 Endpoint::JsonLines(name, target) => {
                     if name.is_empty()
                         || lines
@@ -526,34 +635,34 @@ impl Application {
                 return Err("decision endpoint requires a command".into());
             } else if get {
                 validate_path("GET", &path, false)?;
-            } else if !path
-                .strip_prefix('/')
-                .is_some_and(|p| p.split('/').all(valid_id))
-            {
+            } else if !literal_post(&path) {
                 return Err(format!("invalid literal POST path '{path}'"));
             }
-            if name.is_empty()
-                || routes
-                    .iter()
-                    .any(|r| r.name == name || (get == r.get && overlaps(&r.path, &path, receipts)))
-            {
-                return Err(format!(
-                    "duplicate name or ambiguous route '{name}' at '{path}'"
-                ));
+            register_route(
+                &mut routes,
+                Route {
+                    #[cfg(feature = "databases")]
+                    admission: None,
+                    projection,
+                    name,
+                    path,
+                    operation,
+                    get,
+                    #[cfg(feature = "host")]
+                    statuses,
+                    #[cfg(feature = "databases")]
+                    fixed: _fixed,
+                    #[cfg(feature = "databases")]
+                    errors: _errors,
+                },
+                receipts,
+            )?;
+        }
+        #[cfg(feature = "databases")]
+        for binding in routes.iter().filter_map(|r| r.admission.as_deref()) {
+            if lines.contains_key(&binding.key) {
+                return Err(format!("reserved workflow dispatch key '{}'", binding.key));
             }
-            routes.push(Route {
-                projection,
-                name,
-                path,
-                operation,
-                get,
-                #[cfg(feature = "host")]
-                statuses,
-                #[cfg(feature = "databases")]
-                fixed: _fixed,
-                #[cfg(feature = "databases")]
-                errors: _errors,
-            });
         }
         #[cfg(feature = "host")]
         if durable

@@ -103,10 +103,25 @@ def Http.method (route : Http) : Method :=
   | .read _ => .get
   | _ => .post
 
+/-- Both endpoints share one exact target. The poll path supplies the link
+in every receipt. Admission lifetime follows the workflow and deployment. -/
+structure AdmissionPolicy where
+  /-- Request identity field outside the workflow argument record. -/
+  identity : String
+  /-- Public name of the read-only client method. -/
+  pollName : String
+  /-- Validated GET template with one operation ID capture. -/
+  pollPath : String
+  /-- Ordered workflow wire tokens and their public status, or null for failure. -/
+  results : List (String × Option String)
+  deriving BEq, Lean.ToJson
+
 /-- The protocol boundary. Private operations have no entry here. -/
 inductive Endpoint where
   /-- Named route, including command response policy when applicable. -/
   | http (route : Http)
+  /-- Paired admission and polling cannot address different workflows. -/
+  | admission (name path : String) (target : Ref) (policy : AdmissionPolicy)
   /-- Named request on the line-oriented transport. -/
   | jsonLines (method : String) (operation : Operation Unit)
   deriving BEq
@@ -114,6 +129,7 @@ inductive Endpoint where
 /-- Exact operation exposed by this endpoint. -/
 def Endpoint.target : Endpoint → Ref
   | .http route => route.operation.target
+  | .admission _ _ target _ => target
   | .jsonLines _ op => op.target
 
 /-- A receipt-backed operation must fence publication against this condition.

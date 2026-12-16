@@ -115,6 +115,7 @@ jobs:
           corepack enable
           corepack pnpm --filter cohesive install --frozen-lockfile --ignore-scripts
           (cd lean && ../rust/target/release/cohesive build --framed --browser Examples/Fleet.lean ../rust/target/preview.cohesive)
+          python3 -B rust/examples/fulfillment/workflow_http.py
           bash rust/browser.sh rust/target/preview.cohesive
           python3 rust/browser/test.py
       - name: Verify C# bridge and solver protocol

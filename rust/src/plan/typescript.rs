@@ -320,6 +320,55 @@ struct Preview<'a> {
 }
 
 impl Application {
+    /// Only the paired workflow surface of a receipt deployment. Its input
+    /// profile bounds integers to i32 before admission. No private targets,
+    /// entity commands or unbounded model integers are projected.
+    #[cfg(feature = "databases")]
+    pub(crate) fn workflow_typescript(&self) -> Check<String> {
+        let mut out = format!(
+            "// Generated from the admitted workflow HTTP pairs.\nimport {{ callEndpoint }} from \"./runtime.js\";\nexport const revision = {};\nconst idChars = {};\nexport const workflows = Object.freeze({{\n",
+            quote(&self.revision),
+            quote(super::ID_CHARS)
+        );
+        let mut found = false;
+        for route in &self.routes {
+            let Some(pair) = &route.admission else {
+                continue;
+            };
+            found = true;
+            let Action::Workflow(w) = &self.ops[route.operation].action else {
+                return Err("expected workflow HTTP target".into());
+            };
+            let name = quote(&route.name);
+            let path = quote(&route.path);
+            if route.get {
+                // Preserve the correlation. A masked failure never inhabits
+                // the success union. null is pending, undefined is unknown.
+                let mut cases = vec!["null".into(), "undefined".into()];
+                for (token, status) in &pair.results {
+                    if let Some(s) = status {
+                        cases.push(format!(
+                            "{{ readonly status: {}; readonly outcome: {} }}",
+                            quote(s),
+                            quote(token)
+                        ));
+                    }
+                }
+                let result = cases.join(" | ");
+                out.push_str(&format!("  [{name}]: (origin: string, operationId: string, signal?: AbortSignal) => callEndpoint<{result}>(origin, revision, \"GET\", {path}, idChars, operationId, undefined, signal, \"poll\"),\n"));
+            } else {
+                let params = fields(&w.input, None, &[], None);
+                let identity = quote(&pair.identity);
+                out.push_str(&format!("  [{name}]: (origin: string, input: {{ readonly {identity}: string; {params} }}, signal?: AbortSignal) => callEndpoint<{{ readonly operationId: string; readonly resultUrl: string }}>(origin, revision, \"POST\", {path}, idChars, undefined, input, signal, \"admit\"),\n"));
+            }
+        }
+        if !found {
+            return Err("no workflow admission endpoints".into());
+        }
+        out.push_str("});\n");
+        Ok(out)
+    }
+
     fn preview(&self) -> Check<Preview<'_>> {
         let mut command = None;
         let mut read = None;

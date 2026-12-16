@@ -1,16 +1,14 @@
 //! Thin G0 HTTP adapter. Domain decisions and data selection belong to
-//! Examples.Benchmark. Only queue and composite display routes remain local.
-mod queue;
+//! Examples.Benchmark. Only composite display routes remain local.
 mod seed;
 mod views;
 
 use axum::{
     Router,
-    body::Bytes,
     extract::{Path, State},
     http::{StatusCode as Code, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
 };
 use cohesive_host::{PostgresApplication, PostgresDeployment};
 use serde_json::{Value as Json, json};
@@ -21,7 +19,6 @@ type Pg = Arc<PostgresApplication>;
 #[derive(Clone)]
 struct Host {
     pg: Pg,
-    queue: queue::Queue,
 }
 
 fn wire(code: Code, body: Vec<u8>) -> Response {
@@ -32,9 +29,6 @@ fn reply(code: Code, body: Json) -> Response {
 }
 fn error(code: Code, kind: &str) -> Response {
     reply(code, json!({"code":kind}))
-}
-fn invalid_request() -> Response {
-    error(Code::BAD_REQUEST, "InvalidRequest")
 }
 fn fault() -> Response {
     error(Code::INTERNAL_SERVER_ERROR, "ExecutionFailed")
@@ -50,13 +44,6 @@ async fn read(h: Host, id: String, view: View) -> Response {
         .and_then(|rows| views::render(rows, view))
         .unwrap_or_else(failed)
 }
-async fn admit(State(h): State<Host>, body: Bytes) -> Response {
-    match serde_json::from_slice(&body) {
-        Ok(request) => h.queue.admit(request).await,
-        Err(_) => invalid_request(),
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let args = env::args().skip(1).collect::<Vec<_>>();
@@ -77,7 +64,6 @@ async fn main() -> Result<(), String> {
     let bytes = std::fs::read(artifact).map_err(|e| e.to_string())?;
     let url = env::var("COHESIVE_POSTGRES_URL").map_err(|_| "missing COHESIVE_POSTGRES_URL")?;
     let deployment = PostgresDeployment::load(&bytes)?;
-    let capacity = deployment.admission_capacity();
     let pg = Arc::new(match env::var("COHESIVE_INVENTORY_PORT") {
         Ok(port) => deployment.connect_resources(
             ("primary", &url),
@@ -97,9 +83,8 @@ async fn main() -> Result<(), String> {
         return report.verify();
     }
     pg.verify().await?;
-    let queue = queue::Queue::start(pg.clone(), capacity).await?;
     let router = Router::new()
-        .merge(pg.http_router())
+        .merge(pg.http_router().await?)
         .route(
             "/orders/{id}/details",
             get(|State(h), Path(id)| read(h, id, View::Details)),
@@ -108,14 +93,7 @@ async fn main() -> Result<(), String> {
             "/orders/{id}/availability",
             get(|State(h), Path(id)| read(h, id, View::Availability)),
         )
-        .route("/fulfillment", post(admit))
-        .route(
-            "/fulfillment/results/{id}",
-            get(|State(h): State<Host>, Path(id): Path<String>| async move {
-                h.queue.result(&id).await
-            }),
-        )
-        .with_state(Host { pg, queue });
+        .with_state(Host { pg });
     let addr = env::var("COHESIVE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(addr)
         .await

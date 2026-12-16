@@ -310,6 +310,16 @@ full decision and an exact point read requests a projection.
 Named fields ending in `?` in Lean use omission. For example, unrefined
 commands omit `refinements`. An explicit null there fails decoding.
 
+The `http-admission` capability adds a single `admission` tuple with a
+name, POST path, exact workflow target and `AdmissionPolicy`. The policy
+contains the separate identity field, polling name and template, and one
+pair per declared workflow wire token in order. The second member is
+a status label or an explicit null that masks an execution failure.
+Both routes share one target by construction. The reader also checks
+the complete table against the linked result and registers both routes
+in the same collision check as ordinary endpoints. A route edit changes
+the application pin independently of the workflow body.
+
 `ApplicationSpec` is parameterized by the embedded query and workflow
 representations. Lean supplies typed documents. Rust borrows their original
 JSON slices during admission. This preserves the query byte digest and

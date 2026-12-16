@@ -37,6 +37,8 @@ inductive Capability where
   | http
   /-- Bind a JSON or constant command and project its receipt. -/
   | «http-action»
+  /-- Paired workflow admission and observation with retained request identities. -/
+  | «http-admission»
   /-- Entity creation from a declared template. -/
   | initializers
   /-- Line-delimited request bindings. -/
@@ -96,6 +98,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
   for endpoint in d.endpoints do
     match endpoint with
     | .jsonLines .. => tags := tags.insert .«json-lines»
+    | .admission .. => tags := (tags.insert .http).insert .«http-admission»
     | .http route =>
       tags := tags.insert .http
       if let .command _ options := route.operation then

@@ -24,6 +24,8 @@ inductive Endpoint where
   /-- Exact command, ordered statuses, success read, request and rejection policy. -/
   | action : String → String → IR.Ref → List IR.Application.Status → IR.Ref →
       IR.Application.RequestBody → ErrorBody → Endpoint
+  /-- One POST and its exclusive GET projection share a workflow target. -/
+  | admission : String → String → IR.Ref → IR.Application.AdmissionPolicy → Endpoint
   /-- Line-oriented method with no HTTP response policy. -/
   | jsonLines : String → IR.Ref → Endpoint
   deriving Lean.ToJson

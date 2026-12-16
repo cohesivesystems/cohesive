@@ -259,7 +259,11 @@ async fn live_workflow_replay() {
     assert_eq!(rows.len(), 4);
     let mut incomplete = 0;
     for (id, mut args, outcome) in rows {
-        let replay = pg.workflow("fulfill", &id, args.clone()).await;
+        let route = pg.app.routes.iter().find(|r| r.name == "fulfill").unwrap();
+        let key = &route.admission.as_ref().unwrap().key;
+        let replay = pg
+            .workflow_at(route.operation, key, &id, args.clone())
+            .await;
         match outcome {
             Some(expected) => assert_eq!(replay.unwrap(), expected),
             None => {
@@ -270,7 +274,7 @@ async fn live_workflow_replay() {
         }
         args["quantity"] = json!(1);
         assert!(
-            pg.workflow("fulfill", &id, args)
+            pg.workflow_at(route.operation, key, &id, args)
                 .await
                 .unwrap_err()
                 .contains("different intent")

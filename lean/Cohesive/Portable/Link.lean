@@ -394,6 +394,23 @@ private def http (name path : String) (op : IR.Application.Operation IR.Applicat
   return .http ⟨name, segments, op⟩
 
 private def binding (table : Symbols) : Endpoint → Except String IR.Application.Endpoint
+  | .admission (input := input) (result := result) name path process policy => do
+    let ⟨identity, pollName, pollPath, status⟩ := policy
+    let op ← handlerOperation table (.mutation (.workflow (.pack process))) ()
+    let target := op.target
+    discard <| http name path (.workflow target)
+    unless Get.validPartition name && Get.validPartition pollName do
+      throw s!"{name}: invalid workflow HTTP method name"
+    unless Get.validPartition identity && !input.shape.names.contains identity do
+      throw s!"{name}: expected a separate request identity field"
+    unless !pollName.isEmpty && Get.validPath pollPath && !pollPath.contains "//" do
+      throw s!"{name}: expected one polling ID in '{pollPath}'"
+    let results := (List.finRange result.cases.length).map fun i =>
+      let c : Case result := ⟨i⟩
+      (c.wire, status c)
+    if results.any (fun (_, s) => s.any (·.trimAscii.isEmpty)) then
+      throw s!"{name}: empty public workflow status"
+    return .admission name path target ⟨identity, pollName, pollPath, results⟩
   | .decision (root := root) (outcome := outcome) name path op responses => do
     let sym ← commandSymbol op
     let target ← resolve table sym
@@ -429,21 +446,34 @@ private def binding (table : Symbols) : Endpoint → Except String IR.Applicatio
 
 private def bindings (opaqueKeys : Bool) (table : Symbols) (entries : List Endpoint) :
     Except String (Array IR.Application.Endpoint) := do
-  let mut routes : List IR.Application.Http := []
+  let mut routes : List (String × IR.Application.Method × List IR.Application.Segment) := []
   let mut methods : Std.TreeSet String := {}
   let mut result := #[]
   for entry in entries do
     let endpoint ← binding table entry
+    let paths : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
+      | .http route => [(route.name, route.method, route.path, route.segments)]
+      | .admission name path _ policy =>
+        [(name, .post, path, IR.Application.Segment.parse path),
+         (policy.pollName, .get, policy.pollPath, IR.Application.Segment.parse policy.pollPath)]
+      | .jsonLines .. => []
+    for (name, verb, path, parts) in paths do
+      if routes.any (fun (other, method, segments) => other == name ||
+          (method == verb && overlaps opaqueKeys segments parts)) then
+        throw s!"duplicate name or ambiguous route '{name}' at '{path}'"
+      routes := (name, verb, parts) :: routes
     match endpoint with
-    | .http route =>
-      if routes.any (fun r => r.name == route.name ||
-          (r.method == route.method && overlaps opaqueKeys r.segments route.segments)) then
-        throw s!"duplicate name or ambiguous route '{route.name}' at '{route.path}'"
-      routes := route :: routes
+    | .http .. | .admission .. => pure ()
     | .jsonLines method _ =>
       if methods.contains method then throw s!"duplicate JSON Lines method '{method}'"
       methods := methods.insert method
     result := result.push endpoint
+  -- The journal stores the binding, including when no line method exists.
+  -- Check the entire method namespace so declaration order cannot hide a collision.
+  for endpoint in result do
+    if let .admission name _ _ _ := endpoint then
+      if methods.contains ("http:" ++ name) then
+        throw s!"{name}: reserved workflow dispatch key 'http:{name}'"
   return result
 
 -- Check shared enum contracts across independently lowered commands and
@@ -521,6 +551,8 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
+  if !app.repository.receipts && app.endpoints.any (· matches .admission ..) then
+    throw "workflow HTTP admission requires a receipt repository"
   if !app.repository.receipts && app.endpoints.any (· matches .action ..) then
     throw "HTTP actions require a receipt repository"
   return ⟨⟨app.id, app.revision⟩, app.partition, app.repository, entities, queries, workflows,

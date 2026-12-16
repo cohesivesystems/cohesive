@@ -51,11 +51,11 @@ upgrade or a fresh database.
   of the committed row. A rejection returns only the wire code with `.code`
   or the status and code with `.problem`. Missing subjects return an empty 404.
 * The [router](../../src/host/postgres/http.rs) uses a trusted deployment
-  partition and one fresh occurrence per POST. A stale revision fails with
+  partition and one fresh occurrence per direct command POST. A stale revision fails with
   412 before execution. An uncertain write can have committed. Repeating a
-  POST creates a new occurrence. Use the durable workflow admission endpoint
+  direct command creates a new occurrence. Use the durable workflow admission endpoint
   for retries that need a retained identity.
-* Mount `pg.http_router()` after verifying the deployment. In a mixed Axum
+* Mount `pg.http_router().await?` after verifying the deployment. In a mixed Axum
   service this supplies the fallback. Explicit host routes win, so keep their
   paths disjoint. No JSON Lines alias is needed for HTTP dispatch.
 
@@ -65,8 +65,68 @@ The design follows [Cohesive.Api](../../../src/Cohesive.Api/README.md),
 The API owns presentation, the runtime owns the commit, and rejection never
 discloses a candidate. This first profile supports one entity key and a
 whole command or constant record. Composite request mapping, authorization,
-durable workflow endpoints, OpenAPI and receipt-aware TypeScript clients
-remain separate work. The memory receipt adapter rejects HTTP bindings.
+OpenAPI and receipt-backed entity clients remain separate work. The memory
+receipt adapter rejects HTTP bindings.
+
+## Workflow admission and polling
+
+[Benchmark.fulfillmentApi](../../../lean/Examples/Benchmark.lean) binds
+one exact workflow to a POST, a GET and a result projection. The host owns
+the partition. The input profile accepts a flat JSON object with exactly
+the workflow fields plus a distinct nonblank text identity. Text must be
+nonblank without NUL. Integers must fit signed 32 bits. Flags are booleans.
+Malformed, duplicate, missing, extra or invalid fields return 400 before
+admission. Zero and negative quantities reach the domain. A non-JSON
+media type returns 415. A stale revision returns 412.
+
+| Request | Result |
+|---|---|
+| `POST /fulfillment` with `{"requestId":"R","orderId":"A","sku":"X","quantity":1}` | 202 with `operationId` and `resultUrl`. Repeat the same binding, identity and input to get the same receipt. |
+| Same identity with another binding or input | 409 `RequestIdentityConflict`, even at capacity |
+| New identity at capacity | Empty 503. Existing admissions remain visible. |
+| GET the returned URL | Empty 202 while pending, 200 with `status` and `outcome` for a public result, or 500 `ExecutionFailed` |
+| GET an unknown ID or use another binding's poll route | Empty 404. Polling cannot admit or resume work. |
+
+The [dispatcher](../../src/host/postgres/admission.rs) shares one worker
+across router mounts on the same application. Read results are never cached.
+A deployment selects local retention or [automatic recovery](../../RECOVERY.md).
+Storage errors are distinct from retained execution failures. On an uncertain
+admission retry the original input under its original key within the retention
+lifetime. Keep one active dispatcher per deployment.
+
+This follows the C# [start contracts](../../../src/Cohesive/Execution/ProcessStartContracts.cs)
+and [durable admission](../../../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskProcessStartAdmission.cs)
+in resolving replays and conflicts before consuming quota. The G0 profile
+uses one caller identity key per deployment and the existing empty 503 for
+capacity. C# also distinguishes command, idempotency and instance conflicts,
+checks authority grants and supports quota policy changes. This host assumes
+a trusted local scope. Binding isolation alone does not authorize a caller.
+
+Generate the paired TypeScript methods from a verified deployment using
+the CLI built with `databases`. From the repository root after packaging, run
+
+```sh
+mkdir -p rust/target/workflows
+rust/target/release/cohesive workflow-types rust/target/benchmark.cohesive > rust/target/workflows/workflows.ts
+cp rust/browser/runtime.ts rust/target/workflows/
+```
+
+```ts
+import { workflows } from "./workflows.js"
+
+const receipt = await workflows.fulfill(origin, {
+  requestId: "R", orderId: "A", sku: "X", quantity: 1
+})
+const result = await workflows.poll(origin, receipt.operationId)
+// null means pending, undefined means unknown, otherwise inspect result.outcome
+```
+
+The generated client pins the program revision and only projects the
+admission pairs. Poll once per call. The caller owns the polling interval
+and retry policy. Transport errors throw. `WorkflowHttpError` exposes the HTTP
+status and any workflow error code. With Node and the repository TypeScript
+compiler installed, run `python3 -B rust/examples/fulfillment/workflow_http.py`
+to rebind both routes in Lean, compile the client and check recovery.
 
 ## Reproduce the development check
 
@@ -88,7 +148,7 @@ receipt constraint failure (SQLSTATE 23514). The failed insert must leave
 no reservation. The earlier stock decrement and order submission must survive.
 It also checks compensation, replay, setup gating and the stored model pin.
 Run `cargo test --manifest-path rust/Cargo.toml --features databases --locked --example fulfillment`
-for capacity and encoding tests.
+for encoding tests. The dispatcher tests run with the database-enabled library suite.
 
 With a local evaluator checkout, [check.py](check.py) reads only the shared
 [public suite](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/conventional/tests/contract_tests.py)
@@ -259,10 +319,10 @@ curl -sS "$base/orders/$ORDER_ID/details"
   of 1,000 reservations and 1,000,000 encoded bytes per view.
 * [Benchmark.entityApi](../../../lean/Examples/Benchmark.lean) owns create, order and
   inventory reads, and submit. [main.rs](main.rs) mounts the application and adds
-  the two composite views and the admission/result pair.
+  the two composite views. The shared router mounts the admission/result pair.
   There is no public JSON Lines listener. [views.rs](views.rs) sorts by UTF-16
   ordinal ID and encodes each response for its own size check.
-* In the default deployment [queue.rs](queue.rs) uses the declared capacity of 1,000 admitted request identities and
+* In the default deployment [the dispatcher](../../src/host/postgres/admission.rs) uses the declared capacity of 1,000 admitted request identities and
   results for this host lifetime. A single worker survives caller disconnects.
   Duplicate input returns the same operation even after failure or at capacity.
   A conflicting reuse returns 409. Physical failures surface as execution
@@ -347,7 +407,7 @@ invocation IDs. Do not infer cross-restart HTTP deduplication from step replay.
 ## Qualification still open
 
 The public run exercises HTTP behavior. It does not register a scored condition.
-The HTTP mapping, setup format and worker are example-specific Rust code.
-Follow-up work includes generated bindings, a pinned SDK and image digest,
+The two composite views and offline setup remain example-specific Rust code.
+Follow-up work includes generated entity bindings, a pinned SDK and image digest,
 an isolated editable application outside the SDK source tree and qualification
 with the evaluation maintainers. Keep benchmark materials outside that workspace.

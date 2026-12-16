@@ -78,8 +78,23 @@ def check(url, sql):
     assert request("POST", "/seed", 404, {}) is None
     # Match both reference hosts for invalid identities, including decode errors.
     valid = dict(requestId="invalid", orderId="fault", sku="widget", quantity=2)
-    for overrides in [dict(requestId=""), dict(orderId=""), dict(sku=None)]:
+    for overrides in [dict(requestId=""), dict(orderId=""), dict(sku=None),
+                      dict(quantity=2**31), dict(quantity=1.5), dict(extra=True)]:
         assert request("POST", "/fulfillment", 400, valid | overrides) == {"code": "InvalidRequest"}
+
+    # Invalid inputs and stale callers must not allocate one of the four slots.
+    for headers, body, expected in [
+        ({"Content-Type": "text/plain"}, json.dumps(valid), 415),
+        ({"Content-Type": "application/json"}, '{"requestId":"duplicate",' + json.dumps(valid)[1:], 400),
+        ({"Content-Type": "application/json", "x-cohesive-revision": "stale"}, json.dumps(valid), 412),
+    ]:
+        conn = http.client.HTTPConnection(url.removeprefix("http://"), timeout=10)
+        try:
+            conn.request("POST", "/fulfillment", body, headers)
+            response = conn.getresponse()
+            assert response.status == expected and response.getheader("cache-control") == "no-store"
+        finally:
+            conn.close()
 
     def run(order, code, expected):
         req = dict(requestId=order, orderId=order, sku="widget", quantity=2)

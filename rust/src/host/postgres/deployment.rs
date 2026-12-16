@@ -160,6 +160,13 @@ impl PostgresDeployment {
         })
     }
 
+    /// Project the admitted workflow POST and GET pairs for this deployment.
+    /// # Errors
+    /// Returns an error when no such bindings were declared.
+    pub fn workflow_typescript(&self) -> Result<String> {
+        self.app.workflow_typescript()
+    }
+
     /// Maximum retained request identities for this deployment's polling host.
     pub fn admission_capacity(&self) -> usize {
         self.binding.infrastructure.admission.capacity as usize

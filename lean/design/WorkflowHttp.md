@@ -1,6 +1,6 @@
 # Workflow admission, polling and assurance for fulfillment
 
-**Next step for [#700](https://github.com/cohesivesystems/cohesive/issues/700)** — declare
+**Workflow HTTP for [#700](https://github.com/cohesivesystems/cohesive/issues/700)** — declare
 workflow admission and result lookup together in Lean. Give the result route
 one typed identity. Derive the server matcher, receipt link and client poll
 method from it. Keep the admission lifetime explicit.
@@ -157,17 +157,20 @@ must remain distinguishable from a live probe and a kernel proof.
 
 ## First implementation boundary
 
-[Benchmark.entityApi](../Examples/Benchmark.lean) already binds create,
-point reads and direct submission. The [Rust example](../../rust/examples/fulfillment/main.rs)
-still owns composite views, admission and polling. Start with admission and polling.
+[Benchmark.fulfillmentApi](../Examples/Benchmark.lean) declares the pair.
+The [generic dispatcher](../../rust/src/host/postgres/admission.rs) realizes
+local and durable admission. The [example](../../rust/examples/fulfillment/main.rs)
+still owns the two composite reads.
 
 | Public operation | Required declaration | Runtime responsibility |
 |---|---|---|
 | `POST /fulfillment` | Workflow reference, identity selector, normalized input, result route and retention scope | Atomically reserve admission, replay duplicates, reject conflicts and enforce capacity |
 | `GET /fulfillment/results/{operationId}` | Same workflow and scope, restricted observation, pending and terminal projections | Resolve visibility, load retained state and encode the declared reply |
 
-First run the unchanged G0 suite with host-lifetime admission and remove the
-handwritten route pair. Then exercise the durable profile with an abrupt
-restart and uncertain writes. The second run needs its own evidence. Keep
-the two composite reads as a separate projection task. Cohesive needs no new
-dependency for this work.
+[Public checks](../../rust/examples/fulfillment/check.py) cover host-local
+execution. [Crash tests](../../rust/examples/fulfillment/recovery.py) exercise
+the journal separately. The [client test](../../rust/examples/fulfillment/workflow_http.py)
+changes the routes and request key in Lean, observes pending work, then
+reopens the same PostgreSQL database and polls the retained result.
+These tests assume one active dispatcher and a trusted local scope.
+They do not qualify arbitrary network partitions or multi-tenant IAM.

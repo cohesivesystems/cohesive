@@ -71,12 +71,14 @@ from the local queue, which has no durable record of the public IDs.
 
 1. [Admission](src/host/postgres/recovery.rs) locks the singleton deployment row.
    A second statement under Read Committed sees the previous admitter's commit.
-   An exact method and input match wins before the capacity check. Reusing the
+   HTTP stores the binding as `http:<admission name>` under the exact deployment pin.
+   Polling checks this binding and the instance together. An exact method
+   and input match wins before the capacity check. Reusing the
    request key with different intent yields 409. A new request at capacity
    yields 503. The public operation ID is also the workflow occurrence ID.
    Only a committed admission earns a 202. Retry an uncertain acknowledgment
    with the same request ID and input.
-2. The [worker](examples/fulfillment/queue.rs) checks for pending work on startup
+2. The [worker](src/host/postgres/admission.rs) checks for pending work on startup
    and after completion. A wakeup reduces latency. A one-second idle poll
    covers lost notifications. One active host runs one dispatcher and drains
    pending invocations in admission order. Concurrent admissions are supported.

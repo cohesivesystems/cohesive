@@ -170,6 +170,14 @@ async fn drive() -> Result<(), String> {
         println!("{data}");
         return Ok(());
     }
+    #[cfg(feature = "databases")]
+    if let [mode, path] = args.as_slice()
+        && mode == "workflow-types"
+    {
+        let deployment = cohesive_host::PostgresDeployment::load(&database::read_file(path)?)?;
+        print!("{}", deployment.workflow_typescript()?);
+        return Ok(());
+    }
     if let [mode, path] = args.as_slice()
         && mode == "types"
     {
@@ -195,7 +203,7 @@ async fn drive() -> Result<(), String> {
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive schedule|query|deployment ENTRY FILE"
+        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive workflow-types DEPLOYMENT or cohesive schedule|query|deployment ENTRY FILE"
     );
     let Some(mode) = args.first() else {
         return Err(usage);

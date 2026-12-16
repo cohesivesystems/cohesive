@@ -79,6 +79,8 @@ pub(crate) enum Capability {
     Http,
     #[serde(rename = "http-action")]
     HttpAction,
+    #[serde(rename = "http-admission")]
+    HttpAdmission,
     #[serde(rename = "initializers")]
     Initializers,
     #[serde(rename = "json-lines")]
@@ -114,6 +116,7 @@ impl TryFrom<String> for Capability {
             "enums" => Ok(Self::Enums),
             "http" => Ok(Self::Http),
             "http-action" => Ok(Self::HttpAction),
+            "http-admission" => Ok(Self::HttpAdmission),
             "initializers" => Ok(Self::Initializers),
             "json-lines" => Ok(Self::JsonLines),
             "named-events" => Ok(Self::NamedEvents),
@@ -578,6 +581,17 @@ pub(crate) enum ErrorBody {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdmissionPolicy {
+    pub(in crate::plan) identity: String,
+    #[serde(rename = "pollName")]
+    pub(in crate::plan) poll_name: String,
+    #[serde(rename = "pollPath")]
+    pub(in crate::plan) poll_path: String,
+    pub(in crate::plan) results: Vec<(String, Option<String>)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Endpoint {
     #[serde(rename = "action")]
     Action(
@@ -589,6 +603,8 @@ pub(crate) enum Endpoint {
         RequestBody,
         ErrorBody,
     ),
+    #[serde(rename = "admission")]
+    Admission(String, String, Target, AdmissionPolicy),
     #[serde(rename = "decision")]
     Decision(String, String, Target, Vec<Status>, Option<Target>),
     #[serde(rename = "http")]

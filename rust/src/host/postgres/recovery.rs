@@ -126,10 +126,21 @@ impl PostgresApplication {
         request: &str,
         input: Json,
     ) -> Result<Admission> {
+        self.admit_at(self.app.method(method)?, method, request, input)
+            .await
+    }
+
+    pub(super) async fn admit_at(
+        &self,
+        operation: usize,
+        method: &str,
+        request: &str,
+        input: Json,
+    ) -> Result<Admission> {
         if !self.automatic_recovery() || !opaque(request) {
             return Err("expected durable deployment and nonempty request identity".into());
         }
-        let Action::Workflow(w) = &self.app.ops[self.app.method(method)?].action else {
+        let Action::Workflow(w) = &self.app.ops[operation].action else {
             return Err("expected workflow".into());
         };
         w.bind(&self.app, object(input.clone())?)?;
@@ -191,12 +202,21 @@ impl PostgresApplication {
     /// # Errors
     /// Storage faults are separate from an engine failure or unknown ID.
     pub async fn workflow_status(&self, instance: &str) -> Result<Option<WorkflowStatus>> {
+        self.status_for(instance, None).await
+    }
+
+    pub(super) async fn status_for(
+        &self,
+        instance: &str,
+        binding: Option<&str>,
+    ) -> Result<Option<WorkflowStatus>> {
         if !self.automatic_recovery() {
             return Err("expected durable admission".into());
         }
         let row: Option<(Option<String>, bool)> =
-            sqlx::query_as("SELECT outcome, failed FROM cohesive.invocations WHERE instance=$1")
+            sqlx::query_as("SELECT outcome, failed FROM cohesive.invocations WHERE instance=$1 AND ($2::text IS NULL OR workflow=$2)")
                 .bind(instance)
+                .bind(binding)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(database)?;
@@ -227,7 +247,15 @@ impl PostgresApplication {
         let Some((instance, method, input, Payload(saved))) = next else {
             return Ok(false);
         };
-        let Action::Workflow(w) = &self.app.ops[self.app.method(&method)?].action else {
+        // Resolve only the exact recorded binding. HTTP does not require
+        // a JSON Lines alias. The linker rejects dispatch-key collisions.
+        let slot = self
+            .app
+            .routes
+            .iter()
+            .find(|r| !r.get && r.admission.as_ref().is_some_and(|p| p.key == method))
+            .map_or_else(|| self.app.method(&method), |r| Ok(r.operation))?;
+        let Action::Workflow(w) = &self.app.ops[slot].action else {
             return Err("missing durable workflow".into());
         };
         let request = w.bind(&self.app, object(input)?)?;

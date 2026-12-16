@@ -203,6 +203,7 @@ import Examples.Store
     if endpoint.target.id != fulfill.id then none
     else match endpoint with
       | .http route => some (route.path, endpoint.target.revision)
+      | .admission _ path _ _ => some (path, endpoint.target.revision)
       | .jsonLines method _ => some (method, endpoint.target.revision)
 -- Except.ok [("/fulfill", 2), ("fulfill", 2)]
 ```
@@ -225,14 +226,44 @@ revision. The JSON inspection methods retain their existing shape.
 
 HTTP routes keep literal, ID and partition segments distinct. Only a full
 decision on a declared entity takes the partition from the URL. The route
-method follows the operation kind. A point read uses GET and all other HTTP
-operations use POST. The same path may serve both methods under distinct
-names. Ambiguous routes within a method fail during linking. JSON Lines
-methods have their own namespace and carry no HTTP response settings.
+method follows the operation kind. Point reads and workflow polling use GET.
+Other HTTP operations use POST. The same path may serve both methods under
+distinct names. Ambiguous routes within a method fail during linking.
 
-The [workflow HTTP design](design/WorkflowHttp.md) proposes how to bind
-workflow admission and result lookup together. It separates what the Lean
-proofs establish from what the PostgreSQL fulfillment probe tested.
+### Admit a workflow and poll its result
+
+Use a single `.admission` binding for both routes. The
+[fulfillment example](Examples/Benchmark.lean) registers the same workflow
+in `workflows` and exposes this endpoint in `endpoints`.
+
+```lean
+def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
+  .admission "fulfill" "/fulfillment" process {
+    identity := "requestId"
+    pollName := "poll"
+    pollPath := "/fulfillment/results/{id}"
+    status := fun outcome =>
+      if outcome == Outcome.member "failed" then none
+      else if outcome == Outcome.member "reserved" then some "Submitted"
+      else some "Rejected"
+  }
+```
+
+The POST body contains the workflow fields and one extra key, `requestId`.
+It identifies the caller's intent across retries. The host returns a separate
+`operationId` and a `resultUrl` printed from the polling template. The
+linker evaluates `status` for every case of the exact workflow enum. A
+`some` publishes the label and wire outcome. A `none` exposes only an
+execution failure. No Lean callback runs in the host.
+
+This profile requires a receipt repository and a deployed finite serial
+workflow. Workflow durability and infrastructure determine the lifetime of
+the admission, including the right to replay after a restart. No JSON Lines
+alias is required. The journal reserves `http:<admission name>` for each pair.
+See the [HTTP contract and generated client](../rust/examples/fulfillment/README.md#workflow-admission-and-polling)
+and the [design review](design/WorkflowHttp.md).
+
+### Publish the linked application
 
 The [publication step](Cohesive/Portable/ApplicationJson.lean) verifies every
 source transition, including private steps, before encoding the linked IR.

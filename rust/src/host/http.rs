@@ -87,8 +87,12 @@ fn key(route: &str, path: &str, opaque: bool) -> Option<(String, String)> {
 // Receipt-backed resource APIs hide both missing rows and unknown routes
 // behind the same empty 404. Keep the revision pin on this response too.
 pub(super) fn not_found(revision: &str) -> Response {
+    empty(StatusCode::NOT_FOUND, revision)
+}
+
+pub(super) fn empty(status: StatusCode, revision: &str) -> Response {
     (
-        StatusCode::NOT_FOUND,
+        status,
         [(REVISION_HEADER, revision), ("cache-control", "no-store")],
     )
         .into_response()

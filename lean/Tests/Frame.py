@@ -113,6 +113,9 @@ def test(directory):
         return payload, next(p["reference"] for p in pins if p["reference"]["kind"] == "workflow")
 
     local, before = fulfillment("optional")
+    assert "http-admission" in local["requires"]
+    admission, = [e["admission"] for e in local["model"]["endpoints"] if "admission" in e]
+    assert admission[2] == before["target"] and admission[3]["identity"] == "requestId"
     durable, after = fulfillment("required")
     assert before["target"] == after["target"] and before["fingerprint"] != after["fingerprint"]
     assert set(durable["requires"]) - set(local["requires"]) == {"durable-workflows"}

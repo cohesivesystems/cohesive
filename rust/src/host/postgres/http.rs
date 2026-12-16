@@ -1,5 +1,6 @@
 //! HTTP over the same receipt authority used by direct calls and workflow
-//! steps. A request gets one fresh occurrence. No retry of an uncertain write.
+//! steps. Direct commands get fresh occurrences. Workflow bindings retain
+//! admission identities and expose only the declared result projection.
 use super::{Action, Application, Json, Occurrence, PostgresApplication, Result, TaskError, json};
 use crate::{
     host::{
@@ -24,11 +25,12 @@ use std::sync::Arc;
 
 type Reply = (Status, Json);
 
-/// This profile cannot expose arbitrary decisions, workflows or raw catalogs.
+/// This profile excludes raw decisions, synchronous workflows and raw catalogs.
 /// In particular, a workflow's private initializer cannot become a create API.
 pub(super) fn check(app: &Application) -> Result<()> {
     for route in &app.routes {
         match &app.ops[route.operation].action {
+            Action::Workflow(_) if route.admission.is_some() => (),
             Action::Query(_) => (),
             Action::Create(_)
                 if !app
@@ -45,9 +47,18 @@ pub(super) fn check(app: &Application) -> Result<()> {
 impl PostgresApplication {
     /// Mount the application's declared HTTP routes as the fallback of an
     /// Axum service. Explicit host routes have priority. Verify the deployment
-    /// before serving. Every POST is a new occurrence, including client retries.
-    pub fn http_router<S: Clone + Send + Sync + 'static>(self: &Arc<Self>) -> Router<S> {
-        Router::new().fallback(request).with_state(self.clone())
+    /// before serving. Workflow routes share a dispatcher for this host.
+    /// # Errors
+    /// Admission requires a deployment and a fresh local polling namespace.
+    pub async fn http_router<S: Clone + Send + Sync + 'static>(
+        self: &Arc<Self>,
+    ) -> Result<Router<S>> {
+        if self.app.routes.iter().any(|r| r.admission.is_some()) {
+            self.dispatcher
+                .get_or_try_init(|| super::admission::Dispatcher::start(self))
+                .await?;
+        }
+        Ok(Router::new().fallback(request).with_state(self.clone()))
     }
 
     async fn dispatch_http(
@@ -116,13 +127,7 @@ impl PostgresApplication {
     }
 }
 
-// Fail before allocating an occurrence or opening a transaction. Structured
-// validation issues keep their field paths independently of guard outcomes.
-fn decode(
-    plan: &super::Plan,
-    headers: &HeaderMap,
-    bytes: &[u8],
-) -> std::result::Result<super::Row, Reply> {
+fn json_media(headers: &HeaderMap) -> std::result::Result<(), Reply> {
     let mut values = headers.get_all(CONTENT_TYPE).iter();
     let media = values
         .next()
@@ -143,6 +148,17 @@ fn decode(
             json!({"status":415,"code":"http.unsupportedMediaType"}),
         ));
     }
+    Ok(())
+}
+
+// Fail before allocating an occurrence or opening a transaction. Structured
+// validation issues keep their field paths independently of guard outcomes.
+fn decode(
+    plan: &super::Plan,
+    headers: &HeaderMap,
+    bytes: &[u8],
+) -> std::result::Result<super::Row, Reply> {
+    json_media(headers)?;
     let invalid = || {
         (
             Status::BAD_REQUEST,
@@ -171,6 +187,28 @@ async fn request(
     let (status, body) = match bytes {
         Err(e) if e.status() == Status::PAYLOAD_TOO_LARGE => problem(ProblemCode::BodyTooLarge),
         Err(_) => problem(ProblemCode::UnreadableBody),
+        Ok(bytes) if let Some(policy) = &route.admission => {
+            let dispatcher = host.dispatcher.get().expect("initialized workflow HTTP");
+            let result = if route.get {
+                if !bytes.is_empty() {
+                    let (status, body) = problem(ProblemCode::UnexpectedBody);
+                    return http::reply(status, body, rev);
+                }
+                dispatcher.poll(&host, policy, &key).await
+            } else {
+                if let Err((status, body)) = json_media(&headers) {
+                    return http::reply(status, body, rev);
+                }
+                dispatcher.admit(&host, route, policy, &bytes).await
+            };
+            match result {
+                Ok(response) => return response,
+                Err(reason) => {
+                    eprintln!("workflow HTTP failed: {reason}");
+                    problem(ProblemCode::RepositoryUnavailable)
+                }
+            }
+        }
         Ok(bytes) => match host.dispatch_http(route, &key, &headers, &bytes).await {
             Ok(Some(reply)) => reply,
             Ok(None) => return http::not_found(rev),
@@ -205,6 +243,51 @@ mod tests {
         let app = Application::load(package(&model.to_string())?.as_bytes())?;
         check(&app)?;
         Ok(app)
+    }
+
+    #[test]
+    fn admission_links_one_exact_workflow_without_a_line_method() {
+        let mut spec = super::super::tests::storage_with_serialized_roots(&[]);
+        let target = json!({"id":"jobs/run","revision":1});
+        spec["program"]["workflows"] = json!([[target, {
+            "input":[], "entry":{"return":"Done"}, "outcomes":["Done"], "source":"test",
+            "continuations":[], "finalizer":null, "recovery":"ephemeral"
+        }]]);
+        let policy = json!({"identity":"retry","pollName":"inspect","pollPath":"/jobs/{id}",
+            "results":[["Done","Ready"]]});
+        let pair = json!({"admission":["start","/jobs",target,policy]});
+        let program = &mut spec["program"];
+        program["endpoints"] = json!([pair]);
+        let app = admit(program).unwrap();
+        assert!(app.lines.is_empty());
+        assert_eq!(app.routes.len(), 2);
+        assert!(!app.routes[0].get && app.routes[1].get);
+        assert_eq!(app.routes[0].operation, app.routes[1].operation);
+        for (key, bad) in [
+            ("identity", json!("")),
+            ("pollPath", json!("/jobs")),
+            ("pollPath", json!("/jobs/{id}/{id}")),
+            ("pollPath", json!("//jobs/{id}")),
+            ("pollName", json!("start")),
+            ("results", json!([])),
+            ("results", json!([["Other", "Ready"]])),
+            ("results", json!([["Done", " "]])),
+        ] {
+            let mut forged = program.clone();
+            forged["endpoints"][0]["admission"][3][key] = bad;
+            assert!(admit(&forged).is_err(), "accepted {forged}");
+        }
+        let mut forged = program.clone();
+        forged["endpoints"][0]["admission"][2]["revision"] = json!(2);
+        assert!(admit(&forged).is_err());
+        program["endpoints"] = json!([pair, {"jsonLines":["http:start",target]}]);
+        assert!(admit(program).is_err());
+        let mut other = pair.clone();
+        other["admission"][0] = json!("other");
+        other["admission"][1] = json!("/other");
+        other["admission"][3]["pollName"] = json!("second");
+        program["endpoints"] = json!([pair, other]);
+        assert!(admit(program).is_err());
     }
 
     #[test]

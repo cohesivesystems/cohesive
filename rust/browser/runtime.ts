@@ -120,7 +120,14 @@ function valid(s: string, chars: string) {
   return typeof s === "string" && s.length > 0 && [...s].every(c => chars.includes(c));
 }
 
-type Projection = "read" | "create" | "submit" | "decision" | "endpoint";
+/** A retained workflow failure, admission conflict or capacity refusal. */
+export class WorkflowHttpError extends Error {
+  constructor(readonly status: number, readonly code?: string) {
+    super(code ?? `Workflow HTTP ${status}`);
+  }
+}
+
+type Projection = "admit" | "poll" | "read" | "create" | "submit" | "decision" | "endpoint";
 
 function isProblemCode(code: unknown): code is ProblemCode {
   return typeof code === "string" && Object.hasOwn(problemStatus, code);
@@ -138,9 +145,20 @@ async function classify(response: Response, revision: string, projection: Projec
     if (status >= 500) throw new Error(`HTTP ${status}: server unavailable`);
     throw new Error(mismatch);
   }
+  const text = await response.text();
+  if (!stale && (projection === "poll" || projection === "admit")) {
+    if (projection === "poll" && !text) {
+      if (status === 202) return null;
+      if (status === 404) return undefined;
+    }
+    if (status === 503 && !text) throw new WorkflowHttpError(status);
+    if (response.ok && status !== (projection === "admit" ? 202 : 200)) {
+      throw new Error(`Unexpected workflow HTTP ${status}`);
+    }
+  }
   let result;
   try {
-    result = JSON.parse(await response.text(), exact);
+    result = JSON.parse(text, exact);
   } catch (cause) {
     if (cause instanceof RangeError) throw cause;
     throw new Error(`HTTP ${status}: invalid Cohesive JSON response`, { cause });
@@ -157,6 +175,9 @@ async function classify(response: Response, revision: string, projection: Projec
     throw new RuntimeProblem(status, code, result.error);
   }
   if (stale) throw new Error(mismatch);
+  if ((projection === "poll" || projection === "admit") && typeof code === "string") {
+    throw new WorkflowHttpError(status, code);
+  }
   if (Array.isArray(result?.errors)) throw new ValidationError(result);
   if (result?.error && typeof result.error === "object") {
     throw new Error(`HTTP ${status}: query failed`, { cause: result.error });
@@ -280,6 +301,7 @@ export function bind<State, Command, Outcome extends string,
 export async function callEndpoint<Result>(
   origin: string, revision: string, method: "GET" | "POST", route: string, chars: string,
   id: string | undefined, input: unknown, signal?: AbortSignal,
+  projection: "endpoint" | "admit" | "poll" = "endpoint",
 ): Promise<Result> {
   if (id !== undefined && !valid(id, chars)) throw new Error("Invalid entity ID");
   const path = id === undefined ? route : route.replace("{id}", id);
@@ -291,5 +313,5 @@ export async function callEndpoint<Result>(
     },
     body: JSON.stringify(input, exact),
   });
-  return classify(response, revision, "endpoint");
+  return classify(response, revision, projection);
 }
