@@ -239,6 +239,15 @@ public sealed partial class RootedRelation<TResult>
                 ? group.Where(edge => parents.Contains(edge.Result)) : group;
         }
 
+        static string[] SortedKeys(IEnumerable<string> distinctKeys)
+        {
+            // Both sources already enforce ordinal uniqueness. Each reader owns
+            // its copy, so sorting needs neither stable ties nor a second buffer.
+            var keys = distinctKeys.ToArray();
+            Array.Sort(keys, StringComparer.Ordinal);
+            return keys;
+        }
+
         (RelationQueryTraversalInputContract Edge, RootedPageSources.Lookup Lookup, Dictionary<string, PageOwners>? Requests)
             Prepare(RelationQueryTraversalInputContract edge)
         {
@@ -252,7 +261,7 @@ public sealed partial class RootedRelation<TResult>
                 if (identities.Count > limits.Dependencies - dependencyCount)
                     throw new InvalidOperationException("Page dependency limit exceeded.");
                 dependencyCount += identities.Count;
-                return (edge, new(types[edge.ResultShape], identities.Order(StringComparer.Ordinal).ToArray()), null);
+                return (edge, new(types[edge.ResultShape], SortedKeys(identities)), null);
             }
 
             var parents = inputs[edge.From];
@@ -292,7 +301,7 @@ public sealed partial class RootedRelation<TResult>
                     (dependencies ??= []).Add(new(root, edge.Input.Id, key));
             }
 
-            return (edge, new(types[edge.ResultShape], requests.Keys.Order(StringComparer.Ordinal).ToArray()), requests);
+            return (edge, new(types[edge.ResultShape], SortedKeys(requests.Keys)), requests);
         }
 
         void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, PageOwners>? requests)

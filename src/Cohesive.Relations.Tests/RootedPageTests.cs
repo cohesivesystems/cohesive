@@ -29,6 +29,36 @@ public sealed class RootedPageTests
             .BuildRelation(new("Route"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReadersReceiveIndependentOrdinalKeysWithoutReorderingRoots(bool retain)
+    {
+        Load[] roots = [new("Ω"), new("a"), new("Z")];
+        var requests = new List<IReadOnlyList<string>>();
+        var sources = new RootedPageSources()
+            .Bind<Stop>((keys, _) =>
+            {
+                requests.Add(keys);
+                return Task.FromResult<Stop[]>([
+                    new("1", "Ω", "a"), new("2", "a", "Ω"),
+                    new("3", "Z", "a"), new("4", "Z", "Z")]);
+            })
+            .Bind<Facility>((keys, _) =>
+            {
+                requests.Add(keys);
+                return Task.FromResult<Facility[]>([]);
+            });
+
+        var page = await Routes().ReadPageAsync(roots, sources, new RootedPageLimits(3, 4, 7), _ => retain, default);
+
+        Assert.Equal(2, requests.Count);
+        Assert.NotSame(requests[0], requests[1]);
+        Assert.All(requests, keys => Assert.Equal(["Z", "a", "Ω"], keys));
+        Assert.Equal(["Ω", "a", "Z"], roots.Select(root => root.Id));
+        Assert.Equal(["Z", "a", "Ω"], page.Rows.Select(row => row.Id));
+    }
+
     [Fact]
     public void ChangeKeysFollowLookupDirectionAndDeduplicateUnchangedOwners()
     {
