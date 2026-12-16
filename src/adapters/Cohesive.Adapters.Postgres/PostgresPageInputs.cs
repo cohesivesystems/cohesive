@@ -229,6 +229,11 @@ public sealed partial class PostgresRootedTables<TRoot>
             return Register<T, string>(["external", name], key, Text, (_, keys, take, token) => read(keys, take, token));
         }
 
+        // Separate descriptors prevent a user-supplied provider name colliding with an inferred ID.
+        internal PostgresPageInput<T, string> Callback<T>(string id, Func<T, string> key,
+            Func<IReadOnlyList<string>, int, CancellationToken, Task<T[]>> read) where T : class =>
+            Register<T, string>(["traversal", id], key, Text, (_, keys, take, token) => read(keys, take, token));
+
         static string Text(string key) => !string.IsNullOrEmpty(key) ? key :
             throw new InvalidOperationException("Expected a nonempty page lookup key.");
 

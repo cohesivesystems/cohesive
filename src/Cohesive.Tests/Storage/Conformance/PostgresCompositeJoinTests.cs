@@ -10,8 +10,10 @@ public sealed partial class PostgresRepositoryConformanceTests
     public sealed record Buyer(string Id, string Name);
     public sealed record TripSummary(string Id, string? Buyer, IReadOnlyList<Choice> Items);
 
-    [PostgresFact]
-    public async Task RootedPairUsesResolvedTargetsAndBothChangeImages()
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RootedPairUsesResolvedTargetsAndBothChangeImages(bool explicitBindings)
     {
         var schema = "pair_" + Guid.NewGuid().ToString("N");
         await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
@@ -30,6 +32,11 @@ public sealed partial class PostgresRepositoryConformanceTests
             .Collection(t => t.Items, legs, l => l.Id, i => i.Id,
                 child => child.Field(i => i.Label, labels, sites, (l, s) => l.Label ?? s.Label))
             .BuildRelation(new("Trips"));
+        var wrong = PostgresRootedView.ForIndexedSources<Trip>(sql, "trips", 2)
+            .Table<Leg>("legs", l => l.Id).Input<Buyer>("buyers")
+            .Input<LabelOverride>("labels").Input<Location>("sites");
+        Assert.Contains("owner", Assert.Throws<ArgumentException>(() =>
+            wrong.Open("wrong", plan, d => d.Id)).Message);
         try
         {
             await Execute($"""
@@ -43,24 +50,40 @@ public sealed partial class PostgresRepositoryConformanceTests
                 insert into {schema}.legs values ('1','a','p',false),('2','b','p',false),('3','a','q',true);
                 insert into {schema}.labels values ('c','p','');
                 """);
-            var view = PostgresRootedView.For<Trip>(sql, "trips", r => r.Id, new(2, 2, 32), schema)
-                .Input<Leg>("legs").Input<Buyer>("buyers").Input<LabelOverride>("labels")
-                .Input<Location>("sites", (name, key) =>
-                {
-                    Assert.Equal("sites", name);
-                    Assert.Equal("p", key.Compile()(new Location("p", "Dock")));
-                    return (keys, take, _) =>
-                    {
-                        Assert.Equal(["p"], keys);
-                        Assert.Equal(3, take);
-                        return Task.FromResult<Location[]>([new("p", "Dock")]);
-                    };
-                }).Open("trips", plan, d => d.Id);
+            Task<Location[]> ReadSites(IReadOnlyList<string> keys, int take, CancellationToken token)
+            {
+                Assert.Equal(["p"], keys);
+                Assert.Equal(3, take);
+                return Task.FromResult<Location[]>([new("p", "Dock")]);
+            }
+
+            PostgresRootedView<Trip, TripSummary> Open()
+            {
+                var tables = PostgresRootedView.For<Trip>(sql, "trips", r => r.Id, new(2, 2, 32), schema);
+                if (explicitBindings)
+                    tables.Table<Leg>("legs", l => l.Owner).Table<Buyer>("buyers", b => b.Id)
+                        .Table<LabelOverride>("labels", l => l.Owner).Bind<Location>(ReadSites);
+                else
+                    tables.Input<Leg>("legs").Input<Buyer>("buyers").Input<LabelOverride>("labels")
+                        .Input<Location>("sites", (name, key) =>
+                        {
+                            Assert.Equal("sites", name);
+                            Assert.Equal("p", key.Compile()(new Location("p", "Dock")));
+                            return ReadSites;
+                        });
+                return tables.Open("trips", plan, d => d.Id);
+            }
+
+            var view = Open();
             await view.InitializeAsync();
             await view.BackfillAsync();
+            var reopened = Open();
+            Assert.Equal(view.DependencyFingerprint, reopened.DependencyFingerprint);
+            view = reopened;
             async Task<string?> Label(string id) => Assert.Single((await view.GetAsync(id))!.Items).Label;
             Assert.Equal("", await Label("a"));
             Assert.Equal("Dock", await Label("b"));
+            Assert.Equal(2, await view.ApplyAsync(null, new Location("p", "Dock")));
             var original = new LabelOverride("c", "p", "");
             var moved = original with { Owner = "d" };
             Assert.Equal(0, await view.ApplyAsync(null, moved));
@@ -105,6 +128,9 @@ public sealed partial class PostgresRepositoryConformanceTests
             .Input<Charge>("charges").Input<Rate>("rates", (_, _) =>
                 throw new InvalidOperationException("A pair cannot use a single-key provider."));
         Assert.Throws<NotSupportedException>(() => external.Open("bad", plan, d => d.Id));
+        var callback = PostgresRootedView.ForIndexedSources<Trip>(sql, "trips", 1)
+            .Input<Charge>("charges").Bind<Rate>((_, _, _) => throw new InvalidOperationException());
+        Assert.Throws<NotSupportedException>(() => callback.Open("bad", plan, d => d.Id));
         try
         {
             await Execute($"""

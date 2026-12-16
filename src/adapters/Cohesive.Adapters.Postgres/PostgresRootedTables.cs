@@ -105,9 +105,10 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
     /// <summary>Register a PostgreSQL input with a relation-inferred lookup.</summary>
     public PostgresRootedTables<TRoot> Table<T>(string table) where T : class => Input<T>(table);
 
-    /// <summary>Read records by target ID or inverse owner ID in a single bounded array lookup.</summary>
+    /// <summary>Register a table and check its single-key lookup at Open. A composite
+    /// relation supplies both columns and supersedes this single-key selector.</summary>
     public PostgresRootedTables<TRoot> Table<T>(string table, Expression<Func<T, string>> lookup) where T : class
-        => RegisterTable<T>(table, Column(lookup));
+        => Register(new PhysicalInput<T>(table, null, null, Column(lookup)));
 
     PostgresRootedTables<TRoot> RegisterTable<T>(string table, string column) where T : class
     {
@@ -164,6 +165,7 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
     }
 
     /// <summary>Bind a non-table reader. Apply the supplied take value including the overflow row.
+    /// Derived reads require a unique traversal ID. Use a named Input for other sources.
     /// Page admission rejects over-budget results before publication. When ConcurrentReads
     /// exceeds one, callbacks must be independent of each other and the view connection.</summary>
     public PostgresRootedTables<TRoot> Bind<T>(Func<IReadOnlyList<string>, int, CancellationToken, Task<T[]>> read)
@@ -171,7 +173,7 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
     {
         ArgumentNullException.ThrowIfNull(read);
         if (built) throw new InvalidOperationException("The view is already bound.");
-        sources.Bind<T>((keys, ct) => read(keys, limits.SourceRows + 1, ct));
+        inputBindings.Add(typeof(T), new Callback<T>(read));
         return this;
     }
 

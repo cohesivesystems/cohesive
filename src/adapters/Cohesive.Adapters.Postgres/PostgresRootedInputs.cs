@@ -30,13 +30,24 @@ public sealed partial class PostgresRootedTables<TRoot>
         return this;
     }
 
+    void BindReader<T>(Func<IReadOnlyList<string>, int, CancellationToken, Task<T[]>> read) where T : notnull
+        => sources.Bind<T>((keys, ct) => read(keys, limits.SourceRows + 1, ct));
+
     interface IPhysicalInput
     {
         void BindDirect(PostgresRootedTables<TRoot> tables, RootedChangeRoute route);
     }
 
+    // Bind also accepts value types. Only a class can participate in a derived page.
+    sealed record Callback<T>(Func<IReadOnlyList<string>, int, CancellationToken, Task<T[]>> Read)
+        : IPhysicalInput where T : notnull
+    {
+        public void BindDirect(PostgresRootedTables<TRoot> tables, RootedChangeRoute route)
+            => tables.BindReader(Read);
+    }
+
     sealed record PhysicalInput<T>(string Name, Func<IReadOnlyList<string>, int, CancellationToken, Task<T[]>>? Read,
-        RootedLookupProvider<T>? Provider) : IPhysicalInput where T : class
+        RootedLookupProvider<T>? Provider, string? ExpectedColumn = null) : IPhysicalInput where T : class
     {
         public bool External => Read != null || Provider != null;
 
@@ -45,19 +56,22 @@ public sealed partial class PostgresRootedTables<TRoot>
 
         public void BindDirect(PostgresRootedTables<TRoot> tables, RootedChangeRoute route)
         {
-            if (Read != null)
+            if (External)
             {
-                tables.Bind(Read);
-                return;
-            }
-            if (Provider != null)
-            {
-                tables.Bind(Reader(RootedJoinCompiler<TRoot>.Field<T>(route.Key)));
+                var read = Read ?? Reader(RootedJoinCompiler<TRoot>.Field<T>(route.Key));
+                tables.BindReader(read);
                 return;
             }
             var column = Column(RecordReader<T>.Create().Fields, route.Key)
                 ?? throw new ArgumentException($"No direct lookup column for {typeof(T)} at {route.Key}.");
+            CheckColumn(column);
             tables.RegisterTable<T>(Name, column);
+        }
+
+        public void CheckColumn(string column)
+        {
+            if (ExpectedColumn != null && ExpectedColumn != column)
+                throw new ArgumentException($"Table '{Name}' selects '{ExpectedColumn}' but the relation requires '{column}'.");
         }
     }
 
@@ -104,30 +118,59 @@ public sealed partial class PostgresRootedTables<TRoot>
             inputBindings[type].BindDirect(this, relation.ChangeRoute(type));
         if (graph == null) return;
         var plan = new PagePlan(this, graph.Version);
-        var execute = graph.Compile(new InputBinder(this, plan));
+        var execute = graph.Compile(new InputBinder<TDocument>(this, plan, relation));
         plan.Read(page => execute(page));
         composition = plan;
     }
 
-    sealed class InputBinder(PostgresRootedTables<TRoot> tables, PagePlan plan) : IRootedInputBinder<TRoot>
+    sealed class InputBinder<TDocument>(PostgresRootedTables<TRoot> tables, PagePlan plan,
+        RootedRelation<TDocument> relation) : IRootedInputBinder<TRoot> where TDocument : class
     {
         public ReadInput<TRoot, T, TKey> Bind<T, TKey>(RootedInputs<TRoot>.Source<T, TKey> source)
             where T : class where TKey : notnull
         {
-            var binding = (PhysicalInput<T>)tables.inputBindings[typeof(T)];
+            var registration = tables.inputBindings[typeof(T)];
             // Source constructors fix TKey to string or an exact pair. Resolve that distinction
             // once when binding, before reading any page or installing the store.
             object input;
-            if (binding.External)
+            if (registration is Callback<T> callback)
+            {
+                RequireSingleKey();
+                // Use the canonical traversal ID, never a CLR name or callback identity.
+                string id;
+                try
+                {
+                    id = relation.TraversalInput<T>().Value;
+                }
+                catch (ArgumentException error)
+                {
+                    throw new ArgumentException($"Use a named Input for {typeof(T)} without a unique traversal.", error);
+                }
+                input = plan.Callback(id, source.First.Compile(), callback.Read);
+            }
+            else
+            {
+                var binding = (PhysicalInput<T>)registration;
+                if (binding.External)
+                {
+                    RequireSingleKey();
+                    input = plan.External(binding.Name, source.First.Compile(), binding.Reader(source.First));
+                }
+                else if (source.Second != null)
+                    input = plan.Pairs(binding.Name, source.First, source.Second);
+                else
+                {
+                    binding.CheckColumn(Column(source.First));
+                    input = plan.Table(binding.Name, source.First, source.Exclude);
+                }
+            }
+
+            void RequireSingleKey()
             {
                 if (source.Second != null || source.Exclude != null)
                     throw new NotSupportedException("External inputs require a single key without a SQL exclusion.");
-                input = plan.External(binding.Name, source.First.Compile(), binding.Reader(source.First));
             }
-            else if (source.Second != null)
-                input = plan.Pairs(binding.Name, source.First, source.Second);
-            else
-                input = plan.Table(binding.Name, source.First, source.Exclude);
+
             var typed = (PostgresPageInput<T, TKey>)input;
             return (page, keys) => ((PostgresRootPage<TRoot>)page).Fetch(typed, root => keys(root));
         }

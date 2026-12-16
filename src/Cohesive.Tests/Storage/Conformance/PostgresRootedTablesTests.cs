@@ -43,6 +43,18 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [Fact]
+    public void RootedRegistrationsShareOneNamespaceAndValidateSingleKeys()
+    {
+        using var sql = new NpgsqlConnection();
+        var tables = PostgresRootedView.ForIndexedSources<ParentRow>(sql, "parents", 2)
+            .Table<ChildRow>("children", c => c.Id);
+        Assert.Throws<ArgumentException>(() => tables.Input<ChildRow>("other"));
+        Assert.Throws<ArgumentException>(() => tables.Bind<ChildRow>((_, _, _) => Task.FromResult<ChildRow[]>([])));
+        var mismatch = Assert.Throws<ArgumentException>(() => tables.Open("test", ParentPlan(), d => d.Id));
+        Assert.Contains("parent_id", mismatch.Message);
+    }
+
+    [Fact]
     public void RootedInputProviderReceivesTheRenamedOwnerPropertyAtOpen()
     {
         using var sql = new NpgsqlConnection();

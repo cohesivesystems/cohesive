@@ -1137,9 +1137,19 @@ and composite key lookups require SQL. A direct table remains eligible for
 batching and indexed reverse queries, including in a mixed plan.
 
 Keep `d => d.Id` for the output document key. Manual `Compose` needs the
-explicit root selector because it binds before Open. Existing explicit
-`Table` and `Bind` overloads remain available. Use `Input<T>("name")`
-for a table, omitting the optional reader instead of passing a null literal.
+explicit root selector because it binds before Open.
+
+Use `Input<T>("name")` for SQL and `Input<T>("name", provider)` for external reads.
+`Table` and `Bind` register in the same per-type registry. Adding a filter or
+composite join to a relation does not require replacing existing registrations.
+At Open, a single-key table selector must agree with the relation. For a pair,
+the relation supplies both lookup columns and supersedes the single selector.
+
+A derived `Bind` callback uses the unique traversal ID for persisted dependencies.
+Use a named `Input` when the physical source has no unique traversal, such as
+an intermediate source in a manual graph. Named providers and inferred callbacks
+have separate dependency identities. Rebuild when switching between them.
+External readers still require one key and cannot apply SQL exclusions.
 
 ### Delivering one change stream to several views
 
