@@ -87,6 +87,32 @@ fn deployment_admission_checks_the_exact_composition() {
     assert!(PostgresDeployment::load(artifact().as_bytes()).is_err());
 }
 
+#[test]
+fn reject_unroutable_partitions_before_connecting() {
+    let mut spec = storage_fixture();
+    let subject = spec["witnesses"][0]["obligation"]["subject"].clone();
+    spec["infrastructure"]["placements"] = json!([{
+        "resource":"primary","subject":subject,"components":["scope","identity"],"independent":[]
+    }]);
+    load(&spec).unwrap();
+    for bad in [
+        json!([]),
+        json!(vec!["identity"; infra::PARTITION_LIMIT + 1]),
+        json!(["scope",{"fixed":" "}]),
+        json!([{"fixed":"other"}]),
+        json!([{"field":"sku"}]),
+        json!(["identity", null]),
+    ] {
+        spec["infrastructure"]["placements"][0]["components"] = bad;
+        assert!(load(&spec).is_err());
+    }
+    spec["infrastructure"]["placements"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("components");
+    assert!(load(&spec).is_err());
+}
+
 #[tokio::test]
 async fn two_item_authorities_are_qualified_and_bound_by_name() {
     let mut spec = storage_fixture();
@@ -100,7 +126,7 @@ async fn two_item_authorities_are_qualified_and_bound_by_name() {
         let subject = witness["obligation"]["subject"].clone();
         let infra = &mut spec["infrastructure"];
         infra["placements"].as_array_mut().unwrap().push(json!({
-            "resource":name,"subject":subject,"independent":[]
+            "resource":name,"subject":subject,"components":["scope"],"independent":[]
         }));
         infra["resources"]
             .as_array_mut()
@@ -155,7 +181,7 @@ async fn live_storage_contract() {
     let bytes = artifact();
     let database = PostgresApplication::prepare(bytes.as_bytes(), &url).unwrap();
     database.initialize(stock()).await.unwrap();
-    exercise(&database.app, || Step::new(&database.pool)).await;
+    exercise(&database.app, || Step::new(&database)).await;
 
     // Fail publication after the tentative UPDATE. No state or receipt may leak.
     sqlx::query("ALTER TABLE cohesive.receipts ADD CONSTRAINT fault CHECK (instance <> 'fault')")
@@ -175,7 +201,7 @@ async fn live_storage_contract() {
         2
     );
     assert!(
-        Step::new(&database.pool)
+        Step::new(&database)
             .lookup(Occurrence::direct("fault"))
             .await
             .unwrap()
@@ -364,6 +390,23 @@ async fn live_mixed_replay() {
             .unwrap_err()
             .message()
             .contains("different intent")
+    );
+    // The same direct occurrence cannot move between two partitions of one authority.
+    let another = fresh.remotes["example/inventory"]
+        .snapshot()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(other, _)| *other != key)
+        .unwrap()
+        .0;
+    assert!(
+        fresh
+            .execute_step(id, index, &another, &one)
+            .await
+            .unwrap_err()
+            .message()
+            .contains("different authority")
     );
     assert!(
         fresh

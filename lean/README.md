@@ -901,8 +901,16 @@ continue an attempt on redelivery without owning a public admission queue.
 Choose the executor separately in [DurableFulfillment.lean](Examples/DurableFulfillment.lean).
 
 ```lean
+open scoped Cohesive.ExpressionSyntax
+open Cohesive.Infra Benchmark
+
 def journalInfra : Infrastructure := { localInfra with
   id := "fulfillment/durable"
+  revision := 2
+  placements := [
+    store InventoryItem (.postgres database) (partitionBy := .field (path% sku)),
+    store Reservation (.postgres database)
+      (partitionBy := .pair (.fixed "line") (.pair (.field (path% partition)) (.field (path% id))))]
   processes := .postgres database
   admission := { capacity := 1000 } }
 

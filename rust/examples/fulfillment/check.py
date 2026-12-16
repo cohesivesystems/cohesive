@@ -201,7 +201,7 @@ def main():
                 assert url not in result.stdout + result.stderr
                 assert result.returncode == (1 if durable or creation or drift else 0), result.stderr
                 report = json.loads(result.stdout)
-                assert report["profile"] == "postgres-receipts/1"
+                assert report["profile"] == "postgres-receipts/2"
                 expected = json.loads(artifact.read_bytes())
                 assert report["deployment"]["fingerprint"] == expected["sha256"]
                 assert report["deployment"]["infrastructure"] == expected["model"]["infrastructure"]

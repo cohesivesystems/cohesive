@@ -60,8 +60,8 @@ def exercise(args, tmp, artifact, serve, send, postgres):
             sql("DROP TRIGGER interrupt ON cohesive.invocations;")
             if missing:
                 # Re-reading the first task after restart would now incorrectly reserve stock.
-                sql("""INSERT INTO cohesive.entities(root,key,body) VALUES
-                    ('example/order','A','{"id":"A","partition":"local","status":"Draft"}')""")
+                sql("""INSERT INTO cohesive.entities(root,key,route,body) VALUES
+                    ('example/order','A',ARRAY['local'],'{"id":"A","partition":"local","status":"Draft"}')""")
             for _ in range(2):
                 with serve(args, tmp, url, None, artifact, crash=True) as base:
                     # Recovery must not depend on a duplicate submission.

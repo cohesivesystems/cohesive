@@ -66,7 +66,7 @@ impl Binding {
             && (connection != &self.primary.connection
                 || !app.receipts.as_ref().is_some_and(|r| r.durable)
                 || self.primary.durability != Durability::Synchronous
-                || !i.placements.is_empty()
+                || i.placements.iter().any(|p| p.resource != *connection)
                 || i.admission.accept_loss.is_some())
         {
             gaps.push(Gap::SchedulerUnavailable);

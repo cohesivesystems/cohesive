@@ -70,7 +70,7 @@ def qualify (target : IR.Ref) (needs : List Feature) (candidates : List Binding)
 /-- A repeatable distance query requires both premises. -/
 def repeatable : List Feature := [.sideEffectFree, .pinnedDataset]
 
-/-- One dedicated conditional item in the emulator profile. -/
+/-- An emulator authority with one conditional item per physical partition. -/
 structure Cosmos where
   /-- Provider and logical connection, independently of placement. -/
   offer : Offer
@@ -80,7 +80,7 @@ structure Cosmos where
   container : String
   /-- Maximum number of remote rows acquired per query. -/
   rows : Nat
-  /-- Maximum encoded remote response size. -/
+  /-- Scan byte budget shared by partition reads and revalidation. -/
   bytes : Nat
   deriving Lean.ToJson
 

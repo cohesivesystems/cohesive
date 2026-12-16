@@ -246,10 +246,11 @@ cohesive build Examples/BenchmarkApplication.lean application.cohesive
 cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
 ```
 
-The fulfillment binary requires a `postgres-serial/3` deployment. Rebuild
+The fulfillment binary requires a `postgres-serial/4` deployment. Rebuild
 bundles with `bash rust/package.sh` and initialize fresh disposable stores.
-This profile replaces `.serialReplay` with `.hostLocal` and `.automaticRecovery`
-with `.postgres database`. Previous deployment artifacts must be rebuilt.
+This profile carries [ordered partition components](../../../lean/design/Storage.md#executable-partitions).
+The durable example stores inventory by SKU and reservations by a tuple of
+literal tag, scope and ID while keeping the same PostgreSQL journal.
 The storage pin includes the coordinator, secondary resources and placements
 alongside the application and partition. Only the journal pins admission
 capacity. Bump the infrastructure revision when changing the declaration. Deploy reviewed artifacts through a trusted channel.
@@ -354,8 +355,8 @@ COHESIVE_ADDR=127.0.0.1:8080 ./fulfillment benchmark.cohesive
 Setup validates rows and reservation references before publication. Repeating
 setup fails. The host verifies the artifact digest, partition and schema
 format, the required primary keys, and logged tables and synchronization for
-the durable profile. Use a fresh database for format 2. No migration from the
-earlier host-supplied creation mappings is provided.
+the durable profile. Use a fresh database for format 3 and the `postgres-receipts/2`
+qualification profile. There is no automatic migration of rows or receipts.
 The [local API](../../../lean/Examples/Benchmark.lean) supplies the `order`,
 `stock` and `reservation` method names used by the [seed importer](seed.rs).
 HTTP workflow dispatch is independent of these aliases. See the
@@ -421,7 +422,7 @@ failed. An empty array qualifies that rule under its stated assumptions.
 
 | Requirement | Example gap | Operator response |
 | --- | --- | --- |
-| `create-if-absent` and both receipt profiles | `entityKey` | Restore the immediate primary key on `(root, key)` after reconciling duplicates. |
+| `create-if-absent` and both receipt profiles | `entityKey` | Restore the immediate primary key on `(root, route, key)` after reconciling duplicates. |
 | Both receipt profiles | `deploymentPin` or `writable` | Select the matching initialized database and a read-write session. |
 | `durable-receipts` | `loggedReceipts`, `fsync` or `synchronousCommit` | Check for lost decisions before restoring logged storage and synchronous local commits. |
 

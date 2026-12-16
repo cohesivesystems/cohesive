@@ -38,7 +38,7 @@ with native database clients misleading.
 
 ## Inspect the storage proof
 
-The `postgres-serial/3` deployment profile separates the list of resources
+The `postgres-serial/4` deployment profile separates the list of resources
 from entity placements. The application still owns its semantic demands.
 [Mixed.lean](../../lean/Examples/Mixed.lean) changes only the deployment.
 
@@ -110,14 +110,14 @@ Supply `COHESIVE_POSTGRES_URL` and `COHESIVE_INVENTORY_PORT` for
 `mixed.cohesive`. The PostgreSQL-only artifact rejects an extra inventory binding.
 
 * PostgreSQL owns orders, reservations, workflow invocations and their local
-  receipts. A logged route table pins each direct command occurrence to one root
+  receipts. A logged route table pins each direct command occurrence to one root and key
   before dispatch. A failed dispatch can leave a route claim. Retry with the
   original identity and intent. Workflow identity is already pinned on admission.
-* The [Cosmos adapter](../src/host/postgres/cosmos.rs) owns inventory. One
-  dedicated item holds the deployment pin, ordered rows, version and all
-  inventory receipts. A conditional replacement publishes the state and receipt
-  together. A lost response leaves the outcome unknown until the caller retries
-  the same occurrence. A matching receipt returns the original decision and events.
+* The [Cosmos adapter](../src/host/postgres/cosmos.rs) owns inventory.
+  Each physical partition holds one conditional item with its pin, rows,
+  version and receipts. Lookup and evaluation share one observation.
+  Its ETag fences publication. A lost reply requires replay with the same
+  occurrence and intent. Changing the SKU cannot evade the original receipt.
 * The application author opts `details` into independent observations.
   This consent travels in the deployment and needs review when changing placement.
   Rust checks actual scan operators against the exact query revisions. The two
@@ -126,14 +126,33 @@ Supply `COHESIVE_POSTGRES_URL` and `COHESIVE_INVENTORY_PORT` for
   The mixed example caps the remote input at 1,000 rows and 1 MiB including
   receipts, with 20,000 rows total. Exceeding a limit fails the operation.
 
+The runner exercises the original scope placement and repeats G0 with
+[identity](../../lean/Examples/BySku.lean) and
+[composite](../../lean/Examples/ByScopeSku.lean) inventory routing.
+The gateway uses one string partition path. It passes through the raw SKU
+or the compact JSON array string for the ordered tuple. A dedicated container
+per authority prevents aliasing between independently configured layouts.
+
+For routes containing identity, setup writes one item per SKU, then creates
+an immutable directory in the application scope. The host checks and caches
+that ordered list on first access. A regular point lookup reads one item.
+An unknown SKU returns absence. A missing or misrouted member fails the read.
+For multiple items a scan reads them in directory order twice and requires
+all ETags to agree across passes. This relies on current point observations,
+ETags that change on each replacement and no deletion or reseeding. A changing
+scan fails without returning a prefix. The directory has its own bounded read.
+For N > 1 members the per-item limit is `floor(bytes / (2 × N))`,
+reserving room for the second pass. Writes reserve
+256 bytes for response overhead and fail when an item runs out of space.
+Unused capacity in another partition cannot cover a hot SKU.
+
 The two-account Rust test checks admission and binding order with a lazy pool.
 The live emulator run exercises one Cosmos authority and PostgreSQL.
 
 This follows the routing in [Aspire First](../../eng/examples/aspire-first/PostgresCosmosWorker/PostgresCosmosStorage.cs).
 The [C# Cosmos adapter](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosEntityOutboxRepository.cs)
-uses a transactional batch. The prototype serializes updates to a single item
-and retains receipts until the byte limit blocks further writes. It supports
-one fixed partition and pre-seeded remote rows. Initialization across stores
+uses a transactional batch. The prototype requires pre-seeded remote rows
+and serializes updates within each physical partition. Initialization across stores
 can leave a remote item if the PostgreSQL commit fails. Recreate both disposable
 stores in that case. There is no distributed transaction, cross-source snapshot,
 remote foreign key enforcement or recovery scheduler.

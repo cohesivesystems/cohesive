@@ -27,7 +27,7 @@ inductive Component where
   /-- Entity-local identifier. -/
   | identity
   /-- Literal provider key. -/
-  | fixed (value : String)
+  | fixed : String → Component
   deriving BEq, Lean.ToJson, Repr
 
 /-- Routing failures precede adapter selection and any external access. -/
@@ -36,7 +36,7 @@ inductive RoutingError where
   | pointNeedsField (path : List String)
   /-- The requested key or observation belongs to another logical partition. -/
   | outsideScope
-  /-- The portable profile cannot address this scope or ID. -/
+  /-- The storage profile cannot address this scope or opaque ID. -/
   | invalidKey
   /-- Empty physical partition components are unsupported. -/
   | emptyComponent
@@ -78,7 +78,7 @@ theorem Partition.stable (entity : Entity s) (p : Partition s.shape) (row : Reco
 private def address (scope : String) (key : EntityKey entity)
     (route : Except RoutingError (List Component)) : Except RoutingError (List String) := do
   unless key.partition == scope do throw .outsideScope
-  unless Get.validPartition scope && Get.validPartition key.id do throw .invalidKey
+  unless Get.validPartition scope && !key.id.trimAscii.isEmpty && !key.id.contains '\x00' do throw .invalidKey
   return (← route).map fun
     | .scope => key.partition
     | .identity => key.id

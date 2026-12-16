@@ -27,7 +27,7 @@ def itemRules : List ItemRule :=
   let atomic : ItemRule := {
     requirement := .«atomic-receipts»
     features := [.conditionalReceipt, .boundedRead]
-    assumptions := ["All writers use one dedicated item and retain receipts throughout the retry horizon."] }
+    assumptions := ["Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions."] }
   [atomic, { atomic with
     requirement := .«durable-receipts»
     features := atomic.features ++ [.retainedReceipts]

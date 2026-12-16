@@ -13,7 +13,10 @@ namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/3"
+def deploymentProfile := "postgres-serial/4"
+
+/-- Bound the number of ordered inputs expanded for one physical address. -/
+def partitionLimit : Nat := 8
 
 /-- Maximum retained polling identities per host, including completed operations. -/
 def admissionLimit : Nat := 100000
@@ -50,7 +53,7 @@ structure Postgres where
 inductive Resource where
   /-- Coordinator and default storage authority. -/
   | postgres : Postgres → Resource
-  /-- One independently hosted inventory-style item. -/
+  /-- An independently hosted root with conditional items. -/
   | cosmos : Realization.Cosmos → Resource
   deriving Lean.ToJson
 
@@ -65,6 +68,8 @@ structure Placement where
   subject : IR.Ref
   /-- Logical name within this deployment. -/
   resource : String
+  /-- Ordered physical key, derived from the scoped logical address. -/
+  components : List Storage.Component
   /-- Queries accepting independent observations from this authority. -/
   independent : List IR.Ref
   deriving Lean.ToJson
@@ -259,9 +264,17 @@ private def Deployment.resolveStorage (d : Deployment) :
   let routes ← decisions.mapM fun choice => do
     let some resource := i.resources.find? (·.name == choice.resource)
       | throw (.missingResource choice.subject choice.resource)
-    -- The current host addresses both adapters by the application scope.
-    -- Only erase a literal if it is identical to that scope.
-    unless choice.components == [.scope] || choice.components == [.fixed choice.scope] do
+    -- Both adapters preserve component boundaries. Literal tags use the
+    -- same character set as a portable scope. A standalone fixed partition
+    -- must still be the bound scope of this profile.
+    let valid := choice.components.all fun
+      | .fixed value => Get.validPartition value
+      | _ => true
+    let supported := match choice.components with
+      | [] => false
+      | [.fixed value] => value == choice.scope
+      | parts => parts.length ≤ partitionLimit
+    unless valid && supported do
       throw (.unsupportedPartition choice)
     if choice.resource == pg.connection && !choice.independent.isEmpty then
       throw (.unexpectedConsent choice.subject)
@@ -290,8 +303,10 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
       | throw s!"{need.subject.id}: unresolved storage obligation"
     resource.discharge need
   let placements := routes.filterMap fun
-    | (_, .postgres _) => none
-    | (c, .cosmos _) => some (Placement.mk c.subject c.resource c.independent)
+    | (c, r) =>
+      let parts := if c.components == [.fixed c.scope] then [.scope] else c.components
+      if (r matches .postgres _) && parts == [.scope] then none
+      else some (Placement.mk c.subject c.resource parts c.independent)
   return ({ d.infrastructure with placements }, ws)
 
 /-- Compile the static part of the assurance report independently of live observations. -/
@@ -323,6 +338,7 @@ def Deployment.exportVerified (d : Deployment) : IO Unit := do
   let (infra, ws) ← IO.ofExcept d.prepare
   let (linked, program) ← d.application.verifiedDefinition
   for p in infra.placements do
+    if infra.coordinator?.any (·.connection == p.resource) then continue
     let actual := linked.queries.toList.filterMap fun q =>
       if scans p.subject q.definition.plan then some q.target else none
     unless actual.length == p.independent.length && actual.all (p.independent.contains ·) do

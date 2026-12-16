@@ -11,13 +11,13 @@ namespace Cohesive.Infra
 open Portable.IR
 
 /-- The selected adapter and revision of the construction, independent of the application. -/
-def postgresProfile := "postgres-receipts/1"
+def postgresProfile := "postgres-receipts/2"
 
 /-- Positive observations required from the selected deployment. Absence fails closed. -/
 inductive Check where
   /-- Exactly one pin matches the application digest, partition and storage layout. -/
   | deploymentPin
-  /-- Every subject has an immediate primary key on root and local identity. -/
+  /-- Every subject has an immediate primary key on root, physical components and local identity. -/
   | entityKey
   /-- Every receipt has an immediate primary key on instance and step. -/
   | receiptKey

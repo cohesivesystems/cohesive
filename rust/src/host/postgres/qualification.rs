@@ -72,7 +72,7 @@ impl StorageQualification {
 // LEFT JOIN keeps a missing or replaced table visible as failed evidence.
 const TABLES: &str = "
     WITH required(name, keys) AS (VALUES
-        ('entities', ARRAY['root','key']), ('receipts', ARRAY['instance','step']),
+        ('entities', ARRAY['root','route','key']), ('receipts', ARRAY['instance','step']),
         ('invocations', ARRAY['instance']), ('direct_routes', ARRAY['instance']),
         ('deployment', ARRAY[]::text[]))
     SELECT r.name, c.oid IS NOT NULL AND (cardinality(r.keys) = 0 OR EXISTS (

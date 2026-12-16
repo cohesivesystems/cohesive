@@ -3,9 +3,15 @@ import Examples.Shared.LocalInfra
 /-! Require durable acceptance in the application. Bind the dispatcher and its
 journal to the provisioned PostgreSQL coordinator in the deployment. -/
 open Cohesive.Infra Benchmark
+open scoped Cohesive.ExpressionSyntax
 
 def journalInfra : Infrastructure := { localInfra with
   id := "fulfillment/durable"
+  revision := 2
+  placements := [
+    store InventoryItem (.postgres database) (partitionBy := .field (path% sku)),
+    store Reservation (.postgres database)
+      (partitionBy := .pair (.fixed "line") (.pair (.field (path% partition)) (.field (path% id))))]
   processes := .postgres database
   admission := { capacity := 1000 } }
 

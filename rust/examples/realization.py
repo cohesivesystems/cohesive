@@ -142,7 +142,7 @@ def emulator():
 
 
 class Gateway:
-    """Test-only transport for point reads and conditional writes on one dedicated item.
+    """Test-only transport for point reads and conditional writes on dedicated items.
     No business logic, state cache, or receipt implementation lives in this fixture.
     """
     def __init__(self, port):
@@ -155,9 +155,10 @@ class Gateway:
         self.base = 'dbs/inventory/colls/stock'
         self.item = self.base + '/docs/aggregate'
         self.reads = 0
+        self.fault = None
         self.lose_reply = False
 
-    def call(self, verb, kind, resource, body=None, etag=None):
+    def call(self, verb, kind, resource, body=None, etag=None, partition='local'):
         date = formatdate(usegmt=True)
         signed = f'{verb.lower()}\n{kind}\n{resource}\n{date.lower()}\n\n'.encode()
         mac = base64.b64encode(hmac.digest(self.key, signed, 'sha256')).decode()
@@ -165,7 +166,7 @@ class Gateway:
                    'Authorization': quote('type=master&ver=1.0&sig=' + mac, safe=''),
                    'Content-Type': 'application/json'}
         if kind == 'docs':
-            headers['x-ms-documentdb-partitionkey'] = '["local"]'
+            headers['x-ms-documentdb-partitionkey'] = json.dumps([partition], separators=(',', ':'))
         if etag is not None:
             headers['If-Match'] = etag
         url = resource
@@ -176,28 +177,36 @@ class Gateway:
             client.request(verb, '/' + url, encode(body) if body else None, headers)
             response = client.getresponse()
             raw = response.read()
-            assert response.status in (200, 201, 409, 412), (verb, url, response.status, raw[:240])
+            assert response.status in (200, 201, 404, 409, 412), (verb, url, response.status, raw[:240])
             return response.status, json.loads(raw) if raw else {}
         finally:
             client.close()
 
-    def read(self):
+    def read(self, partition='local', item='aggregate'):
         self.reads += 1
-        return self.call('GET', 'docs', self.item)[1]
+        code, doc = self.call('GET', 'docs', self.base + '/docs/' + item, partition=partition)
+        return doc if code == 200 else None
 
     def __call__(self, path, body):
-        address = body if path == '/read' else body['address']
-        if address != dict(database='inventory', container='stock', partition='local',
-                           provider=dict(id='cosmos/local', revision=1), connection='inventory'):
+        address = dict(body if path == '/read' else body['address'])
+        partition = address.pop('partition')
+        name = address.pop('item', 'aggregate')
+        if name not in ('directory', 'aggregate') or address != dict(
+                database='inventory', container='stock',
+                provider=dict(id='cosmos/local', revision=1), connection='inventory'):
             return 400, {}
         if path == '/read':
-            document = self.read()
+            document = self.read(partition, name)
+            if document is None:
+                return 404, {}
+            if self.fault and name == 'aggregate':
+                return self.fault(partition, document)
             return 200, dict(etag=document['_etag'], value=document['value'])
         assert path == '/write'
         etag = body['etag']
-        item = dict(id='aggregate', partitionKey='local', value=body['value'])
+        item = dict(id=name, partitionKey=partition, value=body['value'])
         code, _ = self.call('POST' if etag is None else 'PUT', 'docs',
-                            self.base if etag is None else self.item, item, etag)
+                            self.base if etag is None else self.base + '/docs/' + name, item, etag, partition)
         if self.lose_reply and code == 200:
             self.lose_reply = False
             return 503, {}  # Provider committed but the client sees an ambiguous outcome.
@@ -205,7 +214,13 @@ class Gateway:
 
 
 def mixed(evals):
-    args = argparse.Namespace(host=BIN / 'fulfillment', artifact=TARGET / 'mixed.cohesive')
+    for profile in ('mixed', 'bysku', 'byscopesku'):
+        exercise_mixed(evals, profile)
+
+
+def exercise_mixed(evals, profile):
+    args = argparse.Namespace(host=BIN / 'fulfillment', artifact=TARGET / f'{profile}.cohesive')
+    slot = 0 if profile == 'mixed' else 1
     primary = json.loads((TARGET / 'benchmark.cohesive').read_bytes())
     secondary = json.loads(args.artifact.read_bytes())
     assert primary['model']['program'] == secondary['model']['program']
@@ -230,15 +245,15 @@ def mixed(evals):
             # for the single-authority serial journal.
             reject(lambda i, w: i.update(processes={"postgresJournal": "primary"},
                                          admission={"capacity": 1000}), b'schedulerUnavailable')
-            reject(lambda i, w: i['placements'][0].update(independent=[]), b'explicit independent')
-            reject(lambda i, w: i['placements'][0]['independent'][0].update(revision=99), b'explicit independent')
+            reject(lambda i, w: i['placements'][slot].update(independent=[]), b'explicit independent')
+            reject(lambda i, w: i['placements'][slot]['independent'][0].update(revision=99), b'explicit independent')
             reject(lambda i, w: i['resources'][1]['cosmos'].update(rows=0), b'invalid secondary')
-            reject(lambda i, w: i['placements'][0]['subject'].update(revision=99), b'incompatible')
+            reject(lambda i, w: i['placements'][slot]['subject'].update(revision=99), b'incompatible')
             reject(lambda i, w: i['resources'][1]['cosmos']['offer'].update(
                 provides=['conditionalReceipt', 'boundedRead']), b'retainedReceipts')
-            reject(lambda i, w: i['placements'].append(i['placements'][0]), b'ambiguous placement')
+            reject(lambda i, w: i['placements'].append(i['placements'][slot]), b'ambiguous placement')
             reject(lambda i, w: i['resources'].append(i['resources'][1]), b'duplicate resource')
-            reject(lambda i, w: i['placements'][0].update(resource='lost'), b'missing resource')
+            reject(lambda i, w: i['placements'][slot].update(resource='lost'), b'missing resource')
             reject(lambda i, w: i.update(placements=[]), b'unused resource')
             reject(lambda i, w: w.pop(), b'witness mismatch')
             reject(lambda i, w: w[2].update(resource='primary'), b'witness mismatch')
@@ -251,10 +266,19 @@ def mixed(evals):
             assert not gateway.reads
             run = check.visible(evals, tmp)
             os.environ['COHESIVE_INVENTORY_PORT'] = port
-            with check.serve(args, tmp, url, run('--seed')) as base:
-                stale = gateway.read()
+            seed = run('--seed')
+            keys = [row['sku'] for row in seed['inventory']]
+            partitions = {'mixed': ['local'], 'bysku': keys,
+                          'byscopesku': [encode(['local', k]).decode() for k in keys]}[profile]
+            with check.serve(args, tmp, url, seed) as base:
+                stale = gateway.read(partitions[0])
+                assert stale and stale['partitionKey'] == partitions[0]
+                if profile != 'mixed':
+                    assert gateway.read('local', 'directory')['value']['keys'] == keys
+                    assert sql("SELECT bool_and(route=ARRAY[key]) FROM cohesive.entities WHERE root='example/order'") == 't'
+                    assert sql("SELECT bool_and(route=ARRAY['local',key]) FROM cohesive.entities WHERE root='example/reservation'") == 't'
                 answers = run(base)
-                print(f'Mixed PostgreSQL/Cosmos public G0 passed ({len(answers)} observations)')
+                print(f'Mixed PostgreSQL/Cosmos {profile} public G0 passed ({len(answers)} observations)')
             result = inspect(args.artifact)
             assert result.returncode == 0, result.stderr
             report = json.loads(result.stdout)
@@ -265,17 +289,51 @@ def mixed(evals):
             assert sql("SELECT count(*) FROM cohesive.entities WHERE root='example/inventory';") == '0'
             assert sql("SELECT count(*) FROM cohesive.receipts WHERE root='example/inventory';") == '0'
             assert int(sql("SELECT count(*) FROM cohesive.receipts;")) > 0
-            doc = gateway.read()
-            receipts = doc['value']['receipts']
+            docs = [gateway.read(k) for k in partitions]
+            receipts = [r for d in docs for r in d['value']['receipts']]
             assert receipts and all(r['root']=='example/inventory' for _, _, r in receipts)
-            assert doc['value']['version'] == len(receipts) + 1
+            for index, (partition, doc) in enumerate(zip(partitions, docs)):
+                assert doc['partitionKey'] == partition
+                payload = doc['value']
+                assert payload['version'] == len(payload['receipts']) + 1
+                if profile != 'mixed':
+                    (key, row), = payload['rows']
+                    assert key == row['sku'] == keys[index]
+                    assert all(r['key'] == key for _, _, r in payload['receipts'])
             code, _ = gateway.call('PUT', 'docs', gateway.item,
-                dict(id='aggregate', partitionKey='local', value=stale['value']), stale['_etag'])
-            assert code == 412 and gateway.read() == doc, code
-            print(f"Verified ownership, {len(receipts)} remote receipts and stale ETag rejection")
+                dict(id='aggregate', partitionKey=partitions[0], value=stale['value']),
+                stale['_etag'], partitions[0])
+            assert code == 412 and gateway.read(partitions[0]) == docs[0], code
+            print(f"Verified partition count {len(docs)}, {len(receipts)} remote receipts and stale ETag rejection")
             gateway.lose_reply = True
             check.qualify("live_mixed_replay", url, args.artifact)
-            assert not gateway.lose_reply and gateway.read()['value']['version'] == doc['value']['version'] + 1
+            after = [gateway.read(k) for k in partitions]
+            assert not gateway.lose_reply
+            assert sum(d['value']['version'] for d in after) == sum(d['value']['version'] for d in docs) + 1
+            if profile != 'mixed':
+                # A directory member cannot disappear, resolve to a sibling,
+                # or change between the two passes of a bounded scan.
+                for mode, reason in [('missing', b'read unavailable'), ('sibling', b'wrong Cosmos scope'),
+                                     ('changed', b'snapshot changed')]:
+                    first_reads = 0
+
+                    def fault(partition, document):
+                        nonlocal first_reads
+                        if partition == partitions[0]:
+                            first_reads += 1
+                            if mode == 'missing':
+                                return 404, {}
+                            if mode == 'sibling':
+                                document = after[1]
+                            if mode == 'changed' and first_reads == 2:
+                                document['_etag'] += '-changed'
+                        return 200, dict(etag=document['_etag'], value=document['value'])
+
+                    gateway.fault = fault
+                    denied = inspect(args.artifact)
+                    assert denied.returncode and reason in denied.stderr, denied.stderr
+                gateway.fault = None
+                print("Missing, misrouted and changing Cosmos partitions rejected")
             sql("ALTER TABLE cohesive.direct_routes SET UNLOGGED;")
             drift = inspect(args.artifact)
             assert b'loggedInvocations' in drift.stdout, drift.stderr

@@ -70,9 +70,9 @@ scan operators, including correlated children. See the
 | --- | --- | --- | --- |
 | `.field (path% partition)` on inventory | Logical scope | Logical scope | Supported |
 | `.fixed "local"` | Literal after scope check | Same literal | Only when equal to application scope |
-| `.field (path% sku)` on inventory | SKU | Entity ID | `unsupportedPartition` |
+| `.field (path% sku)` on inventory | SKU | Entity ID | Supported |
 | `.field (path% sku)` on reservation | SKU | Missing | `pointNeedsField ["sku"]` |
-| `.pair (.field (path% partition)) (.field (path% id))` on reservation | Both components | Scope and ID | `unsupportedPartition` |
+| `.pair (.field (path% partition)) (.field (path% id))` on reservation | Both components | Scope and ID | Supported |
 
 Only required text fields can be selected. Paths preserve segment boundaries.
 Pairs keep an ordered list of components, so a provider can later define an
@@ -82,14 +82,58 @@ address. This includes rejecting an observation from another scope even if
 the physical key is fixed. [Routing examples](../Examples/Proofs/Storage.lean)
 exercise both directions and the rejection cases.
 
-The current `postgres-serial/3` protocol derives the physical partition from
-the scope. Lean projects equivalent coordinator choices to the implicit
-default and exports only the remote placements. The executable artifact
-pins effective behavior. Source provenance remains visible in the Lean
-plan. Admitting another route requires an explicit host protocol, independent
-Rust validation, migration rules and qualification of reads, writes,
-receipts, replay and scans. A full decision route carrying a path partition
-remains a separate operation. This model does not authenticate callers.
+## Executable partitions
+
+[BySku](../Examples/BySku.lean) and [ByScopeSku](../Examples/ByScopeSku.lean)
+use the same [placement declaration](../Examples/Shared/MixedInfra.lean).
+Order IDs route PostgreSQL orders, and the pair of scope and reservation ID
+routes PostgreSQL reservations. Only the inventory expression changes.
+
+```lean
+import Examples.Shared.MixedInfra
+
+open scoped Cohesive.ExpressionSyntax
+
+def bySku := Benchmark.partitioned "fulfillment/by-sku" (.field (path% sku))
+def byScopeSku := Benchmark.partitioned "fulfillment/by-scope-sku"
+  (.pair (.field (path% partition)) (.field (path% sku)))
+```
+
+For SKU `X` in scope `local`, the first expression produces one component
+`["X"]` and the second produces `["local","X"]`. Components retain their
+original order. Up to eight components are supported. Fixed tags inside a
+tuple must use portable scope characters. A standalone literal must equal
+the application scope and lowers to the scope selector. Row-only fields
+still fail point admission. The fixed logical scope remains in the model,
+row check, lock identity and storage pin even for an identity-only route.
+A separate full decision route can carry a path partition. This model
+does not authenticate callers.
+
+The `postgres-serial/4` deployment carries the ordered components on each
+explicit placement. A default coordinator scope route can be omitted.
+The [generated codec](../Codegen/Codecs.lean) projects the same closed
+component type and arity limit into Rust. The [host](../../rust/src/plan/realization.rs)
+checks arity, literals, exact subjects, authority and consent before connecting.
+A changed placement invalidates the storage pin. Rebuild older deployments
+and provision new stores. There is no in-place repartition or journal migration.
+
+| Target | Physical representation | Consistency boundary |
+| --- | --- | --- |
+| PostgreSQL | Ordered `text[]` in the primary key `(root, route, key)` | One transaction publishes state and its receipt. Serial commands lock the logical address. |
+| Cosmos emulator | One string at `/partitionKey`. Scalars stay raw and tuples use compact JSON array strings. | One conditional item holds a partition's rows and receipts. Each partition has its own ETag. |
+
+PostgreSQL uses a composite index in the existing table. Table sharding
+and native hierarchical Cosmos keys remain future adapter choices.
+[Durable fulfillment](../Examples/DurableFulfillment.lean) uses both identity
+and tagged composite placement with a PostgreSQL journal. All authorities
+must still be on the coordinator for automatic recovery.
+
+A keyed Cosmos root stores an immutable ordered directory of its seed IDs.
+Unknown IDs give absence. A missing directory member fails the operation.
+The [emulator profile](../../rust/examples/REALIZATION.md#two-storage-authorities)
+describes the two-pass scan, provider assumptions, capacity allocation and
+failure cases. A changing item aborts the scan. The independent PostgreSQL
+and Cosmos observations may be from different instants.
 
 ## Reconciliation with C# and Aspire First
 
@@ -105,12 +149,19 @@ remains a separate operation. This model does not authenticate callers.
   Arbitrary host callbacks cannot cross the portable boundary. The
   [lookup tests](../../src/Cohesive.Tests/Api/ServiceLookupBindingTests.cs)
   illustrate the cost of assuming a point route exists.
+- [PostgreSQL mapping](../../src/adapters/Cohesive.Adapters.Postgres/PostgresEntityRepositoryMappingBuilder.cs)
+  supports `PartitionByIdentity` for a globally keyed table. This host keeps
+  identity unique inside its single pinned logical scope. The
+  [Cosmos tests](../../src/Cohesive.Tests/Cosmos/CosmosFixedPlacementTests.cs)
+  distinguish dynamic routes from evidence of fixed placement. The
+  [commit tests](../../src/Cohesive.Tests/Storage/Conformance/EntityTransitionCommitProtocolTests.cs)
+  inform conditional conflict, lost response and exact replay checks.
 - [Aspire First](../../eng/examples/aspire-first/PostgresCosmosWorker/PostgresCosmosStorage.cs)
   puts orders and reservations in PostgreSQL. Its
   [Cosmos binding](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosEntityStorageBinding.cs)
   validates the native partition path and uses bounded acquisition. Its limits
   cover enumeration, keys, chunks and pages. The Rust emulator profile uses
-  a single conditional item for pre-seeded inventory and its receipts, with
-  row and byte limits. It has no native multi-item batch, per-SKU partitioning,
+  one conditional item per inventory partition, with row and byte limits.
+  It has no native multi-item batch,
   remote creation, remote serialized commands or mixed-store recovery journal.
   Local emulator checks cannot establish live Azure guarantees.

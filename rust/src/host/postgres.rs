@@ -35,6 +35,7 @@ mod http;
 pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
 mod concurrency;
+mod partition;
 mod qualification;
 mod recovery;
 #[cfg(test)]
@@ -56,6 +57,7 @@ pub struct PostgresApplication {
     pool: PgPool,
     rules: Vec<infra::Rule>,
     sources: Sources,
+    partitions: BTreeMap<String, Vec<infra::Component>>,
     deployment: Option<Binding>,
     remotes: BTreeMap<String, cosmos::Remote>,
 }
@@ -108,6 +110,11 @@ impl PostgresApplication {
             app,
             pool,
             sources,
+            partitions: deployment
+                .iter()
+                .flat_map(|d| &d.infrastructure.placements)
+                .map(|p| (p.root_id().to_owned(), p.components.clone()))
+                .collect(),
             rules,
             deployment,
             remotes: BTreeMap::new(),
@@ -120,7 +127,7 @@ impl PostgresApplication {
     }
 
     fn pin(&self) -> Json {
-        let mut pin = json!({"model":self.app.revision,"partition":self.app.partition,"format":2});
+        let mut pin = json!({"model":self.app.revision,"partition":self.app.partition,"format":3});
         if let Some(binding) = &self.deployment {
             // Changes to queue settings do not invalidate durable rows. Changes to
             // an authority, its connection or its placements require fresh storage.
@@ -152,7 +159,8 @@ impl PostgresApplication {
             if self.remotes.contains_key(&root) {
                 secondary.entry(root).or_default().push((id, body));
             } else {
-                values.push(json!({"root":root,"key":id,"body":body}));
+                values
+                    .push(json!({"root":root,"key":id,"route":self.route(&root,&id),"body":body}));
             }
         }
         let mut tx = self.pool.begin().await.map_err(database)?;
@@ -183,8 +191,9 @@ impl PostgresApplication {
           CREATE TABLE cohesive.deployment (pin jsonb NOT NULL);
           CREATE TABLE cohesive.entities (
             root text COLLATE \"C\" NOT NULL, key text COLLATE \"C\" NOT NULL, body jsonb NOT NULL,
+            route text[] COLLATE \"C\" NOT NULL,
             version bigint NOT NULL DEFAULT 1 CHECK (version > 0),
-            ordinal bigint GENERATED ALWAYS AS IDENTITY, PRIMARY KEY(root,key));
+            ordinal bigint GENERATED ALWAYS AS IDENTITY, PRIMARY KEY(root,route,key));
           CREATE TABLE cohesive.invocations (
             instance text COLLATE \"C\" PRIMARY KEY, workflow text NOT NULL, input jsonb NOT NULL,
             outcome text);
@@ -205,8 +214,8 @@ impl PostgresApplication {
             .await
             .map_err(database)?;
         sqlx::query(
-            "INSERT INTO cohesive.entities(root,key,body)
-            SELECT root,key,body FROM jsonb_to_recordset($1) AS t(root text,key text,body jsonb)",
+            "INSERT INTO cohesive.entities(root,key,route,body)
+            SELECT root,key,route,body FROM jsonb_to_recordset($1) AS t(root text,key text,route text[],body jsonb)",
         )
         .bind(Json::Array(values))
         .execute(&mut *tx)
@@ -217,7 +226,7 @@ impl PostgresApplication {
             // route before dispatch so a lost response cannot be retried elsewhere.
             sqlx::query(
                 "CREATE TABLE cohesive.direct_routes (
-                instance text COLLATE \"C\" PRIMARY KEY, root text COLLATE \"C\" NOT NULL)",
+                instance text COLLATE \"C\" PRIMARY KEY, root text COLLATE \"C\" NOT NULL, key text COLLATE \"C\" NOT NULL)",
             )
             .execute(&mut *tx)
             .await
@@ -253,12 +262,15 @@ impl PostgresApplication {
         let value: Option<Json> = if let Some(remote) = self.remotes.get(&plan.entity) {
             remote.point(key).await?
         } else {
-            sqlx::query_scalar("SELECT body FROM cohesive.entities WHERE root=$1 AND key=$2")
-                .bind(&plan.entity)
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(database)?
+            sqlx::query_scalar(
+                "SELECT body FROM cohesive.entities WHERE root=$1 AND key=$2 AND route=$3",
+            )
+            .bind(&plan.entity)
+            .bind(key)
+            .bind(self.route(&plan.entity, key))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database)?
         };
         value
             .map(|v| Ok(json!(q.project(&self.app.decode(plan, key, v)?))))
@@ -301,14 +313,17 @@ impl PostgresApplication {
         // Separate acquisition budget from endpoint result limits. Never
         // expose a prefix when either bound or a stored invariant fails.
         const SNAPSHOT_ROWS: usize = 20_000;
-        let mut stream = sqlx::query_as::<_, (String, String, Json)>(
-            "SELECT root,key,body FROM cohesive.entities WHERE root=ANY($1) ORDER BY ordinal LIMIT $2",
+        let mut stream = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(
+            "SELECT root,key,route,body FROM cohesive.entities WHERE root=ANY($1) ORDER BY ordinal LIMIT $2",
         )
         .bind(&names)
         .bind(SNAPSHOT_ROWS as i64 + 1)
         .fetch(&self.pool);
         let mut remaining = SNAPSHOT_ROWS;
-        while let Some((root, key, body)) = stream.try_next().await.map_err(database)? {
+        while let Some((root, key, route, body)) = stream.try_next().await.map_err(database)? {
+            if route != self.route(&root, &key) {
+                return Err("stored entity outside its admitted partition".into());
+            }
             remaining = remaining
                 .checked_sub(1)
                 .ok_or_else(|| format!("{}: snapshot exceeds {SNAPSHOT_ROWS} rows", q.id()))?;
@@ -359,7 +374,14 @@ impl PostgresApplication {
         }
         let row = create.candidate(plan, &key).ok_or("unsafe initializer")?;
         let body = json!(plan.state.object(&row));
-        insert(&mut tx, plan, &key, &body).await?;
+        sqlx::query("INSERT INTO cohesive.entities(root,key,route,body) VALUES ($1,$2,$3,$4)")
+            .bind(&plan.entity)
+            .bind(&key)
+            .bind(self.route(&plan.entity, &key))
+            .bind(&body)
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
         let request = Request {
             occurrence: Occurrence {
                 instance: &key,
@@ -417,22 +439,23 @@ impl PostgresApplication {
             .map_err(TaskError::Terminal)?;
         if !self.remotes.is_empty() && id.is_direct() {
             let claimed = sqlx::query(
-                "INSERT INTO cohesive.direct_routes(instance,root)
-                VALUES ($1,$2) ON CONFLICT DO NOTHING",
+                "INSERT INTO cohesive.direct_routes(instance,root,key)
+                VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
             )
             .bind(id.instance)
             .bind(op.request.root)
+            .bind(key)
             .execute(&self.pool)
             .await
             .map_err(database)?;
             if claimed.rows_affected() == 0 {
-                let root: String =
-                    sqlx::query_scalar("SELECT root FROM cohesive.direct_routes WHERE instance=$1")
+                let (root, claimed_key): (String, String) =
+                    sqlx::query_as("SELECT root,key FROM cohesive.direct_routes WHERE instance=$1")
                         .bind(id.instance)
                         .fetch_one(&self.pool)
                         .await
                         .map_err(database)?;
-                if root != op.request.root {
+                if root != op.request.root || claimed_key != key {
                     return Err(TaskError::Deferred(
                         "operation occurrence reused with different authority".into(),
                     ));
@@ -440,9 +463,12 @@ impl PostgresApplication {
             }
         }
         if let Some(remote) = self.remotes.get(op.request.root) {
-            op.execute(remote).await.map_err(TaskError::Deferred)
+            let Some(item) = remote.session(key).await? else {
+                return Ok(None);
+            };
+            op.execute(item).await.map_err(TaskError::Deferred)
         } else {
-            let mut step = Step::new(&self.pool);
+            let mut step = Step::new(self);
             if self.app.serialized_root(self.app.ops[index].root) {
                 step.acquire(self.partition(), op.request.root, key).await?;
             }
@@ -508,22 +534,6 @@ impl PostgresApplication {
             .map_err(database)?;
         Ok(outcome.into())
     }
-}
-
-async fn insert(
-    tx: &mut Transaction<'_, Postgres>,
-    plan: &Plan,
-    key: &str,
-    body: &Json,
-) -> Result<()> {
-    sqlx::query("INSERT INTO cohesive.entities(root,key,body) VALUES ($1,$2,$3)")
-        .bind(&plan.entity)
-        .bind(key)
-        .bind(body)
-        .execute(&mut **tx)
-        .await
-        .map_err(database)?;
-    Ok(())
 }
 
 // The row and its receipt share this transaction. A collision rolls back

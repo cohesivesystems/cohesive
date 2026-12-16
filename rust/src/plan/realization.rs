@@ -165,10 +165,18 @@ use super::{
     infra,
 };
 
+#[cfg(feature = "databases")]
+impl infra::Placement {
+    pub(crate) fn root_id(&self) -> &str {
+        &self.subject.id
+    }
+}
+
 /// Admission resolves all operator indexes before connecting physical authorities.
 #[cfg(feature = "databases")]
 pub(crate) struct RemotePlan {
     pub spec: infra::Cosmos,
+    pub components: Vec<infra::Component>,
     pub root: String,
     pub reads: Vec<usize>,
     pub rule: infra::ItemRule,
@@ -200,6 +208,16 @@ impl Application {
         for p in &i.placements {
             if !resources.contains_key(&p.resource) {
                 return Err(format!("{}: missing resource", p.resource));
+            }
+            use infra::Component;
+            if p.components.is_empty()
+                || p.components.len() > infra::PARTITION_LIMIT
+                || p.components
+                    .iter()
+                    .any(|c| matches!(c, Component::Fixed(v) if !valid_id(v)))
+                || matches!(p.components.as_slice(), [Component::Fixed(_)])
+            {
+                return Err(format!("{}: invalid partition components", p.subject.id));
             }
             if placements.insert(&p.subject.id, p).is_some() {
                 return Err(format!("{}: ambiguous placement", p.subject.id));
@@ -327,6 +345,7 @@ impl Application {
             root: id.clone(),
             reads,
             spec: spec.clone(),
+            components: placement.components.clone(),
             rule: rule.clone(),
         })
     }

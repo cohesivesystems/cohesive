@@ -33,7 +33,7 @@ can redeliver an activation. That journal has no automatic startup dispatcher.
 The serial profile accepts an explicit continuation policy only with required
 admission. Unsupported policies fail before dispatch.
 
-The `postgres-serial/3` deployment names the journal connection. Rust
+The `postgres-serial/4` deployment names the journal connection. Rust
 reconstructs `deployment.durableWorkflows` from the linked program for
 `--inspect-infra`. Selecting a different executor changes the deployment
 digest. Changing a workflow's demand changes its definition fingerprint too.
@@ -42,7 +42,10 @@ preparation without a deployment. A host-local admission loss waiver cannot
 clear this diagnostic, as [proved for every declared workflow](../lean/Examples/Proofs/Benchmark.lean).
 
 For the PostgreSQL journal, both Lean and Rust reject a loss waiver, asynchronous acknowledgment,
-non-durable receipts or remote placements for this profile. The PostgreSQL
+non-durable receipts or remote placements for this profile. Identity and
+composite placements on the coordinator are eligible. The physical component
+list is part of the deployment pin. Reopening a journal with a different
+route fails qualification. The PostgreSQL
 interpreter admits only finite serial workflows. No extra scheduler service
 or new dependency is required.
 

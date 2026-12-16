@@ -64,7 +64,22 @@ async fn blocked(pool: &PgPool, waiting: &'static str) {
 #[tokio::test]
 #[ignore = "uses disposable PostgreSQL in fulfillment/check.py"]
 async fn live_serialized_commands() {
-    let spec = storage_with_serialized_roots(&[INVENTORY, LINES]);
+    let mut spec = storage_with_serialized_roots(&[INVENTORY, LINES]);
+    for (id, components) in [
+        (INVENTORY, json!(["identity"])),
+        (LINES, json!(["scope", "identity"])),
+    ] {
+        let subject = spec["witnesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| &w["obligation"]["subject"])
+            .find(|s| s["id"] == id)
+            .unwrap()
+            .clone();
+        spec["infrastructure"]["placements"].as_array_mut().unwrap().push(
+            json!({"subject":subject,"resource":"primary","independent":[],"components":components}));
+    }
     let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
     let open = || load(&spec).unwrap().connect(&url).unwrap();
     let first = open();
@@ -85,6 +100,18 @@ async fn live_serialized_commands() {
         .await
         .unwrap();
     second.verify().await.unwrap();
+    let mut moved = spec.clone();
+    moved["infrastructure"]["placements"][0]["components"] = json!(["scope", "identity"]);
+    assert!(
+        load(&moved)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+            .verify()
+            .await
+            .unwrap_err()
+            .contains("deployment mismatch")
+    );
 
     // Observe a role without EXECUTE, then roll back the entire fixture.
     let mut tx = first.pool.begin().await.unwrap();
@@ -168,6 +195,20 @@ async fn live_serialized_commands() {
     assert_eq!(refusal["applied"], false);
     assert_eq!(record("valid", 1).await.unwrap().unwrap()["applied"], true);
     assert_eq!(record("invalid", 0).await.unwrap().unwrap(), refusal);
+
+    let physical: Vec<(String, Vec<String>)> =
+        sqlx::query_as("SELECT key,route FROM cohesive.entities ORDER BY ordinal")
+            .fetch_all(&first.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        physical,
+        vec![
+            ("sku".into(), vec!["sku".into()]),
+            ("other".into(), vec!["other".into()]),
+            ("order".into(), vec!["local".into(), "order".into()])
+        ]
+    );
 
     // Rollback must release the lock and undo the tentative state change.
     sqlx::query("ALTER TABLE cohesive.receipts ADD CONSTRAINT fault CHECK (instance <> 'fault')")

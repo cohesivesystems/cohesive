@@ -54,19 +54,24 @@ private def item := store InventoryItem stockAccount (independent := independent
 private def blocked (b : Storage.Binding) := failure (localWith [b]).storagePlan
 #guard blocked (store Reservation pg (partitionBy := bySku)) ==
   some (.routing localLine.subject "primary" (.pointNeedsField ["sku"]))
-#guard blocked (store Reservation pg (partitionBy := byKey)) ==
-  some (.unsupportedPartition ⟨localLine.subject, "primary", "local",
-    [.scope, .identity], .declared, []⟩)
+#guard (localWith [store Reservation pg (partitionBy := byKey)]).assurance.isOk
+#guard (byKey.point "local" (EntityKey.mk (entity := Reservation) "local" "Café 1")).toOption ==
+  some ["local", "Café 1"]
+private def tagged := store Reservation pg (partitionBy := .pair (.fixed "zone") (.field (path% id)))
+#guard (localWith [tagged]).assurance.isOk
+#guard (localWith [store Reservation pg (partitionBy := .pair (.fixed " ") byKey)]).assurance.toOption.isNone
+private def four := Storage.Partition.pair byKey byKey
+#guard (localWith [store Reservation pg
+  (partitionBy := .pair four (.pair four byKey))]).assurance.toOption.isNone
 #guard blocked (store Reservation pg (partitionBy := .fixed "east")) ==
   some (.unsupportedPartition ⟨localLine.subject, "primary", "local", [.fixed "east"], .declared, []⟩)
 
--- SKU is the identity on InventoryItem. Point routing succeeds, but the Cosmos
--- emulator construction puts all rows and receipts in a single scoped item.
+-- SKU is the identity on InventoryItem, so point routing succeeds on Cosmos.
 private def perSku := realize service { mixed.infrastructure with placements := [
   store InventoryItem stockAccount (partitionBy := .field (path% sku)) (independent := independentReads)] }
-#guard failure perSku.storagePlan == some (.unsupportedPartition
-  ⟨item.subject, "inventory", "local", [.identity], .declared, independentReads⟩)
-#guard perSku.assurance.toOption.isNone
+#guard perSku.storagePlan.toOption.any (·.any fun d =>
+  d.subject == item.subject && d.components == [.identity])
+#guard perSku.assurance.isOk
 
 private def stale : Entity Reservation.schema := { Reservation with revision := 5, valid := by decide }
 private def changed : Entity Reservation.schema :=
