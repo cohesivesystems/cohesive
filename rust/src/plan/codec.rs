@@ -99,6 +99,8 @@ pub(crate) enum Capability {
     PointReads,
     #[serde(rename = "refinements")]
     Refinements,
+    #[serde(rename = "saga-compensation")]
+    SagaCompensation,
     #[serde(rename = "serialized-commands")]
     SerializedCommands,
     #[serde(rename = "transitions")]
@@ -132,6 +134,7 @@ impl TryFrom<String> for Capability {
             "ordered-bags" => Ok(Self::OrderedBags),
             "point-reads" => Ok(Self::PointReads),
             "refinements" => Ok(Self::Refinements),
+            "saga-compensation" => Ok(Self::SagaCompensation),
             "serialized-commands" => Ok(Self::SerializedCommands),
             "transitions" => Ok(Self::Transitions),
             "workflows" => Ok(Self::Workflows),
@@ -1240,6 +1243,8 @@ pub(in crate::plan) mod process {
         Return(String),
         #[serde(rename = "rollback")]
         Rollback(String, Box<Self>),
+        #[serde(rename = "saga")]
+        Saga(Isolation, Box<Self>, Isolation, Box<Self>, Box<Self>),
         #[serde(rename = "durableCut")]
         DurableCut { resume: Continuation },
         #[serde(rename = "timer")]
@@ -1382,6 +1387,8 @@ pub(crate) mod journal {
     use serde::{Deserialize, Serialize};
     #[cfg(feature = "databases")]
     pub(crate) const SERIAL: &str = "serial-observations/1";
+    #[cfg(feature = "databases")]
+    pub(crate) const SCOPED: &str = "serial-scopes/1";
     #[cfg(unix)]
     pub(crate) const FORMAT: &str = "keyed-batches-v1";
     #[cfg(unix)]
@@ -1393,6 +1400,12 @@ pub(crate) mod journal {
     pub(crate) struct SerialObservation {
         pub(crate) slot: usize,
         pub(crate) passed: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) scope: Option<Vec<(usize, bool)>>,
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]

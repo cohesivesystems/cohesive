@@ -1,9 +1,9 @@
 # Durable fulfillment
 
 For whole workflows, lexical blocks and import groups, see
-[transaction scopes](../lean/design/Transactions.md). An interrupted workflow
-with lexical blocks can retain a committed prefix and an incomplete claim.
-The journal protocol below covers individual steps and rejects atomic blocks.
+[transaction scopes](../lean/design/Transactions.md). The PostgreSQL journal supports
+individual tasks and lexical blocks on one authority. Whole-attempt
+transactions use host-local admission.
 
 An HTTP client can keep its original polling URL across a host crash.
 The [application](../lean/Examples/Benchmark.lean) declares the minimum
@@ -146,7 +146,7 @@ from the local queue, which has no durable record of the public IDs.
    recomputed from the pinned input. A new result must be appended before
    following its edge. Each append and terminal update compare the expected
    history length. A mismatched slot or trailing history stops execution.
-4. A crash can separate an entity commit from the journal append. The atomic
+4. Outside a block, a crash can separate an entity commit from the journal append. The atomic
    receipt at `(instance, slot)` lets a retry recover the original decision
    and event list. For example, if stock reached zero before the crash,
    re-evaluating the reserve guard would incorrectly reject the order.
@@ -154,7 +154,8 @@ from the local queue, which has no durable record of the public IDs.
    calls the ordinary release transition with its own stable occurrence.
    An unrecorded read may run again because no dependent operation has begun.
 5. The final write both finishes the workflow and publishes its public result.
-   A business rejection completes normally. An authored failure exit retains
+   A business rejection completes normally. A typed scope abort also
+   completes with its declared result. An unscoped failure exit retains
    a failed status and releases the worker. A definitive error preparing a
    command from pinned inputs also terminates the invocation. It consumes no
    observation slot. The same conditional completion write retains the failure
@@ -177,6 +178,37 @@ reply, check divergent history, retain a terminal failure and reject schema
 drift. These are development checks. The independent evaluator's barrier,
 failure injection and mutation qualification remain separate work.
 
+## Atomic blocks and sagas
+
+For deployments with lexical blocks the journal pins `serial-scopes/1`.
+Programs without blocks keep `serial-observations/1`. The
+[Lean observation](../lean/Cohesive/Portable/JournalWire.lean) retains
+ordinary task entries. A block entry identifies the block slot, whether
+it committed and the ordered task slots and decisions within it.
+
+The [transaction interpreter](src/host/postgres/atomic.rs) creates a
+savepoint before the first task. Success commits effects, receipts and
+the journal entry together. On a domain abort, rollback to the savepoint
+discards all provisional writes. The outer transaction records the negative
+decision before a handler or correction can run. A failed append leaves
+neither effects nor an observation for that block. When the commit response
+is lost, a fresh dispatcher reads the committed history first.
+
+Replay checks the block, task order, decision count and exit against the
+pinned program without repeating observed I/O. It trusts stored branch
+values. Structural checks cannot authenticate a rewritten history.
+The [workflow interpreter](src/plan/application/process.rs) reconstructs
+the correction stack from successful forward commits, including when a
+restart occurs midway through compensation. The original refusal survives
+a later change to the subject. See [structured compensation](../lean/design/Transactions.md#structured-compensation)
+for the intervention rule.
+
+The [live tests](src/host/postgres/saga_tests.rs) force journal publication
+failures, reopen pools, interrupt a worker blocked on a row lock, exercise
+an ordinary rollback handler and reject inconsistent block entries.
+The scope profile requires a single PostgreSQL authority and one dispatcher.
+It supplies no cross-store transaction or external effect recovery.
+
 ## Reconciliation with C# and the Unix journal
 
 | Existing mechanism | Decision carried forward |
@@ -187,14 +219,14 @@ failure injection and mutation qualification remain separate work.
 | [C# Durable Task admission](../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskProcessStartAdmission.cs) | Retain the first intent and its scheduling identity. A single PostgreSQL row is both the admission and the discoverable work item here. |
 | [C# PostgreSQL store](../src/adapters/Cohesive.Adapters.Postgres/PostgresProcessDurableStore.cs) and [worker fence](../src/adapters/Cohesive.Adapters.Postgres/PostgresProcessWorkerFence.cs) | Separate logical identity from worker ownership. This prototype requires a single active worker. Multi-host takeover would require validating a worker epoch in every effect commit. |
 | [Unix journal](src/host/runtime/durable.rs) | Pin the program and retain the observation that determines continuation. Both interpreters use the compiled workflow and [Lean journal contracts](../lean/Cohesive/Portable/JournalWire.lean). The file journal also persists query rows, child positions, waits and checkpoints. Its state and effects publish together by file replacement. |
-| [PostgreSQL receipts](src/host/storage.rs) | Keep entity and receipt publication atomic. Serial progress uses a separate, replayable append. Never run a second task before that append commits. |
+| [PostgreSQL receipts](src/host/storage.rs) | Keep entity and receipt publication atomic. Unscoped tasks append progress separately before advancing. A block publishes progress with its transaction. |
 
 The Unix format stays intact. A serial slot alone cannot address a repeated
 loop iteration or a child wait. Supporting those on PostgreSQL requires
 parent capture, batch, position and continuation identity plus typed row and
 wait observations. There is no implicit fallback. The serial profile trusts
 database integrity and dedicated writers. It retains all identities and
-updates a JSONB array per task. Admission scans the bounded invocation set.
+updates a JSONB array per unscoped task or block. Admission scans the bounded invocation set.
 This favors short G0 workflows. Multiple active workers, arbitrary external
 effects, database loss, journal migration and automatic pruning are out of scope.
 

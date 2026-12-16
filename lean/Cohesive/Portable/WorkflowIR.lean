@@ -106,6 +106,9 @@ instance : BEq ChildCase where
 /-- One activation. The result schema indexes every authored terminal,
 including failures, cardinality exits and child rejection mappings. -/
 inductive Flow (result : EnumSchema) where
+  /-- A committed forward block owns a correction until the remaining
+  program succeeds. Both blocks have independently declared isolation. -/
+  | saga (level : Isolation) (body : Flow result) (undoLevel : Isolation) (undo next : Flow result)
   /-- Commit the body's normal fallthrough before entering the successor. -/
   | atomic (isolation : Isolation) (body next : Flow result)
   /-- Roll back before entering the handler specialized to this declared reason. -/
@@ -141,9 +144,17 @@ inductive Flow (result : EnumSchema) where
 
 /-- Find lexical transactions in the serial profile, including handler paths. -/
 def Flow.hasScopes : Flow result → Bool
-  | .atomic .. => true
+  | .atomic .. | .saga .. => true
   | .perform _ a b | .choice _ a b | .matchText _ _ a b => a.hasScopes || b.hasScopes
   | .rollback _ h => h.hasScopes
+  | _ => false
+
+/-- The compensation requirement includes all statically reachable branches. -/
+def Flow.hasSaga : Flow result → Bool
+  | .saga .. => true
+  | .atomic _ a b | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
+    a.hasSaga || b.hasSaga
+  | .rollback _ h => h.hasSaga
   | _ => false
 
 /-- Semantics compared when linking a workflow reference. No authoring

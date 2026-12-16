@@ -173,11 +173,13 @@ impl PostgresDeployment {
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
-        if !binding.atomic_workflows.is_empty() && (binding.uses_journal() || !remotes.is_empty()) {
-            return Err(
-                "atomic workflows require host-local admission on a single PostgreSQL authority"
-                    .into(),
-            );
+        if !binding.atomic_workflows.is_empty() && !remotes.is_empty() {
+            return Err("atomic workflows require a single PostgreSQL authority".into());
+        }
+        if binding.uses_journal() && app.ops.iter().any(|op| {
+            matches!(&op.action, super::Action::Workflow(w) if w.atomic_isolation.is_some())
+        }) {
+            return Err("whole-attempt atomic workflows require host-local admission".into());
         }
         if !remotes.is_empty()
             && binding

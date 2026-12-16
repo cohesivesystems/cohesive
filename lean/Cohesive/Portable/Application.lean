@@ -412,6 +412,10 @@ abbrev Workflow.Focus (input row : Shape) := Shape.field "$row" (object row) inp
 /-- Structured control flow. Each fork owns exactly one reciprocal join.
 External instructions resume through explicit labels in the same workflow. -/
 inductive Workflow.Body : Shape → EnumSchema → Type where
+  /-- Run the correction after a committed forward block if the remaining
+  program aborts. A refused correction stops recovery with its own result. -/
+  | saga (level : IR.Isolation) (body : Body input result) (undoLevel : IR.Isolation)
+      (undo next : Body input result) : Body input result
   /-- Local transaction. Advancing commits before starting the continuation. -/
   | atomic (isolation : IR.Isolation) (body next : Body input result) : Body input result
   /-- Leave the transaction on a typed decline and run a terminal handler outside it. -/
@@ -484,6 +488,7 @@ def Workflow.atomic (isolation : IR.Isolation) (w : Workflow input result) : Wor
   { w with atomicIsolation? := some isolation }
 
 private def Workflow.Body.isolations : Body i r → List IR.Isolation
+  | .saga level _ undoLevel _ next => level :: undoLevel :: next.isolations
   | .atomic level body next => level :: (body.isolations ++ next.isolations)
   | .perform _ a b | .choice _ a b | .matchText _ _ a b | .parallel _ _ _ a b =>
     a.isolations ++ b.isolations
@@ -496,11 +501,35 @@ private def Workflow.Body.isolations : Body i r → List IR.Isolation
 def Workflow.isolations (w : Workflow input result) : List IR.Isolation :=
   w.atomicIsolation?.toList ++ w.body.isolations ++ w.continuations.flatMap (·.2.isolations)
 
+/-- A saga has durable ownership of its confirmed effects. -/
+def Workflow.Body.hasSaga : Body i r → Bool
+  | .saga .. => true
+  | .atomic _ a b | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
+    a.hasSaga || b.hasSaga
+  | .rollback _ h => h.hasSaga
+  | _ => false
+
+-- A registered participant must execute a command on every successful
+-- path. A declined task must abort. An early return would skip registration.
+private def Workflow.Body.participant (wrote : Bool) : Body i r → Bool
+  | .advance => wrote
+  | .perform (.read _ _ none) (.fail _) no => no.participant wrote
+  | .perform task yes (.fail _) => yes.participant (wrote || (task matches .invoke ..))
+  | .choice _ yes (.fail _) | .matchText _ _ yes (.fail _) => yes.participant wrote
+  | _ => false
+
 -- Only a lexical block may fall through or transfer to a post-rollback handler.
 -- The invocation-wide transaction additionally owns the workflow claim.
 private def Workflow.Body.serial (inside : Bool) : Body i r → Bool
   | .done _ | .fail _ => true
   | .advance => inside
+  | .saga _ body _ undo next =>
+    !inside && body.participant false && undo.participant false &&
+      match next with
+      | .saga .. => next.serial false
+      | .done _ | .fail _ => true
+      | .atomic _ last (.done _) => last.participant false
+      | _ => false
   | .atomic _ body next => !inside && body.serial true && next.serial false
   | .rollback _ handler => inside && handler.serial false
   | .perform (.read _ _ (some _)) .. => false
@@ -510,10 +539,13 @@ private def Workflow.Body.serial (inside : Bool) : Body i r → Bool
 /-- Check all atomic paths before linking or exposing effects in the reference interpreter. -/
 def Workflow.checkScopes (w : Workflow input result) : Except String Unit := do
   if w.isolations.isEmpty then return
-  unless w.durability == .optional && w.recovery == .ephemeral && w.continuations.isEmpty &&
+  let policy := match w.durability with
+    | .optional => w.recovery == .ephemeral && !w.body.hasSaga
+    | .required => w.atomicIsolation?.isNone && w.recovery != .restartAttempt
+  unless policy && w.continuations.isEmpty &&
       w.finalizer.isNone && w.body.serial false &&
       (w.atomicIsolation?.isNone || w.body.isolations.isEmpty) do
-    throw "atomic workflow requires non-nested finite serial scopes without suspension or recovery"
+    throw "expected finite serial atomic scopes with compatible durability and command-backed saga participants"
 
 /-- One effect requested from a Lean interpreter. -/
 inductive Workflow.Step where
@@ -598,6 +630,9 @@ private def Workflow.checkInput (s : Schema) (request : Record s.shape) : Except
 -- Row-derived keys and payloads become available only after a complete read.
 private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Record i) (inParallelRow : Bool) :
     Workflow.Body i result → Except String (List Access)
+  | .saga _ body _ undo next => do
+    return (← checkBody request inParallelRow body) ++ (← checkBody request inParallelRow undo) ++
+      (← checkBody request inParallelRow next)
   | .atomic _ body next => do
     return (← checkBody request inParallelRow body) ++ (← checkBody request inParallelRow next)
   | .rollback _ handler => checkBody request inParallelRow handler
@@ -636,7 +671,8 @@ without invoking any adapter. Local forks may share read-only rows. -/
 def Workflow.preflight (w : Workflow input result) (request : Record input.shape) : Except String Unit := do
   w.checkScopes
   checkInput input request
-  unless w.durability == .optional && w.recovery == .ephemeral && w.finalizer.isNone && w.continuations.isEmpty do
+  unless (!w.isolations.isEmpty || (w.durability == .optional && w.recovery == .ephemeral)) &&
+      w.finalizer.isNone && w.continuations.isEmpty do
     throw "workflow requires a scheduler"
   discard <| checkBody request false w.body
 
@@ -702,6 +738,15 @@ where
     | .fail value => do
       undo
       return some ⟨value, true⟩
+    | .saga _ body _ correction next => do
+      let some save := beginScope | throwThe String "missing saga interpreter"
+      if let some exit ← go (← save) x bags body then return some exit
+      let exit ← go undo x bags next
+      if exit.any (·.failed) then
+        if let some intervention ← go (← save) x bags correction then
+          -- A refused correction takes precedence and stops older corrections.
+          return some {intervention with failed := false}
+      return exit
     | .atomic _ body next => do
       let some save := beginScope | throwThe String "missing transaction interpreter"
       if let some exit ← go (← save) x bags body then return some exit

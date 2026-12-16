@@ -402,6 +402,7 @@ private def journalModule : MetaM String := do
   return "#[cfg(feature = \"host\")]\npub(crate) mod journal {\n" ++
     "use super::Target;\nuse crate::plan::Object;\nuse serde::{Deserialize, Serialize};\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) const SERIAL: &str = " ++ reprStr Wire.Journal.serialFormat ++ ";\n" ++
+    "#[cfg(feature = \"databases\")]\npub(crate) const SCOPED: &str = " ++ reprStr Wire.Journal.scopedFormat ++ ";\n" ++
     "#[cfg(unix)]\npub(crate) const FORMAT: &str = " ++ reprStr Wire.Journal.originalFormat ++ ";\n" ++
     "#[cfg(unix)]\npub(crate) const COMPACTED: &str = " ++ reprStr Wire.Journal.compactedFormat ++ ";\n\n" ++
     String.intercalate "\n" declarations ++ "}\n"

@@ -45,6 +45,8 @@ mod qualification;
 mod recovery;
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+mod saga_tests;
 use concurrency::Step;
 pub use recovery::{Admission, WorkflowStatus};
 type Sources = BTreeMap<usize, Vec<usize>>;
@@ -152,7 +154,11 @@ impl PostgresApplication {
             pin["placements"] = json!(i.placements);
             pin["coordinator"] = json!(binding.primary.connection);
             if self.automatic_recovery() {
-                pin["journal"] = json!(crate::plan::journal::SERIAL);
+                pin["journal"] = json!(if self.app.atomic_workflows.is_empty() {
+                    crate::plan::journal::SERIAL
+                } else {
+                    crate::plan::journal::SCOPED
+                });
                 pin["capacity"] = json!(i.admission.capacity);
                 if binding.uses_receipt_journal() {
                     pin["execution"] = json!(i.processes);

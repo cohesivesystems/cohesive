@@ -51,7 +51,7 @@ isolation and cancellation require the PostgreSQL tests.
 
 The operation reference, revision and isolation participate in the portable
 definition. A scoped process adds the `atomic-workflows` capability. Omitting
-the scope keeps the existing per-step commit behavior. The first adapter
+the scope keeps the existing per-step commit behavior. Whole-attempt execution
 requires a single PostgreSQL authority, receipt-backed entities, host-local
 admission and a finite serial process. The compiler rejects suspended or
 parallel work, external interactions, child orchestration, finalizers and
@@ -100,31 +100,83 @@ when that intermediate state would violate an invariant.
   commands have their own receipt slots and do not acquire locks in the
   interrupted block. Every scope appears under `atomicWorkflows` in
   `inspect-infra` in traversal order.
-- A workflow with these blocks is currently finite, serial and host-local
-  on one PostgreSQL authority. Suspension, external calls, nested scopes,
-  loops, parallel branches, returning records from a block and automatic
-  journal recovery are outside this profile.
+- Blocks run in a finite serial program on one PostgreSQL authority. The
+  journal can recover these blocks. Suspension, external calls, nested
+  transactions, loops and parallel branches are outside this profile.
 
 ### Claims and interrupted execution
 
-The C# binding and `Workflow.atomic` cover a whole invocation. A lexical
-transaction covers only its body. Both use the same transaction and step
-execution code. The invocation-wide isolation field remains distinct because
-it also places the invocation claim and result inside the transaction.
+The [C# binding](../../src/Cohesive.Processes/Execution/AtomicProcessBinding.cs)
+and `Workflow.atomic` cover a whole invocation, including the claim and result.
+A lexical transaction covers only its body. Both reuse the same transaction
+and step execution code.
 
-A workflow with lexical blocks claims its instance before the first step.
-It records a completed result separately after the workflow terminates,
-including a typed abort. A repeat with the same ID and input returns that
-result. A fault can leave a committed prefix and an incomplete claim.
-Resubmission then reports that recovery is required. Reconcile against
-stored receipts before taking further action. A new ID could repeat a
-committed reservation. The host has no automatic block restart protocol.
+With host-local admission a lexical workflow claims its instance before
+the first step and records its result separately. A completed invocation
+returns its result on retry with the same identity and input. A fault can
+leave a committed prefix and an incomplete claim. Resubmission then reports
+that recovery is required. Reconcile against stored receipts first. A new
+ID could repeat a committed reservation.
+
+With `processes := .postgres database` the [journal](../../rust/RECOVERY.md#atomic-blocks-and-sagas)
+retains each block's decision in the same transaction as its changes.
+Choose `durability := .required` to reject a deployment without automatic
+recovery. Recovery continues the original attempt. A new attempt could
+repeat committed work. Whole-invocation transactions still require host-local
+admission.
 
 The [Lean checks](../Examples/Proofs/Atomic.lean) exercise the commit and
 abort edges using a provisional command trace. The
 [PostgreSQL tests](../../rust/src/host/postgres/atomic_tests.rs) also check
 the stored prefix after cancellation or a forced constraint violation.
 The reference interpreter returns an error without state on adapter faults.
+
+## Structured compensation
+
+[Durable fulfillment](../Examples/Saga.lean) ends in a `saga do` block.
+The following shorter version shows a reservation and a final submission.
+
+```lean
+saga do
+  atomic .snapshot do
+    require call takeStock(input.sku) { quantity := input.quantity } else abort .insufficient
+  compensate do
+    require call putBack(input.sku) { quantity := input.quantity } else abort .failed
+
+  atomic .serializable do
+    require call submit(input.orderId) {} else abort .rejected
+  return .reserved
+```
+
+Each pair declares two independently committed transactions. A correction
+inherits its forward isolation unless overridden with e.g.
+`compensate atomic .readCommitted do`. Each body must execute a command on
+success. Guards and commands use explicit `else abort` outcomes. The last
+transaction may omit a correction when success leads directly to a return.
+An explicit terminal `abort .rejected` after paired steps also starts recovery.
+
+1. Only a committed forward block earns a correction. A refusal discards
+   provisional changes in that block.
+2. A later abort runs earned corrections in reverse order. Success preserves
+   the original abort reason. A normal return completes the saga.
+3. A refused correction rolls back its own changes and ends with its declared
+   intervention outcome. In the full example, if releasing the reservation
+   line fails, stock stays reserved for reconciliation. Earlier corrections
+   cannot safely proceed. Already published effects remain observable.
+4. A lost worker or failed database publication leaves the invocation pending.
+   Replaying committed decisions reconstructs the outstanding corrections.
+   A transient storage failure does not select a business rejection.
+
+The compiler derives required durability and the `saga-compensation` capability.
+The [Lean trace checks](../Examples/Proofs/Saga.lean) and [PostgreSQL tests](../../rust/src/host/postgres/saga_tests.rs)
+exercise refusal, reverse order and intervention on the same workflow.
+These rules follow the C# [compensation graph](../../src/Cohesive.Processes/Authoring/CompensationGraph.cs)
+and [scope tests](../../src/Cohesive.Tests/ExecutionKernel/ProcessCompensationScopeTests.cs).
+This first interpretation supports serial local transitions with inputs
+known at admission. External confirmations need typed receipts and a way
+to reconcile uncertain effects. Nested or parallel compensation and
+[cooperative cancellation](../../src/Cohesive.Tests/ExecutionKernel/ProcessCancellationCompensationTests.cs)
+remain separate work. Dropping a worker means resume the same attempt.
 
 ## Installed-store imports
 
@@ -185,9 +237,10 @@ The keyed serialization protocol requires a fresh read after the advisory
 lock is acquired. Waiting for that lock can already establish a transaction
 snapshot. This first deployment profile conservatively rejects fixed snapshots
 on applications with serialized roots. It never silently reduces isolation.
-Serialization failures and deadlocks surface to the caller. Retry a
-whole-workflow transaction with stable identity. For multiple blocks,
-follow the incomplete-claim rule above.
+In host-local execution, serialization failures and deadlocks surface to
+the caller. Retry a whole-workflow transaction with stable identity. For
+multiple blocks, follow the incomplete-claim rule above. A journal worker
+retries the unpublished block under the original invocation identity.
 
 ## C# reconciliation
 

@@ -31,6 +31,8 @@ private def branch (b : Branch) : Wire.Program.Branch :=
 private def node (f : Wire.Program.Flow Json) := toJson f
 
 private def flow : Flow result → Json
+  | .saga level body undoLevel undo next =>
+    node (.saga level (flow body) undoLevel (flow undo) (flow next))
   | .atomic isolation body next => node (.atomic isolation (flow body) (flow next))
   | .rollback reason handler => node (.rollback reason.wire (flow handler))
   | .fetch name q args next => node (.fetch name q (arguments args) (flow next))

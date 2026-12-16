@@ -91,9 +91,20 @@ fn lexical_scope_capabilities_follow_control_edges_only() {
     let before = semantic(&p);
     p["model"]["workflows"][0][1]["entry"]["choice"][2]["atomic"][0] = json!("serializable");
     assert_ne!(before, semantic(&p));
-    assert!(!scoped(
-        &json!({"choice":[{"lit":{"atomic":1}},{"return":"ok"},{"fail":"ok"}]})
-    ));
+    let mut tags = BTreeSet::new();
+    scope_requirements(
+        &json!({"choice":[{"lit":{"atomic":1,"saga":1}},{"return":"ok"},{"fail":"ok"}]}),
+        &mut tags,
+    );
+    assert!(tags.is_empty());
+    scope_requirements(
+        &json!({"choice":[{"lit":true},{"return":"ok"},{"saga":[]}]}),
+        &mut tags,
+    );
+    assert_eq!(
+        tags,
+        BTreeSet::from([Capability::AtomicWorkflows, Capability::SagaCompensation])
+    );
 }
 
 #[test]

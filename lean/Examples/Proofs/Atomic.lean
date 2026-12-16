@@ -66,7 +66,8 @@ private def traceScope (decline : String) :=
 #guard scopedFulfill.isolations == [.snapshot, .serializable]
 #guard (serviceFor 18 scopedFulfill).lower.toOption.any fun a => a.requirements.contains .«atomic-workflows»
 #guard (serviceFor 18 (Workflow.atomic .snapshot scopedFulfill)).lower.toOption.isNone
-#guard (serviceFor 18 {scopedFulfill with durability := .required}).lower.toOption.isNone
+#guard (serviceFor 18 {scopedFulfill with durability := .required}).lower.isOk
+#guard (serviceFor 18 {scopedFulfill with durability := .required, recovery := .restartAttempt}).lower.toOption.isNone
 #guard (scopedFulfill.run (m := Except String) "local" ("closed", "A", 3, ())
   (fun _ => pure true)).toOption.isNone
 

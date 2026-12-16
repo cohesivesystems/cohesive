@@ -133,13 +133,25 @@ def transaction (level : IR.Isolation) (steps : Script i r Unit)
     let (_, next) ← k () (label ++ "_next")
     return (label, .atomic level body next)⟩
 
+/-- Register a correction only on normal fallthrough of a forward block.
+The remainder of the workflow is its lexical recovery boundary. -/
+def compensate (level : IR.Isolation) (forward : Script i r Unit)
+    (undoLevel : IR.Isolation) (undo : Script i r Unit) : Script i r Unit :=
+  ⟨fun k label => do
+    let fallthrough : Unit → Block i r := fun _ pos => pure (pos, .advance)
+    let (_, body) ← forward.lower fallthrough (label ++ "_body")
+    let (_, correction) ← undo.lower fallthrough (label ++ "_undo")
+    let (_, next) ← k () (label ++ "_next")
+    return (label, .saga level body undoLevel correction next)⟩
+
 /-- Materialize a complete program. Its final value is the successful result.
 The entry body stays inline, as in a handwritten workflow. -/
 def workflowOf {i : Schema} (id : String) (revision : Nat) (source : String)
     (program : Script i.shape r (Case r)) :
     Workflow i r :=
   let ((_, body), blocks) := (program.lower finish "entry").run {}
-  {id, revision, source, body, continuations := blocks.toList}
+  {id, revision, source, body, continuations := blocks.toList
+   durability := if body.hasSaga then .required else .optional}
 
 /-- Bind one observation. Its stable label comes from the control-flow edge,
 independent of the spelling of the author's local variable. -/
@@ -196,6 +208,11 @@ def issue (spec : Request) (refusal : Case r) : Script i r (Receipt spec.receipt
 Only success continues with the next statement of the enclosing script. -/
 def requireOr (task : Task i) (fallback : Script i r (Case r)) : Script i r Unit :=
   guardOr (.perform task) fallback
+
+/-- A create-if-absent participant checks the negative edge of its point
+read in the same transaction. Concurrent insertion can still force retry. -/
+def requireAbsent (q : IR.PointRead root) (key : Path i text) (reason : Case r) : Script i r Unit :=
+  guardOr (fun yes no => .perform (.read q key) no yes) (abort reason)
 
 /-- End with the given outcome on absence or rejection. -/
 def requireTask (task : Task i) (otherwise : Case r) : Script i r Unit :=

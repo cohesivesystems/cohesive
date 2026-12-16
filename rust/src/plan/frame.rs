@@ -80,16 +80,23 @@ fn condition(op: &Value) -> Check<Option<SubjectCondition>> {
 
 // Only visit control edges of the finite serial profile. Payload literals
 // with a field named "atomic" must never manufacture a capability.
-fn scoped(node: &Value) -> bool {
-    if node.get("atomic").is_some() {
-        return true;
+fn scope_requirements(node: &Value, tags: &mut BTreeSet<Capability>) {
+    if node.get("saga").is_some() {
+        tags.extend([Capability::AtomicWorkflows, Capability::SagaCompensation]);
+        return;
     }
-    for edge in ["choice", "perform", "match"] {
+    if node.get("atomic").is_some() {
+        tags.insert(Capability::AtomicWorkflows);
+    }
+    for edge in ["choice", "perform", "match", "atomic", "rollback"] {
         if let Some(parts) = node.get(edge).and_then(Value::as_array) {
-            return parts.iter().rev().take(2).any(scoped);
+            let count = if edge == "rollback" { 1 } else { 2 };
+            for child in parts.iter().rev().take(count) {
+                scope_requirements(child, tags);
+            }
+            return;
         }
     }
-    false
 }
 
 fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTreeSet<Capability>> {
@@ -161,9 +168,7 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
             return Err(format!("workflow result mismatch for '{}'", target.id));
         }
         let body = pair.get_mut(1).ok_or("expected workflow body")?;
-        if scoped(&body["entry"]) {
-            tags.insert(Capability::AtomicWorkflows);
-        }
+        scope_requirements(&body["entry"], &mut tags);
         if let Some(value) = body.get("atomicIsolation") {
             super::codec::Isolation::deserialize(value)
                 .map_err(|_| "invalid workflow isolation")?;

@@ -510,7 +510,13 @@ Earlier units remain committed if a later unit fails.
 then creates the line and submits the order together. On a domain decline,
 the handler releases stock after the second transaction rolls back. See
 [interruption rules](../../../lean/design/Transactions.md#claims-and-interrupted-execution)
-before resubmitting. From the repository root, run
+before resubmitting.
+
+[Durable saga](../../../lean/Examples/Saga.lean) commits the reservation and
+line separately. A declined submission releases the line before returning
+stock. A refused line release stops compensation and preserves the stock
+reservation for intervention. The [journal](../../RECOVERY.md#atomic-blocks-and-sagas)
+resumes at the first unpublished block. From the repository root, run
 `python3 rust/examples/fulfillment/scopes.py --bin rust/target/debug` with
 Docker available and the database binaries built.
 

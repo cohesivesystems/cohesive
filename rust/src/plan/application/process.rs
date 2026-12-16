@@ -53,6 +53,10 @@ pub(in crate::plan) fn dependencies(
                 calls.insert(task(action));
                 (yes, no)
             }
+            Flow::Saga(_, forward, _, undo, next) => {
+                visit(*forward, calls);
+                (undo, next)
+            }
             Flow::Atomic(_, yes, no)
             | Flow::Choice(_, yes, no)
             | Flow::Match(_, _, yes, no)
@@ -141,6 +145,8 @@ enum Test {
 
 enum Node {
     Atomic {
+        slot: usize,
+        correction: Option<Box<Self>>,
         isolation: Isolation,
         // Slots belong to this body alone. Handler operations run after rollback.
         subjects: Vec<usize>,
@@ -212,6 +218,7 @@ struct Compiler<'a> {
     scope: Scope,
     scopes: Vec<Isolation>,
     active: Option<Vec<usize>>,
+    saga: bool,
     steps: Vec<Step>,
     outcomes: BTreeSet<String>,
     can_fail: bool,
@@ -225,6 +232,7 @@ impl<'a> Compiler<'a> {
             scope,
             scopes: vec![],
             active: None,
+            saga: false,
             bindings: BTreeMap::new(),
             steps: vec![],
             outcomes: BTreeSet::new(),
@@ -429,23 +437,84 @@ impl<'a> Compiler<'a> {
         Ok(Node::Wait(Box::new(plan?)))
     }
 
+    // A paired body must commit at least one command on every successful
+    // path. A point read may guard absence. All task refusals must abort.
+    fn participant(mut node: &Flow) -> bool {
+        let mut wrote = false;
+        loop {
+            let (yes, no) = match node {
+                Flow::Perform(Task::EvaluateRelation(..), yes, no)
+                    if matches!(**yes, Flow::Fail(_)) =>
+                {
+                    (no, yes)
+                }
+                Flow::Perform(task, yes, no) => {
+                    wrote |= matches!(task, Task::InvokeTransition(..));
+                    (yes, no)
+                }
+                Flow::Choice(_, yes, no) | Flow::Match(_, _, yes, no) => (yes, no),
+                Flow::Advance => return wrote,
+                _ => return false,
+            };
+            if !matches!(**no, Flow::Fail(_)) {
+                return false;
+            }
+            node = yes;
+        }
+    }
+
+    fn atomic(
+        &mut self,
+        isolation: Isolation,
+        body: Flow,
+        undo: Option<(Isolation, Box<Flow>)>,
+        next: Option<Box<Flow>>,
+    ) -> Check<Node> {
+        if self.scope != Scope::Request || self.active.is_some() {
+            return Err("atomic block requires a non-nested serial request".into());
+        }
+        let slot = self.scopes.len();
+        self.scopes.push(isolation);
+        self.active = Some(Vec::new());
+        let body = Box::new(self.flow(body)?);
+        let subjects = self.active.take().ok_or("missing atomic scope")?;
+        let correction = match undo {
+            Some((level, undo)) => Some(Box::new(self.atomic(level, *undo, None, None)?)),
+            None => None,
+        };
+        let next = Box::new(match next {
+            Some(next) => self.flow(*next)?,
+            None => Node::Advance,
+        });
+        Ok(Node::Atomic {
+            slot,
+            isolation,
+            subjects,
+            body,
+            correction,
+            next,
+        })
+    }
+
     fn flow(&mut self, flow: Flow) -> Check<Node> {
         let failed = matches!(flow, Flow::Fail(_));
         let (test, yes, no) = match flow {
             Flow::Atomic(isolation, body, next) => {
-                if self.scope != Scope::Request || self.active.is_some() {
-                    return Err("atomic block requires a non-nested serial request".into());
+                return self.atomic(isolation, *body, None, Some(next));
+            }
+            Flow::Saga(level, body, undo_level, undo, next) => {
+                let tail = match &*next {
+                    Flow::Saga(..) | Flow::Return(_) | Flow::Fail(_) => true,
+                    Flow::Atomic(_, last, exit) => {
+                        Self::participant(last) && matches!(**exit, Flow::Return(_))
+                    }
+                    _ => false,
+                };
+                if !tail || !Self::participant(&body) || !Self::participant(&undo) {
+                    return Err("saga requires commands with explicit abort edges".into());
                 }
-                self.scopes.push(isolation);
-                self.active = Some(Vec::new());
-                let body = Box::new(self.flow(*body)?);
-                let subjects = self.active.take().ok_or("missing atomic scope")?;
-                return Ok(Node::Atomic {
-                    isolation,
-                    subjects,
-                    body,
-                    next: Box::new(self.flow(*next)?),
-                });
+                self.saga = true;
+                return self.atomic(level, *body, Some((undo_level, undo)), Some(next));
             }
             Flow::Rollback(reason, handler) => {
                 let subjects = self.active.take().ok_or("rollback outside atomic block")?;
@@ -677,6 +746,9 @@ impl Process {
         {
             return Err("workflow terminal cases do not match the result contract".into());
         }
+        if compiler.saga && self.durability.is_none() {
+            return Err("saga requires durable admission".into());
+        }
         let Compiler {
             steps,
             can_fail,
@@ -699,8 +771,13 @@ impl Process {
             return Err("nested atomic workflows are unsupported".into());
         }
         if program.atomic_isolation.is_some() || !program.scopes.is_empty() {
-            if scope != Scope::Request || self.durability.is_some() {
-                return Err("atomic workflows require one ephemeral attempt".into());
+            if scope != Scope::Request
+                || (program.atomic_isolation.is_some() && self.durability.is_some())
+            {
+                return Err(
+                    "atomic workflows require serial admission, whole attempts must be ephemeral"
+                        .into(),
+                );
             }
             program.check_serial()?;
         }
@@ -972,6 +1049,7 @@ pub(crate) enum TransactionEnd {
 pub(crate) trait StepExecutor<E>: Sync {
     fn begin(
         &self,
+        _slot: usize,
         _isolation: Isolation,
         _subjects: Vec<(usize, &str)>,
     ) -> impl Future<Output = Check<()>> + Send {
@@ -1029,7 +1107,15 @@ impl Prepared {
         let mut pending = vec![&self.entry];
         while let Some(node) = pending.pop() {
             match node {
-                Node::Atomic { body, next, .. } => pending.extend([body.as_ref(), next.as_ref()]),
+                Node::Atomic {
+                    body,
+                    next,
+                    correction,
+                    ..
+                } => {
+                    pending.extend([body.as_ref(), next.as_ref()]);
+                    pending.extend(correction.as_deref());
+                }
                 Node::Rollback(handler) => pending.push(handler),
                 Node::Advance | Node::Exit { .. } => (),
                 Node::Decide(Test::Task(_) | Test::Predicate(_), yes, no) => {
@@ -1142,7 +1228,15 @@ impl<'a> Request<'a> {
 
     fn check_groups(&self, app: &Application, node: &Node) -> Check<()> {
         let (test, yes, no) = match node {
-            Node::Atomic { body, next, .. } => {
+            Node::Atomic {
+                body,
+                next,
+                correction,
+                ..
+            } => {
+                if let Some(undo) = correction {
+                    self.check_groups(app, undo)?;
+                }
                 self.check_groups(app, body)?;
                 return self.check_groups(app, next);
             }
@@ -1273,12 +1367,16 @@ impl<'a> Request<'a> {
             }
         };
         let mut bags = BTreeMap::new();
-        // Admission rules out nesting. The only saved control state is the
-        // next statement after the active block. A fault drops the session.
-        let mut after_commit: Option<&Node> = None;
+        // Replaying committed fallthroughs reconstructs the stack from the
+        // pinned program. A rollback never registers the current correction.
+        let mut after_commit: Option<(&Node, Option<&Node>)> = None;
+        let mut pending = Vec::new();
+        let mut unwinding = None;
         loop {
             match node {
                 Node::Atomic {
+                    slot,
+                    correction,
                     isolation,
                     subjects,
                     body,
@@ -1292,8 +1390,11 @@ impl<'a> Request<'a> {
                                 .map(|k| (app.ops[step.operation].root, self.key(k)))
                         })
                         .collect();
-                    apply.begin(*isolation, keys).await.map_err(invalid)?;
-                    after_commit = Some(next);
+                    apply
+                        .begin(*slot, *isolation, keys)
+                        .await
+                        .map_err(invalid)?;
+                    after_commit = Some((next, correction.as_deref()));
                     node = body;
                 }
                 Node::Rollback(handler) => {
@@ -1305,23 +1406,40 @@ impl<'a> Request<'a> {
                     node = handler;
                 }
                 Node::Advance => {
-                    let Some(next) = after_commit.take() else {
+                    if let Some((next, correction)) = after_commit.take() {
+                        apply
+                            .finish(TransactionEnd::Commit)
+                            .await
+                            .map_err(invalid)?;
+                        pending.extend(correction);
+                        node = next;
+                    } else if let Some(original) = unwinding {
+                        let Some(undo) = pending.pop() else {
+                            return Ok(Stop::Finished(Some((original, true))));
+                        };
+                        node = undo;
+                    } else {
                         return Ok(Stop::Finished(None));
-                    };
-                    apply
-                        .finish(TransactionEnd::Commit)
-                        .await
-                        .map_err(invalid)?;
-                    node = next;
+                    }
                 }
                 Node::Exit { outcome, failed } => {
-                    if after_commit.is_some() {
+                    if after_commit.take().is_some() {
                         let end = if *failed {
                             TransactionEnd::Rollback
                         } else {
                             TransactionEnd::Commit
                         };
                         apply.finish(end).await.map_err(invalid)?;
+                    }
+                    if unwinding.is_some() {
+                        // A correction declined. Return its intervention case
+                        // without releasing any earlier dependency.
+                        return Ok(Stop::Finished(Some((outcome, false))));
+                    }
+                    if *failed && let Some(undo) = pending.pop() {
+                        unwinding = Some(outcome.as_str());
+                        node = undo;
+                        continue;
                     }
                     return Ok(Stop::Finished(Some((outcome, *failed))));
                 }
@@ -1952,6 +2070,36 @@ mod tests {
             _ => unreachable!(),
         });
         assert_eq!(result, Ok(1));
+    }
+
+    #[test]
+    fn saga_registration_requires_a_command_and_an_explicit_abort() {
+        use super::{Compiler, Flow, Target, Task};
+        let target = || Target {
+            id: "test/step".into(),
+            revision: 1,
+        };
+        let command = || Task::InvokeTransition(target(), "id".into(), Default::default());
+        let read = || Task::EvaluateRelation(target(), "id".into(), None);
+        let decline = || Flow::Fail("declined".into());
+        let perform = |task, yes, no| Flow::Perform(task, Box::new(yes), Box::new(no));
+        let valid = perform(command(), Flow::Advance, decline());
+        assert!(Compiler::participant(&perform(read(), decline(), valid)));
+        assert!(!Compiler::participant(&perform(
+            read(),
+            Flow::Advance,
+            decline()
+        )));
+        assert!(!Compiler::participant(&perform(
+            command(),
+            Flow::Advance,
+            Flow::Return("declined".into())
+        )));
+        assert!(!Compiler::participant(&perform(
+            command(),
+            Flow::Return("done".into()),
+            decline()
+        )));
     }
 
     #[test]

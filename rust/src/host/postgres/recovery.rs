@@ -1,8 +1,8 @@
 //! PostgreSQL journal for finite serial workflows. One deployment owns one
 //! admission namespace and one active dispatcher. An admitted input and the
 //! deployment pin determine every task address. Only task decisions are
-//! nondeterministic here. A completed observation is durable before the
-//! interpreter follows the selected edge.
+//! nondeterministic here. Progress is durable before the interpreter moves
+//! beyond an unscoped task or an entire transaction block.
 use super::{
     Action, Execution, Json, PgPool, Postgres, PostgresApplication, Result, TaskError, TaskResult,
     Transaction, database, object,
@@ -71,6 +71,34 @@ pub(super) struct Replay {
 }
 
 impl Replay {
+    pub(super) fn current(&self) -> Option<&SerialObservation> {
+        self.saved.get(self.next.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn advance(&self) {
+        self.next.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // The same compare-and-append fences both an ordinary observation
+    // and an entire atomic block on the connection that owns its writes.
+    pub(super) async fn append(
+        &self,
+        executor: impl sqlx::PgExecutor<'_>,
+        instance: &str,
+        record: SerialObservation,
+    ) -> Result<()> {
+        let index = self.next.load(Ordering::Relaxed);
+        let written = sqlx::query("UPDATE cohesive.invocations
+            SET history = history || jsonb_build_array($3::jsonb)
+            WHERE instance=$1 AND jsonb_array_length(history)=$2 AND outcome IS NULL AND NOT failed")
+            .bind(instance).bind(index as i64).bind(Payload(record))
+            .execute(executor).await.map_err(database)?;
+        if written.rows_affected() != 1 {
+            return Err("concurrent workflow progress".into());
+        }
+        Ok(())
+    }
+
     pub(super) async fn observe(
         &self,
         pool: &PgPool,
@@ -80,30 +108,30 @@ impl Replay {
     ) -> TaskResult<bool> {
         // The final compare-and-set counts committed observations. A task
         // failing before its effect never consumes a position.
-        let index = self.next.load(Ordering::Relaxed);
-        if let Some(saved) = self.saved.get(index) {
-            if saved.slot != slot {
+        if let Some(saved) = self.current() {
+            if saved.slot != slot || saved.scope.is_some() {
                 return Err(TaskError::Deferred(
                     "workflow observation diverged from pinned program".into(),
                 ));
             }
-            self.next.store(index + 1, Ordering::Relaxed);
+            self.advance();
             return Ok(saved.passed);
         }
 
         // If the process dies after an entity commit but before this append,
         // invoke reuses the atomic (instance, slot) receipt on the next walk.
         let passed = action.await?;
-        let record = SerialObservation { slot, passed };
-        let written = sqlx::query("UPDATE cohesive.invocations
-            SET history = history || jsonb_build_array($3::jsonb)
-            WHERE instance=$1 AND jsonb_array_length(history)=$2 AND outcome IS NULL AND NOT failed")
-            .bind(instance).bind(index as i64).bind(Payload(record))
-            .execute(pool).await.map_err(database)?;
-        if written.rows_affected() != 1 {
-            return Err(TaskError::Deferred("concurrent workflow progress".into()));
-        }
-        self.next.store(index + 1, Ordering::Relaxed);
+        self.append(
+            pool,
+            instance,
+            SerialObservation {
+                slot,
+                passed,
+                scope: None,
+            },
+        )
+        .await?;
+        self.advance();
         Ok(passed)
     }
 }
@@ -316,16 +344,22 @@ impl PostgresApplication {
             saved,
             next: AtomicUsize::new(0),
         };
-        let result = request
-            .walk(
-                &self.app,
-                &Execution(self, &instance, Some(&replay)),
-                &|i, args| async move { Ok(self.acquire(i, args).await?) },
-                &TaskError::Deferred,
-            )
-            .await;
+        let result = if !w.scopes.is_empty() {
+            self.recover_scopes(&instance, &request, &replay).await
+        } else {
+            request
+                .walk(
+                    &self.app,
+                    &Execution(self, &instance, Some(&replay)),
+                    &|i, args| async move { Ok(self.acquire(i, args).await?) },
+                    &TaskError::Deferred,
+                )
+                .await
+        };
         let outcome = match result {
-            Ok(Some((value, failed))) => (!failed).then_some(value),
+            // A rolled-back block has a typed business result, just as it
+            // does under host-local execution.
+            Ok(Some((value, failed))) => (!failed || !w.scopes.is_empty()).then_some(value),
             Ok(None) => return Err("missing workflow outcome".into()),
             Err(TaskError::Deferred(reason)) => return Err(reason),
             Err(TaskError::Terminal(reason)) => {
@@ -358,6 +392,7 @@ async fn pre_effect_failure_leaves_the_journal_cursor_at_the_committed_prefix() 
         saved: vec![SerialObservation {
             slot: 2,
             passed: true,
+            scope: None,
         }],
         next: AtomicUsize::new(0),
     };

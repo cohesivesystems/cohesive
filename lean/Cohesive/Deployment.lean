@@ -326,8 +326,9 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
       if (r matches .postgres _) && parts == [.scope] then none
       else some (Placement.mk c.subject c.resource parts c.independent)
   if d.application.workflows.any (fun | .pack w => !w.isolations.isEmpty) then
-    unless d.infrastructure.processes matches .hostLocal do
-      throw "atomic workflows require host-local admission without a step journal"
+    if !(d.infrastructure.processes matches .hostLocal) &&
+        d.application.workflows.any (fun | .pack w => w.atomicIsolation?.isSome) then
+      throw "whole-attempt atomic workflows require host-local admission"
     if routes.any (fun (_, r) => r matches .cosmos _) then
       throw "atomic workflows require a single PostgreSQL authority"
   let imports ← Storage.planImports d.application d.infrastructure.imports

@@ -4,7 +4,11 @@ use super::{
     Action, Json, Occurrence, Postgres, PostgresApplication, Result, Row, Step, StepExecutor,
     Transaction, concurrency, database, infra::Isolation,
 };
-use crate::plan::application::{Request, TransactionEnd};
+use super::{TaskError, TaskResult, recovery::Replay};
+use crate::plan::{
+    application::{Request, TransactionEnd},
+    journal::SerialObservation,
+};
 use sqlx::PgConnection;
 use tokio::sync::Mutex;
 
@@ -119,19 +123,11 @@ impl PostgresApplication {
             }
             None
         };
-        let session = Session {
-            db: self,
-            instance,
-            tx: Mutex::new(tx),
-        };
-        let (outcome, failed) = request
-            .walk(
-                &self.app,
-                &session,
-                &|i, args| session.query(i, args),
-                &std::convert::identity,
-            )
-            .await?
+        let session = Session::new(self, instance, tx, None);
+        let (outcome, failed) = session
+            .walk(request)
+            .await
+            .map_err(TaskError::message)?
             .ok_or("missing workflow outcome")?;
         if isolation.is_some() {
             if !failed {
@@ -163,6 +159,24 @@ impl PostgresApplication {
         }
         Ok(outcome.into())
     }
+
+    pub(super) async fn recover_scopes<'a>(
+        &self,
+        instance: &str,
+        request: &Request<'a>,
+        replay: &Replay,
+    ) -> TaskResult<Option<(&'a str, bool)>> {
+        Session::new(self, instance, None, Some(replay))
+            .walk(request)
+            .await
+    }
+}
+
+// Only the current block is buffered. On replay the buffer length is
+// the cursor into its recorded decisions. No task future is polled.
+struct Trace {
+    slot: usize,
+    decisions: Vec<(usize, bool)>,
 }
 
 // StepExecutor shares its receiver with the query callback. Only serial
@@ -171,9 +185,37 @@ struct Session<'a> {
     db: &'a PostgresApplication,
     instance: &'a str,
     tx: Mutex<Option<Attempt>>,
+    replay: Option<&'a Replay>,
+    trace: Mutex<Option<Trace>>,
 }
 
-impl Session<'_> {
+impl<'db> Session<'db> {
+    fn new(
+        db: &'db PostgresApplication,
+        instance: &'db str,
+        tx: Option<Attempt>,
+        replay: Option<&'db Replay>,
+    ) -> Self {
+        Self {
+            db,
+            instance,
+            tx: Mutex::new(tx),
+            replay,
+            trace: Mutex::new(None),
+        }
+    }
+
+    async fn walk<'a>(&self, request: &Request<'a>) -> TaskResult<Option<(&'a str, bool)>> {
+        request
+            .walk(
+                &self.db.app,
+                self,
+                &|i, args| async move { Ok(self.query(i, args).await?) },
+                &TaskError::Deferred,
+            )
+            .await
+    }
+
     async fn query(&self, i: usize, args: Row) -> Result<Vec<Json>> {
         let Action::Catalog(q) = &self.db.app.ops[i].action else {
             return Err("expected catalog query".into());
@@ -187,18 +229,112 @@ impl Session<'_> {
     }
 }
 
-impl StepExecutor<String> for Session<'_> {
-    async fn begin(&self, isolation: Isolation, subjects: Vec<(usize, &str)>) -> Result<()> {
+impl StepExecutor<TaskError> for Session<'_> {
+    async fn begin(
+        &self,
+        slot: usize,
+        isolation: Isolation,
+        subjects: Vec<(usize, &str)>,
+    ) -> Result<()> {
+        if let Some(replay) = self.replay {
+            let mut trace = self.trace.lock().await;
+            if trace.is_some() {
+                return Err("nested journal block".into());
+            }
+            *trace = Some(Trace {
+                slot,
+                decisions: vec![],
+            });
+            if let Some(saved) = replay.current() {
+                if saved.slot != slot || saved.scope.is_none() {
+                    return Err("atomic scope diverged from pinned program".into());
+                }
+                return Ok(());
+            }
+        }
         let mut tx = self.tx.lock().await;
         if tx.is_some() {
             return Err("nested atomic block".into());
         }
-        *tx = Some(self.db.begin_scope(isolation, subjects.into_iter()).await?);
+        let mut attempt = self.db.begin_scope(isolation, subjects.into_iter()).await?;
+        if self.replay.is_some() {
+            // On domain abort, discard provisional effects and still publish
+            // the negative decision before the handler or compensation runs.
+            sqlx::query("SAVEPOINT workflow_block")
+                .execute(&mut *attempt)
+                .await
+                .map_err(database)?;
+        }
+        *tx = Some(attempt);
         Ok(())
     }
 
+    async fn observe<F: Future<Output = TaskResult<bool>> + Send>(
+        &self,
+        slot: usize,
+        action: F,
+    ) -> TaskResult<bool> {
+        let Some(replay) = self.replay else {
+            return action.await;
+        };
+        let mut trace = self.trace.lock().await;
+        let Some(block) = trace.as_mut() else {
+            return replay
+                .observe(&self.db.pool, self.instance, slot, action)
+                .await;
+        };
+        let passed = if let Some(saved) = replay.current() {
+            let &(expected, passed) = saved
+                .scope
+                .as_ref()
+                .and_then(|steps| steps.get(block.decisions.len()))
+                .ok_or_else(|| TaskError::Deferred("incomplete atomic observation".into()))?;
+            if expected != slot {
+                return Err(TaskError::Deferred(
+                    "atomic task diverged from pinned program".into(),
+                ));
+            }
+            passed
+        } else {
+            action.await?
+        };
+        block.decisions.push((slot, passed));
+        Ok(passed)
+    }
+
     async fn finish(&self, end: TransactionEnd) -> Result<()> {
-        let tx = self.tx.lock().await.take().ok_or("missing atomic block")?;
+        let tx = self.tx.lock().await.take();
+        if let Some(replay) = self.replay {
+            let block = self
+                .trace
+                .lock()
+                .await
+                .take()
+                .ok_or("missing journal block")?;
+            let record = SerialObservation {
+                slot: block.slot,
+                passed: matches!(end, TransactionEnd::Commit),
+                scope: Some(block.decisions),
+            };
+            if let Some(saved) = replay.current() {
+                if saved != &record || tx.is_some() {
+                    return Err("atomic exit diverged from pinned program".into());
+                }
+            } else {
+                let mut tx = tx.ok_or("missing scope transaction")?;
+                if !record.passed {
+                    sqlx::query("ROLLBACK TO SAVEPOINT workflow_block")
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(database)?;
+                }
+                replay.append(&mut *tx, self.instance, record).await?;
+                tx.commit().await.map_err(database)?;
+            }
+            replay.advance();
+            return Ok(());
+        }
+        let tx = tx.ok_or("missing atomic block")?;
         match end {
             TransactionEnd::Commit => tx.commit().await,
             TransactionEnd::Rollback => tx.rollback().await,
@@ -216,13 +352,12 @@ impl StepExecutor<String> for Session<'_> {
         op: usize,
         key: &str,
         command: Option<&Row>,
-    ) -> Result<bool> {
+    ) -> TaskResult<bool> {
         let mut tx = self.tx.lock().await;
         let Some(tx) = tx.as_mut() else {
             return super::Execution(self.db, self.instance, None)
                 .invoke(slot, op, key, command)
-                .await
-                .map_err(super::TaskError::message);
+                .await;
         };
         let Some(cmd) = command else {
             return Ok(self.db.point_in(op, key, Some(tx)).await?.is_some());
@@ -235,7 +370,7 @@ impl StepExecutor<String> for Session<'_> {
         let decision = call
             .execute(Step::in_scope(self.db, tx))
             .await?
-            .ok_or("missing atomic transition subject")?;
+            .ok_or_else(|| TaskError::Deferred("missing atomic transition subject".into()))?;
         Ok(decision["applied"] == true)
     }
 }

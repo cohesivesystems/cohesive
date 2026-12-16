@@ -17,7 +17,7 @@ inductive Capability where
   | «atomic-entity»
   /-- State and the step's replay evidence publish together. -/
   | «atomic-receipts»
-  /-- One transaction per attempt, including reads, receipts and the terminal result. -/
+  /-- Transactional execution of a whole attempt or an explicit block. -/
   | «atomic-workflows»
   /-- Queries can resolve named source catalogs. -/
   | «catalog-query»
@@ -57,6 +57,8 @@ inductive Capability where
   | «point-reads»
   /-- Reusable validation contracts. -/
   | refinements
+  /-- Recover committed participants in reverse order on a declared abort. -/
+  | «saga-compensation»
   /-- Cooperating commands hold authority from the subject read through receipt publication. -/
   | «serialized-commands»
   /-- Entity state, command validation and transition execution. -/
@@ -100,6 +102,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
   for w in d.workflows do
     tags := (tags.insert .workflows).insert .enums
     if w.definition.atomicIsolation.isSome || w.definition.entry.hasScopes then tags := tags.insert .«atomic-workflows»
+    if w.definition.entry.hasSaga then tags := tags.insert .«saga-compensation»
     if w.definition.durability == .required then tags := tags.insert .«durable-workflows»
     if !w.definition.input.fields.isEmpty then tags := tags.insert .refinements
   for endpoint in d.endpoints do

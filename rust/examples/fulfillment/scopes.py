@@ -30,15 +30,23 @@ def exercise(binaries, tmp):
         assert report["deployment"]["atomicWorkflows"] == [
             [target, "snapshot"], [target, "serializable"]]
 
+    with temporary_postgres("postgres:17-alpine") as (url, _):
+        saga = build("Saga")
+        qualify("live_durable_saga", url, saga)
+
     initial = build("BenchmarkDeployment")
     batches = build("Batched")
     delivery = build("Import")
 
     # Re-hash variations so deployment admission must check the requested
     # policy independently. Route by identity to exercise nonadjacent keys.
-    def variant(base, unit=None, isolation="readCommitted", *, by_sku=False):
+    def variant(base, unit=None, isolation="readCommitted", *, by_sku=False, journal=False):
         model = json.loads(base.read_bytes())["model"]
         infra = model["infrastructure"]
+        if journal:
+            deployment = json.loads(saga.read_bytes())["model"]["infrastructure"]
+            for key in ("processes", "admission"):
+                infra[key] = deployment[key]
         if unit is not None:
             for mapping in infra["imports"]:
                 mapping["scope"] = dict(unit=unit, isolation=isolation)
@@ -50,6 +58,9 @@ def exercise(binaries, tmp):
         path = tmp / digest
         path.write_text('{"sha256":"' + digest + '","model":' + raw + '}')
         return path
+
+    with temporary_postgres("postgres:17-alpine") as (url, _):
+        qualify("live_durable_blocks", url, variant(scoped, journal=True))
 
     host = binaries / "cohesive-runtime"
     seed = dict(orders=[], reservations=[], inventory=[dict(sku=k, available=10) for k in "AB"])
@@ -104,7 +115,7 @@ def exercise(binaries, tmp):
         assert stock() == "10\n5"
         assert sql("SELECT instance FROM cohesive.receipts ORDER BY instance") == "1\n3"
 
-    print("Atomic workflow, lexical scopes, document validation, row, batch and partition scopes passed")
+    print("Atomic workflow, lexical scopes, durable saga, document validation, row, batch and partition scopes passed")
 
 
 if __name__ == "__main__":

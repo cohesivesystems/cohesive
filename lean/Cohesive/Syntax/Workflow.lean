@@ -148,6 +148,8 @@ scoped syntax:lead "require" cohesiveExpr "else" "." ident : term
 scoped syntax:lead "require" cohesiveExpr "else" &"abort" "." ident : term
 /-- Start one typed process per keyed row and require its named return case. -/
 scoped syntax:lead "require" &"child" ident projectionFields &"returns" "." ident "else" "." ident : term
+/-- Abort if the target point read already has a row. -/
+scoped syntax:lead "require" &"absent" ident "(" ident ")" "else" &"abort" "." ident : term
 /-- A local task may follow a scheduled continuation. -/
 scoped syntax:lead "require" workflowTask "else" "." ident : term
 /-- Explicit failure edge, rolling back a transaction instead of returning normally. -/
@@ -157,6 +159,10 @@ scoped syntax:lead &"abort" "." ident : term
 private def atomicKeyword := Parser.nonReservedSymbol "atomic" (includeIdent := true)
 /-- Commit a finite serial block before continuing with its successor. -/
 scoped syntax:lead atomic(atomicKeyword term:max "do") doSeq ("else" ident "=>" "do" doSeq)? : term
+/-- Pair each reversible block with its typed correction. -/
+scoped syntax:lead "saga" "do" doSeq : term
+/-- A correction inherits its forward isolation unless explicitly overridden. -/
+scoped syntax:lead "compensate" (&"atomic" term:max)? "do" doSeq : term
 /-- A rejection can run a terminal recovery script, including compensation. -/
 scoped syntax:lead "require" workflowTask "else" "do" doSeq : term
 -- A leading contextual keyword must also be indexed as an identifier.
@@ -191,6 +197,9 @@ private def script (seq : TSyntax ``doSeq) : MacroM Term := do
   let mut items : List (TSyntax ``doSeqItem) := []
   for elem in (Parser.Term.getDoElems seq).reverse do
     let item ← match elem with
+      | `(doElem| saga do $_:doSeq) =>
+        unless items.isEmpty do Macro.throwErrorAt elem "saga must terminate the workflow"
+        pure elem
       | `(doElem| return .$name:ident) => `(doElem| return $(← terminal name))
       | `(doElem| let $x:ident ← require one $rows:ident empty .$zero:ident many .$many:ident) =>
         if items.isEmpty then Macro.throwErrorAt elem "expected a continuation after require one"
@@ -203,7 +212,44 @@ private def script (seq : TSyntax ``doSeq) : MacroM Term := do
   let body := items.toArray
   `(do $body:doSeqItem*)
 
+-- Read backward so each compensation is consumed by its immediate owner.
+-- The final unpaired transaction can complete or reject the saga.
+private def sagaScript (seq : TSyntax ``doSeq) : MacroM Term := do
+  let last :: rest := (Parser.Term.getDoElems seq).reverse.toList
+    | Macro.throwErrorAt seq "expected saga steps"
+  let exit ← match last with
+    | `(doElem| return .$out:ident) => `(doSeqItem| return $(← terminal out))
+    | `(doElem| abort .$out:ident) => `(doSeqItem| Workflow.Script.abort $(← terminal out))
+    | _ => Macro.throwErrorAt last "end a saga with return or abort"
+  let mut pending : Option (Option Term × TSyntax ``doSeq) := none
+  let mut steps : List (TSyntax ``doSeqItem) := []
+  let mut paired := false
+  for elem in rest do
+    match elem with
+    | `(doElem| compensate $[atomic $level:term]? do $undo:doSeq) =>
+      if pending.isSome then Macro.throwErrorAt elem "duplicate compensation"
+      pending := some (level, undo)
+    | `(doElem| atomic $level:term do $body:doSeq $[else $name:ident => do $handler:doSeq]?) =>
+      if handler.isSome || name.isSome then Macro.throwErrorAt elem "use a compensation in a saga"
+      let step ← match pending with
+        | some (override?, undo) =>
+          paired := true
+          let isolation := override?.getD level
+          `(doSeqItem| Workflow.Script.compensate $level (do $body:doSeq) $isolation (do $undo:doSeq))
+        | none =>
+          unless steps.isEmpty do Macro.throwErrorAt elem "only the last block may omit compensation"
+          `(doSeqItem| Workflow.Script.transaction $level (do $body:doSeq))
+      pending := none
+      steps := step :: steps
+    | _ => Macro.throwErrorAt elem "expected an atomic block or compensation"
+  if pending.isSome || !paired then Macro.throwErrorAt seq "expected a paired atomic block"
+  let items := steps.toArray.push exit
+  `(do $items:doSeqItem*)
+
 macro_rules
+  | `(saga do $steps:doSeq) => sagaScript steps
+  | `(compensate $[atomic $_:term]? do $_:doSeq) =>
+    Macro.throwError "compensate must follow an atomic block in a saga"
   | `(atomic $level:term do $steps:doSeq $[else $reason:ident => do $handler:doSeq]?) => do
     if let (some name, some recovery) := (reason, handler) then
       `(Workflow.Script.transaction $level (do $steps:doSeq) (some fun $name => $(← script recovery)))
@@ -227,6 +273,8 @@ macro_rules
     let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
     `(Workflow.Script.requireChild $child $arg $(← terminal accepted) $(← terminal no))
   | `(abort .$outcome:ident) => do `(Workflow.Script.abort $(← terminal outcome))
+  | `(require absent $q:ident ($k:ident) else abort .$outcome:ident) => do
+    `(Workflow.Script.requireAbsent $q $(← key k) $(← terminal outcome))
   | `(require $action:workflowTask else abort .$outcome:ident) => do
     `(Workflow.Script.requireOr $(← task action) (Workflow.Script.abort $(← terminal outcome)))
   | `(require $action:workflowTask else .$outcome:ident) => do

@@ -165,8 +165,10 @@ private def definition (input : Schema) (result : EnumSchema) (entry : IR.Proces
     (finalizer : Option IR.Process.Child) (isolation : Option IR.Isolation := none) :
     Except String IR.Process.Definition := do
   if isolation.isSome || entry.hasScopes || blocks.any (·.2.hasScopes) then
-    unless durability == .optional && recovery == .ephemeral && blocks.isEmpty && finalizer.isNone do
-      throw "atomic workflow requires a finite serial attempt without suspension or recovery"
+    let supported := (durability == .optional && recovery == .ephemeral) ||
+      (isolation.isNone && durability == .required && recovery != .restartAttempt)
+    unless supported && blocks.isEmpty && finalizer.isNone do
+      throw "atomic workflow requires finite serial execution and a compatible recovery policy"
   checkWorkflowInput input.shape
   -- An accepted invocation must have a restart policy. A separately authored
   -- restartAttempt remains visible for targets that can honor it.
@@ -175,6 +177,11 @@ private def definition (input : Schema) (result : EnumSchema) (entry : IR.Proces
 
 private def flow (symbols : Symbols) (scope : Scope) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
+  | .saga level body undoLevel undo next => do
+    unless scope.context == .request do throw "saga inside a transaction or row"
+    let tx : Scope := {context := .transaction}
+    return .saga level (← flow symbols tx body) undoLevel (← flow symbols tx undo)
+      (← flow symbols scope next)
   | .atomic level body next => do
     unless scope.context == .request do throw "nested or row transactions are unsupported"
     return .atomic level (← flow symbols {context := .transaction} body) (← flow symbols scope next)

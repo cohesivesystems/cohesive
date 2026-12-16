@@ -64,6 +64,8 @@ structure Join (Next : Type) where
 Rust ties the recursive edges to the same node type and also admits selected
 named effects at activation boundaries. -/
 inductive Flow (Next : Type) where
+  /-- Forward isolation and body, correction isolation and body, remaining program. -/
+  | saga : IR.Isolation → Next → IR.Isolation → Next → Next → Flow Next
   /-- Isolation, lexical body and successor after commit. -/
   | atomic : IR.Isolation → Next → Next → Flow Next
   /-- Declared abort token and post-rollback terminal program. -/
