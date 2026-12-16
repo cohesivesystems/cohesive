@@ -195,8 +195,11 @@ public sealed partial class PostgresEntityRepository
                 return decision;
 
             var candidate = TransitionStateProjector.ApplyToEntity(repository.EntityDefinition, id, decision).Snapshot;
-            var write = new EntityWriteRequest(candidate);
-            repository.ValidateLocalWrite(partition, write);
+            // ApplyToEntity creates absent subjects at version zero. Never discard
+            // a different version if that contract changes.
+            if (candidate.Version != 0)
+                throw new InvalidOperationException("Local creation requires an initial observation version of zero.");
+            repository.ValidateLocalWrite(partition, new(candidate));
             // Authorization sees the complete candidate before any SQL. Only a persisted
             // row has a PostgreSQL concurrency token.
             if (!await authorize(context, new(candidate, partition, default)).ConfigureAwait(false))
@@ -208,7 +211,14 @@ public sealed partial class PostgresEntityRepository
             {
                 command.Connection = transaction.Connection;
                 command.Transaction = transaction;
-                repository.BindWriteParameters(command.Parameters, insert.Template, write);
+                // The local insert has exactly one positional parameter per mapped
+                // field, in mapping order. The version is fixed in the template.
+                var fields = repository.mapping.Fields;
+                for (var i = 0; i < fields.Length; i++)
+                {
+                    var field = fields[i];
+                    BindField(command.Parameters, i, candidate.Observation.GetField(field.FieldName), field);
+                }
                 affected = await command.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false);
             }
             catch

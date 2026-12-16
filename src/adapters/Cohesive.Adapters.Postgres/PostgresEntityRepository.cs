@@ -755,14 +755,15 @@ internal sealed record PostgresEntityRepositorySql(
     }
 
     internal static SqlCommandTemplate CreateLocalInsert(PostgresEntityRepositoryMapping mapping) =>
-        Insert(mapping, createOnly: true).BuildTemplate(PostgresSqlDialect.Instance);
+        Insert(mapping, createOnly: true, version: SqlExpression.Intrinsic(PostgresSqlDialect.InitialObservationVersion))
+            .BuildTemplate(PostgresSqlDialect.Instance);
 
     static SqlCommandTemplate CreateInsert(PostgresEntityRepositoryMapping mapping, bool createOnly) =>
-        Insert(mapping, createOnly)
+        Insert(mapping, createOnly, SqlExpression.RuntimeParameter(ObservationVersionBinding))
             .Returning(SqlExpression.UnqualifiedColumn(ConcurrencyColumn), ConcurrencyResultAlias)
             .BuildTemplate(PostgresSqlDialect.Instance);
 
-    static SqlInsertBuilder Insert(PostgresEntityRepositoryMapping mapping, bool createOnly)
+    static SqlInsertBuilder Insert(PostgresEntityRepositoryMapping mapping, bool createOnly, SqlExpression version)
     {
         var identity = mapping.FieldByName[mapping.IdentityField];
         var partition = mapping.FieldByName[mapping.PartitionField];
@@ -773,9 +774,7 @@ internal sealed record PostgresEntityRepositorySql(
                 columnName: mapping.Fields[index].Column.Value,
                 value: SqlExpression.RuntimeParameter(FieldBinding(index)));
         }
-        insert.Value(
-            columnName: mapping.VersionColumn.Value,
-            value: SqlExpression.RuntimeParameter(ObservationVersionBinding));
+        insert.Value(mapping.VersionColumn.Value, version);
         var conflictColumns = partition.Column == identity.Column
             ? new[] { partition.Column.Value }
             : [partition.Column.Value, identity.Column.Value];

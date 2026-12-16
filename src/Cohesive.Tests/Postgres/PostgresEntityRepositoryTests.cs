@@ -89,15 +89,21 @@ public sealed class PostgresEntityRepositoryTests
     }
 
     [Fact]
-    public void AtomicCreationRetainsTheRepositoryConflictTargetAndBindingsWithoutRequestingAToken()
+    public void AtomicCreationBindsMappedFieldsInOrderAndKeepsTheInitialVersionOutOfTheWireParameters()
     {
         var mapping = OrderMapping();
         var snapshot = PostgresEntityRepositorySql.Create(mapping).CreateIfAbsent;
         var local = PostgresEntityRepositorySql.CreateLocalInsert(mapping);
         Assert.Contains("ON CONFLICT (\"tenant_id\", \"order_id\") DO NOTHING", local.Text, StringComparison.Ordinal);
         Assert.DoesNotContain("RETURNING", local.Text, StringComparison.Ordinal);
-        Assert.Equal(local.Text + " RETURNING \"xmin\" AS \"concurrency_token\"", snapshot.Text);
-        Assert.Equal(snapshot.Parameters.Select(slot => (slot.Binding, slot.Position, slot.Placeholder, slot.Kind)),
+        Assert.Contains(", 0::bigint) ON CONFLICT", local.Text, StringComparison.Ordinal);
+        Assert.Equal(mapping.Fields.Length, local.Parameters.Length);
+        Assert.Equal(Enumerable.Range(0, mapping.Fields.Length).Select(PostgresEntityRepositorySql.FieldBinding),
+            local.Parameters.Select(slot => slot.Binding));
+        Assert.Equal(mapping.Fields.Length + 1, snapshot.Parameters.Length);
+        Assert.Equal(PostgresEntityRepositorySql.ObservationVersionBinding, snapshot.Parameters[^1].Binding);
+        Assert.Contains("RETURNING \"xmin\"", snapshot.Text, StringComparison.Ordinal);
+        Assert.Equal(snapshot.Parameters.Take(mapping.Fields.Length).Select(slot => (slot.Binding, slot.Position, slot.Placeholder, slot.Kind)),
             local.Parameters.Select(slot => (slot.Binding, slot.Position, slot.Placeholder, slot.Kind)));
     }
 
