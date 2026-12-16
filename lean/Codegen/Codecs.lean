@@ -30,7 +30,7 @@ private def names : List Name :=
    ``Wire.Domain, ``Wire.Read, ``Wire.Expr, ``Wire.Outputs, ``Wire.Emission,
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
    ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
-   ``Wire.Relational.QuerySpec, ``Concurrency, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
+   ``Wire.Relational.QuerySpec, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
    ``Application.Status, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
 
 -- The native process reader shares the policy catalog with standalone
@@ -362,7 +362,8 @@ private def declaration (n : Name) : MetaM String := do
   -- reflected constructors so adding a new enum cannot bypass strict decoding.
   let token ← if placementNames.contains n then
       ctors.allM fun ctor => do return (← getConstInfoCtor ctor).numFields == 0
-    else pure ([``Capability, ``Concurrency, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode].contains n)
+    else pure ([``Capability, ``Concurrency, ``Process.WorkflowDurability, ``Process.Recovery,
+      ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode].contains n)
   let tagged := fun key => "#[serde(deny_unknown_fields, tag = " ++ reprStr key ++ ")]\n"
   let attr := if token then "#[serde(try_from = \"String\")]\n"
     else if n == ``Wire.Placement.Adapter then tagged Wire.Placement.profileTag
@@ -480,7 +481,7 @@ elab "rustCodecs%" : term => do
     "pub(in crate::plan) const VERSION: &str = " ++ reprStr Wire.Placement.version ++ ";\n\n" ++
     String.intercalate "\n" placement ++ "}\n"
   let native := "#[cfg(feature = \"host\")]\npub(in crate::plan) mod process {\n" ++
-    "use super::{EnumSchema, Expr, Refinements, Shape, Target};\nuse serde::{Deserialize, Serialize};\n\n" ++
+    "use super::{EnumSchema, Expr, Refinements, Shape, Target, WorkflowDurability};\nuse serde::{Deserialize, Serialize};\n\n" ++
     "pub(in crate::plan) const REQUEST_PROFILE: &str = " ++ reprStr Wire.requestProfile ++ ";\n" ++
     "pub(in crate::plan) const REQUEST_STAGES: [&str; 3] = [" ++
     String.intercalate ", " ([Wire.startMethod, Wire.successMethod, Wire.failureMethod].map reprStr) ++

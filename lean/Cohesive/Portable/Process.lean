@@ -532,9 +532,17 @@ def Effect.canonical : Effect → Effect
   | .fork branches limits label => .fork (branches.mergeSort (fun a b => a.id ≤ b.id)) limits label
   | other => other
 
+/-- Minimum lifetime of an accepted workflow invocation, independent of its executor. -/
+inductive WorkflowDurability where
+  /-- The application permits host-local admission. A deployment may retain more. -/
+  | optional
+  /-- Retain admission and terminal status and rediscover pending work after restart. -/
+  | required
+  deriving Lean.ToJson, BEq
+
 /-- Recovery demand for workflows crossing a host interruption. -/
 inductive Recovery where
-  /-- No restart guarantee. -/
+  /-- No explicit attempt policy. Durable admission defaults to continuing the same attempt. -/
   | ephemeral
   /-- Resume the recorded attempt. -/
   | continueAttempt

@@ -9,7 +9,7 @@ def deployment := realize service localInfra
 #guard (realize service { localInfra with
   resources := [.postgres { database with durability := .asynchronous }]
   entities := .exclusiveTurns
-  processes := .automaticRecovery
+  processes := .postgres database
   admission := { capacity := 0 } }).diagnostics ==
   [.durabilityConflict, .exclusiveTurnsUnavailable, .schedulerUnavailable,
    .invalidCapacity]

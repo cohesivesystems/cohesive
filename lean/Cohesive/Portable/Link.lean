@@ -151,10 +151,14 @@ private def checkResult (symbols : Symbols) (scope : Scope) (name : String)
 -- Both a child call's linking evidence and the declared process go through
 -- this constructor. The call keeps only its exact reference after resolution.
 private def definition (input : Schema) (result : EnumSchema) (entry : IR.Process.Flow result)
-    (blocks : List (String × IR.Process.Flow result)) (recovery : IR.Process.Recovery)
+    (blocks : List (String × IR.Process.Flow result)) (durability : IR.Process.WorkflowDurability)
+    (recovery : IR.Process.Recovery)
     (finalizer : Option IR.Process.Child) : Except String IR.Process.Definition := do
   checkWorkflowInput input.shape
-  return ⟨← input.lower, result, entry, blocks, recovery, finalizer⟩
+  -- An accepted invocation must have a restart policy. A separately authored
+  -- restartAttempt remains visible for targets that can honor it.
+  let policy := if durability == .required && recovery == .ephemeral then .continueAttempt else recovery
+  return ⟨← input.lower, result, entry, blocks, durability, policy, finalizer⟩
 
 private def flow (symbols : Symbols) (scope : Scope) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
@@ -195,7 +199,7 @@ private def flow (symbols : Symbols) (scope : Scope) :
       unless usage.children.isEmpty do throw "nested child workflows are unsupported"
       pure (labels[i], body)
     let blocks := continuations.mergeSort (fun a b => a.1 ≤ b.1)
-    let model ← ofExcept (definition params out child blocks .continueAttempt none)
+    let model ← ofExcept (definition params out child blocks .optional .continueAttempt none)
     let expected : Symbol := ⟨ref, .workflow model⟩
     modify fun s => {s with children := expected :: s.children, outcomes := rejected.id :: s.outcomes}
     return .invokeProcess ref (← arguments args).1 ⟨out, accepted⟩ rejected
@@ -294,7 +298,7 @@ private def lowerWorkflow (symbols : Symbols) :
       throw s!"{w.id}: invalid workflow inputs"
     unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
       throw s!"{w.id}: every workflow result case must occur in the body"
-    let body ← definition input result entry blocks.toList w.recovery w.finalizer
+    let body ← definition input result entry blocks.toList w.durability w.recovery w.finalizer
     return (⟨⟨w.id, w.revision⟩, w.source, body⟩, use.children)
 
 /-- Verify an exact typed dependency independently of declaration order. -/

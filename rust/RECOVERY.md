@@ -1,18 +1,47 @@
 # Durable fulfillment
 
 An HTTP client can keep its original polling URL across a host crash.
-[DurableFulfillment.lean](../lean/Examples/DurableFulfillment.lean)
-selects automatic recovery for the [same workflow](../lean/Examples/Benchmark.lean)
-used by the host-local example.
+The [application](../lean/Examples/Benchmark.lean) declares the minimum
+lifetime of each accepted invocation. The [deployment](../lean/Examples/DurableFulfillment.lean)
+chooses one executor for the catalog.
 
 ```lean
-def durableFulfillment := realize service { localInfra with
+def durableFulfill : Workflow Request Outcome :=
+  { fulfill with revision := 3, durability := .required }
+
+def durableService := serviceFor 5 durableFulfill
+
+def journalInfra : Infrastructure := { localInfra with
   id := "fulfillment/durable"
-  processes := .automaticRecovery
+  processes := .postgres database
   admission := { capacity := 1000 } }
+
+def durableFulfillment := realize durableService journalInfra
 ```
 
-Both Lean and Rust reject a loss waiver, asynchronous acknowledgment,
+| Workflow demand | Host-local queue with accepted loss | PostgreSQL journal |
+|---|---|---|
+| Default lifetime and attempt policy | Allowed | Allowed |
+| Required lifetime, continue original attempt | Blocked, with the exact workflow ID and revision | Allowed |
+| Restart as a new attempt | Blocked | Blocked |
+
+An application frame derives `durable-workflows` from all required workflows,
+including private definitions. Omission means optional admission durability.
+The linker defaults required workflows to continuing the original attempt.
+The Unix journal's explicit `continueAttempt` on its own means the caller
+can redeliver an activation. That journal has no automatic startup dispatcher.
+The serial profile accepts an explicit continuation policy only with required
+admission. Unsupported policies fail before dispatch.
+
+The `postgres-serial/3` deployment names the journal connection. Rust
+reconstructs `deployment.durableWorkflows` from the linked program for
+`--inspect-infra`. Selecting a different executor changes the deployment
+digest. Changing a workflow's demand changes its definition fingerprint too.
+The required profile blocks standalone hosts, including direct PostgreSQL
+preparation without a deployment. A host-local admission loss waiver cannot
+clear this diagnostic, as [proved for every declared workflow](../lean/Examples/Proofs/Benchmark.lean).
+
+For the PostgreSQL journal, both Lean and Rust reject a loss waiver, asynchronous acknowledgment,
 non-durable receipts or remote placements for this profile. The PostgreSQL
 interpreter admits only finite serial workflows. No extra scheduler service
 or new dependency is required.
@@ -89,6 +118,8 @@ failure injection and mutation qualification remain separate work.
 
 | Existing mechanism | Decision carried forward |
 |---|---|
+| [C# requirement collector](../src/Cohesive.Processes/Compilation/ProcessInterpreterRequirements.cs) and [conformance tests](../src/Cohesive.Tests/ExecutionKernel/ProcessInterpreterRealizationTests.cs) | Separate application demand, attempt policy and target. Keep explicit requirements when the deployment permits loss. This first lifetime guarantee covers admission through polling. C# also inventories lifecycle control and worker evolution. |
+| [C# recovery requirements](../src/Cohesive.Processes/Compilation/ProcessRecoveryRequirements.cs) and [Durable Task planner](../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskProcessRealizationPlanning.cs) | Check the exact declared workflows against the executor. A dispatcher does not establish effect fencing. The Rust adapter qualifies single-host crash recovery only. |
 | [C# durable runtime](../src/Cohesive.Storage/Processes/ProcessDurableRuntime.cs) | Keep one interpreter and continue from retained observations at safe points. The finite subset consumes just a Boolean for each task. |
 | [C# Durable Task admission](../src/adapters/Cohesive.Adapters.DurableTask/DurableTaskProcessStartAdmission.cs) | Retain the first intent and its scheduling identity. A single PostgreSQL row is both the admission and the discoverable work item here. |
 | [C# PostgreSQL store](../src/adapters/Cohesive.Adapters.Postgres/PostgresProcessDurableStore.cs) and [worker fence](../src/adapters/Cohesive.Adapters.Postgres/PostgresProcessWorkerFence.cs) | Separate logical identity from worker ownership. This prototype requires a single active worker. Multi-host takeover would require validating a worker epoch in every effect commit. |

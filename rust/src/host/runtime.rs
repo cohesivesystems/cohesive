@@ -54,6 +54,7 @@ impl Runtime {
     /// # Errors
     /// Rejects receipt-backed operations, which require an occurrence-aware adapter.
     pub fn bind(app: Application) -> Result<Self, String> {
+        app.check_host_local()?;
         if app.receipts.is_some() {
             return Err("this host cannot publish state and operation receipts atomically".into());
         }

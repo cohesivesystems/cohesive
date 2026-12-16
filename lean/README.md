@@ -628,6 +628,46 @@ replaces an existing entity. These guarantees cover one transition at a time.
 Workflow recovery has separate requirements. See the [Rust qualification
 and retry contract](../rust/examples/fulfillment/README.md#storage-and-retries).
 
+## Require workflow recovery
+
+After a successful admission, should a restart find the pending request without
+a second submission? Put that requirement on the workflow. The
+[fulfillment example](Examples/Benchmark.lean) reuses its business steps and
+gives the stronger contract a new revision.
+
+```lean
+def durableFulfill : Workflow Request Outcome :=
+  { fulfill with revision := 3, durability := .required }
+
+def durableService := serviceFor 5 durableFulfill
+```
+
+The default `.optional` permits a host-local queue. With `.required`, the
+executor must retain admission identity, rediscover pending work and retain
+the terminal status for polling. The linker selects `.continueAttempt` when
+the author leaves the attempt policy unspecified. An explicit `.restartAttempt`
+stays in the IR and blocks this deployment. The separate Unix journal can
+continue an attempt on redelivery without owning a public admission queue.
+
+Choose the executor separately in [DurableFulfillment.lean](Examples/DurableFulfillment.lean).
+
+```lean
+def journalInfra : Infrastructure := { localInfra with
+  id := "fulfillment/durable"
+  processes := .postgres database
+  admission := { capacity := 1000 } }
+
+def durableFulfillment := realize durableService journalInfra
+```
+
+Evaluating `(realize durableService localInfra).diagnostics` identifies
+`fulfillment/submit@3` with `workflowDurabilityUnavailable`, even though
+the environment accepts queue loss and the entity receipts are durable.
+The PostgreSQL declaration refers to the named coordinator. It selects
+one journal and dispatcher for all workflows in this deployment, including
+those with weaker requirements. See the [recovery contract](../rust/RECOVERY.md)
+for the operating assumptions and restart tests.
+
 ## Read a projected row
 
 [Store](Examples/Store.lean) and [OrderService](Examples/OrderService.lean)

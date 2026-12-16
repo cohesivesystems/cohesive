@@ -15,11 +15,21 @@ pub(super) struct Binding {
     fingerprint: String,
     pub(super) infrastructure: Infrastructure,
     witnesses: Vec<infra::Witness>,
+    // Reconstructed from the linked application for inspection, never supplied by the operator.
+    #[serde(rename = "durableWorkflows")]
+    durable_workflows: Vec<crate::plan::Target>,
     #[serde(skip)]
     pub(super) primary: infra::Postgres,
 }
 
 impl Binding {
+    pub(super) fn uses_journal(&self) -> bool {
+        matches!(
+            self.infrastructure.processes,
+            ProcessExecution::PostgresJournal(_)
+        )
+    }
+
     pub(super) fn commit(&self) -> &'static str {
         match self.primary.durability {
             Durability::Synchronous => "on",
@@ -52,9 +62,9 @@ impl Binding {
         if i.entities == EntityExecution::ExclusiveTurns {
             gaps.push(Gap::ExclusiveTurnsUnavailable);
         }
-        let automatic = i.processes == ProcessExecution::AutomaticRecovery;
-        if automatic
-            && (!app.receipts.as_ref().is_some_and(|r| r.durable)
+        if let ProcessExecution::PostgresJournal(connection) = &i.processes
+            && (connection != &self.primary.connection
+                || !app.receipts.as_ref().is_some_and(|r| r.durable)
                 || self.primary.durability != Durability::Synchronous
                 || !i.placements.is_empty()
                 || i.admission.accept_loss.is_some())
@@ -64,12 +74,20 @@ impl Binding {
         if !(1..=infra::ADMISSION_LIMIT).contains(&i.admission.capacity) {
             gaps.push(Gap::InvalidCapacity);
         }
-        if !automatic
+        if !self.uses_journal()
             && !i.admission.accept_loss.as_ref().is_some_and(|a| {
                 !a.owner.trim_ascii().is_empty() && !a.reason.trim_ascii().is_empty()
             })
         {
             gaps.push(Gap::AdmissionLossUnaccepted);
+        }
+        if !self.uses_journal() {
+            gaps.extend(
+                self.durable_workflows
+                    .iter()
+                    .cloned()
+                    .map(Gap::WorkflowDurabilityUnavailable),
+            );
         }
         if !gaps.is_empty() {
             return Err(format!("deployment blocked {}", json!(gaps)));
@@ -115,15 +133,16 @@ impl PostgresDeployment {
             .filter(|_| coordinators.next().is_none())
             .ok_or_else(|| format!("deployment blocked {}", json!([Gap::InvalidCoordinator])))?
             .clone();
+        let program = crate::plan::package_raw(spec.program)?;
+        let app = Application::load(program.as_bytes())?;
         let binding = Binding {
+            durable_workflows: app.durable_workflows.clone(),
             primary,
             witnesses: spec.witnesses,
             profile: infra::DEPLOYMENT,
             fingerprint,
             infrastructure: spec.infrastructure,
         };
-        let program = crate::plan::package_raw(spec.program)?;
-        let app = Application::load(program.as_bytes())?;
         binding.validate(&app)?;
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =

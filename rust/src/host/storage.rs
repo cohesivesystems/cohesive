@@ -71,7 +71,9 @@ impl Application {
     // Validate the actual combination before constructing an adapter or
     // accepting traffic. Each row and its receipt share an authority.
     pub(super) fn for_storage(bytes: &[u8], capabilities: &[Capability]) -> Result<Self> {
-        Self::load(bytes)?.bind_storage(capabilities)
+        let app = Self::load(bytes)?;
+        app.check_host_local()?;
+        app.bind_storage(capabilities)
     }
 
     pub(super) fn bind_storage(self, capabilities: &[Capability]) -> Result<Self> {

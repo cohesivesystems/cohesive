@@ -71,6 +71,8 @@ pub(crate) enum Capability {
     DurableAtomicEntity,
     #[serde(rename = "durable-receipts")]
     DurableReceipts,
+    #[serde(rename = "durable-workflows")]
+    DurableWorkflows,
     #[serde(rename = "enums")]
     Enums,
     #[serde(rename = "http")]
@@ -106,6 +108,7 @@ impl TryFrom<String> for Capability {
             "decision" => Ok(Self::Decision),
             "durable-atomic-entity" => Ok(Self::DurableAtomicEntity),
             "durable-receipts" => Ok(Self::DurableReceipts),
+            "durable-workflows" => Ok(Self::DurableWorkflows),
             "enums" => Ok(Self::Enums),
             "http" => Ok(Self::Http),
             "initializers" => Ok(Self::Initializers),
@@ -442,6 +445,25 @@ impl TryFrom<String> for Concurrency {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub(crate) enum WorkflowDurability {
+    #[serde(rename = "optional")]
+    Optional,
+    #[serde(rename = "required")]
+    Required,
+}
+impl TryFrom<String> for WorkflowDurability {
+    type Error = String;
+    fn try_from(token: String) -> Result<Self, String> {
+        match token.as_str() {
+            "optional" => Ok(Self::Optional),
+            "required" => Ok(Self::Required),
+            _ => Err(format!("unsupported WorkflowDurability token '{token}'")),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Repository {
     #[serde(rename = "atomicEntity")]
@@ -589,7 +611,7 @@ pub(crate) struct ApplicationPayload<F> {
 
 #[cfg(feature = "host")]
 pub(in crate::plan) mod process {
-    use super::{EnumSchema, Expr, Refinements, Shape, Target};
+    use super::{EnumSchema, Expr, Refinements, Shape, Target, WorkflowDurability};
     use serde::{Deserialize, Serialize};
 
     pub(in crate::plan) const REQUEST_PROFILE: &str = "transition-request/1";
@@ -982,7 +1004,7 @@ pub(in crate::plan) mod process {
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(try_from = "String")]
     pub(crate) enum Recovery {
         #[serde(rename = "continueAttempt")]
         ContinueAttempt,
@@ -990,6 +1012,17 @@ pub(in crate::plan) mod process {
         Ephemeral,
         #[serde(rename = "restartAttempt")]
         RestartAttempt,
+    }
+    impl TryFrom<String> for Recovery {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "continueAttempt" => Ok(Self::ContinueAttempt),
+                "ephemeral" => Ok(Self::Ephemeral),
+                "restartAttempt" => Ok(Self::RestartAttempt),
+                _ => Err(format!("unsupported Recovery token '{token}'")),
+            }
+        }
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1111,6 +1144,12 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) outcomes: Vec<String>,
         pub(in crate::plan) entry: F,
         pub(in crate::plan) continuations: Vec<(String, F)>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) durability: Option<WorkflowDurability>,
         pub(in crate::plan) recovery: Recovery,
         pub(in crate::plan) finalizer: Option<Effect>,
     }
@@ -2760,7 +2799,7 @@ pub(crate) mod infra {
     };
     use serde::{Deserialize, Serialize};
     pub(crate) const ITEM_RULES: &str = "[{\"assumptions\":[\"All writers use one dedicated item and retain receipts throughout the retry horizon.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\"],\"requirement\":\"atomic-receipts\"},{\"assumptions\":[\"All writers use one dedicated item and retain receipts throughout the retry horizon.\",\"The account preserves acknowledged state and receipts across restart.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\",\"retainedReceipts\"],\"requirement\":\"durable-receipts\"}]";
-    pub(crate) const DEPLOYMENT: &str = "postgres-serial/2";
+    pub(crate) const DEPLOYMENT: &str = "postgres-serial/3";
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/1";
     pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"},{\"adapter\":[\"Lock the root, partition and key before reading the receipt or subject.\",\"Evaluate and publish on the same transaction, including absent subjects and rejections.\"],\"assumptions\":[\"Every writer uses the same key protocol on one authoritative PostgreSQL database.\",\"Session loss aborts the transaction. Detached calculations cannot publish through another session.\"],\"checks\":[\"deploymentPin\",\"writable\",\"transactionLocks\"],\"requirement\":\"serialized-commands\"}]";
@@ -2902,10 +2941,10 @@ pub(crate) mod infra {
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(crate) enum ProcessExecution {
-        #[serde(rename = "automaticRecovery")]
-        AutomaticRecovery,
-        #[serde(rename = "serialReplay")]
-        SerialReplay,
+        #[serde(rename = "hostLocal")]
+        HostLocal,
+        #[serde(rename = "postgresJournal")]
+        PostgresJournal(String),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -2980,7 +3019,11 @@ pub(crate) mod infra {
         ServerVersion,
         #[serde(rename = "transactionIsolation")]
         TransactionIsolation,
+        #[serde(rename = "unsupportedAttemptPolicy")]
+        UnsupportedAttemptPolicy(Target),
         #[serde(rename = "unsupportedIsolation")]
         UnsupportedIsolation,
+        #[serde(rename = "workflowDurabilityUnavailable")]
+        WorkflowDurabilityUnavailable(Target),
     }
 }

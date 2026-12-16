@@ -29,6 +29,8 @@ inductive Capability where
   | «durable-atomic-entity»
   /-- Both the row and its receipt survive a restart. -/
   | «durable-receipts»
+  /-- Retain admissions, resume pending workflows automatically and retain terminal results. -/
+  | «durable-workflows»
   /-- Closed case identities map to stable wire tokens. -/
   | enums
   /-- HTTP request and response bindings. -/
@@ -87,6 +89,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
     if !q.definition.enums.isEmpty then tags := tags.insert .enums
   for w in d.workflows do
     tags := (tags.insert .workflows).insert .enums
+    if w.definition.durability == .required then tags := tags.insert .«durable-workflows»
     if !w.definition.input.fields.isEmpty then tags := tags.insert .refinements
   for endpoint in d.endpoints do
     match endpoint with

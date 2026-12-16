@@ -20,7 +20,7 @@ pub(super) fn storage_with_serialized_roots(roots: &[&str]) -> Json {
             "resources": [{"postgres": {"connection":"primary","version": 17,
                     "isolation": "readCommitted", "durability": "asynchronous"}}],
             "placements": [],
-            "entities": "optimistic", "processes": "serialReplay",
+            "entities": "optimistic", "processes": "hostLocal",
             "admission": {"capacity": 2, "acceptLoss": {"owner": "test", "reason": "disposable"}}
         }
     });

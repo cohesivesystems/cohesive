@@ -462,7 +462,9 @@ structure Workflow (input : Schema) (result : EnumSchema) where
   body : Workflow.Body input.shape result
   /-- Resumption bodies for external instructions and cancellation. -/
   continuations : List (String × Workflow.Body input.shape result) := []
-  /-- Requested behavior on interruption. -/
+  /-- Retention and rediscovery of the public invocation across a host restart. -/
+  durability : IR.Process.WorkflowDurability := .optional
+  /-- Attempt policy on interruption, including caller-driven resumption. -/
   recovery : IR.Process.Recovery := .ephemeral
   /-- Optional cancellation cleanup process. -/
   finalizer : Option IR.Process.Child := none
@@ -586,7 +588,7 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
 without invoking any adapter. Local forks may share read-only rows. -/
 def Workflow.preflight (w : Workflow input result) (request : Record input.shape) : Except String Unit := do
   checkInput input request
-  unless w.recovery == .ephemeral && w.finalizer.isNone && w.continuations.isEmpty do
+  unless w.durability == .optional && w.recovery == .ephemeral && w.finalizer.isNone && w.continuations.isEmpty do
     throw "workflow requires a scheduler"
   discard <| checkBody request false w.body
 

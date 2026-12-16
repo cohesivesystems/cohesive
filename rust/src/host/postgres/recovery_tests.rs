@@ -7,10 +7,49 @@ use super::{
 #[test]
 fn automatic_recovery_rejects_ephemeral_receipts() {
     let mut spec = storage_with_serialized_roots(&[]);
-    spec["infrastructure"]["processes"] = json!("automaticRecovery");
+    spec["infrastructure"]["processes"] = json!({"postgresJournal":"primary"});
     spec["infrastructure"]["admission"] = json!({"capacity":2});
     spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("synchronous");
     assert!(load(&spec).err().unwrap().contains("schedulerUnavailable"));
+}
+
+#[test]
+fn required_workflows_cannot_use_a_host_local_queue_or_a_bare_store() {
+    // Include a private workflow. Admission must cover the whole linked catalog.
+    let mut spec = storage_with_serialized_roots(&[]);
+    let target = json!({"id":"test/retain","revision":7});
+    spec["program"]["workflows"] = json!([[target, {
+        "input":[], "entry":{"return":"Done"}, "outcomes":["Done"], "source":"test",
+        "continuations":[], "finalizer":null, "recovery":"continueAttempt","durability":"required"
+    }]]);
+    assert_eq!(
+        load(&spec).err().unwrap(),
+        format!(
+            "deployment blocked {}",
+            json!([{"workflowDurabilityUnavailable":target}])
+        )
+    );
+    let program = crate::package(&spec["program"].to_string()).unwrap();
+    let bytes = program.as_bytes();
+    for reason in [
+        PostgresApplication::prepare(bytes, "invalid")
+            .err()
+            .unwrap(),
+        crate::Runtime::load(bytes).err().unwrap(),
+        crate::MemoryCommands::prepare(bytes, vec![]).err().unwrap(),
+    ] {
+        assert!(
+            reason.contains("test/retain@7 requires a durable workflow deployment"),
+            "{reason}"
+        );
+    }
+    spec["program"]["workflows"][0][1]["recovery"] = json!("restartAttempt");
+    assert!(
+        load(&spec)
+            .err()
+            .unwrap()
+            .contains("expected continueAttempt")
+    );
 }
 
 #[tokio::test]
@@ -20,6 +59,19 @@ async fn live_durable_admission() {
     let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
     let mut spec = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
     spec["infrastructure"]["admission"] = json!({"capacity":2});
+    let mut wrong = spec.clone();
+    wrong["infrastructure"]["processes"] = json!({"postgresJournal":"wrong"});
+    assert!(load(&wrong).err().unwrap().contains("schedulerUnavailable"));
+    let mut local = spec.clone();
+    local["infrastructure"]["processes"] = json!("hostLocal");
+    local["infrastructure"]["admission"]["acceptLoss"] = json!({"owner":"ops","reason":"test"});
+    assert_eq!(
+        load(&local).err().unwrap(),
+        format!(
+            "deployment blocked {}",
+            json!([{"workflowDurabilityUnavailable":spec["program"]["workflows"][0][0]}])
+        )
+    );
     // Exercise a real engine failure exit instead of a completed business rejection.
     let no_order = &mut spec["program"]["workflows"][0][1]["entry"]["perform"][2];
     assert_eq!(no_order, &json!({"return":"OrderMissing"}));

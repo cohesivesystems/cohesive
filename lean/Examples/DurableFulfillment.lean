@@ -1,16 +1,26 @@
 import Examples.Shared.LocalInfra
 
-/-! Retain the same G0 process and HTTP contract. PostgreSQL owns the
-admission key, serial execution history, effects and final polling result. -/
+/-! Require durable acceptance in the application. Bind the dispatcher and its
+journal to the provisioned PostgreSQL coordinator in the deployment. -/
 open Cohesive.Infra Benchmark
 
-def durableFulfillment := realize service { localInfra with
+def journalInfra : Infrastructure := { localInfra with
   id := "fulfillment/durable"
-  processes := .automaticRecovery
+  processes := .postgres database
   admission := { capacity := 1000 } }
 
+def durableFulfillment := realize durableService journalInfra
+
 #guard durableFulfillment.diagnostics.isEmpty
-#guard (realize service { localInfra with processes := .automaticRecovery }).diagnostics ==
+-- A stronger target may also host workflows that permit admission loss.
+#guard (realize service journalInfra).diagnostics.isEmpty
+#guard (realize durableService localInfra).diagnostics ==
+  [.workflowDurabilityUnavailable ⟨durableFulfill.id, durableFulfill.revision⟩]
+#guard (realize (serviceFor 6 { durableFulfill with revision := 4, recovery := .restartAttempt })
+  journalInfra).diagnostics == [.unsupportedAttemptPolicy ⟨durableFulfill.id, 4⟩]
+#guard (realize durableService { journalInfra with processes := .postgresJournal "other" }).diagnostics ==
+  [.schedulerUnavailable]
+#guard (realize durableService { journalInfra with admission := localInfra.admission }).diagnostics ==
   [.schedulerUnavailable]
 #guard (realize service { localInfra with admission := { capacity := 1000 } }).diagnostics ==
   [.admissionLossUnaccepted]

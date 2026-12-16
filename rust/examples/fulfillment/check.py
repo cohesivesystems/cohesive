@@ -178,6 +178,7 @@ def main():
                 expected = json.loads(artifact.read_bytes())
                 assert report["deployment"]["fingerprint"] == expected["sha256"]
                 assert report["deployment"]["infrastructure"] == expected["model"]["infrastructure"]
+                assert report["deployment"]["durableWorkflows"] == []
                 assert report["deployment"]["witnesses"] == expected["model"]["witnesses"]
                 assert {w["strategy"] for w in report["deployment"]["witnesses"]} == {"transaction"}
                 assert report["drift"] == list(drift), report["drift"]
@@ -201,7 +202,7 @@ def main():
 
             def unsupported(i):
                 i["resources"][0]["postgres"]["durability"] = "asynchronous"
-                i.update(entities="exclusiveTurns", processes="automaticRecovery",
+                i.update(entities="exclusiveTurns", processes={"postgresJournal": "primary"},
                          admission=dict(capacity=0))
 
             # Same combination and diagnostics as BenchmarkDeployment.lean.
@@ -284,6 +285,11 @@ def main():
             run = visible(args.evals, tmp)
             with temporary_postgres("postgres:17-alpine") as (url, _):
                 with serve(args, tmp, url, run("--seed"), durable) as base:
+                    report = json.loads(subprocess.check_output([args.host, durable, "--inspect-infra"],
+                        env=dict(os.environ, COHESIVE_POSTGRES_URL=url), timeout=10))
+                    target, workflow = json.loads(durable.read_bytes())["model"]["program"]["workflows"][0]
+                    assert workflow["durability"] == "required" and workflow["recovery"] == "continueAttempt"
+                    assert report["deployment"]["durableWorkflows"] == [target]
                     print(f"Durable G0 public suite passed ({len(run(base))} observations)")
             with temporary_postgres("postgres:17-alpine") as (url, _):
                 with serve(args, tmp, url, run("--seed")) as base:

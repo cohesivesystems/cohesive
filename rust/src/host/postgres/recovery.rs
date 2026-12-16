@@ -5,7 +5,7 @@
 //! interpreter follows the selected edge.
 use super::{
     Action, Execution, Json, PgPool, Postgres, PostgresApplication, Result, Transaction, database,
-    infra::ProcessExecution, object,
+    object,
 };
 use sqlx::types::Json as Payload;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -107,7 +107,7 @@ impl PostgresApplication {
     pub fn automatic_recovery(&self) -> bool {
         self.deployment
             .as_ref()
-            .is_some_and(|d| d.infrastructure.processes == ProcessExecution::AutomaticRecovery)
+            .is_some_and(super::Binding::uses_journal)
     }
 
     /// Admit one logical request. A successful response survives host restart.

@@ -966,7 +966,8 @@ the preview page and proxies real commands to the native host.
 * [Receipt-backed commands](src/host/storage.rs) require an explicit
   operation occurrence. `MemoryCommands` supports direct commands for the
   lifetime of one store. `PostgresApplication` also supports durable receipts
-  and finite serial workflows. See [storage and retries](examples/fulfillment/README.md#storage-and-retries).
+  and finite serial workflows. A required [workflow lifetime](RECOVERY.md)
+  also needs a qualified deployment with a dispatcher. See [storage and retries](examples/fulfillment/README.md#storage-and-retries).
   The compiler can build and inspect these artifacts independently of the
   development host, which refuses to serve them.
 * [The CLI](src/bin/cohesive.rs) builds the SDK modules once, polls the entry file every

@@ -165,6 +165,7 @@ private def project (doc : Document) : Except String Json := do
   let input := w.input
   unless input.fields.isEmpty do throw "schedule adapter does not support refined inputs"
   let some child := w.finalizer | throw "expected an explicit finalizer"
+  unless w.durability == .optional do throw "explicit schedule delivery cannot recover durable admissions"
   unless w.recovery == .continueAttempt do throw "expected continueAttempt recovery"
   let .propagate := child.cancellation | throw "detached finalizer unsupported"
   let .effect entry := w.entry | throw "expected a request"

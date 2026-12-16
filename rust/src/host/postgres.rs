@@ -63,7 +63,9 @@ impl PostgresApplication {
     /// # Errors
     /// Rejects an invalid model, unsupported execution profile or invalid URL.
     pub fn prepare(bytes: &[u8], url: &str) -> Result<Self> {
-        let (app, rules) = qualification::bind(Application::load(bytes)?)?;
+        let app = Application::load(bytes)?;
+        app.check_host_local()?;
+        let (app, rules) = qualification::bind(app)?;
         if app.has_serialized_roots() {
             return Err("serialized commands require a keyed transaction deployment".into());
         }

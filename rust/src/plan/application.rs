@@ -85,6 +85,9 @@ pub struct Application {
     pub(crate) durable: bool,
     #[cfg(feature = "host")]
     pub(crate) receipts: Option<Receipts>,
+    /// Exact workflow contracts requiring retained admissions and automatic resumption.
+    #[cfg(feature = "host")]
+    pub(crate) durable_workflows: Vec<Target>,
     // One representative command per root provides the shared contract and seeds.
     pub(crate) roots: Vec<usize>,
     pub(crate) ops: Vec<Operation>,
@@ -143,6 +146,18 @@ impl Application {
     /// unresolved references and incompatible endpoint bindings.
     pub fn load(bytes: &[u8]) -> Check<Self> {
         Self::admit(frame::decode(bytes)?)
+    }
+
+    /// A standalone host has no admission ledger or startup dispatcher.
+    #[cfg(feature = "host")]
+    pub(crate) fn check_host_local(&self) -> Check<()> {
+        if let Some(target) = self.durable_workflows.first() {
+            return Err(format!(
+                "{}@{} requires a durable workflow deployment",
+                target.id, target.revision
+            ));
+        }
+        Ok(())
     }
 
     /// Report the exact deployment pin and verified manifest without starting
@@ -221,6 +236,8 @@ impl Application {
                 "workflows, receipts, journals and catalog queries require a native host".into(),
             );
         }
+        #[cfg(feature = "host")]
+        let mut durable_workflows = Vec::new();
         let mut linker = Linker::default();
         let mut roots = Vec::new();
         let mut seen = BTreeSet::new();
@@ -334,6 +351,9 @@ impl Application {
                 let body: process::Process = serde_json::from_str(raw.get()).map_err(|e| {
                     format!("{}: unsupported or invalid process node: {e}", target.id)
                 })?;
+                if body.durability.is_some() {
+                    durable_workflows.push(target.clone());
+                }
                 let prepared = body
                     .prepare(&linker, scope(&target))
                     .map_err(|e| format!("{}: {e}", target.id))?;
@@ -493,6 +513,8 @@ impl Application {
         }
         Ok(Self {
             durable,
+            #[cfg(feature = "host")]
+            durable_workflows,
             #[cfg(feature = "host")]
             receipts: receipts.then_some(Receipts {
                 durable: repository == Repository::DurableReceipts,

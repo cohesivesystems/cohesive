@@ -226,6 +226,10 @@ def mixed(evals):
                 bad.write_bytes(encode(dict(sha256=hashlib.sha256(encode(payload)).hexdigest(), model=payload)))
                 result = inspect(bad)
                 assert result.returncode and reason in result.stderr, result.stderr
+            # Even retaining every remote receipt does not qualify this placement
+            # for the single-authority serial journal.
+            reject(lambda i, w: i.update(processes={"postgresJournal": "primary"},
+                                         admission={"capacity": 1000}), b'schedulerUnavailable')
             reject(lambda i, w: i['placements'][0].update(independent=[]), b'explicit independent')
             reject(lambda i, w: i['placements'][0]['independent'][0].update(revision=99), b'explicit independent')
             reject(lambda i, w: i['resources'][1]['cosmos'].update(rows=0), b'invalid secondary')

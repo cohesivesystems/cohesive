@@ -562,7 +562,17 @@ impl<'a> Compiler<'a> {
 
 impl Process {
     pub(super) fn prepare(self, linker: &Linker, scope: Scope) -> Check<Prepared> {
-        let (expected, name) = if scope == Scope::Request {
+        // The delivery-driven Unix journal can resume an attempt, but cannot
+        // rediscover accepted public requests. Never admit that substitution.
+        if let Some(demand) = &self.durability {
+            if *demand != crate::plan::codec::WorkflowDurability::Required {
+                return Err("invalid workflow durability".into());
+            }
+            if scope != Scope::Request {
+                return Err("explicit journal delivery cannot recover durable admissions".into());
+            }
+        }
+        let (expected, name) = if scope == Scope::Request && self.durability.is_none() {
             (Recovery::Ephemeral, "ephemeral")
         } else {
             (Recovery::ContinueAttempt, "continueAttempt")

@@ -10,11 +10,11 @@ pub(crate) mod application;
 mod codec;
 #[cfg(feature = "host")]
 pub use codec::QueryPins;
-#[cfg(feature = "databases")]
-pub(crate) use codec::infra;
 pub(crate) use codec::runtime;
 #[cfg(feature = "host")]
 pub(crate) use codec::{Capability, journal};
+#[cfg(feature = "databases")]
+pub(crate) use codec::{Target, infra};
 #[cfg(test)]
 mod codec_tests;
 mod collection;

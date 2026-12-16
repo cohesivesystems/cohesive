@@ -101,6 +101,26 @@ def test(directory):
     payload["model"]["entities"][0]["transitions"][0]["verification"] = "pending"
     reissue(path, first["manifest"], payload)
     run(CLI, "inspect", path, error="unsupported verification")
+    # Change only the workflow lifetime. Keep the same target revision here to
+    # prove that the requirement itself affects its semantic fingerprint.
+    run("lake", "build", "Examples.Benchmark")
+    def fulfillment(demand):
+        source.write_text("import Examples.Benchmark\nopen Benchmark\n"
+                          f"def main : IO Unit := (serviceFor 3 {{ fulfill with durability := .{demand} }}).exportVerified\n")
+        run(CLI, "build", "--framed", source, path)
+        report, payload = check(path)
+        pins = report["manifest"]["definitions"]
+        return payload, next(p["reference"] for p in pins if p["reference"]["kind"] == "workflow")
+
+    local, before = fulfillment("optional")
+    durable, after = fulfillment("required")
+    assert before["target"] == after["target"] and before["fingerprint"] != after["fingerprint"]
+    assert set(durable["requires"]) - set(local["requires"]) == {"durable-workflows"}
+    body = durable["model"]["workflows"][0][1]
+    assert body["durability"] == "required" and body["recovery"] == "continueAttempt"
+    assert "durability" not in local["model"]["workflows"][0][1]
+    run(RUNTIME, "stdio", path, error="requires a durable workflow deployment")
+
     for example in ["Store", "BenchmarkApplication", "DurablePacking"]:
         run(CLI, "build", "--framed", f"Examples/{example}.lean", path)
         report, payload = check(path)

@@ -70,13 +70,13 @@ cohesive build Examples/BenchmarkApplication.lean application.cohesive
 cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
 ```
 
-The fulfillment binary requires a `postgres-serial/2` deployment. Rebuild
+The fulfillment binary requires a `postgres-serial/3` deployment. Rebuild
 bundles with `bash rust/package.sh` and initialize fresh disposable stores.
-The new pin includes the named coordinator, secondary resources and placements
-alongside the application and partition. This prototype has no in-place migration
-for version 1 stores. A capacity change produces a new deployment digest and leaves
-existing receipts usable. Bump the infrastructure revision when changing
-the declaration. Deploy reviewed artifacts through a trusted channel.
+This profile replaces `.serialReplay` with `.hostLocal` and `.automaticRecovery`
+with `.postgres database`. Previous deployment artifacts must be rebuilt.
+The storage pin includes the coordinator, secondary resources and placements
+alongside the application and partition. Only the journal pins admission
+capacity. Bump the infrastructure revision when changing the declaration. Deploy reviewed artifacts through a trusted channel.
 Checksums detect changes but cannot authenticate approvals.
 
 The local profile requires PostgreSQL 17 with a read committed session
@@ -97,7 +97,10 @@ premises. Approval authentication, expiry and revocation remain external.
 
 ## Recover after a host crash
 
-The default benchmark keeps the original host-lifetime queue. To retain
+The default benchmark permits queue loss. The durable application separately
+requires `durability := .required` on `fulfillment/submit@3`. Inspection
+lists the exact targets under `deployment.durableWorkflows` and the chosen
+executor under `deployment.infrastructure.processes`. To retain
 HTTP identities and continue admitted work automatically, provision a fresh
 database and use `rust/target/durablefulfillment.cohesive` from the package
 build in place of `benchmark.cohesive`. The [recovery guide](../../RECOVERY.md)

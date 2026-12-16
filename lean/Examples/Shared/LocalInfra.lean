@@ -16,7 +16,7 @@ def localInfra : Infrastructure where
   revision := 1
   resources := [.postgres database]
   entities := .optimistic
-  processes := .serialReplay
+  processes := .hostLocal
   admission := {
     capacity := 1000
     acceptLoss? := some {

@@ -147,6 +147,14 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
             return Err(format!("workflow result mismatch for '{}'", target.id));
         }
         let body = pair.get_mut(1).ok_or("expected workflow body")?;
+        if let Some(value) = body.get("durability") {
+            if super::codec::WorkflowDurability::deserialize(value).ok()
+                != Some(super::codec::WorkflowDurability::Required)
+            {
+                return Err("invalid workflow durability".into());
+            }
+            tags.insert(Capability::DurableWorkflows);
+        }
         definition(body)?;
         dependencies(body, &mut tags)?;
     }

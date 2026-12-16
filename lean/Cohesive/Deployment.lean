@@ -6,13 +6,13 @@ import Cohesive.Portable.ApplicationJson
 
 Keep deployment policy out of the application. This first construction runs
 optimistic or individually serialized entity commands and serial workflow replay with a PostgreSQL coordinator.
-Serial replay uses a bounded local queue. Automatic recovery persists admissions and decisions.
+A host-local queue can lose admissions. The PostgreSQL journal retains them and drives recovery.
 -/
 namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/2"
+def deploymentProfile := "postgres-serial/3"
 
 /-- Maximum retained polling identities per host, including completed operations. -/
 def admissionLimit : Nat := 100000
@@ -82,13 +82,19 @@ inductive EntityExecution where
   | exclusiveTurns
   deriving BEq, Lean.ToJson
 
-/-- Who is responsible for resuming an interrupted invocation. -/
+/-- Physical admission and scheduling for this deployment's serial workflows. -/
 inductive ProcessExecution where
-  /-- A caller can replay the same occurrence and input in step order. -/
-  | serialReplay
-  /-- Retain admissions, resume pending workflows on restart and serve results by stable ID. -/
-  | automaticRecovery
+  /-- The queue and polling identities live in the serving host. Entity receipts are separate. -/
+  | hostLocal
+  /-- Journal admissions, progress and results on the named coordinator. One dispatcher
+  discovers pending work on startup and continues the original attempt. -/
+  | postgresJournal : String → ProcessExecution
   deriving BEq, Lean.ToJson
+
+/-- Reference a provisioned coordinator by its logical connection. The resource
+declaration remains the sole source of its version and commit policy. -/
+def ProcessExecution.postgres (database : Postgres) : ProcessExecution :=
+  .postgresJournal database.connection
 
 /-- Acceptance is scoped to loss of queued work and polling identities on
 host restart. It grants no waiver for storage, execution or delivery. -/
@@ -145,6 +151,10 @@ inductive Gap where
   | exclusiveTurnsUnavailable
   /-- Automatic recovery requires durable receipts, one PostgreSQL authority and no queue loss waiver. -/
   | schedulerUnavailable
+  /-- A host-local queue cannot retain the named workflow's accepted requests. -/
+  | workflowDurabilityUnavailable : IR.Ref → Gap
+  /-- The serial interpreter cannot honor this workflow's attempt policy. -/
+  | unsupportedAttemptPolicy : IR.Ref → Gap
   /-- The installed invocation table lacks the required journal columns. -/
   | recoveryStorageMismatch
   /-- Choose a positive lifetime bound within the host limit. -/
@@ -182,9 +192,11 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
   let accepted := i.admission.acceptLoss?.any fun a =>
     !a.owner.trimAscii.isEmpty && !a.reason.trimAscii.isEmpty
   let needsFlush := d.application.repository matches .durableReceipts
-  let automatic := i.processes == .automaticRecovery
+  let journal := match i.processes with
+    | .hostLocal => none
+    | .postgresJournal name => some name
   let recoverable := needsFlush && i.placements.isEmpty && i.admission.acceptLoss?.isNone &&
-    i.coordinator?.any (·.durability == .synchronous)
+    i.coordinator?.any (fun p => some p.connection == journal && p.durability == .synchronous)
   let checks : List (Gap × Bool) := [
     (.invalidIdentity, i.id.trimAscii.isEmpty || i.revision == 0 || i.revision >= 2^53),
     (.invalidCoordinator, i.coordinator?.isNone),
@@ -195,10 +207,17 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
     (.serializedCommandsUnavailable, i.entities != .keyedTransactions &&
       d.application.entities.any (·.concurrency == .serialized)),
     (.exclusiveTurnsUnavailable, i.entities == .exclusiveTurns),
-    (.schedulerUnavailable, automatic && !recoverable),
+    (.schedulerUnavailable, journal.isSome && !recoverable),
     (.invalidCapacity, i.admission.capacity == 0 || i.admission.capacity > admissionLimit),
-    (.admissionLossUnaccepted, !automatic && !accepted)]
-  (checks.filter Prod.snd).map Prod.fst
+    (.admissionLossUnaccepted, journal.isNone && !accepted)]
+  let workflows := d.application.workflows.filterMap fun
+    | .pack w =>
+      let target : IR.Ref := ⟨w.id, w.revision⟩
+      if w.durability == .required && journal.isNone then some (Gap.workflowDurabilityUnavailable target)
+      else if w.recovery == .restartAttempt || (w.durability == .optional && w.recovery != .ephemeral)
+        then some (Gap.unsupportedAttemptPolicy target)
+      else none
+  (checks.filter Prod.snd).map Prod.fst ++ workflows
 
 /-- Resolve a demand against a single selected resource. The provider cannot
 supply its own construction or change its required premises. -/

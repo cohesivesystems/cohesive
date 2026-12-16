@@ -105,8 +105,18 @@ theorem admission_cannot_waive_durability (d : Infra.Deployment)
     {pg : Infra.Postgres} (selected : d.infrastructure.coordinator? = some pg)
     (unsafeMode : pg.durability = .asynchronous) :
     .durabilityConflict ∈ d.diagnostics := by
+  apply List.mem_append_left
   apply List.mem_map.mpr
   exact ⟨(.durabilityConflict, true), List.mem_filter.mpr
     ⟨by simp [requiresFlush, selected, unsafeMode]; rfl, rfl⟩, rfl⟩
+
+/-- A waiver for a host-local queue cannot clear any workflow's durability demand. -/
+theorem admission_cannot_waive_workflow (d : Infra.Deployment)
+    {i r} (w : Portable.Workflow i r) (declared : .pack w ∈ d.application.workflows)
+    (required : w.durability = .required) (localQueue : d.infrastructure.processes = .hostLocal) :
+    .workflowDurabilityUnavailable ⟨w.id, w.revision⟩ ∈ d.diagnostics := by
+  apply List.mem_append_right
+  apply List.mem_filterMap.mpr
+  exact ⟨.pack w, declared, by simp [required, localQueue]; rfl⟩
 
 end Benchmark

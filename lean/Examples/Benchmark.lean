@@ -114,21 +114,38 @@ def fulfill : Workflow Request Outcome :=
 
 /-- Named methods are local bindings for the example host. Only its HTTP
 adapter is public. No caller can invoke the initializer or set a partition. -/
-def service : Application where
+def serviceFor (revision : Nat) (process : Workflow Request Outcome) : Application where
   id := "fulfillment/service"
-  revision := 3
+  revision := revision
   partition := "local"
   repository := .durableReceipts
   entities := [orders, inventory, reservations]
   queries := [matching, submitted, details]
-  workflows := [fulfill]
+  workflows := [process]
   endpoints := [
     .jsonLines "draft" draft, .jsonLines "order" orderSummary,
     .jsonLines "submit" submit, .jsonLines "stock" stockSummary,
-    .jsonLines "details" details, .jsonLines "fulfill" fulfill,
+    .jsonLines "details" details, .jsonLines "fulfill" process,
     .jsonLines "reservation" byId ]
 
+def service := serviceFor 3 fulfill
+
+/-- Same business steps, with durable acceptance as part of the workflow contract. -/
+def durableFulfill : Workflow Request Outcome :=
+  { fulfill with revision := 3, durability := .required }
+
+def durableService := serviceFor 5 durableFulfill
+
 #guard service.checkLinks.isOk
+#guard durableService.checkLinks.isOk
+#guard durableService.lower.toOption.any fun model =>
+  model.requirements.contains .«durable-workflows» &&
+    model.workflows[0]?.any (·.definition.recovery == .continueAttempt)
+#guard !(service.lower.toOption.any (·.requirements.contains .«durable-workflows»))
+-- Keep the same linked attempt policy to isolate a mismatch in lifetime alone.
+#guard !({ durableService with workflows := [
+  .pack { durableFulfill with durability := .optional, recovery := .continueAttempt }] }
+  : Application).checkLinks.isOk
 
 /-- Only the display query may combine independently observed order and stock data.
 The workflow guards require a single source. -/
