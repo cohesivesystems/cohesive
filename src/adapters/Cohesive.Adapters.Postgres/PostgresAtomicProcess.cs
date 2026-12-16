@@ -88,9 +88,9 @@ public sealed partial class PostgresPersistenceRegistration
     {
         internal readonly List<ProcessDefinitionLink> Links = [];
         internal readonly Dictionary<ExecutionDefinitionReference,
-            Func<NpgsqlTransaction, OperationContext, ProcessTransitionInvocation, Task<ProcessOperationResult>>> Writes = [];
+            Func<Session, OperationContext, ProcessTransitionInvocation, Task<ProcessOperationResult>>> Writes = [];
         internal readonly Dictionary<ExecutionDefinitionReference,
-            Func<NpgsqlTransaction, OperationContext, ProcessRelationEvaluation, Task<ProcessOperationResult>>> Reads = [];
+            Func<Session, OperationContext, ProcessRelationEvaluation, Task<ProcessOperationResult>>> Reads = [];
 
         public void Transition<TEntity, TInput, TResult>(Transition<TEntity, TInput, TResult> transition) where TEntity : notnull
         {
@@ -101,8 +101,11 @@ public sealed partial class PostgresPersistenceRegistration
             if (creates)
                 repository.CreationCapabilities.Require(EntityCreationPolicy.IfAbsent);
             Links.Add(new(transition.Reference, ProcessDefinitionLinkKind.Transition, plan.Definition.Input, plan.Definition.Outcome));
-            Writes.Add(transition.Reference, async (tx, context, invocation) =>
+            Writes.Add(transition.Reference, async (session, context, invocation) =>
             {
+                using var operation = session.Enter();
+                var tx = session.Transaction;
+                var prior = session.TakeLock();
                 var id = invocation.Subject.Value?.GetRequiredString();
                 ArgumentException.ThrowIfNullOrWhiteSpace(id);
                 TransitionDecision? decision;
@@ -116,7 +119,8 @@ public sealed partial class PostgresPersistenceRegistration
                 else
                 {
                     var applied = await repository.ApplyLocalAsync(tx, context, partition, id, plan,
-                        invocation.Input, invocation.Activation, authorize).ConfigureAwait(false);
+                        invocation.Input, invocation.Activation, authorize,
+                        locked: prior.Match(repository.EntityDefinition, partition, id)).ConfigureAwait(false);
                     if (applied is not { } result)
                         return Failure("processes.atomic.subjectMissing", "The subject does not exist in the admitted partition.");
                     decision = result.Decision;
@@ -137,18 +141,21 @@ public sealed partial class PostgresPersistenceRegistration
             validateResource?.Invoke(mapping.Entity);
             var repository = new PostgresEntityRepository(mapping.Entity, storage.runtime, mapping.Mapping);
             Links.Add(read.Query.CreateProcessDefinitionLink());
-            Reads.Add(read.Reference, async (tx, context, evaluation) =>
+            Reads.Add(read.Reference, async (session, context, evaluation) =>
             {
+                using var operation = session.Enter();
                 var value = evaluation.Input.Value ?? throw new InvalidOperationException("Missing point-read input.");
                 var input = value.Deserialize<TInput>()!;
                 var key = read.Key(input);
                 ArgumentException.ThrowIfNullOrWhiteSpace(key);
-                var row = await repository.LockLocalRow(tx, partition, key, context.CancellationToken).ConfigureAwait(false);
+                var row = await repository.LockLocalRow(session.Transaction, partition, key, context.CancellationToken).ConfigureAwait(false);
                 if (row is not null && !await authorize(context, row).ConfigureAwait(false))
                     throw new UnauthorizedAccessException("Access to the locked entity was denied.");
                 var projected = read.Result(row?.Entity.Observation.Value.Deserialize<TEntity>());
-                return ProcessOperationResult.Completed(PortableValue.Concrete(read.Query.ResultContract,
+                var result = ProcessOperationResult.Completed(PortableValue.Concrete(read.Query.ResultContract,
                     ObservationValue.FromObject(projected)));
+                session.Remember(mapping.Entity, key, row);
+                return result;
             });
         }
     }
@@ -198,21 +205,74 @@ public sealed partial class PostgresPersistenceRegistration
         }
     }
 
+    // Only one registration participates in a session. Definition identity selects its exact table.
+    readonly record struct LockedRow(EntityDefinition? Definition, EntitySnapshot? Row)
+    {
+        internal EntitySnapshot? Match(EntityDefinition definition, string partition, string id) =>
+            ReferenceEquals(Definition, definition) && Row is { } row
+            && row.PartitionKey == partition && row.Entity.EntityId.Value == id ? row : null;
+    }
+
     sealed class Session(NpgsqlConnection connection, NpgsqlTransaction transaction, Participants operations) : IAtomicProcessSession
     {
+        LockedRow lastLock;
+        const int Idle = 0, Busy = 1, Closed = 2;
+        int state;
+        internal NpgsqlTransaction Transaction => transaction;
+
+        // The transaction must stay exclusive even while an authorization callback awaits.
+        internal Operation Enter()
+        {
+            if (Interlocked.CompareExchange(ref state, Busy, Idle) != Idle)
+                throw new InvalidOperationException("Atomic session is busy or closed.");
+            return new(this);
+        }
+
+        internal readonly struct Operation(Session owner) : IDisposable
+        {
+            public void Dispose() => Volatile.Write(ref owner.state, Idle);
+        }
+
+        internal void Remember(EntityDefinition definition, string key, EntitySnapshot? row)
+        {
+            // An unrelated miss (e.g. checking order absence) leaves an existing row locked.
+            // Absence itself is never protected by FOR UPDATE.
+            if (row is not null)
+                lastLock = row.Entity.EntityId.Value == key ? new(definition, row) : default;
+            else if (ReferenceEquals(lastLock.Definition, definition))
+                lastLock = default;
+        }
+
+        internal LockedRow TakeLock()
+        {
+            // Even a write to another table could change this row through a trigger.
+            var prior = lastLock;
+            lastLock = default;
+            return prior;
+        }
+
         public ValueTask<ProcessOperationResult> InvokeTransitionAsync(OperationContext context, ProcessTransitionInvocation invocation) =>
-            new(operations.Writes[invocation.Definition](transaction, context, invocation));
+            new(operations.Writes[invocation.Definition](this, context, invocation));
 
         public ValueTask<ProcessOperationResult> EvaluateRelationAsync(OperationContext context, ProcessRelationEvaluation evaluation) =>
-            new(operations.Reads[evaluation.Definition](transaction, context, evaluation));
+            new(operations.Reads[evaluation.Definition](this, context, evaluation));
 
         public ValueTask<ProcessSignalTargetResult> ResolveSignalTargetAsync(OperationContext context, ProcessSignalTargetResolution resolution) =>
             throw new NotSupportedException("An atomic PostgreSQL Process cannot emit signals.");
 
-        public ValueTask CommitAsync(CancellationToken cancellationToken) => new(transaction.CommitAsync(cancellationToken));
+        public ValueTask CommitAsync(CancellationToken cancellationToken)
+        {
+            if (Interlocked.CompareExchange(ref state, Closed, Idle) != Idle)
+                throw new InvalidOperationException("Atomic session is busy or closed.");
+            lastLock = default;
+            return new(transaction.CommitAsync(cancellationToken));
+        }
 
         public async ValueTask DisposeAsync()
         {
+            if (Interlocked.CompareExchange(ref state, Closed, Idle) == Busy)
+                throw new InvalidOperationException("Cannot dispose an active atomic session.");
+            lastLock = default;
             try { await transaction.DisposeAsync().ConfigureAwait(false); }
             finally { await connection.DisposeAsync().ConfigureAwait(false); }
         }

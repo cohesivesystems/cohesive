@@ -128,9 +128,11 @@ public sealed partial class PostgresEntityRepository
     internal async ValueTask<(TransitionDecision Decision, ObservationValue State)?> ApplyLocalAsync(
         NpgsqlTransaction transaction, OperationContext context, string partition, string id,
         CompiledTransitionPlan plan, PortableValue input, ActivationId invocation,
-        Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null, EntityConcurrencyToken? expected = null)
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>>? authorize = null, EntityConcurrencyToken? expected = null,
+        EntitySnapshot? locked = null)
     {
-        var before = await LockLocalRow(transaction, partition, id, context.CancellationToken).ConfigureAwait(false);
+        context.CancellationToken.ThrowIfCancellationRequested();
+        var before = locked ?? await LockLocalRow(transaction, partition, id, context.CancellationToken).ConfigureAwait(false);
         // Compare under the same row lock as the transition. A later claim or business write supersedes this reply.
         if (before is null || (expected.HasValue && before.ConcurrencyToken != expected.Value)) return null;
         if (authorize is not null && !await authorize(context, before).ConfigureAwait(false))

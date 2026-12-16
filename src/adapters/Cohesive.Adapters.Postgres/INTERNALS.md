@@ -775,6 +775,14 @@ closes, parameter values are cleared, borrowed connections and transactions are 
 command drops connector-specific preparation state. Failures discard the command. Each reuse still
 validates text and binds every positional input. No results, credentials or row locks are cached by this mechanism.
 
+A PostgreSQL atomic Process session can reuse its last successful, authorized `FOR UPDATE`
+point read for the next transition on the exact registered entity, partition and identity. For example,
+checking that an order is absent leaves the inventory row locked for debit. Missing rows are never
+reused. Every transition consumes or discards the snapshot before any possible write, including
+creation on another table whose triggers might change the locked row. Authorization runs again
+and the write still checks the original `xmin`. The slot belongs to one serialized transaction
+attempt. Caller-managed local transactions keep reading their own state afresh.
+
 Reads may be partition-scoped; an unscoped identity that occurs in more than one partition is rejected as ambiguous.
 Writes validate the complete observation through the entity definition and require the mapped identity field to equal
 the observation identity. PostgreSQL `xmin` is returned only as an opaque optimistic-concurrency token, while the

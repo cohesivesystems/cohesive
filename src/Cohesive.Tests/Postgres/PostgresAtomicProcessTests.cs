@@ -66,6 +66,23 @@ internal sealed partial class AdmitOrder : ProcessModel<string, Admission>
     }
 }
 
+[Process("shop/reserve-twice", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+internal sealed partial class ReserveTwice : ProcessModel<string, Admission>
+{
+    protected override async ProcessTask<Admission> Execute(ProcessContext process, string input)
+    {
+        var source = await process.PointRead(Stocks, input);
+        if (source.Entity == null)
+            return Admission.Missing;
+        var existing = await process.PointRead(Orders, input);
+        if (existing.Entity != null)
+            return Admission.Conflict;
+        var first = await process.Transition(Reserve, "sku");
+        var second = await process.Transition(Reserve, "sku");
+        return Admission.Accepted;
+    }
+}
+
 [Process("shop/inspect", "1")]
 internal sealed partial class InspectOrder : ProcessModel<string, Admission>
 {
@@ -163,6 +180,63 @@ public sealed class PostgresAtomicProcessTests
             restored.Nodes, restored.RecoveryPolicy);
         var invalid = ProcessDefinitionValidator.Validate(ordinary);
         Assert.Contains(invalid.Diagnostics, d => d.Code == ProcessDefinitionDiagnosticCodes.InvalidRejectionPolicy);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task LockedReadSurvivesAnUnrelatedMissButAuthorizesAgainAndExpiresBeforeWrites()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var stock = "stock_" + Guid.NewGuid().ToString("N");
+        var orders = "orders_" + Guid.NewGuid().ToString("N");
+        var storage = Storage(db, stock, orders);
+        var model = new ReserveTwice();
+        var seen = new List<EntitySnapshot>();
+        var denyDebit = true;
+        var binding = storage.BindAtomic(model.Definition, Scope, model.Dependencies, (_, row) =>
+        {
+            seen.Add(row);
+            return ValueTask.FromResult(!denyDebit || seen.Count != 2);
+        });
+        var executor = EphemeralProcessExecutor.BindAtomic(binding);
+        async Task<EphemeralProcessResult> Run(string id) =>
+            await executor.ExecuteAtomicAsync(OperationContext.Create(), Attempt,
+                PortableValue.Concrete(model.Definition.Definition.Input, ObservationValue.FromString(id)),
+                new(Scope, new("correlation"),
+                    new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal), model.Provenance),
+                TimeSpan.FromSeconds(5));
+
+        try
+        {
+            await using var setup = db.CreateCommand($"""
+                CREATE TABLE {stock}(id text, tenant text, units integer, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {stock} VALUES ('sku','local',5,0), ('other','local',9,0);
+                """);
+            await setup.ExecuteNonQueryAsync();
+            var failure = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => Run("sku"));
+            Assert.IsType<UnauthorizedAccessException>(failure.InnerException);
+            Assert.Equal(2, seen.Count);
+            Assert.Same(seen[0], seen[1]);
+
+            var denied = seen[0];
+            seen.Clear();
+            denyDebit = false;
+            Assert.Equal(ProcessActivationDisposition.Completed, (await Run("sku")).Decision.Disposition);
+            Assert.NotSame(denied, seen[0]);
+            Assert.Same(seen[0], seen[1]);
+            Assert.Equal([5, 5, 4], seen.Select(row => row.Entity.Observation.Value.Deserialize<Stock>()!.Units));
+
+            seen.Clear();
+            Assert.Equal(ProcessActivationDisposition.Completed, (await Run("other")).Decision.Disposition);
+            Assert.Equal([9, 3, 2], seen.Select(row => row.Entity.Observation.Value.Deserialize<Stock>()!.Units));
+            await using var result = db.CreateCommand($"SELECT units FROM {stock} WHERE id = 'sku'");
+            Assert.Equal(1, await result.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {orders}, {stock}");
+            await drop.ExecuteNonQueryAsync();
+        }
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
