@@ -42,6 +42,7 @@ public sealed class RelationQueryInMemorySources
     RelationQueryPlacementBuilder? placement;
     readonly Dictionary<RelationQueryInputId, BoundSource> sources = [];
     readonly HashSet<RelationQueryInputId> ownerScopedInputs = [];
+    HashSet<RelationQueryInputId>? correlated;
     readonly bool prepareScalarReaders;
     bool explicitPlacement;
     string? rootIdentityField;
@@ -221,6 +222,17 @@ public sealed class RelationQueryInMemorySources
         return Bind(input, rows, DefaultIdentityField(input), ownerScoped: true);
     }
 
+    // The same target can match many children. Use the correlation key as the
+    // occurrence identity while admitting the target row and its own Id unchanged.
+    internal void BindMatches<T>(ChildMatch<T>[] matches) where T : class
+    {
+        var input = FindInput(sourceTypes[typeof(T)], false, nameof(matches));
+        var index = 0;
+        explicitPlacement = true;
+        (correlated ??= []).Add(input.Id);
+        Bind(input, matches.Select(m => m.Value!), "$joined-child", rowKey: _ => matches[index++].Id);
+    }
+
     RelationQueryInMemorySources Bind<T>(MemoryInput input, IEnumerable<T> rows, string field,
         ClrAuthoringShape<T>? shape = null, bool ownerScoped = false, Func<ObservationValue, string>? rowKey = null) where T : notnull
     {
@@ -394,14 +406,16 @@ public sealed class RelationQueryInMemorySources
         var builder = RelationQueryPlacement.For(plan);
         foreach (var input in Inputs)
             if (sources.ContainsKey(input.Id))
-                PlaceDefault(builder, input, DefaultIdentityField(input));
+                PlaceDefault(builder, input, correlated?.Contains(input.Id) == true ? "$joined-child" : DefaultIdentityField(input));
         return placement = builder;
     }
 
     void PlaceDefault(RelationQueryPlacementBuilder builder, MemoryInput input, string field)
     {
         var source = DeclareSource(builder, input.Id);
-        if (ownerScopedInputs.Contains(input.Id))
+        if (correlated?.Contains(input.Id) == true)
+            builder.Place(input.Traversal!, source).FieldsBySemanticPath().Identity(field);
+        else if (ownerScopedInputs.Contains(input.Id))
             builder.Place(input.Traversal!, source).FieldsBySemanticPath().Identity("$owner-child/" + field);
         else
             ConfigurePlacement(input.Source is { } set

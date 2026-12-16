@@ -1,3 +1,4 @@
+using Cohesive.Relations.Execution;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Text.Json;
@@ -108,6 +109,12 @@ public sealed class PostgresRootPage<TRoot> : IRootedInputPage<TRoot> where TRoo
         Sources.Bind<T>((keys, _) => Task.FromResult(keys.Where(snapshot.ContainsKey).Select(key => snapshot[key]).ToArray()));
     }
 
+    void IRootedInputPage<TRoot>.BindMatches<T>(ChildMatch<T>[] matches)
+    {
+        Sources.Readers.Add(typeof(T), (_, _, _) =>
+            Task.FromResult<Action<RelationQueryInMemorySources>[]>([sources => sources.BindMatches(matches)]));
+    }
+
     /// <summary>Supply exactly one traversal's rows. Use BindLookup for a union of forward lookup keys.</summary>
     public void Bind<T>(IEnumerable<T> rows) where T : class
     {
@@ -182,15 +189,18 @@ public sealed partial class PostgresRootedTables<TRoot>
         {
             var column = Column(key);
             string? flag = null;
+            bool positive = false;
             if (exclude != null)
             {
-                if (exclude.Body is not MemberExpression { Member: PropertyInfo property } member ||
+                positive = exclude.Body is UnaryExpression { NodeType: ExpressionType.Not };
+                var body = positive ? ((UnaryExpression)exclude.Body).Operand : exclude.Body;
+                if (body is not MemberExpression { Member: PropertyInfo property } member ||
                     member.Expression != exclude.Parameters[0])
                     throw new ArgumentException("Select a direct Boolean flag.", nameof(exclude));
                 flag = JsonNamingPolicy.SnakeCaseLower.ConvertName(property.Name);
             }
-            var predicate = $"{Quote(column)}=any($1)" + (flag == null ? "" : $" and not {Quote(flag)}");
-            return Register<T, string>(["table", table, column, flag], key.Compile(), Text,
+            var predicate = $"{Quote(column)}=any($1)" + (flag == null ? "" : positive ? $" and {Quote(flag)}" : $" and not {Quote(flag)}");
+            return Register<T, string>([positive ? "include" : "table", table, column, flag], key.Compile(), Text,
                 Sql<T, string>(table, predicate, 2, keys => [keys]), exclude?.Compile());
         }
 

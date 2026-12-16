@@ -29,6 +29,21 @@ public sealed partial class RelationQueryExpressionAuthoring
         return shape;
     }
 
+    internal Expr ResultValue<A, B, V>(RelationQueryNodeHandle<LogicalQueryNode> node,
+        RelationQueryExpressionValueBinding<A> first, RelationQueryExpressionValueBinding<B> second,
+        Expression<Func<A, B, V>> value) where A : notnull where B : notnull
+    {
+        RequireBindingVisible(node, first, nameof(first));
+        RequireBindingVisible(node, second, nameof(second));
+        Expr Lower(Expression body) => lowerer.LowerValue(Expression.Lambda(body, value.Parameters),
+            [first, second], "nested-result/field").RequireValue().Value;
+        // Outer joins make even a required field nullable. Preserve lazy, null-only
+        // fallback in the portable projection instead of invoking a CLR delegate.
+        return value.Body is BinaryExpression { NodeType: ExpressionType.Coalesce, Conversion: null } fallback
+            ? Expr.Coalesce(Lower(fallback.Left), Lower(fallback.Right))
+            : Lower(value.Body);
+    }
+
     internal Expr ResultValue<T, TValue>(RelationQueryNodeHandle<LogicalQueryNode> node,
         RelationQueryExpressionValueBinding<T> binding, Expression<Func<T, TValue>> value) where T : notnull
     {
@@ -106,7 +121,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
 {
     readonly RelationQueryExpressionAuthoring author;
     readonly ClrAuthoringShape<TResult> shape;
-    internal IRootedPair? Pair { get; init; }
+    internal ImmutableArray<RootedOperation> Operations { get; init; } = [];
     readonly List<FieldDefinition> slots = [];
     readonly List<RelationQueryProjectionAssignment> assignments = [];
     readonly List<QueryResultFieldMapping> fields = [];
@@ -160,6 +175,16 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
     {
         var path = Target(shape, target);
         fields.Add(new(AddSlot(source, value), path));
+        return this;
+    }
+
+    /// <summary>Map a scalar expression over two visible bindings, including null fallback.</summary>
+    public NestedQueryResultBuilder<TResult> Field<A, B, V>(Expression<Func<TResult, V>> target,
+        IRelationQueryBinding<A> first, IRelationQueryBinding<B> second, Expression<Func<A, B, V>> value)
+        where A : notnull where B : notnull
+    {
+        var path = Target(shape, target);
+        fields.Add(new(AddSlot(first, second, value), path));
         return this;
     }
 
@@ -265,7 +290,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
                 || key.Path != FieldPath.FromField(pageIdentity)))
             throw new ArgumentException($"The root projection must use the page identity '{pageIdentity}'.", nameof(id));
         built = true;
-        return new(compilation, author.SnapshotSourceTypes(plan)) { Pair = Pair };
+        return new(compilation, author.SnapshotSourceTypes(plan)) { Operations = Operations };
     }
 
     /// <summary>Build a flat, parameter-free projection with a single declared root key.
@@ -322,7 +347,19 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         RequireMutable();
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(value);
-        var expression = author.ResultValue(input!.Value, source.Binding, value);
+        return AddSlot<TValue>(author.ResultValue(input!.Value, source.Binding, value));
+    }
+
+    internal FieldPath AddSlot<A, B, V>(IRelationQueryBinding<A> first,
+        IRelationQueryBinding<B> second, Expression<Func<A, B, V>> value) where A : notnull where B : notnull
+    {
+        RequireMutable();
+        ArgumentNullException.ThrowIfNull(value);
+        return AddSlot<V>(author.ResultValue(input!.Value, first.Binding, second.Binding, value));
+    }
+
+    FieldPath AddSlot<TValue>(Expr expression)
+    {
         var name = "slot_" + slots.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var path = FieldPath.FromField(name);
         slots.Add(new(new(name), author.Clr.GetTypeRef(typeof(TValue)), presence: FieldPresence.Optional, nullability: FieldNullability.Nullable));
@@ -388,6 +425,17 @@ public sealed class NestedQueryChildBuilder<TResult, TChild> where TResult : cla
     {
         if (completed) throw new InvalidOperationException("Child mappings are already complete.");
         fields.Add(new(identity, NestedQueryResultBuilder<TResult>.Target(shape, target)));
+        return this;
+    }
+
+    /// <summary>Map a child field over two visible bindings, including null fallback.</summary>
+    public NestedQueryChildBuilder<TResult, TChild> Field<A, B, V>(Expression<Func<TChild, V>> target,
+        IRelationQueryBinding<A> first, IRelationQueryBinding<B> second, Expression<Func<A, B, V>> value)
+        where A : notnull where B : notnull
+    {
+        if (completed) throw new InvalidOperationException("Child mappings are already complete.");
+        var path = NestedQueryResultBuilder<TResult>.Target(shape, target);
+        fields.Add(new(owner.AddSlot(first, second, value), path));
         return this;
     }
 

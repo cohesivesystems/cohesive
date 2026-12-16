@@ -66,7 +66,7 @@ public sealed partial class RootedRelation<TResult>
     internal ImmutableArray<RelationQueryTraversalInputContract> PageTraversals { get; }
     internal bool SharesLookup(QualifiedShapeId shape) => shared.ContainsKey(shape);
 
-    internal void ValidateDerivedBindings(ICollection<Type> bindings)
+    internal void ValidateDerivedBindings(ICollection<Type> bindings, HashSet<Type> correlated)
     {
         var missing = sourceTypes.Where(pair => !bindings.Contains(pair.Key) &&
             Plan.InputContract.Traversals.Any(edge => edge.ResultShape == pair.Value))
@@ -74,7 +74,7 @@ public sealed partial class RootedRelation<TResult>
         if (missing.Length != 0)
             throw new ArgumentException($"Supply a path or bind a reader for each missing traversal [{string.Join(", ", missing)}]. Registering a physical input alone does not supply traversal rows.");
         ValidatePageBindings(bindings);
-        foreach (var type in bindings)
+        foreach (var type in bindings.Where(t => !correlated.Contains(t)))
             changeAdmission.Value.ValidatePageIdentity(sourceTypes[type], type);
     }
 

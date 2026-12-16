@@ -1184,38 +1184,44 @@ memberships so a change refreshes every owner once. This requires one
 physical source per type and acyclic lookup order after grouping.
 Repeated inverse paths and multiple stores for one type are unsupported.
 
-### Children of children and contextual text
+### Children of children and composite lookups
 
 An inverse path can feed a second collection on the same document. For example,
 `loads.Children<Shipment, Note>(shipments, n => n.ShipmentId)` requests notes by
 shipment ID. Each note stays grouped under the load. Empty shipments retain a
 membership for a future insert. Bind both tables with `Table<T>(name)`.
 
-For a child label that depends on the root context, declare the two optional
-targets and the exact pair on the branch before projecting the child.
+A composite lookup joins a row. The projection independently selects its
+fields and specifies what to use when an optional value is absent.
 
 ```csharp
 var buyer = loads.Optional<Customer>(l => l.CustomerId);
-var stops = loads.Children<Stop>(s => s.LoadId);
-var sites = loads.Optional<Stop, Facility>(stops, s => s.FacilityId);
-var names = loads.ResolveText(stops, s => s.Id, buyer, sites, f => f.Name,
-    new PairText<Alias>(a => a.CustomerId, a => a.FacilityId, a => a.Name),
-    exclude: s => s.Cancelled);
-// In the stops collection
-child.Field(i => i.FacilityName, names, n => n.Value);
+var stops = loads.Children<Stop>(s => s.LoadId).Where(s => !s.Cancelled);
+var sites = stops.Optional<Facility>(s => s.FacilityId);
+var aliases = loads.Optional<Alias>()
+    .On(buyer, c => c.Id, a => a.CustomerId)
+    .On(sites, f => f.Id, a => a.FacilityId)
+    .For(stops, s => s.Id);
+// Inside the child projection
+child.Field(i => i.FacilityName, aliases, sites, (a, f) => a.Name ?? f.Name);
 ```
 
-Register the four physical sources with `Input<T>`. Open compiles the bindings
-into the existing bounded input plan and includes the pair specification in
-the view revision. A missing buyer or site suppresses the pair read. Missing
-or null overrides use the site field. Empty text wins. The optional exclusion
-applies to children before the row limit and to both change images.
+Register these four physical sources with `Input<T>`. Open derives bounded
+reads and change routes from the typed relation. The two On clauses select
+direct string fields on the root and child respectively, or on an optional
+target one hop from each. Missing components skip the pair. For identifies
+the child occurrence, so two stops can project the same alias, including its
+original ID. Duplicate target pairs fail the page. The first present value
+wins even when empty, false or zero. For example, a numeric projection can
+use `(rate, line) => rate.Amount ?? line.Amount`.
 
-This PostgreSQL page feature supports one text override per rooted relation,
-distinct source types, direct properties and string identities. The typed
-rooted relation carries the pair definition. An exported projection alone
-expects already resolved rows. Do not combine this feature with Compose or
-Derive. Pause changes across incompatible revisions as for derived inputs.
+Where takes a Boolean SQL child property or its negation and also works
+without a composite lookup. It filters before the limit and applies to both
+change images. Use distinct physical types and one filter per source. The
+typed relation carries the acquisition operations. The exported projection
+contains the fallback expression and expects admitted, correlated inputs.
+Do not combine these operations with Compose or Derive. Pause changes across
+incompatible revisions as for derived inputs.
 
 ### Deriving a read plan from rooted relationships
 

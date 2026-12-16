@@ -6,11 +6,14 @@ namespace Cohesive.Relations.Authoring;
 /// <summary>One physical read in dependency order. Multiple incoming paths share its key budget.</summary>
 public sealed record RootedInputStep(Type Source, bool Many, IReadOnlyList<Type> Parents, int Paths);
 
+internal sealed record ChildMatch<T>(string Id, T? Value) where T : class;
+
 internal interface IRootedInputPage<TRoot> where TRoot : class
 {
     IReadOnlyList<TRoot> Roots { get; }
     int RowLimit { get; }
     void Bind<T>(IEnumerable<T> rows) where T : class;
+    void BindMatches<T>(ChildMatch<T>[] matches) where T : class;
 }
 
 internal delegate Task<T[]> ReadInput<TRoot, T, TKey>(
@@ -204,6 +207,16 @@ public sealed class RootedInputs<TRoot> where TRoot : class
     /// <summary>Expose the distinct fetched rows before path expansion.</summary>
     public void Supply<T, TKey>(Source<T, TKey> source) where T : class where TKey : notnull =>
         source.Supply(this);
+
+    internal readonly HashSet<Type> Correlated = [];
+
+    internal void SupplyMatches<T>(Path<ChildMatch<T>> path) where T : class
+    {
+        Check(path.Graph);
+        Correlated.Add(typeof(T));
+        outputs.Add(typeof(T), state => state.Page.BindMatches(
+            path.Rows(state).Select(pair => pair.Row).Where(m => m.Value != null).ToArray()));
+    }
 
     void Check(RootedInputs<TRoot> graph)
     {

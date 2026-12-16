@@ -40,27 +40,36 @@ public sealed partial class RootedRelation<TResult>
             var body = new List<Expression>();
             var failure = Expression.Label(typeof(bool));
 
-            void Require(ValueBindingId binding, FieldPath path, string method, Expression argument, Expression result)
+            Expression Check(ValueBindingId binding, FieldPath path, string method, Expression argument, Expression result)
             {
                 var field = new SnapshotField(layouts[binding], path.Segments[0].Segment!);
                 var call = Expression.Call(Expression.Constant(field), method, Type.EmptyTypes, bound[binding], argument, result);
-                body.Add(Expression.IfThen(Expression.Not(call), Expression.Return(failure, Expression.Constant(false))));
+                return Expression.IfThen(Expression.Not(call), Expression.Return(failure, Expression.Constant(false)));
             }
 
             foreach (var edge in branch.Lookups)
             {
                 var target = Expression.Variable(typeof(ObservationValue));
                 locals.Add(target);
-                Require(edge.From, edge.Definition.SourceReference, nameof(SnapshotField.Follow),
-                    Expression.ArrayAccess(targets, Expression.Constant(Targets.Count)), target);
+                body.Add(Check(edge.From, edge.Definition.SourceReference, nameof(SnapshotField.Follow),
+                    Expression.ArrayAccess(targets, Expression.Constant(Targets.Count)), target));
                 Targets.Add(edge.Result);
                 bound.Add(edge.Result, target);
             }
             for (var i = 0; i < branch.Slots.Count; i++)
             {
                 var slot = branch.Slots[i];
-                Require(slot.Binding, slot.Path, nameof(SnapshotField.Copy), Expression.Constant(new SlotCheck(slot.Contract)),
-                    Expression.ArrayAccess(slots, Expression.Constant(i)));
+                var destination = Expression.ArrayAccess(slots, Expression.Constant(i));
+                var contract = Expression.Constant(new SlotCheck(slot.Contract));
+                body.Add(Check(slot.Binding, slot.Path, nameof(SnapshotField.Copy), contract, destination));
+                if (slot.Fallback is { Binding: { } other } fallback)
+                {
+                    var kind = Expression.Property(destination, nameof(ObservationValue.Kind));
+                    body.Add(Expression.IfThen(Expression.OrElse(
+                        Expression.Equal(kind, Expression.Constant(ObservationValueKind.Null)),
+                        Expression.Equal(kind, Expression.Constant(ObservationValueKind.Undefined))),
+                        Check(other, fallback.Path, nameof(SnapshotField.Copy), contract, destination)));
+                }
             }
             body.Add(Expression.Label(failure, Expression.Constant(true)));
             return Expression.Lambda<ReadBranch>(Expression.Block(locals, body), source, targets, slots).Compile();

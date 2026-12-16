@@ -32,11 +32,11 @@ public sealed partial class PostgresRootedTables<TRoot>
     void BindDerived<TDocument>(RootedRelation<TDocument> relation) where TDocument : class
     {
         var graph = derived;
-        if (relation.Pair != null)
+        if (!relation.Operations.IsEmpty)
         {
-            if (relation.Pair is not IRootedPair<TRoot> pair || derived != null || composition != null)
-                throw new InvalidOperationException("A contextual relation supplies its own rooted inputs.");
-            graph = pair.Compile(relation.Plan);
+            if (derived != null || composition != null)
+                throw new InvalidOperationException("A filtered or composite relation supplies its own rooted inputs.");
+            graph = relation.CompileInputs<TRoot>();
         }
         if (graph == null)
         {
@@ -51,7 +51,7 @@ public sealed partial class PostgresRootedTables<TRoot>
             throw new ArgumentException($"Check Input<T> registrations before Open. Missing [{string.Join(", ", missing)}], unexpected [{string.Join(", ", extra)}].");
         if (graph.Outputs.Any(sources.Readers.ContainsKey))
             throw new ArgumentException("A derived traversal cannot also have a direct provider.");
-        relation.ValidateDerivedBindings([.. sources.Readers.Keys, .. graph.Outputs]);
+        relation.ValidateDerivedBindings([.. sources.Readers.Keys, .. graph.Outputs], graph.Correlated);
         var plan = new PagePlan(this, graph.Version);
         var execute = graph.Compile(new InputBinder(this, plan));
         plan.Read(page => execute(page));

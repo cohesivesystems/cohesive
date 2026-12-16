@@ -82,13 +82,23 @@ public sealed partial class RootedRelation<TResult>
             var fields = new Dictionary<FieldPath, (ValueBindingId Binding, int Index)>();
             foreach (var assignment in project.Assignments)
             {
-                if (assignment.Value is not FieldExpr { Binding: { } binding } field
+                var source = assignment.Value;
+                FieldExpr? fallback = null;
+                if (source is CallExpr { Function: ExprFunctionNames.Coalesce, Arguments.Length: 2 } call)
+                {
+                    if (call.Arguments[1] is not FieldExpr { Binding: { } other } alternative ||
+                        !alternative.Path.TryGetDirectFieldName(out _) || !branches.ContainsKey(other)) return null;
+                    source = call.Arguments[0];
+                    fallback = alternative;
+                }
+                if (source is not FieldExpr { Binding: { } binding } field
                     || !branches.TryGetValue(binding, out var branch) || !field.Path.TryGetDirectFieldName(out _)
                     || !assignment.Target.TryGetDirectFieldName(out _)
                     || !resolver.TryGetFieldContract(project.ResultShape, assignment.Target, out var contract))
                     return null;
+                if (fallback?.Binding is { } right && branches[right] != branch) return null;
                 fields.Add(assignment.Target, (binding, branch.Slots.Count));
-                branch.Slots.Add(new(binding, field.Path, contract));
+                branch.Slots.Add(new(binding, field.Path, contract, fallback));
             }
 
             // Resolve output fields once. The grouping key can be omitted from the DTO.
@@ -201,6 +211,14 @@ public sealed partial class RootedRelation<TResult>
                     var value = ObservationValue.Null;
                     if (input.Kind != ObservationValueKind.Null && !input.TryGetField(slot.Path, out value))
                         return false;
+                    if (value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined &&
+                        slot.Fallback is { Binding: { } other } alternative)
+                    {
+                        value = ObservationValue.Null;
+                        var right = bound[other];
+                        if (right.Kind != ObservationValueKind.Null && !right.TryGetField(alternative.Path, out value))
+                            return false;
+                    }
                     if (!slot.Contract.IsSatisfiedByConstant(value)) return false;
                     slots[i] = value;
                 }
@@ -257,5 +275,5 @@ public sealed partial class RootedRelation<TResult>
         internal List<Slot> Slots { get; } = [];
     }
 
-    sealed record Slot(ValueBindingId Binding, FieldPath Path, ValueContract Contract);
+    sealed record Slot(ValueBindingId Binding, FieldPath Path, ValueContract Contract, FieldExpr? Fallback);
 }

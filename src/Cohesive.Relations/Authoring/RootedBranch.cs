@@ -13,7 +13,7 @@ public sealed partial class RelationQueryExpressionAuthoring
 /// the existing expression author. Use explicit traversal authoring for required or non-left joins.</summary>
 public sealed class RootedBranch<TRoot> where TRoot : notnull
 {
-    internal IRootedPair? Pair { get; set; }
+    internal List<RootedOperation> Operations { get; } = [];
     readonly RelationQueryExpressionAuthoring author;
     readonly Expression<Func<TRoot, string>> key;
     RelationQueryNodeHandle<LogicalQueryNode> tail;
@@ -30,9 +30,9 @@ public sealed class RootedBranch<TRoot> where TRoot : notnull
     public RelationQueryExpressionBoundNode<TRoot> Root { get; }
 
     /// <summary>Include zero or more children by their reference to the root.</summary>
-    public RelationQueryExpressionBoundNode<TChild> Children<TChild>(Expression<Func<TChild, object?>> owner)
+    public RootedChildren<TRoot, TChild> Children<TChild>(Expression<Func<TChild, object?>> owner)
         where TChild : notnull
-        => Children(Root, owner);
+        => new(this, Children(Root, owner));
 
     /// <summary>Include children of an earlier binding. Their collection groups by the original root.</summary>
     public RelationQueryExpressionBoundNode<TChild> Children<TParent, TChild>(
@@ -45,6 +45,9 @@ public sealed class RootedBranch<TRoot> where TRoot : notnull
         tail = child.StructuralNode;
         return child;
     }
+
+    /// <summary>Start an optional composite lookup. Declare two key equalities and the child scope.</summary>
+    public CompositeLookup<TRoot, T> Optional<T>() where T : class => new(this);
 
     /// <summary>Include an optional target referenced by the root.</summary>
     public RelationQueryExpressionBoundNode<T> Optional<T>(Expression<Func<TRoot, object?>> reference)
@@ -64,7 +67,7 @@ public sealed class RootedBranch<TRoot> where TRoot : notnull
     /// <summary>Project the current branch grouped by the original root key.</summary>
     public NestedQueryResultBuilder<TResult> Project<TResult>() where TResult : class
     {
-        var result = new NestedQueryResultBuilder<TResult>(author) { Pair = Pair };
+        var result = new NestedQueryResultBuilder<TResult>(author) { Operations = [.. Operations] };
         result.Initialize(tail, Root, key);
         return result;
     }
