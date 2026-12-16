@@ -1867,13 +1867,44 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
 
     internal T? DeserializeIndependent<T>(JsonSerializerOptions? options, ObservationBytesJsonEncoding bytesEncoding = ObservationBytesJsonEncoding.Throw)
     {
-        using PooledByteBufferWriter buffer = new();
-        using (var writer = new Utf8JsonWriter(buffer))
+        using var scratch = DecodeScratch.Rent();
+        WriteTo(scratch.Writer, bytesEncoding);
+        scratch.Writer.Flush();
+        return JsonSerializer.Deserialize<T>(scratch.Buffer.WrittenSpan, options);
+    }
+
+    // Plain observation JSON uses default escaping and depth, independent of canonical JSON.
+    // Retain one empty writer pair per thread, never the rented bytes or serializer options.
+    sealed class DecodeScratch : IDisposable
+    {
+        [ThreadStatic]
+        static DecodeScratch? idle;
+
+        internal PooledByteBufferWriter Buffer { get; } = new();
+        internal Utf8JsonWriter Writer { get; }
+
+        DecodeScratch() => Writer = new(Buffer);
+
+        internal static DecodeScratch Rent()
         {
-            WriteTo(writer, bytesEncoding);
-            writer.Flush();
+            var scratch = idle;
+            if (scratch is null)
+                return new();
+
+            // A converter can reenter Deserialize while still reading the outer span.
+            idle = null;
+            scratch.Buffer.Reset();
+            return scratch;
         }
-        return JsonSerializer.Deserialize<T>(buffer.WrittenSpan, options);
+
+        public void Dispose()
+        {
+            // Drop any pending output (including partial writes after an exception)
+            // and release the writer's memory before returning the cleared array.
+            Writer.Reset(Buffer);
+            Buffer.Dispose();
+            idle ??= this;
+        }
     }
 
     /// <summary>
