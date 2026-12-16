@@ -191,6 +191,9 @@ public sealed class DiscoveryCommandTests
         SdkSearch Find(string symbol, int offset = 0) =>
             lookup.Find("test", inputs.Keys, name => inputs[name], symbol, offset, 1);
 
+        Assert.Contains("using Cohesive.Transitions.Authoring;", Find("DomainModelDsl.Source").Guidance);
+        Assert.Null(Find("Unknown.Source").Guidance);
+        Assert.Contains("q.Source(Passes) needs using Cohesive.Transitions.Authoring;", SdkCatalog.Read("AtomicPost.cs"));
         var first = Find("TransitionBuilder.Requires");
         Assert.Contains("atomic-service", first.Guidance);
         Assert.NotNull(first.NextOffset);

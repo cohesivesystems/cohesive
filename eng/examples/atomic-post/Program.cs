@@ -55,6 +55,7 @@ sealed partial class Gate : QueryModel
 
     public Gate()
     {
+        // q.Source(Passes) needs using Cohesive.Transitions.Authoring; for the domain entity overload.
         var rows = Queries.WithInput<string>("code").Array("venue/by-code", (q, code) =>
             q.Source(Passes).Where(p => p.Site == "hall" && p.Code == code.Value)
                 .Select(p => new Ticket(p.Id, p.Used)));

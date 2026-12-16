@@ -89,8 +89,13 @@ internal sealed class SdkLookup
 
     static string? Guidance(Catalog catalog, string? owner, string name, (Library Library, ISymbol Member)[] page)
     {
+        const string source = "For q.Source(domainEntity), add using Cohesive.Transitions.Authoring; " +
+            "to bring the DomainEntity<T> overload into scope.";
+        if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Transitions" &&
+            hit.Member is IMethodSymbol { Name: "Source", ContainingType.Name: "DomainModelDsl" }))
+            return source;
         const string post = "Run cohesive learn atomic-post for a compact Process.Atomic example with " +
-            "ProcessQuery.Match, PrepareAtomic and MapAtomicPost.";
+            "ProcessQuery.Match, PrepareAtomic and MapAtomicPost. " + source;
         if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
             ("Cohesive.Processes", "Atomic" or "Process" or "ProcessContext") or
             ("Cohesive.Adapters.Postgres.Services", "PrepareAtomic") or
