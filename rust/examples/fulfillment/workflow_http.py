@@ -15,7 +15,7 @@ SOURCE = """import Examples.Shared.LocalInfra
 open Cohesive Cohesive.Portable Cohesive.Infra Benchmark
 
 def job (name path pollName pollPath : String) : Endpoint :=
-  .admission name path durableFulfill {
+  .asyncWorkflow name path durableFulfill {
     identity := "retryKey"
     pollName, pollPath
     status := fun c => if c == Outcome.member "failed" then none else some "Finished"

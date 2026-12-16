@@ -394,7 +394,7 @@ private def http (name path : String) (op : IR.Application.Operation IR.Applicat
   return .http ⟨name, segments, op⟩
 
 private def binding (table : Symbols) : Endpoint → Except String IR.Application.Endpoint
-  | .admission (input := input) (result := result) name path process policy => do
+  | .asyncWorkflow (input := input) (result := result) name path process policy => do
     let ⟨identity, pollName, pollPath, status⟩ := policy
     let op ← handlerOperation table (.mutation (.workflow (.pack process))) ()
     let target := op.target
@@ -551,7 +551,7 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
-  if !app.repository.receipts && app.endpoints.any (· matches .admission ..) then
+  if !app.repository.receipts && app.endpoints.any (· matches .asyncWorkflow ..) then
     throw "workflow HTTP admission requires a receipt repository"
   if !app.repository.receipts && app.endpoints.any (· matches .action ..) then
     throw "HTTP actions require a receipt repository"

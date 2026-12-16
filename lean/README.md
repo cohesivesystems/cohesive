@@ -232,13 +232,13 @@ distinct names. Ambiguous routes within a method fail during linking.
 
 ### Admit a workflow and poll its result
 
-Use a single `.admission` binding for both routes. The
+Use `.asyncWorkflow` to declare the start and poll routes together. The
 [fulfillment example](Examples/Benchmark.lean) registers the same workflow
 in `workflows` and exposes this endpoint in `endpoints`.
 
 ```lean
 def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
-  .admission "fulfill" "/fulfillment" process {
+  .asyncWorkflow "fulfill" "/fulfillment" process {
     identity := "requestId"
     pollName := "poll"
     pollPath := "/fulfillment/results/{id}"
@@ -249,6 +249,7 @@ def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
   }
 ```
 
+The linker lowers `.asyncWorkflow` to the portable `admission` contract.
 The POST body contains the workflow fields and one extra key, `requestId`.
 It identifies the caller's intent across retries. The host returns a separate
 `operationId` and a `resultUrl` printed from the polling template. The

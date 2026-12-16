@@ -809,7 +809,7 @@ inductive Endpoint where
   read-only polling route. The HTTP profile accepts nonblank text and signed
   32-bit integers. Lowering evaluates the projection once per result case.
   A missing status masks the case as an execution failure. -/
-  | admission {input : Schema} {result : EnumSchema}
+  | asyncWorkflow {input : Schema} {result : EnumSchema}
       (name path : String) (process : Workflow input result)
       (policy : HttpAdmission result)
   /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/

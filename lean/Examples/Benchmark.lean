@@ -123,7 +123,7 @@ def entityApi : List Endpoint := [
 
 /-- Public workflow replies never expose a failed compensation as a domain decision. -/
 def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
-  .admission "fulfill" "/fulfillment" process {
+  .asyncWorkflow "fulfill" "/fulfillment" process {
     identity := "requestId"
     pollName := "poll"
     pollPath := "/fulfillment/results/{id}"
@@ -162,7 +162,7 @@ def durableService := serviceFor 11 durableFulfill
 
 private def probe (identity path : String) :=
   ({ service with endpoints := entityApi ++ [
-    .admission "start" "/start" fulfill {
+    .asyncWorkflow "start" "/start" fulfill {
       identity, pollName := "result", pollPath := path, status := fun _ => some "Done" }] }
     : Application).checkLinks
 
