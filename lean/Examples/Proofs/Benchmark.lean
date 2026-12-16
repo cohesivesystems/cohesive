@@ -102,10 +102,11 @@ open Infra in
 a durable application. This theorem concerns compiler diagnostics only. -/
 theorem admission_cannot_waive_durability (d : Infra.Deployment)
     (requiresFlush : d.application.repository = .durableReceipts)
-    (unsafeMode : d.infrastructure.storage.durability = .asynchronous) :
+    {pg : Infra.Postgres} (selected : d.infrastructure.coordinator? = some pg)
+    (unsafeMode : pg.durability = .asynchronous) :
     .durabilityConflict ∈ d.diagnostics := by
   apply List.mem_map.mpr
   exact ⟨(.durabilityConflict, true), List.mem_filter.mpr
-    ⟨by simp [requiresFlush, unsafeMode]; rfl, rfl⟩, rfl⟩
+    ⟨by simp [requiresFlush, selected, unsafeMode]; rfl, rfl⟩, rfl⟩
 
 end Benchmark

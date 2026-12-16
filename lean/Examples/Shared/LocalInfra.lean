@@ -6,6 +6,7 @@ namespace Benchmark
 open Cohesive.Infra
 
 def database : Postgres where
+  connection := "primary"
   version := 17
   durability := .synchronous
   isolation := .readCommitted
@@ -13,7 +14,7 @@ def database : Postgres where
 def localInfra : Infrastructure where
   id := "fulfillment/local"
   revision := 1
-  storage := database
+  resources := [.postgres database]
   entities := .optimistic
   processes := .serialReplay
   admission := {

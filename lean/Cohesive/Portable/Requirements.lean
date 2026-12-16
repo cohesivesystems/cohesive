@@ -54,17 +54,20 @@ inductive Capability where
 /-- The ordered logical query profile shared by standalone and embedded queries. -/
 def Query.requirements : List Capability := [.«catalog-query», .«ordered-bags», .«checked-i64»]
 
+/-- Storage requirement shared by the application manifest and resource witnesses. -/
+def repositoryCapability : Repository → Capability
+  | .atomicEntity => .«atomic-entity»
+  | .durableAtomicEntity => .«durable-atomic-entity»
+  | .atomicReceipts => .«atomic-receipts»
+  | .durableReceipts => .«durable-receipts»
+
 /-- Derive the minimal set of application profile features in stable tag order.
 Each feature denotes the complete corresponding language fragment at revision 1. -/
 def Application.Definition.requirements (d : Application.Definition) : List Capability := Id.run do
   let mut tags : Std.TreeSet Capability := {}
   if !d.entities.isEmpty then
     tags := tags.insert .transitions
-    tags := tags.insert (match d.repository with
-      | .atomicEntity => .«atomic-entity»
-      | .durableAtomicEntity => .«durable-atomic-entity»
-      | .atomicReceipts => .«atomic-receipts»
-      | .durableReceipts => .«durable-receipts»)
+    tags := tags.insert (repositoryCapability d.repository)
   for group in d.entities do
     if !group.state.queries.isEmpty then tags := tags.insert .«point-reads»
     if !group.state.creates.isEmpty then tags := tags.insert .initializers

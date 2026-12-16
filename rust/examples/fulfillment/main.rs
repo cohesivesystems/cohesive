@@ -99,10 +99,12 @@ async fn main() -> Result<(), String> {
     let deployment = PostgresDeployment::load(&bytes)?;
     let capacity = deployment.admission_capacity();
     let pg = Arc::new(match env::var("COHESIVE_INVENTORY_PORT") {
-        Ok(port) => deployment.connect_mixed(
-            &url,
-            "inventory",
-            port.parse().map_err(|_| "invalid inventory port")?,
+        Ok(port) => deployment.connect_resources(
+            ("primary", &url),
+            &[(
+                "inventory",
+                port.parse().map_err(|_| "invalid inventory port")?,
+            )],
         )?,
         Err(_) => deployment.connect(&url)?,
     });

@@ -11,9 +11,7 @@ use super::{
 };
 use serde_json::{json, value::RawValue};
 
-fn qualify(target: &Target, needs: &str, owners: &[Binding]) -> Check<()> {
-    let required: Vec<Feature> =
-        serde_json::from_str(needs).map_err(|_| "invalid generated requirements")?;
+fn qualify(target: &Target, required: &[Feature], owners: &[Binding]) -> Check<()> {
     let mut candidates = owners.iter().filter(|b| b.subject.id == target.id);
     let reject = |why: Rejection| format!("{}@{}: {}", target.id, target.revision, json!(why));
     let owner = candidates
@@ -31,7 +29,16 @@ fn qualify(target: &Target, needs: &str, owners: &[Binding]) -> Check<()> {
         return Err(reject(Rejection::Incompatible));
     }
     if !required.iter().all(|f| offer.provides.contains(f)) {
-        return Err(reject(Rejection::Unsupported));
+        let missing: Vec<_> = required
+            .iter()
+            .filter(|f| !offer.provides.contains(f))
+            .collect();
+        return Err(format!(
+            "{} on {} missing {}",
+            reject(Rejection::Unsupported),
+            offer.connection,
+            json!(missing)
+        ));
     }
     Ok(())
 }
@@ -66,7 +73,9 @@ impl HttpInteraction {
             id: demand.id.clone(),
             revision: demand.revision,
         };
-        qualify(&target, REPEATABLE, std::slice::from_ref(&spec.binding))?;
+        let needs: Vec<Feature> =
+            serde_json::from_str(REPEATABLE).map_err(|_| "invalid generated requirements")?;
+        qualify(&target, &needs, std::slice::from_ref(&spec.binding))?;
         if spec.profile != HTTP
             || port == 0
             || spec.binding.offer.connection != connection
@@ -150,42 +159,147 @@ pub(super) fn request_pin(contract: &RequestSchema) -> Check<RequestPin> {
 }
 
 #[cfg(feature = "databases")]
-impl super::application::Application {
-    // Only queries with a scan on this root need the second connection.
-    // A catalog may include unused roots. Preserve the logical input slots.
-    pub(crate) fn remote_reads(
+use super::{
+    Capability,
+    application::{Action, Application},
+    infra,
+};
+
+/// Admission resolves all operator indexes before connecting physical authorities.
+#[cfg(feature = "databases")]
+pub(crate) struct RemotePlan {
+    pub spec: infra::Cosmos,
+    pub root: String,
+    pub reads: Vec<usize>,
+    pub rule: infra::ItemRule,
+}
+
+#[cfg(feature = "databases")]
+impl Application {
+    // Reconstruct the complete ordered witness list from the admitted model.
+    // A placement can refine the default, never add a root or alter its demand.
+    pub(crate) fn storage_plan(
         &self,
-        placement: &super::infra::Cosmos,
-    ) -> Check<(String, Vec<usize>)> {
-        use super::{application::Action, codec::placement::Demand};
-        let id = &placement.binding.subject.id;
-        let root = (0..self.roots.len())
-            .find(|&r| self.root(r).entity == *id)
-            .ok_or("unknown remote root")?;
-        let entity = self
-            .root(root)
-            .domain
-            .as_ref()
-            .and_then(|d| d.domain.entities.iter().find(|e| e.id == *id))
-            .ok_or("missing entity definition")?;
-        qualify(
-            &Target {
+        i: &infra::Infrastructure,
+        pg: &infra::Postgres,
+        rules: &[infra::Rule],
+    ) -> Check<(Vec<infra::Witness>, Vec<RemotePlan>)> {
+        use infra::{Resource, Strategy};
+        use std::collections::BTreeMap;
+        let mut resources = BTreeMap::new();
+        for resource in &i.resources {
+            let name = match resource {
+                Resource::Postgres(p) => &p.connection,
+                Resource::Cosmos(c) => &c.offer.connection,
+            };
+            if !valid_id(name) || resources.insert(name, resource).is_some() {
+                return Err(format!("{name}: invalid or duplicate resource"));
+            }
+        }
+        let mut placements = BTreeMap::new();
+        for p in &i.placements {
+            if !resources.contains_key(&p.resource) {
+                return Err(format!("{}: missing resource", p.resource));
+            }
+            if placements.insert(&p.subject.id, p).is_some() {
+                return Err(format!("{}: ambiguous placement", p.subject.id));
+            }
+        }
+        let item_rules: Vec<infra::ItemRule> =
+            serde_json::from_str(infra::ITEM_RULES).map_err(|_| "invalid generated item rules")?;
+        let receipt = self.receipt_requirement()?;
+        let mut remotes = Vec::new();
+        let mut witnesses = Vec::new();
+        for root in 0..self.roots.len() {
+            let plan = self.root(root);
+            let id = &plan.entity;
+            let entity = plan
+                .domain
+                .as_ref()
+                .and_then(|d| d.domain.entities.iter().find(|e| e.id == *id))
+                .ok_or("missing entity definition")?;
+            let subject = Target {
                 id: id.clone(),
                 revision: entity.revision,
-            },
-            super::infra::REMOTE,
-            std::slice::from_ref(&placement.binding),
+            };
+            let placement = placements.remove(id);
+            if placement.is_some_and(|p| p.subject != subject) {
+                return Err(format!("{id}: incompatible placement"));
+            }
+            let name = placement.map_or(&pg.connection, |p| &p.resource);
+            let creates = self
+                .ops
+                .iter()
+                .any(|op| op.root == root && matches!(op.action, Action::Create(_)));
+            let strategy = match resources.get(name).ok_or("missing or reused resource")? {
+                Resource::Postgres(_) => {
+                    if placement.is_some_and(|p| !p.independent.is_empty()) {
+                        return Err("unexpected independent reads".into());
+                    }
+                    Strategy::Transaction
+                }
+                Resource::Cosmos(c) => {
+                    let p = placement.ok_or("missing placement")?;
+                    if creates {
+                        return Err(format!("{id}: unsupported item requirement"));
+                    }
+                    remotes.push(self.remote_plan(c, p, receipt, &item_rules)?);
+                    resources.remove(name);
+                    Strategy::ConditionalItem
+                }
+            };
+            for requirement in
+                std::iter::once(receipt).chain(creates.then_some(Capability::CreateIfAbsent))
+            {
+                if strategy == Strategy::Transaction
+                    && !rules.iter().any(|r| r.requirement == requirement)
+                {
+                    return Err(format!("{id}: missing transaction rule"));
+                }
+                witnesses.push(infra::Witness {
+                    obligation: infra::Obligation {
+                        subject: subject.clone(),
+                        requirement,
+                    },
+                    resource: name.clone(),
+                    strategy: strategy.clone(),
+                });
+            }
+        }
+        if !placements.is_empty() || resources.len() != 1 {
+            return Err("unknown placement or unused resource".into());
+        }
+        Ok((witnesses, remotes))
+    }
+
+    fn remote_plan(
+        &self,
+        spec: &infra::Cosmos,
+        placement: &infra::Placement,
+        need: Capability,
+        rules: &[infra::ItemRule],
+    ) -> Check<RemotePlan> {
+        use super::codec::placement::Demand;
+        let id = &placement.subject.id;
+        let mut matches = rules.iter().filter(|r| r.requirement == need);
+        let rule = matches.next().ok_or("missing item rule")?;
+        if matches.next().is_some() || rule.features.is_empty() {
+            return Err("ambiguous or empty item rule".into());
+        }
+        qualify(
+            &placement.subject,
+            &rule.features,
+            &[Binding {
+                subject: placement.subject.clone(),
+                offer: spec.offer.clone(),
+            }],
         )?;
-        if self
-            .ops
-            .iter()
-            .any(|op| op.root == root && matches!(op.action, Action::Create(_)))
-            || !valid_id(&placement.database)
-            || !valid_id(&placement.container)
-            || !(1..=1000).contains(&placement.rows)
-            || !(1..=8388608).contains(&placement.bytes)
+        if !valid_id(&spec.database)
+            || !valid_id(&spec.container)
+            || !(1..=1000).contains(&spec.rows)
+            || !(1..=8388608).contains(&spec.bytes)
         {
-            return Err("invalid secondary placement or unsupported initializer".into());
+            return Err("invalid secondary placement".into());
         }
         let mut reads = Vec::new();
         for (index, q) in self.queries() {
@@ -202,6 +316,11 @@ impl super::application::Application {
         if reads.len() != placement.independent.len() {
             return Err("stale or duplicate independent query".into());
         }
-        Ok((id.clone(), reads))
+        Ok(RemotePlan {
+            root: id.clone(),
+            reads,
+            spec: spec.clone(),
+            rule: rule.clone(),
+        })
     }
 }

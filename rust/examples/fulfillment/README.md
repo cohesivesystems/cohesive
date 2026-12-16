@@ -70,11 +70,11 @@ cohesive build Examples/BenchmarkApplication.lean application.cohesive
 cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
 ```
 
-The fulfillment binary now requires the deployment artifact. Rebuild old
-bundles with `rust/package.sh`. The application entry point moved from
-`Benchmark.lean` to `BenchmarkApplication.lean` so multiple declarations can
-import the same model. The database pin still covers the application and
-partition. A capacity change produces a new deployment digest and leaves
+The fulfillment binary requires a `postgres-serial/2` deployment. Rebuild
+bundles with `bash rust/package.sh` and initialize fresh disposable stores.
+The new pin includes the named coordinator, secondary resources and placements
+alongside the application and partition. This prototype has no in-place migration
+for version 1 stores. A capacity change produces a new deployment digest and leaves
 existing receipts usable. Bump the infrastructure revision when changing
 the declaration. Deploy reviewed artifacts through a trusted channel.
 Checksums detect changes but cannot authenticate approvals.
@@ -165,7 +165,8 @@ curl -sS "$base/orders/$ORDER_ID/details"
 `--inspect-infra` opens the same database as the serving host. It issues only
 inspection queries, starts no workers and exits before binding a port. It prints
 a JSON report with the expected model digest, partition, profile revision and
-one decision per storage requirement. A missing check produces a nonzero exit
+one decision per storage requirement. The [storage witnesses](../REALIZATION.md#inspect-the-storage-proof)
+map each entity and requirement to a named resource and construction. A missing check produces a nonzero exit
 status. Connection and query failures can prevent a report and also fail closed.
 
 The [Lean rules](../../../lean/Cohesive/Infra.lean) connect semantic demands

@@ -28,24 +28,32 @@ pub(super) fn opaque(key: &str) -> bool {
 }
 
 impl Application {
-    // Both admission and deployment qualification consume the linked catalog,
-    // including private commands that can only be reached through workflows.
-    pub(super) fn storage_demands(&self) -> Result<impl Iterator<Item = Capability>> {
+    pub(crate) fn receipt_requirement(&self) -> Result<Capability> {
         let receipts = self
             .receipts
             .as_ref()
             .ok_or("expected a state and receipt repository")?;
-        let publication = if receipts.durable {
+        Ok(if receipts.durable {
             Capability::DurableReceipts
         } else {
             Capability::AtomicReceipts
-        };
-        let creation = (!receipts.creates.is_empty()).then_some(Capability::CreateIfAbsent);
+        })
+    }
+
+    // Both admission and deployment qualification consume the linked catalog,
+    // including private commands that can only be reached through workflows.
+    pub(super) fn storage_demands(&self) -> Result<impl Iterator<Item = Capability>> {
+        let publication = self.receipt_requirement()?;
+        let creation = self
+            .ops
+            .iter()
+            .any(|op| matches!(op.action, Action::Create(_)))
+            .then_some(Capability::CreateIfAbsent);
         Ok(creation.into_iter().chain([publication]))
     }
 
     // Validate the actual combination before constructing an adapter or
-    // accepting traffic. One store owns every row and receipt in this scope.
+    // accepting traffic. Each row and its receipt share an authority.
     pub(super) fn for_storage(bytes: &[u8], capabilities: &[Capability]) -> Result<Self> {
         Self::load(bytes)?.bind_storage(capabilities)
     }

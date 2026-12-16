@@ -92,7 +92,9 @@ private def realizationNames : List Name :=
    ``Cohesive.Realization.Rejection, ``Cohesive.Realization.HttpSpec]
 
 private def infraNames : List Name :=
-  [``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
+  [``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.Placement,
+   ``Cohesive.Infra.Obligation, ``Cohesive.Infra.Strategy, ``Cohesive.Infra.Witness,
+   ``Cohesive.Infra.ItemRule, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
    ``Cohesive.Infra.Durability, ``Cohesive.Infra.Isolation, ``Cohesive.Infra.Postgres,
    ``Cohesive.Infra.EntityExecution, ``Cohesive.Infra.ProcessExecution,
    ``Cohesive.Infra.AcceptAdmissionLoss, ``Cohesive.Infra.LocalAdmission,
@@ -452,8 +454,8 @@ private def infraModule : MetaM String := do
     "pub(crate) const REPEATABLE: &str = " ++ reprStr (toJson Cohesive.Realization.repeatable).compress ++ ";\n" ++
     String.intercalate "\n" common ++ "}\n" ++
     "#[cfg(feature = \"databases\")]\npub(crate) mod infra {\n" ++
-    "use super::{Capability,Target,realization::Binding};\nuse serde::{Deserialize, Serialize};\n" ++
-    "pub(crate) const REMOTE: &str = " ++ reprStr (toJson Cohesive.Realization.remoteStore).compress ++ ";\n" ++
+    "use super::{Capability,Target,realization::{Offer,Feature}};\nuse serde::{Deserialize, Serialize};\n" ++
+    "pub(crate) const ITEM_RULES: &str = " ++ reprStr (toJson Cohesive.Infra.itemRules).compress ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
     "pub(crate) const ADMISSION_LIMIT: u64 = " ++ toString Cohesive.Infra.admissionLimit ++ ";\n" ++
     "pub(crate) const PROFILE: &str = " ++ reprStr Cohesive.Infra.postgresProfile ++ ";\n" ++

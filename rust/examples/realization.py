@@ -221,17 +221,24 @@ def mixed(evals):
 
             def reject(edit, reason):
                 payload = json.loads(args.artifact.read_bytes())['model']
-                edit(payload['infrastructure']['cosmos'])
+                edit(payload['infrastructure'], payload['witnesses'])
                 bad = tmp / 'bad.cohesive'
                 bad.write_bytes(encode(dict(sha256=hashlib.sha256(encode(payload)).hexdigest(), model=payload)))
                 result = inspect(bad)
                 assert result.returncode and reason in result.stderr, result.stderr
-            reject(lambda c: c.update(independent=[]), b'explicit independent')
-            reject(lambda c: c['independent'][0].update(revision=99), b'explicit independent')
-            reject(lambda c: c.update(rows=0), b'invalid secondary')
-            reject(lambda c: c['binding']['subject'].update(revision=99), b'incompatible')
-            reject(lambda c: c['binding']['offer'].update(provides=['conditionalReceipt', 'boundedRead']),
-                   b'unsupported')
+            reject(lambda i, w: i['placements'][0].update(independent=[]), b'explicit independent')
+            reject(lambda i, w: i['placements'][0]['independent'][0].update(revision=99), b'explicit independent')
+            reject(lambda i, w: i['resources'][1]['cosmos'].update(rows=0), b'invalid secondary')
+            reject(lambda i, w: i['placements'][0]['subject'].update(revision=99), b'incompatible')
+            reject(lambda i, w: i['resources'][1]['cosmos']['offer'].update(
+                provides=['conditionalReceipt', 'boundedRead']), b'retainedReceipts')
+            reject(lambda i, w: i['placements'].append(i['placements'][0]), b'ambiguous placement')
+            reject(lambda i, w: i['resources'].append(i['resources'][1]), b'duplicate resource')
+            reject(lambda i, w: i['placements'][0].update(resource='lost'), b'missing resource')
+            reject(lambda i, w: i.update(placements=[]), b'unused resource')
+            reject(lambda i, w: w.pop(), b'witness mismatch')
+            reject(lambda i, w: w[2].update(resource='primary'), b'witness mismatch')
+            reject(lambda i, w: w[2].update(strategy='transaction'), b'witness mismatch')
             missing = env.copy()
             del missing['COHESIVE_INVENTORY_PORT']
             result = subprocess.run([args.host, args.artifact, '--inspect-infra'], env=missing,
@@ -247,7 +254,10 @@ def mixed(evals):
             result = inspect(args.artifact)
             assert result.returncode == 0, result.stderr
             report = json.loads(result.stdout)
-            assert report['secondary']['subject'] == 'example/inventory'
+            assert report['deployment']['witnesses'] == secondary['model']['witnesses']
+            item, = report['secondary']
+            assert item['subject'] == 'example/inventory' and item['resource'] == 'inventory'
+            assert item['rule']['assumptions'] and 'retainedReceipts' in item['rule']['features']
             assert sql("SELECT count(*) FROM cohesive.entities WHERE root='example/inventory';") == '0'
             assert sql("SELECT count(*) FROM cohesive.receipts WHERE root='example/inventory';") == '0'
             assert int(sql("SELECT count(*) FROM cohesive.receipts;")) > 0

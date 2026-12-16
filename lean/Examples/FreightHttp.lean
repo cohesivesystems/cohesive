@@ -27,6 +27,6 @@ private def owner : Binding := ⟨demand, routing.offer⟩
 #guard qualify demand repeatable [] matches .error .missing
 #guard qualify demand repeatable [owner, owner] matches .error .ambiguous
 #guard qualify { demand with revision := 2 } repeatable [owner] matches .error .incompatible
-#guard qualify demand remoteStore [owner] matches .error .unsupported
+#guard qualify demand [.conditionalReceipt] [owner] matches .error .unsupported
 
 def main : IO Unit := routing.exportVerified insertStop "west" Freight.invariant seed

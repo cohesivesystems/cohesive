@@ -36,6 +36,58 @@ command verifies the original PostgreSQL-only baseline. These are correctness
 checks. A curl process per exchange and a test gateway make timing comparisons
 with native database clients misleading.
 
+## Inspect the storage proof
+
+The `postgres-serial/2` deployment profile separates the list of resources
+from entity placements. The application still owns its semantic demands.
+[Mixed.lean](../../lean/Examples/Mixed.lean) changes only the deployment.
+
+```lean
+def mixed := realize service { localInfra with
+  id := "fulfillment/mixed"
+  resources := [.postgres database, stockAccount]
+  placements := [place InventoryItem stockAccount independentReads] }
+```
+
+A placement names the entity revision and the connection derived from its typed
+resource. Unplaced roots use the single PostgreSQL coordinator. Each Cosmos
+resource owns exactly one pre-seeded root. The Rust library's
+`connect_resources(("primary", url), &[("inventory", port)])` resolves gateways by
+name. The fulfillment binary binds just these two names. Adding another account
+requires supplying its port in the host. The adapter checks for missing and
+duplicate names before it creates a pool.
+
+Evaluate `mixed.assurance` in Lean or read `deployment.witnesses` in the
+`--inspect-infra` report. Each witness identifies an exact obligation, a named
+resource and the rule used to discharge it. Rust independently derives and
+compares the entire ordered list before opening connections.
+
+| Entity | Required guarantee | Resource | Construction |
+| --- | --- | --- | --- |
+| Order | Durable receipts and create-if-absent | primary | PostgreSQL transaction |
+| InventoryItem | Durable receipts | inventory | Conditional item replacement |
+| Reservation | Durable receipts and create-if-absent | primary | PostgreSQL transaction |
+
+For PostgreSQL, follow the requirement to `decisions[].rule` and its missing
+observations. For a Cosmos witness, match the resource in `secondary[]` and
+inspect `rule.features`, `rule.assumptions` and the observed row count.
+A conditional update protects publication. It permits overlapping evaluations,
+so requesting exclusive turns still blocks this profile. Queue loss acceptance
+applies only to admission and cannot establish a missing storage premise.
+
+[Assurance.lean](../../lean/Cohesive/Assurance.lean) defines what evidence each
+construction requires. The [fulfillment theorem](../../lean/Examples/Proofs/Realization.lean)
+checks the five witnesses for this declaration against explicit premises.
+Build it with `cd lean && lake build Examples.Proofs.Realization`. It proves
+conditional storage coverage. It cannot establish the truth of provider claims,
+future readiness or correctness of the Rust adapters. Linking, scan consent,
+transition verification and live qualification remain separate gates.
+
+The design follows the C# [capability witnesses](../../src/Cohesive.Infra/Realization/InfrastructureCapabilityWitnesses.cs)
+and [claim evidence](../../src/Cohesive.Assurance/ClaimEvidence.cs). This version
+uses a closed catalogue of sufficient constructions. It has no search for
+alternative protocols, signed evidence or long-term evidence reuse.
+
 ## Two storage authorities
 
 [Mixed.lean](../../lean/Examples/Mixed.lean) reuses the verified
@@ -59,6 +111,9 @@ Supply `COHESIVE_POSTGRES_URL` and `COHESIVE_INVENTORY_PORT` for
   PostgreSQL statement snapshot and a separate inventory read in memory.
   The mixed example caps the remote input at 1,000 rows and 1 MiB including
   receipts, with 20,000 rows total. Exceeding a limit fails the operation.
+
+The two-account Rust test checks admission and binding order with a lazy pool.
+The live emulator run exercises one Cosmos authority and PostgreSQL.
 
 This follows the routing in [Aspire First](../../eng/examples/aspire-first/PostgresCosmosWorker/PostgresCosmosStorage.cs).
 The [C# Cosmos adapter](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosEntityOutboxRepository.cs)

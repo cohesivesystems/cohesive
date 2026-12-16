@@ -10,6 +10,8 @@ use std::collections::HashSet;
 pub(super) struct Remote {
     pub root: String,
     pub reads: Vec<usize>,
+    pub rule: infra::ItemRule,
+    pub connection: String,
     port: u16,
     address: Json,
     pin: Json,
@@ -28,21 +30,22 @@ struct Document {
 
 impl Remote {
     pub fn new(
-        spec: &infra::Cosmos,
-        root: String,
+        plan: crate::plan::realization::RemotePlan,
         pin: Json,
         partition: &str,
-        reads: Vec<usize>,
         port: u16,
     ) -> Self {
+        let spec = plan.spec;
         let address = json!({"database":spec.database, "container":spec.container,
-            "partition":partition,"connection":spec.binding.offer.connection,"provider":spec.binding.offer.provider});
+            "partition":partition,"connection":spec.offer.connection,"provider":spec.offer.provider});
         Self {
-            root,
-            reads,
+            root: plan.root.clone(),
+            reads: plan.reads,
+            rule: plan.rule,
+            connection: spec.offer.connection,
             port,
             address,
-            pin,
+            pin: json!({"deployment":pin,"subject":plan.root}),
             rows: spec.rows as usize,
             bytes: spec.bytes,
         }

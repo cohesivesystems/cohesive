@@ -45,7 +45,7 @@ pub struct PostgresApplication {
     rules: Vec<infra::Rule>,
     sources: Sources,
     deployment: Option<Binding>,
-    remote: Option<cosmos::Remote>,
+    remotes: BTreeMap<String, cosmos::Remote>,
 }
 
 impl PostgresApplication {
@@ -92,7 +92,7 @@ impl PostgresApplication {
             sources,
             rules,
             deployment,
-            remote: None,
+            remotes: BTreeMap::new(),
         })
     }
 
@@ -103,12 +103,18 @@ impl PostgresApplication {
 
     fn pin(&self) -> Json {
         let mut pin = json!({"model":self.app.revision,"partition":self.app.partition,"format":2});
-        if let Some(spec) = self
-            .deployment
-            .as_ref()
-            .and_then(|d| d.infrastructure.cosmos.as_ref())
-        {
-            pin["cosmos"] = json!(spec);
+        if let Some(binding) = &self.deployment {
+            // Changes to queue settings do not invalidate durable rows. Changes to
+            // an authority, its connection or its placements require fresh storage.
+            let i = &binding.infrastructure;
+            pin["resources"] = json!(
+                i.resources
+                    .iter()
+                    .filter(|r| matches!(r, infra::Resource::Cosmos(_)))
+                    .collect::<Vec<_>>()
+            );
+            pin["placements"] = json!(i.placements);
+            pin["coordinator"] = json!(binding.primary.connection);
         }
         pin
     }
@@ -118,11 +124,11 @@ impl PostgresApplication {
     /// A second initialization fails without replacing any existing data.
     pub async fn initialize(&self, rows: Vec<(&str, String, Json)>) -> Result<()> {
         let mut values = Vec::with_capacity(rows.len());
-        let mut secondary = Vec::new();
+        let mut secondary = BTreeMap::<String, Vec<_>>::new();
         for (method, id, value) in rows {
             let (root, body) = self.app.seed(method, &id, value)?;
-            if self.remote.as_ref().is_some_and(|r| r.root == root) {
-                secondary.push((id, body));
+            if self.remotes.contains_key(&root) {
+                secondary.entry(root).or_default().push((id, body));
             } else {
                 values.push(json!({"root":root,"key":id,"body":body}));
             }
@@ -178,7 +184,7 @@ impl PostgresApplication {
         .execute(&mut *tx)
         .await
         .map_err(database)?;
-        if let Some(remote) = &self.remote {
+        if !self.remotes.is_empty() {
             // Direct occurrence IDs share one namespace across stores. Fence the
             // route before dispatch so a lost response cannot be retried elsewhere.
             sqlx::query(
@@ -188,7 +194,11 @@ impl PostgresApplication {
             .execute(&mut *tx)
             .await
             .map_err(database)?;
-            remote.initialize(secondary).await?;
+            for (id, remote) in &self.remotes {
+                remote
+                    .initialize(secondary.remove(id).unwrap_or_default())
+                    .await?;
+            }
         }
         tx.commit().await.map_err(database)
     }
@@ -212,17 +222,16 @@ impl PostgresApplication {
             return Err("expected point read".into());
         };
         let plan = self.app.root(op.root);
-        let value: Option<Json> =
-            if let Some(remote) = self.remote.as_ref().filter(|r| r.root == plan.entity) {
-                remote.point(key).await?
-            } else {
-                sqlx::query_scalar("SELECT body FROM cohesive.entities WHERE root=$1 AND key=$2")
-                    .bind(&plan.entity)
-                    .bind(key)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(database)?
-            };
+        let value: Option<Json> = if let Some(remote) = self.remotes.get(&plan.entity) {
+            remote.point(key).await?
+        } else {
+            sqlx::query_scalar("SELECT body FROM cohesive.entities WHERE root=$1 AND key=$2")
+                .bind(&plan.entity)
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(database)?
+        };
         value
             .map(|v| Ok(json!(q.project(&self.app.decode(plan, key, v)?))))
             .transpose()
@@ -247,7 +256,7 @@ impl PostgresApplication {
         let names: Vec<_> = roots
             .iter()
             .map(|&r| self.app.root(r).entity.as_str())
-            .filter(|id| !self.remote.as_ref().is_some_and(|r| r.root == *id))
+            .filter(|id| !self.remotes.contains_key(*id))
             .collect();
         let mut tables = vec![Vec::new(); roots.len()];
         // Separate acquisition budget from endpoint result limits. Never
@@ -271,7 +280,7 @@ impl PostgresApplication {
             tables[j].push(self.app.decode(self.app.root(roots[j]), &key, body)?);
         }
         drop(stream);
-        if let Some(remote) = self.remote.as_ref().filter(|r| r.reads.contains(&i)) {
+        for remote in self.remotes.values().filter(|r| r.reads.contains(&i)) {
             let j = roots
                 .iter()
                 .position(|&r| self.app.root(r).entity == remote.root)
@@ -355,7 +364,7 @@ impl PostgresApplication {
         cmd: &Row,
     ) -> Result<Option<Json>> {
         let op = self.app.operation(id, index, key, cmd)?;
-        if self.remote.is_some() && id.is_direct() {
+        if !self.remotes.is_empty() && id.is_direct() {
             let claimed = sqlx::query(
                 "INSERT INTO cohesive.direct_routes(instance,root)
                 VALUES ($1,$2) ON CONFLICT DO NOTHING",
@@ -377,7 +386,7 @@ impl PostgresApplication {
                 }
             }
         }
-        if let Some(remote) = self.remote.as_ref().filter(|r| r.root == op.request.root) {
+        if let Some(remote) = self.remotes.get(op.request.root) {
             op.execute(remote).await
         } else {
             op.execute(self).await

@@ -1,7 +1,7 @@
 //! Independent admission of the Lean deployment export. Inspect the application
 //! using its original bytes so infrastructure edits do not change its digest.
 use super::{Application, PostgresApplication, Result, database, infra, json, qualification};
-use crate::plan::{Artifact, strict::Exact};
+use crate::plan::{Artifact, realization::RemotePlan, strict::Exact};
 use infra::{
     DeploymentSpec, Durability, EntityExecution, Gap, Infrastructure, Isolation, ProcessExecution,
 };
@@ -14,11 +14,14 @@ pub(super) struct Binding {
     profile: &'static str,
     fingerprint: String,
     pub(super) infrastructure: Infrastructure,
+    witnesses: Vec<infra::Witness>,
+    #[serde(skip)]
+    pub(super) primary: infra::Postgres,
 }
 
 impl Binding {
     pub(super) fn commit(&self) -> &'static str {
-        match self.infrastructure.storage.durability {
+        match self.primary.durability {
             Durability::Synchronous => "on",
             Durability::Asynchronous => "off",
         }
@@ -30,15 +33,15 @@ impl Binding {
         if i.id.trim_ascii().is_empty() || !(1..1 << 53).contains(&i.revision) {
             gaps.push(Gap::InvalidIdentity);
         }
-        if !(1..1 << 53).contains(&i.storage.version) {
+        if !(1..1 << 53).contains(&self.primary.version) {
             gaps.push(Gap::InvalidVersion);
         }
-        if i.storage.isolation != Isolation::ReadCommitted {
+        if self.primary.isolation != Isolation::ReadCommitted {
             gaps.push(Gap::UnsupportedIsolation);
         }
         match &app.receipts {
             None => gaps.push(Gap::ReceiptsRequired),
-            Some(r) if r.durable && i.storage.durability != Durability::Synchronous => {
+            Some(r) if r.durable && self.primary.durability != Durability::Synchronous => {
                 gaps.push(Gap::DurabilityConflict)
             }
             Some(_) => {}
@@ -73,7 +76,7 @@ pub struct PostgresDeployment {
     app: Application,
     rules: Vec<infra::Rule>,
     sources: super::Sources,
-    remote: Option<(String, Vec<usize>)>,
+    remotes: Vec<RemotePlan>,
 }
 
 impl PostgresDeployment {
@@ -87,10 +90,26 @@ impl PostgresDeployment {
             serde_json::from_str(raw).map_err(|e| format!("deployment: {e}"))?;
         if spec.profile != infra::DEPLOYMENT
             || value["infrastructure"] != json!(spec.infrastructure)
+            || value["witnesses"] != json!(spec.witnesses)
         {
             return Err("unsupported deployment profile or malformed infrastructure".into());
         }
+        let mut coordinators = spec
+            .infrastructure
+            .resources
+            .iter()
+            .filter_map(|r| match r {
+                infra::Resource::Postgres(pg) => Some(pg),
+                _ => None,
+            });
+        let primary = coordinators
+            .next()
+            .filter(|_| coordinators.next().is_none())
+            .ok_or_else(|| format!("deployment blocked {}", json!([Gap::InvalidCoordinator])))?
+            .clone();
         let binding = Binding {
+            primary,
+            witnesses: spec.witnesses,
             profile: infra::DEPLOYMENT,
             fingerprint,
             infrastructure: spec.infrastructure,
@@ -98,20 +117,19 @@ impl PostgresDeployment {
         let program = crate::plan::package_raw(spec.program)?;
         let app = Application::load(program.as_bytes())?;
         binding.validate(&app)?;
-        let remote = binding
-            .infrastructure
-            .cosmos
-            .as_ref()
-            .map(|r| app.remote_reads(r))
-            .transpose()?;
         let (app, rules) = qualification::bind(app)?;
+        let (expected, remotes) =
+            app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
+        if expected != binding.witnesses {
+            return Err("deployment storage witness mismatch".into());
+        }
         let sources = PostgresApplication::sources(&app)?;
         Ok(Self {
             binding,
             app,
             rules,
             sources,
-            remote,
+            remotes,
         })
     }
 
@@ -124,45 +142,48 @@ impl PostgresDeployment {
     /// # Errors
     /// Rejects unsupported connection settings.
     pub fn connect(self, url: &str) -> Result<PostgresApplication> {
-        if self.remote.is_some() {
-            return Err("missing Cosmos connection".into());
-        }
-        PostgresApplication::connect(url, self.app, self.rules, self.sources, Some(self.binding))
+        self.connect_resources(("primary", url), &[])
     }
 
-    /// Bind the secondary resource to a local emulator gateway.
+    /// Bind the named coordinator and every declared item to a loopback gateway.
+    /// Each entry supplies a logical name and port. Order has no meaning.
     /// # Errors
-    /// Rejects undeclared connections, missing resources and unsupported URLs.
-    pub fn connect_mixed(
+    /// Reject missing, duplicated, extra or zero-port bindings before creating a pool.
+    pub fn connect_resources(
         self,
-        url: &str,
-        connection: &str,
-        port: u16,
+        primary: (&str, &str),
+        gateways: &[(&str, u16)],
     ) -> Result<PostgresApplication> {
-        let (root, reads) = self.remote.ok_or("no secondary binding")?;
+        if primary.0 != self.binding.primary.connection {
+            return Err("wrong coordinator connection".into());
+        }
+        let mut ports = std::collections::BTreeMap::new();
+        for &(name, port) in gateways {
+            if port == 0 || ports.insert(name, port).is_some() {
+                return Err("invalid or duplicate Cosmos connection".into());
+            }
+        }
+        let mut targets = Vec::new();
+        for plan in self.remotes {
+            let port = ports
+                .remove(plan.spec.offer.connection.as_str())
+                .ok_or("missing Cosmos connection")?;
+            targets.push((plan, port));
+        }
+        if !ports.is_empty() {
+            return Err("undeclared Cosmos connection".into());
+        }
         let mut app = PostgresApplication::connect(
-            url,
+            primary.1,
             self.app,
             self.rules,
             self.sources,
             Some(self.binding),
         )?;
-        let spec = app
-            .deployment
-            .as_ref()
-            .and_then(|d| d.infrastructure.cosmos.as_ref())
-            .ok_or("missing placement")?;
-        if port == 0 || spec.binding.offer.connection != connection {
-            return Err("wrong Cosmos connection".into());
+        for (plan, port) in targets {
+            let remote = super::cosmos::Remote::new(plan, app.pin(), app.partition(), port);
+            app.remotes.insert(remote.root.clone(), remote);
         }
-        app.remote = Some(super::cosmos::Remote::new(
-            spec,
-            root,
-            app.pin(),
-            app.partition(),
-            reads,
-            port,
-        ));
         Ok(app)
     }
 }
@@ -201,7 +222,7 @@ impl Settings {
 
     pub(super) fn gaps(&self, binding: &Binding) -> Vec<Gap> {
         let mut gaps = Vec::new();
-        if self.version as u64 != binding.infrastructure.storage.version {
+        if self.version as u64 != binding.primary.version {
             gaps.push(Gap::ServerVersion);
         }
         if self.isolation != "read committed" {

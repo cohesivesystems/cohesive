@@ -2,8 +2,7 @@
 use super::*;
 use crate::host::storage::tests::{artifact, exercise, stock};
 
-#[test]
-fn deployment_admission_checks_the_exact_composition() {
+fn storage_fixture() -> Json {
     // The command fixture requests host-lifetime receipts. Unlike the durable
     // benchmark it permits asynchronous acknowledgment.
     let payload: Json =
@@ -11,20 +10,56 @@ fn deployment_admission_checks_the_exact_composition() {
     let mut spec = json!({
         "profile": infra::DEPLOYMENT,
         "program": payload["model"],
+        "witnesses": [],
         "infrastructure": {
             "id": "local/test", "revision": 1,
-            "storage": {"version": 17, "isolation": "readCommitted", "durability": "asynchronous"},
+            "resources": [{"postgres": {"connection":"primary","version": 17,
+                    "isolation": "readCommitted", "durability": "asynchronous"}}],
+            "placements": [],
             "entities": "optimistic", "processes": "serialReplay",
             "admission": {"capacity": 2, "acceptLoss": {"owner": "test", "reason": "disposable"}}
         }
     });
-    let load = |value: &Json| {
-        let bytes = crate::package(&value.to_string()).unwrap();
-        PostgresDeployment::load(bytes.as_bytes())
-    };
+    for module in payload["model"]["entities"].as_array().unwrap() {
+        let state = &module["state"];
+        let entity = state["domain"]["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == state["entity"])
+            .unwrap();
+        let mut witness = json!({
+            "obligation":{"subject":{"id":entity["id"],"revision":entity["revision"]},
+                "requirement":"atomic-receipts"},
+            "resource":"primary","strategy":"transaction"
+        });
+        let ws = spec["witnesses"].as_array_mut().unwrap();
+        ws.push(witness.clone());
+        if !module["creates"].as_array().unwrap().is_empty() {
+            witness["obligation"]["requirement"] = json!("create-if-absent");
+            ws.push(witness);
+        }
+    }
+    spec
+}
+
+fn load(value: &Json) -> Result<PostgresDeployment> {
+    let bytes = crate::package(&value.to_string()).unwrap();
+    PostgresDeployment::load(bytes.as_bytes())
+}
+
+#[test]
+fn deployment_admission_checks_the_exact_composition() {
+    let mut spec = storage_fixture();
     assert_eq!(load(&spec).unwrap().admission_capacity(), 2);
     let mut changed = spec.clone();
-    changed["infrastructure"]["storage"]["isolation"] = json!("serializable");
+    changed["witnesses"].as_array_mut().unwrap().pop();
+    assert!(load(&changed).err().unwrap().contains("witness mismatch"));
+    let mut changed = spec.clone();
+    changed["witnesses"][0]["strategy"] = json!("conditionalItem");
+    assert!(load(&changed).err().unwrap().contains("witness mismatch"));
+    let mut changed = spec.clone();
+    changed["infrastructure"]["resources"][0]["postgres"]["isolation"] = json!("serializable");
     changed["infrastructure"]["admission"]["capacity"] = json!(infra::ADMISSION_LIMIT + 1);
     assert_eq!(
         load(&changed).err().unwrap(),
@@ -33,6 +68,58 @@ fn deployment_admission_checks_the_exact_composition() {
     spec["infrastructure"]["extra"] = json!(true);
     assert!(load(&spec).is_err());
     assert!(PostgresDeployment::load(artifact().as_bytes()).is_err());
+}
+
+#[tokio::test]
+async fn two_item_authorities_are_qualified_and_bound_by_name() {
+    let mut spec = storage_fixture();
+    // Use two pre-seeded roots. The reservation initializer stays on primary.
+    spec["program"]["entities"][0]["creates"] = json!([]);
+    spec["witnesses"].as_array_mut().unwrap().remove(1);
+    for (index, name) in ["orders", "stock"].iter().enumerate() {
+        let witness = &mut spec["witnesses"][index];
+        witness["strategy"] = json!("conditionalItem");
+        witness["resource"] = json!(name);
+        let subject = witness["obligation"]["subject"].clone();
+        let infra = &mut spec["infrastructure"];
+        infra["placements"].as_array_mut().unwrap().push(json!({
+            "resource":name,"subject":subject,"independent":[]
+        }));
+        infra["resources"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"cosmos":{
+                "offer":{"provider":{"id":"cosmos/local","revision":1},"connection":name,
+                    "provides":["conditionalReceipt","boundedRead"]},
+                "database":"local","container":name,"rows":100,"bytes":65536
+            }}));
+    }
+    let primary = ("primary", "postgres://localhost/unused");
+    let ports = [("stock", 20202), ("orders", 20201)];
+    let host = load(&spec)
+        .unwrap()
+        .connect_resources(primary, &ports)
+        .unwrap();
+    assert_eq!(host.remotes["example/order"].connection, "orders");
+    assert_eq!(host.remotes["example/inventory"].connection, "stock");
+    assert!(
+        load(&spec)
+            .unwrap()
+            .connect_resources(primary, &ports[..1])
+            .is_err()
+    );
+    assert!(
+        load(&spec)
+            .unwrap()
+            .connect_resources(primary, &[ports[0], ports[0]])
+            .is_err()
+    );
+    spec["infrastructure"]["resources"][2]["cosmos"]["offer"]["provides"] = json!(["boundedRead"]);
+    let failure = load(&spec).err().unwrap();
+    assert!(
+        failure.contains("stock") && failure.contains("conditionalReceipt"),
+        "{failure}"
+    );
 }
 
 #[tokio::test]
@@ -182,12 +269,12 @@ async fn live_mixed_replay() {
     let open = || {
         PostgresDeployment::load(&model)
             .unwrap()
-            .connect_mixed(&url, "inventory", port)
+            .connect_resources(("primary", &url), &[("inventory", port)])
             .unwrap()
     };
     let database = open();
     database.verify().await.unwrap();
-    let inventory = database.remote.as_ref().unwrap();
+    let inventory = &database.remotes["example/inventory"];
     let (key, before) = inventory
         .snapshot()
         .await
@@ -232,10 +319,7 @@ async fn live_mixed_replay() {
     );
     assert_eq!(result["emissions"][0]["type"], "fulfillment/stock-reserved");
     assert_eq!(
-        fresh
-            .remote
-            .as_ref()
-            .unwrap()
+        fresh.remotes["example/inventory"]
             .point(&key)
             .await
             .unwrap()

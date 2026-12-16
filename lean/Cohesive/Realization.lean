@@ -70,19 +70,14 @@ def qualify (target : IR.Ref) (needs : List Feature) (candidates : List Binding)
 /-- A repeatable distance query requires both premises. -/
 def repeatable : List Feature := [.sideEffectFree, .pinnedDataset]
 
-/-- The remote update and query source must be the same placement. -/
-def remoteStore : List Feature := [.conditionalReceipt, .retainedReceipts, .boundedRead]
-
-/-- One fixed-partition secondary resource. The other roots remain in PostgreSQL. -/
+/-- One dedicated conditional item in the emulator profile. -/
 structure Cosmos where
-  /-- Entity and provider selected together. -/
-  binding : Binding
+  /-- Provider and logical connection, independently of placement. -/
+  offer : Offer
   /-- Physical database. -/
   database : String
   /-- Dedicated observation and receipt container. -/
   container : String
-  /-- Exact query consumers accepting separate observations. -/
-  independent : List IR.Ref
   /-- Maximum number of remote rows acquired per query. -/
   rows : Nat
   /-- Maximum encoded remote response size. -/
@@ -91,11 +86,6 @@ structure Cosmos where
 
 /-- Reference the query at its authored revision when permitting mixed reads. -/
 def independent (q : CatalogQuery db params result) : IR.Ref := ⟨q.id, q.revision⟩
-
-/-- Place one declared entity and its receipts in a dedicated container. -/
-def place (entity : Entity s) (offer : Offer) (database container : String)
-    (queries : List IR.Ref) (rows bytes : Nat) : Cosmos :=
-  ⟨⟨⟨entity.id, entity.revision⟩, offer⟩, database, container, queries, rows, bytes⟩
 
 /-- A separately authored provider schema and repeatability claim. The provider
 uses the request's JSON layout directly in this first protocol. -/

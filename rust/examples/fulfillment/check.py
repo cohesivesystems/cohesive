@@ -167,6 +167,8 @@ def main():
                 expected = json.loads(artifact.read_bytes())
                 assert report["deployment"]["fingerprint"] == expected["sha256"]
                 assert report["deployment"]["infrastructure"] == expected["model"]["infrastructure"]
+                assert report["deployment"]["witnesses"] == expected["model"]["witnesses"]
+                assert {w["strategy"] for w in report["deployment"]["witnesses"]} == {"transaction"}
                 assert report["drift"] == list(drift), report["drift"]
                 assert report["settings"]["version"] == 17
                 assert report["model"] and report["partition"] == "local"
@@ -187,7 +189,7 @@ def main():
             assert b"FULFILLMENT_SETUP" in refuse("--seed", file)
 
             def unsupported(i):
-                i["storage"]["durability"] = "asynchronous"
+                i["resources"][0]["postgres"]["durability"] = "asynchronous"
                 i.update(entities="exclusiveTurns", processes="automaticRecovery",
                          admission=dict(capacity=0))
 
@@ -199,7 +201,7 @@ def main():
                 assert code in error, error
             blank = variant("blank", lambda i: i["admission"]["acceptLoss"].update(owner=" "))
             assert b"admissionLossUnaccepted" in refuse("--inspect-infra", artifact=blank)
-            wrong = variant("wrong", lambda i: i["storage"].update(version=16))
+            wrong = variant("wrong", lambda i: i["resources"][0]["postgres"].update(version=16))
             assert b"serverVersion" in refuse("--seed", file, setup=True, artifact=wrong)
             assert sql("SELECT to_regnamespace('cohesive') IS NULL;") == "t"
             stale = tmp / "stale"

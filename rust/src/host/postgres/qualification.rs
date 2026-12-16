@@ -32,8 +32,8 @@ pub struct StorageQualification {
     #[serde(skip_serializing_if = "Option::is_none")]
     deployment: Option<Binding>,
     settings: Settings,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    secondary: Option<Json>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    secondary: Vec<Json>,
     drift: Vec<infra::Gap>,
 }
 
@@ -137,7 +137,7 @@ impl PostgresApplication {
         // Mixed deployments split invocation identity between workflow
         // admissions and direct command routes. Both must survive replay.
         let invocations = |probe: &dyn Fn(&str) -> bool| {
-            probe("invocations") && (self.remote.is_none() || probe("direct_routes"))
+            probe("invocations") && (self.remotes.is_empty() || probe("direct_routes"))
         };
         let observed = |check: &Check| match check {
             Check::DeploymentPin => pinned,
@@ -165,16 +165,14 @@ impl PostgresApplication {
                 rule: rule.clone(),
             })
             .collect();
-        let secondary = if let Some(remote) = &self.remote {
+        let mut secondary = Vec::new();
+        for remote in self.remotes.values() {
             let rows = remote.snapshot().await?;
-            Some(
-                serde_json::json!({"subject": remote.root, "observedRows": rows.len(),
-                "commit": "conditional-item-replace", "consistency": "independent",
-                "assumption": "dedicated Cosmos item retains acknowledged state and receipts"}),
-            )
-        } else {
-            None
-        };
+            secondary.push(
+                serde_json::json!({"subject":remote.root,"resource":remote.connection,
+                "observedRows":rows.len(),"rule":remote.rule,"consistency":"independent"}),
+            );
+        }
         Ok(StorageQualification {
             secondary,
             profile: infra::PROFILE,

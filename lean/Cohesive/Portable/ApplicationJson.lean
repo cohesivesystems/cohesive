@@ -66,9 +66,14 @@ private def verifyApplication (app : Application) : IO IR.Application.Definition
       (group.model op app.repository).verifyObligations
   return linked
 
+/-- Inspect the verified definition and its exact encoding without linking twice. -/
+def Application.verifiedDefinition (app : Application) : IO (IR.Application.Definition × Json) := do
+  let d ← verifyApplication app
+  return (d, toJson (← IO.ofExcept (encodeApplication d)))
+
 /-- Publish the original JSON profile with the same verification gate as framed builds. -/
 def Application.verifiedModel (app : Application) : IO Json := do
-  return toJson (← IO.ofExcept (encodeApplication (← verifyApplication app)))
+  return (← app.verifiedDefinition).2
 
 /-- Supply the driver with the complete linked result contracts. A workflow
 token alone cannot distinguish changes to its enum revision or semantic case. -/

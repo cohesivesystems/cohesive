@@ -2,14 +2,19 @@ import Examples.Shared.LocalInfra
 
 open Cohesive.Infra Cohesive.Realization Benchmark
 
-def inventoryAccount : Offer where
-  provider := ⟨"cosmos/local", 1⟩
-  connection := "inventory"
-  provides := [.conditionalReceipt, .retainedReceipts, .boundedRead]
+def stockAccount : Resource := .cosmos {
+  offer := {
+    provider := ⟨"cosmos/local", 1⟩
+    connection := "inventory"
+    provides := [.conditionalReceipt, .retainedReceipts, .boundedRead] }
+  database := "inventory"
+  container := "stock"
+  rows := 1000
+  bytes := 1048576 }
 
 def mixed := realize service { localInfra with
   id := "fulfillment/mixed"
-  cosmos? := some (place InventoryItem inventoryAccount "inventory" "stock"
-    independentReads (rows := 1000) (bytes := 1048576)) }
+  resources := [.postgres database, stockAccount]
+  placements := [place InventoryItem stockAccount independentReads] }
 
 def main : IO Unit := mixed.exportVerified
