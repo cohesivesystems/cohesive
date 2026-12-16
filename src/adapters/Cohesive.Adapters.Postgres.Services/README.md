@@ -124,7 +124,22 @@ queries. A grant covers the full projection. Check all partition predicates
 before authorizing it. StateOnly is an explicit choice for existing rows
 on a registration shared with receipt-backed commands.
 
-Each invocation runs one fresh activation with no retry. A handled
+Each invocation runs one fresh activation by default. If authorization and
+other callbacks can run more than once, opt in when preparing the command.
+
+```csharp
+var resilient = cancel.WithConflictRetries(maxAttempts: 3);
+var result = await resilient.ExecuteAsync(context, id);
+```
+
+The limit includes the first attempt. A PostgreSQL serialization failure
+(40001) or deadlock (40P01) wrapped by the executor restarts the entire
+transaction with fresh reads, authorization and attempt identity. All attempts
+share the configured timeout. The final attempt supplies the evidence.
+Connection loss, uncertain commits and post-commit response handling never
+trigger replay. Keep external side effects out of retryable callbacks.
+
+A handled
 `TryTransition` rejection returns the declared result. A strict refusal
 aborts the transaction. Preserve other faults and cancellation separately.
 `Execution` contains protected evidence for diagnostics. Result decoding

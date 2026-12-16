@@ -134,6 +134,102 @@ public sealed class AtomicLambdaTests
         Assert.Equal(3, commands.CancelRemainder.Dependencies.Length);
     }
 
+    sealed class AttemptClock : TimeProvider
+    {
+        public long Now { get; set; }
+        public override long GetTimestamp() => Now;
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ConflictRetriesRestartTheWholeTransactionOnlyForKnownAborts()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = "retry_" + Guid.NewGuid().ToString("N");
+        var commands = new OrderCommands();
+        var storage = PostgresPersistenceBindings.Define(new("shop"), b =>
+            b.Entity(Stocks, PostgresEntityRepositoryMapping.For(Stocks).Table("public", table)
+                .Identity(s => s.Id, "id").Partition(s => s.Tenant, "tenant").Column(s => s.Units, "units").Build()))
+            .Bind(db, authority: "shop");
+        var grants = 0;
+        var command = storage.PrepareAtomic(commands.ReserveAndRead, new("shop", "local"),
+            (_, _) =>
+            {
+                grants++;
+                return ValueTask.FromResult(true);
+            }, TimeSpan.FromSeconds(5),
+            authorizeQuery: (_, _, _) => ValueTask.FromResult(true));
+        Assert.Throws<ArgumentOutOfRangeException>(() => command.WithConflictRetries(0));
+        var retry = command.WithConflictRetries(maxAttempts: 2);
+        try
+        {
+            // The sequence survives rollback. Force errors during commit after a real write and read.
+            await using var setup = db.CreateCommand($"""
+                CREATE TABLE {table}(id text, tenant text, units integer, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {table} VALUES ('sku','local',7,0);
+                CREATE SEQUENCE {table}_attempt;
+                CREATE FUNCTION {table}_abort() RETURNS trigger LANGUAGE plpgsql AS $$
+                DECLARE n bigint := nextval('{table}_attempt');
+                BEGIN
+                    IF n IN (1,2,4,5) THEN RAISE EXCEPTION 'serialization' USING ERRCODE='40001'; END IF;
+                    IF n=6 THEN RAISE EXCEPTION 'ordinary failure'; END IF;
+                    IF n=7 THEN RAISE EXCEPTION 'deadlock' USING ERRCODE='40P01'; END IF;
+                    RETURN NEW;
+                END; $$;
+                CREATE CONSTRAINT TRIGGER abort AFTER UPDATE ON {table} DEFERRABLE INITIALLY DEFERRED
+                    FOR EACH ROW EXECUTE FUNCTION {table}_abort();
+                """);
+            await setup.ExecuteNonQueryAsync();
+            var context = OperationContext.Create();
+            await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => command.ExecuteAsync(context, "sku").AsTask());
+            var initialGrants = grants;
+            Assert.True(initialGrants > 0);
+            var success = await retry.ExecuteAsync(context, "sku");
+            Assert.Equal(6, Assert.Single(success.RequireResult()).Units);
+            Assert.Equal(3 * initialGrants, grants);
+            var exhausted = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => retry.ExecuteAsync(context, "sku").AsTask());
+            Assert.Equal("40001", Assert.IsType<PostgresException>(exhausted.InnerException).SqlState);
+            var ordinary = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() => retry.ExecuteAsync(context, "sku").AsTask());
+            Assert.Equal("P0001", Assert.IsType<PostgresException>(ordinary.InnerException).SqlState);
+            var recovered = await retry.ExecuteAsync(context, "sku");
+            Assert.Equal(5, Assert.Single(recovered.RequireResult()).Units);
+            await using var state = db.CreateCommand($"SELECT units FROM {table}");
+            Assert.Equal(5, await state.ExecuteScalarAsync());
+
+            // A failed attempt cannot reset the deadline or replay a connection fault.
+            var clock = new AttemptClock();
+            var calls = 0;
+            var failure = storage.PrepareAtomic(commands.ReserveAndRead, new("shop", "local"),
+                (_, _) =>
+                {
+                    calls++;
+                    if (calls == 1)
+                    {
+                        clock.Now += clock.TimestampFrequency * 6;
+                        throw new PostgresException("conflict", "ERROR", "ERROR", "40001");
+                    }
+                    throw new NpgsqlException("connection lost");
+                }, TimeSpan.FromSeconds(5), authorizeQuery: (_, _, _) => ValueTask.FromResult(true))
+                .WithConflictRetries(3);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                failure.ExecuteAsync(OperationContext.Create(timeProvider: clock), "sku").AsTask());
+            Assert.Equal(1, calls);
+            var ambiguous = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+                failure.ExecuteAsync(context, "sku").AsTask());
+            Assert.IsType<NpgsqlException>(ambiguous.InnerException);
+            Assert.Equal(2, calls);
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                failure.ExecuteAsync(context.WithCancellationToken(cancellation.Token), "sku").AsTask());
+            Assert.Equal(2, calls);
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP TABLE IF EXISTS {table}; DROP FUNCTION IF EXISTS {table}_abort(); DROP SEQUENCE IF EXISTS {table}_attempt;");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task CancellationCreditsOnceAndRollsBackOnRefusal()
     {

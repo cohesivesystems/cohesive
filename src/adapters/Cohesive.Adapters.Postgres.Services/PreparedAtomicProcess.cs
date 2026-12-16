@@ -6,6 +6,7 @@ using Cohesive.Prelude;
 using Cohesive.Processes.Authoring;
 using Cohesive.Processes.Execution;
 using Cohesive.Storage;
+using Npgsql;
 
 namespace Cohesive.Adapters.Postgres.Services;
 
@@ -15,7 +16,7 @@ public static class AtomicProcessExtensions
     /// <summary>
     /// Bind the generated model once for a trusted authority and partition. Each ExecuteAsync uses its own atomic
     /// attempt. The caller supplies admission and identity. Grant locked rows with authorizeResource and native
-    /// queries with authorizeQuery. StateOnly opts out of transition receipts.
+    /// queries with authorizeQuery. StateOnly opts out of transition receipts. Use WithConflictRetries to retry confirmed PostgreSQL serialization failures and deadlocks.
     /// </summary>
     /// <typeparam name="TInput">Process input.</typeparam>
     /// <typeparam name="TResult">Declared result.</typeparam>
@@ -23,7 +24,7 @@ public static class AtomicProcessExtensions
     /// <param name="model">Fully constructed generated model.</param>
     /// <param name="scope">Trusted authority and partition for every invocation.</param>
     /// <param name="authorizeResource">Check each locked row or creation candidate against the current context.</param>
-    /// <param name="timeout">Positive execution budget per attempt.</param>
+    /// <param name="timeout">Positive execution budget shared across attempts.</param>
     /// <param name="authorizeQuery">Explicit grant for each bounded projection. Required for native queries.</param>
     /// <param name="receipts">Receipt registrations require explicit state-only opt-in.</param>
     /// <returns>A reusable command with no shared invocation state.</returns>
@@ -46,7 +47,7 @@ public static class AtomicProcessExtensions
     }
 }
 
-/// <summary>A typed activation-local command. Each invocation uses a fresh attempt with no automatic retry.</summary>
+/// <summary>A typed activation-local command. Each invocation makes one attempt by default.</summary>
 /// <typeparam name="TInput">Process input.</typeparam>
 /// <typeparam name="TResult">Declared result.</typeparam>
 public sealed class PreparedAtomicProcess<TInput, TResult> : IPreparedAtomicProcess<TInput, TResult>
@@ -54,6 +55,7 @@ public sealed class PreparedAtomicProcess<TInput, TResult> : IPreparedAtomicProc
     readonly EphemeralProcessExecutor executor;
     readonly InteractionAuthorityScope scope;
     readonly TimeSpan timeout;
+    readonly int maxAttempts = 1;
 
     /// <inheritdoc/>
     public ExecutionDefinitionDocument Document => executor.Plan.Document;
@@ -67,7 +69,31 @@ public sealed class PreparedAtomicProcess<TInput, TResult> : IPreparedAtomicProc
         this.timeout = timeout;
     }
 
-    /// <summary>Run one transaction under the supplied caller context. Only completed decisions commit.</summary>
+    PreparedAtomicProcess(PreparedAtomicProcess<TInput, TResult> command, int maxAttempts)
+    {
+        executor = command.executor;
+        scope = command.scope;
+        timeout = command.timeout;
+        this.maxAttempts = maxAttempts;
+    }
+
+    /// <summary>
+    /// Return a new command that retries the entire transaction only on PostgreSQL serialization failure
+    /// (40001) or deadlock (40P01). Each attempt gets fresh state and repeats authorization under one timeout.
+    /// </summary>
+    /// <remarks>
+    /// Use only with repeatable callbacks. Rejections, cancellation and uncertain commit outcomes are never
+    /// retried. Only the last attempt supplies the result or exception evidence.
+    /// </remarks>
+    /// <param name="maxAttempts">Total attempts including the first. One disables retries.</param>
+    /// <exception cref="ArgumentOutOfRangeException">The attempt count is not positive.</exception>
+    public PreparedAtomicProcess<TInput, TResult> WithConflictRetries(int maxAttempts)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxAttempts);
+        return new(this, maxAttempts);
+    }
+
+    /// <summary>Execute under the supplied caller context. Only completed decisions commit.</summary>
     /// <param name="context">Per-request identity, cancellation and clock.</param>
     /// <param name="input">Value matching the exact input contract.</param>
     /// <returns>The decision and protected evidence, including any rolled-back rejection.</returns>
@@ -82,10 +108,29 @@ public sealed class PreparedAtomicProcess<TInput, TResult> : IPreparedAtomicProc
         var value = PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(input));
         if (!PortableExecutionValidator.Validate(value, plan.ValidationContext.ShapeGraph).IsValid)
             throw new ArgumentException("Input must satisfy the exact process contract.", nameof(input));
-        var id = Guid.NewGuid().ToString("N");
-        var execution = await executor.ExecuteAtomicAsync(context, new(new(id), new("1")), value,
-            new(scope, new(id), new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal),
-                plan.Document.Metadata.Provenance), timeout).ConfigureAwait(false);
-        return new(execution);
+        var remaining = timeout;
+        var started = maxAttempts > 1 ? context.TimeProvider.GetTimestamp() : 0;
+        for (var attempt = 1; ; attempt++)
+        {
+            context.ThrowIfCancellationRequested();
+            var id = Guid.NewGuid().ToString("N");
+            try
+            {
+                var execution = await executor.ExecuteAtomicAsync(context, new(new(id), new("1")), value,
+                    new(scope, new(id), new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal),
+                        plan.Document.Metadata.Provenance), remaining).ConfigureAwait(false);
+                return new(execution);
+            }
+            catch (EphemeralProcessExecutionException error) when (attempt < maxAttempts &&
+                error.InnerException is PostgresException
+                { SqlState: PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected })
+            {
+                // The executor has disposed the aborted transaction. Replay the frozen input, never an
+                // individual write. A lost connection or ambiguous commit cannot enter this path.
+                remaining = timeout - context.TimeProvider.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero)
+                    throw new OperationCanceledException("Atomic command deadline elapsed.", error);
+            }
+        }
     }
 }
