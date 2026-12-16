@@ -3,6 +3,10 @@ use super::*;
 use crate::host::storage::tests::{artifact, exercise, stock};
 
 fn storage_fixture() -> Json {
+    storage_with_turns(&[])
+}
+
+pub(super) fn storage_with_turns(roots: &[&str]) -> Json {
     // The command fixture requests host-lifetime receipts. Unlike the durable
     // benchmark it permits asynchronous acknowledgment.
     let payload: Json =
@@ -20,7 +24,15 @@ fn storage_fixture() -> Json {
             "admission": {"capacity": 2, "acceptLoss": {"owner": "test", "reason": "disposable"}}
         }
     });
-    for module in payload["model"]["entities"].as_array().unwrap() {
+    if !roots.is_empty() {
+        spec["infrastructure"]["entities"] = json!("keyedTransactions");
+    }
+    for (index, module) in payload["model"]["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
         let state = &module["state"];
         let entity = state["domain"]["entities"]
             .as_array()
@@ -37,13 +49,18 @@ fn storage_fixture() -> Json {
         ws.push(witness.clone());
         if !module["creates"].as_array().unwrap().is_empty() {
             witness["obligation"]["requirement"] = json!("create-if-absent");
+            ws.push(witness.clone());
+        }
+        if roots.iter().any(|&name| state["entity"] == name) {
+            witness["obligation"]["requirement"] = json!("serialized-turns");
             ws.push(witness);
+            spec["program"]["entities"][index]["turns"] = json!("serialized");
         }
     }
     spec
 }
 
-fn load(value: &Json) -> Result<PostgresDeployment> {
+pub(super) fn load(value: &Json) -> Result<PostgresDeployment> {
     let bytes = crate::package(&value.to_string()).unwrap();
     PostgresDeployment::load(bytes.as_bytes())
 }
@@ -114,6 +131,15 @@ async fn two_item_authorities_are_qualified_and_bound_by_name() {
             .connect_resources(primary, &[ports[0], ports[0]])
             .is_err()
     );
+    let mut unsupported = spec.clone();
+    unsupported["infrastructure"]["entities"] = json!("keyedTransactions");
+    unsupported["program"]["entities"][1]["turns"] = json!("serialized");
+    assert!(
+        load(&unsupported)
+            .err()
+            .unwrap()
+            .contains("transaction to own")
+    );
     spec["infrastructure"]["resources"][2]["cosmos"]["offer"]["provides"] = json!(["boundedRead"]);
     let failure = load(&spec).err().unwrap();
     assert!(
@@ -129,7 +155,7 @@ async fn live_storage_contract() {
     let bytes = artifact();
     let database = PostgresApplication::prepare(bytes.as_bytes(), &url).unwrap();
     database.initialize(stock()).await.unwrap();
-    exercise(&database.app, &database).await;
+    exercise(&database.app, || Step::new(&database.pool)).await;
 
     // Fail publication after the tentative UPDATE. No state or receipt may leak.
     sqlx::query("ALTER TABLE cohesive.receipts ADD CONSTRAINT fault CHECK (instance <> 'fault')")
@@ -149,7 +175,7 @@ async fn live_storage_contract() {
         2
     );
     assert!(
-        database
+        Step::new(&database.pool)
             .lookup(Occurrence::direct("fault"))
             .await
             .unwrap()

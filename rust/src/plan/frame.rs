@@ -90,6 +90,17 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
             Repository::AtomicReceipts => Capability::AtomicReceipts,
             Repository::DurableReceipts => Capability::DurableReceipts,
         });
+        if let Some(turns) = group.get("turns") {
+            if !matches!(
+                repository,
+                Repository::AtomicReceipts | Repository::DurableReceipts
+            ) || super::codec::CommandOrder::deserialize(turns).ok()
+                != Some(super::codec::CommandOrder::Serialized)
+            {
+                return Err("invalid serialized turn requirement".into());
+            }
+            tags.insert(Capability::SerializedTurns);
+        }
         catalog(&group["state"]["domain"]["entities"])?;
         if !array(group, "queries")?.is_empty() {
             tags.insert(Capability::PointReads);

@@ -47,6 +47,8 @@ pub(crate) enum Action {
 pub(crate) struct Receipts {
     pub(crate) durable: bool,
     pub(crate) creates: BTreeMap<usize, usize>,
+    /// Root slots requiring serialization from observation through commit.
+    pub(crate) serialized: BTreeSet<usize>,
 }
 
 pub(crate) struct Operation {
@@ -211,6 +213,8 @@ impl Application {
             Repository::AtomicReceipts | Repository::DurableReceipts
         );
         let mut creates = BTreeMap::new();
+        #[cfg(feature = "host")]
+        let mut serialized = BTreeSet::new();
         #[cfg(not(feature = "host"))]
         if durable || receipts || !queries.is_empty() || !spec.workflows.is_empty() {
             return Err(
@@ -222,6 +226,13 @@ impl Application {
         let mut seen = BTreeSet::new();
         for module in spec.entities {
             let root = roots.len();
+            if let Some(order) = module.turns {
+                if !receipts || order != super::codec::CommandOrder::Serialized {
+                    return Err("serialized turns require a receipt repository".into());
+                }
+                #[cfg(feature = "host")]
+                serialized.insert(root);
+            }
             let first = linker.ops.len();
             if module.transitions.is_empty() {
                 return Err("entity requires at least one transition".into());
@@ -486,6 +497,7 @@ impl Application {
             receipts: receipts.then_some(Receipts {
                 durable: repository == Repository::DurableReceipts,
                 creates,
+                serialized,
             }),
             #[cfg(feature = "host")]
             id: spec.application.id,

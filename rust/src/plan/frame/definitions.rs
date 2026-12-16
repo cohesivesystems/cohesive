@@ -173,10 +173,15 @@ impl Index {
         }
         // External subjects have no independent revision. Embed their shape
         // rather than inventing an entity ID or coupling the pin to seed rows.
-        let subject = json!({
+        let mut subject = json!({
             "entity":state["entity"], "external":state["state"],
             "references":state["domain"]["references"], "invariant":state["invariant"]
         });
+        // Changing command ordering invalidates mutations and their dependents.
+        // Point reads and the underlying entity schema are unaffected.
+        if let Some(turns) = group.get("turns") {
+            subject["turns"] = turns.clone();
+        }
         for create in list(&group["creates"])? {
             self.define(
                 Kind::Initializer,

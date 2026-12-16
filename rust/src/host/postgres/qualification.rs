@@ -150,6 +150,7 @@ impl PostgresApplication {
             Check::LoggedReceipts => logged("receipts"),
             Check::LoggedInvocations => invocations(&logged),
             Check::Fsync => settings.fsync,
+            Check::TransactionLocks => settings.transaction_locks,
             Check::SynchronousCommit => settings.synchronous_commit == "on",
         };
         let decisions = self

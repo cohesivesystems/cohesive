@@ -32,10 +32,14 @@ mod deployment;
 pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
 mod qualification;
+mod turns;
+use turns::Step;
 type Sources = BTreeMap<usize, Vec<usize>>;
 pub use qualification::StorageQualification;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turn_tests;
 
 /// Bound adapter for declared, partitioned roots and serial workflows.
 /// The embedding service controls the named methods exposed to callers.
@@ -55,6 +59,9 @@ impl PostgresApplication {
     /// Rejects an invalid model, unsupported execution profile or invalid URL.
     pub fn prepare(bytes: &[u8], url: &str) -> Result<Self> {
         let (app, rules) = qualification::bind(Application::load(bytes)?)?;
+        if app.has_serialized_roots() {
+            return Err("serialized turns require a keyed transaction deployment".into());
+        }
         let sources = Self::sources(&app)?;
         Self::connect(url, app, rules, sources, None)
     }
@@ -144,6 +151,9 @@ impl PostgresApplication {
             }
             if self.app.receipts.as_ref().is_some_and(|r| r.durable) && !settings.fsync {
                 missing.push(infra::Check::Fsync);
+            }
+            if self.app.has_serialized_roots() && !settings.transaction_locks {
+                missing.push(infra::Check::TransactionLocks);
             }
             if !gaps.is_empty() || !missing.is_empty() {
                 return Err(format!(
@@ -311,9 +321,12 @@ impl PostgresApplication {
         };
         let plan = self.app.root(self.app.ops[i].root);
         let key = self.identity().await?;
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        if self.app.serialized_root(self.app.ops[i].root) {
+            turns::lock(&mut tx, self.partition(), &plan.entity, &key).await?;
+        }
         let row = create.candidate(plan, &key).ok_or("unsafe initializer")?;
         let body = json!(plan.state.object(&row));
-        let mut tx = self.pool.begin().await.map_err(database)?;
         insert(&mut tx, plan, &key, &body).await?;
         let request = Request {
             occurrence: Occurrence {
@@ -389,7 +402,11 @@ impl PostgresApplication {
         if let Some(remote) = self.remotes.get(op.request.root) {
             op.execute(remote).await
         } else {
-            op.execute(self).await
+            let mut step = Step::new(&self.pool);
+            if self.app.serialized_root(self.app.ops[index].root) {
+                step.acquire(self.partition(), op.request.root, key).await?;
+            }
+            op.execute(step).await
         }
     }
 
@@ -477,60 +494,6 @@ async fn record(
     .map_err(database)?
     .rows_affected()
         == 1)
-}
-
-impl Store for PostgresApplication {
-    async fn lookup(&self, id: Occurrence<'_>) -> Result<Option<Receipt>> {
-        let row: Option<(String, String, String, Json, Json)> = sqlx::query_as(
-            "SELECT root,key,operation,payload,decision FROM cohesive.receipts WHERE instance=$1 AND step=$2")
-            .bind(id.instance).bind(id.step).fetch_optional(&self.pool).await.map_err(database)?;
-        Ok(
-            row.map(|(root, key, operation, payload, decision)| Receipt {
-                root,
-                key,
-                operation,
-                payload,
-                decision,
-            }),
-        )
-    }
-
-    async fn read(&self, req: &Request<'_>) -> Result<Option<(i64, Json)>> {
-        sqlx::query_as("SELECT version,body FROM cohesive.entities WHERE root=$1 AND key=$2")
-            .bind(req.root)
-            .bind(req.key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(database)
-    }
-
-    async fn publish(&self, req: &Request<'_>, change: &Candidate) -> Result<bool> {
-        let mut tx = self.pool.begin().await.map_err(database)?;
-        let fenced = match (change.version, change.write()) {
-            (Some(version), Some(body)) => sqlx::query(
-                "UPDATE cohesive.entities SET body=$3,version=version+1 WHERE root=$1 AND key=$2 AND version=$4")
-                .bind(req.root).bind(req.key).bind(body).bind(version)
-                .execute(&mut *tx).await.map_err(database)?.rows_affected() == 1,
-            (None, Some(body)) => sqlx::query(
-                "INSERT INTO cohesive.entities(root,key,body) VALUES ($1,$2,$3) ON CONFLICT(root,key) DO NOTHING")
-                .bind(req.root).bind(req.key).bind(body)
-                .execute(&mut *tx).await.map_err(database)?.rows_affected() == 1,
-            // A domain rejection publishes only a receipt. Its observation
-            // must still hold at the decision's serialization point.
-            (expected, None) => {
-                let observed: Option<i64> = sqlx::query_scalar(
-                    "SELECT version FROM cohesive.entities WHERE root=$1 AND key=$2 FOR UPDATE")
-                    .bind(req.root).bind(req.key).fetch_optional(&mut *tx).await.map_err(database)?;
-                observed == expected
-            }
-        };
-        if !fenced || !record(&mut tx, req, &change.decision).await? {
-            tx.rollback().await.map_err(database)?;
-            return Ok(false);
-        }
-        tx.commit().await.map_err(database)?;
-        Ok(true)
-    }
 }
 
 struct Execution<'a>(&'a PostgresApplication, &'a str);

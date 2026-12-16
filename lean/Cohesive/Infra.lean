@@ -37,6 +37,8 @@ inductive Check where
   | fsync
   /-- The adapter session uses its declared synchronous_commit setting. -/
   | synchronousCommit
+  /-- The serving role can take the transaction lock used by keyed commands. -/
+  | transactionLocks
   deriving BEq, Lean.ToJson
 
 /-- A single sufficient construction for one requirement in this profile.
@@ -72,7 +74,13 @@ def postgres : List Rule := [
   { requirement := .«create-if-absent»
     checks := [.entityKey]
     adapter := ["Insert on the subject key and roll back on conflict."]
-    assumptions := [] }]
+    assumptions := [] },
+  { requirement := .«serialized-turns»
+    checks := [.deploymentPin, .writable, .transactionLocks]
+    adapter := ["Lock the root, partition and key before reading the receipt or subject.",
+                "Evaluate and publish on the same transaction, including absent subjects and rejections."]
+    assumptions := ["Every writer uses the same key protocol on one authoritative PostgreSQL database.",
+                    "Session loss aborts the transaction. Detached calculations cannot publish through another session."] }]
 
 /-- A decision names both the full construction and every failed observation, in rule order. -/
 structure Decision where

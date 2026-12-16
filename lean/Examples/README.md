@@ -11,6 +11,8 @@ reservation views for the [standalone G0 service](../../rust/examples/fulfillmen
 [BenchmarkDeployment](BenchmarkDeployment.lean) composes it with PostgreSQL,
 serial replay and a bounded local queue. Run `cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive`
 to build the standalone host's input.
+[Serialized](Serialized.lean) requests per-key command serialization for inventory
+and reservations. Build it with `cohesive deployment Examples/Serialized.lean serialized.cohesive`.
 [Mixed](Mixed.lean) places inventory and its receipts in the Cosmos emulator.
 [Its storage proof](Proofs/Realization.lean) states the observations and provider
 assumptions under which the selected resources discharge all five obligations.

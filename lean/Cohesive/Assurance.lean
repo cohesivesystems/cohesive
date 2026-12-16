@@ -67,6 +67,7 @@ def obligations (app : Application) : Except String (List Obligation) := do
     let target : IR.Ref := ⟨e.id, e.revision⟩
     needs := needs.push ⟨target, IR.repositoryCapability app.repository⟩
     unless m.creates.isEmpty do needs := needs.push ⟨target, .«create-if-absent»⟩
+    if m.turns == .serialized then needs := needs.push ⟨target, .«serialized-turns»⟩
   return needs.toList
 
 /-- Check the actual logical operators, including correlated children.
@@ -107,5 +108,29 @@ theorem retained_required (w : Witness) (e : Evidence)
   rcases hr with rfl | rfl
   · simp [durable] at h
   · exact features _ (by simp)
+
+/-- In this catalogue a conditional write alone cannot justify serialized turns.
+The selected resource must supply the transaction lock observation. -/
+theorem serialized_requires_lock (w : Witness) (e : Evidence)
+    (turn : w.obligation.requirement = .«serialized-turns»)
+    (supported : w.Supported e) :
+    w.strategy = .transaction ∧ e.observed w.resource .transactionLocks := by
+  cases strategy : w.strategy with
+  | conditionalItem =>
+    rw [Witness.Supported, strategy] at supported
+    obtain ⟨r, hr, h, _⟩ := supported
+    rw [turn] at h
+    simp [itemRules] at hr
+    rcases hr with rfl | rfl <;> cases h
+  | transaction =>
+    rw [Witness.Supported, strategy] at supported
+    obtain ⟨r, hr, h, checks, _⟩ := supported
+    rw [turn] at h
+    simp [postgres] at hr
+    rcases hr with rfl | rfl | rfl | rfl
+    · cases h
+    · cases h
+    · cases h
+    · exact ⟨rfl, checks _ (by simp)⟩
 
 end Cohesive.Infra

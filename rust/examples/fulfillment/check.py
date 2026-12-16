@@ -129,6 +129,8 @@ def main():
     if args.storage:
         with temporary_postgres("postgres:17-alpine") as (url, _):
             qualify("live_storage_contract", url, args.artifact)
+        with temporary_postgres("postgres:17-alpine") as (url, _):
+            qualify("live_serialized_turns", url, args.artifact)
     seed = dict(orders=[dict(id="submitted", status="Submitted"),
                         dict(id="Café 1", status="Submitted"), dict(id="fault", status="Draft")],
                 inventory=[dict(sku="widget", available=5)], reservations=[])
@@ -248,6 +250,22 @@ def main():
             inspect(["deploymentPin", "entityKey", "receiptKey", "invocationKey",
                      "loggedInvocations"], ["entityKey"])
             print("Live infrastructure qualification and drift checks passed")
+        ordered = ROOT / "rust/target/serialized.cohesive"
+        if args.storage or args.evals:
+            with temporary_postgres("postgres:17-alpine") as (url, _):
+                run = visible(args.evals, tmp) if args.evals else None
+                with serve(args, tmp, url, run("--seed") if run else seed, ordered) as base:
+                    report = json.loads(subprocess.check_output([args.host, ordered, "--inspect-infra"],
+                        env=dict(os.environ, COHESIVE_POSTGRES_URL=url), timeout=10))
+                    witnesses = [w for w in report["deployment"]["witnesses"]
+                                 if w["obligation"]["requirement"] == "serialized-turns"]
+                    assert [w["obligation"]["subject"]["id"] for w in witnesses] == [
+                        "example/inventory", "example/reservation"]
+                    decision, = [d for d in report["decisions"]
+                                 if d["rule"]["requirement"] == "serialized-turns"]
+                    assert not decision["missing"] and "transactionLocks" in decision["rule"]["checks"]
+                    if run:
+                        print(f"Serialized G0 public suite passed ({len(run(base))} observations)")
         if args.evals:
             run = visible(args.evals, tmp)
             with temporary_postgres("postgres:17-alpine") as (url, _):

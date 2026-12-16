@@ -35,7 +35,8 @@ private def moduleSpec (repository : Repository) (group : IR.Application.Module)
     let fields ← Wire.operation doc.source doc.target.id doc.definition command.requiresArithmetic command.enums
     return (⟨⟨fields, Wire.verification⟩, doc.target.revision, command.subject⟩ : Wire.OperationSpec)
   let queries ← group.state.queries.mapM Wire.readDefinition
-  return ⟨state, transitions, queries, group.state.creates.map Wire.initializer⟩
+  return ⟨state, transitions, queries, group.state.creates.map Wire.initializer,
+    if group.turns == .commitOnly then none else some group.turns⟩
 
 -- This projection emits solver assertions. Keep it private so callers cannot
 -- replace a linked definition between verification and publication.

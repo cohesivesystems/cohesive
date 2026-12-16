@@ -130,8 +130,8 @@ impl Remote {
     }
 }
 
-impl Store for Remote {
-    async fn lookup(&self, id: Occurrence<'_>) -> Result<Option<Receipt>> {
+impl Store for &Remote {
+    async fn lookup(&mut self, id: Occurrence<'_>) -> Result<Option<Receipt>> {
         Ok(self
             .load()
             .await?
@@ -142,7 +142,7 @@ impl Store for Remote {
             .map(|(_, _, r)| r))
     }
 
-    async fn read(&self, request: &Request<'_>) -> Result<Option<(i64, Json)>> {
+    async fn read(&mut self, request: &Request<'_>) -> Result<Option<(i64, Json)>> {
         let (_, doc) = self.load().await?;
         Ok(doc
             .rows
@@ -151,7 +151,7 @@ impl Store for Remote {
             .map(|(_, v)| (doc.version, v)))
     }
 
-    async fn publish(&self, req: &Request<'_>, change: &Candidate) -> Result<bool> {
+    async fn publish(&mut self, req: &Request<'_>, change: &Candidate) -> Result<bool> {
         let (etag, mut doc) = self.load().await?;
         let occurrence = req.occurrence;
         if change.version != Some(doc.version)

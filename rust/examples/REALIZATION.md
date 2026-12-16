@@ -74,6 +74,10 @@ inspect `rule.features`, `rule.assumptions` and the observed row count.
 A conditional update protects publication. It permits overlapping evaluations,
 so requesting exclusive turns still blocks this profile. Queue loss acceptance
 applies only to admission and cannot establish a missing storage premise.
+The [serialized deployment](fulfillment/README.md#serialize-commands-on-selected-keys)
+places inventory on PostgreSQL so that the same transaction can protect
+observation, decision and publication. A coordinator lock alone cannot
+protect a write to an independent Cosmos item.
 
 [Assurance.lean](../../lean/Cohesive/Assurance.lean) defines what evidence each
 construction requires. The [fulfillment theorem](../../lean/Examples/Proofs/Realization.lean)

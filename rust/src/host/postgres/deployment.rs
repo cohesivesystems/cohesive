@@ -46,7 +46,10 @@ impl Binding {
             }
             Some(_) => {}
         }
-        if i.entities != EntityExecution::Optimistic {
+        if app.has_serialized_roots() && i.entities != EntityExecution::KeyedTransactions {
+            gaps.push(Gap::SerializedTurnsUnavailable);
+        }
+        if i.entities == EntityExecution::ExclusiveTurns {
             gaps.push(Gap::ExclusiveTurnsUnavailable);
         }
         if i.processes != ProcessExecution::SerialReplay {
@@ -195,6 +198,7 @@ impl PostgresDeployment {
 pub(super) struct Settings {
     pub(super) writable: bool,
     pub(super) fsync: bool,
+    pub(super) transaction_locks: bool,
     pub(super) synchronous_commit: String,
     version: i32,
     isolation: String,
@@ -202,18 +206,21 @@ pub(super) struct Settings {
 
 impl Settings {
     pub(super) async fn read(tx: &mut Transaction<'_, Postgres>) -> Result<Self> {
-        let (writable, fsync, synchronous_commit, version, isolation) = sqlx::query_as(
-            "SELECT current_setting('transaction_read_only') = 'off',
+        let (writable, fsync, synchronous_commit, version, isolation, transaction_locks) =
+            sqlx::query_as(
+                "SELECT current_setting('transaction_read_only') = 'off',
                     current_setting('fsync') = 'on', current_setting('synchronous_commit'),
                     current_setting('server_version_num')::integer / 10000,
-                    current_setting('default_transaction_isolation')",
-        )
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(database)?;
+                    current_setting('default_transaction_isolation'),
+                    has_function_privilege('pg_catalog.pg_advisory_xact_lock(bigint)', 'EXECUTE')",
+            )
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(database)?;
         Ok(Self {
             writable,
             fsync,
+            transaction_locks,
             synchronous_commit,
             version,
             isolation,

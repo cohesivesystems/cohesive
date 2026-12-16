@@ -68,8 +68,8 @@ impl MemoryCommands {
     }
 }
 
-impl Store for MemoryCommands {
-    async fn lookup(&self, id: Occurrence<'_>) -> Result<Option<Receipt>> {
+impl Store for &MemoryCommands {
+    async fn lookup(&mut self, id: Occurrence<'_>) -> Result<Option<Receipt>> {
         Ok(self
             .lock()?
             .receipts
@@ -77,7 +77,7 @@ impl Store for MemoryCommands {
             .cloned())
     }
 
-    async fn read(&self, req: &Request<'_>) -> Result<Option<(i64, Json)>> {
+    async fn read(&mut self, req: &Request<'_>) -> Result<Option<(i64, Json)>> {
         Ok(self
             .lock()?
             .rows
@@ -85,7 +85,7 @@ impl Store for MemoryCommands {
             .cloned())
     }
 
-    async fn publish(&self, req: &Request<'_>, change: &Candidate) -> Result<bool> {
+    async fn publish(&mut self, req: &Request<'_>, change: &Candidate) -> Result<bool> {
         let mut state = self.lock()?;
         let address = (req.root.into(), req.key.into());
         let slot = (req.occurrence.instance.into(), req.occurrence.step);

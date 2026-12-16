@@ -168,6 +168,40 @@ fn reject_inconsistent_event_declarations_and_projections_before_execution() {
 }
 
 #[test]
+fn turn_requirement_is_pinned_and_cannot_be_silently_downgraded() {
+    let mut payload = serde_json::from_str::<Json>(PAYLOAD).unwrap();
+    payload["model"]["entities"][1]["turns"] = json!("serialized");
+    assert!(
+        package_application(&payload.to_string())
+            .unwrap_err()
+            .contains("capability mismatch")
+    );
+    let tags = payload["requires"].as_array_mut().unwrap();
+    let slot = tags.iter().position(|t| t == "transitions").unwrap();
+    tags.insert(slot, json!("serialized-turns"));
+    let changed = payload.to_string();
+    assert_ne!(
+        pin(PAYLOAD, "fulfillment/reserve"),
+        pin(&changed, "fulfillment/reserve")
+    );
+    assert_eq!(
+        pin(PAYLOAD, "fulfillment/record"),
+        pin(&changed, "fulfillment/record")
+    );
+    let frame = package_application(&changed).unwrap();
+    assert!(
+        MemoryCommands::prepare(frame.as_bytes(), stock())
+            .err()
+            .unwrap()
+            .contains("SerializedTurns")
+    );
+    for bad in [json!("commitOnly"), json!("mystery"), json!(null)] {
+        payload["model"]["entities"][1]["turns"] = bad;
+        assert!(package_application(&payload.to_string()).is_err());
+    }
+}
+
+#[test]
 fn initializer_is_a_pinned_dependency_of_the_creation_command_only() {
     let mut changed = serde_json::from_str::<Json>(PAYLOAD).unwrap();
     changed["model"]["entities"][2]["creates"][0][1]["quantity"] = json!(2);
@@ -187,7 +221,8 @@ fn initializer_is_a_pinned_dependency_of_the_creation_command_only() {
     );
 }
 
-pub(in crate::host) async fn exercise(app: &Application, store: &impl Store) {
+pub(in crate::host) async fn exercise<S: Store>(app: &Application, session: impl Fn() -> S) {
+    let mut store = session();
     let (take, two) = app.direct("take", json!({"quantity":2})).unwrap();
     let (release, _) = app.direct("release", json!({"quantity":2})).unwrap();
     let (_, one) = app.direct("take", json!({"quantity":1})).unwrap();
@@ -196,13 +231,13 @@ pub(in crate::host) async fn exercise(app: &Application, store: &impl Store) {
             .unwrap()
     };
     let missing = op("missing", take, "other", &two);
-    assert!(missing.execute(store).await.unwrap().is_none());
+    assert!(missing.execute(session()).await.unwrap().is_none());
 
     let stale = op("stale", take, "sku", &one);
     let first = op("first", take, "sku", &two);
     let snapshot = store.read(&stale.request).await.unwrap();
     let candidate = stale.decide(snapshot).unwrap().unwrap();
-    let (a, b) = tokio::join!(first.execute(store), first.execute(store));
+    let (a, b) = tokio::join!(first.execute(session()), first.execute(session()));
     assert_eq!(a, b);
     let result = a.unwrap().unwrap();
     assert_eq!(result["after"]["available"], 3);
@@ -221,7 +256,7 @@ pub(in crate::host) async fn exercise(app: &Application, store: &impl Store) {
     ] {
         assert!(
             changed
-                .execute(store)
+                .execute(session())
                 .await
                 .unwrap_err()
                 .contains("different intent")
@@ -229,8 +264,8 @@ pub(in crate::host) async fn exercise(app: &Application, store: &impl Store) {
     }
     // Later state is different. Replaying the original must retain its old result.
     let next = op("next", take, "sku", &one);
-    next.execute(store).await.unwrap();
-    assert_eq!(first.execute(store).await.unwrap().unwrap(), result);
+    next.execute(session()).await.unwrap();
+    assert_eq!(first.execute(session()).await.unwrap().unwrap(), result);
     assert_eq!(
         store.read(&first.request).await.unwrap().unwrap().1["available"],
         2
@@ -240,7 +275,7 @@ pub(in crate::host) async fn exercise(app: &Application, store: &impl Store) {
     let (record, valid) = app.direct("record", args(2)).unwrap();
     let (_, invalid) = app.direct("record", args(0)).unwrap();
     let rejected = op("invalid", record, "order", &invalid);
-    let refusal = rejected.execute(store).await.unwrap().unwrap();
+    let refusal = rejected.execute(session()).await.unwrap().unwrap();
     assert_eq!(refusal["applied"], false);
     assert!(store.read(&rejected.request).await.unwrap().is_none());
 
@@ -248,19 +283,20 @@ pub(in crate::host) async fn exercise(app: &Application, store: &impl Store) {
     let a = op("left", record, "order", &valid);
     let b = op("right", record, "order", &valid);
     let change = a.decide(None).unwrap().unwrap();
+    let mut other = session();
     let (left, right) = tokio::join!(
         store.publish(&a.request, &change),
-        store.publish(&b.request, &change)
+        other.publish(&b.request, &change)
     );
     assert_ne!(left.as_ref().unwrap(), right.as_ref().unwrap());
     let (winner, loser) = if left.unwrap() { (a, b) } else { (b, a) };
     assert_eq!(
-        winner.execute(store).await.unwrap().unwrap(),
+        winner.execute(session()).await.unwrap().unwrap(),
         change.decision
     );
     assert!(
         loser
-            .execute(store)
+            .execute(session())
             .await
             .unwrap_err()
             .contains("absent subject")
@@ -272,7 +308,7 @@ pub(in crate::host) async fn exercise(app: &Application, store: &impl Store) {
             .unwrap()
             .is_none()
     );
-    assert_eq!(rejected.execute(store).await.unwrap().unwrap(), refusal);
+    assert_eq!(rejected.execute(session()).await.unwrap().unwrap(), refusal);
 }
 
 #[tokio::test]
@@ -280,7 +316,7 @@ async fn volatile_commands() {
     let bytes = artifact();
     let memory = MemoryCommands::prepare(bytes.as_bytes(), stock()).unwrap();
     let app = Application::load(bytes.as_bytes()).unwrap();
-    exercise(&app, &memory).await;
+    exercise(&app, || &memory).await;
     let replay = memory
         .command_once("first", "take", "sku", json!({"quantity":2}))
         .await

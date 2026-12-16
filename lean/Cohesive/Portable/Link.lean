@@ -482,7 +482,9 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
       refinements ← doc.definition.input.register refinements
       result ← register result ⟨doc.target, .command doc.definition initial⟩
     for q in d.queries do result ← register result ⟨q.target, .query q⟩
-    entities := entities.push (⟨d, transitions⟩ : IR.Application.Module)
+    if group.turns == .serialized && !app.repository.receipts then
+      throw s!"{group.root.id}: serialized commands require a receipt repository"
+    entities := entities.push (⟨d, transitions, group.turns⟩ : IR.Application.Module)
   let mut queries := #[]
   for .pack q in app.queries do
     let doc ← q.lower

@@ -40,6 +40,19 @@ impl Application {
         })
     }
 
+    pub(crate) fn has_serialized_roots(&self) -> bool {
+        self.receipts
+            .as_ref()
+            .is_some_and(|r| !r.serialized.is_empty())
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn serialized_root(&self, root: usize) -> bool {
+        self.receipts
+            .as_ref()
+            .is_some_and(|r| r.serialized.contains(&root))
+    }
+
     // Both admission and deployment qualification consume the linked catalog,
     // including private commands that can only be reached through workflows.
     pub(super) fn storage_demands(&self) -> Result<impl Iterator<Item = Capability>> {
@@ -49,7 +62,10 @@ impl Application {
             .iter()
             .any(|op| matches!(op.action, Action::Create(_)))
             .then_some(Capability::CreateIfAbsent);
-        Ok(creation.into_iter().chain([publication]))
+        let serialized = self
+            .has_serialized_roots()
+            .then_some(Capability::SerializedTurns);
+        Ok(creation.into_iter().chain([publication]).chain(serialized))
     }
 
     // Validate the actual combination before constructing an adapter or
@@ -233,11 +249,13 @@ impl Candidate {
     }
 }
 
+// Each execution owns a short-lived session. Memory and Cosmos borrow a
+// shared authority. PostgreSQL can carry one live transaction across calls.
 pub(super) trait Store {
-    async fn lookup(&self, id: Occurrence<'_>) -> Result<Option<Receipt>>;
-    async fn read(&self, request: &Request<'_>) -> Result<Option<(i64, Json)>>;
+    async fn lookup(&mut self, id: Occurrence<'_>) -> Result<Option<Receipt>>;
+    async fn read(&mut self, request: &Request<'_>) -> Result<Option<(i64, Json)>>;
     /// False means neither write was committed by this attempt.
-    async fn publish(&self, request: &Request<'_>, candidate: &Candidate) -> Result<bool>;
+    async fn publish(&mut self, request: &Request<'_>, candidate: &Candidate) -> Result<bool>;
 }
 
 impl Operation<'_> {
@@ -256,7 +274,7 @@ impl Operation<'_> {
         }))
     }
 
-    pub async fn execute(&self, store: &impl Store) -> Result<Option<Json>> {
+    pub async fn execute(&self, mut store: impl Store) -> Result<Option<Json>> {
         let req = &self.request;
         if let Some(found) = store.lookup(req.occurrence).await? {
             return found.reconcile(req).map(Some);

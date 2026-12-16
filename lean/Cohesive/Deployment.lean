@@ -5,7 +5,7 @@ import Cohesive.Portable.ApplicationJson
 # Deploy a verified application
 
 Keep deployment policy out of the application. This first construction runs
-optimistic entity updates and serial workflow replay with a PostgreSQL coordinator.
+optimistic or individually serialized entity commands and serial workflow replay with a PostgreSQL coordinator.
 A bounded polling queue has a separate, explicitly accepted failure boundary.
 -/
 namespace Cohesive.Infra
@@ -76,6 +76,8 @@ def place (entity : Entity s) (resource : Resource) (independent : List IR.Ref :
 inductive EntityExecution where
   /-- Evaluate concurrently, fence publication on the subject version. -/
   | optimistic
+  /-- Enable PostgreSQL transaction locks for roots that request serialized commands. -/
+  | keyedTransactions
   /-- Require non-overlapping turns, including during handoff. -/
   | exclusiveTurns
   deriving BEq, Lean.ToJson
@@ -137,7 +139,9 @@ inductive Gap where
   | receiptsRequired
   /-- The application requires synchronous acknowledgments. -/
   | durabilityConflict
-  /-- Optimistic publication cannot establish exclusive turns. -/
+  /-- Select a keyed transaction construction for a serialized root. -/
+  | serializedTurnsUnavailable
+  /-- Transaction locks cannot establish non-overlap across a failed session. -/
   | exclusiveTurnsUnavailable
   /-- This adapter has no background recovery scheduler. -/
   | schedulerUnavailable
@@ -183,7 +187,9 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
     (.unsupportedIsolation, i.coordinator?.any fun p => p.isolation != .readCommitted),
     (.receiptsRequired, !d.application.repository.receipts),
     (.durabilityConflict, needsFlush && i.coordinator?.any (·.durability != .synchronous)),
-    (.exclusiveTurnsUnavailable, i.entities != .optimistic),
+    (.serializedTurnsUnavailable, i.entities != .keyedTransactions &&
+      d.application.entities.any (·.turns == .serialized)),
+    (.exclusiveTurnsUnavailable, i.entities == .exclusiveTurns),
     (.schedulerUnavailable, i.processes != .serialReplay),
     (.invalidCapacity, i.admission.capacity == 0 || i.admission.capacity > admissionLimit),
     (.admissionLossUnaccepted, !accepted)]
@@ -201,6 +207,8 @@ def Resource.discharge (resource : Resource) (need : Obligation) : Except String
       throw (failFor "unsupported transaction")
     return ⟨need, resource.name, .transaction⟩
   | .cosmos c =>
+    if need.requirement == .«serialized-turns» then
+      throw (failFor "serialized commands require the transaction to own the state and receipt")
     let [rule] := itemRules.filter (·.requirement == need.requirement)
       | throw (failFor "unsupported item requirement")
     if let .error why := Realization.qualify need.subject rule.features [⟨need.subject, c.offer⟩] then
@@ -228,6 +236,8 @@ def Infrastructure.witnesses (i : Infrastructure) (needs : List Obligation) :
           0 < c.rows && c.rows ≤ 1000 && 0 < c.bytes && c.bytes ≤ 8388608 do
         throw s!"{r.name}: invalid secondary placement"
   needs.mapM fun n => do
+    if n.requirement == .«serialized-turns» && i.entities != .keyedTransactions then
+      throw s!"{n.subject.id}: serializedTurnsUnavailable"
     match i.placements.filter (·.subject == n.subject) with
     | [] => Resource.discharge (.postgres pg) n
     | [p] =>

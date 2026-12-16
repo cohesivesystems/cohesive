@@ -87,6 +87,8 @@ pub(crate) enum Capability {
     PointReads,
     #[serde(rename = "refinements")]
     Refinements,
+    #[serde(rename = "serialized-turns")]
+    SerializedTurns,
     #[serde(rename = "transitions")]
     Transitions,
     #[serde(rename = "workflows")]
@@ -112,6 +114,7 @@ impl TryFrom<String> for Capability {
             "ordered-bags" => Ok(Self::OrderedBags),
             "point-reads" => Ok(Self::PointReads),
             "refinements" => Ok(Self::Refinements),
+            "serialized-turns" => Ok(Self::SerializedTurns),
             "transitions" => Ok(Self::Transitions),
             "workflows" => Ok(Self::Workflows),
             _ => Err(format!("unsupported capability profile token '{token}'")),
@@ -420,6 +423,25 @@ pub(crate) struct QuerySpec {
     pub(in crate::plan) plan: Node<Vec<String>, Target>,
 }
 
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub(crate) enum CommandOrder {
+    #[serde(rename = "commitOnly")]
+    CommitOnly,
+    #[serde(rename = "serialized")]
+    Serialized,
+}
+impl TryFrom<String> for CommandOrder {
+    type Error = String;
+    fn try_from(token: String) -> Result<Self, String> {
+        match token.as_str() {
+            "commitOnly" => Ok(Self::CommitOnly),
+            "serialized" => Ok(Self::Serialized),
+            _ => Err(format!("unsupported CommandOrder token '{token}'")),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Repository {
     #[serde(rename = "atomicEntity")]
@@ -531,6 +553,12 @@ pub(crate) struct ModuleSpec {
     pub(in crate::plan) transitions: Vec<OperationSpec>,
     pub(in crate::plan) queries: Vec<Read>,
     pub(in crate::plan) creates: Vec<(Target, super::model::Object)>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) turns: Option<CommandOrder>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -2725,7 +2753,7 @@ pub(crate) mod infra {
     pub(crate) const DEPLOYMENT: &str = "postgres-serial/2";
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/1";
-    pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"}]";
+    pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"},{\"adapter\":[\"Lock the root, partition and key before reading the receipt or subject.\",\"Evaluate and publish on the same transaction, including absent subjects and rejections.\"],\"assumptions\":[\"Every writer uses the same key protocol on one authoritative PostgreSQL database.\",\"Session loss aborts the transaction. Detached calculations cannot publish through another session.\"],\"checks\":[\"deploymentPin\",\"writable\",\"transactionLocks\"],\"requirement\":\"serialized-turns\"}]";
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Cosmos {
@@ -2805,6 +2833,8 @@ pub(crate) mod infra {
         ReceiptKey,
         #[serde(rename = "synchronousCommit")]
         SynchronousCommit,
+        #[serde(rename = "transactionLocks")]
+        TransactionLocks,
         #[serde(rename = "writable")]
         Writable,
     }
@@ -2854,6 +2884,8 @@ pub(crate) mod infra {
     pub(crate) enum EntityExecution {
         #[serde(rename = "exclusiveTurns")]
         ExclusiveTurns,
+        #[serde(rename = "keyedTransactions")]
+        KeyedTransactions,
         #[serde(rename = "optimistic")]
         Optimistic,
     }
@@ -2930,6 +2962,8 @@ pub(crate) mod infra {
         ReceiptsRequired,
         #[serde(rename = "schedulerUnavailable")]
         SchedulerUnavailable,
+        #[serde(rename = "serializedTurnsUnavailable")]
+        SerializedTurnsUnavailable,
         #[serde(rename = "serverVersion")]
         ServerVersion,
         #[serde(rename = "transactionIsolation")]

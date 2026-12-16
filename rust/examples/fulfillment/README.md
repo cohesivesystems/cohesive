@@ -95,6 +95,59 @@ recovery scheduler. The [Lean proof](../../../lean/Examples/Proofs/Benchmark.lea
 covers the durability diagnostic. Live checks and adapter tests cover separate
 premises. Approval authentication, expiry and revocation remain external.
 
+## Serialize commands on selected keys
+
+The default `.commitOnly` lets commands evaluate concurrently and fences
+publication with a version check. In [Serialized.lean](../../../lean/Examples/Serialized.lean),
+inventory and reservations also require successive commands for the same
+key to observe state under a live transaction lock. Orders keep the default.
+
+```lean
+def orderedService : Application := { service with
+  revision := 4
+  entities := [
+    orders,
+    { inventory with turns := .serialized },
+    { reservations with turns := .serialized }] }
+
+def orderedDeployment := realize orderedService { localInfra with
+  id := "fulfillment/serialized"
+  entities := .keyedTransactions }
+```
+
+Build with `bash rust/package.sh`. To exercise this profile, use
+`rust/target/serialized.cohesive` in place of `benchmark.cohesive` in the
+commands below, with a fresh database for the changed application pin.
+The standalone archive retains the default. With `--evals`, the runner
+checks both deployments against the same public suite in separate databases.
+
+Look for two `serialized-turns` witnesses under `deployment.witnesses`
+and the `transactionLocks` permission check under `decisions` in
+`--inspect-infra`. An optimistic deployment produces
+`serializedTurnsUnavailable`. The [Lean theorem](../../../lean/Cohesive/Assurance.lean)
+requires evidence on the named resource. A Cosmos conditional write cannot
+discharge this obligation.
+
+The [adapter](../../src/host/postgres/turns.rs) takes a transaction-scoped
+advisory lock before reading the receipt or state, including for an absent
+key. At Read Committed, a separate read after waiting sees the preceding
+commit. For example, if a holder changes five units to three, the next
+one-unit reservation leaves two. The same transaction keeps the version
+fence and publishes the decision and receipt. Rejections, replay and rollback
+release the lock too. Direct commands and each workflow step use this protocol.
+Queries and the whole workflow acquire no such lock.
+
+The [C# receipt adapter](../../../src/adapters/Cohesive.Adapters.Postgres/PostgresTransitionReceipts.cs)
+locks during publication. This stronger guarantee starts before observation
+and requires every writer to use the same protocol on one authoritative
+database. The lock key uses 64 bits of SHA-256 over a versioned prefix
+and length-prefixed partition, root and local key. Collisions add contention.
+Each waiter occupies a pool connection and the 15-second statement timeout
+applies. Retry an uncertain commit with the same occurrence and intent.
+There is no FIFO guarantee. Losing the session prevents a detached calculation
+from committing through it. The calculation itself can still run, so
+`.exclusiveTurns` across failover remains unsupported.
+
 ## Run the service
 
 Extract `rust/target/cohesive-fulfillment.tar.gz` on the build platform.

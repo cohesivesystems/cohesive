@@ -231,6 +231,7 @@ impl Application {
                 .ops
                 .iter()
                 .any(|op| op.root == root && matches!(op.action, Action::Create(_)));
+            let serialized = self.serialized_root(root);
             let strategy = match resources.get(name).ok_or("missing or reused resource")? {
                 Resource::Postgres(_) => {
                     if placement.is_some_and(|p| !p.independent.is_empty()) {
@@ -240,6 +241,11 @@ impl Application {
                 }
                 Resource::Cosmos(c) => {
                     let p = placement.ok_or("missing placement")?;
+                    if serialized {
+                        return Err(format!(
+                            "{id} on {name}: serialized commands require the transaction to own the state and receipt"
+                        ));
+                    }
                     if creates {
                         return Err(format!("{id}: unsupported item requirement"));
                     }
@@ -248,8 +254,9 @@ impl Application {
                     Strategy::ConditionalItem
                 }
             };
-            for requirement in
-                std::iter::once(receipt).chain(creates.then_some(Capability::CreateIfAbsent))
+            for requirement in std::iter::once(receipt)
+                .chain(creates.then_some(Capability::CreateIfAbsent))
+                .chain(serialized.then_some(Capability::SerializedTurns))
             {
                 if strategy == Strategy::Transaction
                     && !rules.iter().any(|r| r.requirement == requirement)
