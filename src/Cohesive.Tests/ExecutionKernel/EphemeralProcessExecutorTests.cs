@@ -32,6 +32,12 @@ public sealed class EphemeralProcessExecutorTests
             var result = await Execute(executor, new Host { Output = output, OnInvocation = seen.Add });
             Assert.Equal(ProcessActivationDisposition.Completed, result.Decision.Disposition);
             Assert.Equal(2, seen.Count);
+            Assert.Equal([0L, 1L], seen.Select(call => call.Occurrence));
+            var completed = Assert.Single(result.Decision.State.Tokens);
+            Assert.Equal(3L, completed.Step);
+            Assert.Equal(output, Assert.Single(completed.Bindings, b => b.Binding == approved.Binding).Value);
+            Assert.Equal(["next", "finish"], result.Decision.Evidence.Trace
+                .Where(e => e.Kind == ProcessTraceEventKind.TokenAdvanced).Select(e => e.Detail));
             Assert.Equal(Value("input"), seen[0].Input);
             Assert.Equal(Value("input").Value, seen[1].Subject.Value);
             Assert.Equal(output, seen[1].Input);

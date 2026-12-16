@@ -1281,7 +1281,7 @@ public static partial class ProcessReferenceInterpreter
         {
             var node = (DurableCutProcessNode)plan.GetNode(wait.Node);
             DeactivateWait(wait);
-            Resume(token, node.Resume, output: null);
+            Resume(token, node.Resume);
         }
 
         void ResumeTimer(ProcessWaitState wait, ProcessTokenState token)
@@ -1295,7 +1295,7 @@ public static partial class ProcessReferenceInterpreter
             var node = (TimerProcessNode)plan.GetNode(wait.Node);
             DeactivateWait(wait, winnerClause: timer.Clause);
             AddTrace(ProcessTraceEventKind.WaitResolved, token, node.Id, timer.Clause, detail: "timer");
-            Resume(token, node.Next, output: null);
+            Resume(token, node.Next);
         }
 
         void ResumeRequest(ProcessWaitState wait, ProcessTokenState token)
@@ -1611,7 +1611,7 @@ public static partial class ProcessReferenceInterpreter
             DeactivateWait(wait);
             if (node.StateOutput is null)
             {
-                Resume(token, node.Repeat, output: null);
+                Resume(token, node.Repeat);
                 return;
             }
 
@@ -1619,8 +1619,7 @@ public static partial class ProcessReferenceInterpreter
                 candidate.Active
                 && candidate.Token == token.Id
                 && candidate.Node == node.Id);
-            var resumed = Bind(token, node.StateOutput, recurrence.CurrentState!);
-            Resume(resumed, node.Repeat, output: null);
+            Resume(token, node.Repeat, node.StateOutput, recurrence.CurrentState!);
         }
 
         bool ReplyMatchesRequest(ReplyEnvelope reply, RequestContractReference request)
@@ -1931,7 +1930,7 @@ public static partial class ProcessReferenceInterpreter
                 && plan.RecoveryJoin(node.Id) is { OnCancellation.Role: ProcessGroupRole.Forward })
             {
                 AddTrace(ProcessTraceEventKind.CancellationApplied, token, node.Id, detail: "skip-unissued-member");
-                Advance(Bind(token, binding, PortableValue.Null(binding.Contract)), member.Outcomes[0].Continuation.Edge);
+                Advance(token, member.Outcomes[0].Continuation.Edge, binding, PortableValue.Null(binding.Contract));
                 return;
             }
 
@@ -2268,7 +2267,7 @@ public static partial class ProcessReferenceInterpreter
                 node.Id,
                 detail: successful ? "completed" : "failed",
                 processOccurrence: PartitionOccurrence(resolvedPartition));
-            Resume(owner, successful ? node.Completed : node.Failed, output: null);
+            Resume(owner, successful ? node.Completed : node.Failed);
         }
 
         bool StartPartitionChildren(
@@ -2404,7 +2403,7 @@ public static partial class ProcessReferenceInterpreter
                 && token.Bindings.All(candidate => candidate.Binding != node.StateOutput.Binding))
             {
                 var initialState = EvaluateTyped(node.InitialState!, node.StateContract!, token);
-                Advance(Bind(token, node.StateOutput, initialState), node.Repeat);
+                Advance(token, node.Repeat, node.StateOutput, initialState);
                 return;
             }
 
@@ -3427,51 +3426,50 @@ public static partial class ProcessReferenceInterpreter
         }
 
         void Advance(ProcessTokenState token, ProcessContinuation continuation, PortableValue? output) =>
-            Advance(token, continuation.Edge, continuation.Output is null ? null : output, continuation.Output);
+            Advance(token, continuation.Edge, continuation.Output, output);
 
-        void Advance(ProcessTokenState token, ProcessEdge edge) => Advance(token, edge, output: null, binding: null);
+        void Advance(ProcessTokenState token, ProcessEdge edge,
+            ProcessOutputBinding? binding = null, PortableValue? output = null) =>
+            Move(token, edge, token.Step + 1, binding, output);
 
-        void Advance(
+        void Resume(ProcessTokenState token, ProcessContinuation continuation, PortableValue? output) =>
+            Resume(token, continuation.Edge, continuation.Output, output);
+
+        void Resume(ProcessTokenState token, ProcessEdge edge,
+            ProcessOutputBinding? binding = null, PortableValue? output = null) =>
+            Move(token, edge, token.Step, binding, output);
+
+        // Resuming a wait has already consumed its step. Publish the output and
+        // destination together, after validating against the source node.
+        void Move(
             ProcessTokenState token,
             ProcessEdge edge,
-            PortableValue? output,
-            ProcessOutputBinding? binding)
+            long step,
+            ProcessOutputBinding? binding,
+            PortableValue? output)
         {
-            var updated = binding is null ? token : Bind(token, binding, output!);
-            updated = updated with
-            {
-                Node = edge.Target,
-                Disposition = ExecutionTokenDisposition.Ready,
-                Step = token.Step + 1
-            };
-            ReplaceToken(updated);
-            AddTrace(ProcessTraceEventKind.TokenAdvanced, updated, token.Node, detail: edge.Id.Value);
-        }
-
-        void Resume(ProcessTokenState token, ProcessContinuation continuation, PortableValue? output)
-        {
-            var updated = continuation.Output is null ? token : Bind(token, continuation.Output, output!);
-            Resume(updated, continuation.Edge, output: null);
-        }
-
-        void Resume(ProcessTokenState token, ProcessEdge edge, PortableValue? output)
-        {
+            var bindings = binding is null ? token.Bindings : BindValues(token, binding, output!);
             var updated = token with
             {
+                Bindings = bindings,
                 Node = edge.Target,
-                Disposition = ExecutionTokenDisposition.Ready
+                Disposition = ExecutionTokenDisposition.Ready,
+                Step = step
             };
             ReplaceToken(updated);
             AddTrace(ProcessTraceEventKind.TokenAdvanced, updated, token.Node, detail: edge.Id.Value);
         }
 
-        ProcessTokenState Bind(ProcessTokenState token, ProcessOutputBinding binding, PortableValue value)
+        ProcessTokenState Bind(ProcessTokenState token, ProcessOutputBinding binding, PortableValue value) =>
+            token with { Bindings = BindValues(token, binding, value) };
+
+        ImmutableArray<ProcessBindingValue> BindValues(ProcessTokenState token, ProcessOutputBinding binding, PortableValue value)
         {
             var validated = ValidateValue(value, binding.Contract, token.Node);
             var values = token.Bindings.Where(candidate => candidate.Binding != binding.Binding).ToList();
             values.Add(new(binding.Binding, validated));
             values.Sort(static (left, right) => StringComparer.Ordinal.Compare(left.Binding.Value, right.Binding.Value));
-            return token with { Bindings = [.. values] };
+            return [.. values];
         }
 
         static ProcessTokenState Unbind(ProcessTokenState token, ValueBindingId binding) =>
