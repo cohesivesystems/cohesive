@@ -47,6 +47,32 @@ public sealed class EphemeralProcessExecutorTests
     }
 
     [Fact]
+    public async Task SuspendedFailureLeavesTheOriginalContinuationReady()
+    {
+        var plan = Sequence(2);
+        var initial = ProcessReferenceInterpreter.Create(plan,
+            new(new("instance/1"), new("attempt/1")), Value("input"));
+        var original = Assert.Single(initial.Tokens);
+        var activation = new ProcessActivation(new("ephemeral/0"), ProcessActivationCause.Start, DateTimeOffset.UtcNow,
+            new(new("tests", "tenant"), new("correlation/1"),
+                new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal), Provenance));
+        var fault = new IOException("interrupted");
+        var host = new Host { Suspend = true, FailSecondWrite = fault };
+        Assert.Same(fault, await Assert.ThrowsAsync<IOException>(async () =>
+            await ProcessReferenceInterpreter.ActivateAsync(OperationContext.Create(), plan, initial, activation, host)));
+        Assert.Equal(1, host.Writes);
+        Assert.Same(original, Assert.Single(initial.Tokens));
+        Assert.Equal(ExecutionTokenDisposition.Ready, original.Disposition);
+        Assert.Equal(0L, original.Step);
+
+        var retry = await ProcessReferenceInterpreter.ActivateAsync(
+            OperationContext.Create(), plan, initial, activation, new Host { Suspend = true });
+        Assert.Equal(ProcessActivationDisposition.Completed, retry.Disposition);
+        Assert.Equal([0L, 1L], retry.Evidence.Trace.Where(item => item.Kind == ProcessTraceEventKind.OperationCompleted)
+            .Select(item => item.OperationOccurrence!.Value));
+    }
+
+    [Fact]
     public async Task SuspendedOperationsKeepIndependentBindingsAndOccurrenceEvidence()
     {
         var z = new ProcessOutputBinding(new("z"), Text);
@@ -54,7 +80,7 @@ public sealed class EphemeralProcessExecutorTests
         var plan = Compile([
             new InvokeTransitionProcessNode(new("first"), Transition, Expr.Const("stock"),
                 Expr.BoundValue(ProcessBindingIds.Input), new(new(new("next"), new("second")), z)),
-            new InvokeTransitionProcessNode(new("second"), Transition, Expr.Const("order"),
+            new InvokeTransitionProcessNode(new("second"), Transition, Expr.BoundValue(z.Binding),
                 Expr.BoundValue(z.Binding), new(new(new("finish"), new("return")), a)),
             new ReturnProcessNode(new("return"), Expr.BoundValue(a.Binding))
         ], false);
@@ -67,7 +93,9 @@ public sealed class EphemeralProcessExecutorTests
             {
                 Suspend = true, Output = expected, OnInvocation = calls.Add
             });
-            Assert.Equal(expected, calls[1].Input);
+            Assert.Same(expected, calls[1].Input);
+            Assert.Equal(expected.Value, calls[1].Subject.Value);
+            Assert.NotEqual(expected.Contract, calls[1].Subject.Contract);
             var token = Assert.Single(result.Decision.State.Tokens);
             Assert.Equal(new[] { "a", "z", ProcessBindingIds.Input.Value }.Order(StringComparer.Ordinal),
                 token.Bindings.Select(item => item.Binding.Value));

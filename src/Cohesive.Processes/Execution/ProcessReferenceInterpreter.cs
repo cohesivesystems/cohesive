@@ -1687,7 +1687,12 @@ public static partial class ProcessReferenceInterpreter
         ValueTask ExecuteToken(ProcessTokenState token)
         {
             var node = plan.GetNode(token.Node);
-            ReplaceToken(token with { Disposition = ExecutionTokenDisposition.Active });
+            // These nodes advance, fail or terminate before the scheduler can
+            // observe the token again. The engine awaits even a suspended host
+            // call before continuing. Coordination nodes still publish Active.
+            if (node is not (InvokeTransitionProcessNode or EvaluateRelationProcessNode
+                or ChoiceProcessNode or MatchProcessNode or ReturnProcessNode or FailProcessNode))
+                ReplaceToken(token with { Disposition = ExecutionTokenDisposition.Active });
             AddTrace(ProcessTraceEventKind.NodeEntered, token, node.Id);
             // Guard canonical expression evaluation and result application. A fault from an
             // asynchronous host escapes through the returned task as a physical interruption.
@@ -3528,8 +3533,11 @@ public static partial class ProcessReferenceInterpreter
             return token with { RequestObligations = [.. obligations] };
         }
 
-        PortableValue EvaluateTyped(Expr expression, ValueContract contract, ProcessTokenState token) =>
-            ValidateRuntimeValue(Evaluate(expression, token), contract, token.Node);
+        PortableValue EvaluateTyped(Expr expression, ValueContract contract, ProcessTokenState token)
+        {
+            var result = (expressions ??= new()).Evaluate(evaluator, expression, token.Bindings, out var direct);
+            return ValidateRuntimeValue(result, contract, token.Node, direct);
+        }
 
         PortableValue EvaluateUntyped(Expr expression, ProcessTokenState token) =>
             Evaluate(expression, token).ToPortable(UntypedValueContract);
@@ -3554,14 +3562,18 @@ public static partial class ProcessReferenceInterpreter
         PortableValue ValidateRuntimeValue(
             PortableExpressionValue value,
             ValueContract contract,
-            ExecutionNodeId node)
+            ExecutionNodeId node,
+            PortableValue? direct)
         {
             if (value.State is PortableValueState.Missing or PortableValueState.Unknown or PortableValueState.Failed)
             {
                 throw new InvalidOperationException(
                     $"Node '{node.Value}' produced non-materialized value state '{value.State}'.");
             }
-            return ValidateValue(value.ToPortable(contract), contract, node);
+            // Reuse only an unchanged binding with the exact target contract.
+            // Every boundary still validates against the current shape graph.
+            var typed = direct is not null && direct.Contract == contract ? direct : value.ToPortable(contract);
+            return ValidateValue(typed, contract, node);
         }
 
         PortableValue ValidateValue(PortableValue value, ValueContract contract, ExecutionNodeId node)
@@ -3983,6 +3995,8 @@ public static partial class ProcessReferenceInterpreter
 
         void CancelLiveTokens(TokenId? except)
         {
+            if (tokens is [var only] && only.Id == except)
+                return;
             foreach (var tokenId in tokens
                          .Where(token => token.Id != except
                                          && token.Disposition is ExecutionTokenDisposition.Ready
@@ -4127,6 +4141,10 @@ public static partial class ProcessReferenceInterpreter
 
         void CloseAllTokenWork()
         {
+            // A finite process with no outstanding coordination has nothing to close.
+            if (children.Count == 0 && waits.Count == 0 && requests.Count == 0 &&
+                recurrences.Count == 0 && partitions.Count == 0 && bufferedInputs.Count == 0)
+                return;
             foreach (var token in tokens
                          .Select(static candidate => candidate.Id)
                          .OrderBy(static candidate => candidate.Value, StringComparer.Ordinal))

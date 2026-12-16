@@ -48,6 +48,17 @@ internal sealed class ProcessExpressionReferenceEvaluation
         Expr expression,
         ImmutableArray<ProcessBindingValue> bindings,
         ValueBindingId? localBinding = null,
+        PortableValue? localValue = null) =>
+        Evaluate(evaluator, expression, bindings, out _, localBinding, localValue);
+
+    // A direct binding already owns an immutable typed value. Return it alongside
+    // the evaluation while the checked index (including local overrides) is live.
+    internal PortableExpressionValue Evaluate(
+        PortableExpressionReferenceEvaluator evaluator,
+        Expr expression,
+        ImmutableArray<ProcessBindingValue> bindings,
+        out PortableValue? direct,
+        ValueBindingId? localBinding = null,
         PortableValue? localValue = null)
     {
         ArgumentNullException.ThrowIfNull(evaluator);
@@ -85,7 +96,9 @@ internal sealed class ProcessExpressionReferenceEvaluation
                 values[identity] = value;
             }
 
-            return evaluator.Evaluate(expression, context);
+            var result = evaluator.Evaluate(expression, context);
+            direct = expression is BindingExpr reference ? values.GetValueOrDefault(reference.Binding) : null;
+            return result;
         }
         finally
         {

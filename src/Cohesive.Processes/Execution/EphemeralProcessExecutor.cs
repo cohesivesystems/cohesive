@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
 using Cohesive.Model;
@@ -185,12 +186,16 @@ public sealed class EphemeralProcessExecutor
         internal Dictionary<ExecutionNodeId, ProcessOperationResult> Results { get; } = [];
         internal ExecutionNodeId? InFlight { get; private set; }
 
+        // Only the reducer consumes these private observations, once per
+        // invocation or read attempt. Published evidence never owns a suspension.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public async ValueTask<ProcessOperationResult> InvokeTransitionAsync(OperationContext context, ProcessTransitionInvocation invocation)
         {
             InFlight = invocation.Node;
             return Observe(invocation.Node, await inner.InvokeTransitionAsync(context, invocation).ConfigureAwait(false));
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public async ValueTask<ProcessOperationResult> EvaluateRelationAsync(OperationContext context, ProcessRelationEvaluation evaluation)
         {
             InFlight = evaluation.Node;
