@@ -162,7 +162,7 @@ impl PostgresDeployment {
                 .iter()
                 .any(|m| m.mode != infra::ImportMode::Seed)
         {
-            return Err("insert and upsert require a single PostgreSQL authority".into());
+            return Err("insert, upsert and invoke require a single PostgreSQL authority".into());
         }
         if expected != binding.witnesses {
             return Err("deployment storage witness mismatch".into());

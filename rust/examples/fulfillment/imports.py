@@ -1,4 +1,4 @@
-"""Exercise declared insert and upsert batches against an installed PostgreSQL store."""
+"""Exercise whole-row and transition imports against an installed PostgreSQL store."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -19,6 +19,7 @@ def exercise(binaries, tmp, url, sql):
 
     initial = compile_plan("BenchmarkDeployment")
     delivery = compile_plan("Import")
+    invoke = compile_plan("Invoke")
     env = dict(os.environ, COHESIVE_RESOURCE_primary=url, COHESIVE_SETUP="1")
     host = binaries / "cohesive-runtime"
 
@@ -40,7 +41,7 @@ def exercise(binaries, tmp, url, sql):
     line = dict(id="R", orderId="O", sku="A", quantity=1)
     doc = dict(stock=[dict(stock, available=7), dict(sku="B", available=4)],
                lines=[line, dict(line, id="S", sku="B")])
-    run("import", initial, seed, b"requires insert or upsert")
+    run("import", initial, seed, b"requires insert, upsert or invoke")
     run("seed", delivery, doc, b"requires fresh-store")
     run("import", delivery, doc, b"COHESIVE_SETUP", setup=False)
     run("import", delivery, doc, b"PostgreSQL")
@@ -90,7 +91,50 @@ def exercise(binaries, tmp, url, sql):
     assert sql("SELECT version,body->>'available' FROM cohesive.entities WHERE key='A'") == f"3|{winner}"
     assert sql("SELECT count(*) FROM cohesive.receipts") == "0"
     assert sql("SELECT count(*) FROM cohesive.invocations") == "0"
-    print("Installed-store imports, rollback, pin verification and competing writers passed")
+    # These rows request changes, not replacement state. Both target B.
+    first = dict(line, id="one", sku="B", quantity=1)
+    last = dict(first, id="two", quantity=3)
+    request = dict(lines=[first, last])
+    before = state()
+    for bad, reason in [
+        (dict(last, quantity=4), b"lines[1]: transition rejected"),
+        (dict(last, quantity=2**31), b"quantity.range"),
+        (dict(last, sku="missing"), b"lines[1]: missing transition subject"),
+        (dict(last, id="one"), b"duplicate import occurrence"),
+        (dict(last, id=" "), b"invalid subject or occurrence"),
+    ]:
+        run("import", invoke, dict(lines=[first, bad]), reason)
+        assert state() == before
+        assert sql("SELECT count(*) FROM cohesive.receipts") == "0"
+
+    # Two deliveries of the same logical requests race. Both must report
+    # success and exactly one document's effects may become visible.
+    path = tmp / "requests.json"
+    path.write_text(json.dumps(request))
+
+    def deliver(_):
+        subprocess.run([host, "import", invoke, path], env=env, timeout=15, check=True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(deliver, range(2)))
+    assert sql("SELECT version,body->>'available' FROM cohesive.entities WHERE key='B'") == "3|0"
+
+    def receipts():
+        return sql("SELECT instance,operation,payload,decision FROM cohesive.receipts ORDER BY instance")
+
+    evidence = receipts()
+    assert evidence.count("fulfillment/reserve") == 2, evidence
+    assert evidence.count("fulfillment/stock-reserved") == 2, evidence
+    assert evidence.count("fulfillment/stock-depleted") == 1, evidence
+    assert sql("SELECT decision->'after'->>'available' FROM cohesive.receipts ORDER BY instance") == "3\n0"
+    after = state()
+    # Retry after a lost acknowledgement, even though the stock is now empty.
+    run("import", invoke, request)
+    for conflict in [dict(first, quantity=2), dict(first, sku="A")]:
+        run("import", invoke, dict(lines=[dict(line, id="fresh"), conflict]), b"different intent")
+    assert state() == after and receipts() == evidence
+    assert sql("SELECT count(*) FROM cohesive.invocations") == "0"
+    print("Installed-store imports, transition replay, rollback, pin verification and competing writers passed")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ import Cohesive.Storage
 import Cohesive.Syntax.Relation
 
 /-!
-# Named sources for whole-row imports
+# Named sources for document imports
 
 A declaration expands to ordinary storage imports. Each projection receives
 only the raw relations it mentions, in source declaration order. No runtime
@@ -10,6 +10,7 @@ registry, aliases or extra catalog definitions survive elaboration.
 -/
 namespace Cohesive.RelationSyntax
 open Lean Storage
+open scoped ExpressionSyntax
 
 /-- A scalar assignment, optionally selected from one matching row. -/
 declare_syntax_cat importValue
@@ -26,7 +27,7 @@ scoped syntax "lookup" ident "in" ident "where" cohesiveExpr
 declare_syntax_cat importSource
 /-- Source declarations can be vertical or comma-separated. -/
 scoped syntax ident ":" &"collection" term:max ","? : importSource
-/-- A named assignment in the entity's non-scope projection. -/
+/-- A named assignment in the state or command projection. -/
 declare_syntax_cat importAssignment
 /-- Projection fields can be vertical or comma-separated. -/
 scoped syntax ident ":=" importValue ","? : importAssignment
@@ -35,15 +36,17 @@ scoped syntax ident ":=" importValue ","? : importAssignment
 declare_syntax_cat importVerb
 /-- Provision the complete fresh store. -/
 scoped syntax &"seed" : importVerb
+/-- Invoke a command with explicit subject and retry identity. -/
+scoped syntax &"invoke" : importVerb
 /-- Installed-store operation. -/
 scoped syntax ident : importVerb
 
 /-- One write per projected row. -/
 declare_syntax_cat importWrite
-/-- The verb selects seed, insert or upsert. Omit the
+/-- Only invoke accepts key and occurrence selectors. Omit the
 projection for an exact copy of the entity's non-scope fields. -/
 scoped syntax importVerb term:max "from" ident
-  ("as" ident "{" importAssignment* "}")? : importWrite
+  ("as" ident ("on" ident &"occurrence" ident)? "{" importAssignment* "}")? : importWrite
 
 private def writeMode : TSyntax `importVerb → MacroM Term
   | `(importVerb| seed) => `(ImportMode.seed)
@@ -89,16 +92,20 @@ scoped macro "dataImport" "{" &"sources" "{" declarations:importSource+ "}"
   let mut plans := #[]
   for entry in writes do
     let `(importWrite| $verb:importVerb $entity:term from $src:ident
-          $[as $left:ident { $fields:importAssignment* } ]?) := entry
+          $[as $left:ident $[on $subject:ident occurrence $request:ident]? { $fields:importAssignment* } ]?) := entry
       | Macro.throwUnsupported
-    let mode ← writeMode verb
+    let invoke := verb matches `(importVerb| invoke)
+    let selectors := subject.join.bind fun k => request.join.map (k, ·)
+    unless invoke == selectors.isSome do
+      Macro.throwErrorAt verb "only invoke requires 'as row on row.key occurrence row.id'"
     let input ← sourceRow sources src
     let key := Schema.label src
     if roots.contains key then Macro.throwErrorAt src s!"source already mapped '{key}'"
     roots := roots.push key
     let some binder := left | do
+      let mode ← writeMode verb
       let copy ← `(seedFrom $(quote key) $entity (input := $input) (Mapping.identity _))
-      plans := plans.push (← `({ $copy with mode := $mode }))
+      plans := plans.push (← `({ $copy with mode := $mode, project := ($copy).project }))
       continue
     let columns ← (fields.getD #[]).mapM fun field => match field with
       | `(importAssignment| $name:ident := $value:importValue,)
@@ -119,8 +126,14 @@ scoped macro "dataImport" "{" &"sources" "{" declarations:importSource+ "}"
       if deps.contains label then
         db ← `(Shape.field $(quote label) (.collection $row) $db)
     used := used ++ deps
-    plans := plans.push (← `({ seedWith $(quote key) $entity (input := $input)
-      («catalog» := $db) $project with mode := $mode }))
+    if let some (keyField, idField) := selectors then
+      let k ← ExpressionSyntax.scopedPath binder keyField
+      let occurrence ← ExpressionSyntax.scopedPath binder idField
+      plans := plans.push (← `(invokeFrom $(quote key) $entity (input := $input)
+        («catalog» := $db) (path% $k) (path% $occurrence) $project))
+    else
+      let mode ← writeMode verb
+      plans := plans.push (← `(Import.mk $(quote key) $entity $input $db $mode $project))
   for (name, _) in sources do
     let key := Schema.label name
     unless roots.contains key || used.contains key do

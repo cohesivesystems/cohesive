@@ -1,20 +1,24 @@
 //! Offline document writes into one installed PostgreSQL authority.
 //! Projection is pure. Reference checks, conflicts and publication belong
-//! to one transaction. No transition, workflow or receipt is synthesized.
-use super::{PostgresApplication, Result, concurrency, database, infra::ImportMode};
+//! to one transaction. Invocations use the ordinary receipt protocol.
+use super::{
+    Occurrence, PostgresApplication, Result, Step, concurrency, database, infra::ImportMode,
+};
 use serde_json::{Value as Json, json};
 
 impl PostgresApplication {
-    /// Apply a declared insert/upsert document to an existing installation.
+    /// Apply a declared write or transition document to an existing installation.
     /// An upsert replaces the entire row. Identical bodies retain their version.
     /// # Errors
     /// Reject a seed, incompatible store, missing reference, duplicate insert,
-    /// invalid document or database error. A lost commit acknowledgement is
-    /// ambiguous. Reconcile the store before resubmitting the document.
+    /// invalid document, conflicting occurrence, rejected transition or
+    /// database error. A lost commit acknowledgement is
+    /// ambiguous. Invocations can retry with the same occurrence IDs. Reconcile
+    /// whole-row writes before resubmitting.
     pub async fn import_json(&self, bytes: &[u8]) -> Result<()> {
         let binding = self.deployment.as_ref().ok_or("expected deployment")?;
         if binding.imports.iter().any(|m| m.mode == ImportMode::Seed) {
-            return Err("import requires insert or upsert mappings".into());
+            return Err("import requires insert, upsert or invoke mappings".into());
         }
         let batch = self.app.import_rows(&binding.imports, bytes)?;
         let mut tx = self.pool.begin().await.map_err(database)?;
@@ -24,10 +28,13 @@ impl PostgresApplication {
         let mut gates = batch
             .rows
             .iter()
-            .filter(|w| self.app.serialized_root(w.root))
-            .map(|w| (self.app.root(w.root).entity.as_str(), w.key.as_str()))
+            .map(|w| (w.root, w.key.as_str()))
+            .chain(batch.calls.iter().map(|c| (c.root, c.key.as_str())))
+            .filter(|(root, _)| self.app.serialized_root(*root))
+            .map(|(root, key)| (self.app.root(root).entity.as_str(), key))
             .collect::<Vec<_>>();
         gates.sort_unstable();
+        gates.dedup();
         for (root, key) in gates {
             concurrency::lock(&mut tx, self.partition(), root, key).await?;
         }
@@ -43,6 +50,14 @@ impl PostgresApplication {
             .await
             .map_err(database)?;
         self.inspect_transaction(&mut tx).await?.verify()?;
+
+        // Every row observes earlier writes on the same connection. A
+        // rejection aborts even the receipts of earlier successful rows.
+        for call in batch.calls {
+            self.invoke_import(&mut tx, &call)
+                .await
+                .map_err(|why| format!("{}: {why}", call.origin))?;
+        }
 
         if !batch.required.is_empty() {
             let required = batch
@@ -83,7 +98,9 @@ impl PostgresApplication {
                 })
                 .collect();
             let replace = match rows[0].mode {
-                ImportMode::Seed => return Err("unexpected seed in import".into()),
+                ImportMode::Seed | ImportMode::Invoke(_) => {
+                    return Err("expected a whole-row write".into());
+                }
                 ImportMode::Insert => false,
                 ImportMode::Upsert => true,
             };
@@ -101,6 +118,27 @@ impl PostgresApplication {
             }
         }
         tx.commit().await.map_err(database)
+    }
+
+    async fn invoke_import(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        call: &crate::plan::import::Call,
+    ) -> Result<()> {
+        let op = self.app.operation(
+            Occurrence::imported(&call.occurrence),
+            call.operation,
+            &call.key,
+            &call.args,
+        )?;
+        let decision = op
+            .execute(Step::in_document(self, tx))
+            .await?
+            .ok_or("missing transition subject")?;
+        if decision["applied"] != true {
+            return Err(format!("transition rejected ({})", decision["outcome"]));
+        }
+        Ok(())
     }
 }
 

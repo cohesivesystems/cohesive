@@ -2,9 +2,9 @@
 //! supplies scope, key selectors and references. No endpoint needs to expose a root.
 use super::{
     Bindings, Catalog, Check, Expr, Kind, Plan, Row, Shape, Value,
-    application::Application,
+    application::{Action, Application},
     entities::Entity,
-    expressions::Read,
+    expressions::{Field, Read},
     infra::{ImportField, ImportMode, ImportPlan},
     model::{Layout, enum_catalog},
     navigation::Path,
@@ -21,11 +21,21 @@ impl Plan {
             .and_then(|d| d.domain.entities.iter().find(|e| e.id == self.entity))
             .ok_or_else(|| "missing entity definition".into())
     }
+}
 
-    fn prepare_import(&self, root: usize, mapping: &ImportPlan, scope: &str) -> Check<Prepared> {
-        let entity = self.root_entity()?;
-        if mapping.subject.id != self.entity || mapping.subject.revision != entity.revision {
-            return Err(format!("{}: incompatible import contract", self.entity));
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoundCall {
+    operation: usize,
+    key: Path,
+    occurrence: Path,
+}
+
+impl Application {
+    fn prepare_import(&self, root: usize, mapping: &ImportPlan) -> Check<Prepared> {
+        let plan = self.root(root);
+        let entity = plan.root_entity()?;
+        if mapping.subject.id != plan.entity || mapping.subject.revision != entity.revision {
+            return Err(format!("{}: incompatible import contract", plan.entity));
         }
         let input = &mapping.input;
         let enums = enum_catalog(mapping.enums.clone())?;
@@ -37,8 +47,51 @@ impl Plan {
             }
             row.check_layout(&enums, Layout::Import)?;
         }
-        self.state.validate(&enums, false)?;
-        for (id, schema) in &self.enums {
+        let selector = |names: &Vec<String>| {
+            let (path, kind) = names.clone().resolve(input)?;
+            if kind != Kind::Text {
+                return Err("expected required text import selector".to_string());
+            }
+            Ok(path)
+        };
+        let mode = match &mapping.mode {
+            ImportMode::Invoke(call) => {
+                let target = &call.target;
+                let operation = self
+                    .ops
+                    .iter()
+                    .position(|op| {
+                        op.root == root
+                            && op.revision == target.revision
+                            && matches!(&op.action, Action::Command(p) if p.operation == target.id)
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "unknown import transition '{}@{}' on '{}'",
+                            target.id, target.revision, plan.entity
+                        )
+                    })?;
+                ImportMode::Invoke(Box::new(BoundCall {
+                    operation,
+                    key: selector(&call.key)?,
+                    occurrence: selector(&call.occurrence)?,
+                }))
+            }
+            ImportMode::Seed => ImportMode::Seed,
+            ImportMode::Insert => ImportMode::Insert,
+            ImportMode::Upsert => ImportMode::Upsert,
+        };
+        let (target, partition, catalog) = if let ImportMode::Invoke(call) = &mode {
+            let command = self.command(call.operation);
+            (command.command.clone(), None, &command.enums)
+        } else {
+            let (partition, _) = plan.state.resolve(&entity.partition)?;
+            let mut state = plan.state.clone();
+            state.0.remove(partition);
+            (state, Some(partition), &plan.enums)
+        };
+        target.validate(&enums, false)?;
+        for (id, schema) in catalog {
             if enums.get(id).is_some_and(|other| other != schema) {
                 return Err(format!("conflicting import enum '{id}'"));
             }
@@ -49,9 +102,6 @@ impl Plan {
 
         // Scope is injected after binding. The right row is unavailable
         // outside a lookup, including when evaluating its fallback.
-        let (partition, _) = self.state.resolve(&entity.partition)?;
-        let mut target = self.state.clone();
-        target.0.remove(partition);
         let source = Bindings {
             state: input,
             command: &Shape(vec![]),
@@ -76,20 +126,22 @@ impl Plan {
                 }
             })
         })?;
-        let (identity, _) = target.resolve(&entity.identity)?;
-        if !matches!(fields[identity].1, ImportField::Value(Expr::Entity(_))) {
-            return Err("import identity must come directly from the source".into());
+        if let Some(partition) = partition {
+            let (identity, _) = target.resolve(&entity.identity)?;
+            if !matches!(fields[identity].1, ImportField::Value(Expr::Entity(_))) {
+                return Err("import identity must come directly from the source".into());
+            }
+            fields.insert(
+                partition,
+                (
+                    entity.partition.clone(),
+                    ImportField::Value(Expr::Lit(Value::Text(self.partition.clone()))),
+                ),
+            );
         }
-        fields.insert(
-            partition,
-            (
-                entity.partition.clone(),
-                ImportField::Value(Expr::Lit(Value::Text(scope.to_owned()))),
-            ),
-        );
         Ok(Prepared {
             root,
-            mode: mapping.mode,
+            mode,
             collection: mapping.collection.clone(),
             sources: std::iter::once((mapping.collection.clone(), input.clone()))
                 .chain(mapping.relations.clone())
@@ -100,12 +152,12 @@ impl Plan {
     }
 }
 
-/// Fully resolved expressions in entity order, including trusted scope.
+/// Expressions in command order or entity order including trusted scope.
 /// The original declaration remains available for deployment inspection.
 #[derive(Clone)]
 pub(crate) struct Prepared {
     root: usize,
-    pub(crate) mode: ImportMode,
+    pub(crate) mode: ImportMode<Box<BoundCall>>,
     collection: String,
     sources: Vec<(String, Shape)>,
     enums: Catalog,
@@ -204,9 +256,20 @@ impl<'a> Snapshot<'a> {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Write {
     pub(crate) root: usize,
-    pub(crate) mode: ImportMode,
+    pub(crate) mode: ImportMode<Box<BoundCall>>,
     pub(crate) key: String,
     pub(crate) body: Json,
+}
+
+/// A fully validated command, kept as typed slots through execution.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Call {
+    pub(crate) root: usize,
+    pub(crate) operation: usize,
+    pub(crate) key: String,
+    pub(crate) occurrence: String,
+    pub(crate) args: Row,
+    pub(crate) origin: String,
 }
 
 /// References outside this document must be checked by the writer inside
@@ -214,6 +277,7 @@ pub(crate) struct Write {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Batch {
     pub(crate) rows: Vec<Write>,
+    pub(crate) calls: Vec<Call>,
     pub(crate) required: BTreeMap<(String, String), String>,
 }
 
@@ -229,7 +293,14 @@ impl Application {
             .iter()
             .any(|m| (m.mode == ImportMode::Seed) != fresh)
         {
-            return Err("cannot mix seed with insert or upsert".into());
+            return Err("cannot mix seed with installed imports".into());
+        }
+        let invokes = matches!(mappings[0].mode, ImportMode::Invoke(_));
+        if mappings
+            .iter()
+            .any(|m| matches!(m.mode, ImportMode::Invoke(_)) != invokes)
+        {
+            return Err("cannot mix invoke with whole-row writes".into());
         }
         if fresh && mappings.len() != self.roots.len() {
             return Err("expected one import per entity".into());
@@ -248,7 +319,7 @@ impl Application {
                 .ok_or("unknown, repeated or out-of-order import root")?;
             let plan = self.root(index);
             prepared.push(
-                plan.prepare_import(index, mapping, &self.partition)
+                self.prepare_import(index, mapping)
                     .map_err(|why| format!("{}: {why}", mapping.collection))?,
             );
             for (name, shape) in std::iter::once((&mapping.collection, &mapping.input))
@@ -331,6 +402,8 @@ impl Application {
             indexes: HashMap::new(),
         };
         let mut rows = Vec::new();
+        let mut calls = Vec::new();
+        let mut occurrences = BTreeSet::new();
         for mapping in mappings {
             let plan = self.root(mapping.root);
             let domain = plan.domain.as_ref().ok_or("missing import domain")?;
@@ -345,6 +418,31 @@ impl Application {
                             .map_err(|why| format!("{name}[{i}]: {field}: {why}"))
                     })
                     .collect::<Check<Row>>()?;
+                if let ImportMode::Invoke(call) = &mapping.mode {
+                    let origin = format!("{name}[{i}]");
+                    let select = |path: &Path| match path.read(source) {
+                        Value::Text(value) if (plan.valid_key)(value) => Ok(value),
+                        _ => Err(format!("{origin}: invalid subject or occurrence")),
+                    };
+                    let key = select(&call.key)?;
+                    let occurrence = select(&call.occurrence)?;
+                    if !occurrences.insert(occurrence) {
+                        return Err(format!("{origin}: duplicate import occurrence"));
+                    }
+                    let command = self.command(call.operation);
+                    command
+                        .check_projected_command(&row)
+                        .map_err(|why| format!("{origin}: {}: {why}", command.operation))?;
+                    calls.push(Call {
+                        root: mapping.root,
+                        operation: call.operation,
+                        key: key.clone(),
+                        occurrence: occurrence.clone(),
+                        args: row,
+                        origin,
+                    });
+                    continue;
+                }
                 if !plan.safe(&row) {
                     return Err(format!("{name}[{i}]: invalid stored key or state"));
                 }
@@ -376,12 +474,16 @@ impl Application {
             .into_iter()
             .map(|(mapping, plan, _, _, _, key, row)| Write {
                 root: mapping.root,
-                mode: mapping.mode,
+                mode: mapping.mode.clone(),
                 key,
                 body: json!(plan.state.object(&row)),
             })
             .collect();
-        Ok(Batch { rows, required })
+        Ok(Batch {
+            rows,
+            calls,
+            required,
+        })
     }
 }
 
@@ -468,6 +570,57 @@ mod tests {
                 .unwrap_err()
                 .contains("rates: missing or invalid array")
         );
+    }
+
+    #[test]
+    fn invoke_binds_exact_command_and_reuses_row_lookups() {
+        let (app, _, mut input, _) = fixture();
+        let original: Json = serde_json::from_str(include_str!("import_vectors.json")).unwrap();
+        // Retarget the line fixture's quantity lookup to the stock command.
+        // The subject and occurrence remain independent source selectors.
+        let mut plan = original[0][2].clone();
+        plan["subject"] = original[0][1]["subject"].clone();
+        plan["fields"] = json!([plan["fields"][3]]);
+        plan["mode"] = json!({"invoke":{
+            "target":{"id":"fulfillment/reserve","revision":2},
+            "key":["code"],"occurrence":["lineId"]
+        }});
+        let bind = |p| app.prepare_imports(&[serde_json::from_value(p).unwrap()]);
+        let prepared = bind(plan.clone()).unwrap();
+        input.as_object_mut().unwrap().remove("counts");
+        let batch = app
+            .import_rows(&prepared, &serde_json::to_vec(&input).unwrap())
+            .unwrap();
+        assert!(batch.rows.is_empty());
+        assert_eq!(batch.calls.len(), 2);
+        assert_eq!(batch.calls[0].key, "X");
+        assert_eq!(batch.calls[0].occurrence, "L1");
+        assert_eq!(batch.calls[0].args, vec![Value::Integer(3)]);
+        for (pointer, replacement, reason) in [
+            (
+                "/mode/invoke/target/revision",
+                json!(1),
+                "unknown import transition",
+            ),
+            (
+                "/mode/invoke/target",
+                json!({"id":"inventory/summary","revision":1}),
+                "unknown import transition",
+            ),
+            (
+                "/subject",
+                original[0][0]["subject"].clone(),
+                "unknown import transition",
+            ),
+            ("/mode/invoke/key", json!(["units"]), "required text"),
+            ("/mode/invoke/occurrence", json!([]), "empty path"),
+            ("/fields/0/0", json!("available"), "expected field"),
+        ] {
+            let mut forged = plan.clone();
+            *forged.pointer_mut(pointer).unwrap() = replacement;
+            let error = bind(forged).err().expect("invalid invocation admitted");
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]

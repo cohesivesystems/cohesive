@@ -290,8 +290,9 @@ alias is required for HTTP. The journal reserves
 `http:<admission name>` for each pair.
 
 [`dataImport`](design/Storage.md#import-projections) declares document arrays
-and how to seed a fresh store or [insert and upsert](design/Storage.md#write-policies)
-into an existing PostgreSQL installation. This works
+and how to seed a fresh store. An installed PostgreSQL store supports
+[insert and upsert](design/Storage.md#write-policies) and
+[transition invocations](design/Storage.md#transition-imports). This works
 even when the application exposes no JSON Lines endpoints. See the
 [fulfillment example](../rust/examples/fulfillment/README.md#declare-the-import)
 for a nested stock record and a product lookup.

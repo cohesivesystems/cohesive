@@ -56,6 +56,15 @@ private def commandSymbol {s : Schema} {root : Binding s} (op : Command root cmd
   let initial ← op.createIfAbsent.mapM (initialDefinition root)
   return ⟨doc.target, .command doc.definition initial⟩
 
+/-- Resolve a typed dependency against the owning module, including the
+initializer and decision semantics. No public endpoint is required. -/
+def EntityModule.resolveCommand {s : Schema} {root : Binding s} (m : EntityModule) (op : Command root cmd event result) :
+    Except String IR.Ref := do
+  let mut symbols : Symbols := {}
+  for .pack declared in m.transitions do
+    symbols ← register symbols (← commandSymbol declared)
+  resolve symbols (← commandSymbol op)
+
 private def querySymbol (q : IR.PointRead root) : Except String Symbol := do
   let (d, _) ← q.definition.run {}
   return ⟨d.target, .query d⟩

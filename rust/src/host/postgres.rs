@@ -1,5 +1,6 @@
 //! PostgreSQL interpretation for a single pinned application on an isolated
-//! database. Each command commits independently with an immutable receipt.
+//! database. Direct and workflow commands commit individually with a receipt.
+//! Offline invocations commit their receipts with the entire document.
 //! Catalog queries run in memory over one PostgreSQL statement snapshot,
 //! optionally combined with an explicitly independent remote observation.
 //! Automatic recovery retains serial observations. Direct commands always

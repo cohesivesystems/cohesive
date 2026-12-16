@@ -187,6 +187,13 @@ def splitField (id : Ident) (expected : String) : MacroM (Ident × Ident) := do
   return (mkIdentFrom id { scopes with name := root }.review,
           mkIdentFrom id (fields.foldl Name.append .anonymous))
 
+/-- Check the lexical owner before elaborating a required record path. -/
+def scopedPath (binder source : Ident) : MacroM Ident := do
+  let (receiver, path) ← splitField source "expected a scoped field selection"
+  unless binder.getId == receiver.getId do
+    Macro.throwErrorAt source s!"expected a field of '{binder.getId}'"
+  return path
+
 /-- Resolve the fixed left and optional right roots of a two-input expression. -/
 def lower (left : String) (right : Option String) (e : TSyntax `cohesiveExpr) :
     MacroM Term :=

@@ -1,3 +1,4 @@
+import Cohesive.Portable.Link
 import Cohesive.Portable.EntityLower
 import Cohesive.Portable.TransitionJson
 import Cohesive.Relations.MultiEnrichment
@@ -207,16 +208,40 @@ where
       if some name == entity.partition.directName then rest
       else .field name kind (omitScope rest)
 
-/-- Whole-row write policy. Initialization and installed-store writes
-have different coverage and reference requirements. -/
-inductive ImportMode where
+/-- A typed transition dependency and two source selectors. Occurrences
+identify logical requests across retries independently of subject identity. -/
+structure Invocation (entity : Entity s) (input : Shape) where
+  /-- Schema projected by the import. -/
+  {command : Schema}
+  /-- Transition event contracts. -/
+  {events : Events}
+  /-- Domain outcome contract. -/
+  {outcome : Contract}
+  /-- Application operation, independent of transport. -/
+  transition : Command (.declared entity) command events outcome
+  /-- Local entity identity within the trusted application scope. -/
+  key : Path input text
+  /-- Stable identity for this source operation. -/
+  occurrence : Path input text
+
+/-- Provision, write whole rows or invoke a command. Linking replaces
+the typed invocation with an exact reference and portable selectors. -/
+inductive ImportMode (I : Type) where
   /-- Provision a fresh store with all declared roots. -/
   | seed
   /-- Require the logical identity to be absent. -/
   | insert
   /-- Create a missing row or replace its complete state. -/
   | upsert
+  /-- Execute a transition and retain its original decision on retry. -/
+  | invoke : I → ImportMode I
   deriving BEq, Lean.ToJson
+
+/-- State writes omit scope. Invocations produce the command's fields only. -/
+abbrev ImportMode.output (entity : Entity s) {input : Shape} :
+    ImportMode (Invocation entity input) → Shape
+  | .invoke call => call.command.shape
+  | _ => importShape entity
 
 /-- One required array. The catalog names other raw arrays in the same
 document. No expression can read a projected row or a live repository. -/
@@ -231,16 +256,22 @@ structure Import where
   input : Shape
   /-- Named collections available to this projection. -/
   catalog : Shape
-  /-- Fields in target order, excluding trusted scope. -/
-  project : MultiEnrichment input catalog (importShape entity)
   /-- Write intent belongs to the deployment, never to input data. -/
-  mode : ImportMode := .seed
+  mode : ImportMode (Invocation entity input) := .seed
+  /-- Fields in the order required by the selected operation. -/
+  project : MultiEnrichment input catalog (mode.output entity)
+
+/-- Invoke a typed command for each row, in array order. -/
+def invokeFrom (collection : String) {entity : Entity s} {cmd : Schema}
+    (op : Command (.declared entity) cmd events outcome) {input catalog : Shape}
+    (key occurrence : Path input text) (project : MultiEnrichment input catalog cmd.shape) : Import :=
+  { collection, entity, input, catalog, mode := .invoke ⟨op, key, occurrence⟩, project }
 
 /-- Seed using single-row lookups over a typed catalog of document arrays.
 A missing match requires an explicit fallback. Multiple matches always fail. -/
 def seedWith (collection : String) (entity : Entity s) {input catalog : Shape}
     (project : MultiEnrichment input catalog (importShape entity)) : Import :=
-  { collection, entity, input, catalog, project }
+  { collection, entity, input, catalog, mode := .seed, project }
 
 /-- Import rows from a named array. With no explicit source or projection
 the input has the target's non-scope fields and uses the identity mapping. -/
@@ -264,10 +295,20 @@ inductive ImportField (F : Type) where
   | single : String → Wire.Expr F → Wire.Expr F → Option (Wire.Expr F) → ImportField F
   deriving Lean.ToJson
 
+/-- Resolved transition and required text paths into the source. -/
+structure ImportCall where
+  /-- Exact command identity. -/
+  target : IR.Ref
+  /-- Subject path segments. -/
+  key : List String
+  /-- Retry identity path segments. -/
+  occurrence : List String
+  deriving BEq, Lean.ToJson
+
 /-- Portable projection and write policy for one document array. -/
 structure ImportPlan where
   /-- Operation to execute for every projected row. -/
-  mode : ImportMode
+  mode : ImportMode ImportCall
   /-- Required JSON array. -/
   collection : String
   /-- Exact root and revision. -/
@@ -308,7 +349,7 @@ private def required : Shape → IR.Lower Unit
   | .field _ (.object child) rest => do required child; required rest
   | .field name _ _ => throw s!"{name}: expected a scalar or required record"
 
-private def Import.lower (i : Import) (sources : List (String × Shape)) : Except String ImportPlan := do
+private def Import.lower (i : Import) (m : EntityModule) (sources : List (String × Shape)) : Except String ImportPlan := do
   let build : IR.Lower ImportPlan := do
     let scope ← IR.direct i.entity.partition
     let identity ← IR.direct i.entity.identity
@@ -320,22 +361,34 @@ private def Import.lower (i : Import) (sources : List (String × Shape)) : Excep
     let lookups ← sources.mapM fun (name, row) => do
       required row
       pure (name, ← Wire.nestedFields row)
-    IR.admit false (importShape i.entity)
+    IR.admit false (i.mode.output i.entity)
     let fields ← columns i.project
-    unless fields.any (fun (name, expr) => name == identity && (expr matches .value (.entity _))) do
-      throw "import identity must come directly from the source"
-    return ⟨i.mode, i.collection, ⟨i.entity.id, i.entity.revision⟩, input, lookups,
+    let mode : ImportMode ImportCall ← match i.mode with
+      | .invoke call => do
+        let target ← ofExcept (m.resolveCommand call.transition)
+        pure (.invoke ⟨target, call.key.segments, call.occurrence.segments⟩)
+      | .seed => pure .seed
+      | .insert => pure .insert
+      | .upsert => pure .upsert
+    unless mode matches .invoke _ do
+      unless fields.any (fun (name, expr) => name == identity && (expr matches .value (.entity _))) do
+        throw "import identity must come directly from the source"
+    return ⟨mode, i.collection, ⟨i.entity.id, i.entity.revision⟩, input, lookups,
       (← get).toList.map Prod.snd, fields⟩
   return (← build.run {} |>.mapError (fun err => s!"{i.collection}: {err}")).1
 
 /-- A seed covers all roots and resolves all references in the document.
-Installed-store batches may target a subset and resolve references against
-installed rows. Both modes preserve application order and exact layouts. -/
+Installed-store batches may target a subset. Whole-row writes resolve
+references against installed rows. Invocation batches bind command contracts.
+All modes preserve application order and exact layouts. -/
 def planImports (app : Application) (imports : List Import) : Except String (List ImportPlan) := do
   if imports.isEmpty then return []
-  let fresh := imports.any (·.mode == .seed)
-  if fresh && imports.any (·.mode != .seed) then
-    throw "cannot mix seed with insert or upsert"
+  let fresh := imports.any (fun i => i.mode matches .seed)
+  if fresh && imports.any (fun i => !(i.mode matches .seed)) then
+    throw "cannot mix seed with installed imports"
+  if imports.any (fun i => i.mode matches .invoke _) &&
+      imports.any (fun i => !(i.mode matches .invoke _)) then
+    throw "cannot mix invoke with whole-row writes"
   if fresh && imports.length != app.entities.length then throw "expected one import per entity"
   let mut plans : Array ImportPlan := #[]
   let mut layouts : Std.TreeMap String Shape := {}
@@ -359,7 +412,7 @@ def planImports (app : Application) (imports : List Import) : Except String (Lis
     unless expected == actual do
       throw s!"{i.collection}: conflicting import contract"
     let sources ← relations i.catalog
-    let plan ← i.lower sources
+    let plan ← i.lower m sources
     for (name, row) in (i.collection, i.input) :: sources do
       if let some prior := layouts.get? name then
         unless prior == row do throw s!"{name}: conflicting import layout"

@@ -433,8 +433,8 @@ Each evaluated intermediate must fit a signed 64-bit integer.
 [Lean](../../../lean/Cohesive/Storage.lean) checks the target contracts, keys
 and coverage and emits a complete mapping in root and field order.
 [Rust](../../src/plan/import.rs) checks the mapping at admission and validates
-every row against the admitted schema, refinements and invariant. Duplicate
-members, unexpected columns and duplicate identities fail before storage
+each whole-row write against the admitted schema, refinements and invariant.
+Duplicate members, unexpected columns and duplicate whole-row identities fail before storage
 writes. Seeds must resolve references inside the document. Forward
 references work.
 
@@ -499,6 +499,37 @@ This operation blocks other entity writes during publication. It bypasses
 transitions and emits no events or receipts. See the
 [write policies](../../../lean/design/Storage.md#write-policies) and
 [import regression suite](imports.py) for concurrency and rollback details.
+
+## Invoke a transition for each row
+
+[Invoke.lean](../../../lean/Examples/Invoke.lean) reuses the fulfillment
+command. The source line supplies a SKU, an occurrence ID and the quantity.
+
+```lean
+def stockRequests := dataImport {
+  sources { lines : collection ReservationInput }
+  invoke takeStock from lines as line on line.sku occurrence line.id {
+    quantity := line.quantity
+  }
+}
+```
+
+With the benchmark application already installed and stock for SKU A,
+run from the Lean directory with the same primary database setting.
+
+```sh
+cohesive deployment Examples/Invoke.lean requests.cohesive
+echo '{"lines":[{"id":"request-1","orderId":"O","sku":"A","quantity":1}]}' > requests.json
+COHESIVE_SETUP=1 cohesive-runtime import requests.cohesive requests.json
+```
+
+This reserves stock only. The source schema requires `orderId`, but the
+stock command does not use it or create a reservation row. Use a fresh ID
+for each intended change. Repeating a committed request returns its stored
+decision internally without deducting stock again. A changed quantity
+under that ID or a refusal for insufficient stock aborts the document.
+See [transition imports](../../../lean/design/Storage.md#transition-imports)
+for execution order, receipt retention and transaction limits.
 
 ## Run the service
 

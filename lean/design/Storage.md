@@ -164,8 +164,9 @@ checks registered sources by name. The [mapping builder](../../src/Cohesive.Rela
 checks ownership of typed paths. Here Lean resolves aliases and checks
 source names during elaboration, before linking the entity contracts.
 JSON keys are case sensitive, unlike the C# source registry. This profile
-has no source callbacks or skip-existing policy. These administrative
-writes never invoke transitions, emit events or create command receipts.
+has no source callbacks or skip-existing policy. Whole-row
+writes bypass transitions, events and command receipts. Use `invoke` when
+the application must decide whether a change is allowed.
 
 The syntax expands to ordinary [storage imports](../Cohesive/Storage.lean).
 Keep `seedFrom` with a named `Mapping` or `seedWith` with a named
@@ -190,11 +191,11 @@ invalid enums or arithmetic overflow reject the whole import before writes.
 | `seed` | Fresh | Refuse another initialization | Create |
 | `insert` | Installed | Reject the document | Create |
 | `upsert` | Installed | Replace all projected state | Create |
+| `invoke` | Installed | Run a present-subject command | Requires a create-if-absent command |
 
 A seed must cover every root. An installed-store document can combine
 inserts and upserts for a subset of roots. The compiler rejects mixing
-these operations with seed. Duplicate identities within the input always
-fail. Unmentioned entities and rows remain unchanged.
+these operations with seed. Duplicate identities in whole-row writes fail. Unmentioned entities and rows remain unchanged.
 
 [Delivery](../Examples/Import.lean) updates inventory and creates reservations
 against the installed fulfillment application. The deployment fingerprint
@@ -224,6 +225,59 @@ replacement without caller-supplied version tokens. The C#
 can replace a document conditionally. The Rust Cosmos profile has immutable
 seed membership and independent publication. Lean and Rust reject installed
 imports on mixed deployments. Seed retains its separate provisioning limits.
+
+### Transition imports
+
+[Stock requests](../Examples/Invoke.lean) projects each line into the
+`takeStock` command. The key and occurrence must select required text
+fields of the source. The projection can use the same arithmetic, nested
+paths and relational lookups as a whole-row write. It supplies all command
+fields, in declaration order. The operator supplies the deployment and the
+trusted scope. The input cannot choose an operation or a partition.
+
+Lean compares the command definition and initializer against its owning
+entity module before emitting the exact target. Rust checks the root,
+operation revision, selectors and projected field types before connecting.
+The existing deployment profile can still read whole-row mappings. Hosts
+without the new variant reject `invoke`.
+
+Use a separate invocation document, with at most one transition mapping
+per entity. The host validates all inputs before starting the transaction.
+It acquires the same gates and maintenance locks as installed row writes,
+then runs commands in application root order and source array order.
+Multiple requests can address one subject. Each sees previous writes in
+the transaction. The command owns subject existence, domain guards,
+invariants and reference behavior. Imported commands have the same
+semantics as direct commands, including creation via a registered
+initializer. They do not run the whole-row reference preflight.
+
+Each occurrence ID must be stable and unique across imports in this store.
+Use a durable source ID, distinct for each intended change. Duplicates
+within a document fail. An already committed occurrence replays only for
+the same root, key, operation and normalized payload. The store pin fixes
+the application revision and partition. Workflow, direct, initializer and
+import receipts use disjoint step numbers. A retry can include old and new
+occurrences. Idempotency applies to individual commands, not the file.
+
+A missing subject, rejected decision, conflicting occurrence or database
+failure before commit aborts all new writes and receipts. A rejected
+document can be corrected and retried. After an uncertain commit, resend
+the original occurrences. Successful receipts preserve the decision,
+including events. The importer does not dispatch events or initiate
+external requests. This is a trusted offline operation gated by
+`COHESIVE_SETUP=1`, without per-row user authorization.
+
+The C# [direct executor](../../src/Cohesive.Storage/DirectTransitionExecutor.cs)
+and [receipt tests](../../src/Cohesive.Tests/ExecutionKernel/DirectTransitionExecutorTests.cs)
+motivate intent checks and replay after later changes. Direct execution
+can retain a rejection independently. This import rolls back the entire
+document on rejection. The C# [staged importer proposal](https://github.com/cohesivesystems/cohesive/pull/1019)
+uses a cursor and a bounded atomic process per staged row. Here a single
+PostgreSQL transaction covers a bounded in-memory document. There is no
+cursor, background worker or pause/resume protocol. The separate
+[process transaction work](https://github.com/cohesivesystems/cohesive/issues/1035)
+covers isolation declarations and verification of participation across
+queries and transitions. Durable Rust workflow steps still commit individually.
 
 ### Relational imports
 

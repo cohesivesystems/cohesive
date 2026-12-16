@@ -123,7 +123,7 @@ private def refreshStock := dataImport {
 }
 #guard (realize service { localInfra with imports := refreshStock }).assurance.toOption.isSome
 #guard failure (realize service { mixedInfra with imports := refreshStock }).assurance ==
-  some "insert and upsert require a single PostgreSQL authority"
+  some "insert, upsert and invoke require a single PostgreSQL authority"
 #guard !checkImports (localInfra.imports.drop 1)
 #guard !checkImports (seedFrom "inventory" Order :: localInfra.imports.drop 1)
 

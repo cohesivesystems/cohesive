@@ -325,7 +325,7 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
   -- The Cosmos profile fixes its membership at installation. An installed
   -- batch requires one transaction for both references and writes.
   if imports.any (·.mode != .seed) && routes.any (fun (_, r) => r matches .cosmos _) then
-    throw "insert and upsert require a single PostgreSQL authority"
+    throw "insert, upsert and invoke require a single PostgreSQL authority"
   return ({ d.infrastructure with placements, imports }, ws)
 
 /-- Compile the static part of the assurance report independently of live observations. -/

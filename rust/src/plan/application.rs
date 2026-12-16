@@ -52,6 +52,9 @@ pub(crate) struct Receipts {
 }
 
 pub(crate) struct Operation {
+    // Deployment imports link after the endpoint linker has been dropped.
+    #[cfg(feature = "databases")]
+    pub(super) revision: u64,
     pub(crate) root: usize,
     pub(crate) action: Action,
 }
@@ -146,7 +149,12 @@ impl Linker {
         {
             return Err(format!("duplicate operation '{}'", target.id));
         }
-        self.ops.push(Operation { root, action });
+        self.ops.push(Operation {
+            root,
+            action,
+            #[cfg(feature = "databases")]
+            revision: target.revision,
+        });
         Ok(())
     }
 
@@ -762,7 +770,11 @@ impl Application {
     }
 
     pub(crate) fn root(&self, root: usize) -> &Plan {
-        let Action::Command(plan) = &self.ops[self.roots[root]].action else {
+        self.command(self.roots[root])
+    }
+
+    pub(super) fn command(&self, index: usize) -> &Plan {
+        let Action::Command(plan) = &self.ops[index].action else {
             unreachable!("root command")
         };
         plan

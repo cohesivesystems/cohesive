@@ -138,4 +138,45 @@ example : List Import := dataImport {
   update Order from sales
 }
 
+private def calls (op : Portable.Command (.declared InventoryItem) Adjustment
+    [StockReserved, StockDepleted] (enumeration ReserveResult)) := dataImport {
+  sources { lines : collection ReservationInput }
+  invoke op from lines as line on line.sku occurrence line.id {
+    quantity := line.quantity
+  }
+}
+
+#guard (planImports service (calls takeStock)).toOption.any fun plans =>
+  plans.map ImportPlan.mode == [.invoke ⟨⟨takeStock.id, takeStock.revision⟩, ["sku"], ["id"]⟩]
+#guard (planImports service (calls { takeStock with revision := 99 })).toOption.isNone
+#guard (planImports service (calls { takeStock with id := "missing" })).toOption.isNone
+#guard (planImports service (calls takeStock ++ changes.take 1)).toOption.isNone
+
+-- Reusing the ID and revision cannot substitute a different decision.
+open scoped Cohesive.TransitionSyntax in
+private def altered : Portable.Transition InventoryItem Adjustment ReserveResult
+    [StockReserved, StockDepleted] :=
+  transition "fulfillment/reserve" 2 fun _item _cmd => do
+    return .insufficient
+
+#guard (planImports service (calls altered)).toOption.isNone
+
+example : True := by
+  fail_if_success
+    let _ := dataImport {
+      sources { lines : collection ReservationInput }
+      invoke takeStock from lines as x on x.quantity occurrence x.id { quantity := x.quantity }
+    }
+  fail_if_success
+    let _ := dataImport {
+      sources { lines : collection ReservationInput }
+      invoke takeStock from lines as x on x.sku occurrence x.quantity { quantity := x.quantity }
+    }
+  fail_if_success
+    let _ := dataImport {
+      sources { lines : collection ReservationInput }
+      invoke takeStock from lines as x on x.sku occurrence x.id { available := x.quantity }
+    }
+  trivial
+
 end DataImportTests
