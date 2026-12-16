@@ -24,7 +24,13 @@ public sealed partial class PostgresPersistenceRegistration
     public IAtomicProcessBinding BindAtomic<TInput, TResult>(Process<TInput, TResult> process,
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph = null,
-        Action<EntityDefinition>? validateResource = null)
+        Action<EntityDefinition>? validateResource = null) =>
+        BindAtomicCore(process, scope, dependencies, authorizeResource, shapeGraph, validateResource, null);
+
+    internal IAtomicProcessBinding BindAtomicCore<TInput, TResult>(Process<TInput, TResult> process,
+        InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph,
+        Action<EntityDefinition>? validateResource, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit)
     {
         ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(scope);
@@ -46,7 +52,7 @@ public sealed partial class PostgresPersistenceRegistration
             nonEmittingOperations: participants));
         if (!compilation.IsSuccessful)
             throw new PostgresAtomicProcessException(compilation.Validation);
-        var binding = new AtomicBinding(runtime.DataSource, scope, operations, compilation.Plan!);
+        var binding = new AtomicBinding(runtime.DataSource, scope, operations, compilation.Plan!, admit);
         // Fail at registration, even for consumers that defer constructing their executor.
         _ = EphemeralProcessExecutor.BindAtomic(binding);
         return binding;
@@ -148,7 +154,7 @@ public sealed partial class PostgresPersistenceRegistration
     }
 
     sealed class AtomicBinding(NpgsqlDataSource source, InteractionAuthorityScope scope, Participants operations,
-        CompiledProcessPlan plan) : IAtomicProcessBinding
+        CompiledProcessPlan plan, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit) : IAtomicProcessBinding
     {
         public CompiledProcessPlan Plan => plan;
         public InteractionAuthorityScope Scope => scope;
@@ -180,6 +186,8 @@ public sealed partial class PostgresPersistenceRegistration
             try
             {
                 var tx = await connection.BeginTransactionAsync(isolation, context.CancellationToken).ConfigureAwait(false);
+                if (admit is not null)
+                    await admit(context, tx).ConfigureAwait(false);
                 return new Session(connection, tx, operations);
             }
             catch

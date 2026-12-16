@@ -187,6 +187,9 @@ public sealed partial class ServiceRuntime
         internal ServiceBinding Binding => Resolution.Value;
     }
     readonly IServiceInvocationAuthorization authorization;
+
+    /// <summary>True when authorization denials must conceal results even after HTTP preflight.</summary>
+    public bool UsesCurrentMembership => authorization is IdentityServiceInvocationAuthorization { Directory: not null };
     readonly IServiceInvocationAuthorization discoveryAuthorization;
     readonly ExecutionDefinitionReference definitionReference;
 

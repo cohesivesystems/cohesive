@@ -127,3 +127,22 @@ and how to attribute delivery without forwarding the caller credential. Then exe
 sites, delegated actors, overlapping grants and bounded decision evidence. Preserve one interpretation
 of authorization when adding policy administration or audit views. Keep the stable identity shape
 graph and existing principal types usable by consumers that only need context and directory lookup.
+
+
+## Revocable membership for atomic subject services
+
+Use one authoritative effective membership row per **user, scope kind and site** on the command database. The host still authenticates the actor and chooses a trusted scope. Install `PostgresMembershipDirectory.SchemaSql` with the database owner during migration, then use the same primary NpgsqlDataSource as the service.
+
+```csharp
+var directory = new PostgresMembershipDirectory(source);
+var access = new IdentityServiceInvocationAuthorization("warehouse", new("Site"), directory);
+// Pass access: access to Subjects(...). BindAtomic uses the same service policy for all four operations.
+```
+
+A site selection is required even with no permission claims. For a fixed site use `ClaimsIdentityContextResolver` with `SelectScopeWithoutGrants = true`. The directory policy ignores all permission claims. Do not union subjects or use this policy for delegation. Existing policies without a directory retain grant semantics.
+
+The staffing authority owns `cohesive_identity.membership(actor, scope_kind, scope_id, active, capabilities)`. Insert or update effective capabilities there. Disable or delete to revoke. Principal or site suspension must disable affected memberships in the same commit. No asynchronous mirror, lagging replica or cached entitlement is safe here. Preserve the primary key and revision trigger across migrations. Never reset the sequence or restore an older authority under live requests. Use one primary, a trusted schema owner and separate administration privileges. Command connections require SELECT and permission to lock the membership row (PostgreSQL requires UPDATE privilege on at least one column for FOR SHARE).
+
+HTTP preflight precedes input decoding. Missing permission yields 403. With authentication followed by UseRequestOperationContext and then authorization, an unavailable or ambiguous lookup yields an empty 503. Cancellation propagates. Reads bracket the data snapshot with the same non-reusable membership revision. An intervening edit can conservatively deny a read even if both revisions grant it. Atomic commands recheck under FOR SHARE before the first domain operation. A concurrent editor must commit first or wait for the command transaction. Higher isolation may abort a conflicting transaction. Never treat such an abort as successful admission. Transaction-local settings cohesive.actor, cohesive.operation and cohesive.membership_revision are available for audit triggers only.
+
+This guarantee covers atomic subject services bound to the participating provider. A directory lookup alone cannot protect arbitrary writes. Separately authorized background work continues from committed intents without the requesting employee's credential.

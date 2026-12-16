@@ -9,6 +9,9 @@ namespace Cohesive.Api.Execution.Services;
 /// <summary>A persistence target that can realize a whole Process in one transaction.</summary>
 public interface IAtomicServicePersistence : IServicePersistence
 {
+    /// <summary>Whether binding verifies and enlists the current membership authority in the command transaction.</summary>
+    bool SupportsCurrentMembership => false;
+
     /// <summary>Prepare the exact model with its generated dependencies and locked resource checks.</summary>
     IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
         InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization);
@@ -139,6 +142,9 @@ public sealed class ServiceSubjectApi<T> where T : struct, Enum
         if (storage is not IAtomicServicePersistence target)
             throw ServiceBindingValidationException.Error("services.binding.atomicityUnsupported",
                 $"Operation '{OperationId}' requires a transactional persistence target.", "/bindings/process");
+        if (authorization is IdentityServiceInvocationAuthorization { Directory: not null } && !target.SupportsCurrentMembership)
+            throw ServiceBindingValidationException.Error("services.binding.membershipUnsupported",
+                "Atomic commands require a transactionally enlisted membership directory.", "/bindings/process");
         var binding = process.Bind(target, scope, Operation, authorization);
         if (binding.Scope != scope)
             throw ServiceBindingValidationException.Error("services.binding.scopeMismatch",

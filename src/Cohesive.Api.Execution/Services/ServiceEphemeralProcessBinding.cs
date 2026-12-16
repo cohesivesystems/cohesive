@@ -125,6 +125,10 @@ public sealed partial class ServiceRuntime
             }
             return new(kind, execution, decision.Diagnostics, evidence.Complete(kind));
         }
+        catch (Cohesive.Identity.MembershipDeniedException) when (binding.AtomicScope is not null)
+        {
+            return Reject(ApiResultKind.Forbidden, "services.authorization.denied", "Current membership denied admission.");
+        }
         catch (EphemeralProcessExecutionException exception) when (binding.AtomicScope is not null
             && exception.InnerException is UnauthorizedAccessException)
         {

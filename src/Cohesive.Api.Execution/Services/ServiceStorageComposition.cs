@@ -221,6 +221,8 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
 
     sealed class Persistence(ServiceStorageComposition owner, IServicePersistence[] sources) : IAtomicServicePersistence
     {
+        public bool SupportsCurrentMembership => true;
+
         public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
             InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization)
         {
@@ -230,6 +232,8 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
             var target = owner.SelectAtomicOwner(operation.Id, required, owner.repositories);
             if (sources[target] is not IAtomicServicePersistence atomic)
                 throw Failure("services.binding.atomicityUnsupported", $"Command '{operation.Id}' requires one transactional provider.");
+            if (authorization is IdentityServiceInvocationAuthorization { Directory: not null } && !atomic.SupportsCurrentMembership)
+                throw Failure("services.binding.membershipUnsupported", $"Command '{operation.Id}' cannot enlist its membership authority.");
             return atomic.BindAtomic(model, scope, operation, authorization);
         }
 

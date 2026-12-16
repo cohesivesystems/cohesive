@@ -477,6 +477,9 @@ public static partial class ServiceEndpointRouteBuilderExtensions
                         ?? throw new InvalidOperationException("Completed Process returned no public value.");
                     return respond(readOutput(value)!);
                 }
+                if (result.Kind == ApiResultKind.Forbidden &&
+                    runtime.UsesCurrentMembership)
+                    return Results.StatusCode(StatusCodes.Status403Forbidden);
                 // Failed execution carries internal evidence; classifier rejections contain only selected public diagnostics.
                 if (result.Kind == ApiResultKind.DomainError && result.Outcome is not null)
                     return Uncertain(ApiResultKind.DomainError);

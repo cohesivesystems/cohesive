@@ -56,12 +56,24 @@ public static class PostgresServicePersistenceExtensions
 
     sealed class ServicePersistence(PostgresPersistenceRegistration persistence, PostgresTransitionReceiptStorage? receipts, PostgresEntityHistoryStorage? stateHistory, PostgresEntityOutboxStorage? outbox) : IAtomicServicePersistence
     {
+        public bool SupportsCurrentMembership => true;
+
         public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
             InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization)
         {
             // The local transaction path cannot yet enlist these repository attachments.
             if (receipts is not null || stateHistory is not null || outbox is not null)
                 throw new NotSupportedException("Atomic PostgreSQL processes cannot bypass configured receipts, history or outbox storage.");
+            if (authorization is IdentityServiceInvocationAuthorization { Directory: { } directory } policy)
+            {
+                if (directory is not PostgresMembershipDirectory postgres ||
+                    !ReferenceEquals(postgres.Source, persistence.Runtime.DataSource))
+                    throw new NotSupportedException("Current membership requires the same PostgreSQL data source as the command.");
+                return persistence.BindAtomicCore(model.Definition, scope, model.Dependencies,
+                    (_, snapshot) => ValueTask.FromResult(policy.Owns(snapshot, scope.Tenant!)), null,
+                    entity => policy.ValidateResource(operation, entity),
+                    (context, tx) => postgres.AdmitAsync(context, tx, policy, operation, scope.Tenant!));
+            }
             return persistence.BindAtomic(model.Definition, scope, model.Dependencies,
                 (context, snapshot) => authorization.AuthorizeResourceAsync(context, operation, snapshot),
                 validateResource: entity => authorization.ValidateResource(operation, entity));
