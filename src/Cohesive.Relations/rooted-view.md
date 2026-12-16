@@ -88,8 +88,11 @@ as `Field` and `Collection`. No projection delegate runs on each document.
 
 Use `PreviewAsync` on the same relation you pass to `Open`. It runs derived
 acquisition (including filters and composite joins), child correlation and
-projection against immutable sample rows. Register each physical input once.
-Use `.Add<Product>()` for an empty Product table. No connection is needed.
+projection against immutable sample rows. Each `Add<T>` registers a whole
+table. Call it once per physical row type. Pass all rows together with
+`.Add(first, second)` or `.Add(rows.ToArray())`. Repeating `Add` for the same
+type throws, even after an empty registration. Use `.Add<Product>()` only
+when that table is empty. No connection is needed.
 
 ```csharp
 using Cohesive.Relations.Authoring;
