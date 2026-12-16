@@ -331,8 +331,7 @@ public sealed record EntityDefinition
     {
         ArgumentNullException.ThrowIfNull(state);
         ValidateObservation(state.Observation);
-        var validated = CreateState(state.Snapshot);
-        new EntityStateInterpreter(this).ValidateState(state.EntityId.Value, validated);
+        EntityStateInterpreter.For(this).ValidateState(state.EntityId.Value, state);
     }
 
     void ValidateStateValues(IReadOnlyDictionary<string, ObservationValue> values, StateValidationPlan validationPlan)
@@ -445,7 +444,7 @@ public sealed record EntityDefinition
         try
         {
             if (plan.HasComputedFields)
-                value = new EntityStateInterpreter(this).NormalizeStateValues(entityId.Value, value);
+                value = EntityStateInterpreter.For(this).NormalizeStateValues(entityId.Value, value);
             observation = Observation.Create(StateShape, value);
         }
         catch (ArgumentException exception)
