@@ -96,6 +96,16 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
     public WorkspaceResult<WorkspacePage<WorkspaceSubject>> Resolve(string query, string expectedSnapshot, int offset = 0, int limit = 20)
         => Invoke(() => workspace.Resolve(query, expectedSnapshot, offset, limit));
 
+    [McpServerTool(Name = "explain", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Summarize one exact id, its exported behavior, consumers, sources and freshness. Follow nextOffset with the same snapshot or use inspect for omitted details.")]
+    public ExplanationPage Explain(string id, string expectedSnapshot, [Range(0, int.MaxValue)] int offset = 0,
+        [Range(1024, WorkspaceExplanation.MaximumBytes)] int bytes = WorkspaceExplanation.DefaultBytes)
+        => Invoke(() =>
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(expectedSnapshot);
+            return WorkspaceExplanation.Explain(workspace, id, expectedSnapshot, offset, bytes);
+        });
+
     [McpServerTool(Name = "inspect", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Read original domain semantics or explicitly scoped inspection projections and sourceMappings with optional repository-relative line spans by exact definition identity. pointer is an RFC 6901 path in the complete document; empty selects the root. Large values return child pointers. Child offset/limit and sourceOffset/sourceLimit page independently. Edit owning source, never this derived JSON.")]
     public WorkspaceResult<WorkspaceInspection> Inspect(string id, string expectedSnapshot, string pointer = "", int offset = 0, int limit = 20, int sourceOffset = 0, int sourceLimit = 20)

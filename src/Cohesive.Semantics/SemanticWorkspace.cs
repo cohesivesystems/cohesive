@@ -462,6 +462,7 @@ public sealed class SemanticWorkspace
             JsonSerializer.Deserialize<JsonElement>(ExecutionDefinitionJsonSerializer.Serialize(document)), document.Metadata.Provenance.Source,
             document.Metadata.SourceMap, integrity, available, null, hasReader && additionalReferences is null && document.Extensions.IsDefaultOrEmpty)
         {
+            Execution = document,
             ValidateDomain = Validate,
             ReadDependencies = hasReader || additionalReferences is not null ? () =>
             {
@@ -472,6 +473,16 @@ public sealed class SemanticWorkspace
             } : null
         };
     }
+
+    // A single integrity-checked snapshot supplies the subject, reverse edges and freshness.
+    internal WorkspaceResult<T> InspectSubject<T>(string id, string? expectedSnapshot,
+        Func<WorkspaceDocument, ImmutableArray<WorkspaceReference>, int, T> project) =>
+        Read(expectedSnapshot, snapshot =>
+        {
+            var subject = FindDocument(snapshot, id);
+            var graph = Graph(snapshot);
+            return project(subject, graph.Edges, graph.Incomplete.Length);
+        });
 
     static WorkspaceSubject Subject(WorkspaceDocument d) => new(d.Reference.DefinitionId.Value, d.Kind,
         d.DisplayName, d.Reference.Fingerprint?.Value ?? "", d.Source?.Reference ?? "");

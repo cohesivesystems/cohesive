@@ -340,3 +340,13 @@ keep the host's existing `Microsoft.AspNetCore.App` framework reference in the
 console project. This supplies the shared framework dependencies that such a feed
 can omit. The example runs with the published adapter package alone when its full
 NuGet dependency closure is available.
+
+## Explain an exported definition
+
+Call `explain(id: "orders/cancel", expectedSnapshot)` after resolving an exact ID.
+This uses the same reader as [the CLI](../../Cohesive.Sdk.Cli/README.md#read-an-exported-application).
+The 2,048-byte default applies to the compact JSON page, excluding JSON-RPC framing.
+Pass `offset: nextOffset` with the same snapshot for more facts, or raise `bytes` up to
+16,384 for an oversized fact. Use `inspect` for omitted details and re-export stale
+inputs. Unavailable sources and incomplete reference coverage are explicit. A summary
+cannot establish what unexported handlers, database bindings or running services do.
