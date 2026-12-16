@@ -173,7 +173,7 @@ public static class TransitionReferenceInterpreter
 
         // A creation can return without a read, patch, emission or movement. Only
         // the path that produces one needs storage. Trace every occurrence separately.
-        Dictionary<FieldPath, PortableExpressionValue>? candidate;
+        Dictionary<FieldPath, PortableExpressionValue>? candidateIndex;
         OrderedDictionary<TransitionObservationAccess, PortableValue>? observedReads;
         List<TransitionExecutedPatch>? changedPatches;
         List<TransitionEmissionIntent>? emissions;
@@ -495,7 +495,6 @@ public static class TransitionReferenceInterpreter
                     $"Patch operation '{update.Operation.GetType().Name}' is unsupported.",
                     update.Id)
             };
-            WriteCandidate(executed.Path, PortableExpressionValue.FromPortable(executed.After));
             RecordPatch(executed, TransitionTraceEventKind.PatchExecuted);
             return null;
         }
@@ -797,7 +796,6 @@ public static class TransitionReferenceInterpreter
                     new EvaluatedSetTransitionPatch(assignment.Value),
                     before.ToPortable(assignment.Value.Contract),
                     assignment.Value);
-                WriteCandidate(assignment.Path, PortableExpressionValue.FromPortable(assignment.Value));
                 assignments.Add(executed);
                 RecordPatch(executed, TransitionTraceEventKind.PatchExecuted);
             }
@@ -865,7 +863,6 @@ public static class TransitionReferenceInterpreter
                     new EvaluatedSetTransitionPatch(after),
                     before.ToPortable(derived.Contract),
                     after);
-                WriteCandidate(derived.Path, PortableExpressionValue.FromPortable(after));
                 if (executed.Changed)
                     changed.Add(executed.Path);
                 RecordPatch(executed, TransitionTraceEventKind.DerivedFieldRecomputed);
@@ -1051,8 +1048,31 @@ public static class TransitionReferenceInterpreter
 
         PortableExpressionValue ReadCandidate(FieldPath path, ExecutionNodeId node)
         {
-            if (candidate is null)
+            // The commit list already holds the candidate until a no-op or a
+            // reconstruction needs an index. Bound linear lookup to short patches.
+            const int scanLimit = 4;
+            if (candidateIndex is null)
+            {
+                if (changedPatches is null)
+                    return ReadOriginal(TransitionObservationAccess.At(path), node);
+                if (changedPatches.Count > scanLimit)
+                    return ReadIndexedCandidate(path, node);
+                for (var i = changedPatches.Count - 1; i >= 0; i--)
+                {
+                    var patch = changedPatches[i];
+                    if (patch.Path == path)
+                        return PortableExpressionValue.FromPortable(patch.After);
+                    if (patch.Path.Segments.Length != path.Segments.Length && patch.Path.Overlaps(path))
+                        return ReadIndexedCandidate(path, node);
+                }
                 return ReadOriginal(TransitionObservationAccess.At(path), node);
+            }
+            return ReadIndexedCandidate(path, node);
+        }
+
+        PortableExpressionValue ReadIndexedCandidate(FieldPath path, ExecutionNodeId node)
+        {
+            var candidate = IndexCandidate();
             if (candidate.TryGetValue(path, out var exact))
                 return exact;
 
@@ -1095,23 +1115,33 @@ public static class TransitionReferenceInterpreter
         {
             var original = ReadOriginal(TransitionObservationAccess.Whole, node);
             var aggregate = original.RequireObservation("candidate-state reconstruction");
-            if (candidate is null)
+            if (candidateIndex is null && changedPatches is null)
                 return PortableExpressionValue.FromObservation(aggregate);
-            foreach (var entry in candidate.OrderBy(
+            foreach (var entry in IndexCandidate().OrderBy(
                          static entry => entry.Key,
                          TransitionStructuralOrdering.FieldPaths))
                 aggregate = aggregate.WithField(entry.Key, entry.Value.RequireObservation("candidate-state reconstruction"));
             return PortableExpressionValue.FromObservation(aggregate);
         }
 
-        void WriteCandidate(FieldPath path, PortableExpressionValue value) => (candidate ??= [])[path] = value;
+        Dictionary<FieldPath, PortableExpressionValue> IndexCandidate()
+        {
+            if (candidateIndex is not null)
+                return candidateIndex;
+
+            candidateIndex = new(changedPatches?.Count ?? 0);
+            if (changedPatches is not null)
+                foreach (var patch in changedPatches)
+                    candidateIndex[patch.Path] = PortableExpressionValue.FromPortable(patch.After);
+            return candidateIndex;
+        }
 
         PortableExpressionValue ReadOriginal(
             TransitionObservationAccess access,
             ExecutionNodeId node)
         {
             // Only the immutable original frame is shared within this decision. Candidate
-            // writes use their own map and fresh commit evidence must always be resolved anew.
+            // writes stay separate and fresh commit evidence must always be resolved anew.
             if (observedReads is null || !observedReads.TryGetValue(access, out var portable))
             {
                 if (!TryResolveFrame(observation, access, out portable))
@@ -1470,8 +1500,11 @@ public static class TransitionReferenceInterpreter
 
         void RecordPatch(TransitionExecutedPatch patch, TransitionTraceEventKind kind)
         {
-            // No-ops remain in execution evidence but never enter the commit patch.
+            // Even an unchanged write must satisfy later candidate reads without
+            // adding another original read. It cannot live in the commit list.
             var changed = patch.Changed;
+            if (!changed || candidateIndex is not null)
+                IndexCandidate()[patch.Path] = PortableExpressionValue.FromPortable(patch.After);
             if (changed)
                 (changedPatches ??= []).Add(patch);
             AddTrace(kind, patch.Node, path: patch.Path, before: patch.Before, after: patch.After, changed: changed);

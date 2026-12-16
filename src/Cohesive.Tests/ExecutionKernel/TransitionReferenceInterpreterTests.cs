@@ -460,6 +460,70 @@ public sealed class TransitionReferenceInterpreterTests
         Assert.Empty(conflict.Patch);
     }
 
+    [Theory]
+    [InlineData(2, -1)]
+    [InlineData(3, 1)]
+    [InlineData(4, -1)]
+    [InlineData(6, -1)]
+    public void CandidateReadsPreserveWritesAndEvidenceAcrossIndexCreation(int count, int unchanged)
+    {
+        var names = Enumerable.Range(0, count).Select(i => $"value{i}").ToArray();
+        var observation = ObjectContract([.. names.Select(name => new ObjectFieldTypeDef(name, Int64Contract.Type!))]);
+        var definition = new CanonicalTransitionDefinition(
+            new(new ObjectTypeRef([])), observation, StringContract, [],
+            Sequence("root",
+                [.. names.Select((name, i) => (TransitionNode)Set($"set-{i}", name, Expr.Const(i + 1))),
+                 Outcome("done", TransitionOutcomeDisposition.Applied)]),
+            [.. names.Select((name, i) => new TransitionInvariant(
+                new($"check-{i}"), Expr.Eq(Expr.Field(name), Expr.Const(i + 1))))]);
+        var plan = Compile(definition);
+        var input = EmptyInput(definition.Input);
+        var values = names.Select((name, i) => (name, value: ObservationValue.FromInt64(i == unchanged ? i + 1 : 0))).ToArray();
+        var full = TransitionReferenceInterpreter.DecideFullState(
+            plan, new("update"), input, Object(observation, values));
+        var sparse = TransitionReferenceInterpreter.DecideSparse(
+            plan, new("update"), input, [.. values.Select(pair => Entry(plan, pair.name, pair.value))]);
+
+        Assert.Equivalent(full, sparse, strict: true);
+        Assert.Equal(TransitionDecisionKind.Applied, full.Kind);
+        Assert.Equal(names.Where((_, i) => i != unchanged), full.Patch.Select(patch => patch.Path.ToString()));
+        Assert.Equal(names, full.Evidence.Trace.Where(item => item.Kind == TransitionTraceEventKind.ObservationRead)
+            .Select(item => item.Access!.Path!.Value.ToString()));
+        var writes = full.Evidence.Trace.Where(item => item.Kind == TransitionTraceEventKind.PatchExecuted).ToArray();
+        Assert.Equal(count, writes.Length);
+        for (var i = 0; i < count; i++)
+        {
+            Assert.Equal(values[i].value.Int64, writes[i].Before!.Value?.Int64);
+            Assert.Equal(i + 1L, writes[i].After!.Value?.Int64);
+            Assert.Equal(i != unchanged, writes[i].Changed);
+        }
+    }
+
+    [Fact]
+    public void NestedCandidateReconstructsParentWithoutChangingOriginalOrTrace()
+    {
+        var profile = new ObjectTypeRef([new("status", StringContract.Type!), new("id", Int64Contract.Type!)]);
+        var observation = ObjectContract(new("profile", profile), new("expected", profile));
+        var definition = new CanonicalTransitionDefinition(
+            new(new ObjectTypeRef([])), observation, StringContract, [],
+            Sequence("root",
+                new UpdateTransitionNode(new("approve"), FieldPath.Parse("profile.status"),
+                    new SetTransitionPatch(Expr.Const("approved"))),
+                Outcome("done", TransitionOutcomeDisposition.Applied)),
+            [new(new("check"), Expr.Eq(Expr.Field("profile"), Expr.Field("expected")))]);
+        var plan = Compile(definition);
+        var original = ObservationValue.FromObject(new { status = "pending", id = 1 });
+        var expected = ObservationValue.FromObject(new { status = "approved", id = 1 });
+        var decision = TransitionReferenceInterpreter.DecideFullState(plan, new("parent"),
+            EmptyInput(definition.Input), Object(observation, ("profile", original), ("expected", expected)));
+
+        Assert.Equal(TransitionDecisionKind.Applied, decision.Kind);
+        Assert.Equal("pending", original.GetProperty("status").String);
+        Assert.Equal("profile.status", Assert.Single(decision.Patch).Path.ToString());
+        Assert.Equal(["profile.status", "profile", "expected"],
+            decision.Evidence.ActualReads.Select(access => access.Path!.Value.ToString()));
+    }
+
     [Fact]
     public void Decide_IdempotentAppliedPatchBecomesNoChange()
     {
