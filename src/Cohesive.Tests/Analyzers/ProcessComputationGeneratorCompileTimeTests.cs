@@ -12,6 +12,89 @@ namespace Cohesive.Tests.Analyzers;
 /// <summary>Compile-time coverage for C# Process computation-expression generation.</summary>
 public sealed class ProcessComputationGeneratorCompileTimeTests
 {
+    [Theory]
+    [InlineData("if (a.Row == null) return 0; var units = a.Row.Units; var alias = units; return alias;", 1)]
+    [InlineData("if (a.Row == null) return 0; var units = b.Row!.Units; return units;", 0)]
+    [InlineData("if (a.Row == null) return 0; return a.Row.Units;", 1)]
+    [InlineData("if (null != a.Row) return a.Row.Units; return 0;", 1)]
+    [InlineData("if (a.Row == null) return 0; else return a.Row.Units;", 1)]
+    [InlineData("if (a.Row != null) { if (a.Row.Held) return 0; return a.Row.Units; } return 0;", 2)]
+    [InlineData("if (a.Row == null) return 0; return p.RequireValue(a.Row.Units);", 1)]
+    [InlineData("if (a.Row == null) return 0; if (a.Row.State == Status.Open) return 1; return 0;", 1)]
+    [InlineData("if (a.Row == null) return 0; return b.Row!.Units;", 0)]
+    [InlineData("if (a.Row != null) return 0; return a.Row!.Units;", 0)]
+    [InlineData("if (a.Row != null) { if (input == 0) return 0; } return a.Row!.Units;", 0)]
+    [InlineData("if (a.Row == null) return 0; if (a.Row.Note == null) return 0; return 1;", 0)]
+    public void PresenceFollowsOnlyTheGuardedOutput(string body, int assertions)
+    {
+        var result = RunGenerator(CreateCompilation($$"""
+            using Cohesive.Processes.Authoring;
+            using Cohesive.Relations.Authoring;
+            public enum Status { Open, Closed }
+            public record Data(int Units, bool Held, Status State, string? Note);
+            public partial class Commands
+            {
+                readonly ProcessQuery<int, QueryMatch<Data>> Match = null!;
+                void Declare()
+                {
+                    Process.Atomic<int, int>("Probe", async (p, input) =>
+                    {
+                        var a = await p.Query(Match, input);
+                        var b = await p.Query(Match, input);
+                        {{body}}
+                    });
+                }
+            }
+            """), out var compilation);
+        Assert.Empty(result.Diagnostics);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+        var code = Assert.Single(Assert.Single(result.Results).GeneratedSources).SourceText.ToString();
+        Assert.Equal(assertions, code.Split("ExprFunctionNames.RequireValue").Length - 1);
+    }
+
+    [Theory]
+    [InlineData("dynamicName", "async (p, input) => { return input; }", "COHPC002")]
+    [InlineData("\"class\"", "async (p, input) => { return input; }", "COHPC002")]
+    [InlineData("\"Order\"", "async (p, input) => input", "COHPC002")]
+    [InlineData("\"Order\"", "async (p, input) => { while (true) return input; }", "COHPC003")]
+    public void AtomicLambdaRejectsInvalidDeclarations(string name, string body, string diagnostic)
+    {
+        var result = RunGenerator(CreateCompilation($$"""
+            using Cohesive.Processes.Authoring;
+            public partial class Commands
+            {
+                string dynamicName = "Order";
+                void Declare()
+                {
+                    Process.Atomic<string, string>({{name}}, {{body}});
+                }
+            }
+            """), out _);
+        Assert.Contains(result.Diagnostics, d => d.Id == diagnostic && d.Location.IsInSource);
+        Assert.Empty(Assert.Single(result.Results).GeneratedSources);
+    }
+
+    [Fact]
+    public void AtomicLambdasDeriveQualifiedIdentitiesAndRejectDuplicateNames()
+    {
+        var result = RunGenerator(CreateCompilation("""
+            using Cohesive.Processes.Authoring;
+            namespace Shop;
+            public partial class Commands
+            {
+                void Declare()
+                {
+                    Process.Atomic<string, string>("Order", async (p, input) => { return input; });
+                    Process.Atomic<string, string>("Order", async (p, input) => { return input; });
+                }
+            }
+            """), out var compilation);
+        Assert.Contains(result.Diagnostics, d => d.Id == "COHPC002");
+        var code = Assert.Single(Assert.Single(result.Results).GeneratedSources).SourceText.ToString();
+        Assert.Contains("Shop.Commands.Order", code);
+        Assert.Empty(compilation.GetDiagnostics().Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+    }
+
     const string OpenScope = """var scope = process.Scope("one", Bindings, "review").CompensateOnFailure();""";
     const string Register = """var first = await scope.Effect(Call, input, Call, "refused");""";
     const string Finish = """await scope.Effect(Call, input, "refused");""";

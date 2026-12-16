@@ -99,6 +99,17 @@ public sealed class PostgresEntityOutboxRepository : IEntityOutboxRepository, IE
 {
     readonly PostgresEntityRepository entities;
     readonly PostgresEntityOutboxStorage storage;
+    readonly bool publishDirect;
+
+    /// <summary>Opt into durable publication of new direct receipt emissions in the same PostgreSQL transaction.
+    /// Use a dedicated outbox per authority. Process-owned receipts continue to use their Process outbox.
+    /// Existing receipts are never republished. Do not also dispatch their returned emissions.</summary>
+    public static PostgresEntityOutboxRepository ForDirectCommands(PostgresEntityRepository entities,
+        PostgresEntityOutboxStorage storage) => new(entities, storage, true);
+
+    PostgresEntityOutboxRepository(PostgresEntityRepository entities, PostgresEntityOutboxStorage storage, bool publish)
+        : this(entities, storage) => publishDirect = publish;
+
     /// <summary>Attaches a validated outbox to an existing repository without opening a connection.</summary>
     /// <param name="entities">Repository with optional receipt/history policy.</param>
     /// <param name="storage">Validated outbox on exactly the same data source.</param>
@@ -133,7 +144,8 @@ public sealed class PostgresEntityOutboxRepository : IEntityOutboxRepository, IE
     /// <inheritdoc />
     public Task<EntityCommitResult> UpsertWithOutbox(OperationContext context, EntityOutboxCommit commit) => entities.CommitOutbox(context, commit, storage);
     /// <inheritdoc />
-    public Task<EntityTransitionOperationResult> CommitTransitionOperation(OperationContext context, EntityTransitionOperationCommit commit) => entities.CommitTransitionOperation(context, commit);
+    public Task<EntityTransitionOperationResult> CommitTransitionOperation(OperationContext context, EntityTransitionOperationCommit commit) =>
+        entities.CommitTransitionOperation(context, commit, publishDirect ? storage : null);
     /// <inheritdoc />
     public Task<EntityTransitionOperationResult> TryGetTransitionOperation(OperationContext context, EntityTransitionOperationRequest request) => entities.TryGetTransitionOperation(context, request);
     /// <inheritdoc />
@@ -165,13 +177,7 @@ public sealed partial class PostgresEntityRepository
         var options = storage.Options;
         await using var connection = await runtime.DataSource.OpenConnectionAsync(context.CancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(context.CancellationToken).ConfigureAwait(false);
-        // A table-scoped commit gate makes the monotonically allocated cursor safe for tailing: no
-        // lower sequence can commit after a higher one. This intentionally bounds write concurrency.
-        await using (var cursorGate = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", connection, transaction))
-        {
-            Add(cursorGate, options.Commits);
-            await cursorGate.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false);
-        }
+        await LockOutbox(context, options, connection, transaction).ConfigureAwait(false);
         var ids = commit.Envelopes.Select(e => e.Context.EmissionId.Value).ToArray();
         long? retained = null;
         var matches = 0;
@@ -201,23 +207,41 @@ public sealed partial class PostgresEntityRepository
         }
         var snapshot = await UpsertCore(context, connection, transaction, commit.Write).ConfigureAwait(false);
         var result = new EntityCommitResult(snapshot, commit.Envelopes);
-        if (ids.Length > 0)
+        await AppendOutbox(context, options, connection, transaction, result).ConfigureAwait(false);
+        await transaction.CommitAsync(context.CancellationToken).ConfigureAwait(false);
+        return result;
+    }
+    static async Task LockOutbox(OperationContext context, PostgresEntityOutboxOptions options,
+        NpgsqlConnection connection, NpgsqlTransaction transaction)
+    {
+        // A table-scoped commit gate makes the monotonically allocated cursor safe for tailing: no
+        // lower sequence can commit after a higher one. This intentionally bounds write concurrency.
+        await using (var cursorGate = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", connection, transaction))
+        {
+            Add(cursorGate, options.Commits);
+            await cursorGate.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    async Task AppendOutbox(OperationContext context, PostgresEntityOutboxOptions options,
+        NpgsqlConnection connection, NpgsqlTransaction transaction, EntityCommitResult result)
+    {
+        if (result.Envelopes.Length > 0)
         {
             var bytes = StrictDocumentJson.GetCanonicalBytes(result, ReceiptJson);
             if (bytes.Length > options.MaximumCommitBytes) throw new InvalidOperationException("Outbox commit exceeds its byte bound.");
             await using var insert = new NpgsqlCommand(options.InsertCommitSql, connection, transaction);
             Add(insert, EntityType, bytes, Hash(bytes), EntityStorageJson.FormatVersion);
             var sequence = (long)(await insert.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false))!;
-            foreach (var id in ids)
+            foreach (var envelope in result.Envelopes)
             {
                 await using var emission = new NpgsqlCommand(options.InsertEmissionSql, connection, transaction);
-                Add(emission, id, sequence);
+                Add(emission, envelope.Context.EmissionId.Value, sequence);
                 await emission.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false);
             }
         }
-        await transaction.CommitAsync(context.CancellationToken).ConfigureAwait(false);
-        return result;
     }
+
     static bool SameOutboxEnvelopes(ImmutableArray<InteractionEnvelope> left, ImmutableArray<InteractionEnvelope> right)
     {
         if (left.Length != right.Length) return false;
