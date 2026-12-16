@@ -72,7 +72,7 @@ internal static class SdkCatalog
             "Pass the API binding and persistence.ForServices() to AddCohesiveServices, then call MapServicesAsync<CardApi>(). No root ApplicationModel is required. " +
             "Every resource needs the exact logical string field named by the identity policy, including JSON aliases. The database column can differ.\n\n" +
             "Issue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. " +
-            "Use Transition when rejection must abort. In an atomic Process, assign the result of TryTransition to a local even when both outcomes share a response. A rejection requiring a commit still aborts. " +
+            "PointRead may return no entity. Handle absence and use an explicit comparison such as card.Entity.Active == true for flags. Use Transition when rejection must abort. In an atomic Process, assign the result of TryTransition to a local even when both outcomes share a response. A rejection requiring a commit still aborts. " +
             "Suspend returns false for an inactive card. A repeat still succeeds without a second write. Missing subjects and storage errors still abort, so check existence separately.\n\n" +
             "GetMany binds an entity filter and projection or a typed collection query. Pass the binding policy for automatic scope filtering. " +
             "Results inherit the service revision and limits (10,000 rows and 16 MiB by default). Override maximumRows or maximumBytes per operation. Exceeding a limit returns HTTP 422 without partial results.\n\n" +
@@ -143,14 +143,14 @@ internal static class SdkCatalog
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
         new(AtomicService, "PostAs",
-            "POST {}. Check the caller on every attempt and a distinct requester at Approve. For replay see snippet ApproveCard.",
+            "POST {}. Literal route? Bind just the actor. Check the caller every time. See snippet ApproveCard.",
             "ParticipantGrant", "IActorCommand", "PostgresMembershipDirectory"),
         new(AtomicService, "ApproveCard", "Process for PostAs. Returning before the guarded transition skips the participant check. This library permits any authorized approver to replay."),
         new(AtomicService, "Subjects", "BindAtomic serves two commands and protected reads."),
-        new(AtomicService, "TryTransition", "Assign the result to a local in an atomic Process. Suspend returns false on replay. Transition would abort on rejection. Earlier writes can commit when the Process succeeds."),
+        new(AtomicService, "TryTransition", "Transition aborts on rejection. In an atomic Process use TryTransition for a non-writing refusal you need to handle. The local is the declared outcome itself. For a Boolean, test if (!changed) directly. Earlier writes can commit on success.", "Transition", "ProcessContext.Transition", "ProcessContext.TryTransition"),
         new(AtomicService, "GetMany", "List entities with a read grant. GetMany adds the scope filter from the same access policy passed to BindAtomic. Supply the business filter and projection."),
         new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. After building the host, await app.MapServicesAsync<CardApi>()."),
-        new(AtomicService, "PointRead", "An atomic Process locks the existing parent before checking for a previously issued card."),
+        new(AtomicService, "PointRead", "PointRead may find no entity. Handle absence first. Even after a null check, compare an optional flag explicitly, e.g. if (card.Entity.Active == true).", "ProcessContext.PointRead"),
         new(AtomicService, "CreatesFrom", "Create the card from a member. The Issue transition returns a bool."),
         new(AtomicService, "Storage.Postgres", "Group participating mappings under one transaction owner."),
         new(Delivery, "Requires", "State guards drive eligibility. Receipt checks run when applying a reply."),

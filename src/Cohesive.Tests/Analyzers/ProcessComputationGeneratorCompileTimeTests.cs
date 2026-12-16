@@ -2644,6 +2644,34 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     }
 
     [Fact]
+    public void BooleanTransitionResultDoesNotHaveAnOutcomeWrapper()
+    {
+        var source = """
+            using Cohesive.Processes.Authoring;
+            using Cohesive.Transitions.Authoring;
+            using Cohesive.Processes.IR;
+
+            [Process("test/decision", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+            public sealed partial class Decision : ProcessModel<string, bool>
+            {
+                static Transition<Item, string, bool> Approve => null!;
+                protected override async ProcessTask<bool> Execute(ProcessContext process, string input)
+                {
+                    var approved = await process.TryTransition(Approve, input, input);
+                    if (!approved.Outcome) return false;
+                    return true;
+                }
+            }
+            public sealed record Item(string Id);
+            """;
+        var result = RunGenerator(CreateCompilation(source), out _);
+        var error = Assert.Single(result.Diagnostics);
+        Assert.Equal("COHPC004", error.Id);
+        Assert.Contains("already a Boolean", error.GetMessage());
+        Assert.Contains("without .Outcome", error.GetMessage());
+    }
+
+    [Fact]
     public void Generator_LowersTypedTransitionHandleToItsExactReference()
     {
         var source = """

@@ -3159,7 +3159,7 @@ public static class ProcessDefinitionValidator
             foreach (var diagnostic in analysis.Validation.Diagnostics)
             {
                 var hint = expectedBoolean && expression is FieldExpr && diagnostic.Code == ExprAnalysisDiagnosticCodes.ResultTypeMismatch
-                    ? " For an optional flag, compare with true explicitly if null should not match."
+                    ? " For an optional flag, compare with true explicitly (== true) if null should not match. A prior null check does not narrow a later Process expression."
                     : "";
                 diagnostics.Add(diagnostic with { Message = $"{context}: {diagnostic.Message}{hint}" });
             }

@@ -168,7 +168,13 @@ if (!changed)
 return Admission.Confirmed;
 ```
 
-The result is the transition's own outcome. Give refusals distinct values if the caller needs to tell
+The result is the transition's own outcome. A Boolean result is tested directly with
+`if (!changed)`. Only the separate receipt-bearing API wraps an outcome with a receipt.
+A `PointRead` may find no entity. Handle that case before testing a flag. Each expression
+is checked independently, so compare explicitly, for example `if (card.Entity.Active == true)`.
+The C# null-forgiving operator does not change the portable contract.
+
+Give refusals distinct values if the caller needs to tell
 them apart. Only a rejection with no commit requirement can continue. A rejection that retains an
 emission requires a commit. PostgreSQL local bindings already reject emitting plans during setup.
 If a commit-requiring rejection reaches the atomic decision handler, it aborts with

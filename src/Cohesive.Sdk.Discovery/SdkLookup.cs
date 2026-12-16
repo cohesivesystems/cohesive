@@ -78,16 +78,23 @@ internal sealed class SdkLookup
         return new([.. page.Select(Describe)], matches.Length,
             offset < matches.Length - page.Length ? offset + page.Length : null, current.Libraries.Count,
             [.. Related(page, name).Select(Describe)],
-            offset == 0 && page.Any(hit => SuggestService(hit.Library.Pin.Id, hit.Member)) ? SdkCatalog.ServiceHint : null);
+            offset == 0 ? page.Select(hit => ServiceGuidance(hit.Library.Pin.Id, hit.Member)).FirstOrDefault(hint => hint is not null) : null);
     }
 
     // Suggest the service only on verified hits, never on arbitrary query text or later pages.
+    static string? ServiceGuidance(string package, ISymbol member)
+    {
+        if (package == "Cohesive.Processes" && member.ContainingType?.Name == "ProcessContext"
+            && member.Name is "Transition" or "TryTransition" or "PointRead")
+            return $"{SdkCatalog.ServiceHint} {SdkCatalog.FindExample(member.Name).Guidance}";
+        return SuggestService(package, member) ? SdkCatalog.ServiceHint : null;
+    }
+
     static bool SuggestService(string package, ISymbol member) => (package, member.Name) switch
     {
         ("Cohesive.Integrations", "BindIdempotentJson" or "RequestEffect") => true,
         ("Cohesive.Adapters.Postgres.Integrations", "DeliverFrom") => true,
         ("Cohesive.Transitions", "Requires" or "CreatesFrom") => true,
-        ("Cohesive.Processes", "Transition" or "TryTransition") => member.ContainingType?.Name == "ProcessContext",
         ("Cohesive.Adapters.Postgres.Services", "PostgresMembershipDirectory") => true,
         ("Cohesive.Api.Execution", "ParticipantGrant" or "IActorCommand" or "IdentityServiceInvocationAuthorization") => true,
         ("Cohesive.Api.Execution", "Get" or "GetMany" or "Post" or "PostAs") => member.ContainingType?.Name == "ServiceSubjectBuilder",

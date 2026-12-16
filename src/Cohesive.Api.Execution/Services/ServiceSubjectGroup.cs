@@ -98,6 +98,25 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
 
     sealed record EmptyCommandBody;
 
+    /// <summary>Bind a required JSON object on a literal route using only the authenticated actor.</summary>
+    /// <typeparam name="TInput">Atomic command carrying the trusted actor.</typeparam>
+    /// <param name="id">Service operation identity.</param>
+    /// <param name="route">POST path without route parameters.</param>
+    /// <param name="process">Atomic command to execute.</param>
+    /// <param name="input">Build the command from the caller. Body fields cannot override identity.</param>
+    /// <param name="write">Override the group's write requirement for this command.</param>
+    /// <param name="participant">Optional participant authorization at the selected transition.</param>
+    /// <returns>A new builder containing the command.</returns>
+    /// <exception cref="ArgumentException">The path contains a placeholder or the atomic process or directory is missing.</exception>
+    /// <exception cref="ArgumentNullException">The input projection is null.</exception>
+    public ServiceSubjectBuilder<T> PostAs<TInput>(string id, string route, ProcessModel<TInput, T> process,
+        Func<PrincipalRef, TInput> input, ApiAuthorizationRequirement? write = null, ParticipantGrant? participant = null)
+        where TInput : notnull, IActorCommand
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return PostAs(id, route, process, [], (_, actor) => input(actor), write, participant);
+    }
+
     /// <summary>Accept a required JSON object but use only route values and trusted identity.
     /// Extra fields cannot supply a command value. There are no body fields to validate.</summary>
     public ServiceSubjectBuilder<T> PostAs<TInput>(string id, string route, ProcessModel<TInput, T> process,
@@ -120,7 +139,11 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         ArgumentNullException.ThrowIfNull(input);
         if (access?.Directory is null || process.Definition.Definition.AtomicIsolation is null)
             throw new ArgumentException("PostAs requires an atomic Process and a current membership directory.");
-        var http = new HttpBinding("POST", route, Parameters(parameters), new(typeof(TBody)));
+        ArgumentNullException.ThrowIfNull(parameters);
+        ArgumentException.ThrowIfNullOrWhiteSpace(route);
+        if (parameters.Length == 0 && route.Contains('{'))
+            throw new ArgumentException("Declare the required route parameters or use a literal path.", nameof(parameters));
+        var http = new HttpBinding("POST", route, parameters.Length == 0 ? [] : Parameters(parameters), new(typeof(TBody)));
         var validator = typeof(TBody) == typeof(EmptyCommandBody) ? null : inputs?.For<TBody>();
         var next = service.Operation(id).Require(write ?? this.write).Run(process.Definition).ExecuteEphemerally(timeout);
         return new(this, next, commands.Add(document => ServiceSubjectApi<T>.Create(document, id, process,

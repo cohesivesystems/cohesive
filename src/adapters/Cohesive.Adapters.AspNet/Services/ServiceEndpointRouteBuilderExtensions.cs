@@ -373,7 +373,7 @@ public static partial class ServiceEndpointRouteBuilderExtensions
             throw new ArgumentException("Bind the runtime for this exact service declaration.", nameof(runtime));
         var http = api.Responses.Endpoint.Operation.Http!;
         foreach (var parameter in http.Parameters) ValidateSubjectRoute(http.Route, parameter.Name);
-        var subject = http.Parameters[0].Name;
+        var subject = api.Responses.RequiresActor ? null : http.Parameters.Single().Name;
         return MapSubject(endpoints, runtime, api.OperationId, api.Responses, subject, authorizationPolicyResolver);
     }
 
@@ -391,13 +391,13 @@ public static partial class ServiceEndpointRouteBuilderExtensions
     }
 
     static RouteHandlerBuilder MapSubject<TOutcome>(IEndpointRouteBuilder endpoints, ServiceRuntime runtime,
-        string operationId, SubjectProcessResponses<TOutcome> projection, string subjectParameter,
+        string operationId, SubjectProcessResponses<TOutcome> projection, string? subjectParameter,
         AspNetAuthorizationPolicyResolver? authorizationPolicyResolver) where TOutcome : struct, Enum =>
         MapTerminal<object?, object, TOutcome>(endpoints, runtime.Declaration, _ => runtime, operationId,
             projection.Endpoint, (context, request, body) =>
             {
                 var route = request.Request.RouteValues;
-                if (!projection.RequiresActor)
+                if (subjectParameter is not null)
                     return projection.TryBindInput(route[subjectParameter]?.ToString() ?? string.Empty, body, out var input)
                         ? (true, input) : (false, default!);
                 var actor = context.GetIdentityContextOrDefault()?.Actor;

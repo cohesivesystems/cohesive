@@ -207,7 +207,7 @@ public static class ServiceApiProjection
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(outcomes);
         if ((http.Body is null) != (input is null && asActor is null) || http.Query is not null || http.Method != "POST"
-            || http.Parameters.Count == 0 || (asActor is null && http.Parameters.Count != 1)
+            || (asActor is null && http.Parameters.Count != 1)
             || http.Parameters.Any(p => p.Source != HttpParameterSource.Route || p.IsOptional || p.Type != typeof(string)))
             throw new ArgumentException("Expected a subject POST with a matching body projection.", nameof(http));
         var original = ProjectEphemeralProcess<TBody, TOutcome, TInput, TOutcome>(
