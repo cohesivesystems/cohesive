@@ -4330,35 +4330,49 @@ public static partial class ProcessReferenceInterpreter
                     Trace: []));
         }
 
+        // A singleton is already ordered. Larger collections retain stable ordinal sorting.
+        static ImmutableArray<T> OrderedSnapshot<T>(List<T> items, Func<T, string> key) =>
+            items.Count < 2 ? [.. items] : [.. items.OrderBy(key, StringComparer.Ordinal)];
+
+        ExecutionNodeId? FindSafePoint(ImmutableArray<ProcessTokenState> orderedTokens)
+        {
+            // Wait priority uses token then node, independently of registration order.
+            if (waits.Count != 0)
+            {
+                var active = waits.Where(static wait => wait.Active)
+                    .OrderBy(static wait => wait.Token.Value, StringComparer.Ordinal)
+                    .ThenBy(static wait => wait.Node.Value, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                if (active is not null)
+                    return active.Node;
+            }
+
+            foreach (var token in orderedTokens)
+            {
+                if (token.Disposition is ExecutionTokenDisposition.Completed
+                    or ExecutionTokenDisposition.Failed or ExecutionTokenDisposition.Cancelled)
+                    return token.Node;
+            }
+            return null;
+        }
+
         ProcessActivationDecision CompleteDecision(ProcessActivationDisposition disposition)
         {
-            safePointNode ??= waits
-                .Where(static wait => wait.Active)
-                .OrderBy(static wait => wait.Token.Value, StringComparer.Ordinal)
-                .ThenBy(static wait => wait.Node.Value, StringComparer.Ordinal)
-                .Select(static wait => (ExecutionNodeId?)wait.Node)
-                .FirstOrDefault()
-                ?? tokens
-                    .OrderBy(static token => token.Id.Value, StringComparer.Ordinal)
-                    .Where(static token => token.Disposition is ExecutionTokenDisposition.Completed
-                        or ExecutionTokenDisposition.Failed
-                        or ExecutionTokenDisposition.Cancelled)
-                    .Select(static token => (ExecutionNodeId?)token.Node)
-                    .FirstOrDefault();
+            var orderedTokens = OrderedSnapshot(tokens, static token => token.Id.Value);
+            safePointNode ??= FindSafePoint(orderedTokens);
             var state = new ProcessContinuationState(
                 plan.DefinitionReference,
                 original.Continuation,
                 original.CompletedActivationCount + 1,
-                [.. tokens.OrderBy(static token => token.Id.Value, StringComparer.Ordinal)],
-                [.. forks.OrderBy(static fork => fork.RegistrationId, StringComparer.Ordinal)],
-                [.. children.OrderBy(static child => child.RegistrationId, StringComparer.Ordinal)],
-                [.. partitions.OrderBy(static partition => partition.RegistrationId, StringComparer.Ordinal)],
-                [.. recurrences.OrderBy(static recurrence => recurrence.RegistrationId, StringComparer.Ordinal)],
-                [.. waits.OrderBy(static wait => wait.RegistrationId.Value, StringComparer.Ordinal)],
-                [.. bufferedInputs
-                    .OrderBy(static input => input.Input.Envelope.Context.EmissionId.Value, StringComparer.Ordinal)],
-                [.. receipts.OrderBy(static receipt => receipt.Emission.Value, StringComparer.Ordinal)],
-                [.. requests.OrderBy(static request => request.Emission.Value, StringComparer.Ordinal)],
+                orderedTokens,
+                OrderedSnapshot(forks, static fork => fork.RegistrationId),
+                OrderedSnapshot(children, static child => child.RegistrationId),
+                OrderedSnapshot(partitions, static partition => partition.RegistrationId),
+                OrderedSnapshot(recurrences, static recurrence => recurrence.RegistrationId),
+                OrderedSnapshot(waits, static wait => wait.RegistrationId.Value),
+                OrderedSnapshot(bufferedInputs, static input => input.Input.Envelope.Context.EmissionId.Value),
+                OrderedSnapshot(receipts, static receipt => receipt.Emission.Value),
+                OrderedSnapshot(requests, static request => request.Emission.Value),
                 terminal,
                 cancellationFinalization);
             return new(
@@ -4366,7 +4380,8 @@ public static partial class ProcessReferenceInterpreter
                 state,
                 [.. emissions],
                 [.. activationAdmissions],
-                [.. diagnostics.OrderBy(static diagnostic => diagnostic, DocumentValidationDiagnosticComparer.Ordinal)],
+                diagnostics.Count < 2 ? [.. diagnostics]
+                    : [.. diagnostics.OrderBy(static diagnostic => diagnostic, DocumentValidationDiagnosticComparer.Ordinal)],
                 new(
                     plan.DefinitionReference,
                     activation.Id,

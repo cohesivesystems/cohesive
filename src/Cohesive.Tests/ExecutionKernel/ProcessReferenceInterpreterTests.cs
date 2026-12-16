@@ -585,6 +585,8 @@ public sealed class ProcessReferenceInterpreterTests
         Assert.Equal(StringValue("command"), query.Input);
         Assert.Equal([0L, 1L], host.Transitions.Select(static invocation => invocation.Occurrence));
         Assert.Equal(2L, query.Occurrence);
+        Assert.Equal(new ExecutionNodeId("return"), decision.Evidence.SafePointNode);
+        Assert.True(decision.State.Waits.IsEmpty);
         Assert.All(host.Transitions, invocation =>
         {
             Assert.Equal(activation.ObservedAtUtc, invocation.ObservedAtUtc);
@@ -672,6 +674,7 @@ public sealed class ProcessReferenceInterpreterTests
             RejectingHost.Instance);
 
         Assert.Equal(ProcessActivationDisposition.Quiescent, early.Disposition);
+        Assert.Equal(wait.Node, early.Evidence.SafePointNode);
         Assert.True(Assert.Single(early.State.Waits).Active);
         Assert.Equal(ExecutionTokenDisposition.Waiting, Assert.Single(early.State.Tokens).Disposition);
 
@@ -683,6 +686,7 @@ public sealed class ProcessReferenceInterpreterTests
 
         Assert.Equal(ProcessActivationDisposition.Completed, due.Disposition);
         Assert.False(Assert.Single(due.State.Waits).Active);
+        Assert.Equal(new ExecutionNodeId("return"), due.Evidence.SafePointNode);
         Assert.Equal(StringValue("due"), due.State.Terminal.Detail?.Value);
         Assert.Contains(
             due.Evidence.Trace,
