@@ -152,20 +152,34 @@ def viewApi : Api where
     .view "details" "/orders/{id}/details" orderDetails,
     .view "availability" "/orders/{id}/availability" availability ]
 
-/-- Public workflow replies never expose a failed compensation as a domain decision. -/
-def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
-  .asyncWorkflow "fulfill" "/fulfillment" process {
-    identity := "requestId"
-    pollName := "poll"
-    pollPath := "/fulfillment/results/{id}"
-    status := fun outcome =>
-      if outcome == Outcome.member "failed" then none
-      else if outcome == Outcome.member "reserved" then some "Submitted"
-      else some "Rejected"
-  }
+/-- Public workflow admission and polling share the selected workflow revision.
+A failed compensation is an execution failure, never a published domain outcome. -/
+def workflowApi (process : Workflow Request Outcome) : Api where
+  name := "workflow"
+  endpoints := [
+    .asyncWorkflow "fulfill" "/fulfillment" process {
+      identity := "requestId"
+      pollName := "poll"
+      pollPath := "/fulfillment/results/{id}"
+      status := fun outcome =>
+        if outcome == Outcome.member "failed" then none
+        else if outcome == Outcome.member "reserved" then some "Submitted"
+        else some "Rejected"
+    } ]
 
-/-- Local methods also support offline seeding and direct adapter tests.
-The HTTP interpreter resolves typed targets independently of these names. -/
+/-- JSON Lines methods for offline seeding and direct adapter tests.
+HTTP dispatch resolves typed targets independently of these names. -/
+def localApi (process : Workflow Request Outcome) : Api where
+  name := "local"
+  endpoints := [
+    .jsonLines "draft" draft,
+    .jsonLines "order" orderSummary,
+    .jsonLines "submit" submit,
+    .jsonLines "stock" stockSummary,
+    .jsonLines "fulfill" process,
+    .jsonLines "reservation" byId ]
+
+/-- Both transports bind the exact workflow registered by this application. -/
 def serviceFor (revision : Nat) (process : Workflow Request Outcome) : Application where
   id := "fulfillment/service"
   revision := revision
@@ -174,13 +188,7 @@ def serviceFor (revision : Nat) (process : Workflow Request Outcome) : Applicati
   entities := [orders, inventory, reservations]
   queries := [matching, submitted, details]
   workflows := [process]
-  apis := [
-    entityApi, viewApi,
-    { name := "workflow", endpoints := [fulfillmentApi process] },
-    { name := "local", endpoints := [
-      .jsonLines "draft" draft, .jsonLines "order" orderSummary,
-      .jsonLines "submit" submit, .jsonLines "stock" stockSummary,
-      .jsonLines "fulfill" process, .jsonLines "reservation" byId ] } ]
+  apis := [entityApi, viewApi, workflowApi process, localApi process]
 
 def service := serviceFor 17 fulfill
 
@@ -213,14 +221,14 @@ private def probe (identity path : String) :=
     : Application).checkLinks
 
 #guard (probe "key" "/jobs/{id}").isOk
-#guard !({ service with apis := [{ endpoints := [fulfillmentApi fulfill] },
+#guard !({ service with apis := [workflowApi fulfill,
     { name := "local", endpoints := [.jsonLines "http:fulfill" fulfill] }] }
   : Application).checkLinks.isOk
 #guard !(probe "sku" "/jobs/{id}").isOk
 #guard !(probe "key" "/jobs").isOk
 #guard !(probe "key" "/orders/{id}").isOk
 #guard !(probe "key" "/jobs/../{id}").isOk
-#guard !({ service with apis := [{ endpoints := [fulfillmentApi durableFulfill] }] } : Application).checkLinks.isOk
+#guard !({ service with apis := [workflowApi durableFulfill] } : Application).checkLinks.isOk
 
 -- None of these probes publish an inventory write route. Exercise the
 -- linker on a separately assembled API including the command refinement.

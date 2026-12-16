@@ -141,7 +141,7 @@ snapshot, so a concurrent update may change the result between requests.
 
 ## Workflow admission and polling
 
-[Benchmark.fulfillmentApi](../../../lean/Examples/Benchmark.lean) binds
+[Benchmark.workflowApi](../../../lean/Examples/Benchmark.lean) binds
 one exact workflow to a POST, a GET and a result projection. The host owns
 the partition. The input profile accepts a flat JSON object with exactly
 the workflow fields plus a distinct nonblank text identity. Text must be
@@ -356,6 +356,11 @@ setup fails. The host verifies the artifact digest, partition and schema
 format, the required primary keys, and logged tables and synchronization for
 the durable profile. Use a fresh database for format 2. No migration from the
 earlier host-supplied creation mappings is provided.
+The [local API](../../../lean/Examples/Benchmark.lean) supplies the `order`,
+`stock` and `reservation` method names used by the [seed importer](seed.rs).
+HTTP workflow dispatch is independent of these aliases. See the
+[scope and storage design](../../../lean/design/WorkflowHttp.md#application-scope-and-storage-realization).
+
 There is no HTTP setup path. This local host supplies one fixed partition and
 has no authentication layer.
 

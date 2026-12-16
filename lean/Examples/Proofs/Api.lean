@@ -68,4 +68,26 @@ private def rejects (a : Application) (reason : String) : Bool :=
   { name := "first", endpoints := [.jsonLines "stock" stockSummary] },
   { name := "second", endpoints := [.jsonLines "stock" stockSummary] }] } "duplicate JSON Lines"
 
+-- The two bindings follow the workflow's revision independently of the
+-- application revision. Omitting the offline API leaves HTTP unchanged.
+private def checkTransports (a : Application) (w : Workflow Request Outcome) : Bool := Id.run do
+  let some linked := a.lower.toOption | return false
+  let some http := ({ a with apis := [entityApi, viewApi, workflowApi w] } : Application).lower.toOption
+    | return false
+  let expected : IR.Ref := ⟨w.id, w.revision⟩
+  let [.admission "fulfill" "/fulfillment" target policy] :=
+    http.endpoints.toList.filter (· matches .admission ..) | return false
+  let [.jsonLines "draft" _, .jsonLines "order" _, .jsonLines "submit" _,
+       .jsonLines "stock" _, .jsonLines "fulfill" (.workflow direct),
+       .jsonLines "reservation" _] :=
+    linked.endpoints.toList.filter (· matches .jsonLines ..) | return false
+  return target == expected && direct == expected && policy.pollName == "poll" &&
+    policy.pollPath == "/fulfillment/results/{id}" &&
+    (linked.endpoints.filter fun e => !(e matches .jsonLines ..)) == http.endpoints
+
+#guard checkTransports service fulfill
+#guard checkTransports durableService durableFulfill
+#guard rejects { service with apis := [localApi durableFulfill] } "stale target"
+#guard rejects { service with partition := "east", partitionValid := by decide } "out-of-scope initializer"
+
 end ApiExamples

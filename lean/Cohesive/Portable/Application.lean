@@ -954,10 +954,12 @@ structure Application where
   id : String
   /-- Positive semantic revision, distinct from the digest of the artifact. -/
   revision : Nat
-  /-- Fixed scope for workflows, reads and ordinary mutations. A full decision on a declared
-  entity takes its partition explicitly from the HTTP path. -/
+  /-- Trusted logical scope for workflows, reads and ordinary mutations. Creation
+  templates must agree with this value. A full decision on a declared entity
+  takes its partition explicitly from the HTTP path. Physical placement is separate. -/
   partition : String
-  /-- Minimum guarantee required for each individual commit. -/
+  /-- Required atomicity, receipt and restart guarantees for each entity commit.
+  Deployment selects the storage provider. Workflow durability is independent. -/
   repository : Repository
   /-- Each root is declared once. -/
   entities : List EntityModule := []

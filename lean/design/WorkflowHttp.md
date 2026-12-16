@@ -215,9 +215,76 @@ transition, inspect its receipt guarantee and see whether admission survives
 restart. Show an accepted risk with its scope and owner. A provider claim
 must remain distinguishable from a live probe and a kernel proof.
 
+## Application scope and storage realization
+
+**Decision for the fixed-scope profile.** Keep required commit guarantees
+on the application. Keep the existing partition binding until creation,
+reads and recovery can consume a common trusted scope. The infrastructure
+selects storage providers, placement and execution mechanisms. The API
+groups only select exposed operations.
+
+| Concern | Application contract | Realization |
+| --- | --- | --- |
+| Scope | Which rows an invocation may address, same-scope references and creation | Supply a trusted scope and map logical keys to provider partitions |
+| Entity commit | Atomicity, receipt retention and survival across restart | Conditional commits, storage layout, persistence and live qualification |
+| Workflow | Whether accepted requests and progress must survive restart | Host queue or a recoverable journal and dispatcher |
+
+### Why a partition cannot just move today
+
+Consider order `A` in two tenants. A request for one tenant must never read
+the other's inventory or recover its reservation. The [Lean plan](../Cohesive/Relations/Plan.lean)
+filters scans by the invocation partition. Both the [order](../Examples/Shared/Store.lean)
+and [reservation](../Examples/Benchmark.lean) creation templates contain
+`"local"`. Changing only the application partition to `"east"` fails
+[initializer validation](../Cohesive/Portable/EntityLower.lean). The
+[PostgreSQL host](../../rust/src/host/postgres.rs) includes the partition
+in its storage pin. The [offline importer](../../rust/examples/fulfillment/seed.rs)
+gets it from the admitted host. A physical relocation must preserve all
+these logical addresses. A partition value alone grants no access.
+
+C# separates [authority and tenant](../../src/Cohesive/Execution/InteractionEnvelopes.cs)
+from [repository key placement](../../src/Cohesive.Storage/EntityPartitionKeyPolicy.cs).
+[Subject reads](../../src/Cohesive.Api.Execution/Services/ServiceSubjectGroup.cs)
+resolve an exact partition and validate the returned snapshot. The
+[lookup tests](../../src/Cohesive.Tests/Api/ServiceLookupBindingTests.cs)
+reject bindings with insufficient placement evidence. The Lean prototype
+currently combines the logical scope and its fixed binding in one string.
+
+**Proposed next step.** Have the application declare the scope it requires.
+Bind the concrete fixed value once at deployment, including for standalone
+exports. Resolve creation templates from the same typed scope as query
+scans and workflow steps. Preserve explicitly partitioned decision routes
+as a separate contract. Reject missing or conflicting bindings before
+publication. A future authenticated scope must come from trusted context,
+never an unchecked request field. Qualify the split with duplicate local
+IDs across scopes, mismatched initializers, replay after restart, and
+rejection of storage opened under a different scope.
+
+### Why the receipt requirement stays
+
+`repository := .durableReceipts` requires an entity decision and its state
+change to commit together and retained evidence to survive restart. A retry
+after a lost response must find the original decision. This matches the
+[C# commit protocol](../../src/Cohesive.Storage/EntityTransitionCommitProtocol.cs)
+and its [conformance tests](../../src/Cohesive.Tests/Storage/Conformance/EntityTransitionCommitProtocolTests.cs).
+The [Lean linker](../Cohesive/Portable/Link.lean) uses this contract when
+checking conditional creation and declaring subject preconditions.
+A clearer future field name is `commitRequirements`.
+
+[Deployment](../Cohesive/Deployment.lean) checks whether the selected
+storage and scheduler can deliver the guarantees. Both fulfillment variants
+require durable entity receipts. Only the durable workflow requires recovery
+of accepted work. The [Lean proofs](../Examples/Proofs/Benchmark.lean)
+show why accepting queue loss cannot waive required storage durability
+or workflow recovery. The [mixed deployment](../Examples/Mixed.lean) changes
+inventory placement without altering the application's commit demand.
+
 ## First implementation boundary
 
-[Benchmark.fulfillmentApi](../Examples/Benchmark.lean) declares the pair.
+[Benchmark.workflowApi](../Examples/Benchmark.lean) declares the pair.
+`Benchmark.localApi` exposes the same workflow revision through JSON Lines.
+[Executable checks](../Examples/Proofs/Api.lean) compare both targets and
+verify that the local methods can be omitted without changing HTTP.
 The [generic dispatcher](../../rust/src/host/postgres/admission.rs) realizes
 local and durable admission. [Benchmark.viewApi](../Examples/Benchmark.lean)
 declares both composite reads. The [view planner](../../rust/src/plan/view.rs)

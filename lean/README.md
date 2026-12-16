@@ -234,19 +234,45 @@ distinct names. Ambiguous routes within a method fail during linking.
 
 Use `.asyncWorkflow` to declare the start and poll routes together. The
 [fulfillment example](Examples/Benchmark.lean) registers the same workflow
-in `workflows` and exposes this endpoint in its workflow API.
+in `workflows`, `workflowApi` and `localApi`. Both APIs take the exact workflow
+so changing its revision updates admission, polling and local dispatch together.
 
 ```lean
-def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
-  .asyncWorkflow "fulfill" "/fulfillment" process {
-    identity := "requestId"
-    pollName := "poll"
-    pollPath := "/fulfillment/results/{id}"
-    status := fun outcome =>
-      if outcome == Outcome.member "failed" then none
-      else if outcome == Outcome.member "reserved" then some "Submitted"
-      else some "Rejected"
-  }
+def workflowApi (process : Workflow Request Outcome) : Api where
+  name := "workflow"
+  endpoints := [
+    .asyncWorkflow "fulfill" "/fulfillment" process {
+      identity := "requestId"
+      pollName := "poll"
+      pollPath := "/fulfillment/results/{id}"
+      status := fun outcome =>
+        if outcome == Outcome.member "failed" then none
+        else if outcome == Outcome.member "reserved" then some "Submitted"
+        else some "Rejected"
+    } ]
+
+/-- JSON Lines methods for offline seeding and direct adapter tests.
+HTTP dispatch resolves typed targets independently of these names. -/
+def localApi (process : Workflow Request Outcome) : Api where
+  name := "local"
+  endpoints := [
+    .jsonLines "draft" draft,
+    .jsonLines "order" orderSummary,
+    .jsonLines "submit" submit,
+    .jsonLines "stock" stockSummary,
+    .jsonLines "fulfill" process,
+    .jsonLines "reservation" byId ]
+
+/-- Both transports bind the exact workflow registered by this application. -/
+def serviceFor (revision : Nat) (process : Workflow Request Outcome) : Application where
+  id := "fulfillment/service"
+  revision := revision
+  partition := "local"
+  repository := .durableReceipts
+  entities := [orders, inventory, reservations]
+  queries := [matching, submitted, details]
+  workflows := [process]
+  apis := [entityApi, viewApi, workflowApi process, localApi process]
 ```
 
 The linker lowers `.asyncWorkflow` to the portable `admission` contract.
@@ -260,9 +286,16 @@ execution failure. No Lean callback runs in the host.
 This profile requires a receipt repository and a deployed finite serial
 workflow. Workflow durability and infrastructure determine the lifetime of
 the admission, including the right to replay after a restart. No JSON Lines
-alias is required. The journal reserves `http:<admission name>` for each pair.
+alias is required for HTTP. The offline seed importer uses the `order`,
+`stock` and `reservation` methods of `localApi`. The journal reserves `http:<admission name>` for each pair.
 See the [HTTP contract and generated client](../rust/examples/fulfillment/README.md#workflow-admission-and-polling)
 and the [design review](design/WorkflowHttp.md).
+
+The fixed `partition` scopes ordinary reads, writes and workflows. The
+`repository` field requires a commit guarantee. Storage providers and
+scheduling are selected by [infrastructure](Examples/Shared/LocalInfra.lean).
+See [application scope and storage realization](design/WorkflowHttp.md#application-scope-and-storage-realization)
+for the boundary and the proposed deployment binding.
 
 ### Project a catalog query over HTTP
 
@@ -853,7 +886,7 @@ gives the stronger contract a new revision.
 def durableFulfill : Workflow Request Outcome :=
   { fulfill with revision := 3, durability := .required }
 
-def durableService := serviceFor 5 durableFulfill
+def durableService := serviceFor 18 durableFulfill
 ```
 
 The default `.optional` permits a host-local queue. With `.required`, the
