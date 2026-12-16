@@ -347,15 +347,15 @@ public static partial class ProcessReferenceInterpreter
     sealed class SynchronousEngine(CompiledProcessPlan plan, ProcessContinuationState state,
         ProcessActivation activation, IProcessReferenceHost host) : Engine(plan, state, activation)
     {
-        protected override ValueTask Invoke(ProcessTransitionInvocation request, Action<ProcessOperationResult> complete)
+        protected override ValueTask Invoke(ProcessTransitionInvocation request, Operation operation)
         {
-            complete(host.InvokeTransition(request));
+            CompleteOperation(operation, host.InvokeTransition(request));
             return default;
         }
 
-        protected override ValueTask EvaluateRead(ProcessRelationEvaluation request, Action<ProcessOperationResult> complete)
+        protected override ValueTask EvaluateRead(ProcessRelationEvaluation request, Operation operation)
         {
-            complete(host.EvaluateRelation(request));
+            CompleteOperation(operation, host.EvaluateRelation(request));
             return default;
         }
 
@@ -368,8 +368,13 @@ public static partial class ProcessReferenceInterpreter
 
     abstract class Engine
     {
-        protected abstract ValueTask Invoke(ProcessTransitionInvocation request, Action<ProcessOperationResult> complete);
-        protected abstract ValueTask EvaluateRead(ProcessRelationEvaluation request, Action<ProcessOperationResult> complete);
+        // Capture the source token and the exact continuation across a host await.
+        // A result is always applied to that occurrence, even when the token moves.
+        protected readonly record struct Operation(ProcessTokenState Token, ProcessContinuation Continuation,
+            ValueContract Result, ProcessOutputBinding? Receipt = null);
+
+        protected abstract ValueTask Invoke(ProcessTransitionInvocation request, Operation operation);
+        protected abstract ValueTask EvaluateRead(ProcessRelationEvaluation request, Operation operation);
         protected abstract ValueTask Resolve(ProcessSignalTargetResolution request, Action<ProcessSignalTargetResult> complete);
 
         static readonly ValueContract UntypedValueContract = new(new JsonTypeRef(JsonTypeKind.Any));
@@ -1686,9 +1691,8 @@ public static partial class ProcessReferenceInterpreter
             AddTrace(ProcessTraceEventKind.NodeEntered, token, node.Id);
             // Guard canonical expression evaluation and result application. A fault from an
             // asynchronous host escapes through the returned task as a physical interruption.
-            ValueTask pending = default;
-            ExecuteGuarded(token.Id, node.Id, () => pending = ExecuteNode(token, node));
-            return pending;
+            return ExecuteGuarded(token.Id, node.Id, (token, node),
+                static (engine, state) => engine.ExecuteNode(state.token, state.node));
         }
 
         ValueTask ExecuteNode(ProcessTokenState token, CanonicalProcessNode node)
@@ -1756,11 +1760,21 @@ public static partial class ProcessReferenceInterpreter
             return default;
         }
 
-        protected void ExecuteGuarded(TokenId token, ExecutionNodeId node, Action action)
+        protected void ExecuteGuarded(TokenId token, ExecutionNodeId node, Action action) =>
+            ExecuteGuarded(token, node, action, static (_, execute) =>
+            {
+                execute();
+                return default;
+            });
+
+        // Only synchronous interpretation is guarded. A pending host task must
+        // escape this try block so physical failures cannot become token failures.
+        protected ValueTask ExecuteGuarded<T>(TokenId token, ExecutionNodeId node, T state,
+            Func<Engine, T, ValueTask> execute)
         {
             try
             {
-                action();
+                return execute(this, state);
             }
             catch (PortableExpressionEvaluationException exception)
             {
@@ -1778,6 +1792,7 @@ public static partial class ProcessReferenceInterpreter
                     exception.Message,
                     node));
             }
+            return default;
         }
 
         ValueTask ExecuteTransition(ProcessTokenState token, InvokeTransitionProcessNode node)
@@ -1804,7 +1819,7 @@ public static partial class ProcessReferenceInterpreter
                 token.Step,
                 activation.ObservedAtUtc,
                 activation.Context) { ReturnRejection = node.ReturnRejection },
-                result => CompleteOperation(token, node.Id, node.Continuation, link.Result, result, node.Receipt));
+                new(token, node.Continuation, link.Result, node.Receipt));
         }
 
         ValueTask ExecuteRelation(ProcessTokenState token, EvaluateRelationProcessNode node)
@@ -1828,18 +1843,21 @@ public static partial class ProcessReferenceInterpreter
                 token.Step,
                 activation.ObservedAtUtc,
                 activation.Context, Policy: node.Policy, Process: plan.DefinitionReference),
-                result => CompleteOperation(token, node.Id, node.Continuation, link.Result, result));
+                new(token, node.Continuation, link.Result));
         }
 
-        void CompleteOperation(
-            ProcessTokenState token,
-            ExecutionNodeId node,
-            ProcessContinuation continuation,
-            ValueContract resultContract,
-            ProcessOperationResult result,
-            ProcessOutputBinding? receipt = null)
+        protected void ResumeOperation(Operation operation, ProcessOperationResult result) =>
+            ExecuteGuarded(operation.Token.Id, operation.Token.Node, (operation, result), static (engine, state) =>
+            {
+                engine.CompleteOperation(state.operation, state.result);
+                return default;
+            });
+
+        protected void CompleteOperation(Operation operation, ProcessOperationResult result)
         {
             ArgumentNullException.ThrowIfNull(result);
+            var (token, continuation, resultContract, receipt) = operation;
+            var node = token.Node;
             if (!result.IsSuccessful)
             {
                 AddTrace(
@@ -3466,8 +3484,29 @@ public static partial class ProcessReferenceInterpreter
         ImmutableArray<ProcessBindingValue> BindValues(ProcessTokenState token, ProcessOutputBinding binding, PortableValue value)
         {
             var validated = ValidateValue(value, binding.Contract, token.Node);
-            var values = token.Bindings.Where(candidate => candidate.Binding != binding.Binding).ToList();
-            values.Add(new(binding.Binding, validated));
+            var updated = new ProcessBindingValue(binding.Binding, validated);
+            var current = token.Bindings;
+            // Canonical token bindings are strictly ordered. Copy the two spans
+            // around the insertion or replacement directly into the new snapshot.
+            var index = 0;
+            for (var i = 0; i < current.Length; i++)
+            {
+                if (i > 0 && string.CompareOrdinal(current[i - 1].Binding.Value, current[i].Binding.Value) >= 0)
+                    return NormalizeBindings(current, updated);
+                if (string.CompareOrdinal(current[i].Binding.Value, binding.Binding.Value) < 0)
+                    index++;
+            }
+            if (index < current.Length && current[index].Binding == binding.Binding)
+                return current.SetItem(index, updated);
+            return current.Insert(index, updated);
+        }
+
+        static ImmutableArray<ProcessBindingValue> NormalizeBindings(
+            ImmutableArray<ProcessBindingValue> current, ProcessBindingValue updated)
+        {
+            // Preserve the reference behavior for caller-supplied unordered state.
+            var values = current.Where(candidate => candidate.Binding != updated.Binding).ToList();
+            values.Add(updated);
             values.Sort(static (left, right) => StringComparer.Ordinal.Compare(left.Binding.Value, right.Binding.Value));
             return [.. values];
         }

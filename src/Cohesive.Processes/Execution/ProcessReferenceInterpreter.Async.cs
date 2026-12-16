@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Processes.Compilation;
 
@@ -67,18 +68,25 @@ public static partial class ProcessReferenceInterpreter
         ProcessActivation activation, OperationContext context, IAsyncProcessReferenceHost host, bool deferTrace)
         : Engine(plan, state, activation, deferTrace)
     {
-        protected override async ValueTask Invoke(ProcessTransitionInvocation request, Action<ProcessOperationResult> complete)
+        // Only the engine consumes these private suspensions, exactly once.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        protected override async ValueTask Invoke(ProcessTransitionInvocation request, Operation operation)
         {
             var result = await host.InvokeTransitionAsync(context, request).ConfigureAwait(false);
-            Resume(request.Token, request.Node, RequireOperationResult(result, "Transition"), complete);
+            var evidence = RequireOperationResult(result, "Transition");
+            context.ThrowIfCancellationRequested();
+            ResumeOperation(operation, evidence);
         }
 
-        protected override async ValueTask EvaluateRead(ProcessRelationEvaluation request, Action<ProcessOperationResult> complete)
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        protected override async ValueTask EvaluateRead(ProcessRelationEvaluation request, Operation operation)
         {
             var result = request.Policy is null
                 ? await host.EvaluateRelationAsync(context, request).ConfigureAwait(false)
                 : await ProcessReadExecution.EvaluateAsync(context, request, host).ConfigureAwait(false);
-            Resume(request.Token, request.Node, RequireOperationResult(result, "Relation/Query"), complete);
+            var evidence = RequireOperationResult(result, "Relation/Query");
+            context.ThrowIfCancellationRequested();
+            ResumeOperation(operation, evidence);
         }
 
         protected override async ValueTask Resolve(ProcessSignalTargetResolution request, Action<ProcessSignalTargetResult> complete)

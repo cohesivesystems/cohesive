@@ -46,6 +46,39 @@ public sealed class EphemeralProcessExecutorTests
         }
     }
 
+    [Fact]
+    public async Task SuspendedOperationsKeepIndependentBindingsAndOccurrenceEvidence()
+    {
+        var z = new ProcessOutputBinding(new("z"), Text);
+        var a = new ProcessOutputBinding(new("a"), Text);
+        var plan = Compile([
+            new InvokeTransitionProcessNode(new("first"), Transition, Expr.Const("stock"),
+                Expr.BoundValue(ProcessBindingIds.Input), new(new(new("next"), new("second")), z)),
+            new InvokeTransitionProcessNode(new("second"), Transition, Expr.Const("order"),
+                Expr.BoundValue(z.Binding), new(new(new("finish"), new("return")), a)),
+            new ReturnProcessNode(new("return"), Expr.BoundValue(a.Binding))
+        ], false);
+        var executor = new EphemeralProcessExecutor(plan);
+        await Task.WhenAll(Enumerable.Range(0, 32).Select(async i =>
+        {
+            var calls = new List<ProcessTransitionInvocation>();
+            var expected = Value($"result-{i}");
+            var result = await Execute(executor, new Host
+            {
+                Suspend = true, Output = expected, OnInvocation = calls.Add
+            });
+            Assert.Equal(expected, calls[1].Input);
+            var token = Assert.Single(result.Decision.State.Tokens);
+            Assert.Equal(new[] { "a", "z", ProcessBindingIds.Input.Value }.Order(StringComparer.Ordinal),
+                token.Bindings.Select(item => item.Binding.Value));
+            Assert.Equal(expected, result.Decision.State.Terminal.Detail?.Value);
+            Assert.Equal(2, result.Evidence.CompletedOperations.Count);
+            Assert.Equal([0L, 1L], result.Decision.Evidence.Trace
+                .Where(item => item.Kind == ProcessTraceEventKind.OperationCompleted)
+                .Select(item => item.OperationOccurrence!.Value));
+        }));
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
@@ -416,6 +449,7 @@ public sealed class EphemeralProcessExecutorTests
         public PortableValue? Receipt { get; init; }
         public PortableValue? Output { get; init; }
         public Exception? FailSecondWrite { get; init; }
+        public bool Suspend { get; init; }
         public bool WaitForCancellation { get; init; }
         public Action<ProcessTransitionInvocation>? OnInvocation { get; init; }
         public Action? OnEntered { get; init; }
@@ -424,6 +458,7 @@ public sealed class EphemeralProcessExecutorTests
         {
             try
             {
+                if (Suspend) await Task.Yield();
                 OnInvocation?.Invoke(invocation);
                 OnEntered?.Invoke();
                 if (WaitForCancellation)
