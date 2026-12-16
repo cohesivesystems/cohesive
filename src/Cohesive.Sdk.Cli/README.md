@@ -25,3 +25,16 @@ Start with a goal. Search ranks up to five topics by exact word overlap across p
 The catalog describes this tool release. Check signatures against the project's dependencies before adopting a capability. `lookup` reads a flat, local .NET 10 package feed and one NuGet lock. Its default paths are `packages` and `packages.lock.json`. Add an explicit release manifest for optional packages. A trusted manifest must contain `packageVersion` and a `packages` array of `file` and `sha256` entries. A lock takes precedence. The tool reads metadata only and never downloads or executes package code. An optional hit still needs a reference and restore. JSON includes `total`, `nextOffset`, signatures and related methods. Use `--offset` and `--limit` (1–10) to page.
 
 The [development MCP server](../adapters/Cohesive.Adapters.Mcp.Development/README.md) serves the same guides with `learn`. Its `lookup` uses the verified export. Only MCP inspects live workspace snapshots. Use `check` with an exact exported id to focus validation on a single definition.
+
+### Trace a registered atomic POST
+
+Run `cohesive trace-post '/orders/{id}/cancel-remainder' --bundle workspace.json`
+in the export root. Supply `--snapshot` with a prior snapshotId to pin a follow-up.
+Use the exact template. Only one matching atomic POST is accepted. Missing or
+mismatched process references fail. Check changedInputs before relying on results.
+
+During trusted export, collect each endpoint's AtomicPostDocuments metadata and
+pass it as an IExecutionDocumentSource to SemanticWorkspaceExport.ExecutionCatalog.
+Write the selected catalog using SemanticWorkspaceExport.Write. This CLI reader
+accepts execution documents. For mixed exports with custom domain readers use
+the configured MCP workspace.

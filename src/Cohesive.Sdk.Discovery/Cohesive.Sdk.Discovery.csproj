@@ -7,6 +7,9 @@
     <EnableCohesiveGlobalUsings>false</EnableCohesiveGlobalUsings>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../Cohesive.Api/Cohesive.Api.csproj" />
+    <ProjectReference Include="../Cohesive.Processes/Cohesive.Processes.csproj" />
+    <ProjectReference Include="../Cohesive.Semantics/Cohesive.Semantics.csproj" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.0.0" />
     <InternalsVisibleTo Include="Cohesive.Adapters.Mcp.Development" />
     <InternalsVisibleTo Include="Cohesive.Sdk.Cli" />

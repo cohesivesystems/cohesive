@@ -15,7 +15,11 @@ namespace Cohesive.Adapters.AspNet.Services;
 /// <summary>Endpoint metadata for inspection without executing the command.</summary>
 /// <param name="Service">Canonical Service declaration.</param>
 /// <param name="Process">Exact bound process.</param>
-public sealed record AtomicPostDocuments(ExecutionDefinitionDocument Service, ExecutionDefinitionDocument Process);
+public sealed record AtomicPostDocuments(ExecutionDefinitionDocument Service, ExecutionDefinitionDocument Process) : IExecutionDocumentSource
+{
+    /// <inheritdoc/>
+    public IReadOnlyList<ExecutionDefinitionDocument> ExecutionDocuments => [Service, Process];
+}
 
 /// <summary>Direct subject routes for prepared atomic commands owned by an ASP.NET host.</summary>
 public static class AtomicHttp
