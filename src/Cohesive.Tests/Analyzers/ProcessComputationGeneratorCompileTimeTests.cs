@@ -13,6 +13,8 @@ namespace Cohesive.Tests.Analyzers;
 public sealed class ProcessComputationGeneratorCompileTimeTests
 {
     [Theory]
+    [InlineData("if (a.Row == null) return 0; var units = a.Row.Units; var alias = units; return alias;", 1)]
+    [InlineData("if (a.Row == null) return 0; var units = b.Row!.Units; return units;", 0)]
     [InlineData("if (a.Row == null) return 0; return a.Row.Units;", 1)]
     [InlineData("if (null != a.Row) return a.Row.Units; return 0;", 1)]
     [InlineData("if (a.Row == null) return 0; else return a.Row.Units;", 1)]

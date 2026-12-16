@@ -5976,7 +5976,12 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             {
                 // Reuse the portable runtime assertion, never change the binding's declared
                 // shape or promote optional child fields based on their parent's presence.
-                if (!explicitRequire && operation is IPropertyReferenceOperation
+                // Binding paths inline pure locals. Inspect the same projection even if the
+                // consumer named it first (var units = match.Row.Units).
+                var projection = operation;
+                if (operation is ILocalReferenceOperation)
+                    TryResolvePureAlias(operation, out projection);
+                if (!explicitRequire && projection is IPropertyReferenceOperation
                     {
                         Instance: IPropertyReferenceOperation { Instance: ILocalReferenceOperation localResult } parent,
                         Property: { NullableAnnotation: NullableAnnotation.NotAnnotated } field

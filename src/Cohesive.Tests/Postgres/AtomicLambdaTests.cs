@@ -96,7 +96,8 @@ internal sealed partial class OrderCommands : QueryModel
                 return Admission.Conflict;
             if (match.Row == null)
                 return Admission.Missing;
-            if (match.Row.Units < 0)
+            var units = match.Row.Units;
+            if (units < 0)
                 return Admission.Conflict;
             return Admission.Accepted;
         });
