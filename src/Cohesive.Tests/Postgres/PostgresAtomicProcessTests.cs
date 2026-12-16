@@ -59,7 +59,8 @@ internal sealed partial class AdmitOrder : ProcessModel<string, Admission>
         var found = await process.PointRead(Orders, input);
         if (found.Entity == null)
             return Admission.Missing;
-        if (found.Entity.Reserved == true)
+        var order = process.RequireValue(found.Entity);
+        if (order.Reserved)
             return Admission.Conflict;
         var confirmed = await process.Transition(Confirm, input);
         return Admission.Accepted;
@@ -92,7 +93,8 @@ internal sealed partial class CreateOrder : ProcessModel<string, Admission>
         var source = await process.PointRead(Stocks, input);
         if (source.Entity == null)
             return Admission.Missing;
-        var created = await process.Transition(Create, input, process.RequireValue(source.Entity));
+        var created = await process.Transition(Create, process.RequireValue(source.Entity).Id,
+            process.RequireValue(source.Entity), onRejection: TransitionRejection.Abort);
         var confirmed = await process.Transition(Confirm, input);
         var reserved = await process.Transition(Reserve, input);
         return Admission.Accepted;
@@ -115,7 +117,7 @@ internal sealed partial class TryConfirm : ProcessModel<string, bool>
     protected override async ProcessTask<bool> Execute(ProcessContext process, string input)
     {
         var reserved = await process.Transition(Reserve, "sku");
-        var confirmed = await process.TryTransition(Confirm, input);
+        var confirmed = await process.Transition(Confirm, input, onRejection: TransitionRejection.ReturnOutcome);
         return confirmed;
     }
 }

@@ -30,6 +30,16 @@ public sealed class GenerateProcessDefinitionAttribute : Attribute
     public string MethodName { get; }
 }
 
+/// <summary>How a typed transition handles a non-writing domain or admission refusal.</summary>
+public enum TransitionRejection
+{
+    /// <summary>Stop the Process and roll back its atomic work. This is the default.</summary>
+    Abort = 0,
+    /// <summary>In an atomic Process, continue with the declared outcome, like TryTransition.
+    /// Prior writes can commit. Missing subjects, authorization failures and commit-required rejections still abort.</summary>
+    ReturnOutcome = 1
+}
+
 /// <summary>
 /// Syntax-only Process computation context recognized by the Cohesive source generator.
 /// </summary>
@@ -303,6 +313,48 @@ public sealed class ProcessContext
     /// <exception cref="InvalidOperationException">Always thrown if executed outside authoring.</exception>
     public ProcessAwaitable<TOutcome> Transition<TEntity, TOutcome>(
         Transition<TEntity, Cohesive.Prelude.Unit, TOutcome> transition, object subject,
+        ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result") where TEntity : notnull =>
+        throw SyntaxOnly();
+
+    /// <summary>Declares invocation of a typed exact aggregate Transition and binds its typed outcome.
+    /// The explicit policy decides whether a non-writing rejection stops execution.</summary>
+    /// <typeparam name="TEntity">CLR entity authoring type whose shape owns the Transition.</typeparam>
+    /// <typeparam name="TInput">CLR type of the Transition invocation input.</typeparam>
+    /// <typeparam name="TOutcome">CLR type of the Transition outcome.</typeparam>
+    /// <param name="transition">Typed exact canonical Transition revision.</param>
+    /// <param name="subject">Pure authoritative aggregate-subject expression.</param>
+    /// <param name="input">Pure typed Transition input fused into the canonical invocation node.</param>
+    /// <param name="onRejection">Constant rejection policy. ReturnOutcome requires an atomic Process.</param>
+    /// <param name="id">Optional explicit canonical node identity.</param>
+    /// <param name="nextRole">Stable semantic role of the completed continuation edge.</param>
+    /// <param name="outputRole">Stable semantic role of the Transition outcome binding.</param>
+    /// <returns>A syntax-only awaitable whose result represents the typed Transition outcome.</returns>
+    /// <exception cref="InvalidOperationException">Always thrown if the syntax-only member is executed.</exception>
+    public ProcessAwaitable<TOutcome> Transition<TEntity, TInput, TOutcome>(
+        Transition<TEntity, TInput, TOutcome> transition,
+        object subject,
+        TInput input,
+        TransitionRejection onRejection,
+        ExecutionNodeId? id = null,
+        string nextRole = "next",
+        string outputRole = "result")
+        where TEntity : notnull =>
+        throw SyntaxOnly();
+
+    /// <summary>Invokes a typed no-input transition on the selected subject.</summary>
+    /// <typeparam name="TEntity">Observed entity type.</typeparam>
+    /// <typeparam name="TOutcome">Transition outcome type.</typeparam>
+    /// <param name="transition">Exact no-input transition declaration.</param>
+    /// <param name="subject">Authoritative subject expression.</param>
+    /// <param name="onRejection">Constant rejection policy. ReturnOutcome requires an atomic Process.</param>
+    /// <param name="id">Optional stable node identity.</param>
+    /// <param name="nextRole">Continuation role.</param>
+    /// <param name="outputRole">Outcome binding role.</param>
+    /// <returns>Syntax-only outcome awaitable; the producer supplies canonical Unit input.</returns>
+    /// <exception cref="InvalidOperationException">Always thrown if executed outside authoring.</exception>
+    public ProcessAwaitable<TOutcome> Transition<TEntity, TOutcome>(
+        Transition<TEntity, Cohesive.Prelude.Unit, TOutcome> transition, object subject,
+        TransitionRejection onRejection,
         ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result") where TEntity : notnull =>
         throw SyntaxOnly();
 

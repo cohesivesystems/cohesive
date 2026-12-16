@@ -409,6 +409,8 @@ internal sealed class PortableExpressionReferenceEvaluator
             ExprFunctionNames.StartsWith => EvaluateTextPredicate(call, context, static (value, part) => value.StartsWith(part, StringComparison.Ordinal)),
             ExprFunctionNames.TextContains => EvaluateTextPredicate(call, context, static (value, part) => value.Contains(part, StringComparison.Ordinal)),
             ExprFunctionNames.Object => EvaluateObject(call, context),
+            ExprFunctionNames.SelectMember => Evaluate(call.Arguments[1], context.WithCurrentItem(
+                PortableExpressionValue.Concrete(Evaluate(call.Arguments[0], context).RequireConcrete(call.Function)))),
             ExprFunctionNames.ElementAt => EvaluateElementAt(call, context),
             ExprFunctionNames.Select => EvaluateSelect(call, context),
             ExprFunctionNames.Append => EvaluateAppend(call, context),

@@ -125,6 +125,7 @@ public sealed class TransitionExpressionLanguageClosureTests
             ExprCapabilities.ForAggregate(AggregateOperator.All),
             ExprCapabilities.ForAggregate(AggregateOperator.Average),
             ExprCapabilities.ForFunction(ExprFunctionNames.RequireValue),
+            ExprCapabilities.ForFunction(ExprFunctionNames.SelectMember),
             ExprCapabilities.ForFunction(ExprFunctionNames.Contains),
             ExprCapabilities.ForFunction(ExprFunctionNames.Count),
             ExprCapabilities.ForFunction(ExprFunctionNames.ElementAt),
@@ -171,6 +172,10 @@ public sealed class TransitionExpressionLanguageClosureTests
         var objectContract = Permissive(ObjectContract(new ObjectFieldTypeDef("value", StringContract.Type!)));
         FunctionCase[] cases =
         [
+            Function(ExprFunctionNames.SelectMember, StringContract, ObservationValue.FromString("present"),
+                new LiteralExpr(objectContract.Type!, ObservationValue.FromObject(
+                    new Dictionary<string, ObservationValue> { ["value"] = ObservationValue.FromString("present") })),
+                Expr.Field($"{ExprFieldRoots.CurrentItem}{FieldPath.Separator}value")),
             Function(ExprFunctionNames.RequireValue, StringContract, ObservationValue.FromString("present"), Expr.Const("present")),
             Function(ExprFunctionNames.Contains, BooleanContract, ObservationValue.FromBool(true), strings, Expr.Const("beta")),
             Function(ExprFunctionNames.Count, Int64Contract, ObservationValue.FromInt64(2), strings),
@@ -393,6 +398,40 @@ public sealed class TransitionExpressionLanguageClosureTests
         Assert.NotEmpty(decision.Diagnostics);
         Assert.Empty(decision.Patch);
         Assert.False(decision.GuaranteeDemands.CommitRequired);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void RequiredReceiverDoesNotRequireItsNullableLeaf(bool includeObject, bool present)
+    {
+        var receiver = ObjectContract(new ObjectFieldTypeDef("name", StringContract.Type!,
+            nullability: FieldNullability.Nullable));
+        var input = ObjectContract(new ObjectFieldTypeDef("record", receiver.Type!,
+            presence: FieldPresence.Optional, nullability: FieldNullability.Nullable));
+        var leaf = new ValueContract(StringContract.Type!, nullability: FieldNullability.Nullable);
+        var expression = new CallExpr(ExprFunctionNames.SelectMember,
+            [new CallExpr(ExprFunctionNames.RequireValue, [Expr.Field(TransitionBindingIds.Input, "record")], receiver.Type),
+                Expr.Field($"{ExprFieldRoots.CurrentItem}{FieldPath.Separator}name")],
+            leaf.Type);
+        var compilation = CompileOutcome(expression, leaf, input);
+        Assert.True(compilation.IsSuccessful, Format(compilation.Validation));
+        var fields = new Dictionary<string, ObservationValue>();
+        if (includeObject)
+            fields["record"] = present
+                ? ObservationValue.FromObject(new Dictionary<string, ObservationValue> { ["name"] = ObservationValue.Null })
+                : ObservationValue.Null;
+        var result = TransitionReferenceInterpreter.DecideFullState(compilation.Plan!, new("require-member"),
+            PortableValue.Concrete(input, ObservationValue.FromObject(fields)),
+            PortableValue.Concrete(EmptyObjectContract, ObservationValue.EmptyObject));
+        if (present)
+            Assert.Equal(PortableValue.Null(leaf), result.Outcome);
+        else
+        {
+            Assert.Null(result.Outcome);
+            Assert.NotEmpty(result.Diagnostics);
+        }
     }
 
     static TransitionCompilationResult CompileOutcome(

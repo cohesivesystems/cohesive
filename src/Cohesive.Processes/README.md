@@ -162,12 +162,16 @@ Use `Transition` when a refusal must roll back prior writes. Use `TryTransition`
 the Process can handle. For example, confirming an already confirmed order can be a successful replay.
 
 ```csharp
-var changed = await process.TryTransition(domain.Confirm, input.OrderId);
+var changed = await process.Transition(domain.Confirm, input.OrderId,
+    onRejection: TransitionRejection.ReturnOutcome);
 if (!changed)
     return Admission.AlreadyConfirmed;
 return Admission.Confirmed;
 ```
 
+This is equivalent to `await process.TryTransition(domain.Confirm, input.OrderId)`.
+Omitting the policy or specifying `TransitionRejection.Abort` stops on rejection, even if
+the author checks the result on the next line. The policy must be a compile-time constant.
 The result is the transition's own outcome. A Boolean result is tested directly with
 `if (!changed)`. Only the separate receipt-bearing API wraps an outcome with a receipt.
 A `PointRead` may find no entity. Handle that case before testing a flag. Each expression
@@ -630,7 +634,11 @@ The outcome remains the Transition's domain result. The receipt type comes from 
 attested contract. Returning false does not authorize success enrichment. Missing promised receipts
 fail execution even when the host may already have performed an effect.
 
-`process.RequireValue(nullablePayload)` emits the existing canonical present/non-null guard. Use it
+`process.RequireValue(read.Entity).Paused` checks the receiver before selecting a serialized
+member. An immutable local such as `var policy = process.RequireValue(read.Entity);` followed
+by `if (policy.Paused)` works the same way. A nullable member can still be null. Test for
+absence first if it is an expected result. A missing receiver fails evaluation.
+`process.RequireValue(nullablePayload)` emits the canonical present/non-null guard. Use it
 when a Result branch requires a payload; C# null suppression alone does not assert runtime presence.
 `process.Constant(declarationValue)` explicitly captures validated declaration-time data into a portable
 constant. It must be a complete Process value expression and cannot depend on invocation parameters or
