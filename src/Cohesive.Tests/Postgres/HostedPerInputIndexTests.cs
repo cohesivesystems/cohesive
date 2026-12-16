@@ -224,6 +224,203 @@ public sealed class HostedPerInputIndexTests
         Assert.Equal(1, (await restart.StatusAsync(ct)).Active);
     }
 
+    public sealed record Owner(string Id, string Location);
+
+    public sealed record MutableDetail(string OwnerId, int Units);
+
+    [NativeFact]
+    public async Task MappedCaptureDiscoversReferencedWritersAndRejectsViewDrift()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = deadline.Token;
+        var schema = "views_" + Guid.NewGuid().ToString("N");
+        async Task Sql(string sql)
+        {
+            await using var statement = db.CreateCommand(sql);
+            await statement.ExecuteNonQueryAsync(ct);
+        }
+        await Sql($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.owner(ticket text PRIMARY KEY, site text NOT NULL);
+            CREATE TABLE {schema}.flags(ref_id text PRIMARY KEY, enabled bool NOT NULL);
+            CREATE TABLE {schema}.details(ref_id text PRIMARY KEY, units int NOT NULL);
+            INSERT INTO {schema}.owner VALUES ('x','A');
+            INSERT INTO {schema}.flags VALUES ('x',true);
+            INSERT INTO {schema}.details VALUES ('x',1);
+            CREATE VIEW {schema}.tickets AS SELECT o.ticket AS id, o.site FROM {schema}.owner o
+                JOIN {schema}.flags f ON f.ref_id=o.ticket WHERE f.enabled;
+            """);
+        var q = RelationQuery.Expression();
+        var location = q.Parameter<string>("location");
+        var query = q.Source<Owner>().Where(o => o.Location == location.Value)
+            .Join(q.Source<MutableDetail>(), (o,d) => o.Id == d.OwnerId)
+            .Select((o,d) => new Row(d.Units)).BuildArrayQuery(new("test/mapped"), new("Rows"), location);
+        var text = new PostgresRelationQueryColumnOptions(scalarType: PostgresRelationQueryScalarType.Text,
+            textSemantics: new("C", PostgresRelationQueryTextEqualitySemantics.Ordinal));
+        var storage = PostgresPersistenceBindings.Define(new("views"), tables =>
+        {
+            tables.ReadTable<Owner>("tickets", t => t.Identity(x => x.Id, text).Column(x => x.Location, text, "site"), schema);
+            tables.ReadTable<MutableDetail>("details", t => t.Identity(x => x.OwnerId, text, "ref_id"), schema);
+        });
+        var reader = storage.Bind(db, "test").Query(query, 10, 1024);
+        var target = new Target();
+        var keys = new Reader(db, $"(SELECT site AS location FROM {schema}.owner) sites");
+        var binding = Materialization.DefinePerInput(new("mapped"), query).PrepareIndex(reader, keys.Keys, target);
+        PostgresPerInputIndex<Row[]> Index() => new(db, binding);
+
+        using var missing = Index().WatchMappedThrough<MutableDetail, Owner>();
+        var error = await Assert.ThrowsAsync<NotSupportedException>(() => missing.InitializeAsync(ct));
+        Assert.Contains("id", error.Message);
+        using var worker = Index().WatchMappedThrough<MutableDetail, Owner>(parentKeyColumn: "ticket");
+        await worker.InitializeAsync(ct);
+        Assert.Equal(1, Assert.Single(target.Values[("g1","A")]).Units);
+        await Sql($"UPDATE {schema}.flags SET enabled=false");
+        while (await worker.RunOnceAsync(ct)) { }
+        Assert.Empty(target.Values[("g1","A")]);
+        using var restarted = Index().WatchMappedThrough<MutableDetail, Owner>(d => d.OwnerId, "ticket");
+        await restarted.InitializeAsync(ct);
+        await Sql($"UPDATE {schema}.flags SET enabled=true; UPDATE {schema}.details SET units=3");
+        while (await restarted.RunOnceAsync(ct)) { }
+        Assert.Equal(3, Assert.Single(target.Values[("g1","A")]).Units);
+
+        await Sql($"""
+            CREATE OR REPLACE VIEW {schema}.tickets AS SELECT o.ticket AS id, o.site FROM {schema}.owner o
+                JOIN {schema}.flags f ON f.ref_id=o.ticket WHERE NOT f.enabled;
+            """);
+        using var drift = Index().WatchMappedThrough<MutableDetail, Owner>(parentKeyColumn: "ticket");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => drift.InitializeAsync(ct));
+        await Sql($"""
+            CREATE TABLE {schema}.other(ticket text PRIMARY KEY, site text NOT NULL);
+            CREATE OR REPLACE VIEW {schema}.tickets AS SELECT o.ticket AS id, o.site FROM {schema}.owner o
+                JOIN {schema}.other b ON b.ticket=o.ticket AND b.site=o.site;
+            """);
+        using var ambiguous = Index().WatchMappedThrough<MutableDetail, Owner>(parentKeyColumn: "ticket");
+        await Assert.ThrowsAsync<NotSupportedException>(() => ambiguous.InitializeAsync(ct));
+        await Sql($"""
+            CREATE OR REPLACE VIEW {schema}.tickets AS SELECT o.ticket AS id, o.site FROM {schema}.owner o
+                JOIN {schema}.other b ON b.ticket=o.ticket;
+            """);
+        using var uncovered = Index().WatchMappedThrough<MutableDetail, Owner>(parentKeyColumn: "ticket");
+        var dependency = await Assert.ThrowsAsync<NotSupportedException>(() => uncovered.InitializeAsync(ct));
+        Assert.Contains("other", dependency.Message);
+        Assert.Contains("ref_id", dependency.Message);
+        await Sql($"""
+            CREATE FUNCTION {schema}.eligible(text) RETURNS boolean LANGUAGE SQL AS 'SELECT true';
+            CREATE OR REPLACE VIEW {schema}.tickets AS SELECT o.ticket AS id, o.site FROM {schema}.owner o
+                WHERE {schema}.eligible(o.ticket);
+            """);
+        using var opaque = Index().WatchMappedThrough<MutableDetail, Owner>(parentKeyColumn: "ticket");
+        await Assert.ThrowsAsync<NotSupportedException>(() => opaque.InitializeAsync(ct));
+        await Sql($"DROP SCHEMA {schema} CASCADE");
+    }
+
+    [NativeFact]
+    public async Task MutableLookupFencesPromotionAndResolvesMovesAfterCommit()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = deadline.Token;
+        var schema = "move_" + Guid.NewGuid().ToString("N");
+        var owner = $"{schema}.owner";
+        var leaf = $"{schema}.leaf";
+        var extra = $"{schema}.extra";
+        async Task Sql(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync(ct);
+        }
+        await Sql($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {owner}(id text NOT NULL, location text NOT NULL);
+            CREATE TABLE {leaf}(owner_id text NOT NULL, units int);
+            CREATE TABLE {extra}(owner_id text NOT NULL, bonus int);
+            INSERT INTO {owner} VALUES ('x','A');
+            INSERT INTO {leaf} VALUES ('x',1);
+            INSERT INTO {extra} VALUES ('x',0);
+            """);
+        var q = RelationQuery.Expression();
+        var location = q.Parameter<string>("location");
+        var query = q.Source<Owner>().Where(o => o.Location == location.Value)
+            .Join(q.Source<MutableDetail>(), (o,d) => o.Id == d.OwnerId)
+            .Select((o,d) => new Row(d.Units)).BuildArrayQuery(new("test/mutable"), new("Rows"), location);
+        var reader = new Reader(db, $"""
+            (SELECT location, units + coalesce(bonus,0) AS units FROM {owner} o
+             JOIN {leaf} l ON o.id=l.owner_id LEFT JOIN {extra} e ON e.owner_id=o.id) joined
+            """, query);
+        var target = new Target();
+        var binding = Materialization.DefinePerInput(new("pages"), query).PrepareIndex(reader, reader.Keys, target);
+        PostgresPerInputIndex<Row[]> Worker() => new PostgresPerInputIndex<Row[]>(db, binding)
+            .Watch<Owner>(new(schema, "owner"))
+            .WatchThroughMutable<MutableDetail, Owner>(new(schema, "leaf"), "owner_id", "id", new SqlQualifiedTable(schema, "extra"))
+            .PublishOnDemand(_ => false);
+        using var unbound = new PostgresPerInputIndex<Row[]>(db, binding);
+        Assert.Throws<InvalidOperationException>(() => unbound.WatchThroughMutable<MutableDetail, Owner>(
+            new(schema, "leaf"), "owner_id", "id"));
+        using var invalid = Worker();
+        await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => invalid.InitializeAsync(ct));
+        await Sql($"ALTER TABLE {owner} ADD PRIMARY KEY(id)");
+        using var worker = Worker();
+        await worker.InitializeAsync(ct);
+        await worker.RequestPublicationAsync(ct);
+        await worker.RunOnceAsync(ct); // Prepare.
+        await worker.RunOnceAsync(ct); // Baseline A.
+        await worker.RunOnceAsync(ct); // Persist promotion intent.
+
+        await using var writer = await db.OpenConnectionAsync(ct);
+        async Task Write(string statement)
+        {
+            await using var command = new NpgsqlCommand(statement, writer);
+            await command.ExecuteNonQueryAsync(ct);
+        }
+        await Write($"BEGIN; UPDATE {extra} SET bonus=2");
+        var promotion = worker.RunOnceAsync(ct);
+        await using (var blocked = db.CreateCommand($"SELECT EXISTS(SELECT FROM pg_locks WHERE relation='{extra}'::regclass AND NOT granted)"))
+            while (await blocked.ExecuteScalarAsync(ct) is false)
+                await Task.Delay(10, ct);
+        await Write("COMMIT");
+        await promotion;
+        Assert.Null(target.Active);
+        while (await worker.RunOnceAsync(ct)) { }
+        Assert.Equal(3, Assert.Single(target.Values[("g1","A")]).Units);
+
+        // The leaf writer queues x before the move. Resolving during its trigger
+        // against the old assignment would leave B stale after the writer commits.
+        await Write($"BEGIN; UPDATE {leaf} SET units=7");
+        await Sql($"UPDATE {owner} SET location='B'");
+        while (await worker.RunOnceAsync(ct)) { }
+        Assert.Empty(target.Values[("g1","A")]);
+        Assert.Equal(3, Assert.Single(target.Values[("g1","B")]).Units);
+        await Write("COMMIT");
+        target.LoseReplaceAck = true;
+        await Assert.ThrowsAsync<IOException>(() => worker.RunOnceAsync(ct));
+        target.Values.Clear();
+        using var restarted = Worker();
+        await restarted.InitializeAsync(ct);
+        async Task Drain()
+        {
+            while (await restarted.RunOnceAsync(ct)) { }
+        }
+        await Drain();
+        Assert.Equal(9, Assert.Single(target.Values[("g1","B")]).Units);
+        await Sql($"BEGIN; DELETE FROM {leaf}; ROLLBACK");
+        Assert.False(await restarted.RunOnceAsync(ct));
+        await Sql($"UPDATE {leaf} SET owner_id='late'");
+        await Drain();
+        Assert.Empty(target.Values[("g1","B")]);
+        await Sql($"INSERT INTO {owner} VALUES ('late','C')");
+        await Drain();
+        Assert.Equal(7, Assert.Single(target.Values[("g1","C")]).Units);
+        await Sql($"TRUNCATE {leaf}");
+        await Drain();
+        Assert.Empty(target.Values[("g1","C")]);
+        await Sql($"ALTER TABLE {extra} DISABLE TRIGGER USER");
+        using var broken = Worker();
+        var drift = await Assert.ThrowsAsync<InvalidOperationException>(() => broken.InitializeAsync(ct));
+        Assert.Contains("Capture triggers", drift.Message);
+        await Sql($"DROP SCHEMA {schema} CASCADE");
+    }
+
     [NativeFact]
     public async Task CapturesOldAndNewParentsAndDiscardsRolledBackWrites()
     {

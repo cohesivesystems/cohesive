@@ -1177,8 +1177,63 @@ its physical version. This is at-least-once delivery.
 
 Serve from the source until StatusAsync reports a nonzero Active. Applications that support reads
 during source outages should retain the active routing decision or read the published alias directly.
-A fixed parent is still required for WatchThrough. A changing assignment table needs its own
-invalidation strategy.
+
+Use `WatchThrough` for a proven equality with a fixed parent. For a changing owner behind a
+view, first watch the physical owner directly. Explicitly name each table whose changes can
+affect the page through the same owner key, including dependencies of other views.
+
+```csharp
+index.Watch<Ticket>(new("public", "picking_assignment"))
+    .Watch<Stock>(new("public", "picking_stock"))
+    .WatchThroughMutable<Line, Ticket>(new("public", "picking_line"), "order_id", "order_id",
+        new SqlQualifiedTable("public", "cohesive_orders"));
+```
+
+Here the ticket query reads a join of orders and assignments. Both line and order writes
+can change a location page. The writer appends old and new order IDs to the publication's
+PostgreSQL queue in the same transaction. Each worker step resolves up to 256 entries per
+route against committed assignments, promotes distinct locations to the ordinary dirty queue
+and acknowledges the input records in the same transaction. A missing assignment has no
+current page. Its later insert queues the new location directly. Moves queue both locations.
+Promotion locks every declared writer and checks both queues. Queue size can grow while
+publication is idle or the target is unavailable. Monitor the pending tables as well as dirty keys.
+
+This is an explicit physical dependency contract. The application must cover every use and
+prove the same one-hop equality suffices for all declared tables. The SDK checks non-null
+deterministic text columns, a unique parent key, distinct tables and a directly watched owner.
+Composite keys, nullable routes and additional lookup hops are outside this contract. Keep
+capture triggers enabled and the publisher's read scope complete. Reattach checks the retained
+configuration and triggers. Changing the binding or losing capture requires a fresh publication
+and baseline. A trigger check cannot detect historical gaps after a trigger is re-enabled.
+
+### Infer capture from the prepared PostgreSQL reader
+
+When the index and its PostgreSQL query reader use the same data source, reuse the reader's
+frozen `ReadTable` declarations. `WatchMappedThrough` registers both the owner and its child.
+
+```csharp
+index.WatchMapped<Stock>()
+    .WatchMappedThrough<Line, Ticket>(line => line.OrderId, parentKeyColumn: "order_id");
+```
+
+Here the ticket view exposes `Id` from `order_id`. The physical override names the assignment key.
+A repeated line source needs the explicit selector. For a single proven inner join on the mapped
+identity, `WatchMappedThrough<Line, Ticket>()` can infer the selector too. The existing direct page
+route supplies the location field.
+
+Startup locks the mapped relations, reads PostgreSQL rewrite dependencies and validates the writers
+before installing triggers. The direct view must have one writer. One parent writer must reference
+both the page and identity columns. Other writers behind the parent view and every child writer
+must reference the mapped foreign key. The SDK checks physical names and types. The caller remains
+responsible for value-preserving projections and the assertion that every use routes through this
+equality. Catalog dependencies alone cannot prove query semantics.
+
+Use ordinary tables or one layer of views. Nested views, inheritance, partitioned writers, row
+security on writers, catalog-visible function dependencies and ambiguous paths require review.
+For incompatible mappings, supply explicit physical watches and establish coverage independently.
+Configuration includes the resolved feeds, mappings and view definition fingerprints. Changing
+a retained definition or switching from explicit watches requires a fresh baseline. Keep view
+definitions stable while publication runs.
 
 ## Transactional relation queries in an atomic process
 
