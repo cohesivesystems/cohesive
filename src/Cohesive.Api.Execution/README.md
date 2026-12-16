@@ -585,7 +585,16 @@ for callers that bypass HTTP.
 
 Use a directory-backed subject group and an input implementing `IActorCommand` with a required
 `string Actor`. The service checks that field against the authenticated principal even for
-direct invocations. Use route values to identify the subject.
+direct invocations. A literal command path can bind just the authenticated caller.
+It still requires a JSON object and current directory membership. Extra fields cannot replace the actor.
+
+```csharp
+.PostAs("close", "/desk/close", new CloseDesk(domain),
+    actor => new CloseDeskCommand(actor.Id), write: new("desk.control"))
+```
+
+For typed JSON on a literal path pass `[]` and use the route, caller and body overload.
+When the route identifies a subject, declare the required parameter names.
 
 ```csharp
 .PostAs("approve", "/orders/{id}/requests/{reference}", new Approve(domain),

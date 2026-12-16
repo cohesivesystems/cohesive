@@ -328,6 +328,21 @@ public sealed class DiscoveryCommandTests
         Assert.DoesNotContain(".PostAs(", process);
     }
 
+    [Theory]
+    [InlineData("Transition", "if (!changed)")]
+    [InlineData("TryTransition", "Transition aborts on rejection")]
+    [InlineData("PointRead", "card.Entity.Active == true")]
+    public async Task ProcessExamplesExplainTheResultAtTheCallSite(string method, string guidance)
+    {
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        var cli = await Run("snippet", method);
+        Assert.Equal(0, cli.Exit);
+        Assert.Contains(guidance, cli.Output);
+        Assert.Equal(cli.Output, tools.Learn(example: "ProcessContext." + method).Content);
+        var lookup = PackageLookup(typeof(Cohesive.Processes.Authoring.ProcessContext));
+        Assert.Contains(guidance, lookup("ProcessContext." + method, 0).Guidance);
+    }
+
     [Fact]
     public void ApprovalLookupsLeadToOneBindingAndDistinguishCallerFromParticipant()
     {

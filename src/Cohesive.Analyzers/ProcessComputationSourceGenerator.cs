@@ -6010,6 +6010,14 @@ public sealed class ProcessComputationSourceGenerator : IIncrementalGenerator
                     return TryEmitInvocation(invocation, out expression, out failure);
             }
 
+            if (operation is IInvalidOperation
+                && operation.Syntax is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Outcome" } access
+                && operation.ChildOperations.FirstOrDefault() is ILocalReferenceOperation localResult
+                && localResult.Type?.SpecialType == SpecialType.System_Boolean
+                && outputs.ContainsKey(localResult.Local))
+                return Failure($"'{access.Expression}' is already a Boolean. Test it directly without .Outcome. "
+                    + "Transition and TryTransition return the declared outcome itself", out expression, out failure);
+
             return Failure(
                 $"'{operation.Kind}' ({operation.Syntax}) is outside the fixed portable expression closure",
                 out expression,

@@ -281,14 +281,14 @@ public sealed partial class ServiceSubjectRegistrationTests
     }
 
     static async Task<WebApplication> HostCollection(NpgsqlDataSource db, ShopStorage storage,
-        ServiceSubjectGroup<Admission> group, string grant)
+        ServiceSubjectGroup<Admission> group, string grant, IServiceInvocationAuthorization? access = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Services.AddRequestOperationContext();
         builder.Services.AddFixedRequestIdentity(Identity(grant));
         builder.Services.AddKeyedSingleton("shop", db);
         builder.Services.AddCohesiveServices(ModelActivator.Create<ShopApplication>(services => services
-            .AddSingleton(new ShopApi(group)).AddSingleton(storage)));
+            .AddSingleton(new ShopApi(group, access)).AddSingleton(storage)));
         var app = builder.Build();
         try
         {
@@ -504,6 +504,8 @@ public sealed partial class ServiceSubjectRegistrationTests
             Service.Define(new("shop/flag"), new("1"), model.Provenance).Operation("check").Run(model.Definition));
         Assert.Contains("Reserved", error.Message);
         Assert.Contains("compare with true", error.Message);
+        Assert.Contains("== true", error.Message);
+        Assert.Contains("prior null check", error.Message);
         Assert.Contains("expr.result.typeMismatch", error.Message);
         Assert.All(error.Validation.Diagnostics, diagnostic => Assert.NotNull(diagnostic.Location));
     }

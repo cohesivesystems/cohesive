@@ -1,3 +1,5 @@
+using Cohesive.Adapters.AspNet.Services;
+using Microsoft.AspNetCore.Builder;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Postgres.Services;
 using Cohesive.Api;
@@ -69,6 +71,42 @@ public sealed partial class ServiceSubjectRegistrationTests
     }
 
     [Fact]
+    public async Task LiteralCommandsMapWithoutSubjectAndKeepTheTrustedActor()
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var access = new IdentityServiceInvocationAuthorization("tenant", new("Tenant"), new PostgresMembershipDirectory(db));
+        var builder = Service.Define(new("shop/literal"), new("1"), Source)
+            .Subjects<Admission>(new("approve"), TimeSpan.FromSeconds(5),
+                r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict),
+                access: access);
+        var process = new ConfirmByUser();
+        var group = builder.PostAs("confirm", "/orders/confirm", process,
+            actor => new ConfirmBy("fixed", actor.Id)).Build();
+        var command = Assert.Single(group.Commands);
+        var response = command.Responses;
+        var http = response.Endpoint.Operation.Http!;
+        Assert.Empty(http.Parameters);
+        var body = System.Text.Json.JsonSerializer.Deserialize("""{"actor":"mallory"}""", http.Body!.BodyType);
+        Assert.True(response.TryBindActor(new(new Dictionary<string, object?>()),
+            new("alice", PrincipalKind.User), body, out var input));
+        Assert.Equal(new ConfirmBy("fixed", "alice"), input);
+
+        var runtime = group.BindAtomic(new ShopStorage("orders").Mappings.Bind(db, "shop").ForServices(), Scope);
+        await using var app = WebApplication.CreateBuilder().Build();
+        app.MapServiceSubjectProcess(command, runtime, (_, _) => "approve");
+
+        var typed = builder.PostAs("confirm", "/orders/confirm", process, [],
+            (SubjectRouteValues _, PrincipalRef actor, CheckBody _) => new ConfirmBy("fixed", actor.Id)).Build();
+        Assert.Empty(Assert.Single(typed.Commands).Responses.Endpoint.Operation.Http!.Parameters);
+        Assert.Throws<ArgumentException>(() => builder.PostAs("confirm", "/orders/{id}", process,
+            actor => new ConfirmBy("fixed", actor.Id)));
+        Assert.Throws<ArgumentException>(() => builder.PostAs("confirm", "/orders/{id}", process, ["id", "Id"],
+            (route, actor) => new ConfirmBy(route["id"], actor.Id)));
+        Assert.Throws<ArgumentException>(() => builder.Get("status", "/orders", Orders, row => row.Reserved,
+            [], _ => "fixed", read: new("read")));
+    }
+
+    [Fact]
     public void ParticipantBindingRequiresExistingStateAndTheExactTransition()
     {
         var policy = new IdentityServiceInvocationAuthorization("tenant", new("Tenant"), new ChangingDirectory());
@@ -86,6 +124,50 @@ public sealed partial class ServiceSubjectRegistrationTests
         Assert.True(command.Responses.TryBindActor(new(new Dictionary<string, object?> { ["id"] = "bob" }),
             new("alice", PrincipalKind.User), new CheckBody(false), out var projected));
         Assert.Equal(new ConfirmBy("bob", "alice"), projected);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task LiteralCommandAuthorizesTheActorAgainOnReplay()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var orders = "literal_" + Guid.NewGuid().ToString("N");
+        var access = new IdentityServiceInvocationAuthorization("tenant", new("Tenant"), new PostgresMembershipDirectory(db));
+        var group = Service.Define(new("shop/desk"), new("1"), Source)
+            .Subjects<Admission>(new("approve"), TimeSpan.FromSeconds(5),
+                r => r.NoContent(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict), access: access)
+            .PostAs("confirm", "/desk/confirm", new ConfirmByUser(), actor => new ConfirmBy("desk", actor.Id))
+            .Build();
+        const string remove = "DELETE FROM cohesive_identity.membership WHERE actor='alice' AND scope_kind='tenant' AND scope_id='local'";
+        await using var setup = db.CreateCommand(PostgresMembershipDirectory.SchemaSql);
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            await using var seed = db.CreateCommand($"""
+                CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {orders} VALUES ('desk','local',false,0);
+                INSERT INTO cohesive_identity.membership(actor,scope_kind,scope_id,capabilities)
+                VALUES ('alice','tenant','local',ARRAY['approve']);
+                """);
+            await seed.ExecuteNonQueryAsync();
+            await using var app = await HostCollection(db, new ShopStorage(orders), group, "approve", access);
+            using var http = new HttpClient { BaseAddress = new(app.Urls.Single()) };
+            async Task<System.Net.HttpStatusCode> Confirm()
+            {
+                using var response = await http.PostAsync("/desk/confirm",
+                    System.Net.Http.Json.JsonContent.Create(new { actor = "mallory" }));
+                return response.StatusCode;
+            }
+
+            Assert.Equal(System.Net.HttpStatusCode.NoContent, await Confirm());
+            await using var revoke = db.CreateCommand(remove);
+            await revoke.ExecuteNonQueryAsync();
+            Assert.Equal(System.Net.HttpStatusCode.Forbidden, await Confirm());
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"{remove}; DROP TABLE IF EXISTS {orders}");
+            await cleanup.ExecuteNonQueryAsync();
+        }
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]

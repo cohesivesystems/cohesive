@@ -122,7 +122,8 @@ public sealed class ProcessContext
         where TResult : notnull =>
         throw SyntaxOnly();
 
-    /// <summary>Reads one declared entity by identity in its configured repository's trusted partition.</summary>
+    /// <summary>Reads one declared entity by identity in its configured repository's trusted partition.
+    /// Handle a missing Entity explicitly. For an optional flag, compare with true even after a null check.</summary>
     /// <typeparam name="TEntity">Entity state.</typeparam>
     /// <param name="entity">Canonical entity declaration; the generator derives and retains its read dependency.</param>
     /// <param name="key">Portable invocation-time entity key.</param>
@@ -267,7 +268,8 @@ public sealed class ProcessContext
         ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result", string receiptRole = "receipt") =>
         throw SyntaxOnly();
 
-    /// <summary>Declares invocation of a typed exact aggregate Transition and binds its typed outcome.</summary>
+    /// <summary>Declares invocation of a typed exact aggregate Transition and binds its typed outcome.
+    /// Rejection stops execution. For a recoverable refusal in an atomic Process see TryTransition.</summary>
     /// <typeparam name="TEntity">CLR entity authoring type whose shape owns the Transition.</typeparam>
     /// <typeparam name="TInput">CLR type of the Transition invocation input.</typeparam>
     /// <typeparam name="TOutcome">CLR type of the Transition outcome.</typeparam>
@@ -304,7 +306,8 @@ public sealed class ProcessContext
         ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result") where TEntity : notnull =>
         throw SyntaxOnly();
 
-    /// <summary>In an atomic Process, return the declared outcome for a non-writing admission or domain rejection.</summary>
+    /// <summary>In an atomic Process, return the declared outcome for a non-writing admission or domain rejection.
+    /// The awaited value is TOutcome itself. For a Boolean use the local directly, without .Outcome.</summary>
     /// <remarks>Earlier writes may commit on terminal success. A rejection requiring a commit, a missing subject,
     /// a conflict or a fault still aborts the transaction.</remarks>
     /// <typeparam name="TEntity">CLR entity authoring type whose shape owns the Transition.</typeparam>
