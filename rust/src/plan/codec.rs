@@ -2896,7 +2896,7 @@ pub(crate) mod infra {
     };
     use serde::{Deserialize, Serialize};
     pub(crate) const ITEM_RULES: &str = "[{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\"],\"requirement\":\"atomic-receipts\"},{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\",\"The account preserves acknowledged state and receipts across restart.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\",\"retainedReceipts\"],\"requirement\":\"durable-receipts\"}]";
-    pub(crate) const DEPLOYMENT: &str = "postgres-serial/4";
+    pub(crate) const DEPLOYMENT: &str = "postgres-serial/5";
     pub(crate) const PARTITION_LIMIT: usize = 8;
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/2";
@@ -3054,6 +3054,8 @@ pub(crate) mod infra {
         HostLocal,
         #[serde(rename = "postgresJournal")]
         PostgresJournal(String),
+        #[serde(rename = "postgresReceiptJournal")]
+        PostgresReceiptJournal(String),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

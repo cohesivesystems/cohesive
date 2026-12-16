@@ -113,8 +113,7 @@ fn reject_unroutable_partitions_before_connecting() {
     assert!(load(&spec).is_err());
 }
 
-#[tokio::test]
-async fn two_item_authorities_are_qualified_and_bound_by_name() {
+fn split_fixture() -> Json {
     let mut spec = storage_fixture();
     // Use two pre-seeded roots. The reservation initializer stays on primary.
     spec["program"]["entities"][0]["creates"] = json!([]);
@@ -137,6 +136,52 @@ async fn two_item_authorities_are_qualified_and_bound_by_name() {
                 "database":"local","container":name,"rows":100,"bytes":65536
             }}));
     }
+    spec
+}
+
+#[test]
+fn split_journal_requires_durable_receipts_on_every_authority() {
+    let mut spec = split_fixture();
+    spec["infrastructure"]["admission"] = json!({"capacity":2});
+    spec["infrastructure"]["processes"] = json!({"postgresReceiptJournal":"primary"});
+    spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("synchronous");
+    assert!(load(&spec).err().unwrap().contains("schedulerUnavailable"));
+    for entity in spec["program"]["entities"].as_array_mut().unwrap() {
+        entity["state"]["repository"] = json!("durableReceipts");
+    }
+    for witness in spec["witnesses"].as_array_mut().unwrap() {
+        if witness["obligation"]["requirement"] == "atomic-receipts" {
+            witness["obligation"]["requirement"] = json!("durable-receipts");
+        }
+    }
+    for index in [1, 2] {
+        assert!(load(&spec).err().unwrap().contains("retainedReceipts"));
+        spec["infrastructure"]["resources"][index]["cosmos"]["offer"]["provides"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("retainedReceipts"));
+    }
+    load(&spec).unwrap();
+    for wrong in [
+        json!({"postgresJournal":"primary"}),
+        json!({"postgresReceiptJournal":"stock"}),
+    ] {
+        let mut changed = spec.clone();
+        changed["infrastructure"]["processes"] = wrong;
+        assert!(
+            load(&changed)
+                .err()
+                .unwrap()
+                .contains("schedulerUnavailable")
+        );
+    }
+    spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("asynchronous");
+    assert!(load(&spec).err().unwrap().contains("schedulerUnavailable"));
+}
+
+#[tokio::test]
+async fn two_item_authorities_are_qualified_and_bound_by_name() {
+    let mut spec = split_fixture();
     let primary = ("primary", "postgres://localhost/unused");
     let ports = [("stock", 20202), ("orders", 20201)];
     let host = load(&spec)

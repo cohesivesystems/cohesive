@@ -13,7 +13,7 @@ namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/4"
+def deploymentProfile := "postgres-serial/5"
 
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
@@ -98,12 +98,21 @@ inductive ProcessExecution where
   /-- Journal admissions, progress and results on the named coordinator. One dispatcher
   discovers pending work on startup and continues the original attempt. -/
   | postgresJournal : String → ProcessExecution
+  /-- PostgreSQL tracks each pending command before dispatch. Independent stores
+  must commit the decision and its exact occurrence receipt together. One active
+  dispatcher, stable placement and retained receipts are required across restarts. -/
+  | postgresReceiptJournal : String → ProcessExecution
   deriving BEq, Lean.ToJson
 
 /-- Reference a provisioned coordinator by its logical connection. The resource
 declaration remains the sole source of its version and commit policy. -/
 def ProcessExecution.postgres (database : Postgres) : ProcessExecution :=
   .postgresJournal database.connection
+
+/-- Continue the same serial attempt across independent receipt authorities.
+This does not provide a shared transaction or concurrent worker takeover. -/
+def ProcessExecution.postgresWithReceipts (database : Postgres) : ProcessExecution :=
+  .postgresReceiptJournal database.connection
 
 /-- Acceptance is scoped to loss of queued work and polling identities on
 host restart. It grants no waiver for storage, execution or delivery. -/
@@ -159,7 +168,7 @@ inductive Gap where
   | serializedCommandsUnavailable
   /-- Transaction locks cannot establish non-overlap across a failed session. -/
   | exclusiveTurnsUnavailable
-  /-- Automatic recovery requires durable receipts, one PostgreSQL authority and no queue loss waiver. -/
+  /-- Automatic recovery requires durable receipts, a compatible coordinator and no queue loss waiver. -/
   | schedulerUnavailable
   /-- A host-local queue cannot retain the named workflow's accepted requests. -/
   | workflowDurabilityUnavailable : IR.Ref → Gap
@@ -204,8 +213,11 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
   let needsFlush := d.application.repository matches .durableReceipts
   let journal := match i.processes with
     | .hostLocal => none
-    | .postgresJournal name => some name
-  let recoverable := needsFlush && i.placements.all (fun b => some b.resource == journal) &&
+    | .postgresJournal name | .postgresReceiptJournal name => some name
+  let split := i.placements.any (fun b => some b.resource != journal)
+  -- prepare additionally discharges durable receipt requirements on each
+  -- resolved authority. The original journal stays coordinator-only.
+  let recoverable := needsFlush && (split == (i.processes matches .postgresReceiptJournal _)) &&
     i.admission.acceptLoss?.isNone &&
     i.coordinator?.any (fun p => some p.connection == journal && p.durability == .synchronous)
   let checks : List (Gap × Bool) := [

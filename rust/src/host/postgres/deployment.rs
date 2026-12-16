@@ -24,9 +24,13 @@ pub(super) struct Binding {
 
 impl Binding {
     pub(super) fn uses_journal(&self) -> bool {
+        !matches!(self.infrastructure.processes, ProcessExecution::HostLocal)
+    }
+
+    pub(super) fn uses_receipt_journal(&self) -> bool {
         matches!(
             self.infrastructure.processes,
-            ProcessExecution::PostgresJournal(_)
+            ProcessExecution::PostgresReceiptJournal(_)
         )
     }
 
@@ -62,11 +66,13 @@ impl Binding {
         if i.entities == EntityExecution::ExclusiveTurns {
             gaps.push(Gap::ExclusiveTurnsUnavailable);
         }
-        if let ProcessExecution::PostgresJournal(connection) = &i.processes
+        if let ProcessExecution::PostgresJournal(connection)
+        | ProcessExecution::PostgresReceiptJournal(connection) = &i.processes
             && (connection != &self.primary.connection
                 || !app.receipts.as_ref().is_some_and(|r| r.durable)
                 || self.primary.durability != Durability::Synchronous
                 || i.placements.iter().any(|p| p.resource != *connection)
+                    != self.uses_receipt_journal()
                 || i.admission.accept_loss.is_some())
         {
             gaps.push(Gap::SchedulerUnavailable);
@@ -222,7 +228,10 @@ impl PostgresDeployment {
             Some(self.binding),
         )?;
         for (plan, port) in targets {
-            let remote = super::cosmos::Remote::new(plan, app.pin(), app.partition(), port);
+            let remote = super::cosmos::Remote::new(plan, app.partition(), port);
+            if !app.split_recovery() {
+                remote.bind(&app.pin())?;
+            }
             app.remotes.insert(remote.root.clone(), remote);
         }
         Ok(app)

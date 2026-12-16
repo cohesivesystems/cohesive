@@ -108,7 +108,60 @@ impl Replay {
     }
 }
 
+// Record before contacting either authority. This row is an immutable intent,
+// never evidence that the command succeeded. Only its owner's receipt can
+// resolve an ambiguous write. The deployment pin fixes revisions, resource
+// names and partition functions, so root + key determine the point route.
+pub(super) async fn install_intents(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query(
+        r#"CREATE TABLE cohesive.command_intents (
+            instance text COLLATE "C" NOT NULL, step bigint NOT NULL,
+            root text COLLATE "C" NOT NULL, key text COLLATE "C" NOT NULL,
+            operation text COLLATE "C" NOT NULL, payload jsonb NOT NULL,
+            PRIMARY KEY(instance,step))"#,
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(database)?;
+    Ok(())
+}
+
 impl PostgresApplication {
+    pub(super) async fn claim_intent(&self, req: &super::Request<'_>) -> Result<()> {
+        let id = req.occurrence;
+        let inserted = sqlx::query(
+            "INSERT INTO cohesive.command_intents(instance,step,root,key,operation,payload)
+             VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+        )
+        .bind(id.instance)
+        .bind(id.step)
+        .bind(req.root)
+        .bind(req.key)
+        .bind(req.operation)
+        .bind(&req.payload)
+        .execute(&self.pool)
+        .await
+        .map_err(database)?;
+        if inserted.rows_affected() == 0 {
+            let (root, key, operation, payload): (String, String, String, Json) = sqlx::query_as(
+                "SELECT root,key,operation,payload FROM cohesive.command_intents
+                 WHERE instance=$1 AND step=$2",
+            )
+            .bind(id.instance)
+            .bind(id.step)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(database)?;
+            if root != req.root || key != req.key {
+                return Err("operation occurrence reused with different authority".into());
+            }
+            if operation != req.operation || payload != req.payload {
+                return Err("operation occurrence reused with different intent".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the pinned deployment retains admission and requires a dispatcher.
     pub fn automatic_recovery(&self) -> bool {
         self.deployment

@@ -246,7 +246,7 @@ cohesive build Examples/BenchmarkApplication.lean application.cohesive
 cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
 ```
 
-The fulfillment binary requires a `postgres-serial/4` deployment. Rebuild
+The fulfillment binary requires a `postgres-serial/5` deployment. Rebuild
 bundles with `bash rust/package.sh` and initialize fresh disposable stores.
 This profile carries [ordered partition components](../../../lean/design/Storage.md#executable-partitions).
 The durable example stores inventory by SKU and reservations by a tuple of

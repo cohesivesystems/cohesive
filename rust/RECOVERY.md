@@ -9,7 +9,7 @@ chooses one executor for the catalog.
 def durableFulfill : Workflow Request Outcome :=
   { fulfill with revision := 3, durability := .required }
 
-def durableService := serviceFor 5 durableFulfill
+def durableService := serviceFor 18 durableFulfill
 
 def journalInfra : Infrastructure := { localInfra with
   id := "fulfillment/durable"
@@ -33,7 +33,7 @@ can redeliver an activation. That journal has no automatic startup dispatcher.
 The serial profile accepts an explicit continuation policy only with required
 admission. Unsupported policies fail before dispatch.
 
-The `postgres-serial/4` deployment names the journal connection. Rust
+The `postgres-serial/5` deployment names the journal connection. Rust
 reconstructs `deployment.durableWorkflows` from the linked program for
 `--inspect-infra`. Selecting a different executor changes the deployment
 digest. Changing a workflow's demand changes its definition fingerprint too.
@@ -41,13 +41,62 @@ The required profile blocks standalone hosts, including direct PostgreSQL
 preparation without a deployment. A host-local admission loss waiver cannot
 clear this diagnostic, as [proved for every declared workflow](../lean/Examples/Proofs/Benchmark.lean).
 
-For the PostgreSQL journal, both Lean and Rust reject a loss waiver, asynchronous acknowledgment,
-non-durable receipts or remote placements for this profile. Identity and
+Both journal modes reject a loss waiver, asynchronous acknowledgment
+and storage without durable receipts. The ordinary `.postgres` mode also
+rejects remote placements. Identity and
 composite placements on the coordinator are eligible. The physical component
 list is part of the deployment pin. Reopening a journal with a different
 route fails qualification. The PostgreSQL
 interpreter admits only finite serial workflows. No extra scheduler service
 or new dependency is required.
+
+## Recovery across independent authorities
+
+[DurableMixed](../lean/Examples/DurableMixed.lean) keeps the
+[Mixed](../lean/Examples/Mixed.lean) inventory placement and opts into
+a separate realization. Rebuild the deployment and initialize a fresh pair
+of stores. There is no upgrade from a host-local queue or a partially
+seeded installation.
+
+```lean
+def durableMixed := realize durableService { mixedInfra with
+  id := "fulfillment/durable-mixed"
+  processes := .postgresWithReceipts database
+  admission := { capacity := 1000 } }
+```
+
+1. PostgreSQL owns admission, the original polling URL, serial history and
+   terminal result. Setup binds the deployment and a fresh installation UUID
+   to both stores. A different inventory installation fails verification
+   even when it serves the same model. Never clone or restore stores independently.
+2. Before dispatch, PostgreSQL claims each workflow command by instance and
+   step in `cohesive.command_intents`. It compares root, key, operation and
+   payload on retry. The pinned model, resource assignments and partition
+   selectors determine the exact route. A claim alone says nothing about success.
+3. The owning store checks the receipt for that occurrence and intent. A
+   conditional inventory write publishes the decision and row together.
+   Losing its reply leaves the step pending. Recovery can adopt the receipt
+   or retry a missing write under the same ETag protocol. Rejection also
+   produces a receipt. Compensation is a separate occurrence with the same rules.
+4. The dispatcher checkpoints the observation and eventually publishes the
+   result. A stopped host can be replaced without another client submission.
+   Other observers can see intermediate state. There is no cross-store
+   transaction or consistent snapshot.
+
+The [C# replay host](../src/Cohesive.Storage/Processes/ProcessOperationReplayHost.cs)
+and [Cosmos receipt decision](../docs/decisions/cosmos-process-transition-receipts.md)
+motivate the receipt boundary. The [PostgreSQL recovery fence](../src/adapters/Cohesive.Adapters.Postgres/PostgresProcessRecoveryProfile.cs)
+cannot fence a remote writer. Run **one active dispatcher**, restarting only
+after its predecessor has stopped. This qualifies process crashes. It does
+not cover a partitioned live worker, failover between regions or store loss.
+
+Assume trusted stores and gateway, durable acknowledged writes, atomic
+conditional replacement, current point reads after reconnect and retention
+of admissions, intents, observations and receipts for the full retry lifetime.
+There is no pruning. Recovery requires eventual availability and enough room
+for receipts in each bounded item. An unavailable or full partition can
+stall the serial queue until repaired. Use the host-local profile only when
+the application explicitly accepts admission loss.
 
 ## Run and verify
 

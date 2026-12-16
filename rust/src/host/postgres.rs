@@ -126,6 +126,12 @@ impl PostgresApplication {
         &self.app.partition
     }
 
+    fn split_recovery(&self) -> bool {
+        self.deployment
+            .as_ref()
+            .is_some_and(Binding::uses_receipt_journal)
+    }
+
     fn pin(&self) -> Json {
         let mut pin = json!({"model":self.app.revision,"partition":self.app.partition,"format":3});
         if let Some(binding) = &self.deployment {
@@ -143,6 +149,9 @@ impl PostgresApplication {
             if self.automatic_recovery() {
                 pin["journal"] = json!(crate::plan::journal::SERIAL);
                 pin["capacity"] = json!(i.admission.capacity);
+                if binding.uses_receipt_journal() {
+                    pin["execution"] = json!(i.processes);
+                }
             }
         }
         pin
@@ -208,8 +217,21 @@ impl PostgresApplication {
         if self.automatic_recovery() {
             recovery::install(&mut tx).await?;
         }
+        let mut pin = self.pin();
+        if self.split_recovery() {
+            // A fresh pair must not reuse an earlier installation's receipts.
+            pin["installation"] = json!(
+                sqlx::query_scalar::<_, String>("SELECT gen_random_uuid()::text")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(database)?
+            );
+            for remote in self.remotes.values() {
+                remote.bind(&pin)?;
+            }
+        }
         sqlx::query("INSERT INTO cohesive.deployment VALUES ($1)")
-            .bind(self.pin())
+            .bind(pin)
             .execute(&mut *tx)
             .await
             .map_err(database)?;
@@ -221,6 +243,9 @@ impl PostgresApplication {
         .execute(&mut *tx)
         .await
         .map_err(database)?;
+        if self.split_recovery() {
+            recovery::install_intents(&mut tx).await?;
+        }
         if !self.remotes.is_empty() {
             // Direct occurrence IDs share one namespace across stores. Fence the
             // route before dispatch so a lost response cannot be retried elsewhere.
@@ -461,6 +486,8 @@ impl PostgresApplication {
                     ));
                 }
             }
+        } else if self.split_recovery() {
+            self.claim_intent(&op.request).await?;
         }
         if let Some(remote) = self.remotes.get(op.request.root) {
             let Some(item) = remote.session(key).await? else {

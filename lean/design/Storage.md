@@ -109,7 +109,7 @@ row check, lock identity and storage pin even for an identity-only route.
 A separate full decision route can carry a path partition. This model
 does not authenticate callers.
 
-The `postgres-serial/4` deployment carries the ordered components on each
+The `postgres-serial/5` deployment carries the ordered components on each
 explicit placement. A default coordinator scope route can be omitted.
 The [generated codec](../Codegen/Codecs.lean) projects the same closed
 component type and arity limit into Rust. The [host](../../rust/src/plan/realization.rs)
@@ -125,8 +125,10 @@ and provision new stores. There is no in-place repartition or journal migration.
 PostgreSQL uses a composite index in the existing table. Table sharding
 and native hierarchical Cosmos keys remain future adapter choices.
 [Durable fulfillment](../Examples/DurableFulfillment.lean) uses both identity
-and tagged composite placement with a PostgreSQL journal. All authorities
-must still be on the coordinator for automatic recovery.
+and tagged composite placement with a PostgreSQL journal. For an independent inventory authority,
+[DurableMixed](../Examples/DurableMixed.lean) explicitly selects
+`.postgresWithReceipts database`. The [recovery protocol](../../rust/RECOVERY.md#recovery-across-independent-authorities)
+pins both stores and requires retained atomic command receipts.
 
 A keyed Cosmos root stores an immutable ordered directory of its seed IDs.
 Unknown IDs give absence. A missing directory member fails the operation.
@@ -163,5 +165,5 @@ and Cosmos observations may be from different instants.
   cover enumeration, keys, chunks and pages. The Rust emulator profile uses
   one conditional item per inventory partition, with row and byte limits.
   It has no native multi-item batch,
-  remote creation, remote serialized commands or mixed-store recovery journal.
+  remote creation or remote serialized commands.
   Local emulator checks cannot establish live Azure guarantees.

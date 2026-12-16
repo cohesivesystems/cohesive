@@ -38,7 +38,7 @@ with native database clients misleading.
 
 ## Inspect the storage proof
 
-The `postgres-serial/4` deployment profile separates the list of resources
+The `postgres-serial/5` deployment profile separates the list of resources
 from entity placements. The application still owns its semantic demands.
 [Mixed.lean](../../lean/Examples/Mixed.lean) changes only the deployment.
 
@@ -155,7 +155,10 @@ uses a transactional batch. The prototype requires pre-seeded remote rows
 and serializes updates within each physical partition. Initialization across stores
 can leave a remote item if the PostgreSQL commit fails. Recreate both disposable
 stores in that case. There is no distributed transaction, cross-source snapshot,
-remote foreign key enforcement or recovery scheduler.
+or remote foreign key enforcement. The host-local Mixed deployment loses
+pending admissions on restart. [DurableMixed](../../lean/Examples/DurableMixed.lean)
+uses the same placement with the [receipt-backed journal](../RECOVERY.md#recovery-across-independent-authorities)
+and a separate installation.
 
 The Python gateway signs the [emulator REST requests](https://learn.microsoft.com/en-us/rest/api/cosmos-db/access-control-on-cosmosdb-resources)
 with its public development key and forwards [conditional replacements](https://learn.microsoft.com/en-us/rest/api/cosmos-db/replace-a-document).

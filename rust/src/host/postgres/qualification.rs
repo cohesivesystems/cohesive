@@ -74,7 +74,7 @@ const TABLES: &str = "
     WITH required(name, keys) AS (VALUES
         ('entities', ARRAY['root','route','key']), ('receipts', ARRAY['instance','step']),
         ('invocations', ARRAY['instance']), ('direct_routes', ARRAY['instance']),
-        ('deployment', ARRAY[]::text[]))
+        ('command_intents', ARRAY['instance','step']), ('deployment', ARRAY[]::text[]))
     SELECT r.name, c.oid IS NOT NULL AND (cardinality(r.keys) = 0 OR EXISTS (
         SELECT FROM pg_catalog.pg_index i
         WHERE i.indrelid = c.oid AND i.indisprimary AND i.indisvalid AND i.indimmediate
@@ -129,7 +129,24 @@ impl PostgresApplication {
                 .fetch_all(&mut *tx)
                 .await
                 .map_err(database)?;
-            pin == [self.pin()]
+            let mut expected = self.pin();
+            if self.split_recovery() {
+                let [installed] = pin.as_slice() else {
+                    return Err("missing mixed deployment pin".into());
+                };
+                let installation = installed["installation"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("missing mixed installation")?;
+                expected["installation"] = serde_json::json!(installation);
+                if installed != &expected {
+                    return Err("database deployment mismatch".into());
+                }
+                for remote in self.remotes.values() {
+                    remote.bind(installed)?;
+                }
+            }
+            pin == [expected]
         } else {
             false
         };
@@ -141,7 +158,9 @@ impl PostgresApplication {
         // Mixed deployments split invocation identity between workflow
         // admissions and direct command routes. Both must survive replay.
         let invocations = |probe: &dyn Fn(&str) -> bool| {
-            probe("invocations") && (self.remotes.is_empty() || probe("direct_routes"))
+            probe("invocations")
+                && (self.remotes.is_empty() || probe("direct_routes"))
+                && (!self.split_recovery() || probe("command_intents"))
         };
         let observed = |check: &Check| match check {
             Check::DeploymentPin => pinned,
