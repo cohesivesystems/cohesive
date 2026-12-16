@@ -22,6 +22,9 @@ cohesive lookup DeliverFrom --lockfile src/App/packages.lock.json --feed package
 
 Start with a goal. Search ranks up to five topics by exact word overlap across package, summary and terms. A guide includes the relevant package and any prerequisites. `example` prints just the runnable source. Read the guide before running it. The studio example requires a disposable database.
 
+For a single transactional endpoint, run `cohesive learn atomic-post` for PostgreSQL setup and HTTP checks.
+Extract the same source with `cohesive example atomic-post > Program.cs` in a new .NET 10 Web project.
+
 The catalog describes this tool release. Check signatures against the project's dependencies before adopting a capability. `lookup` reads a flat, local .NET 10 package feed and one NuGet lock. Its default paths are `packages` and `packages.lock.json`. Add an explicit release manifest for optional packages. A trusted manifest must contain `packageVersion` and a `packages` array of `file` and `sha256` entries. A lock takes precedence. The tool reads metadata only and never downloads or executes package code. An optional hit still needs a reference and restore. JSON includes `total`, `nextOffset`, signatures and related methods. Use `--offset` and `--limit` (1–10) to page.
 
 The [development MCP server](../adapters/Cohesive.Adapters.Mcp.Development/README.md) serves the same guides with `learn`. Its `lookup` uses the verified export. Only MCP inspects live workspace snapshots. Use `check` with an exact exported id to focus validation on a single definition.

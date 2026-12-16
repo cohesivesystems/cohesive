@@ -96,6 +96,8 @@ public sealed class DiscoveryCommandTests
 
     [Theory]
     [InlineData("durable external HTTP requests", "entity-delivery")]
+    [InlineData("Process.Atomic", "atomic-post")]
+    [InlineData("MapAtomicPost", "atomic-post")]
     [InlineData("transactional entity creation", "atomic-service")]
     [InlineData("existing ASP.NET host", "atomic-service")]
     [InlineData("ForServices", "atomic-service")]

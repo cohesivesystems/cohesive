@@ -27,6 +27,7 @@ internal static class SdkCatalog
     internal const string RootedView = "rooted-view";
     internal const string DurableExecution = "durable-execution";
     internal const string TransitionAdmission = "transition-admission";
+    internal const string AtomicPost = "atomic-post";
     internal const string AtomicService = "atomic-service";
     internal const string Delivery = "entity-delivery";
 
@@ -63,6 +64,18 @@ internal static class SdkCatalog
         new("caller-authorization", "Cohesive.Adapters.AspNet",
             "Authorize a caller at the HTTP boundary and enforce service grants.",
             "permission actor scope policy ASP.NET forbidden", Read("caller-authorization.md")),
+        new(AtomicPost, "Cohesive.Adapters.Postgres.Services",
+            "Process.Atomic with ProcessQuery.Match, PrepareAtomic and MapAtomicPost.",
+            "single endpoint lambda HTTP command query rollback response",
+            "Use a .NET 10 Web project with Cohesive.Adapters.Postgres.Services, Cohesive.Adapters.AspNet and " +
+            "Cohesive.Analyzers (OutputItemType=Analyzer, ReferenceOutputAssembly=false) at the same version. " +
+            "Run the SQL once on disposable PostgreSQL. Set PASS_DATABASE to its connection string. " +
+            "Save cohesive example atomic-post as Program.cs and run dotnet run. " +
+            "POST http://127.0.0.1:5087/passes/blue/check-in returns 200 then 409 on reuse. Code red is ambiguous (409). " +
+            "An unknown code returns 404. Demo only. Fixed actor and stable codes. " +
+            "Admission denial returns an empty 403. Customize with a host filter. " +
+            "OnSuccess reads after commit.",
+            "AtomicPost.cs", "passes.sql"),
         new(AtomicService, "Cohesive.Adapters.Postgres.Services",
             "Bind atomic commands and protected entity reads to one service with CreatesFrom, Storage.Postgres and Subjects.",
             "service composition group routes existing endpoints transactional creation create insert admission repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants",
@@ -129,6 +142,9 @@ internal static class SdkCatalog
 
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
+        new(AtomicPost, "Process.Atomic", "Strict refusal rolls back."),
+        new(AtomicPost, "PrepareAtomic", "Scope and grants."),
+        new(AtomicPost, "MapAtomicPost", "Read after commit."),
         new(AtomicService, "Subjects", "BindAtomic serves two commands and a protected GET. Each POST has its own transaction."),
         new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. After building the host, await app.MapServicesAsync<CardApi>()."),
         new(AtomicService, "PointRead", "An atomic Process locks the existing parent before checking for a previously issued card."),
