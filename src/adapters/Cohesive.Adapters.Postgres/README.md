@@ -104,6 +104,39 @@ An immutable mapping snapshot is independent of subsequent builder edits. The bu
 and not thread-safe. Custom version columns and batch bounds are optional `Build` arguments.
 The existing constructor remains available; neither API owns schema creation or migration.
 
+## Initialize a partition before serving requests
+
+A warehouse can come online after schema migration. Declare its initial policy alongside
+the host's existing singleton `PostgresPersistenceRegistration`.
+
+```csharp
+builder.Services.AddPostgresPartition(site, p => p.Ensure(domain.Policies,
+    new WarehousePolicy("commitments", p.Key, Paused: false)));
+```
+
+The generic host awaits initialization during `StartingAsync`, before workers and HTTP
+listeners enter `StartAsync`. Complete migrations before starting the host. A migration-only
+process that never starts the host does not run this declaration. For explicit bootstrap or
+multiple stores use the chosen registration directly.
+
+```csharp
+var created = await store.InitializePartitionAsync(site, p => p
+    .Ensure(domain.Policies, new WarehousePolicy("commitments", p.Key, Paused: false))
+    .Ensure(domain.Policies, new WarehousePolicy("dispatch", p.Key, Paused: false)), ct);
+```
+
+Use trusted host configuration for the partition and identical defaults on every replica.
+The mapped identity and partition form the conflict key. One read-committed transaction
+creates absent rows at observation version 1 and checks the stored keys. A concurrent
+winner or an existing policy keeps its state and version, even if defaults change.
+A failure rolls back the group and prevents startup. Different partition declarations
+commit independently. This uses the repository's create-only SQL and requires ordinary
+mapped tables with a matching unique key. PostgreSQL insert triggers can still run.
+
+This API initializes configuration data without invoking a command. Do not use it for
+business actions that need authorization, creation transitions or emitted effects.
+History, receipt and outbox attachments are rejected. No DDL runs here.
+
 ## Reuse repository mappings for native queries
 
 `PostgresEntityRepositoryMapping.For(domainEntity)` accepts a typed domain handle. Once a canonical
