@@ -295,8 +295,9 @@ public sealed partial class PostgresEntityRepository : IEntityTransitionOperatio
             return new([], request.Atomicity);
 
         string? requiredPartition = null;
-        foreach (var write in writes)
+        for (var index = 0; index < writes.Count; index++)
         {
+            var write = writes[index];
             ValidateWrite(write);
             if (request.Atomicity != EntityBatchAtomicity.SamePartition)
                 continue;
