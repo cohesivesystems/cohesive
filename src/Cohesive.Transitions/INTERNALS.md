@@ -276,9 +276,15 @@ produce path-level actual-read evidence.
 
 Empty frames share immutable storage. Frames with one entry resolve by exact access equality, and larger
 frames retain sorted entries and an index. The compiler reserves the input binding, so it resolves directly
-from the activation even in nested scopes. Each decision owns its expression resolvers. Expressions run
+from the activation even in nested scopes. Each decision engine resolves its expressions directly. Expressions run
 synchronously to completion before the interpreter selects another node, state view or scope. These
 resolvers cannot be retained by an asynchronous evaluator or shared across decisions.
+
+Nested item scopes override only the current item and retain the parent resolvers and missing-field policy.
+The engine creates candidate, read, patch, emission and machine collections on first use. Each read enters
+the trace, while one ordered map keeps the first value per access for commit checks. No-op assignments
+still update the candidate and enter the trace. Only changed patches feed derived-field invalidation and
+the returned commit patch. Decision storage belongs to one activation and is never pooled.
 
 The interpreter performs no I/O, invokes no services or delegates, mutates no caller-owned state, and does not
 commit its result. `TransitionDecision` instead returns the typed outcome, evaluated sparse patch, pure emission

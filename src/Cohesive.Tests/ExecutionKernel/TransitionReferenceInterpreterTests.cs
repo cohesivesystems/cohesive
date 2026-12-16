@@ -414,6 +414,45 @@ public sealed class TransitionReferenceInterpreterTests
     }
 
     [Fact]
+    public void Decide_RepeatedReadsAndNoOpWritesRetainTraceAndFirstReadOrder()
+    {
+        var definition = Definition(
+            Sequence("root",
+                Set("retain-source", "source", Expr.Const("same")),
+                Set("copy", "copy", Expr.Field("source")),
+                Outcome("done", TransitionOutcomeDisposition.Applied)),
+            observation: ObjectContract(
+                new ObjectFieldTypeDef("copy", StringContract.Type!),
+                new ObjectFieldTypeDef("source", StringContract.Type!)));
+        var plan = Compile(definition);
+        var input = EmptyInput(definition.Input);
+        var original = new[]
+        {
+            Entry(plan, "copy", ObservationValue.FromString("old")),
+            Entry(plan, "source", ObservationValue.FromString("same"))
+        };
+
+        var decision = TransitionReferenceInterpreter.DecideSparse(plan, new("mixed"), input, original);
+        Assert.Equal(TransitionDecisionKind.Applied, decision.Kind);
+        Assert.Equal("copy", Assert.Single(decision.Patch).Path.ToString());
+        Assert.Equal(["source", "copy", "source"], decision.Evidence.Trace
+            .Where(item => item.Kind == TransitionTraceEventKind.ObservationRead)
+            .Select(item => item.Access!.Path!.Value.ToString()).ToArray());
+        Assert.Equal([false, true], decision.Evidence.Trace
+            .Where(item => item.Kind == TransitionTraceEventKind.PatchExecuted)
+            .Select(item => item.Changed!.Value).ToArray());
+        Assert.Equal(["source", "copy"], decision.GuaranteeDemands.ConcurrencyObservations
+            .Select(access => access.Path!.Value.ToString()).ToArray());
+
+        var conflict = TransitionReferenceInterpreter.DecideSparse(plan, new("stale"), input, original,
+            [Entry(plan, "copy", ObservationValue.FromString("new")),
+             Entry(plan, "source", ObservationValue.FromString("different"))]);
+        Assert.Equal(TransitionDecisionKind.Conflict, conflict.Kind);
+        Assert.Equal(["source", "copy"], conflict.Conflicts.Select(c => c.Access.Path!.Value.ToString()).ToArray());
+        Assert.Empty(conflict.Patch);
+    }
+
+    [Fact]
     public void Decide_IdempotentAppliedPatchBecomesNoChange()
     {
         var observation = ObjectContract(new ObjectFieldTypeDef("status", StringContract.Type!));
