@@ -127,6 +127,14 @@ public sealed class ServiceApiBindingsBuilder
         });
     }
 
+    /// <summary>Bind a subject group using its declared service identity policy.</summary>
+    public ServiceApiBindingsBuilder BindAtomic<T>(InteractionAuthorityScope scope, ServiceSubjectGroup<T> group)
+        where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(group);
+        return BindAtomic(scope, group.ResolveAuthorization(), group);
+    }
+
     /// <summary>Register one service with independent atomic commands and authorized point and collection reads.</summary>
     public ServiceApiBindingsBuilder BindAtomic<T>(InteractionAuthorityScope scope,
         IServiceInvocationAuthorization authorization, ServiceSubjectGroup<T> group) where T : struct, Enum
@@ -134,6 +142,7 @@ public sealed class ServiceApiBindingsBuilder
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(authorization);
         ArgumentNullException.ThrowIfNull(group);
+        authorization = group.ResolveAuthorization(authorization);
         var endpoints = group.Commands.Select(command => command.Responses.Endpoint)
             .Concat(group.Reads.Select(read => read.Endpoint))
             .Concat(group.Collections.Select(read => read.Endpoint)).ToArray();

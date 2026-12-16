@@ -544,3 +544,39 @@ Supply a typed projection to declare the body and form the atomic Process input.
 The route supplies the subject. The shared HTTP reader rejects invalid JSON or a null body
 with 400 and unsupported media with 415 before calling the projection. Use the Process
 for business rules and the group's normal outcome mapping for its result.
+
+### Declare access and input rules once
+
+```csharp
+public sealed record Renewal([property: Required] string Copy, int Days);
+
+// Inside an ApiBindingModel constructor
+var group = Service.Define(new("library"), new("1"), renew.Provenance)
+    .Subjects<Decision>(new("books.write"), TimeSpan.FromSeconds(5),
+        r => r.Accepted(Decision.Accepted).NotFound(Decision.Missing),
+        read: new("books.read"),
+        access: new("branch", new("BranchId")),
+        inputs: InputValidator.Create(o => o.UseDataAnnotations()))
+    .Post("renew", "/books/{id}/renew", renew,
+        (string id, Renewal body) => new RenewBook(id, body.Copy, body.Days),
+        validate: body => body.Days > 0)
+    .Get("status", "/books/{id}", books, book => book.OnLoan)
+    .GetMany("loans", "/loans", books, where: b => b.OnLoan,
+        select: b => new Loan(b.Id), read: new("loans.review"))
+    .Build();
+Bindings.BindAtomic(new("library", "north"), group);
+```
+
+An explicit operation permission replaces the group default for that operation. A service-wide
+requirement set with `Require` still applies. Missing read permissions fail during authoring.
+The entity overload uses the same declared ownership field for the mandatory scope filter and
+runtime admission. Binding rejects substitution of a different identity policy. Defaults lower
+to the same operation requirements and query as their explicit equivalents.
+
+The optional `IInputValidator` prepares each declared HTTP body type during authoring.
+Typed CLR projection needs preserved metadata and dynamic code. The supported DataAnnotations subset
+covers required and length constraints. A further typed `validate` predicate runs only after the
+contract passes. A rejected decoded body yields the declared 400 problem with code
+`services.input.invalid` before projecting the Process input. Neither HTTP predicates nor claims
+mapping are part of the portable Process. Keep business invariants inside transitions or Processes
+for callers that bypass HTTP.

@@ -30,6 +30,13 @@ public sealed class IdentityServiceInvocationAuthorization : IServiceInvocationA
     /// <summary>Logical ownership field; independent of repository partition layout.</summary>
     public FieldName OwnershipField { get; }
 
+    internal void RequireCompatible(IServiceInvocationAuthorization other)
+    {
+        if (other is not IdentityServiceInvocationAuthorization policy ||
+            policy.ScopeKind != ScopeKind || policy.OwnershipField != OwnershipField)
+            throw new ArgumentException("The binding must use the declared scope kind and ownership field.", nameof(other));
+    }
+
     /// <inheritdoc />
     /// <exception cref="ServiceBindingValidationException">The logical owner is absent or cannot hold a string.</exception>
     public void ValidateResource(ServiceOperation operation, EntityDefinition entity)

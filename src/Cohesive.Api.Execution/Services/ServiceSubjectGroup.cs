@@ -17,6 +17,9 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
 {
     readonly ServiceBuilder service;
     readonly ApiAuthorizationRequirement write;
+    readonly ApiAuthorizationRequirement? read;
+    readonly IdentityServiceInvocationAuthorization? access;
+    readonly IInputValidator? inputs;
     readonly TimeSpan timeout;
     readonly ImmutableDictionary<T, ApiResultKind> rules;
     readonly ImmutableArray<Func<ExecutionDefinitionDocument, ServiceSubjectApi<T>>> commands = [];
@@ -25,8 +28,12 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
     readonly ImmutableArray<Func<ExecutionDefinitionDocument, ServiceCollectionRead>> collections = [];
 
     internal ServiceSubjectBuilder(ServiceBuilder service, ApiAuthorizationRequirement write,
-        TimeSpan timeout, Action<SubjectOutcomes<T>> respond)
+        TimeSpan timeout, Action<SubjectOutcomes<T>> respond, ApiAuthorizationRequirement? read,
+        IdentityServiceInvocationAuthorization? access, IInputValidator? inputs)
     {
+        this.read = read;
+        this.access = access;
+        this.inputs = inputs;
         this.service = service ?? throw new ArgumentNullException(nameof(service));
         this.write = write ?? throw new ArgumentNullException(nameof(write));
         this.timeout = timeout;
@@ -43,6 +50,9 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
     {
         this.service = service;
         write = previous.write;
+        read = previous.read;
+        access = previous.access;
+        inputs = previous.inputs;
         timeout = previous.timeout;
         rules = previous.rules;
         this.commands = commands;
@@ -51,31 +61,46 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
     }
 
     /// <summary>Use a required route subject as the input to one independent command transaction.</summary>
-    public ServiceSubjectBuilder<T> Post(string id, string route, ProcessModel<string, T> process, string subject = "id")
+    public ServiceSubjectBuilder<T> Post(string id, string route, ProcessModel<string, T> process, string subject = "id",
+        ApiAuthorizationRequirement? write = null)
     {
-        return AddPost<string, string>(id, route, process, subject, null);
+        return AddPost<string, string>(id, route, process, subject, null, write, null);
     }
 
     /// <summary>Combine the required route subject with a decoded JSON body for one command transaction.</summary>
-    /// <remarks>Use the route for identity. Body decoding runs before the projection and before storage access.</remarks>
+    /// <remarks>The optional typed predicate runs after the configured input contract and before projection.
+    /// A rejected body cannot invoke the projection or Process. Predicates belong to the HTTP adapter.</remarks>
     public ServiceSubjectBuilder<T> Post<TBody, TInput>(string id, string route, ProcessModel<TInput, T> process,
-        Func<string, TBody, TInput> input, string subject = "id") where TBody : notnull where TInput : notnull
+        Func<string, TBody, TInput> input, string subject = "id", ApiAuthorizationRequirement? write = null,
+        Func<TBody, bool>? validate = null) where TBody : notnull where TInput : notnull
     {
         ArgumentNullException.ThrowIfNull(input);
-        return AddPost(id, route, process, subject, input);
+        var validator = inputs?.For<TBody>();
+        Func<TBody, bool>? check = validator is null ? validate :
+            body => validator.Validate(body).IsValid && (validate?.Invoke(body) ?? true);
+        return AddPost(id, route, process, subject, input, write, check);
     }
 
     ServiceSubjectBuilder<T> AddPost<TBody, TInput>(string id, string route, ProcessModel<TInput, T> process,
-        string subject, Func<string, TBody, TInput>? input) where TBody : notnull where TInput : notnull
+        string subject, Func<string, TBody, TInput>? input, ApiAuthorizationRequirement? requirement,
+        Func<TBody, bool>? validate) where TBody : notnull where TInput : notnull
     {
         ArgumentNullException.ThrowIfNull(process);
         var http = new HttpBinding("POST", route, [new(subject, HttpParameterSource.Route, typeof(string))],
             body: input is null ? null : new(typeof(TBody)));
-        var next = service.Operation(id).Require(write).Run(process.Definition).ExecuteEphemerally(timeout);
+        var next = service.Operation(id).Require(requirement ?? write).Run(process.Definition).ExecuteEphemerally(timeout);
         var outcomes = rules;
         return new(this, next, commands.Add(document => ServiceSubjectApi<T>.Create(document, id, process,
-            ServiceApiProjection.ProjectSubjectResponses(document, id, process.Definition, http, outcomes, input))), reads);
+            ServiceApiProjection.ProjectSubjectResponses(document, id, process.Definition, http, outcomes, input, validate))), reads);
     }
+
+    ApiAuthorizationRequirement DefaultRead() => read ??
+        throw new InvalidOperationException("Declare a read permission on Subjects or the individual read.");
+
+    /// <summary>Read by route subject with the service read permission.</summary>
+    public ServiceSubjectBuilder<T> Get<TEntity, TView>(string id, string route, DomainEntity<TEntity> entity,
+        Func<TEntity, TView> project, string subject = "id") where TEntity : class where TView : notnull =>
+        Get(id, route, entity, DefaultRead(), project, subject);
 
     /// <summary>Read by route subject. The projection only receives a resource after authorization.</summary>
     public ServiceSubjectBuilder<T> Get<TEntity, TView>(string id, string route, DomainEntity<TEntity> entity,
@@ -92,6 +117,15 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
             snapshot => project(materializer.Materialize(snapshot.Entity.Observation)))));
     }
 
+    /// <summary>Use the group's declared ownership policy and optional read permission override.</summary>
+    public ServiceSubjectBuilder<T> GetMany<TEntity, TRow>(string id, string route, DomainEntity<TEntity> entity,
+        Expression<Func<TEntity, bool>> where, Expression<Func<TEntity, TRow>> select,
+        ApiAuthorizationRequirement? read = null, ExecutionRevisionId? revision = null,
+        int? maximumRows = null, long? maximumBytes = null) where TEntity : notnull where TRow : notnull =>
+        GetMany(id, route, entity, read ?? DefaultRead(),
+            access ?? throw new InvalidOperationException("Declare an ownership policy on Subjects or pass it to GetMany."),
+            where, select, revision, maximumRows, maximumBytes);
+
     /// <summary>Expose a filtered entity list in the authorized scope with a typed projection.</summary>
     /// <remarks>Pass the identity policy used for binding. Its logical ownership field supplies the
     /// mandatory scope predicate independently of the business filter. Binding checks the resulting query
@@ -106,6 +140,7 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(access);
+        if (this.access is not null) this.access.RequireCompatible(access);
         ArgumentNullException.ThrowIfNull(where);
         ArgumentNullException.ThrowIfNull(select);
         var query = new QueryModelBuilder().WithInput<string>("scope")
@@ -123,10 +158,10 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
     /// A complete result exceeding either limit returns a domain error (HTTP 422) without partial rows.
     /// Omitted revision and budgets independently inherit the service defaults for this operation.</remarks>
     public ServiceSubjectBuilder<T> GetMany<TRow>(string id, string route, RelationQuery<string, TRow[]> query,
-        ApiAuthorizationRequirement read, ExecutionRevisionId? revision = null, int? maximumRows = null, long? maximumBytes = null)
+        ApiAuthorizationRequirement? read = null, ExecutionRevisionId? revision = null, int? maximumRows = null, long? maximumBytes = null)
     {
         ArgumentNullException.ThrowIfNull(query);
-        ArgumentNullException.ThrowIfNull(read);
+        read ??= DefaultRead();
         var selectedRevision = revision ?? service.QueryRevision;
         var limits = service.QueryLimits.Override(maximumRows, maximumBytes);
         if (query.InvocationParameter is not { } parameter || !query.IsDirectRowArray)
@@ -143,7 +178,7 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
         var declaration = service.Build();
         if (declaration.GetDefinition<ServiceDefinition>().Operations.Length != commands.Length + reads.Length + collections.Length)
             throw new ArgumentException("Start the subject group before adding individual service operations.");
-        return new(declaration, [.. commands.Select(create => create(declaration))], [.. reads.Select(create => create(declaration))],
+        return new(declaration, access, [.. commands.Select(create => create(declaration))], [.. reads.Select(create => create(declaration))],
             [.. collections.Select(create => create(declaration))]);
     }
 }
@@ -151,9 +186,22 @@ public sealed class ServiceSubjectBuilder<T> where T : struct, Enum
 /// <summary>One canonical service and its immutable route projections.</summary>
 public sealed class ServiceSubjectGroup<T> where T : struct, Enum
 {
-    internal ServiceSubjectGroup(ExecutionDefinitionDocument declaration, ImmutableArray<ServiceSubjectApi<T>> commands,
+    internal ServiceSubjectGroup(ExecutionDefinitionDocument declaration, IdentityServiceInvocationAuthorization? access,
+        ImmutableArray<ServiceSubjectApi<T>> commands,
         ImmutableArray<ServiceSubjectRead> reads, ImmutableArray<ServiceCollectionRead> collections) =>
-        (Declaration, Commands, Reads, Collections) = (declaration, commands, reads, collections);
+        (Declaration, Access, Commands, Reads, Collections) = (declaration, access, commands, reads, collections);
+
+    /// <summary>Immutable identity policy declared for all subject operations, when supplied.</summary>
+    public IdentityServiceInvocationAuthorization? Access { get; }
+
+    /// <summary>Resolve the binding policy and reject any substitution of declared scope semantics.</summary>
+    public IServiceInvocationAuthorization ResolveAuthorization(IServiceInvocationAuthorization? authorization = null)
+    {
+        if (Access is null)
+            return authorization ?? throw new InvalidOperationException("Declare access on Subjects or supply a binding policy.");
+        if (authorization is not null) Access.RequireCompatible(authorization);
+        return Access;
+    }
 
     /// <summary>Common service identity for every operation.</summary>
     public ExecutionDefinitionDocument Declaration { get; }
@@ -165,10 +213,15 @@ public sealed class ServiceSubjectGroup<T> where T : struct, Enum
     /// <summary>Authorized collection projections scoped independently of the command transactions.</summary>
     public ImmutableArray<ServiceCollectionRead> Collections { get; }
 
+    /// <summary>Bind using the declared identity policy.</summary>
+    public ServiceRuntime BindAtomic(IServicePersistence storage, InteractionAuthorityScope scope) =>
+        BindAtomic(storage, scope, ResolveAuthorization());
+
     /// <summary>Resolve all dependencies and verify exact operation coverage before serving requests.</summary>
     public ServiceRuntime BindAtomic(IServicePersistence storage, InteractionAuthorityScope scope,
         IServiceInvocationAuthorization authorization)
     {
+        authorization = ResolveAuthorization(authorization);
         var bindings = Commands.Select(command => (ServiceBinding)command.PrepareAtomic(storage, scope, authorization))
             .Concat(Reads.Select(read => new SubjectReadBinding(read, storage.Repository(read.Observation), scope)))
             .Concat(Collections.Select(read => read.Bind(storage, scope, authorization)));

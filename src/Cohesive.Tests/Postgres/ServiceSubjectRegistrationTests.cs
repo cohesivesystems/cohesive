@@ -60,6 +60,68 @@ public sealed class ServiceSubjectRegistrationTests
             .Post("confirm", "/orders/{id}/confirm", new AdmitOrder())
             .Post("create", "/orders/{id}/create", new CreateOrder());
 
+    static ServiceSubjectBuilder<Admission> Defaults() =>
+        Service.Define(new("shop/orders"), new("1"), AtomicOrder.Source)
+            .Subjects<Admission>(new("write"), TimeSpan.FromSeconds(5),
+                r => r.Accepted(Admission.Accepted).NotFound(Admission.Missing).Conflict(Admission.Conflict),
+                read: new("read"), access: Access, inputs: InputValidator.Create(o => o.UseDataAnnotations()))
+            .Post("confirm", "/orders/{id}/confirm", new AdmitOrder())
+            .Post("create", "/orders/{id}/create", new CreateOrder());
+
+    [Fact]
+    public void DefaultsLowerToTheSameDocumentAndPreserveIndependentOverrides()
+    {
+        var explicitGroup = Group()
+            .Get("status", "/orders/{id}", AtomicOrder.Orders, new("read"), o => o.Reserved)
+            .GetMany("reserved", "/reserved", AtomicOrder.Orders, new("read"), Access,
+                where: o => o.Reserved, select: o => new OrderRow(o.Id)).Build();
+        var prefix = Defaults();
+        var inherited = prefix.Get("status", "/orders/{id}", AtomicOrder.Orders, o => o.Reserved)
+            .GetMany("reserved", "/reserved", AtomicOrder.Orders,
+                where: o => o.Reserved, select: o => new OrderRow(o.Id)).Build();
+        Assert.Equal(explicitGroup.Declaration.Reference, inherited.Declaration.Reference);
+        var strict = prefix.Post("audit", "/orders/{id}/audit", new AdmitOrder(), write: new("audit.write"))
+            .Get("status", "/orders/{id}", AtomicOrder.Orders, new("audit.read"), o => o.Reserved)
+            .GetMany("reserved", "/reserved", AtomicOrder.Orders,
+                where: o => o.Reserved, select: o => new OrderRow(o.Id), read: new("audit.list")).Build();
+        Assert.Equal("audit.write", Assert.Single(strict.Commands.Last().Operation.AuthorizationRequirements).Id);
+        Assert.Equal("write", Assert.Single(strict.Commands.First().Operation.AuthorizationRequirements).Id);
+        Assert.Equal("audit.read", Assert.Single(strict.Reads.Single().Operation.AuthorizationRequirements).Id);
+        Assert.Equal("audit.list", Assert.Single(strict.Collections.Single().Operation.AuthorizationRequirements).Id);
+        Assert.Equal("read", Assert.Single(inherited.Reads.Single().Operation.AuthorizationRequirements).Id);
+        Assert.Same(Access, inherited.ResolveAuthorization());
+        Assert.Throws<InvalidOperationException>(() => explicitGroup.ResolveAuthorization());
+        Assert.Throws<InvalidOperationException>(() => Group().Get("status", "/orders/{id}", AtomicOrder.Orders, o => o.Reserved));
+        Assert.Throws<ArgumentException>(() => new ShopApi(inherited, new IdentityServiceInvocationAuthorization("wrong", new("Tenant"))));
+        Assert.Throws<ArgumentException>(() => inherited.ResolveAuthorization(new DenyRead("local", "local")));
+        Assert.Throws<ArgumentException>(() => prefix.GetMany("x", "/x", AtomicOrder.Orders, new("read"),
+            new("tenant", new("Id")), where: o => o.Reserved, select: o => new OrderRow(o.Id)));
+    }
+
+    public sealed record CheckedBody([property: System.ComponentModel.DataAnnotations.Required] string Name, int Count);
+    public sealed record UnsupportedBody([property: System.ComponentModel.DataAnnotations.Range(1, 10)] int Count);
+
+    [Fact]
+    public void InvalidBodiesCannotCreateAProcessInput()
+    {
+        var calls = 0;
+        var group = Defaults().Post("check", "/orders/{id}/check", new CheckOrder(),
+            (string id, CheckedBody body) => { calls++; return new CheckInput(id, true); },
+            validate: body => body.Count > 0).Build();
+        var projection = group.Commands.Last().Responses;
+        foreach (var body in new CheckedBody?[] { null, new(null!, 1), new("  ", 1), new("ok", 0) })
+        {
+            Assert.False(projection.TryBindInput("ready", body, out var input));
+            Assert.Null(input);
+            Assert.Throws<ArgumentException>(() => projection.BindInput("ready", body));
+        }
+        Assert.Equal(0, calls);
+        Assert.Equal(new CheckInput("ready", true), projection.BindInput("ready", new CheckedBody("ok", 1)));
+        Assert.Equal(1, calls);
+        Assert.Throws<NotSupportedException>(() => Defaults().Post("check", "/orders/{id}/check", new CheckOrder(),
+            (string id, UnsupportedBody _) => new CheckInput(id, true)));
+    }
+
     public sealed record OrderRow(string Id);
     public sealed record ScopedRow(string Id, [property: System.Text.Json.Serialization.JsonPropertyName("tenant")] string Tenant);
 
@@ -599,6 +661,8 @@ public sealed class ServiceSubjectRegistrationTests
         Assert.Same(storage.Mappings, Assert.Single(storage.Definition));
         var projections = 0;
         var group = Group()
+            .Post("checked", "/orders/{id}/checked", new CheckOrder(),
+                (string id, CheckedBody body) => new CheckInput(id, false), validate: body => body.Count > 0)
             .Post("check", "/orders/{id}/check", new CheckOrder(), (string id, CheckBody body) => new CheckInput(id, body.Reserved))
             .Get("status", "/orders/{id}", AtomicOrder.Orders, new("read"),
             order => { projections++; return order.Reserved; }).Build();
@@ -687,6 +751,9 @@ public sealed class ServiceSubjectRegistrationTests
 
     static async Task CheckBodyRoute(HttpClient http, string grant)
     {
+        using var invalidCount = await http.PostAsJsonAsync("/orders/unknown/checked", new CheckedBody("ok", 0));
+        Assert.Equal(grant == "write" ? HttpStatusCode.BadRequest : HttpStatusCode.Forbidden, invalidCount.StatusCode);
+        if (grant == "write") Assert.Contains("services.input.invalid", await invalidCount.Content.ReadAsStringAsync());
         using var missing = await http.PostAsync("/orders/unknown/check", System.Net.Http.Json.JsonContent.Create(new CheckBody(false)));
         using var ready = await http.PostAsync("/orders/ready/check", System.Net.Http.Json.JsonContent.Create(new CheckBody(false)));
         if (grant != "write")
