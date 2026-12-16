@@ -224,6 +224,73 @@ public sealed class ObservationValueTests
         Assert.Contains("Cyclic CLR object graphs", ex.Message, StringComparison.Ordinal);
     }
 
+    sealed record Branch(object? Value);
+    readonly record struct Box(object? Value);
+
+    [Fact]
+    public void ShallowReferenceProjectionAllocatesOnlyAsMuchAsPreboxedValues()
+    {
+        // Identical property layouts. Value receivers never enter the reference path.
+        object flat = new Branch("leaf");
+        object nested = new Branch(flat);
+        object boxed = new Box("leaf");
+        object boxedNested = new Box(boxed);
+        Assert.True(ObservationValue.DeepEquals(ObservationValue.FromObject(boxedNested), ObservationValue.FromObject(nested)));
+        Assert.InRange(Measure(flat) - Measure(boxed), -4096L, 4096L);
+        Assert.InRange(Measure(nested) - Measure(boxedNested), -4096L, 4096L);
+
+        static long Measure(object input)
+        {
+            for (var i = 0; i < 512; i++)
+                _ = ObservationValue.FromObject(input);
+            var start = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 2048; i++)
+                _ = ObservationValue.FromObject(input);
+            return GC.GetAllocatedBytesForCurrentThread() - start;
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void ProjectionDetectsBackEdgesAcrossObjectsCollectionsAndValueReceivers(int ancestor)
+    {
+        var map = new Dictionary<string, object>();
+        var items = new object[1];
+        var leaf = new Branch(items);
+        var root = new Branch(new Box(map));
+        map["next"] = leaf;
+        object[] path = [root, map, leaf, items];
+        items[0] = path[ancestor];
+        Assert.Throws<InvalidOperationException>(() => ObservationValue.FromObject(root));
+        Assert.Throws<InvalidOperationException>(() => ObservationValue.FromClrPropertyBag(root));
+
+        items[0] = "ok";
+        Assert.True(ObservationValue.DeepEquals(
+            ObservationValue.FromObject(root), ObservationValue.FromClrPropertyBag(root)));
+    }
+
+    [Fact]
+    public void ProjectionUnwindsRepeatedSiblingsAndUsesReferenceIdentityAtEveryDepth()
+    {
+        var leaf = new EqualNode();
+        var nodes = Enumerable.Repeat(leaf, 4096).ToArray();
+        var graph = new EqualNode { Next = new EqualNode { Next = nodes } };
+        var value = ObservationValue.FromObject(graph);
+        var items = value.GetProperty("Next").GetProperty("Next").Array;
+        Assert.Equal(nodes.Length, items.Length);
+        Assert.All(items, item => Assert.Equal(ObservationValue.Null, item.GetProperty("Next")));
+    }
+
+    sealed class EqualNode
+    {
+        public object? Next { get; init; }
+        public override bool Equals(object? obj) => obj is EqualNode;
+        public override int GetHashCode() => 0;
+    }
+
     [Fact]
     public void FromObject_ClrObject_HonorsJsonPropertyNameAndJsonIgnore()
     {

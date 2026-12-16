@@ -878,11 +878,11 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     /// <exception cref="JsonException">Declared JSON conversion produces malformed JSON, including duplicate object properties.</exception>
     public static ObservationValue FromObject(object? value)
     {
-        HashSet<object>? visited = null;
-        return FromObjectCore(value, ref visited);
+        ProjectionPath path = default;
+        return FromObjectCore(value, ref path);
     }
 
-    static ObservationValue FromObjectCore(object? value, ref HashSet<object>? visited)
+    static ObservationValue FromObjectCore(object? value, ref ProjectionPath path)
     {
         switch (value)
         {
@@ -904,9 +904,9 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
 
         return value switch
         {
-            IDictionary dictionary => FromDictionary(dictionary, ref visited),
-            IEnumerable enumerable and not string => FromEnumerable(enumerable, ref visited),
-            _ => FromClrObjectProperties(value, ref visited)
+            IDictionary dictionary => FromDictionary(dictionary, ref path),
+            IEnumerable enumerable and not string => FromEnumerable(enumerable, ref path),
+            _ => FromClrObjectProperties(value, ref path)
         };
     }
 
@@ -916,7 +916,7 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     /// <exception cref="InvalidOperationException"></exception>
     public static ObservationValue FromClrPropertyBag(object? value, JsonSerializerOptions? options = null)
     {
-        HashSet<object>? visited = null;
+        ProjectionPath path = default;
         if (value is null)
             return FromObject(EmptyObjectValues);
 
@@ -932,8 +932,8 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         }
 
         var observed = value is IDictionary dictionary
-            ? FromDictionary(dictionary, ref visited)
-            : FromClrObjectProperties(value, ref visited);
+            ? FromDictionary(dictionary, ref path)
+            : FromClrObjectProperties(value, ref path);
 
         if (observed.Kind == ObservationValueKind.Object && observed.Fields is not null)
             return observed;
@@ -1085,9 +1085,9 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         return true;
     }
 
-    static ObservationValue FromDictionary(IDictionary dictionary, ref HashSet<object>? visited)
+    static ObservationValue FromDictionary(IDictionary dictionary, ref ProjectionPath path)
     {
-        var entered = TryEnterReference(dictionary, ref visited);
+        var entered = path.Enter(dictionary);
         try
         {
             if (dictionary.Count == 0)
@@ -1098,14 +1098,15 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
             {
                 if (!TryProjectDictionaryKey(entry.Key, out var key))
                     throw new InvalidOperationException("CLR input dictionary keys must be strings.");
-                values[key] = FromObjectCore(entry.Value, ref visited);
+                values[key] = FromObjectCore(entry.Value, ref path);
             }
 
             return FromObject(values.ToImmutable());
         }
         finally
         {
-            ExitReference(dictionary, visited, entered);
+            if (entered)
+                path.Exit(dictionary);
         }
     }
 
@@ -1136,15 +1137,15 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         return false;
     }
 
-    static ObservationValue FromEnumerable(IEnumerable enumerable, ref HashSet<object>? visited)
+    static ObservationValue FromEnumerable(IEnumerable enumerable, ref ProjectionPath path)
     {
-        var entered = TryEnterReference(enumerable, ref visited);
+        var entered = path.Enter(enumerable);
         try
         {
             var capacity = enumerable is ICollection collection ? collection.Count : 0;
             var values = ImmutableArray.CreateBuilder<ObservationValue>(capacity);
             foreach (var item in enumerable)
-                values.Add(FromObjectCore(item, ref visited));
+                values.Add(FromObjectCore(item, ref path));
 
             var immutableValues = values.Count == values.Capacity
                 ? values.MoveToImmutable()
@@ -1153,13 +1154,14 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         }
         finally
         {
-            ExitReference(enumerable, visited, entered);
+            if (entered)
+                path.Exit(enumerable);
         }
     }
 
-    static ObservationValue FromClrObjectProperties(object value, ref HashSet<object>? visited)
+    static ObservationValue FromClrObjectProperties(object value, ref ProjectionPath path)
     {
-        var entered = TryEnterReference(value, ref visited);
+        var entered = path.Enter(value);
         try
         {
             var properties = GetProjectionProperties(value.GetType());
@@ -1175,7 +1177,7 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
                 foreach (var property in properties)
                 {
                     var index = SmallObservationFields.FindSlot(fields.AsSpan(0, count), property.Name);
-                    fields[index] = new(property.Name, FromPropertyValue(value, property, ref visited));
+                    fields[index] = new(property.Name, FromPropertyValue(value, property, ref path));
                     if (index == count) count++;
                 }
                 return FromObject(SmallObservationFields.FromOwnedProperties(fields, count));
@@ -1183,7 +1185,7 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
 
             var values = ImmutableSortedDictionary.CreateBuilder<string, ObservationValue>(StringComparer.Ordinal);
             foreach (var property in properties)
-                values[property.Name] = FromPropertyValue(value, property, ref visited);
+                values[property.Name] = FromPropertyValue(value, property, ref path);
 
             return values.Count == 0
                 ? FromObject(EmptyObjectValues)
@@ -1191,11 +1193,12 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         }
         finally
         {
-            ExitReference(value, visited, entered);
+            if (entered)
+                path.Exit(value);
         }
     }
 
-    static ObservationValue FromPropertyValue(object source, ClrProjectionProperty property, ref HashSet<object>? visited)
+    static ObservationValue FromPropertyValue(object source, ClrProjectionProperty property, ref ProjectionPath path)
     {
         var value = property.Property.GetValue(source);
         if (value is null)
@@ -1204,7 +1207,7 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         if (property.UseDeclaredJson)
             return ProjectDeclaredJsonValue(value, property.Property.PropertyType);
 
-        return FromObjectCore(value, ref visited);
+        return FromObjectCore(value, ref path);
     }
 
     static ObservationValue ProjectDeclaredJsonValue(object value, Type declaredType)
@@ -1274,21 +1277,43 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         => property.GetCustomAttribute<JsonPropertyNameAttribute>(inherit: true)?.Name
            ?? property.Name;
 
-    static bool TryEnterReference(object value, ref HashSet<object>? visited)
+    // Track only active reference ancestors. Flat objects and their immediate
+    // children need no heap storage. Deeper paths share a set for this traversal.
+    ref struct ProjectionPath
     {
-        if (!value.GetType().IsClass)
-            return false;
+        object? root;
+        object? child;
+        HashSet<object>? deeper;
 
-        visited ??= new(ReferenceEqualityComparer.Instance);
-        if (!visited.Add(value))
+        internal bool Enter(object value)
+        {
+            if (!value.GetType().IsClass)
+                return false;
+
+            if (ReferenceEquals(root, value) || ReferenceEquals(child, value))
+                ThrowCycle();
+
+            if (root is null)
+                root = value;
+            else if (child is null)
+                child = value;
+            else if (!(deeper ??= new(ReferenceEqualityComparer.Instance)).Add(value))
+                ThrowCycle();
+            return true;
+        }
+
+        internal void Exit(object value)
+        {
+            if (ReferenceEquals(child, value))
+                child = null;
+            else if (ReferenceEquals(root, value))
+                root = null;
+            else
+                deeper!.Remove(value);
+        }
+
+        static void ThrowCycle() =>
             throw new InvalidOperationException("Cyclic CLR object graphs are not supported by ObservationValue projection.");
-        return true;
-    }
-
-    static void ExitReference(object value, HashSet<object>? visited, bool entered)
-    {
-        if (entered)
-            visited!.Remove(value);
     }
 
     /// <summary>
