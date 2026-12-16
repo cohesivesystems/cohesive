@@ -39,6 +39,47 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [PostgresFact]
+    public async Task RootedDocumentArraysKeepFilteredAnchorsAndAlignedBodies()
+    {
+        var schema = "aligned_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        await using var transaction = await sql.BeginTransactionAsync();
+        await new NpgsqlCommand($"create schema {schema}", sql).ExecuteNonQueryAsync();
+        var view = PostgresRootedView.For<ParentRow>(sql, "parents", p => p.Id, new(3, 3, 10), schema)
+            .Table<ChildRow>("children", c => c.ParentId).Open("test", ParentPlan(), d => d.Id);
+        var generation = Guid.NewGuid();
+        await new NpgsqlCommand($"""
+            create table {schema}.cohesive_root_documents(
+                scope uuid, root text, body jsonb, primary key(scope, root))
+            """, sql).ExecuteNonQueryAsync();
+        await using var batch = new NpgsqlBatch(sql);
+        view.AddDocuments(batch, generation, ["c", "b", "a"], new()
+        {
+            ["a"] = new("a", "quoted, Ω", []),
+            ["c"] = new("c", null, [])
+        }, freshScan: true);
+        view.AddDocuments(batch, generation, ["c"], new(), freshScan: false);
+        view.AddDocuments(batch, generation, [], new(), freshScan: false);
+        await batch.ExecuteNonQueryAsync();
+        await using var query = new NpgsqlCommand($"""
+            select root, body is null, body->>'Label'
+            from {schema}.cohesive_root_documents order by root
+            """, sql);
+        await using var reader = await query.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal("a", reader.GetString(0));
+        Assert.Equal("quoted, Ω", reader.GetString(2));
+        foreach (var id in new[] { "b", "c" })
+        {
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(id, reader.GetString(0));
+            Assert.True(reader.GetBoolean(1));
+        }
+        Assert.False(await reader.ReadAsync());
+    }
+
+    [PostgresFact]
     public async Task RootedViewTestFaultsRequireMatchingStateAndRejectNoOps()
     {
         var schema = "faults_" + Guid.NewGuid().ToString("N");

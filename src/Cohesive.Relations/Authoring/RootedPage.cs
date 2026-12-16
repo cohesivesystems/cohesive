@@ -201,7 +201,8 @@ public sealed partial class RootedRelation<TResult>
             if (groups.Length == 0)
                 throw new NotSupportedException("Page reads require a rooted traversal tree.");
 
-            var batch = groups.Select(group => (Read: group.Key, Items: group.Select(Prepare).ToArray())).ToArray();
+            var batch = groups.Select(group => (Read: group.Key,
+                Items: (groups.Length == 1 ? Schedule(group) : group).Select(Prepare).ToArray())).ToArray();
             var admissions = await Task.WhenAll(batch.Select(b => b.Read(limits.SourceRows,
                 b.Items.Select(item => item.Lookup).ToArray(), cancellationToken))).ConfigureAwait(false);
             for (var i = 0; i < batch.Length; i++)
@@ -214,6 +215,28 @@ public sealed partial class RootedRelation<TResult>
                     pending.Remove(items[j].Edge);
                 }
             }
+        }
+
+        IEnumerable<RelationQueryTraversalInputContract> Schedule(
+            IGrouping<RootedPageSources.Read, RelationQueryTraversalInputContract> group)
+        {
+            // Only split a sole first provider when it already has another batch alongside
+            // independent readers. Moving terminal requests there must not add a round trip.
+            if (inputs.Count != 1 || limits.ConcurrentReads == 1
+                || group.Count() < 2 || group.Count() == pending.Count)
+                return group;
+
+            var ready = group.Select(edge => edge.Result).ToHashSet();
+            HashSet<ValueBindingId> parents = [];
+            HashSet<RootedPageSources.Read> next = [];
+            foreach (var edge in pending)
+            {
+                if (!ready.Contains(edge.From)) continue;
+                parents.Add(edge.From);
+                next.Add(readers[types[edge.ResultShape]]);
+            }
+            return next.Count > 1 && next.Count <= limits.ConcurrentReads && next.Contains(group.Key)
+                ? group.Where(edge => parents.Contains(edge.Result)) : group;
         }
 
         (RelationQueryTraversalInputContract Edge, RootedPageSources.Lookup Lookup, Dictionary<string, PageOwners>? Requests)

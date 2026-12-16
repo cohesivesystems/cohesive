@@ -223,9 +223,13 @@ public sealed class LoadSearchPageTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task SnapshotPositionsPreserveSharedLeavesAndInterleavedOwners(bool typed)
+    [InlineData(false, 1, true, false)]
+    [InlineData(true, 1, true, false)]
+    [InlineData(true, 3, true, false)]
+    [InlineData(true, 4, false, false)]
+    [InlineData(true, 4, true, true)]
+    public async Task SnapshotPositionsPreserveSharedLeavesAndInterleavedOwners(
+        bool typed, int concurrency, bool sharedSecondBatch, bool deferLeaves)
     {
         var sources = new RootedPageSources()
             .Bind<Customer>((_, _) => Task.FromResult<Customer[]>([new("c", "Alice")]))
@@ -239,11 +243,27 @@ public sealed class LoadSearchPageTests
             .Bind<Shipment>((_, _) => Task.FromResult<Shipment[]>([new("4", "b", "Mail"), new("5", "a", "Box")]))
             .Bind<TrackingEvent>((_, _) => Task.FromResult<TrackingEvent[]>([]))
             .Bind<DispatchNote>((_, _) => Task.FromResult<DispatchNote[]>([]));
+        var individual = sources.Readers.ToDictionary();
+        var batches = new List<Type[]>();
+        RootedPageSources.Read combined = async (limit, requests, token) =>
+        {
+            batches.Add(requests.Select(r => r.Type).ToArray());
+            var results = await Task.WhenAll(requests.Select(r => individual[r.Type](limit, [r], token)));
+            return results.Select(r => r.Single()).ToArray();
+        };
+        foreach (var type in individual.Keys)
+            if (type != typeof(Facility) && type != typeof(Preferences) && type != typeof(Profile)
+                && (type != typeof(EquipmentType) || sharedSecondBatch))
+                sources.Readers[type] = combined;
         var relation = Search();
         relation.ProbeTypedPages = typed;
         Assert.True(relation.SupportsTypedPages);
         var page = await relation.ReadPageAsync<Load>([new("b", "c", "r", "e"), new("a", "c", "r", "e")],
-            sources, new(2, 3, 100));
+            sources, new(2, 3, 100, ConcurrentReads: concurrency));
+        Assert.Equal(sharedSecondBatch ? 2 : 1, batches.Count);
+        Assert.Contains(typeof(Stop), batches[0]);
+        foreach (var leaf in new[] { typeof(Shipment), typeof(DispatchNote), typeof(TrackingEvent) })
+            Assert.Contains(leaf, batches[deferLeaves ? 1 : 0]);
         Assert.Equal(["a", "b"], page.Rows.Select(row => row.Id));
         Assert.All(page.Rows, row => Assert.Equal(("Alice", "Truck", "Van", "Morning", "Local"),
             (row.Customer, row.Carrier, row.EquipmentType, row.Preferences, row.Profile)));

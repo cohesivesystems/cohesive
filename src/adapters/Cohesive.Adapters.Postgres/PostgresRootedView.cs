@@ -851,6 +851,29 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         await Persist(generation, ids, mode, present, bodies, page.Dependencies, ct);
     }
 
+    internal void AddDocuments(NpgsqlBatch batch, Guid generation, HashSet<string> present,
+        Dictionary<string, TDocument> bodies, bool freshScan)
+    {
+        // Keep both arrays aligned even for filtered roots. A missing body is SQL NULL,
+        // preserving the dependency anchor without producing a JSON null document.
+        var roots = present.ToArray();
+        var documents = new string?[roots.Length];
+        for (var i = 0; i < roots.Length; i++)
+            if (bodies.TryGetValue(roots[i], out var document))
+            {
+                var json = JsonSerializer.Serialize(document);
+                documents[i] = json == "null" ? null : json;
+            }
+
+        // Only a new source-only generation scans keys exactly once before replay.
+        var conflict = freshScan ? "" : "on conflict (scope, root) do update set body=excluded.body";
+        Add(batch, $"""
+            insert into {store}.{Documents}
+            select $1, root, body::jsonb from unnest($2::text[], $3::text[]) d(root, body)
+            {conflict}
+            """, generation, roots, documents);
+    }
+
     async Task Persist(Guid generation, List<string> ids, WriteMode mode, HashSet<string> present,
         Dictionary<string, TDocument> bodies, IReadOnlyCollection<RootDependency> dependencies, CancellationToken ct)
     {
@@ -862,13 +885,7 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         if (present.Count != ids.Count)
             Add(batch, $"delete from {store}.{Documents} where scope=$1 and root=any($2)",
                 generation, ids.Except(present, StringComparer.Ordinal).ToArray());
-        // Only a new source-only generation scans keys exactly once before replay.
-        var conflict = mode == WriteMode.FreshScan ? "" : "on conflict (scope, root) do update set body=excluded.body";
-        Add(batch, $"""
-            insert into {store}.{Documents}
-            select $1, root, body from jsonb_to_recordset($2::jsonb) d(root text, body jsonb)
-            {conflict}
-            """, generation, JsonSerializer.Serialize(present.Select(root => new { root, body = bodies.GetValueOrDefault(root) })));
+        AddDocuments(batch, generation, present, bodies, mode == WriteMode.FreshScan);
 
         if (StoresDependencies)
             AddDependencies(batch, mode, generation, present, dependencies);
