@@ -139,13 +139,38 @@ and Cosmos observations may be from different instants.
 
 ## Import projections
 
-The [fresh-store importer](../../rust/examples/fulfillment/README.md#declare-the-import)
-accepts `Mapping input (importShape entity)` through `seedFrom`. Removing the partition from the
-target makes an authored scope assignment ill-typed. The default is
-`Mapping.identity`. Named mappings can be composed with `Mapping.compose`
-and run on sample rows with `Mapping.apply`. The [differential fixtures](../Tests/ImportCodecs.lean)
-exercise both operations, including an unselected branch whose addition
-would overflow at the target.
+Use [`dataImport`](../Cohesive/Syntax/DataImport.lean) to declare the
+arrays in one JSON document and how each root gets its initial state.
+[LocalInfra](../Examples/Shared/LocalInfra.lean) assigns this value to
+`imports`. The [fulfillment walkthrough](../../rust/examples/fulfillment/README.md#declare-the-import)
+also shows a nested path and a lookup.
+
+- Each entry in `sources` names one required array and its row shape.
+  The names are exact JSON keys. Declare each once. Every array must
+  supply a root or appear in a lookup.
+- `seed Order from sales` requires the exact `importShape Order`.
+  This is the entity shape without the trusted partition field.
+  Use `seed Order from sales as s { … }` to assign fields explicitly
+  in entity order. Each entity has one seed source and each array
+  can directly seed at most one entity.
+- A lookup sees its source row and a local match alias. The fallback
+  sees only the source. Reusing a relation in several fields produces
+  one catalog entry. Only referenced arrays enter that seed's catalog,
+  in source declaration order. Seed order cannot affect the lowered plan.
+
+The C# [seed service](../../src/Cohesive.Storage/Seeding/GenericRepositorySeedDataService.cs)
+checks registered sources by name. The [mapping builder](../../src/Cohesive.Relations/Migrations/SchemaMapping.cs)
+checks ownership of typed paths. Here Lean resolves aliases and checks
+source names during elaboration, before linking the entity contracts.
+JSON keys are case sensitive, unlike the C# source registry. This profile
+has no source callbacks, skip-existing policy or updates to an existing
+store. Seeding does not invoke transitions or emit events.
+
+The syntax expands to ordinary [storage imports](../Cohesive/Storage.lean).
+Keep `seedFrom` with a named `Mapping` or `seedWith` with a named
+`MultiEnrichment` for reuse, composition and proofs. The
+[differential fixture](../Tests/ImportCodecs.lean) compares the inline,
+named and composed forms and uses Lean to compute the expected rows.
 
 The C# [assignment model](../../src/Cohesive/Authoring/ExpressionProjectionAssignment.cs)
 pairs a target field with an expression. The [relation interpreter](../../src/Cohesive.Relations/Execution/RelationQueryInMemoryInterpreter.cs)

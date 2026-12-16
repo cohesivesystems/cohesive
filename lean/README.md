@@ -251,7 +251,7 @@ def workflowApi (process : Workflow Request Outcome) : Api where
         else some "Rejected"
     } ]
 
-/-- JSON Lines methods for offline seeding and direct adapter tests.
+/-- JSON Lines methods for local calls and direct adapter tests.
 HTTP dispatch resolves typed targets independently of these names. -/
 def localApi (process : Workflow Request Outcome) : Api where
   name := "local"
@@ -286,8 +286,14 @@ execution failure. No Lean callback runs in the host.
 This profile requires a receipt repository and a deployed finite serial
 workflow. Workflow durability and infrastructure determine the lifetime of
 the admission, including the right to replay after a restart. No JSON Lines
-alias is required for HTTP. The offline seed importer uses the `order`,
-`stock` and `reservation` methods of `localApi`. The journal reserves `http:<admission name>` for each pair.
+alias is required for HTTP. The journal reserves
+`http:<admission name>` for each pair.
+
+For a fresh store, [`dataImport`](design/Storage.md#import-projections)
+declares the input arrays and how to initialize each entity. This works
+even when the application exposes no JSON Lines endpoints. See the
+[fulfillment example](../rust/examples/fulfillment/README.md#declare-the-import)
+for a nested stock record and a product lookup.
 See the [HTTP contract and generated client](../rust/examples/fulfillment/README.md#workflow-admission-and-polling)
 and the [design review](design/WorkflowHttp.md).
 

@@ -80,27 +80,37 @@ def db := { database with connection := "jobsDb" }
 
 abbrev Balance := shape { onHand : integer, held : integer }
 abbrev Product := shape { code : text, externalId : text, stock : object Balance }
-abbrev ProductCatalog := shape { products : collection Product }
 abbrev ImportedLine := shape { id : text, orderId : text, product : text, quantity : integer }
 
-def resolveLine : MultiEnrichment ImportedLine ProductCatalog (Storage.importShape Reservation) :=
-  enrichment {
-    select {
-      id := source.id, orderId := source.orderId,
-      sku := lookup from products on source.product == lookup.externalId
-        expect exactlyOne select lookup.code,
-      quantity := source.quantity, released := false
-    }
+def jobImport := dataImport {
+  sources {
+    sales : collection (Storage.importShape Order)
+    products : collection Product
+    lines : collection ImportedLine
   }
+
+  seed Order from sales
+
+  seed InventoryItem from products as p {
+    sku := p.code
+    available := p.stock.onHand - p.stock.held
+  }
+
+  seed Reservation from lines as line {
+    id := line.id
+    orderId := line.orderId
+    sku := lookup p in products
+      where line.product == p.externalId
+      expect exactlyOne
+      select p.code
+    quantity := line.quantity
+    released := false
+  }
+}
 
 def main : IO Unit := (realize api { localInfra with
   resources := [.postgres db]
-  imports := [
-    Storage.seedWith "lines" Reservation resolveLine,
-    Storage.seedFrom "products" InventoryItem
-      (input := Product)
-      (mapping { sku := source.code, available := source.stock.onHand - source.stock.held }),
-    Storage.seedFrom "sales" Order ]
+  imports := jobImport
   processes := .postgres db
   admission := { capacity := 1 } }).exportVerified
 """

@@ -37,15 +37,42 @@ private def line : MultiEnrichment Line Sources (importShape Reservation) := enr
   }
 }
 
+-- This declaration reads sales twice (as a root and as a relation).
+-- Rates is a lookup-only array. The emitted catalog contains just the two
+-- dependencies of the line projection, in declaration order.
+private def document := dataImport {
+  sources {
+    sales : collection Sale, counts : collection Count,
+    lines : collection Line, rates : collection Rate
+  }
+  seed Reservation from lines as item {
+    id := item.lineId
+    orderId := lookup s in sales where item.number == s.key.number
+      expect exactlyOne select s.key.number
+    sku := item.code
+    quantity := lookup r in rates where r.code == item.code
+      expect atMostOne select item.units + r.extra otherwise item.units
+    released := item.marker == .closed || 0 <= item.adjustment + 1
+  }
+  seed Order from sales as s { id := s.key.number, status := .draft }
+  seed InventoryItem from counts as c {
+    sku := c.code
+    available := c.counted + c.incoming - c.held
+  }
+}
+
 private def rows (m : Mapping s t) (inputs : List (Record s)) :=
   (inputs.map (encode s), inputs.map fun r => encode t (m.apply r))
 
 #eval do
   let counts := subtotal.compose available
-  let plans ← IO.ofExcept (planImports service [
+  let plans ← IO.ofExcept (planImports service document)
+  let named ← IO.ofExcept (planImports service [
     seedWith "lines" Reservation line,
     seedFrom "sales" Order sale,
     seedFrom "counts" InventoryItem counts])
+  unless Lean.toJson plans == Lean.toJson named do
+    throw (IO.userError "dataImport changed the import contract")
   -- Fusing a copy with the nested path must retain the same deployment pin.
   let composed ← IO.ofExcept (planImports service [
     seedFrom "sales" Order ((Mapping.identity Sale).compose sale),

@@ -1,0 +1,111 @@
+import Cohesive.Storage
+import Cohesive.Syntax.Relation
+
+/-!
+# Named sources for fresh-store imports
+
+A declaration expands to ordinary storage imports. Each projection receives
+only the raw relations it mentions, in source declaration order. No runtime
+registry, aliases or extra catalog definitions survive elaboration.
+-/
+namespace Cohesive.RelationSyntax
+open Lean Storage
+
+/-- A scalar assignment, optionally selected from one matching row. -/
+declare_syntax_cat importValue
+/-- A source-only scalar expression. -/
+scoped syntax cohesiveExpr : importValue
+/-- The selected relation must supply exactly one match. -/
+scoped syntax "lookup" ident "in" ident "where" cohesiveExpr
+  "expect" "exactlyOne" "select" cohesiveExpr : importValue
+/-- Missing rows use a source-only fallback. Multiple matches always fail. -/
+scoped syntax "lookup" ident "in" ident "where" cohesiveExpr
+  "expect" "atMostOne" "select" cohesiveExpr "otherwise" cohesiveExpr : importValue
+
+/-- A raw collection in the document. -/
+declare_syntax_cat importSource
+/-- Source declarations can be vertical or comma-separated. -/
+scoped syntax ident ":" &"collection" term:max ","? : importSource
+/-- A named assignment in the entity's non-scope projection. -/
+declare_syntax_cat importAssignment
+/-- Projection fields can be vertical or comma-separated. -/
+scoped syntax ident ":=" importValue ","? : importAssignment
+
+/-- One source supplies one row per initial entity. -/
+declare_syntax_cat importSeed
+/-- Omit the projection for an exact copy of the entity's non-scope fields. -/
+scoped syntax &"seed" term:max "from" ident
+  ("as" ident "{" importAssignment* "}")? : importSeed
+
+private def sourceRow (sources : Array (Ident × Term)) (name : Ident) : MacroM Term := do
+  let some (_, row) := sources.find? (fun (id, _) => Schema.label id == Schema.label name)
+    | Macro.throwErrorAt name s!"unknown import source '{Schema.label name}'"
+  return row
+
+private def assignment (left : Ident) (value : TSyntax `importValue) :
+    MacroM (Term × Option Ident) := withRef value do
+  let source := boundExpr left none
+  let single := fun (right rel : Ident) (p v : TSyntax `cohesiveExpr) fallback => do
+    if left.getId == right.getId then Macro.throwErrorAt right "duplicate row binding"
+    let field ← singleField rel p v fallback source (boundExpr left (some right))
+    return (field, some rel)
+  match value with
+  | `(importValue| lookup $r:ident in $rel:ident where $p:cohesiveExpr
+       expect exactlyOne select $v:cohesiveExpr) => single r rel p v none
+  | `(importValue| lookup $r:ident in $rel:ident where $p:cohesiveExpr
+       expect atMostOne select $v:cohesiveExpr otherwise $fallback:cohesiveExpr) =>
+    single r rel p v (some fallback)
+  | `(importValue| $v:cohesiveExpr) => return (← `(EnrichmentField.value $(← source v)), none)
+  | _ => Macro.throwUnsupported
+
+/-- Declare raw document arrays once and seed each entity from a typed
+source. Lookups can refer to other sources regardless of seed order. -/
+scoped macro "dataImport" "{" &"sources" "{" declarations:importSource+ "}"
+    seeds:importSeed+ "}" : term => do
+  let sources ← declarations.mapM fun decl => match decl with
+    | `(importSource| $id:ident : collection $row:term,)
+    | `(importSource| $id:ident : collection $row:term) => pure (id, row)
+    | _ => Macro.throwUnsupported
+  Schema.checkFieldNames (sources.map Prod.fst) "import source"
+  let mut roots := #[]
+  let mut used := #[]
+  let mut plans := #[]
+  for entry in seeds do
+    let `(importSeed| seed $entity:term from $src:ident
+          $[as $left:ident { $fields:importAssignment* } ]?) := entry
+      | Macro.throwUnsupported
+    let input ← sourceRow sources src
+    let key := Schema.label src
+    if roots.contains key then Macro.throwErrorAt src s!"duplicate seed source '{key}'"
+    roots := roots.push key
+    let some binder := left | do
+      plans := plans.push (← `(seedFrom $(quote key) $entity (input := $input) (Mapping.identity _)))
+      continue
+    let columns ← (fields.getD #[]).mapM fun field => match field with
+      | `(importAssignment| $name:ident := $value:importValue,)
+      | `(importAssignment| $name:ident := $value:importValue) => pure (name, value)
+      | _ => Macro.throwUnsupported
+    Schema.checkFieldNames (columns.map Prod.fst) "projection"
+    let mut deps := #[]
+    let mut project ← `(Projection.nil)
+    for (name, value) in columns.reverse do
+      let (v, dependency) ← assignment binder value
+      if let some rel := dependency then
+        discard <| sourceRow sources rel
+        deps := deps.push (Schema.label rel)
+      project ← `(projectField% $name ($v) ($project))
+    let mut db ← `(Shape.nil)
+    for (id, row) in sources.reverse do
+      let label := Schema.label id
+      if deps.contains label then
+        db ← `(Shape.field $(quote label) (.collection $row) $db)
+    used := used ++ deps
+    plans := plans.push (← `(seedWith $(quote key) $entity (input := $input)
+      («catalog» := $db) $project))
+  for (name, _) in sources do
+    let key := Schema.label name
+    unless roots.contains key || used.contains key do
+      Macro.throwErrorAt name s!"unused import source '{key}'"
+  `([$plans,*])
+
+end Cohesive.RelationSyntax

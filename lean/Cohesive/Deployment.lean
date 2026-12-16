@@ -1,5 +1,5 @@
 import Cohesive.Assurance
-import Cohesive.Storage
+import Cohesive.Syntax.DataImport
 import Cohesive.Portable.ApplicationJson
 
 /-!

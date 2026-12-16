@@ -340,10 +340,9 @@ from committing through it. The calculation itself can still run, so
 
 [LocalInfra.lean](../../../lean/Examples/Shared/LocalInfra.lean) describes the input separately from storage placement.
 
-Each required array supplies one row shape. `seedFrom` uses an identity
-mapping by default. For a different source, supply the same typed
-[`Mapping`](../../../lean/Cohesive/Relations/Mapping.lean) used in relational
-programs. Lean infers the input shape from a named mapping.
+Use `dataImport` to name the document arrays and initialize the roots of
+a fresh store. A plain `seed` copies every non-scope field. The reservations
+fixture omits the compensation marker, so its projection sets it explicitly.
 
 ```lean
 open Cohesive Cohesive.Storage
@@ -352,43 +351,60 @@ open scoped Cohesive.RelationSyntax
 abbrev ReservationInput := shape {
   id : text, orderId : text, sku : text, quantity : integer }
 
-def initialLine : Mapping ReservationInput (importShape Reservation) := mapping {
-  id := source.id, orderId := source.orderId, sku := source.sku,
-  quantity := source.quantity, released := false
-}
+def fulfillmentImport := dataImport {
+  sources {
+    orders : collection (importShape Order)
+    inventory : collection (importShape InventoryItem)
+    reservations : collection ReservationInput
+  }
 
--- Inside the infrastructure declaration
-imports := [
-  seedFrom "orders" Order,
-  seedFrom "inventory" InventoryItem,
-  seedFrom "reservations" Reservation initialLine]
+  seed Order from orders
+  seed InventoryItem from inventory
+  seed Reservation from reservations as line {
+    id := line.id
+    orderId := line.orderId
+    sku := line.sku
+    quantity := line.quantity
+    released := false
+  }
+}
 ```
 
-The [alternate HTTP test](workflow_http.py) imports nested stock counts and
-resolves an external product reference to a SKU from the same document.
-Both imports use the raw `products` shape. The line declaration can come first.
+Set `imports := fulfillmentImport` in the infrastructure declaration.
+The [alternate HTTP test](workflow_http.py) uses a different document.
+Both seeds read the same raw product records. Inventory uses the nested
+counts and a reservation resolves an external product reference to a SKU.
 
 ```lean
 abbrev Balance := shape { onHand : integer, held : integer }
 abbrev Product := shape { code : text, externalId : text, stock : object Balance }
-abbrev ProductCatalog := shape { products : collection Product }
 abbrev ImportedLine := shape { id : text, orderId : text, product : text, quantity : integer }
 
-def resolveLine : MultiEnrichment ImportedLine ProductCatalog (importShape Reservation) :=
-  enrichment {
-    select {
-      id := source.id, orderId := source.orderId,
-      sku := lookup from products on source.product == lookup.externalId
-        expect exactlyOne select lookup.code,
-      quantity := source.quantity, released := false
-    }
+def jobImport := dataImport {
+  sources {
+    sales : collection (importShape Order)
+    products : collection Product
+    lines : collection ImportedLine
   }
 
-imports := [
-  seedWith "lines" Reservation resolveLine,
-  seedFrom "products" InventoryItem (input := Product)
-    (mapping { sku := source.code, available := source.stock.onHand - source.stock.held }),
-  seedFrom "sales" Order ]
+  seed Order from sales
+
+  seed InventoryItem from products as p {
+    sku := p.code
+    available := p.stock.onHand - p.stock.held
+  }
+
+  seed Reservation from lines as line {
+    id := line.id
+    orderId := line.orderId
+    sku := lookup p in products
+      where line.product == p.externalId
+      expect exactlyOne
+      select p.code
+    quantity := line.quantity
+    released := false
+  }
+}
 ```
 
 For a product with five units on hand and two held, inventory starts at
@@ -397,8 +413,8 @@ A catalog can also declare lookup-only arrays. For a field with an explicit
 default, the [Lean fixture](../../../lean/Tests/ImportCodecs.lean) uses
 
 ```lean
-quantity := lookup from rates on lookup.code == source.code
-  expect atMostOne select source.units + lookup.extra otherwise source.units
+quantity := lookup r in rates where r.code == item.code
+  expect atMostOne select item.units + r.extra otherwise item.units
 ```
 
 The fallback runs only on zero matches. Even identical duplicate matches

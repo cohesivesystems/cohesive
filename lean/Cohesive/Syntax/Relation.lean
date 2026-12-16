@@ -111,13 +111,18 @@ scoped macro "enrichment" "{" "on" pred:cohesiveExpr "expect" "many"
     else projectValue "source" none value
   `(CollectionEnrichment.mk _ (path% $name) $p $item $output rfl)
 
-private def singleField (rel : Ident) (pred matched : TSyntax `cohesiveExpr)
-    (fallback : Option (TSyntax `cohesiveExpr)) : MacroM Term := do
-  let p ← ExpressionSyntax.lower "source" (some "lookup") pred
-  let v ← projectValue "source" (some "lookup") matched
+/-- A single match introduces a second row only for the predicate and
+selection. Callers provide the resolvers for their lexical names. -/
+def singleField (rel : Ident) (pred matched : TSyntax `cohesiveExpr)
+    (fallback : Option (TSyntax `cohesiveExpr))
+    (source : TSyntax `cohesiveExpr → MacroM Term := ExpressionSyntax.lower "source" none)
+    (both : TSyntax `cohesiveExpr → MacroM Term := ExpressionSyntax.lower "source" (some "lookup")) :
+    MacroM Term := do
+  let p ← both pred
+  let v ← projectWith both matched
   let missing ← match fallback with
     | none => `(none)
-    | some f => `(some $(← projectValue "source" none f))
+    | some f => `(some $(← projectWith source f))
   `(EnrichmentField.single (path% $rel) $p $v $missing)
 
 /-- Each named relation supplies its own lookup binding. No cross product
@@ -140,9 +145,9 @@ scoped macro "enrichment" "{" "select" fs:projectionFields "}" : term =>
 scoped macro "catalog" "[" roots:term,* "]" : term =>
   `(Catalog.mk [ $[⟨_, $roots⟩],* ] (by decide))
 
--- Resolve only the aliases in scope at this projection. A right-hand field
--- cannot occur in the required half, even if both rows share the same shape.
-private def boundExpr (left : Ident) (right : Option Ident) :=
+/-- Resolve only the aliases in scope at this projection. A right-hand field
+cannot occur in the required half, even if both rows share the same shape. -/
+def boundExpr (left : Ident) (right : Option Ident) :=
   let resolve := fun (id : Ident) => withRef id do
     let (receiver, p) ← ExpressionSyntax.splitField id "expected alias.field"
     if receiver.getId == left.getId then `(Expr.left (path% $p))

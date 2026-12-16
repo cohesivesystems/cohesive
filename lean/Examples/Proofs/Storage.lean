@@ -101,6 +101,16 @@ private def wrongSchema : Entity Order.schema :=
 open Cohesive.Storage
 open scoped Cohesive.RelationSyntax
 
+-- Compare the document declaration to the original typed projections.
+private def initialLine : Mapping ReservationInput (importShape Reservation) := mapping {
+  id := source.id, orderId := source.orderId, sku := source.sku,
+  quantity := source.quantity, released := false
+}
+
+example : fulfillmentImport = [
+    seedFrom "orders" Order, seedFrom "inventory" InventoryItem,
+    seedFrom "reservations" Reservation initialLine] := rfl
+
 private def checkImports (xs : List Import) : Bool :=
   (planImports service xs).toOption.isSome
 
