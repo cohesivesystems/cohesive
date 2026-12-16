@@ -33,10 +33,15 @@ public sealed partial class RelationQueryExpressionAuthoring
         RelationQueryExpressionValueBinding<A> first, RelationQueryExpressionValueBinding<B> second,
         Expression<Func<A, B, V>> value) where A : notnull where B : notnull
     {
-        RequireBindingVisible(node, first, nameof(first));
-        RequireBindingVisible(node, second, nameof(second));
+        return ResultValue(node, [first, second], value);
+    }
+
+    internal Expr ResultValue(RelationQueryNodeHandle<LogicalQueryNode> node,
+        IReadOnlyList<RelationQueryExpressionValueBinding> bindings, LambdaExpression value)
+    {
+        RequireBindingsVisible(node, bindings, nameof(bindings));
         Expr Lower(Expression body) => lowerer.LowerValue(Expression.Lambda(body, value.Parameters),
-            [first, second], "nested-result/field").RequireValue().Value;
+            bindings, "nested-result/field").RequireValue().Value;
         // Outer joins make even a required field nullable. Preserve lazy, null-only
         // fallback in the portable projection instead of invoking a CLR delegate.
         return value.Body is BinaryExpression { NodeType: ExpressionType.Coalesce, Conversion: null } fallback
@@ -117,7 +122,7 @@ public sealed class NestedQueryResultRows<TResult> where TResult : class
 
 /// <summary>Declares scalar parent fields and distinct ordered child collections, deriving raw projection slots.</summary>
 /// <typeparam name="TResult">Nested result POCO; deserialized only after shared canonical assembly.</typeparam>
-public sealed class NestedQueryResultBuilder<TResult> where TResult : class
+public sealed partial class NestedQueryResultBuilder<TResult> where TResult : class
 {
     readonly RelationQueryExpressionAuthoring author;
     readonly ClrAuthoringShape<TResult> shape;
@@ -358,11 +363,13 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         return AddSlot<V>(author.ResultValue(input!.Value, first.Binding, second.Binding, value));
     }
 
-    FieldPath AddSlot<TValue>(Expr expression)
+    FieldPath AddSlot<TValue>(Expr expression) => AddSlot(typeof(TValue), expression);
+
+    FieldPath AddSlot(Type type, Expr expression)
     {
         var name = "slot_" + slots.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var path = FieldPath.FromField(name);
-        slots.Add(new(new(name), author.Clr.GetTypeRef(typeof(TValue)), presence: FieldPresence.Optional, nullability: FieldNullability.Nullable));
+        slots.Add(new(new(name), author.Clr.GetTypeRef(type), presence: FieldPresence.Optional, nullability: FieldNullability.Nullable));
         assignments.Add(new(path, expression));
         return path;
     }

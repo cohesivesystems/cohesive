@@ -1570,6 +1570,17 @@ public sealed class ExpressionLowerer
         }
     }
 
+    internal IReadOnlyList<(PropertyInfo Member, Expression Value, string Path)> ProjectionEntries(
+        Expression projection, string sourceReference)
+    {
+        if (projection is not (NewExpression or MemberInitExpression))
+            throw new ArgumentException("Construct a result record or initialize its properties.", nameof(projection));
+        List<(PropertyInfo, Expression, string)> entries = [];
+        try { CollectDirectObjectEntries(projection, sourceReference, "body", entries); }
+        catch (LoweringFailure failure) { throw new ExpressionAuthoringException([failure.Diagnostic]); }
+        return entries;
+    }
+
     internal ImmutableArray<PropertyInfo> ConstructorProjectionMembers(NewExpression projection, string sourceReference)
     {
         try { return ResolveConstructorMembers(projection, sourceReference, "body"); }
@@ -2394,7 +2405,7 @@ public sealed class ExpressionLowerer
         return false;
     }
 
-    static bool IsCompilerGeneratedClosure(Type type) =>
+    internal static bool IsCompilerGeneratedClosure(Type type) =>
         type.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false)
         && (type.Name.Contains("DisplayClass", StringComparison.Ordinal)
             || type.Name.StartsWith("<>", StringComparison.Ordinal));

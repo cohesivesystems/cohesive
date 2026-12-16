@@ -10,13 +10,22 @@ public sealed partial class RelationQueryExpressionAuthoring
 }
 
 /// <summary>A binding that can start further forward and inverse traversals on its rooted branch.</summary>
-public class RootedBinding<TRoot, T> : RelationQueryExpressionBoundNode<T>
+public class RootedBinding<TRoot, T> : RelationQueryExpressionBoundNode<T>, IRootedRow
     where TRoot : notnull where T : notnull
 {
     internal RootedBinding(RootedBranch<TRoot> branch, RelationQueryExpressionBoundNode<T> node)
         : base(node.StructuralNode, node.Binding, node.RelationRoot) => Branch = branch;
 
     internal RootedBranch<TRoot> Branch { get; }
+
+    RelationQueryExpressionValueBinding IRootedRow.Source => Binding;
+
+    /// <summary>Reference a joined row inside a rooted projection expression only.</summary>
+    public T Row => throw new InvalidOperationException("Row is a projection marker.");
+
+    /// <summary>Describe a distinct child collection with a direct string identity.</summary>
+    public RootedCollection<TItem> ProjectMany<TItem>(Expression<Func<T, string>> key,
+        Expression<Func<T, TItem>> select) where TItem : class => new(Binding, key, select);
 
     // Append to the current rowset, even when the caller revisits an earlier sibling.
     /// <summary>Follow an optional reference on this binding.</summary>
@@ -86,6 +95,16 @@ public sealed class RootedBranch<TRoot> where TRoot : notnull
             requirement: QueryInputRequirement.Optional);
         tail = target.StructuralNode;
         return new(this, target);
+    }
+
+    /// <summary>Map a DTO initializer or record constructor, including captured Row and Items markers.</summary>
+    public NestedQueryResultBuilder<TResult> Project<TResult>(Expression<Func<TRoot, TResult>> select)
+        where TResult : class
+    {
+        ArgumentNullException.ThrowIfNull(select);
+        var result = Project<TResult>();
+        result.MapRoot(Root.Binding, key, select);
+        return result;
     }
 
     /// <summary>Project the current branch grouped by the original root key.</summary>

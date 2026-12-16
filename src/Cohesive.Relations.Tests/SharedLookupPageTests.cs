@@ -12,7 +12,7 @@ public sealed class SharedLookupPageTests
     public sealed record Item(string Id, string? Name);
     public sealed record Result(string Id, string? Name, IReadOnlyList<Item> Items);
 
-    static RootedRelation<Result> Jobs(bool explicitParents = false)
+    static RootedRelation<Result> Jobs(bool explicitParents = false, bool project = false)
     {
         var jobs = RelationQuery.Expression().Rooted<Job>(r => r.Id);
         var primary = jobs.Optional<Unit>(r => r.Primary);
@@ -24,6 +24,11 @@ public sealed class SharedLookupPageTests
             : extra.Optional<Unit>(a => a.Unit);
         var kind = explicitParents ? jobs.Optional<Unit, Kind>(unit, u => u.Kind)
             : unit.Optional<Kind>(u => u.Kind);
+        if (project)
+        {
+            var items = extra.ProjectMany(a => a.Id, a => new Item(a.Id, kind.Row.Name));
+            return jobs.Project(j => new Result(j.Id, type.Row.Name, items.Items)).BuildRelation(new("Jobs"));
+        }
         return jobs.Project<Result>().Identity(r => r.Id)
             .Field(r => r.Name, type, k => k.Name)
             .Collection(r => r.Items, extra, a => a.Id, i => i.Id,
@@ -31,11 +36,13 @@ public sealed class SharedLookupPageTests
             .BuildRelation(new("Jobs"));
     }
 
-    [Fact]
-    public void ParentBindingsPreserveTheCompiledPlan()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ParentBindingsPreserveTheCompiledPlan(bool project)
     {
         var expected = RelationQueryCompiledPlanReference.From(Jobs(explicitParents: true).Plan);
-        var actual = RelationQueryCompiledPlanReference.From(Jobs().Plan);
+        var actual = RelationQueryCompiledPlanReference.From(Jobs(project: project).Plan);
         Assert.Equal(RelationQueryCompiledPlanReferenceFingerprinter.Compute(expected),
             RelationQueryCompiledPlanReferenceFingerprinter.Compute(actual));
     }

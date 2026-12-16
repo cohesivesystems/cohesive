@@ -29,6 +29,41 @@ with both owner IDs in their respective images. Read both documents. A should re
 and B should gain x exactly once. See [publication and recovery](https://github.com/cohesivesystems/cohesive/blob/main/eng/examples/load-search/README.md#publication-and-recovery)
 for interrupted builds and retries. For asynchronous row projections see `materialization`.
 
+## Project a record or initialize a DTO
+
+Declare a collection once in a helper, then call it on each view's own branch.
+For example, a shipping summary and an invoice can share line ordering and the
+fallback when a product is missing.
+
+```csharp
+static RootedCollection<Entry> Entries(RootedBranch<Order> orders)
+{
+    var lines = orders.Children<Line>(l => l.Owner);
+    var product = lines.Optional<Product>(l => l.Product);
+    return lines.ProjectMany(l => l.Id, l => new Entry(l.Id, l.Rank, product.Row.Name ?? l.Product))
+        .OrderBy(i => i.Rank);
+}
+
+var orders = RelationQuery.Expression().Rooted<Order>(o => o.Id);
+var rows = Entries(orders);
+var report = orders.Project(o => new Report { OrderId = o.Id, Rows = rows.Items })
+    .BuildRelation(new("Report"));
+
+var other = RelationQuery.Expression().Rooted<Order>(o => o.Id);
+var items = Entries(other);
+var summary = other.Project(o => new Summary(o.Id, items.Items)).BuildRelation(new("Summary"));
+```
+
+Use a direct string property as the grouping key. Assign it directly to reuse
+the identity slot. Capture local bindings and collection fragments before calling
+`Project`. The expression markers `.Row` and `.Items` are valid only inside
+projection expressions. A missing optional row yields null in a field read.
+`??` preserves empty strings. A collection belongs to its branch and can appear
+only on the root result. Each fragment maps one level of child objects, including
+children reached through multiple traversals. The compiler validates constructor
+and initializer assignments and lowers the fields to the same portable assembly
+as `Field` and `Collection`. No projection delegate runs on each document.
+
 ## Apply a batch of changes
 
 When several committed changes for one input are already available, pass both
