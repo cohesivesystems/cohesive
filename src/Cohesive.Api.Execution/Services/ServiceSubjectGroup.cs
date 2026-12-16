@@ -287,12 +287,16 @@ public sealed partial class ServiceRuntime
         var scope = await AdmitReadAsync(context, linked.Operation, binding.Tenant).ConfigureAwait(false);
         if (scope is null)
             return (ApiResultKind.Forbidden, null);
-        var options = EntityReadOptions.Full.WithPartitionKey(scope.ResolvePartitionKey());
+        var options = EntityReadOptions.Full.WithPartitionKey(scope.Scope.ResolvePartitionKey());
         var snapshot = await binding.Repository.TryGet(context, subject, options).ConfigureAwait(false);
+        if (!await StillAdmittedAsync(context, linked.Operation, scope).ConfigureAwait(false))
+            return (ApiResultKind.Forbidden, null);
         if (snapshot is null) return (ApiResultKind.NotFound, null);
         ValidateTransitionSnapshot(binding.Repository, snapshot, subject, options.PartitionKey);
         // An admitted caller must not learn whether an inaccessible subject exists.
-        if (!await authorization.AuthorizeResourceAsync(context, linked.Operation, snapshot).ConfigureAwait(false))
+        if (scope.Revision is not null && authorization is IdentityServiceInvocationAuthorization policy
+            ? !policy.Owns(snapshot, scope.Scope.Id)
+            : !await authorization.AuthorizeResourceAsync(context, linked.Operation, snapshot).ConfigureAwait(false))
             return (ApiResultKind.NotFound, null);
         return (ApiResultKind.Success, binding.Read.Project(snapshot) ?? throw new InvalidOperationException("The read projection returned null."));
     }

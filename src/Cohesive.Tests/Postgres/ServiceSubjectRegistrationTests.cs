@@ -28,7 +28,7 @@ using Npgsql;
 
 namespace Cohesive.Tests.Postgres;
 
-public sealed class ServiceSubjectRegistrationTests
+public sealed partial class ServiceSubjectRegistrationTests
 {
     static readonly InteractionAuthorityScope Scope = new("shop", "local");
     static readonly IdentityServiceInvocationAuthorization Access = new("tenant", new("Tenant"));

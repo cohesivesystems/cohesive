@@ -121,11 +121,22 @@ sealed class CollectionBinding(ServiceQueryOperation operation, string tenant, F
 
 public sealed partial class ServiceRuntime
 {
-    async ValueTask<ScopeRef?> AdmitReadAsync(OperationContext context, ServiceOperation operation, string? tenant)
+    // A non-reusable revision brackets the data read, including absence and overflow.
+    // Rechecking only the capability would miss removal followed by re-grant.
+    sealed record ReadAdmission(ScopeRef Scope, long? Revision);
+
+    async ValueTask<ReadAdmission?> AdmitReadAsync(OperationContext context, ServiceOperation operation, string? tenant)
     {
-        var admitted = await authorization.AdmitAsync(context, operation).ConfigureAwait(false);
-        return admitted is not null && admitted.Id == tenant && admitted.ResolvePartitionKey() == tenant ? admitted : null;
+        var (scope, revision) = authorization is IdentityServiceInvocationAuthorization { Directory: { } directory } policy
+            ? await policy.ResolveAsync(context, operation, directory).ConfigureAwait(false)
+            : (await authorization.AdmitAsync(context, operation).ConfigureAwait(false), (long?)null);
+        return scope is not null && scope.Id == tenant && scope.ResolvePartitionKey() == tenant
+            ? new(scope, revision) : null;
     }
+
+    async ValueTask<bool> StillAdmittedAsync(OperationContext context, ServiceOperation operation, ReadAdmission admission) =>
+        admission.Revision is null ||
+        (await AdmitReadAsync(context, operation, admission.Scope.Id).ConfigureAwait(false))?.Revision == admission.Revision;
 
     /// <summary>Read the complete typed array for the admitted tenant. No request parameters can supply the scope.</summary>
     /// <remarks>Denied access returns Forbidden. Complete-result overflow returns DomainError with an
@@ -138,14 +149,17 @@ public sealed partial class ServiceRuntime
             throw new ArgumentException("Expected a collection operation.", nameof(operationId));
         var scope = await AdmitReadAsync(context, linked.Operation, binding.Tenant).ConfigureAwait(false);
         if (scope is null) return (ApiResultKind.Forbidden, null);
+        (ApiResultKind, object?) result;
         try
         {
-            return (ApiResultKind.Success, await binding.ReadAsync(scope.Id, context.CancellationToken).ConfigureAwait(false));
+            result = (ApiResultKind.Success, await binding.ReadAsync(scope.Scope.Id, context.CancellationToken).ConfigureAwait(false));
         }
         catch (RelationQueryResultLimitExceededException)
         {
-            return (ApiResultKind.DomainError, new ApiProblem(ApiProblemCodes.QueryResultLimitExceeded,
+            result = (ApiResultKind.DomainError, new ApiProblem(ApiProblemCodes.QueryResultLimitExceeded,
                 "The complete collection exceeds the configured result limit."));
         }
+        return await StillAdmittedAsync(context, linked.Operation, scope).ConfigureAwait(false)
+            ? result : (ApiResultKind.Forbidden, null);
     }
 }

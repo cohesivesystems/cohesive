@@ -206,7 +206,15 @@ public static class OperationContextApplicationBuilderExtensions
             var ambient = scopeFactory as AmbientOperationContextAccessor;
             using var scope = ambient is null ? default : ambient.Enter(operationContext);
             using var customScope = ambient is null ? scopeFactory.Push(operationContext) : null;
-            await next(httpContext).ConfigureAwait(false);
+            try
+            {
+                await next(httpContext).ConfigureAwait(false);
+            }
+            catch (Cohesive.Identity.MembershipUnavailableException) when (!httpContext.Response.HasStarted)
+            {
+                httpContext.Response.Clear();
+                httpContext.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            }
         }
     }
 }

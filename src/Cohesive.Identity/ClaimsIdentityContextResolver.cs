@@ -11,6 +11,9 @@ namespace Cohesive.Identity;
 public sealed class ClaimsIdentityContextResolver : IIdentityContextResolver
 {
     readonly ScopeRef scope;
+    /// <summary>Keep the authenticated site selection even without permission claims. Adds no grants.</summary>
+    public bool SelectScopeWithoutGrants { get; init; }
+
     readonly string subjectClaim;
     readonly string scopeClaim;
     readonly string permissionClaim;
@@ -68,11 +71,11 @@ public sealed class ClaimsIdentityContextResolver : IIdentityContextResolver
         if (string.IsNullOrWhiteSpace(subject) || string.IsNullOrWhiteSpace(site)) return Anonymous();
 
         var actor = new PrincipalRef(subject, PrincipalKind.User);
-        if (site != scope.Id || permissions.Count == 0)
+        if (site != scope.Id || (!SelectScopeWithoutGrants && permissions.Count == 0))
             return ValueTask.FromResult(new IdentityContext(actor, Grants: []));
         return ValueTask.FromResult(new IdentityContext(actor,
             EffectiveScope: new([scope], ScopeSelectionMode.Single, ScopeSelectionSource.Ambient),
-            Grants: [new(actor, scope, [.. permissions.Order(StringComparer.Ordinal)], "claims")]));
+            Grants: permissions.Count == 0 ? [] : [new(actor, scope, [.. permissions.Order(StringComparer.Ordinal)], "claims")]));
     }
 
     static ValueTask<IdentityContext> Anonymous() =>
