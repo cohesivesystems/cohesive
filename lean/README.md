@@ -230,6 +230,10 @@ operations use POST. The same path may serve both methods under distinct
 names. Ambiguous routes within a method fail during linking. JSON Lines
 methods have their own namespace and carry no HTTP response settings.
 
+The [Lean on Lanes comparison](design/Lanes.md) proposes how to bind
+workflow admission and result lookup together. It separates what the Lean
+proofs establish from what the PostgreSQL fulfillment probe tested.
+
 The [publication step](Cohesive/Portable/ApplicationJson.lean) verifies every
 source transition, including private steps, before encoding the linked IR.
 `Application.verifiedModel` returns the JSON value and `exportVerified`

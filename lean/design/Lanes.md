@@ -1,0 +1,173 @@
+# What Lean on Lanes teaches us about fulfillment
+
+**Next step for [#700](https://github.com/cohesivesystems/cohesive/issues/700)** — declare
+workflow admission and result lookup together in Lean. Give the result route
+one typed identity. Derive the server matcher, receipt link and client poll
+method from it. Keep the admission lifetime explicit.
+
+The [independent Lanes application](https://github.com/cohesivesystems/cohesive-evals/blob/1f9f7fe3a56aaefe68775a5a25a4832e78909506/cross-layer/order-fulfillment/probes/lean-lanes/README.md)
+runs its web handlers and transactions in Lean. Cohesive needs the same
+declaration to support a Lean reference interpreter, Rust execution, generated
+clients, placement and inspection. Keep [the linked application](../Cohesive/Portable/ApplicationIR.lean)
+as the portable contract. A Lean function can elaborate to that contract.
+An arbitrary closure cannot travel in the artifact.
+
+## What the experiment establishes
+
+At [the reviewed Lanes revision](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/TRUST.md), the probe
+matched **52 HTTP observations** from both saved C# baselines. Three seeded
+sequences of 60 commands matched the independent model and persisted
+inventory and reservations on PostgreSQL. The host admitted 1,000 distinct
+identities, then rejected new work while retaining replay and conflict handling.
+See the [runner](https://github.com/cohesivesystems/cohesive-evals/blob/1f9f7fe3a56aaefe68775a5a25a4832e78909506/cross-layer/order-fulfillment/probes/lean-lanes/verify.py) and [recorded results](https://github.com/cohesivesystems/cohesive-evals/blob/1f9f7fe3a56aaefe68775a5a25a4832e78909506/cross-layer/order-fulfillment/probes/lean-lanes/evidence/report.json).
+
+Two failures explain why the distinction between application and realization matters.
+
+- The initial Lanes router returned text for an unmatched `POST /seed`. The
+  shared client expects an empty 404. A handler's response type alone cannot
+  specify what happens before dispatch.
+- Rejecting the final reservation receipt rolled back the line insert. The
+  earlier reserve and submit transactions survived. A replay after the constraint
+  was removed returned the same failed operation. On a **domain rejection**,
+  by contrast, the worker compensated the debit and recorded a release receipt.
+
+This is a single-host G0 comparison. It gives no evidence of restart recovery,
+equivalence on arbitrary wire inputs, relative speed or benchmark scores.
+The recommendations below are design targets. The linked sources show what
+already exists.
+
+## 1. Derive routes, links and authority from the same operation
+
+Lanes [routes](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Web/Http/Route.lean) print and match captures.
+Its [read handlers](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Web/Http/Router/Endpoint.lean) exclude
+database commands via `NoCmd`. They can still call a configured service. In the
+[probe](https://github.com/cohesivesystems/cohesive-evals/blob/1f9f7fe3a56aaefe68775a5a25a4832e78909506/cross-layer/order-fulfillment/probes/lean-lanes/Orders/Web.lean), both polling and admission inhabit the
+same `QueueCall` family. The polling code uses only `poll`, but the type would
+also allow `admit`. A GET method alone proves even less. Lanes supports a
+separate `writeGet` for cases such as sign-in callbacks.
+
+Follow the [C# API](../../src/Cohesive.Api/README.md) and
+[execution-control](../../src/Cohesive.Api.Execution/README.md) ownership split.
+Derive each endpoint's permitted database operations, external requests and
+disclosures from its reachable targets. Check principal and scope separately.
+A POST query can have read authority. A polling binding must lack admission
+authority even if both use one adapter.
+
+**Check that** a renamed result route updates the receipt and generated TypeScript
+client. Reject ambiguous routes, cross-workflow result bindings and a poll
+that can enqueue work. Exercise empty misses, method errors, invalid captures
+and authorization failures through the actual listener.
+
+## 2. Give each database operation a reference meaning
+
+Lanes [table operations](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Db/DbM.lean) connect typed row
+semantics to a modeled SQL interpreter
+([agreement theorem](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Db/DbMSound.lean)). The theorem's scope
+ends before the physical driver. Cohesive already has a
+[logical plan](../Cohesive/Portable/QueryIR.lean) and
+[placement contracts](../Cohesive/Portable/PlacementWire.lean).
+Preserve the relation as the source of truth for both views. Keep SQL, batch
+sizes, isolation and provider capabilities in the plan and adapter.
+
+**Check** the same snapshot through Lean, Rust memory, PostgreSQL and SQLite.
+Compare ordered duplicates, missing rows and Unicode ordering. Verify whether
+sorting ran in storage or locally. Require a declared snapshot strategy for
+split reads. The 1,000-row limit and the 1,000,000-byte limit on each final
+projection are distinct. A SQL row limit cannot discharge the latter.
+
+## 3. Distinguish a failed attempt from an unknown commit
+
+[Lanes retry policy](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Db/Retry.lean) separates success,
+domain abort, known failure and unknown outcome. A dropped connection after
+sending COMMIT can leave the client uncertain. The constraint fault above
+tests a known rollback. It cannot establish behavior after a lost acknowledgement.
+
+Use [storage obligations](../Cohesive/Assurance.lean) and the
+[PostgreSQL recovery path](../../rust/src/host/postgres/recovery.rs) to state
+which evidence permits another attempt. Require atomic mutation and receipt
+publication per occurrence. Resolve uncertainty against the same occurrence
+and input before advancing. Surface unresolved uncertainty if the adapter
+cannot establish the outcome. Never mint a fresh identity to retry it.
+
+**Check** interruption before publication, after commit before acknowledgement,
+and after receipt before journal append. Confirm one debit and one receipt.
+A deployment offering atomic receipts alone cannot satisfy durable admission.
+
+## 4. Type external effects and their retry authority
+
+The [payments example](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/examples/payments/Shop/Jobs.lean) makes
+attempt time, lease, idempotency expiry and provider answers explicit. Keep
+[Cohesive.Integrations](../../src/Cohesive.Integrations/README.md) responsible
+for the external contract and [interactions](../Cohesive/Portable/Interaction.lean)
+responsible for binding requests, captures and continuations. A published
+event requires no reply. A request names a provider operation and a reply
+contract. Inline and suspended execution must settle the same occurrence.
+
+**Test** a timeout after the provider acted, a stale worker, a duplicate
+reply and expiry of provider deduplication. Reject automatic retry when the
+[offer](../Cohesive/Realization.lean) cannot cover the recovery horizon.
+Report the missing guarantee, affected binding and any accepted risk.
+
+## 5. Simulate the service boundary
+
+[Lanes service exploration](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Check/Service.lean) models
+interleaving tasks, store failures, outside replies and crashes. Extend the
+[simulation approach](../../src/Cohesive.Simulation/README.md) using the same
+linked operations and [journal observations](../Cohesive/Portable/JournalWire.lean)
+as execution. Supply clock, IDs, delivery order and provider responses as
+inputs. Keep the independent sequential model as a separate oracle.
+
+**Replay** a failing schedule with the same revision, inputs and seed.
+Compare public responses, committed facts and receipts at each observation.
+Report exploration bounds and unvisited branches. A passing sample cannot
+establish all interleavings.
+
+## 6. Bind each proof to the code that ran
+
+[Lanes' example axiom checks](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/examples/counter/Proofs/Axioms.lean)
+inspired the probe's [two theorems](https://github.com/cohesivesystems/cohesive-evals/blob/1f9f7fe3a56aaefe68775a5a25a4832e78909506/cross-layer/order-fulfillment/probes/lean-lanes/Checks.lean). Successful debit
+preserves nonnegative stock and adding the amount back restores it. The
+printed polling path recovers its slug given a decoded request with that
+method and path. Neither result proves that the worker executes compensation
+or that the HTTP parser delivers those inputs.
+
+Use ordinary Lean theorems over executable definitions. Connect
+[assurance claims](../../src/Cohesive.Assurance/README.md) to exact operation
+revisions, semantic fingerprints, assumptions and proof dependencies.
+Check the correspondence to lowering separately. Keep proof modules off
+the normal authoring path.
+
+**Change** the debit guard and demonstrate that the affected evidence
+must be regenerated. Reject unexpected axioms. Show coverage separately for
+source semantics, lowering, Rust interpretation and live adapter behavior.
+
+## 7. Make the trust boundary visible during development
+
+The [trust ledger](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/TRUST.md) separates proofs, bounded checks,
+tests, measurements and assumptions. [Lanes tooling](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/AGENTS.md)
+also checks whether the application reaches the commands its evidence names.
+Extend Cohesive inspection from the [definition index](Encoding.md#definition-index-1)
+through each endpoint to its private targets, selected adapter, obligations
+and evidence. Reuse the linked dependency graph. Keep secrets out of the report.
+
+**Check that** a reviewer can start at `POST /fulfillment`, find the exact reserve
+transition, inspect its receipt guarantee and see whether admission survives
+restart. Show an accepted risk with its scope and owner. A provider claim
+must remain distinguishable from a live probe and a kernel proof.
+
+## First implementation boundary
+
+[Benchmark.entityApi](../Examples/Benchmark.lean) already binds create,
+point reads and direct submission. The [Rust example](../../rust/examples/fulfillment/main.rs)
+still owns composite views, admission and polling. Start with admission and polling.
+
+| Public operation | Required declaration | Runtime responsibility |
+|---|---|---|
+| `POST /fulfillment` | Workflow reference, identity selector, normalized input, result route and retention scope | Atomically reserve admission, replay duplicates, reject conflicts and enforce capacity |
+| `GET /fulfillment/results/{operationId}` | Same workflow and scope, restricted observation, pending and terminal projections | Resolve visibility, load retained state and encode the declared reply |
+
+First run the unchanged G0 suite with host-lifetime admission and remove the
+handwritten route pair. Then exercise the durable profile with an abrupt
+restart and uncertain writes. The second run needs its own evidence. Keep
+the two composite reads as a separate projection task. No Lanes dependency
+is required by Cohesive.
