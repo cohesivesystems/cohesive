@@ -18,7 +18,7 @@ use axum::{
     body::Bytes,
     extract::{State, rejection::BytesRejection},
     http::{HeaderMap, Method, StatusCode as Status, Uri, header::CONTENT_TYPE},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use std::sync::Arc;
 
@@ -173,16 +173,7 @@ async fn request(
         Err(_) => problem(ProblemCode::UnreadableBody),
         Ok(bytes) => match host.dispatch_http(route, &key, &headers, &bytes).await {
             Ok(Some(reply)) => reply,
-            Ok(None) => {
-                return (
-                    Status::NOT_FOUND,
-                    [
-                        (crate::plan::runtime::REVISION_HEADER, rev.as_str()),
-                        ("cache-control", "no-store"),
-                    ],
-                )
-                    .into_response();
-            }
+            Ok(None) => return http::not_found(rev),
             Err(reason) => {
                 eprintln!("HTTP endpoint {} failed: {reason}", route.name);
                 problem(ProblemCode::RepositoryUnavailable)

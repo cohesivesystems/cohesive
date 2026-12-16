@@ -74,6 +74,8 @@ def check(url, sql):
     def request(method, path, code, body=None):
         return send(url, method, path, code, body)
 
+    # Setup is offline. Both reference hosts give unknown paths an empty 404.
+    assert request("POST", "/seed", 404, {}) is None
     # Match both reference hosts for invalid identities, including decode errors.
     valid = dict(requestId="invalid", orderId="fault", sku="widget", quantity=2)
     for overrides in [dict(requestId=""), dict(orderId=""), dict(sku=None)]:

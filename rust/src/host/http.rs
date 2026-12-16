@@ -84,6 +84,16 @@ fn key(route: &str, path: &str, opaque: bool) -> Option<(String, String)> {
     Some((partition.to_owned(), id))
 }
 
+// Receipt-backed resource APIs hide both missing rows and unknown routes
+// behind the same empty 404. Keep the revision pin on this response too.
+pub(super) fn not_found(revision: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(REVISION_HEADER, revision), ("cache-control", "no-store")],
+    )
+        .into_response()
+}
+
 // Only explicitly declared verbs participate, including when two verbs share a path.
 pub(super) fn select<'a>(
     app: &'a Application,
@@ -118,7 +128,11 @@ pub(super) fn select<'a>(
         return Ok((route, partition, id));
     }
     if !get && !post {
-        return Err(fail(ProblemCode::UnknownRoute));
+        return Err(if app.receipts.is_some() {
+            not_found(rev)
+        } else {
+            fail(ProblemCode::UnknownRoute)
+        });
     }
     let allow = if get && post {
         "GET, POST"
