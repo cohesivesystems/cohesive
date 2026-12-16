@@ -476,12 +476,12 @@ public sealed class SemanticWorkspace
 
     // A single integrity-checked snapshot supplies the subject, reverse edges and freshness.
     internal WorkspaceResult<T> InspectSubject<T>(string id, string? expectedSnapshot,
-        Func<WorkspaceDocument, ImmutableArray<WorkspaceReference>, int, T> project) =>
+        Func<WorkspaceDocument, ImmutableArray<WorkspaceReference>, int, ImmutableArray<WorkspaceDocument>, T> project) =>
         Read(expectedSnapshot, snapshot =>
         {
             var subject = FindDocument(snapshot, id);
             var graph = Graph(snapshot);
-            return project(subject, graph.Edges, graph.Incomplete.Length);
+            return project(subject, graph.Edges, graph.Incomplete.Length, snapshot.Documents);
         });
 
     static WorkspaceSubject Subject(WorkspaceDocument d) => new(d.Reference.DefinitionId.Value, d.Kind,
