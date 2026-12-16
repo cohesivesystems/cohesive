@@ -22,7 +22,7 @@ public static partial class ServiceEndpointRouteBuilderExtensions
     /// <param name="runtime">Complete runtime for the declared service, backed by its native execution providers.</param>
     /// <param name="bind">Pure projection of caller-owned intent and input, never authority.</param>
     /// <param name="project">Pure terminal value projection, invoked only after result authorization and validation.</param>
-    /// <param name="authorizationPolicyResolver">Native policy mapping required for each protected operation.</param>
+    /// <param name="authorizationPolicyResolver">Overrides same-named policies registered with AddCohesiveAuthorization for both operations.</param>
     /// <exception cref="ServiceBindingValidationException">The runtime does not realize this exact service or a required policy name is missing.</exception>
     /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
     public static void MapServiceAcceptedProcess<TRequest, TResult, TReceipt>(this IEndpointRouteBuilder routes,
@@ -37,7 +37,8 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         if (runtime.Declaration.Reference != api.Declaration.Reference)
             throw ServiceImplementationPlan.Error("services.api.processMismatch", "The linked endpoints require the exact declared service runtime.");
         if (api.Response.MaximumWait is not null) runtime.RequireProcessResultWaiting(api.ResultOperationId);
-        authorizationPolicyResolver = ServiceProcessHttpAuthorization.Prepare(api, authorizationPolicyResolver);
+        authorizationPolicyResolver = ServiceProcessHttpAuthorization.Prepare(api,
+            authorizationPolicyResolver ?? ApiEndpointRouteBuilderExtensions.HostPolicyResolver(routes));
         var reader = HttpRequestBindingSupport.Prepare(api.Start.Operation, Submission(ApiResultKind.ValidationFailed));
         routes.MapApiEndpoint(api.Start, async (OperationContext context, HttpContext http) =>
         {

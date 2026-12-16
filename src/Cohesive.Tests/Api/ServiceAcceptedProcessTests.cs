@@ -2,6 +2,7 @@ using System.Net;
 using Cohesive.Host.Services;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Cohesive.Adapters.AspNet;
 using Cohesive.Adapters.AspNet.Services;
 using Cohesive.Adapters.OpenApi;
 using Cohesive.Api;
@@ -164,6 +165,27 @@ public sealed class ServiceAcceptedProcessTests
             .Select(route => route.Metadata.GetMetadata<IAuthorizeData>()!.Policy!).Order().ToArray();
         Assert.Equal(["read", "submit"], policies);
         Assert.Equal(2, calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Direct_pair_uses_host_policies_unless_overridden(bool useExplicit)
+    {
+        var fixture = new Fixture(requirement: "shared");
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddSingleton(OperationContext.Create());
+        builder.Services.AddCohesiveAuthorization()
+            .AddPolicy("shared", policy => policy.RequireAuthenticatedUser())
+            .AddPolicy("custom", policy => policy.RequireAuthenticatedUser());
+        await using var app = builder.Build();
+        app.MapServiceAcceptedProcess(fixture.Api, fixture.Runtime, (_, _) => throw new InvalidOperationException(),
+            _ => throw new InvalidOperationException(), useExplicit ? (_, _) => "custom" : null);
+
+        var policies = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
+            .Select(route => route.Metadata.GetMetadata<IAuthorizeData>()!.Policy!).ToArray();
+        var expected = useExplicit ? "custom" : "shared";
+        Assert.Equal([expected, expected], policies);
     }
 
     [Fact]

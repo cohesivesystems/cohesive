@@ -68,7 +68,10 @@ For an existing runtime, the example assumes the host registers ASP.NET policies
 `orders.fulfill` and `orders.results.read`. Map each requirement to the appropriate native name for
 your host. The builder resolves both operations during `Implement` and reports
 `services.api.authorizationPolicyMissing` for absent or blank mappings. Direct route registration
-checks both operations before adding either route. Policy names are captured once. ASP.NET still
+checks both operations before adding either route. When the host opts into `AddCohesiveAuthorization`,
+direct registration uses same-named policies unless an explicit resolver overrides them.
+The existing-runtime builder still needs a resolver at `Implement` time, before the host is built.
+Policy names are captured once. ASP.NET still
 looks up and enforces those policies at request time. Runtime admission and read checks remain
 independent. With `BindHosted` or `BindDurable`, omitting an explicit resolver keeps the generated
 operation-scoped policies backed by invocation authorization.
