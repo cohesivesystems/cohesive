@@ -1110,17 +1110,21 @@ public static class TransitionReferenceInterpreter
             TransitionObservationAccess access,
             ExecutionNodeId node)
         {
-            if (!TryResolveFrame(observation, access, out var portable))
+            // Only the immutable original frame is shared within this decision. Candidate
+            // writes use their own map and fresh commit evidence must always be resolved anew.
+            if (observedReads is null || !observedReads.TryGetValue(access, out var portable))
             {
-                throw Infrastructure(
-                    TransitionExecutionDiagnosticCodes.ObservationUnavailable,
-                    $"Required aggregate observation '{access}' was not supplied.",
-                    node);
+                if (!TryResolveFrame(observation, access, out portable))
+                {
+                    throw Infrastructure(
+                        TransitionExecutionDiagnosticCodes.ObservationUnavailable,
+                        $"Required aggregate observation '{access}' was not supplied.",
+                        node);
+                }
+                (observedReads ??= []).Add(access, portable);
             }
 
             AddTrace(TransitionTraceEventKind.ObservationRead, node, access: access);
-            // Keep the first value in first-read order, even when a path is read repeatedly.
-            (observedReads ??= []).TryAdd(access, portable);
             return PortableExpressionValue.FromPortable(portable);
         }
 

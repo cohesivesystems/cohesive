@@ -413,12 +413,14 @@ public sealed class TransitionReferenceInterpreterTests
         Assert.Equal([FieldPath.FromField("status")], decision.Evidence.ChangedPaths.ToArray());
     }
 
-    [Fact]
-    public void Decide_RepeatedReadsAndNoOpWritesRetainTraceAndFirstReadOrder()
+    [Theory]
+    [InlineData("same", false)]
+    [InlineData("updated", true)]
+    public void Decide_RepeatedReadsRetainOriginalValueTraceAndFirstReadOrder(string next, bool changed)
     {
         var definition = Definition(
             Sequence("root",
-                Set("retain-source", "source", Expr.Const("same")),
+                Set("write-source", "source", Expr.Const(next)),
                 Set("copy", "copy", Expr.Field("source")),
                 Outcome("done", TransitionOutcomeDisposition.Applied)),
             observation: ObjectContract(
@@ -434,11 +436,17 @@ public sealed class TransitionReferenceInterpreterTests
 
         var decision = TransitionReferenceInterpreter.DecideSparse(plan, new("mixed"), input, original);
         Assert.Equal(TransitionDecisionKind.Applied, decision.Kind);
-        Assert.Equal("copy", Assert.Single(decision.Patch).Path.ToString());
+        Assert.Equal(changed ? 2 : 1, decision.Patch.Length);
+        Assert.Equal("copy", decision.Patch[^1].Path.ToString());
+        Assert.Equal("same", decision.Patch[^1].After.Value?.String);
+        var full = TransitionReferenceInterpreter.DecideFullState(plan, new("mixed"), input,
+            Object(definition.Observation, ("copy", ObservationValue.FromString("old")),
+                ("source", ObservationValue.FromString("same"))));
+        Assert.Equivalent(decision, full, strict: true);
         Assert.Equal(["source", "copy", "source"], decision.Evidence.Trace
             .Where(item => item.Kind == TransitionTraceEventKind.ObservationRead)
             .Select(item => item.Access!.Path!.Value.ToString()).ToArray());
-        Assert.Equal([false, true], decision.Evidence.Trace
+        Assert.Equal([changed, true], decision.Evidence.Trace
             .Where(item => item.Kind == TransitionTraceEventKind.PatchExecuted)
             .Select(item => item.Changed!.Value).ToArray());
         Assert.Equal(["source", "copy"], decision.GuaranteeDemands.ConcurrencyObservations

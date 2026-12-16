@@ -287,7 +287,9 @@ values, initial observations and emitted payloads still cross their typed bounda
 
 Nested item scopes override only the current item and retain the parent resolvers and missing-field policy.
 The engine creates candidate, read, patch, emission and machine collections on first use. Each read enters
-the trace, while one ordered map keeps the first value per access for commit checks. No-op assignments
+the trace. An ordered map keeps the first value per access and reuses it for subsequent reads of the
+same immutable original observation within that decision. Candidate writes and fresh commit observations
+remain separate. No-op assignments
 still update the candidate and enter the trace. Only changed patches feed derived-field invalidation and
 the returned commit patch. Decision storage belongs to one activation and is never pooled.
 
