@@ -24,6 +24,7 @@ pub(crate) mod frame;
 #[cfg(feature = "host")]
 pub(crate) mod interaction;
 mod model;
+mod navigation;
 pub(crate) mod query;
 mod reads;
 #[cfg(feature = "host")]

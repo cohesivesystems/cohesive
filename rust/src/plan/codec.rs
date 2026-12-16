@@ -89,6 +89,8 @@ pub(crate) enum Capability {
     JsonLines,
     #[serde(rename = "named-events")]
     NamedEvents,
+    #[serde(rename = "navigation")]
+    Navigation,
     #[serde(rename = "ordered-bags")]
     OrderedBags,
     #[serde(rename = "point-reads")]
@@ -123,6 +125,7 @@ impl TryFrom<String> for Capability {
             "initializers" => Ok(Self::Initializers),
             "json-lines" => Ok(Self::JsonLines),
             "named-events" => Ok(Self::NamedEvents),
+            "navigation" => Ok(Self::Navigation),
             "ordered-bags" => Ok(Self::OrderedBags),
             "point-reads" => Ok(Self::PointReads),
             "refinements" => Ok(Self::Refinements),
@@ -595,22 +598,43 @@ pub(crate) struct AdmissionPolicy {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) enum ViewSource {
-    #[serde(rename = "field")]
-    Field(String),
+#[serde(try_from = "String")]
+pub(crate) enum Traversal {
+    #[serde(rename = "each")]
+    Each,
+    #[serde(rename = "optional")]
+    Optional,
     #[serde(rename = "require")]
-    Require(String, String),
+    Require,
+}
+impl TryFrom<String> for Traversal {
+    type Error = String;
+    fn try_from(token: String) -> Result<Self, String> {
+        match token.as_str() {
+            "each" => Ok(Self::Each),
+            "optional" => Ok(Self::Optional),
+            "require" => Ok(Self::Require),
+            _ => Err(format!("unsupported Traversal token '{token}'")),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Selector {
+    pub(in crate::plan) steps: Vec<(Traversal, Vec<String>)>,
+    pub(in crate::plan) leaf: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ViewPolicy {
-    pub(in crate::plan) collection: String,
+    pub(in crate::plan) collection: Vec<String>,
     #[serde(rename = "orderBy")]
-    pub(in crate::plan) order_by: String,
-    pub(in crate::plan) columns: Vec<(String, ViewSource)>,
+    pub(in crate::plan) order_by: Vec<String>,
+    pub(in crate::plan) columns: Vec<(String, Selector)>,
     #[serde(deserialize_with = "Option::deserialize")]
-    pub(in crate::plan) parent: Option<Vec<(String, ViewSource)>>,
+    pub(in crate::plan) parent: Option<(String, Vec<(String, Selector)>)>,
     #[serde(rename = "maxRows")]
     pub(in crate::plan) max_rows: u64,
     #[serde(rename = "maxBytes")]

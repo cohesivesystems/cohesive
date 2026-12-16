@@ -273,30 +273,82 @@ order, collects reservations and left joins inventory. Both endpoints
 reference that exact query.
 
 ```lean
-def reservationView (idLabel : String) : HttpView details.output where
-  collection := path% reservations
-  orderBy := path% id
-  columns := [
-    .field idLabel (path% id),
-    .field "sku" (path% sku),
-    .field "quantity" (path% quantity),
-    .require "availableStock" (path% stock) (path% available) ]
-  maxRows := 1000
-  maxBytes := 1_000_000
+def reservationView (idLabel : String) :=
+  view details fun order => {
+    id := order.id
+    status := order.status
+    reservations := for line in order.reservations orderBy line.id => {
+      [idLabel] := line.id
+      sku := line.sku
+      quantity := line.quantity
+      availableStock := line.stock!.available
+    }
+  } maxRows 1000 maxBytes 1_000_000
 
 def viewApi : List Endpoint := [
-  .view "details" "/orders/{id}/details" details {
-    reservationView "id" with
-    parent := some [.field "id" (path% id), .field "status" (path% status)] },
-  .view "availability" "/orders/{id}/availability" details (reservationView "reservationId") ]
+  .view "details" "/orders/{id}/details" details (reservationView "id"),
+  .view "availability" "/orders/{id}/availability" details {
+    reservationView "reservationId" with parent := none } ]
 ```
 
-`path%` resolves against the parent, item or joined shape at elaboration.
-`.require` fails the read if a join partner is absent. A missing order is
-an empty HTTP 404. An existing order with no reservations yields an object
-with `reservations: []` for details and `[]` for availability. Every field
-is selected explicitly. Both endpoints require the receipt deployment profile.
+The bracketed label `[idLabel]` takes its name from the Lean argument.
+Use `id := line.id` for a fixed name. The linker checks output labels
+even when supplied as arguments. The nested object ends with one sorted
+collection. For a bare array, omit the outer record, as in this independent
+binding of the same query.
+
+```lean
+def quantities :=
+  view details fun order => for r in order.reservations orderBy r.id => {
+    reservationId := r.id
+    quantity := r.quantity
+    availableStock := r.stock?.available
+  } maxRows 1000 maxBytes 1_000_000
+```
+
+The choice of `?.` above makes absent stock visible as null. The public
+fulfillment views use `!.` and fail the read if stock is absent.
+A missing order returns an empty 404. An existing order without reservations
+returns an object with `reservations: []` for details and `[]` for availability.
+Both endpoints require the receipt deployment profile.
 See [view limits and TypeScript](../rust/examples/fulfillment/README.md#order-details-and-availability).
+
+### How paths work
+
+`path%` resolves field names during Lean elaboration. A
+[Path](Cohesive/Model/Core.lean) always selects one value. It can be
+read or written. A [Navigation](Cohesive/Model/Navigation.lean) composes
+these paths for reads that may fail, propagate absence or return a list.
+The HTTP syntax infers the root from the query and the item from the
+collection. Writing the selector directly is also useful in proofs.
+
+```lean
+open scoped Cohesive.ExpressionSyntax
+
+def available : Navigation details.output (.many (.nullable (.scalar .integer))) :=
+  path% reservations[*].stock?.available
+```
+
+| Read expression | Meaning |
+|---|---|
+| `order.header.status` | Traverse required objects to a scalar |
+| `r.stock?.available` | Skip the suffix when stock is absent and return `none` |
+| `r.stock!.available` | Fail the entire selection on missing stock |
+| `order.reservations[*].stock?.available` | Return one optional value per reservation in encounter order |
+
+For example, `available.read row` can return `.ok [some 2, none, some 2]`.
+The TypeScript field type is `ReadonlyArray<number | null>`.
+A missing ancestor at `?.` skips later checks, even `!.`. In JSON, an
+absent record at any consecutive optional step becomes null. Each `[*]`
+retains its own array boundary. An independent sorted comprehension leaves
+the input order of a map intact.
+
+Use `«unit.cost»` for one field whose name contains a dot. Quotation
+marks are excluded from the wire name. A regular `unit.cost` selects two
+fields. Markers apply to intermediate names in read selectors only.
+A total path cannot implicitly cross an optional record or collection.
+The [executable examples](Examples/Proofs/Navigation.lean) cover both
+successful reads and declarations rejected by the elaborator.
 
 ### Publish the linked application
 

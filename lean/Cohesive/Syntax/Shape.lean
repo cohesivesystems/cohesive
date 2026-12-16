@@ -5,8 +5,9 @@ namespace Cohesive
 open Lean
 
 /-- A portable label keeps the author's spelling, independent of the macro
-that supplied it. Variable references retain their scopes separately. -/
-def Schema.label (id : Ident) : String := id.getId.eraseMacroScopes.toString
+that supplied it. Lean quotation marks around a dotted label are syntax.
+Variable references retain their scopes separately. -/
+def Schema.label (id : Ident) : String := id.getId.eraseMacroScopes.toString (escape := false)
 
 /-- Report duplicate labels at the second declaration in a schema, shape or selection.
 The declaration supplies the noun used in diagnostics. -/

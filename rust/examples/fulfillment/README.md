@@ -74,6 +74,14 @@ receipt adapter rejects HTTP bindings.
 to the same typed `details` catalog query. The HTTP adapter passes the
 decoded key directly to the query. No JSON Lines alias is needed.
 
+The [view syntax](../../../lean/README.md#how-paths-work) checks each
+receiver against its scope. The fulfillment projection selects
+`line.stock!.available`. A different view may choose `line.stock?.available`
+and receive a nullable number. A selection such as
+`order.reservations[*].stock?.available` preserves missing entries as null.
+The first projection uses the query's collected items, so it issues no
+additional stock reads.
+
 | GET | Existing order | Existing order with no reservations |
 |---|---|---|
 | `/orders/{id}/details` | Order ID, status and reservations with `id` | Order with `reservations: []` |
@@ -96,7 +104,9 @@ directly would lose the distinction between absence and an empty order.
 * The [reference response limits](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/src/Fulfillment.Application/ReadResults.cs)
   apply independently to each final response. More than 1,000 items or
   1,000,000 bytes of [compact web JSON](../../src/host/postgres/http/encoding.rs)
-  gives 422 `ReadResultTooLarge`. These are materialized response limits.
+  gives 422 `ReadResultTooLarge`. The row limit counts
+  all emitted collection elements, including any additional `[*]` maps.
+  These are materialized response limits.
   They do not bound database work or peak memory.
 
 Generate a pinned client after building the deployment with the database feature.
@@ -176,7 +186,8 @@ admission pairs. Poll once per call. The caller owns the polling interval
 and retry policy. Transport errors throw. `WorkflowHttpError` exposes the HTTP
 status and any workflow error code. With Node and the repository TypeScript
 compiler installed, run `python3 -B rust/examples/fulfillment/workflow_http.py`
-to rebind workflows and views in Lean, compile both clients and check recovery.
+to rebind workflows and views in Lean, compile both clients, check recovery
+and compare optional and required reads after removing a stock row.
 
 ## Reproduce the development check
 

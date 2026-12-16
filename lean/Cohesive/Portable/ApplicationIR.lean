@@ -29,7 +29,9 @@ structure Status where
 /-- A fixed value is the complete canonical command object, checked against
 the linked transition before publication and again at reader admission. -/
 inductive RequestBody where
+  /-- Decode and validate the command from the HTTP body. -/
   | json
+  /-- Use the linked constant and require an empty body. -/
   | fixed : Lean.Json → RequestBody
   deriving BEq, Lean.ToJson
 
@@ -116,26 +118,17 @@ structure AdmissionPolicy where
   results : List (String × Option String)
   deriving BEq, Lean.ToJson
 
-/-- A missing required join fails the complete response. The required
-presence check survives lowering as a distinct operation. -/
-inductive ViewSource where
-  /-- Read a scalar on the current row. -/
-  | field : String → ViewSource
-  /-- Require the named optional record and read its scalar. -/
-  | require : String → String → ViewSource
-  deriving BEq, Lean.ToJson
-
 /-- Single-root GET. A null parent selects the bare collection. -/
 structure ViewPolicy where
-  /-- Collection label in the query and nested response. -/
-  collection : String
+  /-- Total path to the source collection. -/
+  collection : List String
   /-- Item text field for stable UTF-16 ordinal ordering. -/
-  orderBy : String
-  /-- Public item labels and scalar sources. -/
-  columns : List (String × ViewSource)
-  /-- Root labels and sources when returning a nested object. -/
-  parent : Option (List (String × ViewSource))
-  /-- Inclusive collection length limit. -/
+  orderBy : List String
+  /-- Public item labels and typed selections. -/
+  columns : List (String × Selector)
+  /-- Collection output name and root fields for a nested response. -/
+  parent : Option (String × List (String × Selector))
+  /-- Inclusive total number of projected collection items. -/
   maxRows : Nat
   /-- Inclusive byte limit after web JSON escaping. -/
   maxBytes : Nat

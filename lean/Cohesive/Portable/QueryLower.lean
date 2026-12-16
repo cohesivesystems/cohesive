@@ -10,18 +10,12 @@ intermediate layout, including columns later hidden by another projection.
 -/
 namespace Cohesive.Portable.IR.Query
 
--- Preserve field boundaries even when a portable label contains a dot.
-private def segments : Path s k → List String
-  | .here (name := n) => [n]
-  | .next p => segments p
-  | .down p q => segments p ++ segments q
-
 private def term (e : Expr l r (.scalar k)) : Lower (Term k) :=
-  Expression.lower (fun p => pure (.left (segments p))) (fun p => pure (.right (segments p))) useEnum e
+  Expression.lower (fun p => pure (.left p.segments)) (fun p => pure (.right p.segments)) useEnum e
 
 private def nested : Expr l r k → Lower Field
-  | .left p => pure (.left (segments p))
-  | .right p => pure (.right (segments p))
+  | .left p => pure (.left p.segments)
+  | .right p => pure (.right p.segments)
   | _ => throw "unsupported object expression"
 
 private def column : {k : Contract} → Expr l r k → Lower (Column k)
@@ -39,7 +33,7 @@ private def key : Catalog.KeyField r a k → Lower (Key k)
   | .scalar e => Key.scalar <$> term e
 
 private def measure : Catalog.Measure r a g k → Lower (Measure k)
-  | .keyField path => pure (.keyField (segments path))
+  | .keyField path => pure (.keyField path.segments)
   | .count => pure .count
   | .countDistinct e => return .countDistinct (← term e)
   | .sum e => return .sum (← term e)

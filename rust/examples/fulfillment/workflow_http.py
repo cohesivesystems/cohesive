@@ -15,7 +15,7 @@ from recovery import interrupt, until
 # tests that visibility is scoped to an admission, not just the operation type.
 SOURCE = """import Examples.Shared.LocalInfra
 open Cohesive Cohesive.Portable Cohesive.Infra Benchmark
-open scoped Cohesive.ExpressionSyntax
+open scoped Cohesive.ExpressionSyntax Cohesive.RelationSyntax
 
 def job (name path pollName pollPath : String) : Endpoint :=
   .asyncWorkflow name path durableFulfill {
@@ -24,16 +24,42 @@ def job (name path pollName pollPath : String) : Endpoint :=
     status := fun c => if c == Outcome.member "failed" then none else some "Finished"
   }
 
+-- Require an order record, then traverse into its collection. Mapping
+-- selects in encounter order independently of the ordered item projection.
+def nestedPlan := relation Fulfillment.sources fun p : Benchmark.Key => {
+  from o in Order where o.id == p.orderId
+  with header := scalar detailsPlan { orderId := o.id }
+  select { header := o.header }
+}
+
+def nested := CatalogQuery.mk "test/nested" 1 location% nestedPlan
+
+def summary :=
+  view nested fun order => {
+    state := order.header.status
+    stocks := order.header.reservations[*].stock?.available
+    lines := for r in order.header.reservations orderBy r.id => {
+      line := r.id
+      available := r.stock?.available
+    }
+  } maxRows 2 maxBytes 1000
+
+def itemList :=
+  view details fun order => for r in order.reservations orderBy r.id => {
+    line := r.id, availableStock := r.stock!.available
+  } maxRows 1 maxBytes 1000
+
 def api : Application :=
   { durableService with
-    revision := 16
+    revision := 20
+    queries := durableService.queries ++ [CatalogQuery.Packed.pack nested]
     endpoints := [
       job "start" "/jobs" "inspect" "/jobs/{id}/state",
       job "other" "/other" "observe" "/other/{id}",
-      .view "summary" "/jobs/{id}/summary" details {
-        reservationView "line" with parent := some [.field "state" (path% status)] },
-      .view "lines" "/items/{id}" details (reservationView "line"),
-      .view "small" "/small/{id}" details { reservationView "line" with maxBytes := 2 },
+      .view "summary" "/jobs/{id}/summary" nested summary,
+      .view "lines" "/items/{id}" details itemList,
+      .view "small" "/small/{id}" details { itemList with maxBytes := 2 },
+      .view "limited" "/limited/{id}" nested { summary with maxRows := 1 },
       .jsonLines "order" orderSummary, .jsonLines "stock" stockSummary,
       .jsonLines "reservation" byId ] }
 
@@ -57,6 +83,15 @@ async function error(p: Promise<unknown>, status: number, code?: string) {
 
 export async function check(origin: string, first: boolean) {
   if (false) {
+    const result = (await views.summary(origin, "A"))!;
+    const stock: number | null = result.stocks[0];
+    const required: number = (await views.lines(origin, "A"))![0].availableStock;
+    // @ts-expect-error absence survives collection mapping
+    const bad: number = result.stocks[0];
+    // @ts-expect-error optional stock can be null
+    const count: number = result.lines[0].available;
+    // @ts-expect-error private collection name is not published
+    result.reservations;
     // @ts-expect-error the root ID was omitted
     (await views.summary(origin, "A"))?.id;
     // @ts-expect-error the child ID has a new label
@@ -79,7 +114,7 @@ export async function check(origin: string, first: boolean) {
   if (!first) {
     const lines = await views.lines(origin, "A");
     if (lines?.length !== 1 || lines[0].line !== "A" || lines[0].availableStock !== 2 ||
-        JSON.stringify(current.reservations) !== JSON.stringify(lines)) throw new Error("item projection");
+        current.stocks[0] !== 2 || current.lines[0].line !== "A" || current.lines[0].available !== 2) throw new Error("item projection");
     try {
       await views.small(origin, "A");
       throw new Error("missing size rejection");
@@ -115,7 +150,7 @@ def reject_forged_views(compiler, artifact):
     for index, value, reason in [
         (1, "/jobs/{id}/state", "ambiguous route"),
         (1, "/missing", "requires /{id}"),
-        (2, {"id": "fulfillment/details", "revision": 999}, "unresolved target"),
+        (2, {"id": "test/nested", "revision": 999}, "unresolved target"),
         (2, {"id": "fulfillment/submit", "revision": 3}, "requires a catalog query"),
     ]:
         model = json.loads(artifact.read_bytes())["model"]
@@ -186,6 +221,12 @@ def main():
                 until(lambda: send(base, "GET", path, (202, 200)))
                 assert client(tmp, base, False) == path
                 assert sql("SELECT count(*) FROM cohesive.invocations") == "1"
+                assert send(base, "GET", "/limited/A", 422) == {"code": "ReadResultTooLarge"}
+                # Simulate a missing join partner in the disposable fixture.
+                sql("DELETE FROM cohesive.entities WHERE root='example/inventory' AND key='X'")
+                assert send(base, "GET", "/jobs/A/summary", 200) == dict(
+                    state="Submitted", stocks=[None], lines=[dict(line="A", available=None)])
+                assert send(base, "GET", "/items/A", 500) == {"code": "ExecutionFailed"}
     print("Generated workflow and view clients, scoped polling and restart passed")
 
 

@@ -64,6 +64,12 @@ inductive Path : Shape → Contract → Type where
   /-- Read a required child object and continue selecting inside its shape. -/
   | down : Path s (.object child) → Path child k → Path s k
 
+/-- Keep field boundaries, including a literal dot inside a label. -/
+def Path.segments : Path s k → List String
+  | .here (name := n) => [n]
+  | .next p => p.segments
+  | .down p q => p.segments ++ q.segments
+
 /-- Read the selected value. A well-typed path into a record needs no runtime name lookup. -/
 def Path.read : Path s k → Record s → Value k
   | .here, r => r.1

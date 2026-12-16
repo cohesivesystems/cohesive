@@ -279,6 +279,39 @@ fn field_type(k: &Kind, inline: Option<&super::Catalog>) -> String {
     }
 }
 
+#[cfg(feature = "databases")]
+fn view_type(view: &super::view::View, enums: &super::Catalog) -> String {
+    use super::codec::Traversal;
+    let columns = |fields: &super::view::Columns| {
+        fields
+            .iter()
+            .map(|(label, select)| {
+                let mut ty = field_type(&select.kind, Some(enums));
+                for (op, _) in select.steps.iter().rev() {
+                    match op {
+                        Traversal::Each => ty = format!("ReadonlyArray<{ty}>"),
+                        Traversal::Optional => ty.push_str(" | null"),
+                        Traversal::Require => (),
+                    }
+                }
+                format!("readonly {}: {ty}", quote(label))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let items = format!("ReadonlyArray<{{ {} }}>", columns(&view.items));
+    match &view.parent {
+        None => items,
+        Some((name, parent)) => {
+            let mut fields = columns(parent);
+            if !fields.is_empty() {
+                fields.push_str("; ");
+            }
+            format!("{{ {fields}readonly {}: {items} }}", quote(name))
+        }
+    }
+}
+
 fn fields(
     s: &Shape,
     input: Option<&validation::Prepared>,
@@ -341,7 +374,7 @@ impl Application {
                 return Err("expected catalog view".into());
             };
             found = true;
-            let ty = field_type(&view.output(), Some(&q.enums));
+            let ty = view_type(view, &q.enums);
             let name = quote(&route.name);
             let path = quote(&route.path);
             out.push_str(&format!("  [{name}]: (origin: string, id: string, signal?: AbortSignal) => callEndpoint<{ty} | undefined>(origin, revision, \"GET\", {path}, \"\", id, undefined, signal, \"view\"),\n"));

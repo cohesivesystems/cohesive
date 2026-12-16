@@ -1,28 +1,24 @@
-//! Bind public labels to slots once. The query owns collection membership
-//! and multiplicity. A view only orders and projects its materialized result.
+//! Bind public labels to slots once. A sorted display and any independent
+//! collection maps observe the same unmodified query result.
 use super::{
     Check, Kind, Row, Shape, Value,
-    codec::{ViewPolicy, ViewSource},
+    codec::{Selector, ViewPolicy},
+    expressions::{Field, Read},
+    navigation::{Bound, Path, ReadError},
 };
 use serde_json::{Map, Value as Json};
 use std::collections::BTreeSet;
 
 pub(crate) struct View {
-    collection: String,
-    slot: usize,
-    order: usize,
-    items: Vec<Column>,
-    parent: Option<Vec<Column>>,
+    collection: Path,
+    order: Path,
+    pub(super) items: Columns,
+    pub(super) parent: Option<(String, Columns)>,
     max_rows: u64,
     pub(crate) max_bytes: u64,
 }
 
-struct Column {
-    label: String,
-    slot: usize,
-    required: Option<usize>,
-    kind: Kind,
-}
+pub(super) type Columns = Vec<(String, Bound)>;
 
 pub(crate) enum Projected {
     Missing,
@@ -32,60 +28,46 @@ pub(crate) enum Projected {
 
 fn columns(
     shape: &Shape,
-    fields: Vec<(String, ViewSource)>,
+    fields: Vec<(String, Selector)>,
     reserved: Option<&str>,
-) -> Check<Vec<Column>> {
+) -> Check<Columns> {
     let mut labels = BTreeSet::new();
     fields
         .into_iter()
-        .map(|(label, path)| {
+        .map(|(label, source)| {
             if label.is_empty() || Some(label.as_str()) == reserved || !labels.insert(label.clone())
             {
                 return Err(format!("invalid or duplicate view field '{label}'"));
             }
-            let (slot, required, kind) = match &path {
-                ViewSource::Field(name) => {
-                    let (i, k) = shape.resolve(name)?;
-                    (i, None, k)
-                }
-                ViewSource::Require(join, name) => {
-                    let (i, Kind::Optional(child)) = shape.resolve(join)? else {
-                        return Err(format!("{label}: expected optional record '{join}'"));
-                    };
-                    let (j, k) = child.resolve(name)?;
-                    (i, Some(j), k)
-                }
-            };
-            kind.scalar()?;
-            Ok(Column {
-                label,
-                slot,
-                required,
-                kind,
-            })
+            let bound = source.bind(shape).map_err(|e| format!("{label}: {e}"))?;
+            Ok((label, bound))
         })
         .collect()
 }
 
-// A required join is a read-time assertion, not a filter. Never return a
-// partial collection, invent a default or expose a non-i32 JSON number.
-fn object(fields: &[Column], row: &Row) -> Check<Map<String, Json>> {
+// The signed integer range belongs to the HTTP profile, including mapped values.
+fn scalar(value: &Value) -> Check<Json> {
+    if let Value::Integer(n) = value {
+        i32::try_from(*n).map_err(|_| "outside view integer range")?;
+    }
+    serde_json::to_value(value).map_err(|e| e.to_string())
+}
+
+fn object(
+    fields: &Columns,
+    row: &Row,
+    remaining: &mut u64,
+) -> Result<Map<String, Json>, ReadError> {
     fields
         .iter()
-        .map(|c| {
-            let value = match (c.required, &row[c.slot]) {
-                (None, v) => v,
-                (Some(i), Value::Object(child)) => &child[i],
-                _ => return Err(format!("{}: missing required record", c.label)),
-            };
-            if let Value::Integer(n) = value {
-                i32::try_from(*n)
-                    .map_err(|_| format!("{}: outside view integer range", c.label))?;
-            }
-            Ok((
-                c.label.clone(),
-                serde_json::to_value(value).map_err(|e| e.to_string())?,
-            ))
+        .map(|(label, source)| {
+            let value = source
+                .project(row, remaining, scalar)
+                .map_err(|e| match e {
+                    ReadError::Invalid(msg) => ReadError::Invalid(format!("{label}: {msg}")),
+                    ReadError::TooLarge => ReadError::TooLarge,
+                })?;
+            Ok((label.clone(), value))
         })
         .collect()
 }
@@ -98,85 +80,79 @@ impl View {
         if policy.max_rows == 0 || policy.max_bytes == 0 || policy.columns.is_empty() {
             return Err("view requires columns and positive limits".into());
         }
-        let (slot, Kind::Collection(items)) = root.resolve(&policy.collection)? else {
-            return Err(format!("{}: expected collection", policy.collection));
+        let (collection, Kind::Collection(items)) = policy.collection.resolve(root)? else {
+            return Err("expected view collection".into());
         };
-        let (order, Kind::Text) = items.resolve(&policy.order_by)? else {
-            return Err(format!("{}: expected text order key", policy.order_by));
+        let (order, Kind::Text) = policy.order_by.resolve(&items)? else {
+            return Err("expected text order key".into());
+        };
+        let parent = match policy.parent {
+            None => None,
+            Some((name, fields)) => {
+                if name.is_empty() {
+                    return Err("empty view collection label".into());
+                }
+                let columns = columns(root, fields, Some(&name))?;
+                Some((name, columns))
+            }
         };
         Ok(Self {
-            slot,
+            collection,
             order,
             items: columns(&items, policy.columns, None)?,
-            parent: policy
-                .parent
-                .map(|p| columns(root, p, Some(&policy.collection)))
-                .transpose()?,
-            collection: policy.collection,
+            parent,
             max_rows: policy.max_rows,
             max_bytes: policy.max_bytes,
         })
-    }
-
-    /// Derive the client shape from the same checked slots used for execution.
-    pub(super) fn output(&self) -> Kind {
-        let shape = |fields: &[Column]| {
-            Shape(
-                fields
-                    .iter()
-                    .map(|c| (c.label.clone(), c.kind.clone()))
-                    .collect(),
-            )
-        };
-        let list = Kind::Collection(Box::new(shape(&self.items)));
-        match &self.parent {
-            None => list,
-            Some(fields) => {
-                let mut parent = shape(fields);
-                parent.0.push((self.collection.clone(), list));
-                Kind::Object(Box::new(parent))
-            }
-        }
     }
 
     pub(crate) fn arguments(&self, key: String) -> Row {
         vec![Value::Text(key)]
     }
 
-    pub(crate) fn project(&self, mut rows: Vec<Row>) -> Check<Projected> {
-        let Some(mut root) = rows.pop() else {
-            return Ok(Projected::Missing);
+    pub(crate) fn project(&self, rows: Vec<Row>) -> Check<Projected> {
+        let root = match rows.as_slice() {
+            [] => return Ok(Projected::Missing),
+            [root] => root,
+            _ => return Err("view expected at most one root".into()),
         };
-        if !rows.is_empty() {
-            return Err("view expected at most one root".into());
+        match self.body(root) {
+            Ok(value) => Ok(Projected::Body(value)),
+            Err(ReadError::TooLarge) => Ok(Projected::TooLarge),
+            Err(ReadError::Invalid(reason)) => Err(reason),
         }
-        let Value::Records(items) = &mut root[self.slot] else {
-            return Err("missing view collection".into());
+    }
+
+    fn body(&self, root: &Row) -> Result<Json, ReadError> {
+        let Value::Records(items) = self.collection.read(root) else {
+            return Err(ReadError::Invalid("missing view collection".into()));
         };
-        if items.len() as u64 > self.max_rows {
-            return Ok(Projected::TooLarge);
-        }
-        // Stable for equal keys, including duplicate rows from a bag.
-        items.sort_by(|a, b| {
-            let (Value::Text(a), Value::Text(b)) = (&a[self.order], &b[self.order]) else {
+        let mut remaining = self
+            .max_rows
+            .checked_sub(items.len() as u64)
+            .ok_or(ReadError::TooLarge)?;
+        // Sort references only. A second path such as rows[*].id retains bag order.
+        let mut ordered: Vec<_> = items.iter().collect();
+        ordered.sort_by(|a, b| {
+            let (Value::Text(a), Value::Text(b)) = (self.order.read(a), self.order.read(b)) else {
                 unreachable!("checked text order key")
             };
             a.encode_utf16().cmp(b.encode_utf16())
         });
         let list = Json::Array(
-            items
-                .iter()
-                .map(|row| object(&self.items, row).map(Json::Object))
-                .collect::<Check<_>>()?,
+            ordered
+                .into_iter()
+                .map(|row| object(&self.items, row, &mut remaining).map(Json::Object))
+                .collect::<Result<_, _>>()?,
         );
-        Ok(Projected::Body(match &self.parent {
+        Ok(match &self.parent {
             None => list,
-            Some(fields) => {
-                let mut parent = object(fields, &root)?;
-                parent.insert(self.collection.clone(), list);
+            Some((name, fields)) => {
+                let mut parent = object(fields, root, &mut remaining)?;
+                parent.insert(name.clone(), list);
                 Json::Object(parent)
             }
-        }))
+        })
     }
 }
 
@@ -201,24 +177,46 @@ mod tests {
     }
 
     fn policy() -> Json {
-        json!({"collection":"items","orderBy":"label","parent":null,
-            "columns":[["n",{"require":["partner","count"]}]],"maxRows":3,"maxBytes":100})
+        json!({"collection":["items"],"orderBy":["label"],"parent":null,
+            "columns":[["n",{"steps":[["require",["partner"]]],"leaf":["count"]}]],"maxRows":3,"maxBytes":100})
     }
 
     #[test]
     fn reject_untrusted_selectors_and_limits_at_load() {
         for (field, bad) in [
-            ("collection", json!("unknown")),
-            ("orderBy", json!("partner")),
+            ("collection", json!(["unknown"])),
+            ("orderBy", json!(["partner"])),
             ("columns", json!([])),
-            ("columns", json!([["n",{"field":"partner"}]])),
-            ("columns", json!([["n",{"require":["label","count"]}]])),
-            ("columns", json!([["n",{"require":["partner","other"]}]])),
+            ("columns", json!([["n",{"steps":[],"leaf":[]}]])),
             (
                 "columns",
-                json!([["n",{"field":"label"}],["n",{"field":"label"}]]),
+                json!([["n",{"steps":[],"leaf":["partner","count"]}]]),
             ),
-            ("parent", json!([["items",{"field":"items"}]])),
+            (
+                "columns",
+                json!([["n",{"steps":[["each",["partner"]]],"leaf":["count"]}]]),
+            ),
+            (
+                "columns",
+                json!([["n",{"steps":[[{"require":null},["partner"]]],"leaf":["count"]}]]),
+            ),
+            ("columns", json!([["n",{"steps":[],"leaf":["partner"]}]])),
+            (
+                "columns",
+                json!([["n",{"steps":[["require",["label"]]],"leaf":["count"]}]]),
+            ),
+            (
+                "columns",
+                json!([["n",{"steps":[["require",["partner"]]],"leaf":["other"]}]]),
+            ),
+            (
+                "columns",
+                json!([["n",{"steps":[],"leaf":["label"]}],["n",{"steps":[],"leaf":["label"]}]]),
+            ),
+            (
+                "parent",
+                json!(["items",[["items",{"steps":[],"leaf":["items"]}]]]),
+            ),
             ("maxRows", json!(0)),
             ("maxBytes", json!(0)),
         ] {
@@ -229,6 +227,43 @@ mod tests {
         let mut missing = policy();
         missing.as_object_mut().unwrap().remove("parent");
         assert!(bind(missing).is_err());
+    }
+
+    #[test]
+    fn mapping_preserves_input_when_another_projection_sorts_it() {
+        let mut spec = policy();
+        spec["columns"] = json!([["name",{"steps":[],"leaf":["label"]}]]);
+        spec["parent"] = json!(["sorted", [["counts", {
+            "steps":[["each",["items"]],["optional",["partner"]]], "leaf":["count"]
+        }]]]);
+        let input = vec![vec![Value::Records(vec![
+            vec![
+                Value::Text("z".into()),
+                Value::Object(vec![Value::Integer(2)]),
+            ],
+            vec![Value::Text("a".into()), Value::Absent],
+            vec![
+                Value::Text("z".into()),
+                Value::Object(vec![Value::Integer(2)]),
+            ],
+        ])]];
+        spec["maxRows"] = json!(6);
+        let Projected::Body(body) = bind(spec.clone()).unwrap().project(input.clone()).unwrap()
+        else {
+            panic!("expected a nested object")
+        };
+        assert_eq!(
+            body,
+            json!({"counts":[2,null,2], "sorted":[{"name":"a"},{"name":"z"},{"name":"z"}]})
+        );
+        spec["maxRows"] = json!(5);
+        assert!(matches!(
+            bind(spec.clone()).unwrap().project(input.clone()),
+            Ok(Projected::TooLarge)
+        ));
+        spec["maxRows"] = json!(6);
+        spec["parent"][1][0][1]["steps"][1][0] = json!("require");
+        assert!(bind(spec).unwrap().project(input).is_err());
     }
 
     #[test]

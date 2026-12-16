@@ -310,15 +310,29 @@ full decision and an exact point read requests a projection.
 Named fields ending in `?` in Lean use omission. For example, unrefined
 commands omit `refinements`. An explicit null there fails decoding.
 
-The `http-view` capability adds a `view` tuple with a name, keyed GET path,
-exact catalog query reference and `ViewPolicy`. Each labeled `ViewSource`
-selects a direct scalar or requires an optional record and selects its scalar.
-The required `parent` member is null for a bare array. A list selects a
-nested object with those root fields and the named collection. The reader
-resolves all slots against the inferred query output. The collection,
-UTF-16 ordinal order key, output labels and positive limits contribute to
-the application fingerprint. A change to the presentation alone leaves
-the referenced query unchanged.
+The `http-view` and `navigation` capabilities describe a `view` tuple with
+a name, keyed GET path, exact query reference and `ViewPolicy`. A required
+`parent` member is null for a bare array or a pair of collection output name
+and root projections. The collection and order key are total paths. Both
+contribute to the application fingerprint independently of the query.
+
+The shared [selector](../Cohesive/Portable/Navigation.lean) contains a list
+of traversal and path pairs followed by a scalar leaf path.
+For example, `reservations[*].stock?.available` lowers to
+
+```json
+{"steps":[["each",["reservations"]],["optional",["stock"]]],"leaf":["available"]}
+```
+
+All paths use the same segments as required query operands. A literal dot
+inside a field stays in one segment. The [reader](../../rust/src/plan/navigation.rs)
+resolves each path once, checks its container kind, then changes scope.
+`require` fails on absence, `optional` returns null and `each` preserves
+order and multiplicity. Required query operands continue to reject implicit
+optional traversal and mapping. The HTTP interpreter enforces its own
+integer and response limits. Regenerate deployments authored with the
+earlier single-field view codec. Quoted Lean labels now export without
+Lean's quotation delimiters, which can change existing pins.
 
 The `http-admission` capability adds a single `admission` tuple with a
 name, POST path, exact workflow target and `AdmissionPolicy`. The policy

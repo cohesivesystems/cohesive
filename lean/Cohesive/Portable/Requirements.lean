@@ -47,6 +47,8 @@ inductive Capability where
   | «json-lines»
   /-- Ordered emission intents with independently versioned payloads. -/
   | «named-events»
+  /-- Composable read selectors with explicit presence and multiplicity. -/
+  | navigation
   /-- Query results preserve encounter order and multiplicity. -/
   | «ordered-bags»
   /-- Point projections over an entity row. -/
@@ -100,7 +102,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
   for endpoint in d.endpoints do
     match endpoint with
     | .jsonLines .. => tags := tags.insert .«json-lines»
-    | .view .. => tags := (tags.insert .http).insert .«http-view»
+    | .view .. => tags := ((tags.insert .http).insert .«http-view»).insert .navigation
     | .admission .. => tags := (tags.insert .http).insert .«http-admission»
     | .http route =>
       tags := tags.insert .http

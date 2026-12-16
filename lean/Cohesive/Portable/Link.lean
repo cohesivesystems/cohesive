@@ -393,22 +393,15 @@ private def http (name path : String) (op : IR.Application.Operation IR.Applicat
   if name.isEmpty || !valid then throw s!"invalid HTTP binding '{name}' at '{path}'"
   return .http ⟨name, segments, op⟩
 
-private def viewName (p : Path row k) : Except String String :=
-  match p.directName with
-  | some name => pure name
-  | none => throw "view selectors require direct fields"
-
 private def viewFields (fields : List (ViewField row)) (reserved : List String := []) :
-    Except String (List (String × IR.Application.ViewSource)) := do
+    Except String (List (String × IR.Selector)) := do
   let mut names := reserved
   let mut result := #[]
   for field in fields do
-    let (label, path) : String × IR.Application.ViewSource ← match field with
-      | .field label p => do pure (label, .field (← viewName p))
-      | .require label p q => do pure (label, .require (← viewName p) (← viewName q))
-    if label.isEmpty || names.contains label then throw s!"invalid or duplicate view field '{label}'"
-    names := label :: names
-    result := result.push (label, path)
+    if field.label.isEmpty || names.contains field.label then
+      throw s!"invalid or duplicate view field '{field.label}'"
+    names := field.label :: names
+    result := result.push (field.label, IR.Selector.lower field.source)
   return result.toList
 
 private def binding (table : Symbols) : Endpoint → Except String IR.Application.Endpoint
@@ -418,9 +411,10 @@ private def binding (table : Symbols) : Endpoint → Except String IR.Applicatio
       throw s!"{name}: expected one view ID in '{path}'"
     unless !policy.columns.isEmpty && [policy.maxRows, policy.maxBytes].all (fun n => 0 < n && n < 2^64) do
       throw s!"{name}: expected view columns and positive 64-bit limits"
-    let collection ← viewName policy.collection
-    let parent ← policy.parent.mapM (viewFields · [collection])
-    return .view name path op.target ⟨collection, ← viewName policy.orderBy,
+    let parent ← policy.parent.mapM fun (label, fields) => do
+      if label.isEmpty then throw s!"{name}: empty view collection label"
+      return (label, ← viewFields fields [label])
+    return .view name path op.target ⟨policy.collection.segments, policy.orderBy.segments,
       ← viewFields policy.columns, parent, policy.maxRows, policy.maxBytes⟩
   | .asyncWorkflow (input := input) (result := result) name path process policy => do
     let ⟨identity, pollName, pollPath, status⟩ := policy

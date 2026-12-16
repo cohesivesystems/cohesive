@@ -123,22 +123,22 @@ def entityApi : List Endpoint := [
 
 /-- Both resources observe the same query. Require the matching stock row
 rather than substituting zero or silently removing a reservation. -/
-def reservationView (idLabel : String) : HttpView details.output where
-  collection := path% reservations
-  orderBy := path% id
-  columns := [
-    .field idLabel (path% id),
-    .field "sku" (path% sku),
-    .field "quantity" (path% quantity),
-    .require "availableStock" (path% stock) (path% available) ]
-  maxRows := 1000
-  maxBytes := 1_000_000
+def reservationView (idLabel : String) :=
+  view details fun order => {
+    id := order.id
+    status := order.status
+    reservations := for line in order.reservations orderBy line.id => {
+      [idLabel] := line.id
+      sku := line.sku
+      quantity := line.quantity
+      availableStock := line.stock!.available
+    }
+  } maxRows 1000 maxBytes 1_000_000
 
 def viewApi : List Endpoint := [
-  .view "details" "/orders/{id}/details" details {
-    reservationView "id" with
-    parent := some [.field "id" (path% id), .field "status" (path% status)] },
-  .view "availability" "/orders/{id}/availability" details (reservationView "reservationId") ]
+  .view "details" "/orders/{id}/details" details (reservationView "id"),
+  .view "availability" "/orders/{id}/availability" details {
+    reservationView "reservationId" with parent := none } ]
 
 /-- Public workflow replies never expose a failed compensation as a domain decision. -/
 def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
@@ -168,13 +168,13 @@ def serviceFor (revision : Nat) (process : Workflow Request Outcome) : Applicati
     .jsonLines "fulfill" process,
     .jsonLines "reservation" byId ]
 
-def service := serviceFor 13 fulfill
+def service := serviceFor 17 fulfill
 
 /-- Same business steps, with durable acceptance as part of the workflow contract. -/
 def durableFulfill : Workflow Request Outcome :=
   { fulfill with revision := 3, durability := .required }
 
-def durableService := serviceFor 14 durableFulfill
+def durableService := serviceFor 18 durableFulfill
 
 #guard service.checkLinks.isOk
 #guard service.lower.toOption.any (·.requirements.contains .«http-admission»)
@@ -187,7 +187,7 @@ private def checkView (path : String) (policy : HttpView details.output) :=
 #guard !(checkView "/test/{id}" (reservationView "sku")).isOk
 #guard !(checkView "/test/{id}" { reservationView "id" with maxBytes := 0 }).isOk
 #guard !(checkView "/test/{id}" { reservationView "id" with
-  parent := some [.field "reservations" (path% id)] }).isOk
+  parent := some ("reservations", [ViewField.mk "reservations" (path% id)]) }).isOk
 
 private def probe (identity path : String) :=
   ({ service with endpoints := entityApi ++ [

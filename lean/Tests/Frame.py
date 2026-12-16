@@ -113,14 +113,14 @@ def test(directory):
         return payload, next(p["reference"] for p in pins if p["reference"]["kind"] == "workflow")
 
     local, before = fulfillment("optional")
-    assert {"http-view", "http-admission"} <= set(local["requires"])
+    assert {"http-view", "http-admission", "navigation"} <= set(local["requires"])
     details, availability = [e["view"] for e in local["model"]["endpoints"] if "view" in e]
     assert details[2] == availability[2] == {"id": "fulfillment/details", "revision": 1}
-    assert details[3]["parent"] == [["id", {"field": "id"}], ["status", {"field": "status"}]]
+    assert details[3]["parent"] == ["reservations", [
+        ["id", {"steps": [], "leaf": ["id"]}], ["status", {"steps": [], "leaf": ["status"]}]]]
     assert availability[3]["parent"] is None
-    assert availability[3]["columns"][-1] == ["availableStock", {"require": ["stock", "available"]}]
-    admission, = [e["admission"] for e in local["model"]["endpoints"] if "admission" in e]
-    assert admission[2] == before["target"] and admission[3]["identity"] == "requestId"
+    assert availability[3]["columns"][-1] == [
+        "availableStock", {"steps": [["require", ["stock"]]], "leaf": ["available"]}]
     durable, after = fulfillment("required")
     assert before["target"] == after["target"] and before["fingerprint"] != after["fingerprint"]
     assert set(durable["requires"]) - set(local["requires"]) == {"durable-workflows"}

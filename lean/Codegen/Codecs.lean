@@ -32,7 +32,7 @@ private def names : List Name :=
    ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
    ``Wire.Relational.QuerySpec, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
    ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Application.AdmissionPolicy,
-   ``Application.ViewSource, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
+   ``Traversal, ``Selector, ``Application.ViewPolicy, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
 
 -- The native process reader shares the policy catalog with standalone
 -- schedules. The browser profile still excludes workflows entirely.
@@ -364,7 +364,7 @@ private def declaration (n : Name) : MetaM String := do
   -- reflected constructors so adding a new enum cannot bypass strict decoding.
   let token ← if placementNames.contains n then
       ctors.allM fun ctor => do return (← getConstInfoCtor ctor).numFields == 0
-    else pure ([``Capability, ``Concurrency, ``Process.WorkflowDurability, ``Process.Recovery,
+    else pure ([``Capability, ``Traversal, ``Concurrency, ``Process.WorkflowDurability, ``Process.Recovery,
       ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode].contains n)
   let tagged := fun key => "#[serde(deny_unknown_fields, tag = " ++ reprStr key ++ ")]\n"
   let attr := if token then "#[serde(try_from = \"String\")]\n"

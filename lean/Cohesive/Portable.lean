@@ -1,6 +1,7 @@
 import Cohesive.Syntax.Entity
 import Cohesive.Syntax.Shape
 import Cohesive.Syntax.Query
+import Cohesive.Syntax.View
 import Cohesive.Syntax.Transition
 import Cohesive.Syntax.Workflow
 import Cohesive.Portable.ApplicationJson

@@ -1,4 +1,5 @@
 import Cohesive.Portable.IR
+import Cohesive.Portable.Navigation
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.WorkflowIR
 import Cohesive.Relations.Plan
@@ -768,13 +769,17 @@ abbrev Handler.Responses : Handler → Type
 /-- A resource command either consumes a JSON command object or accepts
 no body and supplies this complete, statically typed record. -/
 inductive HttpInput (cmd : Schema) where
+  /-- Admit a request object against the command schema. -/
   | json
+  /-- Reject any request body and use the authored command. -/
   | fixed (value : Record cmd.shape)
 
 /-- Domain rejections disclose the outcome code alone or include the
 HTTP status in the body. Neither form discloses the rejected state. -/
 inductive ErrorBody where
+  /-- Return only the outcome code. -/
   | code
+  /-- Include the HTTP status alongside the outcome code. -/
   | problem
   deriving BEq, Lean.ToJson
 
@@ -793,29 +798,30 @@ structure HttpAdmission (result : EnumSchema) where
 /-- Result shape for reusable projections, derived from the query declaration. -/
 abbrev CatalogQuery.output (_ : CatalogQuery db params result) := result
 
-/-- A public scalar selected from a query row. Missing required join partners
-fail the whole read. No unselected fields enter a response. -/
-inductive ViewField (row : Shape) where
-  /-- Publish a direct scalar under a public label. -/
-  | field {k : Scalar} (label : String) (source : Path row (.scalar k))
-  /-- Require a matching optional record and publish one of its scalar fields. -/
-  | require {child : Shape} {k : Scalar} (label : String)
-      (join : Path row (.optional child)) (source : Path child (.scalar k))
+/-- A labeled typed read. The output type belongs to the navigation,
+so callers cannot claim that an optional result is always present. -/
+structure ViewField (row : Shape) where
+  /-- Name in the public response. -/
+  label : String
+  /-- Inferred from the selector. -/
+  {output : SelectionType}
+  /-- Select only the requested value. -/
+  source : Navigation row output
 
 /-- Project one root or return 404. View integers must fit signed 32 bits.
 Limits reject the entire response, independently of query acquisition budgets. -/
 structure HttpView (root : Shape) where
   /-- Element contract inferred from the collection selector. -/
   {item : Shape}
-  /-- Direct collection on the root. Retain its label in a nested reply. -/
+  /-- Collection on the root, possibly under required objects. -/
   collection : Path root (.collection item)
   /-- Stable ascending UTF-16 ordinal order. Preserve bag multiplicity. -/
   orderBy : Path item text
   /-- Nonempty public element projection. -/
   columns : List (ViewField item)
-  /-- Omit for a bare array. Otherwise include exactly these root scalars. -/
-  parent : Option (List (ViewField root)) := none
-  /-- Inclusive maximum number of projected items. -/
+  /-- Omit for a bare array. Otherwise give the collection label and public root fields. -/
+  parent : Option (String × List (ViewField root)) := none
+  /-- Inclusive total across the sorted collection and any mapped items. -/
   maxRows : Nat
   /-- Inclusive maximum compact web JSON size in UTF-8 bytes. -/
   maxBytes : Nat
