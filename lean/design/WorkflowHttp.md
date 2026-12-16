@@ -110,6 +110,31 @@ preserves multiplicity, distinguishes a missing parent from an empty array
 and charges each response independently. Projections introduce no further
 reads, grouping, or arbitrary computations.
 
+### Resolving API policies
+
+C# [ApiDefinition.Combine](../../src/Cohesive.Api/ApiDefinition.cs)
+retains endpoint order and checks the combined index.
+[ServiceQueryLimits](../../src/Cohesive.Api.Execution/Services/ServiceQueryLimits.cs)
+resolves row and byte settings independently. The
+[service registration tests](../../src/Cohesive.Tests/Postgres/ServiceSubjectRegistrationTests.cs)
+check that a local override does not leak to the next operation.
+The [Lean cases](../Examples/Proofs/Api.lean) reuse those scenarios and
+compare fully explicit bindings with grouped, inherited declarations.
+
+In C# those query budgets cover acquired rows and decoded values. Lean's
+HTTP view profile counts projected items and serialized web JSON bytes.
+It adopts the fulfillment response defaults, including the inclusive
+limits and all-or-nothing 422. Two views of the same query may therefore
+have different response budgets. The query keeps its declared revision.
+
+The [linker](../Cohesive/Portable/Link.lean) resolves application, API and
+endpoint settings in order. The same pass supports
+`Application.explainViewLimits`. API names and provenance remain available
+in Lean. The shared Rust host sees ordered endpoints with concrete budgets,
+including for inline views. The groups are authoring scopes, not independent
+listeners, namespaces or access controls. No additional runtime policy
+interpreter or wire revision is needed.
+
 ## 3. Distinguish a failed attempt from an unknown commit
 
 The [retry policy](https://github.com/tacitresearch/lanes/blob/edee378fbfd910a2b35c8ecd9c1f1fbdea193d29/Lanes/Db/Retry.lean) separates success,

@@ -75,12 +75,12 @@ example : (projection lines fun r => {
 
 -- Neither a computed name nor a spread can overwrite another output.
 private def checkFields (label : String) :=
-  let api : Application := { service with endpoints := [
-    .getView "lines" "/lines/{id}" details readLimits fun o =>
+  let api : Application := { service with apis := [{ endpoints := [
+    .getView "lines" "/lines/{id}" details fun o =>
       for r in o.reservations orderBy r.id => {
         ..(quantities r)
         [label] := r.sku
-      } ] }
+      } ] }] }
   api.checkLinks
 
 #guard (checkFields "sku").isOk
@@ -88,14 +88,14 @@ private def checkFields (label : String) :=
 #guard (checkFields "id" matches .error "lines: invalid or duplicate projection field 'id'")
 
 -- Equality before linking also fixes the inputs to encoding and fingerprinting.
-example : viewApi = [
-  .getView "details" "/orders/{id}/details" details readLimits fun order => {
+example : viewApi.endpoints = [
+  .getView "details" "/orders/{id}/details" details fun order => {
     id := order.id
     status := order.status
     reservations := for line in order.reservations orderBy line.id =>
       reservationLine "id" line
   },
-  .getView "availability" "/orders/{id}/availability" details readLimits fun order =>
+  .getView "availability" "/orders/{id}/availability" details fun order =>
     for line in order.reservations orderBy line.id =>
       reservationLine "reservationId" line ] := rfl
 
@@ -111,9 +111,9 @@ example : availability.query = details := rfl
 example : withheldLines.query = withheld := rfl
 
 private def bound : Application :=
-  { service with endpoints := [
-    .view "public" "/public/{id}" availability readLimits,
-    .view "withheld" "/withheld/{id}" withheldLines readLimits ] }
+  { service with apis := [{ endpoints := [
+    .view "public" "/public/{id}" availability,
+    .view "withheld" "/withheld/{id}" withheldLines ] }] }
 
 private def register (q : CatalogQuery Fulfillment.sources Benchmark.Key details.output) :=
   { bound with queries := bound.queries ++ [CatalogQuery.Packed.pack q] }
@@ -130,9 +130,9 @@ example : True := by
   fail_if_success
     let _ : OrderedView withheld := availability
   fail_if_success
-    let _ := Endpoint.view (query := withheld) "bad" "/bad/{id}" availability readLimits
+    let _ := Endpoint.view (query := withheld) "bad" "/bad/{id}" availability
   fail_if_success
-    let _ := Endpoint.view "old" "/old/{id}" details availability readLimits
+    let _ := Endpoint.view "old" "/old/{id}" details availability
   fail_if_success
     let _ : Navigation Item (.scalar .integer) := path% stock.quantity
   fail_if_success

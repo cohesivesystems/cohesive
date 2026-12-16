@@ -55,9 +55,9 @@ def fleetApp : Application where
   partition := "local"
   repository := .atomicEntity
   entities := [drivers]
-  endpoints := [
+  apis := [{ endpoints := [
     .decision "fleet" "/drivers/{id}/activate" fleet
-      [("stale", 409), ("blocked", 422), ("already-active", 200), ("ok", 200)]]
+      [("stale", 409), ("blocked", 422), ("already-active", 200), ("ok", 200)]] }]
 
 private def fleetModel := drivers.model fleet fleetApp.repository
 

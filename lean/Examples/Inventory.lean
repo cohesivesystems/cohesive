@@ -67,11 +67,11 @@ def inventoryApp : Application where
   partition := inventoryRead.partition
   repository := .atomicEntity
   entities := [items]
-  endpoints := [
+  apis := [{ endpoints := [
     .get "read" inventoryRead.path inventoryRead.query,
     .decision "inventory" "/partitions/{partition}/inventory/{id}/adjust" inventory
       (respond { reserved => 200, released => 200, invalidQuantity => 422,
-              insufficientStock => 409, capacityExceeded => 409 })]
+              insufficientStock => 409, capacityExceeded => 409 })] }]
 
 private def inventoryModel := items.model inventory inventoryApp.repository
 

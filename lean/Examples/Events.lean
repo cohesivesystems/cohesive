@@ -16,8 +16,8 @@ private def previewApp : Application where
   partition := "local"
   repository := .atomicEntity
   entities := [items]
-  endpoints := [.decision "reserve" "/partitions/{partition}/stock/{id}/reserve" takeStock
-    (respond { reserved => 200, insufficient => 409 })]
+  apis := [{ endpoints := [.decision "reserve" "/partitions/{partition}/stock/{id}/reserve" takeStock
+    (respond { reserved => 200, insufficient => 409 })] }]
 
 /-- Exercise one, zero and two emissions with the same stateful command trace. -/
 def main (args : List String) : IO Unit := do

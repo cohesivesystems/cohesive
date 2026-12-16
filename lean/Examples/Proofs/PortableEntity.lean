@@ -159,7 +159,7 @@ private def creation (c : IR.Create Reservation) :=
 -- Referencing a present-only variant under the same version from an endpoint
 -- must not silently remove the workflow's absence requirement.
 private def different : Portable.Transition Reservation Request Created := { recordLine with createIfAbsent := none }
-#guard fails "conflicting definition" ({ service with endpoints := [.jsonLines "replace" different] }).checkLinks
+#guard fails "conflicting definition" ({ service with apis := [{ endpoints := [.jsonLines "replace" different] }] }).checkLinks
 
 example : True := by
   fail_if_success

@@ -398,19 +398,50 @@ private def viewFields (name : String) (p : RecordProjection row) (reserved : Li
   (p.checkLabels reserved).mapError fun reason => s!"{name}: {reason}"
   return p.fields.map fun field => (field.label, IR.Selector.lower field.source)
 
-private def binding (table : Symbols) : Endpoint → Except String IR.Application.Endpoint
-  | .view name path projection limits => do
+/-- Resolve API scopes once, in declaration order. Keep one application-wide
+route namespace. Only the effective numeric limits cross the wire. -/
+private def Application.scopedEndpoints (app : Application) :
+    Except String (Array (Endpoint × ViewLimits EffectiveLimit)) := do
+  let base ← ViewLimits.framework.overlay app.defaults.viewLimits .application
+  let mut names : Std.TreeSet String := {}
+  let mut entries := #[]
+  for api in app.apis do
+    if api.name.trimAscii.isEmpty || names.contains api.name then
+      throw s!"empty or duplicate API name '{api.name}'"
+    names := names.insert api.name
+    let inherited ← base.overlay api.defaults.viewLimits (.api api.name)
+    for endpoint in api.endpoints do
+      let effective ← match endpoint with
+        | .view name _ _ limits => inherited.overlay limits (.endpoint name)
+        | _ => pure inherited
+      entries := entries.push (endpoint, effective)
+  return entries
+
+/-- Inspect effective limits and the winning source of each field without
+running the host. This checks policy scopes only. Use checkLinks to validate
+the full application, including route conflicts and target registration. -/
+def Application.explainViewLimits (app : Application) (name : String) :
+    Except String (ViewLimits EffectiveLimit) := do
+  let mut found := none
+  for (endpoint, limits) in ← app.scopedEndpoints do
+    if let .view key .. := endpoint then
+      if key == name then
+        if found.isSome then throw s!"ambiguous view '{name}'"
+        found := some limits
+  let some limits := found | throw s!"unknown view '{name}'"
+  return limits
+
+private def binding (table : Symbols) (limits : ViewLimits EffectiveLimit) : Endpoint → Except String IR.Application.Endpoint
+  | .view name path projection _ => do
     let op ← handlerOperation table (.catalog projection.query) ()
     unless Get.validPartition name && Get.validPath path && !path.contains "//" do
       throw s!"{name}: expected one view ID in '{path}'"
     if projection.columns.fields.isEmpty then throw s!"{name}: empty item projection"
-    unless [limits.maxRows, limits.maxBytes].all (fun n => 0 < n && n < 2^64) do
-      throw s!"{name}: expected positive 64-bit view limits"
     let parent ← projection.parent.mapM fun (label, fields) => do
       if label.isEmpty then throw s!"{name}: empty view collection label"
       return (label, ← viewFields name fields [label])
     return .view name path op.target ⟨projection.collection.segments, projection.orderBy.segments,
-      ← viewFields name projection.columns, parent, limits.maxRows, limits.maxBytes⟩
+      ← viewFields name projection.columns, parent, limits.maxRows.value, limits.maxBytes.value⟩
   | .asyncWorkflow (input := input) (result := result) name path process policy => do
     let ⟨identity, pollName, pollPath, status⟩ := policy
     let op ← handlerOperation table (.mutation (.workflow (.pack process))) ()
@@ -461,13 +492,14 @@ private def binding (table : Symbols) : Endpoint → Except String IR.Applicatio
     let op ← handlerOperation table handler options
     http name path op
 
-private def bindings (opaqueKeys : Bool) (table : Symbols) (entries : List Endpoint) :
+private def bindings (opaqueKeys : Bool) (table : Symbols)
+    (entries : Array (Endpoint × ViewLimits EffectiveLimit)) :
     Except String (Array IR.Application.Endpoint) := do
   let mut routes : List (String × IR.Application.Method × List IR.Application.Segment) := []
   let mut methods : Std.TreeSet String := {}
   let mut result := #[]
-  for entry in entries do
-    let endpoint ← binding table entry
+  for (entry, limits) in entries do
+    let endpoint ← binding table limits entry
     let paths : List (String × IR.Application.Method × String × List IR.Application.Segment) := match endpoint with
       | .http route => [(route.name, route.method, route.path, route.segments)]
       | .view name path .. => [(name, .get, path, IR.Application.Segment.parse path)]
@@ -504,8 +536,9 @@ private def mergeEnums (catalog localEnums : Std.TreeMap String EnumSchema) :
 /-- Resolve and validate the complete application without invoking a solver,
 encoding the result or starting a host. Only explicitly bound targets are public. -/
 def Application.lower (app : Application) : Except String IR.Application.Definition := do
+  let entries ← app.scopedEndpoints
   if app.id.isEmpty || app.revision == 0 || app.revision >= 2^53 ||
-      (app.entities.isEmpty && app.queries.isEmpty) || app.endpoints.isEmpty then
+      (app.entities.isEmpty && app.queries.isEmpty) || entries.isEmpty then
     throw "expected a named, versioned application with entities or queries and endpoints"
   if app.entities.isEmpty && app.repository.receipts then
     throw "state and receipt publication requires an entity"
@@ -569,14 +602,14 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
-  if !app.repository.receipts && app.endpoints.any (· matches .asyncWorkflow ..) then
+  if !app.repository.receipts && entries.any (·.1 matches .asyncWorkflow ..) then
     throw "workflow HTTP admission requires a receipt repository"
-  if !app.repository.receipts && app.endpoints.any (· matches .view ..) then
+  if !app.repository.receipts && entries.any (·.1 matches .view ..) then
     throw "HTTP views require a receipt repository"
-  if !app.repository.receipts && app.endpoints.any (· matches .action ..) then
+  if !app.repository.receipts && entries.any (·.1 matches .action ..) then
     throw "HTTP actions require a receipt repository"
   return ⟨⟨app.id, app.revision⟩, app.partition, app.repository, entities, queries, workflows,
-    ← bindings app.repository.receipts result app.endpoints⟩
+    ← bindings app.repository.receipts result entries⟩
 
 /-- Check exact declarations, seeds, initializers, workflow contracts and
 route conflicts without a solver. Export additionally verifies transitions.

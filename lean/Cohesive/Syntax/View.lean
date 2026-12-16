@@ -49,8 +49,8 @@ private def projectionKeyword := Parser.nonReservedSymbol "projection" (includeI
 scoped syntax:lead atomic(projectionKeyword (ident)? "fun") ident "=>" "{" viewEntry+ "}" : term
 /-- Capture a catalog query and select an ordered array, optionally inside a record. -/
 scoped syntax:lead atomic(viewKeyword ident "fun") ident "=>" viewBody : term
-/-- Bind an inline view to a keyed GET using the given response limits. -/
-scoped syntax:lead atomic("." &"getView") term:max term:max ident term:max "fun" ident "=>" viewBody : term
+/-- Bind an inline view to a keyed GET inheriting limits unless overridden. -/
+scoped syntax:lead atomic("." &"getView") term:max term:max ident ("(" &"limits" ":=" term ")")? "fun" ident "=>" viewBody : term
 
 private def scopedPath (binder source : Ident) : MacroM Ident := do
   let (receiver, path) ← ExpressionSyntax.splitField source "expected a scoped field selection"
@@ -117,7 +117,10 @@ macro_rules
     let columns ← itemProjection item result
     `(({ collection := path% $collection, orderBy := path% $order, columns := $columns,
          parent := $parent } : OrderedView $query))
-  | `(.getView $name:term $path:term $query:ident $limits:term fun $root:ident => $body:viewBody) =>
-    `(Endpoint.view $name $path (view $query fun $root => $body) $limits)
+  | `(.getView $name:term $path:term $query:ident $[(limits := $limits:term)]? fun $root:ident => $body:viewBody) => do
+    let selected ← match limits with
+      | some explicit => pure explicit
+      | none => `(({} : ViewLimits))
+    `(Endpoint.view $name $path (view $query fun $root => $body) $selected)
 
 end Cohesive.Portable

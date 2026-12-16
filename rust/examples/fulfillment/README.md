@@ -27,12 +27,14 @@ compensates the stock change and leaves the reservation receipt intact.
 ## Declaring entity HTTP routes
 
 ```lean
-def entityApi : List Endpoint := [
-  .post "draft" "/orders" draft,
-  .get "order" "/orders/{id}" orderSummary,
-  .get "stock" "/inventory/{id}" stockSummary,
-  .action "submit" "/orders/{id}/submit" submit (.fixed ())
-    (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
+def entityApi : Api where
+  name := "entities"
+  endpoints := [
+    .post "draft" "/orders" draft,
+    .get "order" "/orders/{id}" orderSummary,
+    .get "stock" "/inventory/{id}" stockSummary,
+    .action "submit" "/orders/{id}/submit" submit (.fixed ())
+      (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
 ```
 
 The [linker](../../../lean/Cohesive/Portable/Link.lean) checks exact
@@ -76,9 +78,9 @@ decoded key directly to the query. No JSON Lines alias is needed.
 
 The [Lean declarations](../../../lean/README.md#project-a-catalog-query-over-http)
 reuse one reservation projection with different identity labels. Each view
-captures its query, so the GET binding only supplies the endpoint name,
-route, view and response limits. Named and
-inline GETs lower to the same ordered selectors and response limits. No
+captures its query. Both endpoints inherit [response limits](../../../lean/README.md#api-defaults-and-overrides)
+from the orders API. Lean resolves per-field overrides before export.
+Named and inline GETs lower to the same ordered selectors and response limits. No
 projection function crosses the wire. The [client test](workflow_http.py)
 changes the routes and projections in Lean and exercises the generated
 TypeScript against the same Rust host.

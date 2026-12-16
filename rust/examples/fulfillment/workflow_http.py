@@ -55,22 +55,29 @@ def itemFields :=
 def itemList :=
   view details fun order => for r in order.reservations orderBy r.id => itemFields r
 
-def limits : ViewLimits := { maxRows := 1, maxBytes := 1000 }
+def reads : Api where
+  name := "reads"
+  defaults := { viewLimits := { maxRows := 1 } }
+  endpoints := [
+    .view "summary" "/jobs/{id}/summary" summary (limits := { maxRows := 2 }),
+    .getView "lines" "/items/{id}" details fun o =>
+      for r in o.reservations orderBy r.id => itemFields r,
+    .view "small" "/small/{id}" itemList (limits := { maxBytes := 2 }),
+    .view "limited" "/limited/{id}" summary ]
 
 def api : Application :=
   { durableService with
     revision := 20
     queries := durableService.queries ++ [CatalogQuery.Packed.pack nested]
-    endpoints := [
-      job "start" "/jobs" "inspect" "/jobs/{id}/state",
-      job "other" "/other" "observe" "/other/{id}",
-      .view "summary" "/jobs/{id}/summary" summary { limits with maxRows := 2 },
-      .getView "lines" "/items/{id}" details limits fun o =>
-        for r in o.reservations orderBy r.id => itemFields r,
-      .view "small" "/small/{id}" itemList { limits with maxBytes := 2 },
-      .view "limited" "/limited/{id}" summary limits,
-      .jsonLines "order" orderSummary, .jsonLines "stock" stockSummary,
-      .jsonLines "reservation" byId ] }
+    defaults := { viewLimits := { maxBytes := 1000 } }
+    apis := [
+      { name := "jobs", endpoints := [
+        job "start" "/jobs" "inspect" "/jobs/{id}/state",
+        job "other" "/other" "observe" "/other/{id}" ] },
+      reads,
+      { name := "local", endpoints := [
+        .jsonLines "order" orderSummary, .jsonLines "stock" stockSummary,
+        .jsonLines "reservation" byId ] } ] }
 
 def main : IO Unit := (realize api { localInfra with
   processes := .postgres database
@@ -179,6 +186,14 @@ def compile_client(tmp, compiler):
     entry.write_text(SOURCE)
     subprocess.run(["lake", "build", "Examples.Shared.LocalInfra"], cwd=ROOT / "lean", check=True)
     subprocess.run([compiler, "deployment", entry, artifact], cwd=ROOT / "lean", check=True)
+    # Only resolved limits travel to Rust. A local override must leave its
+    # sibling and the other dimension untouched, even for the same query.
+    endpoints = json.loads(artifact.read_bytes())["model"]["program"]["endpoints"]
+    budgets = [(name, policy["maxRows"], policy["maxBytes"])
+               for entry in endpoints if "view" in entry
+               for name, _, _, policy in [entry["view"]]]
+    assert budgets == [("summary", 2, 1000), ("lines", 1, 1000),
+                       ("small", 1, 2), ("limited", 1, 1000)], budgets
     reject_forged_views(compiler, artifact)
     with (tmp / "views.ts").open("w") as file:
         subprocess.run([compiler, "view-types", artifact], stdout=file, check=True)

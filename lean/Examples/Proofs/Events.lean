@@ -71,7 +71,7 @@ private def linked (specs : List EventContract) : Except String Unit := do
   let app : Application := {
     id := "tests/events", revision := 1, partition := "local", repository := .atomicEntity
     entities := [{ stock with transitions := [.pack both, .pack (unused specs)] }]
-    endpoints := [.jsonLines "both" both] }
+    apis := [{ endpoints := [.jsonLines "both" both] }] }
   let _ ← app.lower
 
 #guard (linked [StockReserved]).isOk

@@ -817,13 +817,77 @@ structure OrderedView (query : CatalogQuery db params root) where
 /-- Inspect the captured declaration before linking it to a versioned target. -/
 def OrderedView.query {q : CatalogQuery db params root} (_ : OrderedView q) := q
 
-/-- HTTP budgets apply to the complete projected response, independently
-of query acquisition limits. Exceeding either rejects the entire reply. -/
-structure ViewLimits where
+/-- A supplied response budget or an instruction to inherit this field.
+Numeric literals include zero, which linking diagnoses as invalid. -/
+inductive ViewLimit where
+  /-- Use the next enclosing policy. -/
+  | inheritDefault
+  /-- Inclusive cap, validated as a positive unsigned 64-bit value. -/
+  | cap (value : Nat)
+  deriving Inhabited, Repr
+
+instance : OfNat ViewLimit n := ⟨.cap n⟩
+instance : Coe Nat ViewLimit := ⟨.cap⟩
+
+/-- Independent HTTP response budgets. Omitted fields inherit separately.
+Exceeding either rejects the complete reply. Query acquisition has its own limits. -/
+structure ViewLimits (α : Type := ViewLimit) [Inhabited α] where
   /-- Inclusive total across the sorted collection and any mapped items. -/
-  maxRows : Nat
+  maxRows : α := default
   /-- Inclusive maximum compact web JSON size in UTF-8 bytes. -/
-  maxBytes : Nat
+  maxBytes : α := default
+  deriving Repr
+
+/-- Defaults shared by application and API declarations. Only views consume
+these budgets. A query's revision always comes from its typed declaration. -/
+structure ApiDefaults where
+  /-- Omit either budget to retain the enclosing value. -/
+  viewLimits : ViewLimits := {}
+
+/-- The declaration that supplied one effective response budget. -/
+inductive LimitSource where
+  /-- Built-in HTTP profile. -/
+  | framework
+  /-- Application-wide default. -/
+  | application
+  /-- Default on the containing API. -/
+  | api (name : String)
+  /-- Local override on the named endpoint. -/
+  | endpoint (name : String)
+  deriving Inhabited, Repr, BEq
+
+private def LimitSource.describe : LimitSource → String
+  | .framework => "framework"
+  | .application => "application"
+  | .api name => s!"API '{name}'"
+  | .endpoint name => s!"endpoint '{name}'"
+
+/-- An effective budget with authoring provenance, available before encoding. -/
+structure EffectiveLimit where
+  /-- Inclusive count or size in UTF-8 bytes. -/
+  value : Nat
+  /-- Highest-precedence declaration for this field. -/
+  source : LimitSource
+  deriving Inhabited, Repr, BEq
+
+/-- Default HTTP response profile. This counts emitted items and encoded
+bytes, independent of the storage adapter's decoded-value budget. -/
+def ViewLimits.framework : ViewLimits EffectiveLimit :=
+  { maxRows := ⟨1000, .framework⟩, maxBytes := ⟨1_000_000, .framework⟩ }
+
+/-- Apply one scope without mutating siblings. Validate every explicit
+setting, including defaults shadowed by more specific declarations. -/
+def ViewLimits.overlay (base : ViewLimits EffectiveLimit) (settings : ViewLimits)
+    (source : LimitSource) : Except String (ViewLimits EffectiveLimit) := do
+  let select (field : String) (setting : ViewLimit) (inherited : EffectiveLimit) := do
+    match setting with
+    | .inheritDefault => pure inherited
+    | .cap value =>
+      unless 0 < value && value < 2^64 do
+        throw s!"{source.describe}: {field} must be a positive 64-bit view limit, got {value}"
+      pure ⟨value, source⟩
+  return { maxRows := ← select "maxRows" settings.maxRows base.maxRows
+           maxBytes := ← select "maxBytes" settings.maxBytes base.maxBytes }
 
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
@@ -852,7 +916,7 @@ inductive Endpoint where
   the signed 32-bit HTTP profile. -/
   | view {db : Catalog} {param : String} {result : Shape}
       {query : CatalogQuery db (.field param text .nil) result}
-      (name path : String) (projection : OrderedView query) (limits : ViewLimits)
+      (name path : String) (projection : OrderedView query) (limits : ViewLimits := {})
   /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/
   | http (name path : String) (handler : Handler) (responses : handler.Responses)
   /-- Standard input/output method name and the definition to execute. -/
@@ -873,6 +937,16 @@ def Endpoint.post (name path : String) (action : Mutation)
       first | exact () | fail "a command POST requires respond { case => status, ... }") : Endpoint :=
   .http name path (.mutation action) responses
 
+/-- An ordered group of protocol bindings with its own policy scope.
+API names identify authoring scopes and never prefix methods or routes. -/
+structure Api where
+  /-- Unique within an application. A single API may omit its name. -/
+  name : String := "default"
+  /-- Overrides on the application's defaults, resolved per field. -/
+  defaults : ApiDefaults := {}
+  /-- Protocol projections. Several endpoints may bind the same target. -/
+  endpoints : List Endpoint
+
 /-- One revision of a linked application. Entity state is scoped to this
 application. Only explicitly bound operations are externally reachable. -/
 structure Application where
@@ -891,8 +965,10 @@ structure Application where
   queries : List CatalogQuery.Packed := []
   /-- Named control-flow trees over the operation catalog. -/
   workflows : List Workflow.Packed := []
-  /-- Protocol projections. Several endpoints may bind the same target. -/
-  endpoints : List Endpoint
+  /-- Defaults inherited independently by every API in this application. -/
+  defaults : ApiDefaults := {}
+  /-- Ordered API declarations sharing one dispatch namespace. -/
+  apis : List Api
   /-- Reject keys the local adapter cannot address. -/
   partitionValid : Get.validPartition partition = true := by decide
 

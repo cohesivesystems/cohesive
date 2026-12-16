@@ -114,12 +114,14 @@ def fulfill : Workflow Request Outcome :=
 
 /-- Public entity routes. The POST result uses this commit's snapshot even
 when a subsequent workflow step has already changed the order. -/
-def entityApi : List Endpoint := [
-  .post "draft" "/orders" draft,
-  .get "order" "/orders/{id}" orderSummary,
-  .get "stock" "/inventory/{id}" stockSummary,
-  .action "submit" "/orders/{id}/submit" submit (.fixed ())
-    (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
+def entityApi : Api where
+  name := "entities"
+  endpoints := [
+    .post "draft" "/orders" draft,
+    .get "order" "/orders/{id}" orderSummary,
+    .get "stock" "/inventory/{id}" stockSummary,
+    .action "submit" "/orders/{id}/submit" submit (.fixed ())
+      (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
 
 /-- Shared public fields. Missing inventory fails the projection. -/
 def reservationLine (idLabel : String) :=
@@ -143,11 +145,12 @@ def availability :=
     for line in order.reservations orderBy line.id =>
       reservationLine "reservationId" line
 
-def readLimits : ViewLimits := { maxRows := 1000, maxBytes := 1_000_000 }
-
-def viewApi : List Endpoint := [
-  .view "details" "/orders/{id}/details" orderDetails readLimits,
-  .view "availability" "/orders/{id}/availability" availability readLimits ]
+def viewApi : Api where
+  name := "orders"
+  defaults := { viewLimits := { maxRows := 1000, maxBytes := 1_000_000 } }
+  endpoints := [
+    .view "details" "/orders/{id}/details" orderDetails,
+    .view "availability" "/orders/{id}/availability" availability ]
 
 /-- Public workflow replies never expose a failed compensation as a domain decision. -/
 def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
@@ -171,11 +174,13 @@ def serviceFor (revision : Nat) (process : Workflow Request Outcome) : Applicati
   entities := [orders, inventory, reservations]
   queries := [matching, submitted, details]
   workflows := [process]
-  endpoints := entityApi ++ viewApi ++ [fulfillmentApi process,
-    .jsonLines "draft" draft, .jsonLines "order" orderSummary,
-    .jsonLines "submit" submit, .jsonLines "stock" stockSummary,
-    .jsonLines "fulfill" process,
-    .jsonLines "reservation" byId ]
+  apis := [
+    entityApi, viewApi,
+    { name := "workflow", endpoints := [fulfillmentApi process] },
+    { name := "local", endpoints := [
+      .jsonLines "draft" draft, .jsonLines "order" orderSummary,
+      .jsonLines "submit" submit, .jsonLines "stock" stockSummary,
+      .jsonLines "fulfill" process, .jsonLines "reservation" byId ] } ]
 
 def service := serviceFor 17 fulfill
 
@@ -189,47 +194,48 @@ def durableService := serviceFor 18 durableFulfill
 #guard service.lower.toOption.any (·.requirements.contains .«http-admission»)
 
 private def checkView (path : String) (v : OrderedView details)
-    (limits := readLimits) :=
-  ({ service with endpoints := entityApi ++ [.view "test" path v limits] } : Application).checkLinks
+    (limits : ViewLimits := {}) :=
+  ({ service with apis := [entityApi, { endpoints := [.view "test" path v limits] }] } : Application).checkLinks
 
 #guard !(checkView "/bad" orderDetails).isOk
 #guard !(checkView "/orders/{id}" orderDetails).isOk
 #guard !(checkView "/test/{id}" { availability with columns := ⟨[]⟩ }).isOk
 #guard !(checkView "/test/{id}" { availability with columns := reservationLine "sku" }).isOk
-#guard !(checkView "/test/{id}" orderDetails { readLimits with maxBytes := 0 }).isOk
-#guard !(checkView "/test/{id}" orderDetails { readLimits with maxRows := 0 }).isOk
+#guard !(checkView "/test/{id}" orderDetails { maxBytes := 0 }).isOk
+#guard !(checkView "/test/{id}" orderDetails { maxRows := 0 }).isOk
 #guard !(checkView "/test/{id}" { orderDetails with
   parent := some ("reservations", projection details fun o => { reservations := o.id }) }).isOk
 
 private def probe (identity path : String) :=
-  ({ service with endpoints := entityApi ++ [
+  ({ service with apis := [entityApi, { endpoints := [
     .asyncWorkflow "start" "/start" fulfill {
-      identity, pollName := "result", pollPath := path, status := fun _ => some "Done" }] }
+      identity, pollName := "result", pollPath := path, status := fun _ => some "Done" }] }] }
     : Application).checkLinks
 
 #guard (probe "key" "/jobs/{id}").isOk
-#guard !({ service with endpoints := [fulfillmentApi fulfill, .jsonLines "http:fulfill" fulfill] }
+#guard !({ service with apis := [{ endpoints := [fulfillmentApi fulfill] },
+    { name := "local", endpoints := [.jsonLines "http:fulfill" fulfill] }] }
   : Application).checkLinks.isOk
 #guard !(probe "sku" "/jobs/{id}").isOk
 #guard !(probe "key" "/jobs").isOk
 #guard !(probe "key" "/orders/{id}").isOk
 #guard !(probe "key" "/jobs/../{id}").isOk
-#guard !({ service with endpoints := [fulfillmentApi durableFulfill] } : Application).checkLinks.isOk
+#guard !({ service with apis := [{ endpoints := [fulfillmentApi durableFulfill] }] } : Application).checkLinks.isOk
 
 -- None of these probes publish an inventory write route. Exercise the
 -- linker on a separately assembled API including the command refinement.
 private def checkAction (input : HttpInput Adjustment)
     (codes : ClosedResponses ReserveResult := respond { reserved => 200, insufficient => 409 }) :=
-  ({ service with endpoints := [
+  ({ service with apis := [{ endpoints := [
     .action "take" "/inventory/{id}/take" takeStock input
-      codes stockSummary .problem] }
+      codes stockSummary .problem] }] }
     : Application).checkLinks
 
 #guard (checkAction .json).isOk
 #guard (checkAction (.fixed row{ quantity := 2 })).isOk
 #guard !(checkAction (.fixed row{ quantity := maxUnits + 1 })).isOk
 #guard !(checkAction .json (respond { reserved => 200, insufficient => 200 })).isOk
-#guard !({ service with endpoints := entityApi ++ entityApi } : Application).checkLinks.isOk
+#guard !({ service with apis := [entityApi, { entityApi with name := "copy" }] } : Application).checkLinks.isOk
 #guard durableService.checkLinks.isOk
 #guard durableService.lower.toOption.any fun model =>
   model.requirements.contains .«durable-workflows» &&

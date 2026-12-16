@@ -24,7 +24,7 @@ private def inspect : Except String Bool := do
 #guard inspect.toOption == some true
 
 private def routes (endpoints : List Endpoint) : Application :=
-  { store with endpoints }
+  { store with apis := [{ endpoints }] }
 
 private def projected (ok conflict : Nat) : Endpoint :=
   .projected "submit" "/orders/{id}" submit
@@ -64,7 +64,7 @@ private def inspectProtocols : Except String Bool := do
 def queryOnly : Application :=
   { store with
     entities := [], workflows := [], queries := [Fulfillment.coverage]
-    endpoints := [.query "coverage" "/coverage" Fulfillment.coverage] }
+    apis := [{ endpoints := [.query "coverage" "/coverage" Fulfillment.coverage] }] }
 
 #guard (do
   let app ← queryOnly.lower
@@ -100,8 +100,8 @@ private def branched : Transition Order Shape.nil SubmissionResult :=
 
 #guard fails "2xx success" { store with
   workflows := [], entities := [{ orders with transitions := [.pack branched] }]
-  endpoints := [.projected "submit" "/orders/{id}" branched
-    (respond { submitted => 200, notDraft => 409 }) orderSummary] }
+  apis := [{ endpoints := [.projected "submit" "/orders/{id}" branched
+    (respond { submitted => 200, notDraft => 409 }) orderSummary] }] }
 
 -- Identical enum names from independent modules must agree even if the
 -- conflicting command is internal and no endpoint mentions the enum.

@@ -50,11 +50,11 @@ def orderServiceApp : Application where
   partition := orderRead.partition
   repository := .atomicEntity
   entities := [orders]
-  endpoints := [
+  apis := [{ endpoints := [
     .get "read" orderRead.path orderRead.query,
     .post "create" "/orders" draftOrder,
     .projected "orderService" "/orders/{id}/submit" orderService
-      (respond { submitted => 200, notDraft => 409 }) orderRead.query]
+      (respond { submitted => 200, notDraft => 409 }) orderRead.query] }]
 
 private def orderServiceModel := orders.model orderService orderServiceApp.repository
 

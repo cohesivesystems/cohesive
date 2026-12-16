@@ -128,8 +128,8 @@ def verified (plan : Interaction root cmd result publishes r) (partition : Strin
     repository := .atomicEntity
     entities := [{ «schema» := s, root := .declared root, invariant, seeds := [seed]
                    transitions := [.pack plan.start, .pack ok, .pack failed] }]
-    endpoints := [.jsonLines Wire.startMethod plan.start, .jsonLines Wire.successMethod ok,
-                  .jsonLines Wire.failureMethod failed] }
+    apis := [{ endpoints := [.jsonLines Wire.startMethod plan.start, .jsonLines Wire.successMethod ok,
+                  .jsonLines Wire.failureMethod failed] }] }
   let program ← app.verifiedPayload
   let (spec, _) ← IO.ofExcept ((link plan program).run {})
   return Lean.toJson spec

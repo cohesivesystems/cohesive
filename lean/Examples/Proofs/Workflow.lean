@@ -15,7 +15,7 @@ namespace Shipping
 /-- Recovery and cancellation belong to the process, independently of HTTP. -/
 def scheduled : Application :=
   { store with workflows := [durable],
-               endpoints := [.jsonLines "order" orderSummary] }
+               apis := [{ endpoints := [.jsonLines "order" orderSummary] }] }
 
 #guard scheduled.processModels.isOk
 #guard (Schedule.compile durable).isOk

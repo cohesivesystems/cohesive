@@ -10,9 +10,9 @@ private def storage : Application where
   partition := Benchmark.service.partition
   repository := .atomicReceipts
   entities := [orders, Benchmark.inventory, Benchmark.reservations]
-  endpoints := [.jsonLines "stock" stockSummary, .jsonLines "take" Benchmark.takeStock,
+  apis := [{ endpoints := [.jsonLines "stock" stockSummary, .jsonLines "take" Benchmark.takeStock,
     .jsonLines "release" Benchmark.putBack, .jsonLines "record" Benchmark.recordLine,
-    .jsonLines "reservation" Benchmark.byId]
+    .jsonLines "reservation" Benchmark.byId] }]
 
 #eval do
   IO.println (← storage.verifiedPayload).compress

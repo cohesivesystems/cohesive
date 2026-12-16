@@ -173,10 +173,10 @@ open Cohesive.Portable
 def reporting : Application := {
   store with
   id := "example/reporting"
-  endpoints := [
+  apis := [{ endpoints := [
     .get "summary" "/summary/{id}" orderSummary,
     .jsonLines "lookup" orderSummary
-  ]
+  ] }]
 }
 
 #eval reporting.checkLinks
@@ -234,7 +234,7 @@ distinct names. Ambiguous routes within a method fail during linking.
 
 Use `.asyncWorkflow` to declare the start and poll routes together. The
 [fulfillment example](Examples/Benchmark.lean) registers the same workflow
-in `workflows` and exposes this endpoint in `endpoints`.
+in `workflows` and exposes this endpoint in its workflow API.
 
 ```lean
 def fulfillmentApi (process : Workflow Request Outcome) : Endpoint :=
@@ -294,11 +294,12 @@ def availability :=
     for line in order.reservations orderBy line.id =>
       reservationLine "reservationId" line
 
-def readLimits : ViewLimits := { maxRows := 1000, maxBytes := 1_000_000 }
-
-def viewApi : List Endpoint := [
-  .view "details" "/orders/{id}/details" orderDetails readLimits,
-  .view "availability" "/orders/{id}/availability" availability readLimits ]
+def viewApi : Api where
+  name := "orders"
+  defaults := { viewLimits := { maxRows := 1000, maxBytes := 1_000_000 } }
+  endpoints := [
+    .view "details" "/orders/{id}/details" orderDetails,
+    .view "availability" "/orders/{id}/availability" availability ]
 ```
 
 The type of `orderDetails` is `OrderedView details`. Both named views
@@ -332,25 +333,23 @@ def composed := view details fun o => {
 
 Use `.getView` to write either shape directly at the endpoint. The
 [Lean examples](Examples/Proofs/Navigation.lean) prove that the following
-list equals `viewApi` by reflexivity. The same limits apply to each response.
+list equals `viewApi.endpoints` by reflexivity. Bind it in the same API to
+inherit the same response limits.
 
 ```lean
 def inlineApi : List Endpoint := [
-  .getView "details" "/orders/{id}/details" details readLimits fun order => {
+  .getView "details" "/orders/{id}/details" details fun order => {
     id := order.id
     status := order.status
     reservations := for line in order.reservations orderBy line.id =>
       reservationLine "id" line
   },
-  .getView "availability" "/orders/{id}/availability" details readLimits fun order =>
+  .getView "availability" "/orders/{id}/availability" details fun order =>
     for line in order.reservations orderBy line.id =>
       reservationLine "reservationId" line ]
 ```
 
-**Migrating from the earlier syntax** — remove the query argument from
-`.view` and keep it on the view definition. Move the trailing `maxRows` and
-`maxBytes` into a `ViewLimits` value. Supply it last to `.view` or before
-`fun` in `.getView`. To return the array alone, start the body with `for`.
+To return the array alone, start the body with `for`.
 The current profile supports one ordered collection, optionally inside a
 record. The public views require stock with `line.stock!.available`.
 Selecting `line.stock?.available` instead would return null on absence.
@@ -358,6 +357,53 @@ A missing order returns an empty 404. An existing order without reservations
 returns an object with `reservations: []` for details and `[]` for availability.
 Both endpoints require the receipt deployment profile.
 See [view limits and TypeScript](../rust/examples/fulfillment/README.md#order-details-and-availability).
+
+### API defaults and overrides
+
+An `Api` groups endpoints in declaration order. Application defaults apply
+across APIs. Each API can set its own defaults, and each view can override
+either limit. For example, use a 500-row cap on availability while retaining
+the API's 1,000,000-byte budget. The details endpoint inherits both values.
+
+```lean
+def ordersApi : Api where
+  name := "orders"
+  defaults := { viewLimits := { maxRows := 1000, maxBytes := 1_000_000 } }
+  endpoints := [
+    .view "details" "/orders/{id}/details" orderDetails,
+    .view "availability" "/orders/{id}/availability" availability
+      (limits := { maxRows := 500 }) ]
+
+def exampleApp : Application :=
+  { Benchmark.service with
+    defaults := { viewLimits := { maxRows := 200 } }
+    apis := [Benchmark.entityApi, ordersApi] }
+
+#eval exampleApp.explainViewLimits "availability"
+```
+
+The result identifies `500` from endpoint `availability` and `1_000_000`
+from API `orders`. The same `(limits := { ... })` goes before `fun` for
+inline GETs. Each field uses the first supplied value in this order.
+
+1. Endpoint override
+2. API default
+3. Application default
+4. Framework HTTP profile of 1,000 emitted items and 1,000,000 encoded bytes
+
+A default can be raised or lowered. It is not a hard ceiling. Lean rejects
+explicit zero and values above 2⁶⁴ − 1 even when shadowed. Limits apply
+only to view responses. They do not change query acquisition, operation
+revisions or the authority to invoke a query. Use `checkLinks` for full
+validation. The explanation checks policy scopes and view names only.
+
+**Migration** — replace `endpoints := routes` on an application with
+`apis := [{ endpoints := routes }]`. Give each API a unique, nonblank name
+when composing several. An omitted name defaults to `"default"`. Order is
+preserved across groups. API names do not prefix paths or client methods.
+Existing duplicate route, method and workflow checks span all APIs.
+Only the effective budgets enter the portable endpoint, so moving an
+unchanged setting between scopes preserves artifact identity.
 
 ### How paths work
 
@@ -1060,9 +1106,9 @@ def markReleasedApp : Application where
   partition := "west"
   repository := .atomicEntity
   entities := [reservations]
-  endpoints := [
+  apis := [{ endpoints := [
     .decision "markReleased" "/partitions/{partition}/reservations/{id}/mark-released" markReleased
-      (respond { marked => 200, alreadyMarked => 409 })]
+      (respond { marked => 200, alreadyMarked => 409 })] }]
 ```
 
 The invariant bounds the quantity copied into the release event. The browser
