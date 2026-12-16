@@ -232,9 +232,10 @@ distinct names. Ambiguous routes within a method fail during linking.
 
 ### Choose a transaction boundary
 
-[Transaction scopes](design/Transactions.md) covers `Workflow.atomic`, explicit
-abort branches and `dataImport` grouping. See [atomic fulfillment](Examples/Atomic.lean)
-and [batched stock reservations](Examples/Batched.lean) for runnable deployments.
+Use [one transaction](Examples/Atomic.lean) for the entire workflow or
+[separate atomic blocks](Examples/Scoped.lean) for independently committed
+steps. [Transaction scopes](design/Transactions.md) explains typed aborts,
+post-rollback handlers and [batched imports](Examples/Batched.lean).
 
 ### Admit a workflow and poll its result
 

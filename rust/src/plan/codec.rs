@@ -1200,6 +1200,8 @@ pub(in crate::plan) mod process {
     pub(crate) enum Flow {
         #[serde(rename = "advance")]
         Advance,
+        #[serde(rename = "atomic")]
+        Atomic(Isolation, Box<Self>, Box<Self>),
         #[serde(rename = "choice")]
         Choice(Expr<String>, Box<Self>, Box<Self>),
         #[serde(rename = "fail")]
@@ -1236,6 +1238,8 @@ pub(in crate::plan) mod process {
         Perform(Task, Box<Self>, Box<Self>),
         #[serde(rename = "return")]
         Return(String),
+        #[serde(rename = "rollback")]
+        Rollback(String, Box<Self>),
         #[serde(rename = "durableCut")]
         DurableCut { resume: Continuation },
         #[serde(rename = "timer")]

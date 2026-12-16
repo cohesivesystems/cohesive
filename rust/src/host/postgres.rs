@@ -592,9 +592,9 @@ impl PostgresApplication {
             return Err("invalid workflow instance".into());
         }
         let request = w.bind(&self.app, object(args.clone())?)?;
-        if let Some(isolation) = w.atomic_isolation {
+        if w.atomic_isolation.is_some() || !w.scopes.is_empty() {
             return self
-                .atomic_workflow(isolation, instance, method, &args, &request)
+                .atomic_workflow(w.atomic_isolation, instance, method, &args, &request)
                 .await;
         }
         // Unscoped invocations must publish the claim before the first read.

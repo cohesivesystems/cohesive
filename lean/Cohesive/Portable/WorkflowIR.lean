@@ -106,6 +106,10 @@ instance : BEq ChildCase where
 /-- One activation. The result schema indexes every authored terminal,
 including failures, cardinality exits and child rejection mappings. -/
 inductive Flow (result : EnumSchema) where
+  /-- Commit the body's normal fallthrough before entering the successor. -/
+  | atomic (isolation : Isolation) (body next : Flow result)
+  /-- Roll back before entering the handler specialized to this declared reason. -/
+  | rollback (reason : Case result) (handler : Flow result)
   /-- Bind a complete ordered query result once. -/
   | fetch (name : String) (query : Ref) (args : Arguments) (next : Flow result)
   /-- Return the given case on an empty bag. -/
@@ -134,6 +138,13 @@ inductive Flow (result : EnumSchema) where
   /-- End the activation with an instruction and its named outgoing edges. -/
   | effect (instruction : Effect)
   deriving BEq
+
+/-- Find lexical transactions in the serial profile, including handler paths. -/
+def Flow.hasScopes : Flow result → Bool
+  | .atomic .. => true
+  | .perform _ a b | .choice _ a b | .matchText _ _ a b => a.hasScopes || b.hasScopes
+  | .rollback _ h => h.hasScopes
+  | _ => false
 
 /-- Semantics compared when linking a workflow reference. No authoring
 closures, source locations, endpoint names or serialized nodes are retained. -/

@@ -223,7 +223,7 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
   -- under repeatable read and serializable isolation. This profile cannot
   -- then guarantee a fresh observation after waiting for the prior writer.
   let fixedSnapshot := (d.application.workflows.any fun
-    | .pack w => w.atomicIsolation?.any (· != .readCommitted)) ||
+    | .pack w => w.isolations.any (· != .readCommitted)) ||
     i.imports.any (fun m => m.scope?.any (·.isolation != .readCommitted))
   let checks : List (Gap × Bool) := [
     (.invalidIdentity, i.id.trimAscii.isEmpty || i.revision == 0 || i.revision >= 2^53),
@@ -325,7 +325,7 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
       let parts := if c.components == [.fixed c.scope] then [.scope] else c.components
       if (r matches .postgres _) && parts == [.scope] then none
       else some (Placement.mk c.subject c.resource parts c.independent)
-  if d.application.workflows.any (fun | .pack w => w.atomicIsolation?.isSome) then
+  if d.application.workflows.any (fun | .pack w => !w.isolations.isEmpty) then
     unless d.infrastructure.processes matches .hostLocal do
       throw "atomic workflows require host-local admission without a step journal"
     if routes.any (fun (_, r) => r matches .cosmos _) then

@@ -412,6 +412,10 @@ abbrev Workflow.Focus (input row : Shape) := Shape.field "$row" (object row) inp
 /-- Structured control flow. Each fork owns exactly one reciprocal join.
 External instructions resume through explicit labels in the same workflow. -/
 inductive Workflow.Body : Shape → EnumSchema → Type where
+  /-- Local transaction. Advancing commits before starting the continuation. -/
+  | atomic (isolation : IR.Isolation) (body next : Body input result) : Body input result
+  /-- Leave the transaction on a typed decline and run a terminal handler outside it. -/
+  | rollback (reason : Case result) (handler : Body input result) : Body input result
   /-- Acquire the complete ordered bag once and retain it for the continuation. -/
   | fetch {db : Catalog} {params row : Shape} (name : String) (query : CatalogQuery db params row)
       (args : Expr input .nil (object params)) (next : Body input result) : Body input result
@@ -478,6 +482,38 @@ structure Workflow (input : Schema) (result : EnumSchema) where
 and an authored failure rolls back, independently of the outcome token. -/
 def Workflow.atomic (isolation : IR.Isolation) (w : Workflow input result) : Workflow input result :=
   { w with atomicIsolation? := some isolation }
+
+private def Workflow.Body.isolations : Body i r → List IR.Isolation
+  | .atomic level body next => level :: (body.isolations ++ next.isolations)
+  | .perform _ a b | .choice _ a b | .matchText _ _ a b | .parallel _ _ _ a b =>
+    a.isolations ++ b.isolations
+  | .rollback _ h | .fetch _ _ _ h | .nonempty _ _ _ h => h.isolations
+  | .one _ _ _ _ h => h.isolations
+  | .forEach _ _ _ a b => a.isolations ++ b.isolations
+  | _ => []
+
+/-- Isolation demands of this invocation, including every possible branch. -/
+def Workflow.isolations (w : Workflow input result) : List IR.Isolation :=
+  w.atomicIsolation?.toList ++ w.body.isolations ++ w.continuations.flatMap (·.2.isolations)
+
+-- Only a lexical block may fall through or transfer to a post-rollback handler.
+-- The invocation-wide transaction additionally owns the workflow claim.
+private def Workflow.Body.serial (inside : Bool) : Body i r → Bool
+  | .done _ | .fail _ => true
+  | .advance => inside
+  | .atomic _ body next => !inside && body.serial true && next.serial false
+  | .rollback _ handler => inside && handler.serial false
+  | .perform (.read _ _ (some _)) .. => false
+  | .perform _ a b | .choice _ a b | .matchText _ _ a b => a.serial inside && b.serial inside
+  | _ => false
+
+/-- Check all atomic paths before linking or exposing effects in the reference interpreter. -/
+def Workflow.checkScopes (w : Workflow input result) : Except String Unit := do
+  if w.isolations.isEmpty then return
+  unless w.durability == .optional && w.recovery == .ephemeral && w.continuations.isEmpty &&
+      w.finalizer.isNone && w.body.serial false &&
+      (w.atomicIsolation?.isNone || w.body.isolations.isEmpty) do
+    throw "atomic workflow requires non-nested finite serial scopes without suspension or recovery"
 
 /-- One effect requested from a Lean interpreter. -/
 inductive Workflow.Step where
@@ -562,6 +598,9 @@ private def Workflow.checkInput (s : Schema) (request : Record s.shape) : Except
 -- Row-derived keys and payloads become available only after a complete read.
 private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Record i) (inParallelRow : Bool) :
     Workflow.Body i result → Except String (List Access)
+  | .atomic _ body next => do
+    return (← checkBody request inParallelRow body) ++ (← checkBody request inParallelRow next)
+  | .rollback _ handler => checkBody request inParallelRow handler
   | .done _ | .fail _ | .advance => pure []
   | .fetch _ _ _ next | .nonempty _ _ _ next => checkBody request inParallelRow next
   | .forEach _ _ policy _ next => do
@@ -595,6 +634,7 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
 /-- Validate all local inputs and potential cross-branch write conflicts
 without invoking any adapter. Local forks may share read-only rows. -/
 def Workflow.preflight (w : Workflow input result) (request : Record input.shape) : Except String Unit := do
+  w.checkScopes
   checkInput input request
   unless w.durability == .optional && w.recovery == .ephemeral && w.finalizer.isNone && w.continuations.isEmpty do
     throw "workflow requires a scheduler"
@@ -632,14 +672,17 @@ schedule. An adapter exception exits the process without taking a rejection edge
 The reference interpreter rejects durable instructions before executing them.
 `onKeyedBatch` observes the binding and original positions after a keyed
 batch drains, including a domain rejection. It does not run on a fault. -/
-def Workflow.run [Monad m] [MonadExceptOf String m] (w : Workflow input result) (partition : String)
+private def Workflow.interpret [Monad m] [MonadExceptOf String m] (beginScope : Option (m (m Unit))) (w : Workflow input result) (partition : String)
     (request : Record input.shape) (step : Step → m Bool)
     (read : Reader m := fun _ _ _ => throwThe String "missing workflow query reader")
     (onKeyedBatch : String → Array Nat → m Unit := fun _ _ => pure ()) :
     m (Terminal result) := do
-  if w.atomicIsolation?.isSome then throwThe String "atomic workflow requires a transaction interpreter"
+  if !w.isolations.isEmpty && beginScope.isNone then throwThe String "atomic workflow requires a transaction interpreter"
   ofExcept (w.preflight request)
-  let some result ← go request {} w.body | throwThe String "advance outside iteration"
+  let rollback ← match w.atomicIsolation?, beginScope with
+    | some _, some save => save
+    | _, _ => pure (pure ())
+  let some result ← go rollback request {} w.body | throwThe String "advance outside iteration"
   return result
 where
   perform {i : Shape} (x : Record i) : Task i → m Bool
@@ -649,21 +692,31 @@ where
     | .invoke op k expr => step (.call op ⟨partition, k.read x⟩ (expr.eval x ()))
   -- Only the heterogeneous store erases row types. The linker verifies every
   -- consumer refers to the exact producer. Reusing a name never re-runs SQL.
-  observation (bags : Std.TreeMap String (List Json)) (name : String) : m (List Json) := do
+  observation (bags : Std.TreeMap String (List Json) compare) (name : String) : m (List Json) := do
     let some data := bags[name]? | throwThe String s!"unbound query result '{name}'"
     return data
-  go {i : Shape} {result : EnumSchema} (x : Record i) (bags : Std.TreeMap String (List Json)) :
+  go {i : Shape} {result : EnumSchema} (undo : m Unit) (x : Record i) (bags : Std.TreeMap String (List Json) compare) :
       Body i result → m (Option (Terminal result))
     | .advance => pure none
     | .done value => pure (some ⟨value, false⟩)
-    | .fail value => pure (some ⟨value, true⟩)
+    | .fail value => do
+      undo
+      return some ⟨value, true⟩
+    | .atomic _ body next => do
+      let some save := beginScope | throwThe String "missing transaction interpreter"
+      if let some exit ← go (← save) x bags body then return some exit
+      go undo x bags next
+    | .rollback _ handler => do
+      if beginScope.isNone then throwThe String "rollback outside an atomic block"
+      undo
+      go (pure ()) x bags handler
     | .fetch (row := row) name q args next => do
       let rows ← read q partition (args.eval x ())
-      go x (bags.insert name (rows.map (encode row))) next
+      go undo x (bags.insert name (rows.map (encode row))) next
     | .nonempty name _ empty next => do
       let data ← observation bags name
       if data.isEmpty then return some ⟨empty, false⟩
-      go x bags next
+      go undo x bags next
     | .one (row := row) name _ empty multiple next => do
       let data ← observation bags name
       match data with
@@ -671,7 +724,7 @@ where
       | [item] =>
         let value ← ofExcept (decode row item)
         discard <| ofExcept (checkBody (value, x) false next)
-        go (value, x) bags next
+        go undo (value, x) bags next
       | _ => return some ⟨multiple, false⟩
     | .forEach (row := row) name _ policy action next => do
       let data ← observation bags name
@@ -692,7 +745,7 @@ where
         let mut outcome := none
         let mut fault := none
         for value in batch do
-          let exit ← tryCatchThe String (Except.ok <$> go (value, x) bags action)
+          let exit ← tryCatchThe String (Except.ok <$> go undo (value, x) bags action)
             (fun error => pure (.error error))
           match exit with
           | .error error => fault := fault.orElse fun _ => some error
@@ -719,33 +772,43 @@ where
             if let some exit ← runBatch batch then return some exit
             batch := #[]
         if let some exit ← runBatch batch then return some exit
-      go x bags next
+      go undo x bags next
     | .invokeProcess _ entry _ _ args accepted rejected next => do
-      let some child ← go (args.eval x ()) {} entry | throwThe String "child did not terminate"
+      let some child ← go undo (args.eval x ()) {} entry | throwThe String "child did not terminate"
       if child.failed || child.outcome.wire != accepted.wire then return some ⟨rejected, false⟩
-      go x bags next
-    | .perform task yes no => do if ← perform x task then go x bags yes else go x bags no
-    | .choice test yes no => if test.eval x () then go x bags yes else go x bags no
-    | .matchText key pattern yes no => if key.read x == pattern then go x bags yes else go x bags no
+      go undo x bags next
+    | .perform task yes no => do if ← perform x task then go undo x bags yes else go undo x bags no
+    | .choice test yes no => if test.eval x () then go undo x bags yes else go undo x bags no
+    | .matchText key pattern yes no => if key.read x == pattern then go undo x bags yes else go undo x bags no
     | .effect _ => throwThe String "workflow requires a process adapter"
     | .parallel branches _ join yes no => do
       let mut count := 0
       for b in branches.mergeSort (fun a b => a.id ≤ b.id) do
         if (← b.tasks.allM (perform x)) then count := count + 1
-      if count >= join.mode.threshold branches.length then go x bags yes else go x bags no
+      if count >= join.mode.threshold branches.length then go undo x bags yes else go undo x bags no
 
-/-- Reference execution on one immutable snapshot. Reads and commands
-share provisional state. A failed terminal restores the entry state.
-Adapter errors yield no publishable state. Concurrency is outside this oracle. -/
+/-- Execute an unscoped workflow. A transactional program requires `runAtomic`. -/
+def Workflow.run [Monad m] [MonadExceptOf String m] (w : Workflow input result) (partition : String)
+    (request : Record input.shape) (step : Step → m Bool)
+    (read : Reader m := fun _ _ _ => throwThe String "missing workflow query reader")
+    (onKeyedBatch : String → Array Nat → m Unit := fun _ _ => pure ()) :
+    m (Terminal result) :=
+  interpret none w partition request step read onKeyedBatch
+
+/-- Each block takes a private snapshot of the state reached so far.
+An explicit abort restores that snapshot before its handler runs.
+This oracle reports adapter errors without a state. Live tests cover the
+persisted prefix after faults, cancellation and concurrent observations. -/
 def Workflow.runAtomic {σ : Type} (w : Workflow input result) (partition : String)
     (request : Record input.shape) (initial : σ)
     (step : Step → StateT σ (Except String) Bool)
     (read : Reader (StateT σ (Except String)) := fun _ _ _ => throw "missing workflow query reader") :
     Except String (Terminal result × σ) := do
-  unless w.atomicIsolation?.isSome do throw "expected an atomic workflow"
-  let localWorkflow := { w with atomicIsolation? := none }
-  let (exit, provisional) ← (localWorkflow.run partition request step read).run initial
-  return (exit, if exit.failed then initial else provisional)
+  if w.isolations.isEmpty then throw "expected an atomic workflow"
+  let save : StateT σ (Except String) (StateT σ (Except String) Unit) := do
+    let before ← get
+    return set before
+  (interpret (some save) w partition request step read).run initial
 
 /-- Keep each workflow's own indices when collecting heterogeneous definitions. -/
 inductive Workflow.Packed where

@@ -20,6 +20,16 @@ def exercise(binaries, tmp):
     with temporary_postgres("postgres:17-alpine") as (url, _):
         qualify("live_atomic_process", url, build("Atomic"))
 
+    with temporary_postgres("postgres:17-alpine") as (url, _):
+        scoped = build("Scoped")
+        qualify("live_lexical_scopes", url, scoped)
+        report = json.loads(subprocess.check_output(
+            [binaries / "cohesive-runtime", "inspect-infra", scoped], timeout=15,
+            env=dict(os.environ, COHESIVE_RESOURCE_primary=url)))
+        target = json.loads(scoped.read_bytes())["model"]["program"]["workflows"][0][0]
+        assert report["deployment"]["atomicWorkflows"] == [
+            [target, "snapshot"], [target, "serializable"]]
+
     initial = build("BenchmarkDeployment")
     batches = build("Batched")
     delivery = build("Import")
@@ -94,7 +104,7 @@ def exercise(binaries, tmp):
         assert stock() == "10\n5"
         assert sql("SELECT instance FROM cohesive.receipts ORDER BY instance") == "1\n3"
 
-    print("Atomic workflow, document validation, row, batch and partition scopes passed")
+    print("Atomic workflow, lexical scopes, document validation, row, batch and partition scopes passed")
 
 
 if __name__ == "__main__":

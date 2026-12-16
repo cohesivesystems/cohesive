@@ -1,8 +1,9 @@
 # Durable fulfillment
 
-For a single transaction across a finite workflow or an import group, see
-[transaction scopes](../lean/design/Transactions.md). The recovery protocol
-below commits individual steps and can resume after an interruption.
+For whole workflows, lexical blocks and import groups, see
+[transaction scopes](../lean/design/Transactions.md). An interrupted workflow
+with lexical blocks can retain a committed prefix and an incomplete claim.
+The journal protocol below covers individual steps and rejects atomic blocks.
 
 An HTTP client can keep its original polling URL across a host crash.
 The [application](../lean/Examples/Benchmark.lean) declares the minimum

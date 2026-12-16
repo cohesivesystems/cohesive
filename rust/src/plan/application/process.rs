@@ -2,6 +2,7 @@
 //! are admitted before execution. A task references one immutable catalog slot.
 mod waits;
 use super::{Action, Application, Linker, Target};
+use crate::plan::codec::Isolation;
 use crate::plan::journal::Wait;
 #[cfg(unix)]
 use crate::plan::journal::{ChildRequest, ChildStep};
@@ -45,12 +46,15 @@ pub(in crate::plan) fn dependencies(
                 calls.insert((Kind::Workflow, child));
                 return;
             }
-            Flow::Nonempty(_, _, next) | Flow::One(_, _, _, next) => return visit(*next, calls),
+            Flow::Rollback(_, next) | Flow::Nonempty(_, _, next) | Flow::One(_, _, _, next) => {
+                return visit(*next, calls);
+            }
             Flow::Perform(action, yes, no) => {
                 calls.insert(task(action));
                 (yes, no)
             }
-            Flow::Choice(_, yes, no)
+            Flow::Atomic(_, yes, no)
+            | Flow::Choice(_, yes, no)
             | Flow::Match(_, _, yes, no)
             | Flow::ForEach(_, _, yes, no) => (yes, no),
             Flow::Fork { branches, join, .. } => {
@@ -136,6 +140,14 @@ enum Test {
 }
 
 enum Node {
+    Atomic {
+        isolation: Isolation,
+        // Slots belong to this body alone. Handler operations run after rollback.
+        subjects: Vec<usize>,
+        body: Box<Self>,
+        next: Box<Self>,
+    },
+    Rollback(Box<Self>),
     Wait(Box<Wait<usize>>),
     // Sole action of a keyed row. The step carries the compiled input
     // projection, while the journal controls dispatch and joining.
@@ -169,7 +181,8 @@ enum Node {
 }
 
 pub(crate) struct Prepared {
-    pub(crate) atomic_isolation: Option<crate::plan::codec::Isolation>,
+    pub(crate) atomic_isolation: Option<Isolation>,
+    pub(crate) scopes: Vec<Isolation>,
     pub(in crate::plan) input: Shape,
     pub(in crate::plan) refinements: validation::Refinements,
     validation: Option<validation::Prepared>,
@@ -197,6 +210,8 @@ struct Compiler<'a> {
     input: &'a Shape,
     bindings: BTreeMap<String, usize>,
     scope: Scope,
+    scopes: Vec<Isolation>,
+    active: Option<Vec<usize>>,
     steps: Vec<Step>,
     outcomes: BTreeSet<String>,
     can_fail: bool,
@@ -208,6 +223,8 @@ impl<'a> Compiler<'a> {
             linker,
             input,
             scope,
+            scopes: vec![],
+            active: None,
             bindings: BTreeMap::new(),
             steps: vec![],
             outcomes: BTreeSet::new(),
@@ -301,6 +318,11 @@ impl<'a> Compiler<'a> {
                 (i, Some(self.key(&key)?), Some(row))
             }
         };
+        if key.is_some()
+            && let Some(slots) = &mut self.active
+        {
+            slots.push(self.steps.len());
+        }
         self.steps.push(Step {
             operation,
             key,
@@ -393,6 +415,7 @@ impl<'a> Compiler<'a> {
             steps: child.steps,
             outcomes: child.outcomes.into_iter().collect(),
             atomic_isolation: None,
+            scopes: vec![],
             can_fail: child.can_fail,
             entry,
             input,
@@ -409,6 +432,28 @@ impl<'a> Compiler<'a> {
     fn flow(&mut self, flow: Flow) -> Check<Node> {
         let failed = matches!(flow, Flow::Fail(_));
         let (test, yes, no) = match flow {
+            Flow::Atomic(isolation, body, next) => {
+                if self.scope != Scope::Request || self.active.is_some() {
+                    return Err("atomic block requires a non-nested serial request".into());
+                }
+                self.scopes.push(isolation);
+                self.active = Some(Vec::new());
+                let body = Box::new(self.flow(*body)?);
+                let subjects = self.active.take().ok_or("missing atomic scope")?;
+                return Ok(Node::Atomic {
+                    isolation,
+                    subjects,
+                    body,
+                    next: Box::new(self.flow(*next)?),
+                });
+            }
+            Flow::Rollback(reason, handler) => {
+                let subjects = self.active.take().ok_or("rollback outside atomic block")?;
+                self.outcomes.insert(reason);
+                let handler = self.flow(*handler)?;
+                self.active = Some(subjects);
+                return Ok(Node::Rollback(Box::new(handler)));
+            }
             Flow::DurableCut { resume } => return self.wait(Wait::checkpoint(resume)),
             Flow::Timer { due_at, next } => {
                 return self.wait(Wait::timer(self.input, due_at, next));
@@ -417,7 +462,9 @@ impl<'a> Compiler<'a> {
                 return self.wait(Wait::signal(self.input, clauses, policy));
             }
             Flow::Advance => {
-                if !matches!(self.scope, Scope::Iteration | Scope::ParallelRow) {
+                if self.active.is_none()
+                    && !matches!(self.scope, Scope::Iteration | Scope::ParallelRow)
+                {
                     return Err("advance outside iteration".into());
                 }
                 return Ok(Node::Advance);
@@ -631,10 +678,14 @@ impl Process {
             return Err("workflow terminal cases do not match the result contract".into());
         }
         let Compiler {
-            steps, can_fail, ..
+            steps,
+            can_fail,
+            scopes,
+            ..
         } = compiler;
         let program = Prepared {
             atomic_isolation: self.atomic_isolation,
+            scopes,
             input: self.input,
             refinements,
             validation,
@@ -644,7 +695,10 @@ impl Process {
             entry,
             blocks,
         };
-        if program.atomic_isolation.is_some() {
+        if program.atomic_isolation.is_some() && !program.scopes.is_empty() {
+            return Err("nested atomic workflows are unsupported".into());
+        }
+        if program.atomic_isolation.is_some() || !program.scopes.is_empty() {
             if scope != Scope::Request || self.durability.is_some() {
                 return Err("atomic workflows require one ephemeral attempt".into());
             }
@@ -905,10 +959,28 @@ pub(crate) struct Request<'a> {
     overrides: BTreeMap<usize, Row>,
 }
 
-// The interpreter owns control flow. Only the storage call changes when a
-// nonblocking repository replaces the in-memory index. The step slot is stable
-// within one compiled workflow and identifies a receipt for a non-looping task.
+// A storage fault drops the active transaction. Only a normal decision can
+// explicitly commit or roll back before following another control edge.
+#[derive(Clone, Copy)]
+pub(crate) enum TransactionEnd {
+    Commit,
+    Rollback,
+}
+
+// The interpreter owns control flow. The step slot is stable within one
+// compiled workflow and identifies a receipt for a non-looping task.
 pub(crate) trait StepExecutor<E>: Sync {
+    fn begin(
+        &self,
+        _isolation: Isolation,
+        _subjects: Vec<(usize, &str)>,
+    ) -> impl Future<Output = Check<()>> + Send {
+        std::future::ready(Err("atomic block requires a transaction interpreter".into()))
+    }
+    fn finish(&self, _end: TransactionEnd) -> impl Future<Output = Check<()>> + Send {
+        std::future::ready(Err("missing transaction interpreter".into()))
+    }
+
     fn immediate(&self) -> bool;
 
     // The interpreter, including local journal execution, owns branching.
@@ -957,7 +1029,9 @@ impl Prepared {
         let mut pending = vec![&self.entry];
         while let Some(node) = pending.pop() {
             match node {
-                Node::Exit { .. } => (),
+                Node::Atomic { body, next, .. } => pending.extend([body.as_ref(), next.as_ref()]),
+                Node::Rollback(handler) => pending.push(handler),
+                Node::Advance | Node::Exit { .. } => (),
                 Node::Decide(Test::Task(_) | Test::Predicate(_), yes, no) => {
                     pending.extend([yes.as_ref(), no.as_ref()]);
                 }
@@ -1068,6 +1142,11 @@ impl<'a> Request<'a> {
 
     fn check_groups(&self, app: &Application, node: &Node) -> Check<()> {
         let (test, yes, no) = match node {
+            Node::Atomic { body, next, .. } => {
+                self.check_groups(app, body)?;
+                return self.check_groups(app, next);
+            }
+            Node::Rollback(handler) => return self.check_groups(app, handler),
             Node::Decide(test, yes, no) => (test, yes, no),
             Node::Fetch(_, next) | Node::ForEach { next, .. } => {
                 return self.check_groups(app, next);
@@ -1143,8 +1222,8 @@ impl<'a> Request<'a> {
             .expect("top-level workflow exit"))
     }
 
-    // Only a row action can advance without returning an outcome. Nested
-    // acquisition or traversal inside an action is rejected at admission.
+    // A row action advances to the next row. A lexical transaction
+    // intercepts its own advance and resumes after the commit.
     pub(crate) async fn walk<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
         &self,
         app: &Application,
@@ -1194,13 +1273,59 @@ impl<'a> Request<'a> {
             }
         };
         let mut bags = BTreeMap::new();
+        // Admission rules out nesting. The only saved control state is the
+        // next statement after the active block. A fault drops the session.
+        let mut after_commit: Option<&Node> = None;
         loop {
             match node {
+                Node::Atomic {
+                    isolation,
+                    subjects,
+                    body,
+                    next,
+                } => {
+                    let keys = subjects
+                        .iter()
+                        .filter_map(|i| {
+                            let step = &self.program.steps[*i];
+                            step.key
+                                .map(|k| (app.ops[step.operation].root, self.key(k)))
+                        })
+                        .collect();
+                    apply.begin(*isolation, keys).await.map_err(invalid)?;
+                    after_commit = Some(next);
+                    node = body;
+                }
+                Node::Rollback(handler) => {
+                    apply
+                        .finish(TransactionEnd::Rollback)
+                        .await
+                        .map_err(invalid)?;
+                    after_commit = None;
+                    node = handler;
+                }
+                Node::Advance => {
+                    let Some(next) = after_commit.take() else {
+                        return Ok(Stop::Finished(None));
+                    };
+                    apply
+                        .finish(TransactionEnd::Commit)
+                        .await
+                        .map_err(invalid)?;
+                    node = next;
+                }
                 Node::Exit { outcome, failed } => {
+                    if after_commit.is_some() {
+                        let end = if *failed {
+                            TransactionEnd::Rollback
+                        } else {
+                            TransactionEnd::Commit
+                        };
+                        apply.finish(end).await.map_err(invalid)?;
+                    }
                     return Ok(Stop::Finished(Some((outcome, *failed))));
                 }
                 Node::Wait(wait) => return Ok(Stop::Waiting(wait)),
-                Node::Advance => return Ok(Stop::Finished(None)),
                 Node::Child { .. } => {
                     return Err(invalid("child requires journal dispatch".into()));
                 }

@@ -99,7 +99,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
     if !q.definition.enums.isEmpty then tags := tags.insert .enums
   for w in d.workflows do
     tags := (tags.insert .workflows).insert .enums
-    if w.definition.atomicIsolation.isSome then tags := tags.insert .«atomic-workflows»
+    if w.definition.atomicIsolation.isSome || w.definition.entry.hasScopes then tags := tags.insert .«atomic-workflows»
     if w.definition.durability == .required then tags := tags.insert .«durable-workflows»
     if !w.definition.input.fields.isEmpty then tags := tags.insert .refinements
   for endpoint in d.endpoints do

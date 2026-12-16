@@ -1,4 +1,4 @@
-import Examples.Shared.LocalInfra
+import Examples.Scoped
 open Cohesive Cohesive.Portable Cohesive.Storage Benchmark
 open scoped Cohesive.RelationSyntax
 
@@ -44,4 +44,66 @@ private def observe (rollback : Bool) :=
 
 #guard observe false == some (false, 1)
 #guard observe true == some (true, 0)
+
+open scoped Cohesive.WorkflowSyntax
+
+-- Use the same request, decisions, outcomes and committed command sequence
+-- as the PostgreSQL conformance test. The provisional creation must disappear
+-- before the handler observes the previously committed stock reservation.
+private def traceScope (decline : String) :=
+  (scopedFulfill.runAtomic "local" ("closed", "A", 3, ()) ([] : List String) fun
+    | .existsRow .. => pure true
+    | .call op _ _ => do
+      modify (· ++ [op.id])
+      return op.id != decline).toOption.map fun (exit, calls) => (exit.outcome.wire, exit.failed, calls)
+
+#guard traceScope submit.id == some ("OrderRejected", false, [takeStock.id, putBack.id])
+#guard traceScope recordLine.id == some ("ReservationConflict", false, [takeStock.id, putBack.id])
+#guard traceScope takeStock.id == some ("InsufficientStock", true, [])
+#guard (scopedFulfill.runAtomic "local" ("draft", "A", 0, ()) (0 : Nat) (fun _ => do
+  modify (· + 1)
+  return true)).toOption.any fun (exit, n) => exit.failed && exit.outcome.id == "invalid" && n == 1
+#guard scopedFulfill.isolations == [.snapshot, .serializable]
+#guard (serviceFor 18 scopedFulfill).lower.toOption.any fun a => a.requirements.contains .«atomic-workflows»
+#guard (serviceFor 18 (Workflow.atomic .snapshot scopedFulfill)).lower.toOption.isNone
+#guard (serviceFor 18 {scopedFulfill with durability := .required}).lower.toOption.isNone
+#guard (scopedFulfill.run (m := Except String) "local" ("closed", "A", 3, ())
+  (fun _ => pure true)).toOption.isNone
+
+private def scopedRead : Workflow (shape { sku : text }) single :=
+  workflow "test/scoped" 1 fun input => do
+    atomic .readCommitted do
+      require exists stockSummary(input.sku) else abort .done
+    require exists stockSummary(input.sku) else .done
+    atomic .serializable do
+      require exists stockSummary(input.sku) else abort .done
+    else reason => do
+      atomic .snapshot do
+        require exists stockSummary(input.sku) else abort .done
+      return reason
+    return .done
+
+private def observeScopes (decline : Nat) :=
+  (scopedRead.runAtomic "local" ("A", ()) (0 : Nat) (fun _ => do
+    let n ← get
+    set (n + 1)
+    return n != decline)).toOption.map fun (exit, n) => (exit.failed, n)
+
+#guard observeScopes 10 == some (false, 3)
+#guard observeScopes 0 == some (true, 0)
+-- The third read aborts and the handler's new transaction also aborts.
+-- The first transaction and the unscoped step remain visible.
+#guard observeScopes 2 == some (true, 2)
+
+private def invalidScope : Workflow (shape { sku : text }) single :=
+  workflow "test/nested" 1 fun input => do
+    atomic .snapshot do
+      atomic .snapshot do
+        require exists stockSummary(input.sku) else abort .done
+    return .done
+
+#guard invalidScope.checkScopes.toOption.isNone
+#guard ({scopedRead with body := .rollback (single.member "done") scopedRead.body} :
+  Workflow (shape { sku : text }) single).checkScopes.toOption.isNone
+
 end AtomicTests

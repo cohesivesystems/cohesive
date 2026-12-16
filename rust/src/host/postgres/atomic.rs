@@ -4,7 +4,7 @@ use super::{
     Action, Json, Occurrence, Postgres, PostgresApplication, Result, Row, Step, StepExecutor,
     Transaction, concurrency, database, infra::Isolation,
 };
-use crate::plan::application::Request;
+use crate::plan::application::{Request, TransactionEnd};
 use sqlx::PgConnection;
 use tokio::sync::Mutex;
 
@@ -90,19 +90,35 @@ impl PostgresApplication {
 
     pub(super) async fn atomic_workflow(
         &self,
-        isolation: Isolation,
+        isolation: Option<Isolation>,
         instance: &str,
         method: &str,
         args: &Json,
         request: &Request<'_>,
     ) -> Result<String> {
-        let mut tx = self
-            .begin_scope(isolation, request.subjects(&self.app))
-            .await?;
-        if let Some(outcome) = Self::claim(&mut tx, instance, method, args).await? {
-            tx.rollback().await.map_err(database)?;
-            return Ok(outcome);
-        }
+        // Only a whole-attempt transaction may discard the invocation claim.
+        // A lexical block can follow an earlier commit. An interrupted walk
+        // must remain claimed so redelivery cannot repeat its prefix.
+        let tx = if let Some(level) = isolation {
+            let mut tx = self.begin_scope(level, request.subjects(&self.app)).await?;
+            if let Some(outcome) = Self::claim(&mut tx, instance, method, args).await? {
+                tx.rollback().await.map_err(database)?;
+                return Ok(outcome);
+            }
+            Some(tx)
+        } else {
+            if let Some(outcome) = Self::claim(
+                &mut *self.pool.acquire().await.map_err(database)?,
+                instance,
+                method,
+                args,
+            )
+            .await?
+            {
+                return Ok(outcome);
+            }
+            None
+        };
         let session = Session {
             db: self,
             instance,
@@ -117,12 +133,33 @@ impl PostgresApplication {
             )
             .await?
             .ok_or("missing workflow outcome")?;
-        let mut tx = session.tx.into_inner();
-        if failed {
-            tx.rollback().await.map_err(database)?;
+        if isolation.is_some() {
+            if !failed {
+                let mut tx = session.tx.lock().await;
+                Self::complete(
+                    tx.as_mut().ok_or("missing invocation transaction")?,
+                    instance,
+                    outcome,
+                )
+                .await?;
+            }
+            session
+                .finish(if failed {
+                    TransactionEnd::Rollback
+                } else {
+                    TransactionEnd::Commit
+                })
+                .await?;
         } else {
-            Self::complete(&mut tx, instance, outcome).await?;
-            tx.commit().await.map_err(database)?;
+            if session.tx.into_inner().is_some() {
+                return Err("unterminated atomic block".into());
+            }
+            Self::complete(
+                &mut *self.pool.acquire().await.map_err(database)?,
+                instance,
+                outcome,
+            )
+            .await?;
         }
         Ok(outcome.into())
     }
@@ -133,7 +170,7 @@ impl PostgresApplication {
 struct Session<'a> {
     db: &'a PostgresApplication,
     instance: &'a str,
-    tx: Mutex<Attempt>,
+    tx: Mutex<Option<Attempt>>,
 }
 
 impl Session<'_> {
@@ -142,12 +179,33 @@ impl Session<'_> {
             return Err("expected catalog query".into());
         };
         let mut tx = self.tx.lock().await;
-        let rows = self.db.acquire_rows_in(i, q, args, Some(&mut tx)).await?;
+        let rows = self
+            .db
+            .acquire_rows_in(i, q, args, tx.as_deref_mut())
+            .await?;
         Ok(q.normalized_rows(rows))
     }
 }
 
 impl StepExecutor<String> for Session<'_> {
+    async fn begin(&self, isolation: Isolation, subjects: Vec<(usize, &str)>) -> Result<()> {
+        let mut tx = self.tx.lock().await;
+        if tx.is_some() {
+            return Err("nested atomic block".into());
+        }
+        *tx = Some(self.db.begin_scope(isolation, subjects.into_iter()).await?);
+        Ok(())
+    }
+
+    async fn finish(&self, end: TransactionEnd) -> Result<()> {
+        let tx = self.tx.lock().await.take().ok_or("missing atomic block")?;
+        match end {
+            TransactionEnd::Commit => tx.commit().await,
+            TransactionEnd::Rollback => tx.rollback().await,
+        }
+        .map_err(database)
+    }
+
     fn immediate(&self) -> bool {
         false
     }
@@ -160,8 +218,14 @@ impl StepExecutor<String> for Session<'_> {
         command: Option<&Row>,
     ) -> Result<bool> {
         let mut tx = self.tx.lock().await;
+        let Some(tx) = tx.as_mut() else {
+            return super::Execution(self.db, self.instance, None)
+                .invoke(slot, op, key, command)
+                .await
+                .map_err(super::TaskError::message);
+        };
         let Some(cmd) = command else {
-            return Ok(self.db.point_in(op, key, Some(&mut tx)).await?.is_some());
+            return Ok(self.db.point_in(op, key, Some(tx)).await?.is_some());
         };
         let id = Occurrence {
             instance: self.instance,
@@ -169,7 +233,7 @@ impl StepExecutor<String> for Session<'_> {
         };
         let call = self.db.app.operation(id, op, key, cmd)?;
         let decision = call
-            .execute(Step::in_scope(self.db, &mut tx))
+            .execute(Step::in_scope(self.db, tx))
             .await?
             .ok_or("missing atomic transition subject")?;
         Ok(decision["applied"] == true)

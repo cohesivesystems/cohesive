@@ -103,6 +103,36 @@ def abort (outcome : Case r) : Script i r α := ⟨fun _ => rejected outcome⟩
 private def finish (value : Case r) : Block i r :=
   fun label => pure (label, .done value)
 
+-- Specialize a handler at each typed abort. The result case is known on
+-- this edge, so neither a closure nor a dynamic variable crosses the wire.
+private def handleAbort (handler : Case r → Script i r (Case r)) (label : String) :
+    Body i r → StateM (Blocks i r) (Body i r)
+  | .fail reason => do
+    let (_, recovery) ← (handler reason).lower finish (label ++ "_handler")
+    return .rollback reason recovery
+  | .perform task yes no => do
+    return .perform task (← handleAbort handler (label ++ "_yes") yes)
+      (← handleAbort handler (label ++ "_no") no)
+  | .choice test yes no => do
+    return .choice test (← handleAbort handler (label ++ "_yes") yes)
+      (← handleAbort handler (label ++ "_no") no)
+  | .matchText key pattern yes no => do
+    return .matchText key pattern (← handleAbort handler (label ++ "_yes") yes)
+      (← handleAbort handler (label ++ "_no") no)
+  | other => pure other
+
+/-- Commit on fallthrough, then continue. A handler runs outside the failed
+transaction and returns the workflow's terminal case. Faults bypass it. -/
+def transaction (level : IR.Isolation) (steps : Script i r Unit)
+    (handler : Option (Case r → Script i r (Case r)) := none) : Script i r Unit :=
+  ⟨fun k label => do
+    let (_, body) ← steps.lower (fun _ pos => pure (pos, .advance)) (label ++ "_body")
+    let body ← match handler with
+      | some f => handleAbort f label body
+      | none => pure body
+    let (_, next) ← k () (label ++ "_next")
+    return (label, .atomic level body next)⟩
+
 /-- Materialize a complete program. Its final value is the successful result.
 The entry body stays inline, as in a handwritten workflow. -/
 def workflowOf {i : Schema} (id : String) (revision : Nat) (source : String)
@@ -120,11 +150,21 @@ def fetch (q : CatalogQuery db params row) (args : Expr i .nil (object params)) 
     let (_, next) ← k ⟨name, q⟩ (label ++ "_next")
     return (label, .fetch name q args next)⟩
 
-/-- Reject the workflow on a false predicate, otherwise continue. -/
-def requireTrue (test : Expr i .nil flag) (otherwise : Case r) : Script i r Unit :=
+-- Tasks and predicates share the same typed decline and abort branches.
+private def guardOr (branch : Body i r → Body i r → Body i r)
+    (fallback : Script i r (Case r)) : Script i r Unit :=
   ⟨fun k label => do
-    let (_, yes) ← k () (label ++ "_next")
-    return (label, .choice test yes (.done otherwise))⟩
+    let (_, next) ← k () (label ++ "_next")
+    let (_, recovery) ← fallback.lower finish (label ++ "_rejected")
+    return (label, branch next recovery)⟩
+
+/-- Run the terminal fallback when a predicate fails. -/
+def testOr (test : Expr i .nil flag) (fallback : Script i r (Case r)) : Script i r Unit :=
+  guardOr (.choice test) fallback
+
+/-- Return normally on a false predicate. -/
+def requireTrue (test : Expr i .nil flag) (otherwise : Case r) : Script i r Unit :=
+  testOr test (pure otherwise)
 
 /-- Require a particular returned case of a resumable child.
 An authored failure or another case takes the parent's rejection exit.
@@ -155,10 +195,7 @@ def issue (spec : Request) (refusal : Case r) : Script i r (Receipt spec.receipt
 /-- A missing row or rejected command runs a separate terminal program.
 Only success continues with the next statement of the enclosing script. -/
 def requireOr (task : Task i) (fallback : Script i r (Case r)) : Script i r Unit :=
-  ⟨fun k label => do
-    let (_, next) ← k () (label ++ "_next")
-    let (_, recovery) ← fallback.lower finish (label ++ "_rejected")
-    return (label, .perform task next recovery)⟩
+  guardOr (.perform task) fallback
 
 /-- End with the given outcome on absence or rejection. -/
 def requireTask (task : Task i) (otherwise : Case r) : Script i r Unit :=

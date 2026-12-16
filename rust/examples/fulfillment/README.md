@@ -504,6 +504,16 @@ The default scope is the entire document. Use [transaction scopes](../../../lean
 to opt into row, batch or partition commits and choose an isolation level.
 Earlier units remain committed if a later unit fails.
 
+## Commit a subset of workflow steps
+
+[Scoped fulfillment](../../../lean/Examples/Scoped.lean) commits stock first,
+then creates the line and submits the order together. On a domain decline,
+the handler releases stock after the second transaction rolls back. See
+[interruption rules](../../../lean/design/Transactions.md#claims-and-interrupted-execution)
+before resubmitting. From the repository root, run
+`python3 rust/examples/fulfillment/scopes.py --bin rust/target/debug` with
+Docker available and the database binaries built.
+
 ## Invoke a transition for each row
 
 [Invoke.lean](../../../lean/Examples/Invoke.lean) reuses the fulfillment

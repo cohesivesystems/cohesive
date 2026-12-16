@@ -74,6 +74,29 @@ fn transaction_isolation_requires_capability_and_changes_semantic_identity() {
 }
 
 #[test]
+fn lexical_scope_capabilities_follow_control_edges_only() {
+    let mut p = sample();
+    let entry = &mut p["model"]["workflows"][0][1]["entry"];
+    *entry = json!({"choice":[{"lit":true},{"return":"ok"},
+        {"atomic":["snapshot","advance",{"return":"ok"}]}]});
+    assert!(
+        package_application(&p.to_string())
+            .unwrap_err()
+            .contains("capability mismatch")
+    );
+    p["requires"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!("atomic-workflows"));
+    let before = semantic(&p);
+    p["model"]["workflows"][0][1]["entry"]["choice"][2]["atomic"][0] = json!("serializable");
+    assert_ne!(before, semantic(&p));
+    assert!(!scoped(
+        &json!({"choice":[{"lit":{"atomic":1}},{"return":"ok"},{"fail":"ok"}]})
+    ));
+}
+
+#[test]
 fn durable_workflows_require_an_exact_manifest_and_change_the_semantic_pin() {
     let mut p = sample();
     let original = semantic(&p);

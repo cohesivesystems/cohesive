@@ -144,7 +144,7 @@ private def predicate (test : Expr input .nil flag) : FlowM (IR.Process.Test .fl
 
 -- Each child receives only the definitions that dominate that edge.
 private inductive Context where
-  | request | iteration | parallelRow | singleton | partitionChild
+  | request | iteration | parallelRow | singleton | partitionChild | transaction
   deriving BEq
 
 private structure Scope where
@@ -157,15 +157,6 @@ private def checkResult (symbols : Symbols) (scope : Scope) (name : String)
   unless scope.context == .request && scope.bags.lookup name == some target do
     throw s!"unbound or incompatible query result '{name}'"
 
--- Only finite serial decisions fit the first transaction interpreter.
--- Check both branches before any host opens a transaction.
-private def atomicFlow : IR.Process.Flow result → Bool
-  | .done _ | .fail _ => true
-  | .perform (.evaluateRelation _ _ (some _)) .. => false
-  | .perform _ yes no | .choice _ yes no | .matchText _ _ yes no =>
-    atomicFlow yes && atomicFlow no
-  | _ => false
-
 -- Both a child call's linking evidence and the declared process go through
 -- this constructor. The call keeps only its exact reference after resolution.
 private def definition (input : Schema) (result : EnumSchema) (entry : IR.Process.Flow result)
@@ -173,9 +164,8 @@ private def definition (input : Schema) (result : EnumSchema) (entry : IR.Proces
     (recovery : IR.Process.Recovery)
     (finalizer : Option IR.Process.Child) (isolation : Option IR.Isolation := none) :
     Except String IR.Process.Definition := do
-  if isolation.isSome then
-    unless durability == .optional && recovery == .ephemeral && blocks.isEmpty &&
-        finalizer.isNone && atomicFlow entry do
+  if isolation.isSome || entry.hasScopes || blocks.any (·.2.hasScopes) then
+    unless durability == .optional && recovery == .ephemeral && blocks.isEmpty && finalizer.isNone do
       throw "atomic workflow requires a finite serial attempt without suspension or recovery"
   checkWorkflowInput input.shape
   -- An accepted invocation must have a restart policy. A separately authored
@@ -185,6 +175,13 @@ private def definition (input : Schema) (result : EnumSchema) (entry : IR.Proces
 
 private def flow (symbols : Symbols) (scope : Scope) :
     Workflow.Body input result → FlowM (IR.Process.Flow result)
+  | .atomic level body next => do
+    unless scope.context == .request do throw "nested or row transactions are unsupported"
+    return .atomic level (← flow symbols {context := .transaction} body) (← flow symbols scope next)
+  | .rollback reason handler => do
+    unless scope.context == .transaction do throw "rollback handler outside an atomic block"
+    modify fun use => {use with outcomes := reason.id :: use.outcomes}
+    return .rollback reason (← flow symbols {} handler)
   | .fetch name q args next => do
     if scope.context != .request || !Get.validPartition name || (scope.bags.map Prod.fst).contains name then
       throw s!"invalid query binding '{name}'"
@@ -227,7 +224,8 @@ private def flow (symbols : Symbols) (scope : Scope) :
     modify fun s => {s with children := expected :: s.children, outcomes := rejected.id :: s.outcomes}
     return .invokeProcess ref (← arguments args).1 ⟨out, accepted⟩ rejected
   | .advance => do
-    unless scope.context == .iteration || scope.context == .parallelRow do throw "advance outside iteration"
+    unless scope.context == .iteration || scope.context == .parallelRow || scope.context == .transaction do
+      throw "advance outside iteration or transaction"
     return .advance
   | .done outcome => do
     modify fun use => { use with outcomes := outcome.id :: use.outcomes }
@@ -278,6 +276,7 @@ private def workflowSymbol (doc : IR.Process.Document) : Symbol :=
 private def lowerWorkflow (symbols : Symbols) :
     Workflow.Packed → Except String (IR.Process.Document × List Symbol)
   | .pack (input := input) (result := result) w => do
+    w.checkScopes
     let labels := w.continuations.map Prod.fst
     unless labels.all Get.validPartition && labels.eraseDups.length == labels.length do
       throw s!"{w.id}: invalid or duplicate continuation"
@@ -618,7 +617,7 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
   let mut dependencies := []
   for w in app.workflows do
     let (doc, children) ← lowerWorkflow result w
-    if doc.definition.atomicIsolation.isSome && !app.repository.receipts then
+    if (doc.definition.atomicIsolation.isSome || doc.definition.entry.hasScopes) && !app.repository.receipts then
       throw s!"{doc.target.id}: atomic workflow requires a transaction-capable receipt repository"
     let (_, merged) ← (IR.useEnum doc.definition.result).run enums
     enums := merged

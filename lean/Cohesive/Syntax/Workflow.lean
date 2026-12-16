@@ -144,6 +144,8 @@ scoped syntax:lead "require" &"nonempty" ident "else" "." ident : term
 scoped syntax:lead "require" &"one" ident &"empty" "." ident &"many" "." ident : term
 /-- Test a predicate over the input and the current row. -/
 scoped syntax:lead "require" cohesiveExpr "else" "." ident : term
+/-- Roll back the active transaction on a false predicate. -/
+scoped syntax:lead "require" cohesiveExpr "else" &"abort" "." ident : term
 /-- Start one typed process per keyed row and require its named return case. -/
 scoped syntax:lead "require" &"child" ident projectionFields &"returns" "." ident "else" "." ident : term
 /-- A local task may follow a scheduled continuation. -/
@@ -152,6 +154,9 @@ scoped syntax:lead "require" workflowTask "else" "." ident : term
 scoped syntax:lead "require" workflowTask "else" &"abort" "." ident : term
 /-- End an attempt with a typed failure. -/
 scoped syntax:lead &"abort" "." ident : term
+private def atomicKeyword := Parser.nonReservedSymbol "atomic" (includeIdent := true)
+/-- Commit a finite serial block before continuing with its successor. -/
+scoped syntax:lead atomic(atomicKeyword term:max "do") doSeq ("else" ident "=>" "do" doSeq)? : term
 /-- A rejection can run a terminal recovery script, including compensation. -/
 scoped syntax:lead "require" workflowTask "else" "do" doSeq : term
 -- A leading contextual keyword must also be indexed as an identifier.
@@ -199,6 +204,11 @@ private def script (seq : TSyntax ``doSeq) : MacroM Term := do
   `(do $body:doSeqItem*)
 
 macro_rules
+  | `(atomic $level:term do $steps:doSeq $[else $reason:ident => do $handler:doSeq]?) => do
+    if let (some name, some recovery) := (reason, handler) then
+      `(Workflow.Script.transaction $level (do $steps:doSeq) (some fun $name => $(← script recovery)))
+    else
+      `(Workflow.Script.transaction $level (do $steps:doSeq))
   | `(fetch $q:ident $args:projectionFields) => do
     let arg ← expression (← `(cohesiveExpr| $args:projectionFields))
     `(Workflow.Script.fetch $q $arg)
@@ -206,6 +216,8 @@ macro_rules
     Macro.throwError "use 'let row ← require one rows empty .absent many .multiple' in a workflow"
   | `(require nonempty $rows:ident else .$empty:ident) => do
     `(Workflow.Rows.requireNonempty $rows $(← terminal empty))
+  | `(require $test:cohesiveExpr else abort .$outcome:ident) => do
+    `(Workflow.Script.testOr $(← expression test) (Workflow.Script.abort $(← terminal outcome)))
   | `(require $test:cohesiveExpr else .$outcome:ident) => do
     `(Workflow.Script.requireTrue $(← expression test) $(← terminal outcome))
   | `(checkpoint) => `(Workflow.Script.checkpoint)

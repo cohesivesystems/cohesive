@@ -78,6 +78,20 @@ fn condition(op: &Value) -> Check<Option<SubjectCondition>> {
         .transpose()
 }
 
+// Only visit control edges of the finite serial profile. Payload literals
+// with a field named "atomic" must never manufacture a capability.
+fn scoped(node: &Value) -> bool {
+    if node.get("atomic").is_some() {
+        return true;
+    }
+    for edge in ["choice", "perform", "match"] {
+        if let Some(parts) = node.get(edge).and_then(Value::as_array) {
+            return parts.iter().rev().take(2).any(scoped);
+        }
+    }
+    false
+}
+
 fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTreeSet<Capability>> {
     let mut tags = BTreeSet::new();
     for group in array(model, "entities")? {
@@ -147,6 +161,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
             return Err(format!("workflow result mismatch for '{}'", target.id));
         }
         let body = pair.get_mut(1).ok_or("expected workflow body")?;
+        if scoped(&body["entry"]) {
+            tags.insert(Capability::AtomicWorkflows);
+        }
         if let Some(value) = body.get("atomicIsolation") {
             super::codec::Isolation::deserialize(value)
                 .map_err(|_| "invalid workflow isolation")?;

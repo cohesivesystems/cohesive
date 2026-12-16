@@ -9,12 +9,12 @@ use super::{
 };
 #[cfg(any(feature = "databases", all(unix, feature = "host")))]
 pub(crate) use process::Request;
-#[cfg(feature = "databases")]
-pub(crate) use process::StepExecutor;
 #[cfg(all(unix, feature = "host"))]
 pub(crate) use process::Work;
 #[cfg(feature = "host")]
 pub(super) use process::dependencies as workflow_dependencies;
+#[cfg(feature = "databases")]
+pub(crate) use process::{StepExecutor, TransactionEnd};
 #[cfg(feature = "host")]
 use serde_json::Value as Json;
 use serde_json::value::RawValue;
@@ -494,7 +494,17 @@ impl Application {
                 let body: process::Process = serde_json::from_str(raw.get()).map_err(|e| {
                     format!("{}: unsupported or invalid process node: {e}", target.id)
                 })?;
-                if let Some(isolation) = body.atomic_isolation {
+                if body.durability.is_some() {
+                    durable_workflows.push(target.clone());
+                }
+                let prepared = body
+                    .prepare(&linker, scope(&target))
+                    .map_err(|e| format!("{}: {e}", target.id))?;
+                for isolation in prepared
+                    .atomic_isolation
+                    .into_iter()
+                    .chain(prepared.scopes.iter().copied())
+                {
                     if !receipts {
                         return Err(format!(
                             "{}: atomic workflow requires a transaction-capable receipt repository",
@@ -503,12 +513,6 @@ impl Application {
                     }
                     atomic_workflows.push((target.clone(), isolation));
                 }
-                if body.durability.is_some() {
-                    durable_workflows.push(target.clone());
-                }
-                let prepared = body
-                    .prepare(&linker, scope(&target))
-                    .map_err(|e| format!("{}: {e}", target.id))?;
                 linker.add(target, 0, Action::Workflow(Box::new(prepared)))?;
             }
         }

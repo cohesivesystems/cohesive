@@ -15,6 +15,13 @@ private def expected : List Witness := [
   ⟨⟨owner Reservation, .«durable-receipts»⟩, "primary", .transaction⟩,
   ⟨⟨owner Reservation, .«create-if-absent»⟩, "primary", .transaction⟩]
 
+-- Avoid normalizing every transition payload when deployment checks only
+-- the workflow's transaction requirements.
+attribute [local cbv_opaque] fulfill
+@[local cbv_eval] private theorem noScopes : fulfill.isolations = [] := by rfl
+@[local cbv_eval] private theorem lifetime : fulfill.durability = .optional := by rfl
+@[local cbv_eval] private theorem attempts : fulfill.recovery = .ephemeral := by rfl
+
 set_option maxRecDepth 4096 in
 set_option maxHeartbeats 1200000 in
 theorem fulfillment_realizable (e : Evidence)
