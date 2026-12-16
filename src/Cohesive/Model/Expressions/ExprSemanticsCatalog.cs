@@ -837,8 +837,27 @@ public static class ExprCapabilities
     /// <summary>Creates the operation capability for a binary operator.</summary>
     /// <param name="operator">Binary operator.</param>
     /// <returns>The stable binary-operation capability.</returns>
-    public static ExprCapabilityId ForBinary(BinaryOperator @operator) =>
-        new($"expr.operator.binary.{BinaryName(@operator)}");
+    public static ExprCapabilityId ForBinary(BinaryOperator @operator)
+    {
+        // Keep each known identifier a compile-time constant on the evaluator's hot path.
+        const string prefix = "expr.operator.binary.";
+        return new(@operator switch
+        {
+            BinaryOperator.Eq => prefix + "eq",
+            BinaryOperator.Ne => prefix + "ne",
+            BinaryOperator.Gt => prefix + "gt",
+            BinaryOperator.Ge => prefix + "ge",
+            BinaryOperator.Lt => prefix + "lt",
+            BinaryOperator.Le => prefix + "le",
+            BinaryOperator.And => prefix + "and",
+            BinaryOperator.Or => prefix + "or",
+            BinaryOperator.Add => prefix + "add",
+            BinaryOperator.Sub => prefix + "sub",
+            BinaryOperator.Mul => prefix + "mul",
+            BinaryOperator.Div => prefix + "div",
+            _ => prefix + "unknown." + ((int)@operator).ToString(CultureInfo.InvariantCulture)
+        });
+    }
 
     /// <summary>Creates the operation capability for an aggregate operator.</summary>
     /// <param name="operator">Aggregate operator.</param>
@@ -849,23 +868,6 @@ public static class ExprCapabilities
     static string UnaryName(UnaryOperator @operator) => @operator switch
     {
         UnaryOperator.Not => "not",
-        _ => $"unknown.{((int)@operator).ToString(CultureInfo.InvariantCulture)}"
-    };
-
-    static string BinaryName(BinaryOperator @operator) => @operator switch
-    {
-        BinaryOperator.Eq => "eq",
-        BinaryOperator.Ne => "ne",
-        BinaryOperator.Gt => "gt",
-        BinaryOperator.Ge => "ge",
-        BinaryOperator.Lt => "lt",
-        BinaryOperator.Le => "le",
-        BinaryOperator.And => "and",
-        BinaryOperator.Or => "or",
-        BinaryOperator.Add => "add",
-        BinaryOperator.Sub => "sub",
-        BinaryOperator.Mul => "mul",
-        BinaryOperator.Div => "div",
         _ => $"unknown.{((int)@operator).ToString(CultureInfo.InvariantCulture)}"
     };
 
