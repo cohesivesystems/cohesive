@@ -51,7 +51,11 @@ public static class AtomicHttp
         return Map(endpoints, pattern, execute, admit, resolve, null);
     }
 
-    /// <summary>Publish a fingerprinted Service and execute its response rules under request admission.</summary>
+    /// <summary>
+    /// Publish a fingerprinted Service under request admission. A rejected strict Transition rolls back the atomic command.
+    /// MapAtomicPost returns HTTP 409 with conflictCode and skips the read. For projected outcomes, read runs after commit.
+    /// A failed read cannot roll back committed writes.
+    /// </summary>
     /// <typeparam name="T">Closed enum without aliases.</typeparam>
     /// <param name="endpoints">Host routes.</param>
     /// <param name="pattern">Absolute POST route with one id segment.</param>
