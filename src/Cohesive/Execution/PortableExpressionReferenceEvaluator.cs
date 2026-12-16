@@ -164,27 +164,41 @@ internal readonly record struct PortableExpressionValue(
     };
 }
 
-internal sealed class PortableExpressionEvaluationContext
+/// <summary>One synchronous evaluation environment. A nested item only shadows the current item.</summary>
+internal abstract class PortableExpressionEvaluationContext
 {
-    public required Func<ValueBindingId, PortableExpressionValue> ResolveBinding { get; init; }
+    public abstract PortableExpressionValue ResolveBinding(ValueBindingId binding);
+    public abstract PortableExpressionValue ResolveField(ValueBindingId? binding, FieldPath path);
+    public abstract PortableExpressionValue ResolveParameter(string parameter);
 
-    public required Func<ValueBindingId?, FieldPath, PortableExpressionValue> ResolveField { get; init; }
+    public virtual PortableExpressionValue? CurrentItem => null;
 
-    public required Func<string, PortableExpressionValue> ResolveParameter { get; init; }
-
-    public PortableExpressionValue? CurrentItem { get; init; }
-
-    // Execution defaults to authoritative absence; observation interpreters may require missing evidence.
+    // Execution defaults to authoritative absence. Observation interpreters may require missing evidence.
     public PortableValueState MissingFieldState { get; init; } = PortableValueState.Absent;
 
-    public PortableExpressionEvaluationContext WithCurrentItem(PortableExpressionValue item) => new()
+    public PortableExpressionEvaluationContext WithCurrentItem(PortableExpressionValue item) =>
+        new ItemScope(this, item) { MissingFieldState = MissingFieldState };
+
+    sealed class ItemScope(PortableExpressionEvaluationContext parent, PortableExpressionValue item)
+        : PortableExpressionEvaluationContext
     {
-        ResolveBinding = ResolveBinding,
-        ResolveField = ResolveField,
-        ResolveParameter = ResolveParameter,
-        CurrentItem = item,
-        MissingFieldState = MissingFieldState
-    };
+        public override PortableExpressionValue? CurrentItem => item;
+        public override PortableExpressionValue ResolveBinding(ValueBindingId binding) => parent.ResolveBinding(binding);
+        public override PortableExpressionValue ResolveField(ValueBindingId? binding, FieldPath path) => parent.ResolveField(binding, path);
+        public override PortableExpressionValue ResolveParameter(string parameter) => parent.ResolveParameter(parameter);
+    }
+
+    /// <summary>Adapts callers that supply local resolution functions.</summary>
+    internal sealed class Callbacks : PortableExpressionEvaluationContext
+    {
+        public required Func<ValueBindingId, PortableExpressionValue> Binding { get; init; }
+        public required Func<ValueBindingId?, FieldPath, PortableExpressionValue> Field { get; init; }
+        public required Func<string, PortableExpressionValue> Parameter { get; init; }
+
+        public override PortableExpressionValue ResolveBinding(ValueBindingId binding) => Binding(binding);
+        public override PortableExpressionValue ResolveField(ValueBindingId? binding, FieldPath path) => Field(binding, path);
+        public override PortableExpressionValue ResolveParameter(string parameter) => Parameter(parameter);
+    }
 }
 
 internal sealed class PortableExpressionReferenceEvaluator

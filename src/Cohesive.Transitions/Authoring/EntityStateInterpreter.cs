@@ -60,13 +60,13 @@ internal sealed class EntityStateInterpreter
             var observation = PortableExpressionValue.FromObservation(ObservationValue.FromObject(state.Fields));
             try
             {
-                _ = machine.Classify(expressionEvaluator, new()
+                _ = machine.Classify(expressionEvaluator, new PortableExpressionEvaluationContext.Callbacks
                 {
-                    ResolveBinding = binding => binding == Cohesive.Transitions.IR.TransitionBindingIds.Observation
+                    Binding = binding => binding == Cohesive.Transitions.IR.TransitionBindingIds.Observation
                         ? observation : throw new InvalidOperationException("Classification cannot read a command binding."),
-                    ResolveField = (binding, path) => binding is null || binding == Cohesive.Transitions.IR.TransitionBindingIds.Observation
+                    Field = (binding, path) => binding is null || binding == Cohesive.Transitions.IR.TransitionBindingIds.Observation
                         ? observation.Project(path) : throw new InvalidOperationException("Classification cannot read a command binding."),
-                    ResolveParameter = _ => throw new InvalidOperationException("Classification cannot read invocation parameters.")
+                    Parameter = _ => throw new InvalidOperationException("Classification cannot read invocation parameters.")
                 });
             }
             catch (InvalidOperationException error)
@@ -252,12 +252,12 @@ internal sealed class EntityStateInterpreter
         {
             return expressionEvaluator.Evaluate(
                     expression,
-                    new()
+                    new PortableExpressionEvaluationContext.Callbacks
                     {
-                        ResolveBinding = binding => throw new SemanticRuleViolationException(
+                        Binding = binding => throw new SemanticRuleViolationException(
                             $"Entity-state expression cannot resolve binding '{binding.Value}'."),
-                        ResolveField = (binding, path) => ResolveField(context, binding, path),
-                        ResolveParameter = parameter => throw new SemanticRuleViolationException(
+                        Field = (binding, path) => ResolveField(context, binding, path),
+                        Parameter = parameter => throw new SemanticRuleViolationException(
                             $"Entity-state expression cannot resolve parameter '{parameter}'.")
                     })
                 .RequireObservation("entity-state expression");

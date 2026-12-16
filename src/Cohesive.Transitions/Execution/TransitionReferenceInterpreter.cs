@@ -157,7 +157,7 @@ public static class TransitionReferenceInterpreter
             TransitionObservationFrame.Sparse(observations),
             commitObservations is null ? null : TransitionObservationFrame.Sparse(commitObservations)));
 
-    sealed class Engine
+    sealed class Engine : PortableExpressionEvaluationContext
     {
         readonly CompiledTransitionPlan plan;
         readonly TransitionActivation activation;
@@ -166,7 +166,6 @@ public static class TransitionReferenceInterpreter
             TransitionExpressionLanguage.Capabilities,
             interpreterName: "Transition reference interpreter");
         readonly Dictionary<ValueBindingId, PortableExpressionValue> bindings = [];
-        readonly PortableExpressionEvaluationContext evaluationContext;
         ExecutionNodeId evaluationNode;
         bool evaluatingCandidate;
         Dictionary<ValueBindingId, PortableExpressionValue> evaluationScope;
@@ -191,12 +190,6 @@ public static class TransitionReferenceInterpreter
             this.subjectAbsent = subjectAbsent;
             observation = activation.Observation;
             evaluationScope = bindings;
-            evaluationContext = new()
-            {
-                ResolveBinding = binding => ResolveBinding(binding, evaluationNode, evaluatingCandidate, evaluationScope),
-                ResolveField = (binding, path) => ResolveField(binding, path, evaluationNode, evaluatingCandidate, evaluationScope),
-                ResolveParameter = ResolveParameter
-            };
         }
 
         public TransitionDecision Run()
@@ -948,7 +941,7 @@ public static class TransitionReferenceInterpreter
             evaluationNode = node;
             evaluatingCandidate = candidateState;
             evaluationScope = scope ?? bindings;
-            return evaluationContext;
+            return this;
         }
 
         bool EvaluateBoolean(
@@ -1003,40 +996,35 @@ public static class TransitionReferenceInterpreter
             return portable;
         }
 
-        PortableExpressionValue ResolveBinding(
-            ValueBindingId binding,
-            ExecutionNodeId node,
-            bool candidateState,
-            IReadOnlyDictionary<ValueBindingId, PortableExpressionValue> scope)
+        public override PortableExpressionValue ResolveBinding(ValueBindingId binding)
         {
             if (binding == TransitionBindingIds.Observation)
-                return candidateState ? ReadCandidateWhole(node) : ReadOriginal(access: TransitionObservationAccess.Whole, node);
+                return evaluatingCandidate
+                    ? ReadCandidateWhole(evaluationNode)
+                    : ReadOriginal(access: TransitionObservationAccess.Whole, evaluationNode);
             // The compiler reserves Input. Like Observation, it is never a local binding.
             if (binding == TransitionBindingIds.Input)
                 return PortableExpressionValue.FromPortable(activation.Input);
-            if (scope.TryGetValue(binding, out var value))
+            if (evaluationScope.TryGetValue(binding, out var value))
                 return value;
             return PortableExpressionValue.Absent;
         }
 
-        PortableExpressionValue ResolveField(
-            ValueBindingId? binding,
-            FieldPath path,
-            ExecutionNodeId node,
-            bool candidateState,
-            IReadOnlyDictionary<ValueBindingId, PortableExpressionValue> scope)
+        public override PortableExpressionValue ResolveField(ValueBindingId? binding, FieldPath path)
         {
             var selected = binding ?? TransitionBindingIds.Observation;
             if (selected == TransitionBindingIds.Observation)
-                return candidateState ? ReadCandidate(path, node) : ReadOriginal(TransitionObservationAccess.At(path), node);
+                return evaluatingCandidate
+                    ? ReadCandidate(path, evaluationNode)
+                    : ReadOriginal(TransitionObservationAccess.At(path), evaluationNode);
             if (selected == TransitionBindingIds.Input)
                 return PortableExpressionValue.FromPortable(activation.Input).Project(path);
-            if (scope.TryGetValue(selected, out var value))
+            if (evaluationScope.TryGetValue(selected, out var value))
                 return value.Project(path);
             return PortableExpressionValue.Absent;
         }
 
-        PortableExpressionValue ResolveParameter(string parameter)
+        public override PortableExpressionValue ResolveParameter(string parameter)
         {
             // Metadata belongs to the compiled plan; values and validation remain invocation-local.
             if (!plan.Parameters.TryGetValue(parameter, out var prepared))

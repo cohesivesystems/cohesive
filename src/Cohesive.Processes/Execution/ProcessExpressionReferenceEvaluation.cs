@@ -13,13 +13,13 @@ internal sealed class ProcessExpressionReferenceEvaluation
 
     internal ProcessExpressionReferenceEvaluation()
     {
-        context = new()
+        context = new PortableExpressionEvaluationContext.Callbacks
         {
-            ResolveBinding = Resolve,
-            ResolveField = (binding, path) => values.TryGetValue(binding ?? ProcessBindingIds.Input, out var value)
+            Binding = Resolve,
+            Field = (binding, path) => values.TryGetValue(binding ?? ProcessBindingIds.Input, out var value)
                 ? PortableExpressionValue.FromPortable(value).Project(path)
                 : PortableExpressionValue.Absent,
-            ResolveParameter = static _ => PortableExpressionValue.Absent
+            Parameter = static _ => PortableExpressionValue.Absent
         };
     }
 
