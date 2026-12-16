@@ -13,26 +13,62 @@ namespace Cohesive.Adapters.Postgres;
 public sealed partial class PostgresPersistenceRegistration
 {
     /// <summary>Prepare an existing-row state transition for application inside a local PostgreSQL transaction.</summary>
+    /// <typeparam name="TEntity">Mapped state.</typeparam>
+    /// <typeparam name="TInput">Command input.</typeparam>
+    /// <typeparam name="TOutcome">Business outcome.</typeparam>
+    /// <param name="entity">Existing entity on this registration.</param>
+    /// <param name="transition">State-only change with no emitted interactions.</param>
+    /// <returns>A prepared change scoped to this registration.</returns>
+    /// <exception cref="ArgumentNullException">Either argument is null.</exception>
+    /// <exception cref="ArgumentException">Invalid transition, entity or creation operation.</exception>
+    /// <exception cref="NotSupportedException">An incompatible attachment or emission requires durable execution.</exception>
     public PostgresLocalTransition<TEntity, TInput, TOutcome> PrepareTransition<TEntity, TInput, TOutcome>(
-        DomainEntity<TEntity> entity, Transition<TEntity, TInput, TOutcome> transition) where TEntity : notnull
+        DomainEntity<TEntity> entity, Transition<TEntity, TInput, TOutcome> transition) where TEntity : notnull =>
+        PrepareExisting(entity, transition, allowReceiptRegistration: false);
+
+    /// <summary>Prepare a local change that neither writes nor replays a receipt, even when other
+    /// commands on this registration use receipts. History and outbox bindings remain unsupported.</summary>
+    /// <remarks>The caller must provide idempotency when needed. Returning a rejection from the
+    /// transaction callback commits earlier writes. Throw to roll them back.</remarks>
+    /// <typeparam name="TEntity">Mapped state.</typeparam>
+    /// <typeparam name="TInput">Command input.</typeparam>
+    /// <typeparam name="TOutcome">Business outcome.</typeparam>
+    /// <param name="entity">Existing entity on this registration.</param>
+    /// <param name="transition">State-only change with no emitted interactions.</param>
+    /// <returns>A prepared change scoped to this registration.</returns>
+    /// <exception cref="ArgumentNullException">Either argument is null.</exception>
+    /// <exception cref="ArgumentException">Invalid transition, entity or creation operation.</exception>
+    /// <exception cref="NotSupportedException">An incompatible attachment or emission requires durable execution.</exception>
+    public PostgresLocalTransition<TEntity, TInput, TOutcome> PrepareStateOnlyTransition<TEntity, TInput, TOutcome>(
+        DomainEntity<TEntity> entity, Transition<TEntity, TInput, TOutcome> transition) where TEntity : notnull =>
+        PrepareExisting(entity, transition, allowReceiptRegistration: true);
+
+    PostgresLocalTransition<TEntity, TInput, TOutcome> PrepareExisting<TEntity, TInput, TOutcome>(
+        DomainEntity<TEntity> entity, Transition<TEntity, TInput, TOutcome> transition, bool allowReceiptRegistration) where TEntity : notnull
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(transition);
         if (!tables.TryGetValue(entity.Definition.StateShape.QualifiedId, out var attachment)
             || !ReferenceEquals(attachment.Entity, entity.Definition))
             throw new ArgumentException("The entity must belong to this persistence registration.", nameof(entity));
-        var plan = PrepareLocalPlan(entity.Definition, transition);
+        var plan = PrepareLocalPlan(entity.Definition, transition, allowReceiptRegistration);
         if (plan.Definition.SubjectCreation is not null)
             throw new ArgumentException("PrepareTransition requires an existing entity. Bind creation through an atomic Process.", nameof(transition));
         return new(this, new(entity.Definition, runtime, attachment.Mapping), plan);
     }
 
     CompiledTransitionPlan PrepareLocalPlan<TEntity, TInput, TOutcome>(
-        Cohesive.Transitions.Model.EntityDefinition entity, Transition<TEntity, TInput, TOutcome> transition)
+        Cohesive.Transitions.Model.EntityDefinition entity, Transition<TEntity, TInput, TOutcome> transition, bool allowReceiptRegistration = false)
         where TEntity : notnull
     {
-        if (bindings.HistoryConfiguration is not null || bindings.OutboxOptions is not null || bindings.ReceiptOptions is not null)
-            throw new NotSupportedException("Local state transitions require mappings without history, receipt or outbox attachments.");
+        if (bindings.HistoryConfiguration is not null)
+            throw new NotSupportedException("Local state changes cannot maintain history. Use a history-enabled repository.");
+        if (bindings.OutboxOptions is not null)
+            throw new NotSupportedException("Local state changes cannot maintain an outbox. Use an outbox-enabled execution binding.");
+        if (bindings.ReceiptOptions is not null && !allowReceiptRegistration)
+            throw new NotSupportedException("This registration declares transition receipts. For an existing-row command " +
+                "that needs no receipt or replay, use PrepareStateOnlyTransition(entity, transition). " +
+                "Keep receipt-backed commands on the repository. See postgres-transactions.md.");
         var compiled = transition.Compile();
         if (!compiled.IsSuccessful) throw new ArgumentException(string.Join("; ", compiled.Validation.Diagnostics), nameof(transition));
         var plan = compiled.Plan!;

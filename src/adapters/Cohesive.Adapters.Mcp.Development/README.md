@@ -335,3 +335,22 @@ keep the host's existing `Microsoft.AspNetCore.App` framework reference in the
 console project. This supplies the shared framework dependencies that such a feed
 can omit. The example runs with the published adapter package alone when its full
 NuGet dependency closure is available.
+
+### Trace an atomic POST
+
+After registering routes, include both documents in the trusted exporter.
+
+```csharp
+var posts = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
+    .Select(endpoint => endpoint.Metadata.GetMetadata<AtomicPostDocuments>())
+    .OfType<AtomicPostDocuments>();
+SemanticWorkspaceExport.Write(root, "workspace.json", inputs, version,
+    _ => SemanticWorkspaceExport.ExecutionCatalog(domain, [], posts));
+```
+
+Call workspace, then trace_post with its expectedSnapshot and the exact route
+template. Check changedInputs. Start at entry and follow next, cases and fallback
+by node index. Use inspect on the process ID at /definition/nodes/{index} for
+predicates and values. The compact view supports relation reads, transition
+invocations, choices, returns and failures up to 16 KiB. It describes possible
+paths. It cannot reveal which path a request took or inspect host callback code.

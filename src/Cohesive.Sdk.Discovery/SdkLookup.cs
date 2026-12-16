@@ -78,7 +78,43 @@ internal sealed class SdkLookup
         return new([.. page.Select(Describe)], matches.Length,
             offset < matches.Length - page.Length ? offset + page.Length : null, current.Libraries.Count,
             [.. Related(page, name).Select(Describe)],
-            offset == 0 && page.Any(hit => SuggestService(hit.Library.Pin.Id, hit.Member)) ? SdkCatalog.ServiceHint : null);
+            offset == 0 ? Guidance(current, owner, name, page) : null);
+    }
+
+    static readonly Lazy<string> Rollback = new(() =>
+        "Atomic rollback: if Confirm refuses, Transition aborts both writes. Check IsTransitionRejected before RequireResult(). " +
+        "TryTransition exposes refusal as data. Returning normally commits the earlier reservation. " +
+        "Runnable PostgreSQL test: AtomicRollbackTests.\n" +
+        SdkCatalog.Excerpt(SdkCatalog.Read("AtomicRollback.cs"), "Rollback"));
+
+    static string? Guidance(Catalog catalog, string? owner, string name, (Library Library, ISymbol Member)[] page)
+    {
+        if ((owner is null or "ProcessQuery" or "ProcessContext" or "Cohesive.Processes.Authoring.ProcessQuery"
+                or "Cohesive.Processes.Authoring.ProcessContext") &&
+            (name.ToLowerInvariant() is "processquery" or "query" or "exactlyone" or "match" or "cardinality") &&
+            catalog.Libraries.Any(l => l.Pin.Id == "Cohesive.Processes" &&
+                catalog.Compilation.GetAssemblyOrModuleSymbol(l.Metadata) is IAssemblySymbol assembly &&
+                assembly.GetTypeByMetadataName("Cohesive.Processes.Authoring.ProcessQuery") is { } query &&
+                HasMethod(query, "Match")))
+            return "ProcessQuery.Match distinguishes missing and ambiguous rows. ExactlyOne aborts on either. " +
+                "Use an unpaged filtered array query without OrderBy or Take. Check before writing. " +
+                "Declare StockMatch = ProcessQuery.Match(matches, new(\"1\"), maximumBytes: 4096). " +
+                "PostgreSQL example from AtomicLambdaTests:\n" +
+                SdkCatalog.Excerpt(SdkCatalog.Read("AtomicMatch.cs"), "Match");
+
+        // Concept searches can have zero hits. Keep the metadata counts exact and verify both APIs first.
+        if ((owner is null or "ProcessContext" or "Cohesive.Processes.Authoring.ProcessContext") &&
+            (name.ToLowerInvariant() is "abort" or "abortatomic" or "rollback" or "trytransition" or "transition") &&
+            catalog.Libraries.Any(l => l.Pin.Id == "Cohesive.Processes" &&
+                catalog.Compilation.GetAssemblyOrModuleSymbol(l.Metadata) is IAssemblySymbol assembly &&
+                assembly.GetTypeByMetadataName("Cohesive.Processes.Authoring.ProcessContext") is { } context &&
+                HasMethod(context, "Transition") && HasMethod(context, "TryTransition")))
+            return Rollback.Value;
+
+        return page.Any(hit => SuggestService(hit.Library.Pin.Id, hit.Member)) ? SdkCatalog.ServiceHint : null;
+
+        static bool HasMethod(INamedTypeSymbol type, string method) =>
+            type.GetMembers(method).Any(m => m is IMethodSymbol { DeclaredAccessibility: Accessibility.Public });
     }
 
     // Suggest the service only on verified hits, never on arbitrary query text or later pages.

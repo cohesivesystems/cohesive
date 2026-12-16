@@ -361,6 +361,13 @@ public sealed class SemanticWorkspace
         return result;
     }
 
+    // Resolve linked declarations inside one snapshot and one freshness check.
+    internal WorkspaceResult<T> InspectExecutions<T>(string? expectedSnapshot,
+        Func<IEnumerable<ExecutionDefinitionDocument>, T> inspect) =>
+        Read(expectedSnapshot, snapshot => snapshot.Fingerprint is null
+            ? throw new InvalidOperationException("Inspection requires valid document integrity.")
+            : inspect(snapshot.Documents.Select(d => d.Execution).OfType<ExecutionDefinitionDocument>()));
+
     WorkspaceResult<T> Read<T>(string? expectedSnapshot, Func<Snapshot, T> operation)
     {
         lock (gate)
@@ -462,6 +469,7 @@ public sealed class SemanticWorkspace
             JsonSerializer.Deserialize<JsonElement>(ExecutionDefinitionJsonSerializer.Serialize(document)), document.Metadata.Provenance.Source,
             document.Metadata.SourceMap, integrity, available, null, hasReader && additionalReferences is null && document.Extensions.IsDefaultOrEmpty)
         {
+            Execution = document,
             ValidateDomain = Validate,
             ReadDependencies = hasReader || additionalReferences is not null ? () =>
             {

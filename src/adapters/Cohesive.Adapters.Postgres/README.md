@@ -2,6 +2,12 @@
 
 [Atomic changes across mapped PostgreSQL rows](postgres-transactions.md)
 
+For an existing-row change on a registration that also declares transition receipts,
+choose `storage.PrepareStateOnlyTransition(entity, transition)` only if this command
+needs no receipt or replay. Keep the existing repository for receipt-backed operations.
+Call `ApplyAsync(tx, context, partition: partition, id: id, input: input, invocation: activation)`.
+See the runnable mixed-registration example in [postgres-transactions.md](postgres-transactions.md).
+
 ## Instance composition
 
 `PostgresPersistenceBindings.Define(databaseId, configure)` accepts inline or extracted configuration through the existing native builder and freezes the result. `bindings.Entity(entity, mapping => mapping.Table(...).Identity(...).Partition(...))` removes the need for a parallel mapping-property catalog. `Mapping(entity)` exposes a declared immutable mapping and rejects a foreign entity authority. Runtime `Bind` still attaches a caller-owned Npgsql data source and shares the frozen mappings.
@@ -1146,3 +1152,27 @@ Serve from the source until StatusAsync reports a nonzero Active. Applications t
 during source outages should retain the active routing decision or read the published alias directly.
 A fixed parent is still required for WatchThrough. A changing assignment table needs its own
 invalidation strategy.
+
+## Transactional relation queries in an atomic process
+
+Attach a bounded `ProcessQuery<TInput, TResult>` and use
+`var rows = await process.Query(balance, sku);` in the async block.
+The [atomic example](../../Cohesive.Tests/Postgres/AtomicLambdaTests.cs) reads the
+updated stock before commit. Bind the generated model with an explicit grant
+for the exact projection, including its revision and acquisition bounds.
+
+```csharp
+var read = commands.ReserveAndRead;
+var binding = storage.BindAtomic(read.Definition, scope, read.Dependencies,
+    authorizeResource, authorizeQuery: (context, reference, input) =>
+        ValueTask.FromResult(reference == commands.Balance.Reference &&
+            CanReadStock(context, scope, input.Value!.GetRequiredString())));
+```
+
+The host supplies the stock access policy. Only approve declarations whose
+source filters enforce the trusted partition for every projected row.
+The adapter cannot infer per-row authorization from a joined result.
+Omitting the grant fails binding. A denied invocation aborts the transaction.
+The query uses the existing transaction and enforces its declared row and
+byte limits. ReadCommitted gives a snapshot per statement. Use PointRead to
+lock mutable inputs before deciding a write, or select stronger isolation.
