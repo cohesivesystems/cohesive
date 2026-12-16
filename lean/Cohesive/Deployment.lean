@@ -13,7 +13,7 @@ namespace Cohesive.Infra
 open Portable
 
 /-- Changes to the executable deployment contract require a new profile. -/
-def deploymentProfile := "postgres-serial/8"
+def deploymentProfile := "postgres-serial/9"
 
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
@@ -142,7 +142,7 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   resources : List Resource
   /-- At most one placement per declared root. -/
   placements : List P := []
-  /-- Optional fresh-store data contract, independent of endpoint exposure. -/
+  /-- Optional document write contract, independent of endpoint exposure. -/
   imports : List I := []
   /-- How entity writes are serialized. -/
   entities : EntityExecution
@@ -322,6 +322,10 @@ private def Deployment.prepare (d : Deployment) : Except String (Infrastructure 
       if (r matches .postgres _) && parts == [.scope] then none
       else some (Placement.mk c.subject c.resource parts c.independent)
   let imports ← Storage.planImports d.application d.infrastructure.imports
+  -- The Cosmos profile fixes its membership at installation. An installed
+  -- batch requires one transaction for both references and writes.
+  if imports.any (·.mode != .seed) && routes.any (fun (_, r) => r matches .cosmos _) then
+    throw "insert and upsert require a single PostgreSQL authority"
   return ({ d.infrastructure with placements, imports }, ws)
 
 /-- Compile the static part of the assurance report independently of live observations. -/

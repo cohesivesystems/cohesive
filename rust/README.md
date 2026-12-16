@@ -6,7 +6,8 @@ or [model roadmap](../lean/ROADMAP.md). The generic Rust host runs without .NET,
 Azure or application-specific Rust code. The [standalone G0 example](examples/fulfillment/)
 uses Lean-defined imports, HTTP routes and PostgreSQL process-step receipts.
 With `--features databases`, both `cohesive` and `cohesive-runtime` accept
-`seed DEPLOYMENT FILE`, `inspect-infra DEPLOYMENT` and `serve DEPLOYMENT`.
+`seed DEPLOYMENT FILE`, [`import DEPLOYMENT FILE`](examples/fulfillment/README.md#write-to-an-installed-store),
+`inspect-infra DEPLOYMENT` and `serve DEPLOYMENT`.
 See the [fresh-store example](examples/fulfillment/README.md#run-the-service)
 for resource names and the offline setup gate.
 

@@ -93,7 +93,7 @@ private def realizationNames : List Name :=
    ``Cohesive.Realization.Rejection, ``Cohesive.Realization.HttpSpec]
 
 private def infraNames : List Name :=
-  [``Cohesive.Storage.ImportField, ``Cohesive.Storage.ImportPlan,
+  [``Cohesive.Storage.ImportMode, ``Cohesive.Storage.ImportField, ``Cohesive.Storage.ImportPlan,
    ``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.Placement,
    ``Cohesive.Infra.Obligation, ``Cohesive.Infra.Strategy, ``Cohesive.Infra.Witness,
    ``Cohesive.Infra.ItemRule, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
@@ -146,7 +146,7 @@ private partial def rustType (e : Expr) (params : Array Expr := #[]) : MetaM Str
 
 private def derives (n : Name) : String :=
   let extra :=
-    if [``Capability, ``DefinitionKind, ``Schedule.Observation,
+    if [``Cohesive.Storage.ImportMode, ``Capability, ``DefinitionKind, ``Schedule.Observation,
         ``Wire.Placement.Guarantee, ``Wire.Placement.Feature].contains n then "Clone, Copy, PartialOrd, Ord, "
     else if [``Ref, ``DefinitionRef, ``DefinitionPin].contains n then "Clone, PartialOrd, Ord, "
     else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,

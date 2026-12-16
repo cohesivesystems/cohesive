@@ -2896,11 +2896,21 @@ pub(crate) mod infra {
     };
     use serde::{Deserialize, Serialize};
     pub(crate) const ITEM_RULES: &str = "[{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\"],\"requirement\":\"atomic-receipts\"},{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\",\"The account preserves acknowledged state and receipts across restart.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\",\"retainedReceipts\"],\"requirement\":\"durable-receipts\"}]";
-    pub(crate) const DEPLOYMENT: &str = "postgres-serial/8";
+    pub(crate) const DEPLOYMENT: &str = "postgres-serial/9";
     pub(crate) const PARTITION_LIMIT: usize = 8;
     pub(crate) const ADMISSION_LIMIT: u64 = 100000;
     pub(crate) const PROFILE: &str = "postgres-receipts/2";
     pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"},{\"adapter\":[\"Lock the root, partition and key before reading the receipt or subject.\",\"Evaluate and publish on the same transaction, including absent subjects and rejections.\"],\"assumptions\":[\"Every writer uses the same key protocol on one authoritative PostgreSQL database.\",\"Session loss aborts the transaction. Detached calculations cannot publish through another session.\"],\"checks\":[\"deploymentPin\",\"writable\",\"transactionLocks\"],\"requirement\":\"serialized-commands\"}]";
+    #[derive(Clone, Copy, PartialOrd, Ord, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum ImportMode {
+        #[serde(rename = "insert")]
+        Insert,
+        #[serde(rename = "seed")]
+        Seed,
+        #[serde(rename = "upsert")]
+        Upsert,
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     pub(in crate::plan) enum ImportField<F> {
         #[serde(rename = "single")]
@@ -2912,6 +2922,7 @@ pub(crate) mod infra {
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct ImportPlan {
+        pub(in crate::plan) mode: ImportMode,
         pub(in crate::plan) collection: String,
         pub(in crate::plan) subject: Target,
         pub(in crate::plan) input: Shape,

@@ -231,6 +231,9 @@ def main():
             # Re-hash forgeries to exercise Rust's independent admission checks.
             for edit, reason in [
                 (lambda m: m.pop(), b"one import per entity"),
+                (lambda m: m[1].update(mode="insert"), b"cannot mix seed"),
+                (lambda m: m[1].update(mode="merge"), b"unknown variant"),
+                (lambda m: m.reverse(), b"out-of-order import root"),
                 (lambda m: m[1].update(collection="orders"), b"duplicate import collection"),
                 (lambda m: m[0]["subject"].update(revision=99), b"incompatible import"),
                 (lambda m: m[0]["fields"].pop(), b"field count"),

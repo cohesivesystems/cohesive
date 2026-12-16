@@ -100,6 +100,33 @@ async fn live_serialized_commands() {
         .await
         .unwrap();
     second.verify().await.unwrap();
+
+    // The partial document omits orders. Its inventory row must still
+    // resolve to the right gate and identity route, not root zero.
+    let vectors: Json =
+        serde_json::from_str(include_str!("../../plan/import_vectors.json")).unwrap();
+    let mut delivery = spec.clone();
+    let mut counts = vectors[0][1].clone();
+    counts["mode"] = json!("upsert");
+    delivery["infrastructure"]["imports"] = json!([counts]);
+    let importer = load(&delivery).unwrap().connect(&url).unwrap();
+    let mut gate = first.pool.begin().await.unwrap();
+    concurrency::lock(&mut gate, first.partition(), INVENTORY, "sku")
+        .await
+        .unwrap();
+    let document = br#"{"counts":[{"code":"sku","counted":5,"incoming":1,"held":1}]}"#;
+    let (imported, ()) = tokio::join!(importer.import_json(document), async {
+        blocked(&first.pool, WAITING_FOR_LOCK).await;
+        gate.rollback().await.unwrap();
+    });
+    imported.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT version FROM cohesive.entities WHERE key='sku'")
+            .fetch_one(&first.pool)
+            .await
+            .unwrap(),
+        1
+    );
     let mut moved = spec.clone();
     moved["infrastructure"]["placements"][0]["components"] = json!(["scope", "identity"]);
     assert!(

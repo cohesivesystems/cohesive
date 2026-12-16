@@ -41,7 +41,7 @@ example : List Import := dataImport {
   seed Order from missing
 }
 
-/-- error: duplicate seed source 'sales' -/
+/-- error: source already mapped 'sales' -/
 #guard_msgs in
 example : List Import := dataImport {
   sources { sales : collection (importShape Order) }
@@ -111,5 +111,31 @@ example : True := by
       }
     }
   trivial
+
+private def changes := dataImport {
+  sources {
+    sales : collection Sale
+    items : collection Item
+  }
+  insert Order from sales as s { id := s.number, status := .draft }
+  upsert InventoryItem from items as x {
+    sku := x.code
+    available := lookup i in items where i.code == x.code
+      expect exactlyOne select i.count
+  }
+}
+
+#guard (planImports service changes.reverse).toOption.any fun plans =>
+  plans.map ImportPlan.mode == [.insert, .upsert]
+#guard (planImports service (changes.take 1)).toOption.isSome
+#guard (planImports service (changes ++ changes)).toOption.isNone
+#guard (planImports service (changes ++ fulfillmentImport)).toOption.isNone
+
+/-- error: expected seed, insert or upsert -/
+#guard_msgs in
+example : List Import := dataImport {
+  sources { sales : collection (importShape Order) }
+  update Order from sales
+}
 
 end DataImportTests

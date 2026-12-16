@@ -5,7 +5,7 @@ use super::{
     application::Application,
     entities::Entity,
     expressions::Read,
-    infra::{ImportField, ImportPlan},
+    infra::{ImportField, ImportMode, ImportPlan},
     model::{Layout, enum_catalog},
     navigation::Path,
     strict::Exact,
@@ -22,7 +22,7 @@ impl Plan {
             .ok_or_else(|| "missing entity definition".into())
     }
 
-    fn prepare_import(&self, mapping: &ImportPlan, scope: &str) -> Check<Prepared> {
+    fn prepare_import(&self, root: usize, mapping: &ImportPlan, scope: &str) -> Check<Prepared> {
         let entity = self.root_entity()?;
         if mapping.subject.id != self.entity || mapping.subject.revision != entity.revision {
             return Err(format!("{}: incompatible import contract", self.entity));
@@ -88,6 +88,8 @@ impl Plan {
             ),
         );
         Ok(Prepared {
+            root,
+            mode: mapping.mode,
             collection: mapping.collection.clone(),
             sources: std::iter::once((mapping.collection.clone(), input.clone()))
                 .chain(mapping.relations.clone())
@@ -102,6 +104,8 @@ impl Plan {
 /// The original declaration remains available for deployment inspection.
 #[derive(Clone)]
 pub(crate) struct Prepared {
+    root: usize,
+    pub(crate) mode: ImportMode,
     collection: String,
     sources: Vec<(String, Shape)>,
     enums: Catalog,
@@ -195,6 +199,24 @@ impl<'a> Snapshot<'a> {
     }
 }
 
+/// A validated row. The root index selects the linked entity, physical
+/// route and concurrency policy even when the document omits other roots.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Write {
+    pub(crate) root: usize,
+    pub(crate) mode: ImportMode,
+    pub(crate) key: String,
+    pub(crate) body: Json,
+}
+
+/// References outside this document must be checked by the writer inside
+/// the transaction. The value identifies the first referring input field.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Batch {
+    pub(crate) rows: Vec<Write>,
+    pub(crate) required: BTreeMap<(String, String), String>,
+}
+
 impl Application {
     /// Recheck untrusted artifacts before opening a connection. Lean emits
     /// mappings in application root order, even for reordered declarations.
@@ -202,20 +224,31 @@ impl Application {
         if mappings.is_empty() {
             return Ok(Vec::new());
         }
-        if mappings.len() != self.roots.len() {
+        let fresh = mappings[0].mode == ImportMode::Seed;
+        if mappings
+            .iter()
+            .any(|m| (m.mode == ImportMode::Seed) != fresh)
+        {
+            return Err("cannot mix seed with insert or upsert".into());
+        }
+        if fresh && mappings.len() != self.roots.len() {
             return Err("expected one import per entity".into());
         }
         let mut names = BTreeSet::new();
         let mut layouts = BTreeMap::new();
         let mut schemas = BTreeMap::new();
         let mut prepared = Vec::with_capacity(mappings.len());
-        for (index, mapping) in mappings.iter().enumerate() {
+        let mut positions = 0..self.roots.len();
+        for mapping in mappings {
             if mapping.collection.is_empty() || !names.insert(&mapping.collection) {
                 return Err("empty or duplicate import collection".into());
             }
+            let index = positions
+                .find(|&i| self.root(i).entity == mapping.subject.id)
+                .ok_or("unknown, repeated or out-of-order import root")?;
             let plan = self.root(index);
             prepared.push(
-                plan.prepare_import(mapping, &self.partition)
+                plan.prepare_import(index, mapping, &self.partition)
                     .map_err(|why| format!("{}: {why}", mapping.collection))?,
             );
             for (name, shape) in std::iter::once((&mapping.collection, &mapping.input))
@@ -243,10 +276,13 @@ impl Application {
                 .domain
                 .references
             {
-                if !mappings
-                    .iter()
-                    .any(|m| m.subject.id == link.target && m.subject.revision == link.revision)
-                {
+                if !(0..self.roots.len()).any(|i| {
+                    let target = self.root(i);
+                    target.entity == link.target
+                        && target
+                            .root_entity()
+                            .is_ok_and(|e| e.revision == link.revision)
+                }) {
                     return Err(format!("{}: missing import target", link.target));
                 }
             }
@@ -255,12 +291,8 @@ impl Application {
     }
 
     /// Collect addresses before resolving links. Forward references and cycles
-    /// are legal, but every target must exist in this same fresh snapshot.
-    pub(crate) fn import_rows(
-        &self,
-        mappings: &[Prepared],
-        bytes: &[u8],
-    ) -> Check<Vec<(String, String, Json)>> {
+    /// are legal. Only installed-store writes can defer a target to storage.
+    pub(crate) fn import_rows(&self, mappings: &[Prepared], bytes: &[u8]) -> Check<Batch> {
         if mappings.is_empty() {
             return Err("deployment declares no imports".into());
         }
@@ -299,8 +331,8 @@ impl Application {
             indexes: HashMap::new(),
         };
         let mut rows = Vec::new();
-        for (index, mapping) in mappings.iter().enumerate() {
-            let plan = self.root(index);
+        for mapping in mappings {
+            let plan = self.root(mapping.root);
             let domain = plan.domain.as_ref().ok_or("missing import domain")?;
             let name = &mapping.collection;
             for (i, source) in inputs[name.as_str()].iter().enumerate() {
@@ -317,29 +349,39 @@ impl Application {
                     return Err(format!("{name}[{i}]: invalid stored key or state"));
                 }
                 let key = domain.key(&row).1.to_owned();
-                rows.push((plan, domain, name, i, key, row));
+                rows.push((mapping, plan, domain, name, i, key, row));
             }
         }
         let mut keys = BTreeSet::new();
-        for (plan, _, name, i, key, _) in &rows {
+        for (_, plan, _, name, i, key, _) in &rows {
             if !keys.insert((plan.entity.as_str(), key.as_str())) {
                 return Err(format!("{name}[{i}]: duplicate identity"));
             }
         }
-        for (_, domain, name, i, _, row) in &rows {
+        let mut required = BTreeMap::new();
+        for (mapping, _, domain, name, i, _, row) in &rows {
             for (field, address) in domain.addresses(row) {
                 if !keys.contains(&(address.entity, address.id)) {
-                    return Err(format!("{name}[{i}].{field}: unresolved reference"));
+                    let origin = format!("{name}[{i}].{field}");
+                    if mapping.mode == ImportMode::Seed {
+                        return Err(format!("{origin}: unresolved reference"));
+                    }
+                    required
+                        .entry((address.entity.to_owned(), address.id.to_owned()))
+                        .or_insert(origin);
                 }
             }
         }
         let rows = rows
             .into_iter()
-            .map(|(plan, _, _, _, key, row)| {
-                (plan.entity.clone(), key, json!(plan.state.object(&row)))
+            .map(|(mapping, plan, _, _, _, key, row)| Write {
+                root: mapping.root,
+                mode: mapping.mode,
+                key,
+                body: json!(plan.state.object(&row)),
             })
             .collect();
-        Ok(rows)
+        Ok(Batch { rows, required })
     }
 }
 
@@ -365,8 +407,9 @@ mod tests {
         let rows = app
             .import_rows(&mappings, &serde_json::to_vec(&input).unwrap())
             .unwrap();
-        assert_eq!(rows.len(), expected.len());
-        for ((_, _, mut body), target) in rows.into_iter().zip(expected) {
+        assert!(rows.required.is_empty());
+        assert_eq!(rows.rows.len(), expected.len());
+        for (Write { mut body, .. }, target) in rows.rows.into_iter().zip(expected) {
             assert_eq!(
                 body.as_object_mut().unwrap().remove("partition"),
                 Some(json!(app.partition))

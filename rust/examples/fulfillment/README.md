@@ -246,8 +246,8 @@ cohesive build Examples/BenchmarkApplication.lean application.cohesive
 cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
 ```
 
-The generic database host requires a `postgres-serial/8` deployment. Rebuild
-bundles with `bash rust/package.sh` and initialize fresh disposable stores.
+The generic database host requires a `postgres-serial/9` deployment. Rebuild
+bundles with `bash rust/package.sh` to include the write mode in each mapping.
 This profile carries [ordered partition components](../../../lean/design/Storage.md#executable-partitions).
 The durable example stores inventory by SKU and reservations by a tuple of
 literal tag, scope and ID while keeping the same PostgreSQL journal.
@@ -434,26 +434,71 @@ Each evaluated intermediate must fit a signed 64-bit integer.
 and coverage and emits a complete mapping in root and field order.
 [Rust](../../src/plan/import.rs) checks the mapping at admission and validates
 every row against the admitted schema, refinements and invariant. Duplicate
-members, unexpected columns, duplicate identities and references outside the
-snapshot fail before storage writes. Forward references work. Reference
-existence here is a fresh-snapshot rule, independent of transition semantics.
+members, unexpected columns and duplicate identities fail before storage
+writes. Seeds must resolve references inside the document. Forward
+references work.
 
 This follows the C# [seed service](../../../src/Cohesive.Storage/Seeding/GenericRepositorySeedDataService.cs)
 and [repository writer](../../../src/Cohesive.Storage/Seeding/RepositorySeedWriter.cs)
-for named targets and validation before writes. The current import reads the
-whole document into memory and supports only fresh stores. Versioned upserts,
-skipping existing keys and retries after an uncertain write are outside this
-profile. PostgreSQL creates its tables in a transaction. Cosmos writes can
+for named targets and validation before writes. Imports read the whole
+document into memory. During seed, PostgreSQL creates its tables in a
+transaction. Cosmos writes can
 survive a later failure, including a failed PostgreSQL commit. Discard **all**
 partial stores before retrying. There is no distributed commit.
 
 The deployment digest covers the mapping. The storage pin tracks the running
-model and placement. Changing a fixture or mapping never rewrites a running store.
+model and placement. Changing a mapping alone never writes to a running store.
 Use the exact connection names from the deployment in `COHESIVE_RESOURCE_<name>`.
 Like the [Aspire First host](../../../eng/examples/aspire-first/PostgresCosmosWorker/Program.cs),
 the runner supplies connection values separately. The coordinator takes a
 PostgreSQL URL. Each Cosmos resource takes the port of its loopback gateway.
 The [mixed example](../REALIZATION.md#two-storage-authorities) uses both.
+
+## Write to an installed store
+
+[Import.lean](../../../lean/Examples/Import.lean) targets the same application
+and PostgreSQL installation as the benchmark. It accepts a partial set of
+roots. Run this against an installed store containing order `O`.
+
+```lean
+def delivery := dataImport {
+  sources {
+    stock : collection (importShape InventoryItem)
+    lines : collection ReservationInput
+  }
+
+  upsert InventoryItem from stock
+  insert Reservation from lines as line {
+    id := line.id
+    orderId := line.orderId
+    sku := line.sku
+    quantity := line.quantity
+    released := false
+  }
+}
+```
+
+From the packaged SDK directory with the same `COHESIVE_RESOURCE_primary`
+as the original deployment, run
+
+```sh
+cohesive deployment Examples/Import.lean delivery.cohesive
+echo '{"stock":[{"sku":"A","available":7}],"lines":[{"id":"R","orderId":"O","sku":"A","quantity":1}]}' > delivery.json
+COHESIVE_SETUP=1 cohesive-runtime import delivery.cohesive delivery.json
+```
+
+This sets stock A to seven and inserts R. If R already exists or O is
+missing, neither row changes. Use an empty `lines` array for counts alone.
+The command never provisions tables. The seed command rejects these
+mappings. Both commands require the explicit setup gate.
+
+An upsert replaces a whole row without a caller version check. A repeat
+with identical state leaves the version unchanged. A later retry can
+overwrite intervening work, so reconcile after an uncertain commit.
+This operation blocks other entity writes during publication. It bypasses
+transitions and emits no events or receipts. See the
+[write policies](../../../lean/design/Storage.md#write-policies) and
+[import regression suite](imports.py) for concurrency and rollback details.
 
 ## Run the service
 

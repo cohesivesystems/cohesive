@@ -241,6 +241,8 @@ def exercise_mixed(evals, profile):
                 bad.write_bytes(encode(dict(sha256=hashlib.sha256(encode(payload)).hexdigest(), model=payload)))
                 result = inspect(bad)
                 assert result.returncode and reason in result.stderr, result.stderr
+            reject(lambda i, w: i.update(imports=[dict(i['imports'][1], mode='upsert')]),
+                   b'single PostgreSQL authority')
             # Even retaining every remote receipt does not qualify this placement
             # for the single-authority serial journal.
             reject(lambda i, w: i.update(processes={"postgresJournal": "primary"},

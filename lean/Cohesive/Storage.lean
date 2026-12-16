@@ -207,6 +207,17 @@ where
       if some name == entity.partition.directName then rest
       else .field name kind (omitScope rest)
 
+/-- Whole-row write policy. Initialization and installed-store writes
+have different coverage and reference requirements. -/
+inductive ImportMode where
+  /-- Provision a fresh store with all declared roots. -/
+  | seed
+  /-- Require the logical identity to be absent. -/
+  | insert
+  /-- Create a missing row or replace its complete state. -/
+  | upsert
+  deriving BEq, Lean.ToJson
+
 /-- One required array. The catalog names other raw arrays in the same
 document. No expression can read a projected row or a live repository. -/
 structure Import where
@@ -214,7 +225,7 @@ structure Import where
   {schema : Schema}
   /-- Top-level JSON member. -/
   collection : String
-  /-- Root to initialize, independent of any public operation. -/
+  /-- Target root, independent of any public operation. -/
   entity : Entity schema
   /-- Shape of one input object, before projection. -/
   input : Shape
@@ -222,6 +233,8 @@ structure Import where
   catalog : Shape
   /-- Fields in target order, excluding trusted scope. -/
   project : MultiEnrichment input catalog (importShape entity)
+  /-- Write intent belongs to the deployment, never to input data. -/
+  mode : ImportMode := .seed
 
 /-- Seed using single-row lookups over a typed catalog of document arrays.
 A missing match requires an explicit fallback. Multiple matches always fail. -/
@@ -251,8 +264,10 @@ inductive ImportField (F : Type) where
   | single : String → Wire.Expr F → Wire.Expr F → Option (Wire.Expr F) → ImportField F
   deriving Lean.ToJson
 
-/-- Portable projection over required records in a fresh import document. -/
+/-- Portable projection and write policy for one document array. -/
 structure ImportPlan where
+  /-- Operation to execute for every projected row. -/
+  mode : ImportMode
   /-- Required JSON array. -/
   collection : String
   /-- Exact root and revision. -/
@@ -309,26 +324,34 @@ private def Import.lower (i : Import) (sources : List (String × Shape)) : Excep
     let fields ← columns i.project
     unless fields.any (fun (name, expr) => name == identity && (expr matches .value (.entity _))) do
       throw "import identity must come directly from the source"
-    return ⟨i.collection, ⟨i.entity.id, i.entity.revision⟩, input, lookups,
+    return ⟨i.mode, i.collection, ⟨i.entity.id, i.entity.revision⟩, input, lookups,
       (← get).toList.map Prod.snd, fields⟩
   return (← build.run {} |>.mapError (fun err => s!"{i.collection}: {err}")).1
 
-/-- Each root needs one distinct source array when imports are enabled.
-Additional lookup arrays are allowed. All uses of a name share one layout. -/
+/-- A seed covers all roots and resolves all references in the document.
+Installed-store batches may target a subset and resolve references against
+installed rows. Both modes preserve application order and exact layouts. -/
 def planImports (app : Application) (imports : List Import) : Except String (List ImportPlan) := do
   if imports.isEmpty then return []
-  unless imports.length == app.entities.length do throw "expected one import per entity"
+  let fresh := imports.any (·.mode == .seed)
+  if fresh && imports.any (·.mode != .seed) then
+    throw "cannot mix seed with insert or upsert"
+  if fresh && imports.length != app.entities.length then throw "expected one import per entity"
   let mut plans : Array ImportPlan := #[]
   let mut layouts : Std.TreeMap String Shape := {}
   let mut enums : Std.TreeMap String EnumSchema := {}
   for m in app.entities do
     let .declared entity refs := m.root | throw "expected declared import root"
+    let matchesRoot := imports.filter (·.entity.id == entity.id)
+    if matchesRoot.isEmpty && !fresh then continue
+    let [i] := matchesRoot | throw s!"{entity.id}: missing or duplicate import"
+    -- Target contracts come from the application. An installed target
+    -- can be absent from this document but never from the linked model.
     for ref in refs do
-      unless imports.any (fun entry =>
-          entry.entity.id == ref.target.id && entry.entity.revision == ref.target.revision) do
+      unless app.entities.any (fun target => match target.root with
+        | .declared e _ => e.id == ref.target.id && e.revision == ref.target.revision
+        | .external _ => false) do
         throw s!"{entity.id}: missing import target '{ref.target.id}'"
-    let [i] := imports.filter (·.entity.id == entity.id)
-      | throw s!"{entity.id}: missing or duplicate import"
     if i.collection.isEmpty || plans.any (·.collection == i.collection) then
       throw s!"{entity.id}: empty or duplicate import collection"
     let expected ← (contract entity).mapError (fun e => (Lean.toJson e).compress)
@@ -343,6 +366,7 @@ def planImports (app : Application) (imports : List Import) : Except String (Lis
       layouts := layouts.insert name row
     enums := (← (plan.enums.forM IR.useEnum).run enums).2
     plans := plans.push plan
+  unless plans.size == imports.length do throw "unknown import root"
   return plans.toList
 
 end Cohesive.Storage

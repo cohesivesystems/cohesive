@@ -105,13 +105,31 @@ impl PostgresApplication {
             .execute(&mut *tx)
             .await
             .map_err(database)?;
-        let settings = Settings::read(&mut tx).await?;
+        let mut report = self.inspect_transaction(&mut tx).await?;
+        tx.commit().await.map_err(database)?;
+        for remote in self.remotes.values() {
+            let rows = remote.snapshot().await?;
+            report.secondary.push(
+                serde_json::json!({"subject":remote.root,"resource":remote.connection,
+                "observedRows":rows.len(),"rule":remote.rule,"consistency":"independent"}),
+            );
+        }
+        Ok(report)
+    }
+
+    // Installed-store imports check the same local evidence inside the
+    // transaction that will publish the document. They exclude remote stores.
+    pub(super) async fn inspect_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<StorageQualification> {
+        let settings = Settings::read(tx).await?;
         let mut drift = self
             .deployment
             .as_ref()
             .map_or_else(Vec::new, |binding| settings.gaps(binding));
         let tables: Vec<(String, bool, bool)> = sqlx::query_as(TABLES)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await
             .map_err(database)?;
         let keyed = |name: &str| {
@@ -126,7 +144,7 @@ impl PostgresApplication {
         };
         let pinned = if keyed("deployment") {
             let pin: Vec<Json> = sqlx::query_scalar("SELECT pin FROM cohesive.deployment LIMIT 2")
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await
                 .map_err(database)?;
             let mut expected = self.pin();
@@ -150,11 +168,9 @@ impl PostgresApplication {
         } else {
             false
         };
-        if self.automatic_recovery() && !super::recovery::installed(&mut tx).await? {
+        if self.automatic_recovery() && !super::recovery::installed(tx).await? {
             drift.push(infra::Gap::RecoveryStorageMismatch);
         }
-        tx.commit().await.map_err(database)?;
-
         // Mixed deployments split invocation identity between workflow
         // admissions and direct command routes. Both must survive replay.
         let invocations = |probe: &dyn Fn(&str) -> bool| {
@@ -189,16 +205,8 @@ impl PostgresApplication {
                 rule: rule.clone(),
             })
             .collect();
-        let mut secondary = Vec::new();
-        for remote in self.remotes.values() {
-            let rows = remote.snapshot().await?;
-            secondary.push(
-                serde_json::json!({"subject":remote.root,"resource":remote.connection,
-                "observedRows":rows.len(),"rule":remote.rule,"consistency":"independent"}),
-            );
-        }
         Ok(StorageQualification {
-            secondary,
+            secondary: Vec::new(),
             profile: infra::PROFILE,
             model: self.app.revision.clone(),
             partition: self.app.partition.clone(),

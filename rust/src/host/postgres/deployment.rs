@@ -156,6 +156,14 @@ impl PostgresDeployment {
         let (app, rules) = qualification::bind(app)?;
         let (expected, remotes) =
             app.storage_plan(&binding.infrastructure, &binding.primary, &rules)?;
+        if !remotes.is_empty()
+            && binding
+                .imports
+                .iter()
+                .any(|m| m.mode != infra::ImportMode::Seed)
+        {
+            return Err("insert and upsert require a single PostgreSQL authority".into());
+        }
         if expected != binding.witnesses {
             return Err("deployment storage witness mismatch".into());
         }

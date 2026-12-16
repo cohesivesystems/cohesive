@@ -32,6 +32,7 @@ mod admission;
 mod cosmos;
 mod deployment;
 mod http;
+mod import;
 pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
 mod concurrency;
@@ -164,8 +165,22 @@ impl PostgresApplication {
     /// incompatible authorities and storage failures. Discard partial stores.
     pub async fn initialize_json(&self, bytes: &[u8]) -> Result<()> {
         let binding = self.deployment.as_ref().ok_or("expected deployment")?;
-        let rows = self.app.import_rows(&binding.imports, bytes)?;
-        self.install_rows(rows).await
+        if binding
+            .imports
+            .iter()
+            .any(|m| m.mode != infra::ImportMode::Seed)
+        {
+            return Err("seed requires fresh-store mappings".into());
+        }
+        let batch = self.app.import_rows(&binding.imports, bytes)?;
+        self.install_rows(
+            batch
+                .rows
+                .into_iter()
+                .map(|row| (self.app.root(row.root).entity.clone(), row.key, row.body))
+                .collect(),
+        )
+        .await
     }
 
     /// Install the PostgreSQL tables atomically. Remote provisioning is separate. Each tuple names a

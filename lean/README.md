@@ -289,8 +289,9 @@ the admission, including the right to replay after a restart. No JSON Lines
 alias is required for HTTP. The journal reserves
 `http:<admission name>` for each pair.
 
-For a fresh store, [`dataImport`](design/Storage.md#import-projections)
-declares the input arrays and how to initialize each entity. This works
+[`dataImport`](design/Storage.md#import-projections) declares document arrays
+and how to seed a fresh store or [insert and upsert](design/Storage.md#write-policies)
+into an existing PostgreSQL installation. This works
 even when the application exposes no JSON Lines endpoints. See the
 [fulfillment example](../rust/examples/fulfillment/README.md#declare-the-import)
 for a nested stock record and a product lookup.

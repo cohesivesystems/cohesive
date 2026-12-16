@@ -11,32 +11,38 @@ pub(super) async fn deployment(args: &[String]) -> Result<bool, String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Ok(false);
     };
-    if !matches!(cmd, "seed" | "inspect-infra" | "serve") {
+    if !matches!(cmd, "seed" | "import" | "inspect-infra" | "serve") {
         return Ok(false);
     }
     #[cfg(not(feature = "databases"))]
     return Err(format!("{cmd} requires the databases feature"));
     #[cfg(feature = "databases")]
     {
-        let (path, seed) = match args {
-            [_, path, file] if cmd == "seed" => {
+        let writes = matches!(cmd, "seed" | "import");
+        let (path, document) = match args {
+            [_, path, file] if writes => {
                 if env::var("COHESIVE_SETUP").as_deref() != Ok("1") {
-                    return Err("seed requires COHESIVE_SETUP=1".into());
+                    return Err(format!("{cmd} requires COHESIVE_SETUP=1"));
                 }
                 (path, Some(file))
             }
-            [_, path] if cmd != "seed" => (path, None),
+            [_, path] if !writes => (path, None),
             _ => {
                 return Err(
-                    "usage: seed DEPLOYMENT FILE | inspect-infra DEPLOYMENT | serve DEPLOYMENT"
+                    "usage: seed DEPLOYMENT FILE | import DEPLOYMENT FILE | inspect-infra DEPLOYMENT | serve DEPLOYMENT"
                         .into(),
                 );
             }
         };
         let deployment = cohesive_host::PostgresDeployment::load(&read_file(path)?)?;
         let pg = std::sync::Arc::new(connect(deployment)?);
-        if let Some(file) = seed {
-            pg.initialize_json(&read_file(file)?).await?;
+        if let Some(file) = document {
+            let data = read_file(file)?;
+            if cmd == "seed" {
+                pg.initialize_json(&data).await?;
+            } else {
+                pg.import_json(&data).await?;
+            }
         } else if cmd == "inspect-infra" {
             let report = pg.inspect_infra().await?;
             println!("{}", serde_json::json!(report));

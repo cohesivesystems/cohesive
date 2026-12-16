@@ -109,7 +109,7 @@ row check, lock identity and storage pin even for an identity-only route.
 A separate full decision route can carry a path partition. This model
 does not authenticate callers.
 
-The `postgres-serial/8` deployment carries the ordered components on each
+The `postgres-serial/9` deployment carries the ordered components on each
 explicit placement. A default coordinator scope route can be omitted.
 The [generated codec](../Codegen/Codecs.lean) projects the same closed
 component type and arity limit into Rust. The [host](../../rust/src/plan/realization.rs)
@@ -140,7 +140,7 @@ and Cosmos observations may be from different instants.
 ## Import projections
 
 Use [`dataImport`](../Cohesive/Syntax/DataImport.lean) to declare the
-arrays in one JSON document and how each root gets its initial state.
+arrays in one JSON document and how each targeted root is written.
 [LocalInfra](../Examples/Shared/LocalInfra.lean) assigns this value to
 `imports`. The [fulfillment walkthrough](../../rust/examples/fulfillment/README.md#declare-the-import)
 also shows a nested path and a lookup.
@@ -151,20 +151,21 @@ also shows a nested path and a lookup.
 - `seed Order from sales` requires the exact `importShape Order`.
   This is the entity shape without the trusted partition field.
   Use `seed Order from sales as s { … }` to assign fields explicitly
-  in entity order. Each entity has one seed source and each array
-  can directly seed at most one entity.
+  in entity order. The same projection rules apply to `insert` and
+  `upsert`. Each target has one source and each array can directly
+  supply at most one target.
 - A lookup sees its source row and a local match alias. The fallback
   sees only the source. Reusing a relation in several fields produces
-  one catalog entry. Only referenced arrays enter that seed's catalog,
-  in source declaration order. Seed order cannot affect the lowered plan.
+  one catalog entry. Only referenced arrays enter the projection's catalog,
+  in source declaration order. Writes are linked in application root order.
 
 The C# [seed service](../../src/Cohesive.Storage/Seeding/GenericRepositorySeedDataService.cs)
 checks registered sources by name. The [mapping builder](../../src/Cohesive.Relations/Migrations/SchemaMapping.cs)
 checks ownership of typed paths. Here Lean resolves aliases and checks
 source names during elaboration, before linking the entity contracts.
 JSON keys are case sensitive, unlike the C# source registry. This profile
-has no source callbacks, skip-existing policy or updates to an existing
-store. Seeding does not invoke transitions or emit events.
+has no source callbacks or skip-existing policy. These administrative
+writes never invoke transitions, emit events or create command receipts.
 
 The syntax expands to ordinary [storage imports](../Cohesive/Storage.lean).
 Keep `seedFrom` with a named `Mapping` or `seedWith` with a named
@@ -182,13 +183,55 @@ expression codec, type checker and evaluator as event and interaction
 projections. Source rows are immutable and independent. Missing inputs,
 invalid enums or arithmetic overflow reject the whole import before writes.
 
+### Write policies
+
+| Declaration | Store | Existing identity | Missing identity |
+| --- | --- | --- | --- |
+| `seed` | Fresh | Refuse another initialization | Create |
+| `insert` | Installed | Reject the document | Create |
+| `upsert` | Installed | Replace all projected state | Create |
+
+A seed must cover every root. An installed-store document can combine
+inserts and upserts for a subset of roots. The compiler rejects mixing
+these operations with seed. Duplicate identities within the input always
+fail. Unmentioned entities and rows remain unchanged.
+
+[Delivery](../Examples/Import.lean) updates inventory and creates reservations
+against the installed fulfillment application. The deployment fingerprint
+includes each write policy. An operator must explicitly run the
+[import command](../../rust/examples/fulfillment/README.md#write-to-an-installed-store)
+to apply a document. A changed import alone does not invalidate the
+storage pin or run during startup.
+
+The [PostgreSQL interpreter](../../rust/src/host/postgres/import.rs)
+projects the whole document before taking locks. It acquires the usual
+serialized subject locks in sorted address order, then locks the deployment
+and takes a `SHARE ROW EXCLUSIVE` lock on the entity table. This is a
+maintenance operation. Ordinary reads continue, while other entity writers
+wait, including writers of unrelated rows. The transaction checks the
+installation and reference targets, then writes each nonempty root with
+one set-based statement. A late conflict rolls back all row changes.
+Replacement preserves the row ordinal and increments the version only
+if the body changes. PostgreSQL identity sequences can have gaps.
+
+The C# [PostgreSQL repository](../../src/adapters/Cohesive.Adapters.Postgres/PostgresEntityRepository.cs)
+distinguishes create-only and replacement and checks batch atomicity.
+Its [conformance suite](../../src/Cohesive.Tests/Storage/Conformance/EntityRepositoryConformance.cs)
+covers stale versions, partial batches and atomic rollback. This profile
+always requires one PostgreSQL transaction and offers unconditional
+replacement without caller-supplied version tokens. The C#
+[Cosmos repository](../../src/adapters/Cohesive.Adapters.Cosmos/CosmosEntityOutboxRepository.cs)
+can replace a document conditionally. The Rust Cosmos profile has immutable
+seed membership and independent publication. Lean and Rust reject installed
+imports on mixed deployments. Seed retains its separate provisioning limits.
+
 ### Relational imports
 
 `seedWith` takes a [MultiEnrichment](../Cohesive/Relations/MultiEnrichment.lean).
 The source and every catalog entry describe **raw arrays in one document**.
 A catalog may use another root's source, the same root's source or a
 supplemental array that creates no entities. Declare the same ordered shape
-and enum contracts wherever a name recurs. Each root still needs its own
+and enum contracts wherever a name recurs. Each targeted root still needs its own
 source. Reading raw data keeps forward and cyclic dependencies independent
 of projection order. A lookup never invokes a query endpoint or opens a
 database connection.
@@ -200,7 +243,9 @@ database connection.
 - `expect exactlyOne` fails on zero matches. `expect atMostOne` evaluates
   its source-only fallback on zero matches. Both reject two occurrences,
   even equal rows. Only the selected expression runs. Entity references
-  still require a matching **projected** address in the fresh store.
+  must resolve to another projected address or, for an installed-store
+  write, to an existing address on the admitted route. An installed row
+  can satisfy a reference but never supplies an implicit lookup match.
 - Rust decodes each declared array once, including unreferenced rows.
   It indexes direct path equality in either orientation once per lookup
   key and document. Other predicates scan in document order for each source
@@ -219,10 +264,9 @@ limit. Optional input records, nested lists, collection-valued results
 and partially observed extents remain outside this profile. Stored entity
 fields stay scalar.
 
-Rebuild deployments for `postgres-serial/8`. Existing `seedFrom` source
-still works. The deployment digest now covers path segments, catalog
-layouts, predicates, selections and fallbacks. Changing the projection
-does not migrate installed rows.
+Rebuild deployment artifacts for `postgres-serial/9` so each mapping
+carries an explicit write mode. Existing `seedFrom` and `seedWith`
+declarations remain seed operations.
 
 ## Reconciliation with C# and Aspire First
 

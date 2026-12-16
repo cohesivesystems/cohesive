@@ -116,6 +116,14 @@ private def checkImports (xs : List Import) : Bool :=
 
 #guard checkImports []
 #guard checkImports localInfra.imports
+
+private def refreshStock := dataImport {
+  sources { stock : collection (importShape InventoryItem) }
+  upsert InventoryItem from stock
+}
+#guard (realize service { localInfra with imports := refreshStock }).assurance.toOption.isSome
+#guard failure (realize service { mixedInfra with imports := refreshStock }).assurance ==
+  some "insert and upsert require a single PostgreSQL authority"
 #guard !checkImports (localInfra.imports.drop 1)
 #guard !checkImports (seedFrom "inventory" Order :: localInfra.imports.drop 1)
 
