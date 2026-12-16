@@ -18,6 +18,7 @@ internal static class Program
             .OnExecute(context => Print(context.Io, () => SdkCatalog.Index(examples: true)));
         TextCommand("find", "query", "Search by goal, API or package", query => SdkCatalog.Index(query));
         TextCommand("learn", "topic", "Read a guide including any sample source", topic => SdkCatalog.Learn(topic));
+        TextCommand("snippet", "name", "Show a focused SDK example by API name", name => SdkCatalog.FindExample(name).Snippet);
         TextCommand("example", "topic", "Print only the runnable C# source", topic =>
         {
             var example = SdkCatalog.Get(topic).Source ?? throw new ArgumentException("No runnable example. See examples.");

@@ -64,12 +64,17 @@ internal static class SdkCatalog
             "Authorize a caller at the HTTP boundary and enforce service grants.",
             "permission actor scope policy ASP.NET forbidden", Read("caller-authorization.md")),
         new(AtomicService, "Cohesive.Adapters.Postgres.Services",
-            "Bind atomic commands and protected entity reads to one service with CreatesFrom, Storage.Postgres and Subjects.",
-            "service composition group routes existing endpoints transactional creation create insert admission repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants",
+            "Bind atomic commands and protected entity reads with Subjects, CreatesFrom, Storage.Postgres, TryTransition and GetMany.",
+            "service composition group routes existing endpoints transactional creation create insert repository repositories mapping persistence process BindAtomic existing host incremental adoption ForServices AddCohesiveServices endpoint endpoints status GET POST authorization grants " +
+            "handle rejected transition rejection outcome refusal continue idempotent collection collections list results array query",
             "Existing ASP.NET host? Reuse the data source and group participating mappings under one transaction owner. " +
             "Pass the API binding and persistence.ForServices() to AddCohesiveServices, then call MapServicesAsync<CardApi>(). No root ApplicationModel is required. " +
             "Every resource needs the exact logical string field named by the identity policy, including JSON aliases. The database column can differ.\n\n" +
-            "Issue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. Suspend is a second command. The GET has a separate read grant. " +
+            "Issue a library card and spend one credit in the same PostgreSQL transaction. Lock the existing member before checking for a card so retries can reuse it. " +
+            "Use Transition when rejection must abort. In an atomic Process, assign the result of TryTransition to a local even when both outcomes share a response. A rejection requiring a commit still aborts. " +
+            "Suspend returns false for an inactive card. A repeat still succeeds without a second write. Missing subjects and storage errors still abort, so check existence separately.\n\n" +
+            "GetMany binds a typed collection query. Filter on the authorized partition and grant read access separately. " +
+            "Results inherit the service revision and limits (10,000 rows and 16 MiB by default). Override maximumRows or maximumBytes per operation. Exceeding a limit returns HTTP 422 without partial results.\n\n" +
             "For external work after commit see entity-delivery. For individual existing-row updates see postgres-transactions.\n\n" +
             "Use a .NET 10 Web project with Cohesive.Adapters.Postgres.Services, Cohesive.Adapters.AspNet and Cohesive.Analyzers (process generator) at matching versions. " +
             "Replace Program.cs with this source. Set LIBRARY_DB to a disposable database with schema creation rights and run dotnet run. " +
@@ -112,24 +117,27 @@ internal static class SdkCatalog
     // Only expand a related guide when the author asks for the topic. Indexes and metadata stay small.
     internal static string? ServiceContext(string topic) => topic switch
     {
-        TransitionAdmission => "Requires guards one transition. When a command must read another entity or create a record, put those steps in an atomic Process and bind it to the API.",
+        TransitionAdmission => "Requires guards one transition. Use TryTransition to handle a rejection in an atomic Process. When a command must read another entity or create a record, put those steps in an atomic Process and bind it to the API.",
         "postgres-transactions" => "HTTP commands can use an atomic Process.",
         ProviderRequests or Delivery => "For asynchronous work, commit intent and a stable key in the command. Deliver after commit with entity-delivery.",
         _ => null
     };
 
-    internal const string ServiceHint = "For atomic commands and protected reads see atomic-service (Subjects, BindAtomic, ForServices).";
+    internal const string ServiceHint = "For atomic commands and protected reads see atomic-service (Subjects, BindAtomic, ForServices, TryTransition, GetMany).";
 
     // Region names come from the compiled examples. Resolve only this catalog, never a user path.
     internal sealed record Example(string Topic, string Name, string Guidance)
     {
+        internal string Snippet => $"{Get(Topic).Card}\n{Guidance}\n{Code}";
         internal string Code => Excerpt(Read(Get(Topic).Source
             ?? throw new InvalidOperationException($"No example source for {Topic}.")), Name);
     }
 
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
-        new(AtomicService, "Subjects", "BindAtomic serves two commands and a protected GET. Each POST has its own transaction."),
+        new(AtomicService, "Subjects", "BindAtomic serves two commands and protected reads."),
+        new(AtomicService, "TryTransition", "Assign the result to a local in an atomic Process. Suspend returns false on replay. Transition would abort on rejection. Earlier writes can commit when the Process succeeds."),
+        new(AtomicService, "GetMany", "Bind a typed array query with a read grant. The authorized partition supplies the campus parameter. Filter on it before projecting rows."),
         new(AtomicService, "AddCohesiveServices", "Register the persistence owner first. After building the host, await app.MapServicesAsync<CardApi>()."),
         new(AtomicService, "PointRead", "An atomic Process locks the existing parent before checking for a previously issued card."),
         new(AtomicService, "CreatesFrom", "Create the card from a member. The Issue transition returns a bool."),
@@ -156,9 +164,9 @@ internal static class SdkCatalog
 
     internal static string ServiceExample(string topic) =>
         topic is Delivery or "postgres-transactions"
-            ? $"CardApi uses Subjects and BindAtomic for commands and a protected GET.\n\n{Registration.Value}\n\n" +
+            ? $"CardApi uses Subjects and BindAtomic for commands and protected reads.\n\n{Registration.Value}\n\n" +
               "MapServicesAsync<CardApi>() maps the routes. See `atomic-service` with `--existing-host`."
-            : $"Library example. Each POST has its own transaction. The GET has a separate grant.\n\n{Declaration.Value}\n\n" +
+            : $"Library example. Each POST has its own transaction. Both GETs require a read grant.\n\n{Declaration.Value}\n\n" +
               "Register with AddCohesiveServices and persistence.ForServices(), then MapServicesAsync<CardApi>(). " +
               "For runnable source, use `cohesive learn atomic-service` or MCP learn(topic=\"atomic-service\", full=true) and run with `--existing-host`.";
 

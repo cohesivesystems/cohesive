@@ -748,6 +748,8 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Contains(".ForServices()", atomicGuide);
         Assert.Contains("MapServicesAsync<CardApi>()", atomicGuide);
         Assert.Contains(".Subjects<Admission>", atomicGuide);
+        Assert.Contains("process.TryTransition(Suspend, input)", atomicGuide);
+        Assert.Contains(".GetMany(\"suspended\"", atomicGuide);
         Assert.Contains("Library checks passed.", atomicGuide);
         var targeted = await client.CallToolAsync("check", new Dictionary<string, object?>
             { ["expectedSnapshot"] = snapshot, ["id"] = "orders/cancel" }, cancellationToken: timeout.Token);

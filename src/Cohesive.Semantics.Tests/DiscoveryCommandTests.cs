@@ -45,7 +45,7 @@ public sealed class DiscoveryCommandTests
     }
 
     [Fact]
-    public void FocusedExamplesAreUniqueBoundedSlicesOfPublishedSources()
+    public async Task FocusedExamplesAreUniqueBoundedSlicesOfPublishedSources()
     {
         var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
         foreach (var entry in SdkCatalog.Topics.Where(t => t.Source is not null))
@@ -59,6 +59,9 @@ public sealed class DiscoveryCommandTests
                 Assert.Contains(name, preview);
                 var snippet = tools.Learn(example: name).Content;
                 Assert.Equal(snippet, tools.Learn(entry.Topic, example: name.ToLowerInvariant()).Content);
+                var cli = await Run("snippet", name);
+                Assert.Equal(0, cli.Exit);
+                Assert.Equal(snippet, cli.Output);
                 Assert.StartsWith(entry.Card, snippet);
                 Assert.InRange(snippet.Length, 1, 1500);
                 var parts = snippet.Split("```");
@@ -96,6 +99,10 @@ public sealed class DiscoveryCommandTests
 
     [Theory]
     [InlineData("durable external HTTP requests", "entity-delivery")]
+    [InlineData("TryTransition", "atomic-service")]
+    [InlineData("GetMany", "atomic-service")]
+    [InlineData("handle a rejected transition", "atomic-service")]
+    [InlineData("return a collection with a GET endpoint", "atomic-service")]
     [InlineData("transactional entity creation", "atomic-service")]
     [InlineData("existing ASP.NET host", "atomic-service")]
     [InlineData("ForServices", "atomic-service")]
@@ -163,31 +170,51 @@ public sealed class DiscoveryCommandTests
     public async Task InvalidRequestsNeverResolveArbitraryFiles()
     {
         Assert.NotEqual(0, (await Run("learn", "../README.md")).Exit);
+        Assert.NotEqual(0, (await Run("snippet", "../README.md")).Exit);
         Assert.NotEqual(0, (await Run("example", "machine-replay")).Exit);
         Assert.NotEqual(0, (await Run("find", new string('x', 181))).Exit);
         Assert.Contains("No topic matched", (await Run("find", "unrecognizedWord")).Output);
         Assert.Throws<ArgumentException>(() => SdkCatalog.Learn("machine-replay", "other"));
     }
 
-    [Fact]
-    public void OnlyVerifiedServiceRelatedFirstPagesSuggestComposition()
+    static Func<string, int, SdkSearch> PackageLookup(Type type)
     {
-        var library = typeof(Cohesive.Transitions.Authoring.DomainModelBuilder).Assembly;
+        var library = type.Assembly;
+        var name = library.GetName().Name!;
         using var package = new MemoryStream();
         using (var zip = new System.IO.Compression.ZipArchive(package, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
             System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(zip, library.Location,
-                "lib/net10.0/Cohesive.Transitions.dll");
+                $"lib/net10.0/{name}.dll");
         var bytes = package.ToArray();
         var hash = Convert.ToBase64String(System.Security.Cryptography.SHA512.HashData(bytes));
         var inputs = new Dictionary<string, byte[]>
         {
-            ["packages/Cohesive.Transitions.1.0.0.nupkg"] = bytes,
+            [$"packages/{name}.1.0.0.nupkg"] = bytes,
             ["packages.lock.json"] = Encoding.UTF8.GetBytes(
-                $$"""{"dependencies":{"net10":{"Cohesive.Transitions":{"resolved":"1.0.0","contentHash":"{{hash}}" } } } }""")
+                $$"""{"dependencies":{"net10":{"{{name}}":{"resolved":"1.0.0","contentHash":"{{hash}}" } } } }""")
         };
         var lookup = new SdkLookup();
-        SdkSearch Find(string symbol, int offset = 0) =>
-            lookup.Find("test", inputs.Keys, name => inputs[name], symbol, offset, 1);
+        return (symbol, offset) => lookup.Find("test", inputs.Keys, path => inputs[path], symbol, offset, 1);
+    }
+
+    [Theory]
+    [InlineData(typeof(Cohesive.Processes.Authoring.ProcessContext), "ProcessContext.Transition", "TryTransition")]
+    [InlineData(typeof(Cohesive.Api.Execution.Services.ServiceSubjectBuilder<>), "ServiceSubjectBuilder.Get", "GetMany")]
+    public void ServiceLookupsSuggestRelatedMethods(Type type, string symbol, string related)
+    {
+        var lookup = PackageLookup(type);
+        var result = lookup(symbol, 0);
+        Assert.Single(result.Items);
+        Assert.Contains(result.Related, hit => hit.Signature.Contains("." + related, StringComparison.Ordinal));
+        Assert.Contains(related, result.Guidance);
+        Assert.Contains("atomic-service", lookup(related, 0).Guidance);
+    }
+
+    [Fact]
+    public void OnlyVerifiedServiceRelatedFirstPagesSuggestComposition()
+    {
+        var lookup = PackageLookup(typeof(Cohesive.Transitions.Authoring.DomainModelBuilder));
+        SdkSearch Find(string symbol, int offset = 0) => lookup(symbol, offset);
 
         var first = Find("TransitionBuilder.Requires");
         Assert.Contains("atomic-service", first.Guidance);
