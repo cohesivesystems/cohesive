@@ -74,7 +74,11 @@ internal sealed record ProcessQueryConfiguration(int MaximumRows, long MaximumBy
 /// <summary>Cardinality-specific process reads.</summary>
 public static class ProcessQuery
 {
-    /// <summary>Read exactly one flat row. A missing or duplicate match aborts atomic execution.</summary>
+    /// <summary>
+    /// Require one flat row from a direct array query. Zero or multiple matches roll back the atomic process and
+    /// set IsCardinalityMismatch. Authorization and byte-limit failures remain faults. Use a collection to
+    /// distinguish absence from ambiguity.
+    /// </summary>
     /// <typeparam name="TInput">Query input.</typeparam>
     /// <typeparam name="TRow">Individual row type.</typeparam>
     /// <param name="rows">Unmodified direct array query.</param>

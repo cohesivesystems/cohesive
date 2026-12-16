@@ -12,7 +12,11 @@ namespace Cohesive.Adapters.Postgres.Services;
 /// <summary>Prepares direct invocations of generated atomic models on PostgreSQL.</summary>
 public static class AtomicProcessExtensions
 {
-    /// <summary>Bind the model's typed dependencies once. The caller owns admission and request identity.</summary>
+    /// <summary>
+    /// Bind the generated model once for a trusted authority and partition. Each ExecuteAsync uses its own atomic
+    /// attempt. The caller supplies admission and identity. Grant locked rows with authorizeResource and native
+    /// queries with authorizeQuery. StateOnly opts out of transition receipts.
+    /// </summary>
     /// <typeparam name="TInput">Process input.</typeparam>
     /// <typeparam name="TResult">Declared result.</typeparam>
     /// <param name="storage">Registration owning all participants.</param>

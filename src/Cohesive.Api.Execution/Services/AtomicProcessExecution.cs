@@ -18,7 +18,10 @@ public sealed class AtomicProcessExecution<TResult>
     /// <summary>True only for a failed attempt with a strict transition refusal. Handled TryTransition outcomes are ordinary results.</summary>
     public bool IsTransitionRejected => FailedWith(ProcessExecutionDiagnosticCodes.AtomicTransitionRejected);
 
-    /// <summary>True only when a declared singleton read aborted this transaction.</summary>
+    /// <summary>
+    /// True when an atomic singleton read found zero or multiple rows and rolled back the transaction. Check before
+    /// RequireResult(). Authorization and byte-limit failures are separate faults.
+    /// </summary>
     public bool IsCardinalityMismatch => FailedWith(ProcessExecutionDiagnosticCodes.AtomicCardinalityMismatch);
 
     bool FailedWith(string code) => Execution.Decision.Disposition == ProcessActivationDisposition.Failed

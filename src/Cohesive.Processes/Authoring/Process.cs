@@ -5,8 +5,11 @@ namespace Cohesive.Processes.Authoring;
 /// <summary>Syntax-only declarations lowered by the C# process generator.</summary>
 public static class Process
 {
-    /// <summary>Generates a cached ProcessModel property on the enclosing partial class.
-    /// Place this statement in a private parameterless declaration method. Never call that method.</summary>
+    /// <summary>
+    /// Declare in a private parameterless method on a partial class. Use the generated cached ProcessModel
+    /// property, never call the declaration method. The generator lowers the lambda to one atomic process. Normal
+    /// completion commits staged writes. A strict transition refusal rolls them back.
+    /// </summary>
     /// <typeparam name="TInput">Invocation input.</typeparam>
     /// <typeparam name="TResult">Canonical process result.</typeparam>
     /// <param name="name">Constant C# identifier for the generated property.</param>

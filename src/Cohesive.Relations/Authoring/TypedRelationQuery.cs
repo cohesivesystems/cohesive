@@ -17,7 +17,10 @@ public sealed class RelationQuery<TInput, TResult>
     /// <summary>True for a flat projection requiring a single complete row.</summary>
     public bool RequiresExactlyOne { get; private init; }
 
-    /// <summary>Project one canonical row without selecting an arbitrary first match.</summary>
+    /// <summary>
+    /// Project a direct row array to one scalar row. Assembly rejects both zero and multiple matches. Use an array
+    /// result when the caller needs to distinguish missing from duplicate rows.
+    /// </summary>
     /// <param name="rows">Direct array query preserving one result per source row.</param>
     /// <returns>A scalar projection which rejects missing or duplicate rows during assembly.</returns>
     /// <exception cref="ArgumentException">The query is missing or uses a custom projection.</exception>
