@@ -10,6 +10,65 @@ namespace Cohesive.Tests.ExecutionKernel;
 public sealed class ProcessOperationReceiptEvidenceTests
 {
     [Fact]
+    public void TraceInteractionFields_RoundTripEvenOnAnInvalidEventAndCopiesAreIndependent()
+    {
+        var activation = Assert.Single(ProcessDurabilityTestFixture.Create().Checkpoint.Activations);
+        var local = activation.Evidence.Trace.First(e => e.Kind == ProcessTraceEventKind.NodeEntered);
+        var occurrence = new ProcessTraceOccurrenceEvidence(ExecutionTraceEvidenceDisclosure.Disclosed,
+            ProcessTraceOccurrenceKind.Partition, "partition", local.Token, 0);
+        // Deliberately inconsistent with NodeEntered: validation must see every supplied value.
+        var populated = local with
+        {
+            Emission = new("emission"),
+            EmissionFingerprint = new("fingerprint"),
+            InputDisposition = ProcessInputAdmissionDisposition.Buffered,
+            InputReason = ProcessInputAdmissionReason.Early,
+            WaitRegistrationId = new("wait"),
+            ProcessOccurrence = occurrence,
+            RequestOutcome = new("outcome")
+        };
+        var options = ProcessDurableCheckpointJsonSerializer.CreateOptions();
+        var flat = new
+        {
+            local.Sequence, local.Kind, local.Definition, local.Continuation, local.Activation, local.Token,
+            local.Node, local.BranchOrClause, Emission = new EmissionId("emission"), local.Detail,
+            local.SourceReferences, EmissionFingerprint = new InteractionEnvelopeContentFingerprint("fingerprint"),
+            local.OperationOccurrence, InputDisposition = ProcessInputAdmissionDisposition.Buffered,
+            InputReason = ProcessInputAdmissionReason.Early, WaitRegistrationId = new ProcessWaitRegistrationId("wait"),
+            ProcessOccurrence = occurrence, RequestOutcome = new RequestTerminalOutcomeId("outcome")
+        };
+        var bytes = StrictDocumentJson.GetCanonicalBytes(flat, options);
+        Assert.Equal(bytes, StrictDocumentJson.GetCanonicalBytes(populated, options));
+        var restored = JsonSerializer.Deserialize<ProcessTraceEvent>(bytes, options)!;
+        Assert.Equal(populated, restored with { SourceReferences = local.SourceReferences });
+        var cleared = populated with
+        {
+            Emission = null, EmissionFingerprint = null, InputDisposition = null, InputReason = null,
+            WaitRegistrationId = null, ProcessOccurrence = null, RequestOutcome = null
+        };
+        Assert.Null(local.Emission);
+        Assert.Equal(local, cleared);
+        Assert.Equal(local.GetHashCode(), cleared.GetHashCode());
+        Assert.Equal(occurrence, populated.ProcessOccurrence);
+        Assert.NotEqual(local, local with { InputReason = ProcessInputAdmissionReason.Unspecified });
+    }
+
+    [Fact]
+    public void LocalTraceEvents_DoNotAllocateInteractionStoragePerEvent()
+    {
+        var activation = Assert.Single(ProcessDurabilityTestFixture.Create().Checkpoint.Activations);
+        var e = activation.Evidence.Trace.First(item => item.Kind == ProcessTraceEventKind.NodeEntered);
+        ProcessTraceEvent Create(int index) => new(index, e.Kind, e.Definition, e.Continuation,
+            e.Activation, e.Token, e.Node, null, null, null, e.SourceReferences);
+        GC.KeepAlive(Create(0));
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 1024; i++)
+            GC.KeepAlive(Create(i));
+        var bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+        Assert.True(bytes <= 160 * 1024, $"Local trace used {bytes / 1024} bytes/event.");
+    }
+
+    [Fact]
     public void OmittedReference_PreservesLegacyCanonicalResultEncoding()
     {
         var result = ProcessOperationResult.Completed(ProcessDurabilityTestFixture.StringValue("done"));

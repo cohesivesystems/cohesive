@@ -421,6 +421,11 @@ share the document's attribution. Two documents with the same semantic fingerpri
 source maps, so this data stays with the exact plan. Concurrent first use may resolve a node more than
 once before publishing one result. No activation data or host outcomes are cached.
 
+The interpreter still creates every trace event eagerly. Local events share an empty immutable set of
+interaction fields. An event carrying any such field owns an additional record, including when the
+combination is invalid and must be diagnosed. The public flat event, checkpoint encoding, and trace
+ordering stay the same. A record copy that updates an interaction field also copies that small record.
+
 Canonical Relations and hosted Queries bind their runtime handlers separately from their canonical documents:
 
 ```csharp

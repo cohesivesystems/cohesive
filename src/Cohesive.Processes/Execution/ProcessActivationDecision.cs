@@ -161,7 +161,79 @@ public sealed record ProcessTraceEvent(
     ProcessTraceOccurrenceEvidence? ProcessOccurrence = null,
     RequestTerminalOutcomeId? RequestOutcome = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    PortableValue? ReceiptReference = null);
+    PortableValue? ReceiptReference = null)
+{
+    // Most events describe local execution. Keep their interaction fields in a
+    // shared empty value. Choose by presence, never by Kind: validation must see
+    // malformed combinations too. Record copies retain value equality and isolation.
+    sealed record InteractionFields(
+        EmissionId? Emission = null,
+        InteractionEnvelopeContentFingerprint? EmissionFingerprint = null,
+        ProcessInputAdmissionDisposition? InputDisposition = null,
+        ProcessInputAdmissionReason? InputReason = null,
+        ProcessWaitRegistrationId? WaitRegistrationId = null,
+        ProcessTraceOccurrenceEvidence? ProcessOccurrence = null,
+        RequestTerminalOutcomeId? RequestOutcome = null)
+    {
+        internal static readonly InteractionFields Empty = new();
+    }
+
+    readonly InteractionFields interaction =
+        Emission is null && EmissionFingerprint is null && InputDisposition is null && InputReason is null
+        && WaitRegistrationId is null && ProcessOccurrence is null && RequestOutcome is null
+            ? InteractionFields.Empty
+            : new(Emission, EmissionFingerprint, InputDisposition, InputReason, WaitRegistrationId,
+                ProcessOccurrence, RequestOutcome);
+
+    /// <summary>Logical interaction identity.</summary>
+    public EmissionId? Emission
+    {
+        get => interaction.Emission;
+        init => interaction = interaction with { Emission = value };
+    }
+
+    /// <summary>Complete interaction-envelope fingerprint.</summary>
+    public InteractionEnvelopeContentFingerprint? EmissionFingerprint
+    {
+        get => interaction.EmissionFingerprint;
+        init => interaction = interaction with { EmissionFingerprint = value };
+    }
+
+    /// <summary>Semantic input disposition.</summary>
+    public ProcessInputAdmissionDisposition? InputDisposition
+    {
+        get => interaction.InputDisposition;
+        init => interaction = interaction with { InputDisposition = value };
+    }
+
+    /// <summary>Reason for the input disposition.</summary>
+    public ProcessInputAdmissionReason? InputReason
+    {
+        get => interaction.InputReason;
+        init => interaction = interaction with { InputReason = value };
+    }
+
+    /// <summary>Wait occurrence participating in admission.</summary>
+    public ProcessWaitRegistrationId? WaitRegistrationId
+    {
+        get => interaction.WaitRegistrationId;
+        init => interaction = interaction with { WaitRegistrationId = value };
+    }
+
+    /// <summary>Child, partition or recurrence evidence.</summary>
+    public ProcessTraceOccurrenceEvidence? ProcessOccurrence
+    {
+        get => interaction.ProcessOccurrence;
+        init => interaction = interaction with { ProcessOccurrence = value };
+    }
+
+    /// <summary>Terminal Request outcome selected by a Reply.</summary>
+    public RequestTerminalOutcomeId? RequestOutcome
+    {
+        get => interaction.RequestOutcome;
+        init => interaction = interaction with { RequestOutcome = value };
+    }
+}
 
 /// <summary>Attributable deterministic evidence returned by one finite Process activation.</summary>
 /// <param name="Definition">Exact Process definition identity, revision, and fingerprint.</param>
