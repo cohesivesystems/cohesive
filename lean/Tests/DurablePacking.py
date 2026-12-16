@@ -26,6 +26,7 @@ def build(directory):
 
     reject(lambda w: w.update(entry={"return": "Packed"}), "coordinator requires an initial fetch")
     reject(lambda w: w.update(recovery="ephemeral"), "expected continueAttempt")
+    reject(lambda w: w.update(durability="required"), "cannot recover durable admissions")
     reject(lambda w: loop(w).__setitem__(1, {"parallel": {"limit": 2}}), "partitioned parallel for")
     reject(lambda w: loop(w)[2]["perform"].__setitem__(0, {"someRows": [
         w["entry"]["fetch"][1], w["entry"]["fetch"][2]]}), "without additional database calls")

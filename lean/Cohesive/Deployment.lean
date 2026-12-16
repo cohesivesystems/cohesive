@@ -1,0 +1,348 @@
+import Cohesive.Assurance
+import Cohesive.Storage
+import Cohesive.Portable.ApplicationJson
+
+/-!
+# Deploy a verified application
+
+Keep deployment policy out of the application. This first construction runs
+optimistic or individually serialized entity commands and serial workflow replay with a PostgreSQL coordinator.
+A host-local queue can lose admissions. The PostgreSQL journal retains them and drives recovery.
+-/
+namespace Cohesive.Infra
+open Portable
+
+/-- Changes to the executable deployment contract require a new profile. -/
+def deploymentProfile := "postgres-serial/4"
+
+/-- Bound the number of ordered inputs expanded for one physical address. -/
+def partitionLimit : Nat := 8
+
+/-- Maximum retained polling identities per host, including completed operations. -/
+def admissionLimit : Nat := 100000
+
+/-- Commit acknowledgment requested from each PostgreSQL session. -/
+inductive Durability where
+  /-- Require local WAL flush before acknowledging a commit. -/
+  | synchronous
+  /-- Acknowledged steps may disappear after a database crash. -/
+  | asynchronous
+  deriving BEq, Lean.ToJson
+
+/-- Isolation expected on the serving sessions. -/
+inductive Isolation where
+  /-- A fresh snapshot per statement with explicit conditional writes. -/
+  | readCommitted
+  /-- Requires handling serialization failures beyond this adapter's protocol. -/
+  | serializable
+  deriving BEq, Lean.ToJson
+
+/-- Operator-owned database requirements. Credentials remain runtime inputs. -/
+structure Postgres where
+  /-- Logical name of the coordinator connection. -/
+  connection : String
+  /-- Exact server major version. -/
+  version : Nat
+  /-- Required acknowledgment mode. -/
+  durability : Durability := .synchronous
+  /-- Expected session default for application transactions. -/
+  isolation : Isolation := .readCommitted
+  deriving Lean.ToJson
+
+/-- A versioned deployment owns its named resources. This host needs one coordinator. -/
+inductive Resource where
+  /-- Coordinator and default storage authority. -/
+  | postgres : Postgres → Resource
+  /-- An independently hosted root with conditional items. -/
+  | cosmos : Realization.Cosmos → Resource
+  deriving Lean.ToJson
+
+/-- Logical connection used to resolve both host bindings and entity placements. -/
+def Resource.name : Resource → String
+  | .postgres p => p.connection
+  | .cosmos c => c.offer.connection
+
+/-- An exact entity-to-resource decision. A missing placement uses the coordinator. -/
+structure Placement where
+  /-- Entity identity and revision. -/
+  subject : IR.Ref
+  /-- Logical name within this deployment. -/
+  resource : String
+  /-- Ordered physical key, derived from the scoped logical address. -/
+  components : List Storage.Component
+  /-- Queries accepting independent observations from this authority. -/
+  independent : List IR.Ref
+  deriving Lean.ToJson
+
+/-- Bind an entity to a named resource. The default physical partition follows
+its logical scope. Keep both selectors typed until application admission. -/
+def store (entity : Entity s) (resource : Resource)
+    (partitionBy : Storage.Partition s.shape := .field entity.partition)
+    (independent : List IR.Ref := []) : Storage.Binding :=
+  { entity, resource := resource.name, partitionBy, independent }
+
+/-- Execution protocol for writers of a single entity. -/
+inductive EntityExecution where
+  /-- Evaluate concurrently, fence publication on the subject version. -/
+  | optimistic
+  /-- Enable PostgreSQL transaction locks for roots that request serialized commands. -/
+  | keyedTransactions
+  /-- Require non-overlapping turns, including during handoff. -/
+  | exclusiveTurns
+  deriving BEq, Lean.ToJson
+
+/-- Physical admission and scheduling for this deployment's serial workflows. -/
+inductive ProcessExecution where
+  /-- The queue and polling identities live in the serving host. Entity receipts are separate. -/
+  | hostLocal
+  /-- Journal admissions, progress and results on the named coordinator. One dispatcher
+  discovers pending work on startup and continues the original attempt. -/
+  | postgresJournal : String → ProcessExecution
+  deriving BEq, Lean.ToJson
+
+/-- Reference a provisioned coordinator by its logical connection. The resource
+declaration remains the sole source of its version and commit policy. -/
+def ProcessExecution.postgres (database : Postgres) : ProcessExecution :=
+  .postgresJournal database.connection
+
+/-- Acceptance is scoped to loss of queued work and polling identities on
+host restart. It grants no waiver for storage, execution or delivery. -/
+structure AcceptAdmissionLoss where
+  /-- Accountable operator or team. -/
+  owner : String
+  /-- Why this deployment can tolerate outstanding requests disappearing. -/
+  reason : String
+  deriving Lean.ToJson
+
+/-- Bound on distinct identities retained by the selected process interpreter. -/
+structure Admission where
+  /-- Count completed requests too, so retries keep their identity. -/
+  capacity : Nat
+  /-- Required for host-local admission and forbidden for automatic recovery. -/
+  acceptLoss? : Option AcceptAdmissionLoss := none
+  deriving Lean.ToJson
+
+/-- One versioned composition. Source declarations retain typed storage bindings.
+Only a checked deployment projects them into host placements. -/
+structure Infrastructure (P : Type := Storage.Binding) where
+  /-- Stable identity scoped by the operator. -/
+  id : String
+  /-- Positive exact revision of this composition. -/
+  revision : Nat
+  /-- Named storage resources, including exactly one PostgreSQL coordinator. -/
+  resources : List Resource
+  /-- At most one placement per declared root. -/
+  placements : List P := []
+  /-- How entity writes are serialized. -/
+  entities : EntityExecution
+  /-- How workflow progress is recovered. -/
+  processes : ProcessExecution
+  /-- Queue retention and risk owner. -/
+  admission : Admission
+  deriving Lean.ToJson
+
+/-- Stable deployment diagnostics, distinct from the underlying receipt checks. -/
+inductive Gap where
+  /-- Supply a nonblank name and an exact positive revision. -/
+  | invalidIdentity
+  /-- Exactly one PostgreSQL coordinator is required. -/
+  | invalidCoordinator
+  /-- Choose a valid PostgreSQL major version. -/
+  | invalidVersion
+  /-- This protocol requires read committed transactions. -/
+  | unsupportedIsolation
+  /-- Use a repository that records operation receipts. -/
+  | receiptsRequired
+  /-- The application requires synchronous acknowledgments. -/
+  | durabilityConflict
+  /-- Select a keyed transaction construction for a serialized root. -/
+  | serializedCommandsUnavailable
+  /-- Transaction locks cannot establish non-overlap across a failed session. -/
+  | exclusiveTurnsUnavailable
+  /-- Automatic recovery requires durable receipts, one PostgreSQL authority and no queue loss waiver. -/
+  | schedulerUnavailable
+  /-- A host-local queue cannot retain the named workflow's accepted requests. -/
+  | workflowDurabilityUnavailable : IR.Ref → Gap
+  /-- The serial interpreter cannot honor this workflow's attempt policy. -/
+  | unsupportedAttemptPolicy : IR.Ref → Gap
+  /-- The installed invocation table lacks the required journal columns. -/
+  | recoveryStorageMismatch
+  /-- Choose a positive lifetime bound within the host limit. -/
+  | invalidCapacity
+  /-- Explicitly accept the host-local queue boundary with owner and rationale. -/
+  | admissionLossUnaccepted
+  /-- The connected server has a different major version. -/
+  | serverVersion
+  /-- The session default differs from the admitted isolation level. -/
+  | transactionIsolation
+  /-- The session did not apply the selected commit policy. -/
+  | commitMode
+  deriving BEq, Lean.ToJson
+
+/-- A source-level binding. The application remains independently exportable. -/
+structure Deployment where
+  /-- Domain definitions and demands. -/
+  application : Application
+  /-- Facilities and boundary acceptance for this deployment only. -/
+  infrastructure : Infrastructure
+
+/-- Bind an application to an independently defined infrastructure declaration. -/
+def realize (app : Application) (infra : Infrastructure) : Deployment := ⟨app, infra⟩
+
+/-- The coordinator also owns workflow identities when every entity is remote. -/
+def Infrastructure.coordinator? (i : Infrastructure P) : Option Postgres :=
+  match i.resources.filterMap (fun | .postgres p => some p | _ => none) with
+  | [p] => some p
+  | _ => none
+
+/-- Collect independent mismatches before solver work. Linking, serial workflow
+admission and live deployment checks are additional gates. -/
+def Deployment.diagnostics (d : Deployment) : List Gap :=
+  let i := d.infrastructure
+  let accepted := i.admission.acceptLoss?.any fun a =>
+    !a.owner.trimAscii.isEmpty && !a.reason.trimAscii.isEmpty
+  let needsFlush := d.application.repository matches .durableReceipts
+  let journal := match i.processes with
+    | .hostLocal => none
+    | .postgresJournal name => some name
+  let recoverable := needsFlush && i.placements.all (fun b => some b.resource == journal) &&
+    i.admission.acceptLoss?.isNone &&
+    i.coordinator?.any (fun p => some p.connection == journal && p.durability == .synchronous)
+  let checks : List (Gap × Bool) := [
+    (.invalidIdentity, i.id.trimAscii.isEmpty || i.revision == 0 || i.revision >= 2^53),
+    (.invalidCoordinator, i.coordinator?.isNone),
+    (.invalidVersion, i.coordinator?.any fun p => p.version == 0 || p.version >= 2^53),
+    (.unsupportedIsolation, i.coordinator?.any fun p => p.isolation != .readCommitted),
+    (.receiptsRequired, !d.application.repository.receipts),
+    (.durabilityConflict, needsFlush && i.coordinator?.any (·.durability != .synchronous)),
+    (.serializedCommandsUnavailable, i.entities != .keyedTransactions &&
+      d.application.entities.any (·.concurrency == .serialized)),
+    (.exclusiveTurnsUnavailable, i.entities == .exclusiveTurns),
+    (.schedulerUnavailable, journal.isSome && !recoverable),
+    (.invalidCapacity, i.admission.capacity == 0 || i.admission.capacity > admissionLimit),
+    (.admissionLossUnaccepted, journal.isNone && !accepted)]
+  let workflows := d.application.workflows.filterMap fun
+    | .pack w =>
+      let target : IR.Ref := ⟨w.id, w.revision⟩
+      if w.durability == .required && journal.isNone then some (Gap.workflowDurabilityUnavailable target)
+      else if w.recovery == .restartAttempt || (w.durability == .optional && w.recovery != .ephemeral)
+        then some (Gap.unsupportedAttemptPolicy target)
+      else none
+  (checks.filter Prod.snd).map Prod.fst ++ workflows
+
+/-- Resolve a demand against a single selected resource. The provider cannot
+supply its own construction or change its required premises. -/
+def Resource.discharge (resource : Resource) (need : Obligation) : Except String Witness := do
+  let failFor := fun (why : String) => s!"{need.subject.id}@{need.subject.revision} on {resource.name}: {why}"
+  match resource with
+  | .postgres p =>
+    let [rule] := Infra.postgres.filter (·.requirement == need.requirement)
+      | throw (failFor "missing or ambiguous transaction rule")
+    if rule.checks.isEmpty || (need.requirement == .«durable-receipts» && p.durability != .synchronous) then
+      throw (failFor "unsupported transaction")
+    return ⟨need, resource.name, .transaction⟩
+  | .cosmos c =>
+    if need.requirement == .«serialized-commands» then
+      throw (failFor "serialized commands require the transaction to own the state and receipt")
+    let [rule] := itemRules.filter (·.requirement == need.requirement)
+      | throw (failFor "unsupported item requirement")
+    if let .error why := Realization.qualify need.subject rule.features [⟨need.subject, c.offer⟩] then
+      let missing := rule.features.filter (!c.offer.provides.contains ·)
+      throw (failFor s!"{(Lean.toJson why).compress} missing {(Lean.toJson missing).compress}")
+    return ⟨need, resource.name, .conditionalItem⟩
+
+-- Resolve names once. Witness selection and the host projection consume
+-- these same resources, including the implicit coordinator bindings.
+private def Deployment.resolveStorage (d : Deployment) :
+    Except Storage.Error (List (Storage.Decision × Resource)) := do
+  let i := d.infrastructure
+  let some pg := i.coordinator? | throw .invalidResources
+  let names := i.resources.map Resource.name
+  unless names.all Get.validPartition && names.eraseDups.length == names.length do
+    throw .invalidResources
+  let decisions ← Storage.plan d.application i.placements pg.connection
+  let routes ← decisions.mapM fun choice => do
+    let some resource := i.resources.find? (·.name == choice.resource)
+      | throw (.missingResource choice.subject choice.resource)
+    -- Both adapters preserve component boundaries. Literal tags use the
+    -- same character set as a portable scope. A standalone fixed partition
+    -- must still be the bound scope of this profile.
+    let valid := choice.components.all fun
+      | .fixed value => Get.validPartition value
+      | _ => true
+    let supported := match choice.components with
+      | [] => false
+      | [.fixed value] => value == choice.scope
+      | parts => parts.length ≤ partitionLimit
+    unless valid && supported do
+      throw (.unsupportedPartition choice)
+    if choice.resource == pg.connection && !choice.independent.isEmpty then
+      throw (.unexpectedConsent choice.subject)
+    return (choice, resource)
+  for r in i.resources do
+    if let .cosmos c := r then
+      let owners := decisions.filter (·.resource == r.name)
+      unless owners.length == 1 do throw (.itemOwners r.name (owners.map (·.subject)))
+      unless Get.validPartition c.database && Get.validPartition c.container &&
+          0 < c.rows && c.rows ≤ 1000 && 0 < c.bytes && c.bytes ≤ 8388608 do
+        throw (.invalidItem r.name)
+  return routes
+
+/-- Inspect effective routing before solving obligations or opening connections.
+Exact independent read consent is checked separately against linked scans. -/
+def Deployment.storagePlan (d : Deployment) : Except Storage.Error (List Storage.Decision) := do
+  return (← d.resolveStorage).map Prod.fst
+
+/-- Project checked decisions into the existing host profile. Explicit and
+inherited coordinator placements share the same transaction and journal. -/
+private def Deployment.prepare (d : Deployment) : Except String (Infrastructure Placement × List Witness) := do
+  unless d.diagnostics.isEmpty do throw s!"deployment blocked {(Lean.toJson d.diagnostics).compress}"
+  let routes ← d.resolveStorage.mapError (fun e => s!"storage blocked {(Lean.toJson e).compress}")
+  let ws ← (← obligations d.application).mapM fun need => do
+    let some (_, resource) := routes.find? (fun (c, _) => c.subject == need.subject)
+      | throw s!"{need.subject.id}: unresolved storage obligation"
+    resource.discharge need
+  let placements := routes.filterMap fun
+    | (c, r) =>
+      let parts := if c.components == [.fixed c.scope] then [.scope] else c.components
+      if (r matches .postgres _) && parts == [.scope] then none
+      else some (Placement.mk c.subject c.resource parts c.independent)
+  return ({ d.infrastructure with placements }, ws)
+
+/-- Compile the static part of the assurance report independently of live observations. -/
+def Deployment.assurance (d : Deployment) : Except String (List Witness) :=
+  d.prepare.map Prod.snd
+
+/-- Conditional storage satisfaction. The exact witnesses must cover all obligations
+in order and their runtime checks and residual premises must hold. This makes no
+claim about scheduling, query consent, or the truth of vendor guarantees. -/
+def Satisfies (d : Deployment) (e : Evidence) : Prop :=
+  ∃ ws, d.assurance = .ok ws ∧ obligations d.application = .ok (ws.map Witness.obligation) ∧
+    ∀ w ∈ ws, w.Supported e
+
+/-- Exact nested model bytes preserve the application's independent digest.
+The driver fingerprints the entire composition separately. -/
+structure DeploymentSpec (M : Type) where
+  /-- Versioned deployment protocol. -/
+  profile : String
+  /-- Binding and scoped acceptance. -/
+  infrastructure : Infrastructure Placement
+  /-- Checked resource and rule for every entity obligation, in application order. -/
+  witnesses : List Witness
+  /-- Verified application model. -/
+  program : M
+  deriving Lean.ToJson
+
+/-- Export only after deployment diagnostics, linking and verification succeed. -/
+def Deployment.exportVerified (d : Deployment) : IO Unit := do
+  let (infra, ws) ← IO.ofExcept d.prepare
+  let (linked, program) ← d.application.verifiedDefinition
+  for p in infra.placements do
+    if infra.coordinator?.any (·.connection == p.resource) then continue
+    let actual := linked.queries.toList.filterMap fun q =>
+      if scans p.subject q.definition.plan then some q.target else none
+    unless actual.length == p.independent.length && actual.all (p.independent.contains ·) do
+      throw (IO.userError s!"{p.subject.id}: expected exact independent read consent")
+  IO.println (Lean.toJson (DeploymentSpec.mk deploymentProfile infra ws program)).compress
+
+end Cohesive.Infra

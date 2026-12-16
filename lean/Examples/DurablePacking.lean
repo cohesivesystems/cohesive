@@ -62,8 +62,8 @@ def packing : Application where
   entities := [picks]
   queries := [reservations]
   workflows := [durablePack, durableChildren, packReservation, confirmPacking, confirmReservation]
-  endpoints := [.jsonLines "packOrder" durablePack, .jsonLines "pick" pickSummary,
-    .jsonLines "packByChild" durableChildren, .jsonLines "confirmPacking" confirmPacking]
+  apis := [{ endpoints := [.jsonLines "packOrder" durablePack, .jsonLines "pick" pickSummary,
+    .jsonLines "packByChild" durableChildren, .jsonLines "confirmPacking" confirmPacking] }]
 
 #guard packing.checkLinks.isOk
 private def withReservation (children : List Workflow.Packed) : Application :=

@@ -15,28 +15,48 @@ The Rust generator checks this order before emitting the codec. -/
 inductive Capability where
   /-- One entity commit is atomic. -/
   | «atomic-entity»
+  /-- State and the step's replay evidence publish together. -/
+  | «atomic-receipts»
   /-- Queries can resolve named source catalogs. -/
   | «catalog-query»
   /-- Integer operations check the signed 64-bit range. -/
   | «checked-i64»
+  /-- Atomically reject an occupied key on a creation command. -/
+  | «create-if-absent»
   /-- Command bindings can return a decision or a point projection. -/
   | decision
   /-- An atomic entity decision survives host recovery. -/
   | «durable-atomic-entity»
+  /-- Both the row and its receipt survive a restart. -/
+  | «durable-receipts»
+  /-- Retain admissions, resume pending workflows automatically and retain terminal results. -/
+  | «durable-workflows»
   /-- Closed case identities map to stable wire tokens. -/
   | enums
   /-- HTTP request and response bindings. -/
   | http
+  /-- Bind a JSON or constant command and project its receipt. -/
+  | «http-action»
+  /-- Paired workflow admission and observation with retained request identities. -/
+  | «http-admission»
+  /-- Bounded GET projections of collected catalog results. -/
+  | «http-view»
   /-- Entity creation from a declared template. -/
   | initializers
   /-- Line-delimited request bindings. -/
   | «json-lines»
+  /-- Ordered emission intents with independently versioned payloads. -/
+  | «named-events»
+  /-- Composable read selectors with explicit presence and multiplicity. -/
+  | navigation
   /-- Query results preserve encounter order and multiplicity. -/
   | «ordered-bags»
   /-- Point projections over an entity row. -/
   | «point-reads»
   /-- Reusable validation contracts. -/
   | refinements
+  /-- Cooperating commands hold authority from the subject read through receipt publication. -/
+  | «serialized-commands»
   /-- Entity state, command validation and transition execution. -/
   | transitions
   /-- Linked processes including private calls. -/
@@ -46,22 +66,30 @@ inductive Capability where
 /-- The ordered logical query profile shared by standalone and embedded queries. -/
 def Query.requirements : List Capability := [.«catalog-query», .«ordered-bags», .«checked-i64»]
 
+/-- Storage requirement shared by the application manifest and resource witnesses. -/
+def repositoryCapability : Repository → Capability
+  | .atomicEntity => .«atomic-entity»
+  | .durableAtomicEntity => .«durable-atomic-entity»
+  | .atomicReceipts => .«atomic-receipts»
+  | .durableReceipts => .«durable-receipts»
+
 /-- Derive the minimal set of application profile features in stable tag order.
 Each feature denotes the complete corresponding language fragment at revision 1. -/
 def Application.Definition.requirements (d : Application.Definition) : List Capability := Id.run do
   let mut tags : Std.TreeSet Capability := {}
   if !d.entities.isEmpty then
     tags := tags.insert .transitions
-    tags := tags.insert (match d.repository with
-      | .atomicEntity => .«atomic-entity»
-      | .durableAtomicEntity => .«durable-atomic-entity»)
+    tags := tags.insert (repositoryCapability d.repository)
   for group in d.entities do
+    if group.concurrency == .serialized then tags := tags.insert .«serialized-commands»
     if !group.state.queries.isEmpty then tags := tags.insert .«point-reads»
     if !group.state.creates.isEmpty then tags := tags.insert .initializers
     for op in group.transitions do
+      if let some (.absent _) := op.subject then tags := tags.insert .«create-if-absent»
       if op.requiresArithmetic then tags := tags.insert .«checked-i64»
       if !op.enums.isEmpty then tags := tags.insert .enums
       let t := op.document.definition
+      if let .closed (.named (_ :: _)) _ := t.outputs then tags := tags.insert .«named-events»
       if !t.observation.fields.isEmpty || !t.input.fields.isEmpty then
         tags := tags.insert .refinements
   for q in d.queries do
@@ -69,15 +97,19 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
     if !q.definition.enums.isEmpty then tags := tags.insert .enums
   for w in d.workflows do
     tags := (tags.insert .workflows).insert .enums
+    if w.definition.durability == .required then tags := tags.insert .«durable-workflows»
     if !w.definition.input.fields.isEmpty then tags := tags.insert .refinements
   for endpoint in d.endpoints do
     match endpoint with
     | .jsonLines .. => tags := tags.insert .«json-lines»
+    | .view .. => tags := ((tags.insert .http).insert .«http-view»).insert .navigation
+    | .admission .. => tags := (tags.insert .http).insert .«http-admission»
     | .http route =>
       tags := tags.insert .http
       if let .command _ options := route.operation then
         match options.reply with
         | .standard => pure ()
+        | .action .. => tags := (tags.insert .decision).insert .«http-action»
         | _ => tags := tags.insert .decision
   return tags.toList
 

@@ -72,10 +72,10 @@ impl Compiler {
         Ok(artifact)
     }
 
-    fn compile(&self) -> Result<(String, Runtime), String> {
+    fn compile(&self) -> Result<(String, Application), String> {
         let artifact = self.artifact()?;
         let plan =
-            Runtime::load(artifact.as_bytes()).map_err(|e| format!("{}: {e}", self.entry))?;
+            Application::load(artifact.as_bytes()).map_err(|e| format!("{}: {e}", self.entry))?;
         Ok((artifact, plan))
     }
 }
@@ -119,7 +119,10 @@ fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>, files: Vec<St
                 continue;
             };
             let result = compiled.and_then(|(_, plan)| {
-                executor.block_on(async { host.publish(database::bind(plan, &files)?).await })
+                executor.block_on(async {
+                    host.publish(database::bind(Runtime::bind(plan)?, &files)?)
+                        .await
+                })
             });
             match result {
                 Ok(()) => eprintln!("published reload={:?}", started.elapsed()),
@@ -167,6 +170,21 @@ async fn drive() -> Result<(), String> {
         println!("{data}");
         return Ok(());
     }
+    #[cfg(feature = "databases")]
+    if let [mode, path] = args.as_slice()
+        && matches!(mode.as_str(), "workflow-types" | "view-types")
+    {
+        let deployment = cohesive_host::PostgresDeployment::load(&database::read_file(path)?)?;
+        print!(
+            "{}",
+            if mode == "view-types" {
+                deployment.view_typescript()?
+            } else {
+                deployment.workflow_typescript()?
+            }
+        );
+        return Ok(());
+    }
     if let [mode, path] = args.as_slice()
         && mode == "types"
     {
@@ -175,10 +193,15 @@ async fn drive() -> Result<(), String> {
         return Ok(());
     }
     if let [mode, entry, path] = args.as_slice()
-        && matches!(mode.as_str(), "schedule" | "query")
+        && matches!(mode.as_str(), "schedule" | "query" | "deployment")
     {
         let artifact = Compiler::new(entry.clone())?.artifact()?;
-        if mode == "query" {
+        if mode == "deployment" {
+            #[cfg(feature = "databases")]
+            cohesive_host::PostgresDeployment::load(artifact.as_bytes())?;
+            #[cfg(not(feature = "databases"))]
+            return Err("deployment requires the databases feature".into());
+        } else if mode == "query" {
             cohesive_host::QueryPlan::load(artifact.as_bytes())?;
         } else {
             cohesive_host::Schedule::load(artifact.as_bytes())?;
@@ -187,7 +210,7 @@ async fn drive() -> Result<(), String> {
     }
     const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
     let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive schedule|query ENTRY FILE"
+        "usage: cohesive dev|verify|build [--browser] [--framed] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive dev ENTRY DEPLOYMENT PINS or cohesive types|inspect|preview-data FILE or cohesive workflow-types|view-types DEPLOYMENT or cohesive schedule|query|deployment ENTRY FILE"
     );
     let Some(mode) = args.first() else {
         return Err(usage);
@@ -218,7 +241,7 @@ async fn drive() -> Result<(), String> {
         }
         _ => {
             let files = args.into_iter().skip(2).collect::<Vec<_>>();
-            let host = database::bind(plan, &files)?;
+            let host = database::bind(Runtime::bind(plan)?, &files)?;
             watch(compiler, host.clone(), initial, files);
             host.serve(started).await?
         }

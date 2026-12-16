@@ -14,7 +14,7 @@ private def batches : Application where
   entities := [picks]
   queries := [reservations]
   workflows := [packByChild, packReservation]
-  endpoints := [.jsonLines "pack" packByChild]
+  apis := [{ endpoints := [.jsonLines "pack" packByChild] }]
 
 private def vectors : Except String Json := do
   let doc ← Shipping.durable.lowerStandalone

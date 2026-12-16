@@ -10,24 +10,33 @@ pub(crate) mod application;
 mod codec;
 #[cfg(feature = "host")]
 pub use codec::QueryPins;
-#[cfg(feature = "host")]
-pub(crate) use codec::journal;
 pub(crate) use codec::runtime;
+#[cfg(feature = "host")]
+pub(crate) use codec::{Capability, journal};
+#[cfg(feature = "databases")]
+pub(crate) use codec::{ErrorBody, Target, infra};
 #[cfg(test)]
 mod codec_tests;
 mod collection;
 mod entities;
 mod expressions;
 pub(crate) mod frame;
+#[cfg(feature = "host")]
+pub(crate) mod interaction;
 mod model;
+mod navigation;
 pub(crate) mod query;
 mod reads;
+#[cfg(feature = "host")]
+pub(crate) mod realization;
 #[cfg(feature = "host")]
 pub(crate) mod schedule;
 pub(crate) mod strict;
 mod transitions;
 mod typescript;
 mod validation;
+#[cfg(feature = "databases")]
+pub(crate) mod view;
 
 use codec::{OperationSpec, Repository, SharedState};
 use expressions::{Bindings, Expr};
@@ -96,6 +105,15 @@ pub(crate) fn package_raw(model: &RawValue) -> Check<String> {
 }
 
 impl<'a> Artifact<'a> {
+    #[cfg(feature = "databases")]
+    pub(crate) fn verified_parts(bytes: &'a [u8]) -> Check<(String, &'a str)> {
+        if bytes.len() > codec::FRAME_LIMIT {
+            return Err("artifact too large".into());
+        }
+        let artifact = Self::decode(bytes)?;
+        Ok((artifact.sha256, artifact.model.get()))
+    }
+
     /// Only expose verified inner bytes to the journal reader.
     #[cfg(feature = "host")]
     pub(crate) fn verified_model(bytes: &'a [u8]) -> Check<&'a str> {
@@ -298,24 +316,38 @@ impl Plan {
         raw: serde_json::Value,
         snapshot: impl FnOnce() -> Check<S>,
     ) -> Result<(S, transitions::Decision<'_>), Failure> {
-        let cmd = self.command_row(raw).map_err(|issues| {
-            if self.validation.is_some() {
-                Failure::Input(issues)
-            } else {
-                Failure::Malformed(issues.first())
-            }
-        })?;
+        let cmd = self.admit_command(raw)?;
         let before = snapshot().map_err(Failure::Snapshot)?;
         let decision = self.decide(&before, &cmd).map_err(Failure::Execution)?;
         Ok((before, decision))
     }
 
+    pub(crate) fn admit_command(&self, raw: serde_json::Value) -> Result<Row, Failure> {
+        self.command_row(raw).map_err(|issues| {
+            if self.validation.is_some() {
+                Failure::Input(issues)
+            } else {
+                Failure::Malformed(issues.first())
+            }
+        })
+    }
+
+    /// Receipts persist the stable wire outcome, never an in-process ordinal.
     #[cfg(feature = "databases")]
+    pub(crate) fn receipt_index(&self, wire: &str) -> Check<usize> {
+        self.outcomes
+            .values()
+            .find(|o| o.wire == wire)
+            .map(|o| o.index)
+            .ok_or_else(|| "unknown receipt outcome".into())
+    }
+
+    #[cfg(feature = "host")]
     pub(crate) fn has_domain(&self) -> bool {
         self.domain.is_some()
     }
 
-    #[cfg(feature = "databases")]
+    #[cfg(feature = "host")]
     pub(crate) fn stored(&self, partition: &str, id: &str, obj: Object) -> Check<Row> {
         let row = self.state.read(obj, &self.enums)?;
         let domain = self

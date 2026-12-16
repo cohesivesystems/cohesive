@@ -117,7 +117,7 @@ fn text(row: &Row, slot: usize) -> &str {
 }
 
 impl Prepared {
-    #[cfg(feature = "databases")]
+    #[cfg(feature = "host")]
     pub(super) fn key<'a>(&self, row: &'a Row) -> (&'a str, &'a str) {
         (text(row, self.partition), text(row, self.identity))
     }

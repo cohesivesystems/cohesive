@@ -21,6 +21,8 @@ pub(crate) enum DefinitionKind {
     Entity,
     #[serde(rename = "enumeration")]
     Enumeration,
+    #[serde(rename = "event")]
+    Event,
     #[serde(rename = "initializer")]
     Initializer,
     #[serde(rename = "query")]
@@ -55,28 +57,48 @@ pub(crate) struct DefinitionPin {
 pub(crate) enum Capability {
     #[serde(rename = "atomic-entity")]
     AtomicEntity,
+    #[serde(rename = "atomic-receipts")]
+    AtomicReceipts,
     #[serde(rename = "catalog-query")]
     CatalogQuery,
     #[serde(rename = "checked-i64")]
     CheckedI64,
+    #[serde(rename = "create-if-absent")]
+    CreateIfAbsent,
     #[serde(rename = "decision")]
     Decision,
     #[serde(rename = "durable-atomic-entity")]
     DurableAtomicEntity,
+    #[serde(rename = "durable-receipts")]
+    DurableReceipts,
+    #[serde(rename = "durable-workflows")]
+    DurableWorkflows,
     #[serde(rename = "enums")]
     Enums,
     #[serde(rename = "http")]
     Http,
+    #[serde(rename = "http-action")]
+    HttpAction,
+    #[serde(rename = "http-admission")]
+    HttpAdmission,
+    #[serde(rename = "http-view")]
+    HttpView,
     #[serde(rename = "initializers")]
     Initializers,
     #[serde(rename = "json-lines")]
     JsonLines,
+    #[serde(rename = "named-events")]
+    NamedEvents,
+    #[serde(rename = "navigation")]
+    Navigation,
     #[serde(rename = "ordered-bags")]
     OrderedBags,
     #[serde(rename = "point-reads")]
     PointReads,
     #[serde(rename = "refinements")]
     Refinements,
+    #[serde(rename = "serialized-commands")]
+    SerializedCommands,
     #[serde(rename = "transitions")]
     Transitions,
     #[serde(rename = "workflows")]
@@ -87,17 +109,27 @@ impl TryFrom<String> for Capability {
     fn try_from(token: String) -> Result<Self, String> {
         match token.as_str() {
             "atomic-entity" => Ok(Self::AtomicEntity),
+            "atomic-receipts" => Ok(Self::AtomicReceipts),
             "catalog-query" => Ok(Self::CatalogQuery),
             "checked-i64" => Ok(Self::CheckedI64),
+            "create-if-absent" => Ok(Self::CreateIfAbsent),
             "decision" => Ok(Self::Decision),
             "durable-atomic-entity" => Ok(Self::DurableAtomicEntity),
+            "durable-receipts" => Ok(Self::DurableReceipts),
+            "durable-workflows" => Ok(Self::DurableWorkflows),
             "enums" => Ok(Self::Enums),
             "http" => Ok(Self::Http),
+            "http-action" => Ok(Self::HttpAction),
+            "http-admission" => Ok(Self::HttpAdmission),
+            "http-view" => Ok(Self::HttpView),
             "initializers" => Ok(Self::Initializers),
             "json-lines" => Ok(Self::JsonLines),
+            "named-events" => Ok(Self::NamedEvents),
+            "navigation" => Ok(Self::Navigation),
             "ordered-bags" => Ok(Self::OrderedBags),
             "point-reads" => Ok(Self::PointReads),
             "refinements" => Ok(Self::Refinements),
+            "serialized-commands" => Ok(Self::SerializedCommands),
             "transitions" => Ok(Self::Transitions),
             "workflows" => Ok(Self::Workflows),
             _ => Err(format!("unsupported capability profile token '{token}'")),
@@ -250,7 +282,18 @@ pub(crate) enum Expr<F> {
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Outputs {
-    pub(in crate::plan) event: Shape,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) event: Option<Shape>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) events: Option<Vec<(Target, Shape)>>,
     pub(in crate::plan) outcome: String,
 }
 
@@ -259,6 +302,7 @@ pub(crate) struct Outputs {
 pub(crate) enum Emission<F> {
     Text(Expr<F>),
     Record(Vec<(String, Expr<F>)>),
+    Named(Target, Vec<(String, Expr<F>)>),
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -394,12 +438,62 @@ pub(crate) struct QuerySpec {
     pub(in crate::plan) plan: Node<Vec<String>, Target>,
 }
 
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub(crate) enum Concurrency {
+    #[serde(rename = "optimistic")]
+    Optimistic,
+    #[serde(rename = "serialized")]
+    Serialized,
+}
+impl TryFrom<String> for Concurrency {
+    type Error = String;
+    fn try_from(token: String) -> Result<Self, String> {
+        match token.as_str() {
+            "optimistic" => Ok(Self::Optimistic),
+            "serialized" => Ok(Self::Serialized),
+            _ => Err(format!("unsupported Concurrency token '{token}'")),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub(crate) enum WorkflowDurability {
+    #[serde(rename = "optional")]
+    Optional,
+    #[serde(rename = "required")]
+    Required,
+}
+impl TryFrom<String> for WorkflowDurability {
+    type Error = String;
+    fn try_from(token: String) -> Result<Self, String> {
+        match token.as_str() {
+            "optional" => Ok(Self::Optional),
+            "required" => Ok(Self::Required),
+            _ => Err(format!("unsupported WorkflowDurability token '{token}'")),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Repository {
     #[serde(rename = "atomicEntity")]
     AtomicEntity,
+    #[serde(rename = "atomicReceipts")]
+    AtomicReceipts,
     #[serde(rename = "durableAtomicEntity")]
     DurableAtomicEntity,
+    #[serde(rename = "durableReceipts")]
+    DurableReceipts,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum SubjectCondition {
+    #[serde(rename = "absent")]
+    Absent(Target),
+    #[serde(rename = "present")]
+    Present,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -465,19 +559,110 @@ pub(crate) struct OperationSpec {
     pub(in crate::plan) body: Body<String>,
     pub(in crate::plan) verification: String,
     pub(in crate::plan) revision: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) subject: Option<SubjectCondition>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Status(pub(in crate::plan) String, pub(in crate::plan) u16);
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum RequestBody {
+    #[serde(rename = "fixed")]
+    Fixed(serde_json::Value),
+    #[serde(rename = "json")]
+    Json,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum ErrorBody {
+    #[serde(rename = "code")]
+    Code,
+    #[serde(rename = "problem")]
+    Problem,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdmissionPolicy {
+    pub(in crate::plan) identity: String,
+    #[serde(rename = "pollName")]
+    pub(in crate::plan) poll_name: String,
+    #[serde(rename = "pollPath")]
+    pub(in crate::plan) poll_path: String,
+    pub(in crate::plan) results: Vec<(String, Option<String>)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub(crate) enum Traversal {
+    #[serde(rename = "each")]
+    Each,
+    #[serde(rename = "optional")]
+    Optional,
+    #[serde(rename = "require")]
+    Require,
+}
+impl TryFrom<String> for Traversal {
+    type Error = String;
+    fn try_from(token: String) -> Result<Self, String> {
+        match token.as_str() {
+            "each" => Ok(Self::Each),
+            "optional" => Ok(Self::Optional),
+            "require" => Ok(Self::Require),
+            _ => Err(format!("unsupported Traversal token '{token}'")),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Selector {
+    pub(in crate::plan) steps: Vec<(Traversal, Vec<String>)>,
+    pub(in crate::plan) leaf: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ViewPolicy {
+    pub(in crate::plan) collection: Vec<String>,
+    #[serde(rename = "orderBy")]
+    pub(in crate::plan) order_by: Vec<String>,
+    pub(in crate::plan) columns: Vec<(String, Selector)>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(in crate::plan) parent: Option<(String, Vec<(String, Selector)>)>,
+    #[serde(rename = "maxRows")]
+    pub(in crate::plan) max_rows: u64,
+    #[serde(rename = "maxBytes")]
+    pub(in crate::plan) max_bytes: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Endpoint {
+    #[serde(rename = "action")]
+    Action(
+        String,
+        String,
+        Target,
+        Vec<Status>,
+        Target,
+        RequestBody,
+        ErrorBody,
+    ),
+    #[serde(rename = "admission")]
+    Admission(String, String, Target, AdmissionPolicy),
     #[serde(rename = "decision")]
     Decision(String, String, Target, Vec<Status>, Option<Target>),
     #[serde(rename = "http")]
     Http(String, String, Target, Vec<Status>),
     #[serde(rename = "jsonLines")]
     JsonLines(String, Target),
+    #[serde(rename = "view")]
+    View(String, String, Target, ViewPolicy),
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -487,6 +672,12 @@ pub(crate) struct ModuleSpec {
     pub(in crate::plan) transitions: Vec<OperationSpec>,
     pub(in crate::plan) queries: Vec<Read>,
     pub(in crate::plan) creates: Vec<(Target, super::model::Object)>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::plan::model::present"
+    )]
+    pub(in crate::plan) concurrency: Option<Concurrency>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -517,8 +708,11 @@ pub(crate) struct ApplicationPayload<F> {
 
 #[cfg(feature = "host")]
 pub(in crate::plan) mod process {
-    use super::{Expr, Refinements, Shape, Target};
+    use super::{EnumSchema, Expr, Refinements, Shape, Target, WorkflowDurability};
     use serde::{Deserialize, Serialize};
+
+    pub(in crate::plan) const REQUEST_PROFILE: &str = "transition-request/1";
+    pub(in crate::plan) const REQUEST_STAGES: [&str; 3] = ["start", "success", "failure"];
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -907,7 +1101,7 @@ pub(in crate::plan) mod process {
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(try_from = "String")]
     pub(crate) enum Recovery {
         #[serde(rename = "continueAttempt")]
         ContinueAttempt,
@@ -915,6 +1109,17 @@ pub(in crate::plan) mod process {
         Ephemeral,
         #[serde(rename = "restartAttempt")]
         RestartAttempt,
+    }
+    impl TryFrom<String> for Recovery {
+        type Error = String;
+        fn try_from(token: String) -> Result<Self, String> {
+            match token.as_str() {
+                "continueAttempt" => Ok(Self::ContinueAttempt),
+                "ephemeral" => Ok(Self::Ephemeral),
+                "restartAttempt" => Ok(Self::RestartAttempt),
+                _ => Err(format!("unsupported Recovery token '{token}'")),
+            }
+        }
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1036,6 +1241,12 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) outcomes: Vec<String>,
         pub(in crate::plan) entry: F,
         pub(in crate::plan) continuations: Vec<(String, F)>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(in crate::plan) durability: Option<WorkflowDurability>,
         pub(in crate::plan) recovery: Recovery,
         pub(in crate::plan) finalizer: Option<Effect>,
     }
@@ -1090,6 +1301,38 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) cleanup: Child,
         pub(in crate::plan) machine: Table,
     }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum Settlement {
+        #[serde(rename = "deferred")]
+        Deferred,
+        #[serde(rename = "inlineReply")]
+        InlineReply,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct RequestSchema {
+        pub(in crate::plan) target: Target,
+        pub(in crate::plan) input: Shape,
+        pub(in crate::plan) output: Shape,
+        pub(in crate::plan) errors: Shape,
+        pub(in crate::plan) enums: Vec<EnumSchema>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct InteractionSpec<F> {
+        pub(in crate::plan) profile: String,
+        pub(in crate::plan) contract: RequestSchema,
+        pub(in crate::plan) settlement: Settlement,
+        pub(in crate::plan) payload: Vec<(String, Expr<String>)>,
+        pub(in crate::plan) success: Vec<(String, Expr<String>)>,
+        pub(in crate::plan) failure: Vec<(String, Expr<String>)>,
+        pub(in crate::plan) program: F,
+    }
 }
 
 #[cfg(feature = "host")]
@@ -1101,10 +1344,20 @@ pub(crate) mod journal {
     use super::Target;
     use crate::plan::Object;
     use serde::{Deserialize, Serialize};
+    #[cfg(feature = "databases")]
+    pub(crate) const SERIAL: &str = "serial-observations/1";
     #[cfg(unix)]
     pub(crate) const FORMAT: &str = "keyed-batches-v1";
     #[cfg(unix)]
     pub(crate) const COMPACTED: &str = "keyed-batches-v2";
+
+    #[cfg(feature = "databases")]
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SerialObservation {
+        pub(crate) slot: usize,
+        pub(crate) passed: bool,
+    }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -2431,6 +2684,16 @@ pub(crate) mod runtime {
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>, S: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct NamedEvent<F, S> {
+        #[serde(rename = "type")]
+        pub(crate) r#type: F,
+        pub(crate) revision: u64,
+        pub(crate) payload: S,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(bound(deserialize = "F: Deserialize<'de>"))]
     #[serde(deny_unknown_fields)]
     pub(crate) struct Address<F> {
@@ -2560,5 +2823,317 @@ pub(crate) mod runtime {
                 Self::QueryUnavailable => "database query unavailable",
             }
         }
+    }
+}
+
+#[cfg(feature = "host")]
+pub(crate) mod realization {
+    use super::Target;
+    use serde::{Deserialize, Serialize};
+    pub(crate) const HTTP: &str = "repeatable-http/1";
+    pub(crate) const REPEATABLE: &str = "[\"sideEffectFree\",\"pinnedDataset\"]";
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Feature {
+        #[serde(rename = "boundedRead")]
+        BoundedRead,
+        #[serde(rename = "conditionalReceipt")]
+        ConditionalReceipt,
+        #[serde(rename = "pinnedDataset")]
+        PinnedDataset,
+        #[serde(rename = "retainedReceipts")]
+        RetainedReceipts,
+        #[serde(rename = "sideEffectFree")]
+        SideEffectFree,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Offer {
+        pub(crate) provider: Target,
+        pub(crate) connection: String,
+        pub(crate) provides: Vec<Feature>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Binding {
+        pub(crate) subject: Target,
+        pub(crate) offer: Offer,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Rejection {
+        #[serde(rename = "ambiguous")]
+        Ambiguous,
+        #[serde(rename = "incompatible")]
+        Incompatible,
+        #[serde(rename = "missing")]
+        Missing,
+        #[serde(rename = "unsupported")]
+        Unsupported,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>, S: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct HttpSpec<F, S> {
+        pub(crate) profile: String,
+        pub(crate) binding: Binding,
+        pub(crate) contract: F,
+        pub(crate) dataset: String,
+        pub(crate) path: String,
+        #[serde(rename = "timeoutMs")]
+        pub(crate) timeout_ms: u64,
+        pub(crate) bytes: u64,
+        pub(crate) program: S,
+    }
+}
+#[cfg(feature = "databases")]
+pub(crate) mod infra {
+    use super::{
+        Capability, Target,
+        realization::{Feature, Offer},
+    };
+    use serde::{Deserialize, Serialize};
+    pub(crate) const ITEM_RULES: &str = "[{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\"],\"requirement\":\"atomic-receipts\"},{\"assumptions\":[\"Each partition has one conditional item with its receipts retained throughout the retry horizon. Seed membership is immutable and point reads observe current versions.\",\"The account preserves acknowledged state and receipts across restart.\"],\"features\":[\"conditionalReceipt\",\"boundedRead\",\"retainedReceipts\"],\"requirement\":\"durable-receipts\"}]";
+    pub(crate) const DEPLOYMENT: &str = "postgres-serial/4";
+    pub(crate) const PARTITION_LIMIT: usize = 8;
+    pub(crate) const ADMISSION_LIMIT: u64 = 100000;
+    pub(crate) const PROFILE: &str = "postgres-receipts/2";
+    pub(crate) const RULES: &str = "[{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\"],\"requirement\":\"atomic-receipts\"},{\"adapter\":[\"Validate the observed subject version and publish the decision and receipt in one transaction.\",\"Match retries by occurrence and compare the original intent.\"],\"assumptions\":[\"All writers use this protocol on one authoritative database with a stable dedicated schema.\",\"Retain invocation records and receipts throughout the retry horizon.\",\"The storage stack honors PostgreSQL WAL flushes across restart.\"],\"checks\":[\"deploymentPin\",\"writable\",\"entityKey\",\"receiptKey\",\"invocationKey\",\"loggedDeployment\",\"loggedEntities\",\"loggedReceipts\",\"loggedInvocations\",\"fsync\",\"synchronousCommit\"],\"requirement\":\"durable-receipts\"},{\"adapter\":[\"Insert on the subject key and roll back on conflict.\"],\"assumptions\":[],\"checks\":[\"entityKey\"],\"requirement\":\"create-if-absent\"},{\"adapter\":[\"Lock the root, partition and key before reading the receipt or subject.\",\"Evaluate and publish on the same transaction, including absent subjects and rejections.\"],\"assumptions\":[\"Every writer uses the same key protocol on one authoritative PostgreSQL database.\",\"Session loss aborts the transaction. Detached calculations cannot publish through another session.\"],\"checks\":[\"deploymentPin\",\"writable\",\"transactionLocks\"],\"requirement\":\"serialized-commands\"}]";
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Component {
+        #[serde(rename = "fixed")]
+        Fixed(String),
+        #[serde(rename = "identity")]
+        Identity,
+        #[serde(rename = "scope")]
+        Scope,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Cosmos {
+        pub(crate) offer: Offer,
+        pub(crate) database: String,
+        pub(crate) container: String,
+        pub(crate) rows: u64,
+        pub(crate) bytes: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Resource {
+        #[serde(rename = "cosmos")]
+        Cosmos(Cosmos),
+        #[serde(rename = "postgres")]
+        Postgres(Postgres),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Placement {
+        pub(crate) subject: Target,
+        pub(crate) resource: String,
+        pub(crate) components: Vec<Component>,
+        pub(crate) independent: Vec<Target>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Obligation {
+        pub(crate) subject: Target,
+        pub(crate) requirement: Capability,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Strategy {
+        #[serde(rename = "conditionalItem")]
+        ConditionalItem,
+        #[serde(rename = "transaction")]
+        Transaction,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Witness {
+        pub(crate) obligation: Obligation,
+        pub(crate) resource: String,
+        pub(crate) strategy: Strategy,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ItemRule {
+        pub(crate) requirement: Capability,
+        pub(crate) features: Vec<Feature>,
+        pub(crate) assumptions: Vec<String>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Check {
+        #[serde(rename = "deploymentPin")]
+        DeploymentPin,
+        #[serde(rename = "entityKey")]
+        EntityKey,
+        #[serde(rename = "fsync")]
+        Fsync,
+        #[serde(rename = "invocationKey")]
+        InvocationKey,
+        #[serde(rename = "loggedDeployment")]
+        LoggedDeployment,
+        #[serde(rename = "loggedEntities")]
+        LoggedEntities,
+        #[serde(rename = "loggedInvocations")]
+        LoggedInvocations,
+        #[serde(rename = "loggedReceipts")]
+        LoggedReceipts,
+        #[serde(rename = "receiptKey")]
+        ReceiptKey,
+        #[serde(rename = "synchronousCommit")]
+        SynchronousCommit,
+        #[serde(rename = "transactionLocks")]
+        TransactionLocks,
+        #[serde(rename = "writable")]
+        Writable,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Rule {
+        pub(crate) requirement: Capability,
+        pub(crate) checks: Vec<Check>,
+        pub(crate) adapter: Vec<String>,
+        pub(crate) assumptions: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Decision {
+        pub(crate) rule: Rule,
+        pub(crate) missing: Vec<Check>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Durability {
+        #[serde(rename = "asynchronous")]
+        Asynchronous,
+        #[serde(rename = "synchronous")]
+        Synchronous,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Isolation {
+        #[serde(rename = "readCommitted")]
+        ReadCommitted,
+        #[serde(rename = "serializable")]
+        Serializable,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Postgres {
+        pub(crate) connection: String,
+        pub(crate) version: u64,
+        pub(crate) durability: Durability,
+        pub(crate) isolation: Isolation,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum EntityExecution {
+        #[serde(rename = "exclusiveTurns")]
+        ExclusiveTurns,
+        #[serde(rename = "keyedTransactions")]
+        KeyedTransactions,
+        #[serde(rename = "optimistic")]
+        Optimistic,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum ProcessExecution {
+        #[serde(rename = "hostLocal")]
+        HostLocal,
+        #[serde(rename = "postgresJournal")]
+        PostgresJournal(String),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct AcceptAdmissionLoss {
+        pub(crate) owner: String,
+        pub(crate) reason: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Admission {
+        pub(crate) capacity: u64,
+        #[serde(rename = "acceptLoss")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::plan::model::present"
+        )]
+        pub(crate) accept_loss: Option<AcceptAdmissionLoss>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Infrastructure<F> {
+        pub(crate) id: String,
+        pub(crate) revision: u64,
+        pub(crate) resources: Vec<Resource>,
+        pub(crate) placements: Vec<F>,
+        pub(crate) entities: EntityExecution,
+        pub(crate) processes: ProcessExecution,
+        pub(crate) admission: Admission,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(bound(deserialize = "F: Deserialize<'de>"))]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct DeploymentSpec<F> {
+        pub(crate) profile: String,
+        pub(crate) infrastructure: Infrastructure<Placement>,
+        pub(crate) witnesses: Vec<Witness>,
+        pub(crate) program: F,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    pub(crate) enum Gap {
+        #[serde(rename = "admissionLossUnaccepted")]
+        AdmissionLossUnaccepted,
+        #[serde(rename = "commitMode")]
+        CommitMode,
+        #[serde(rename = "durabilityConflict")]
+        DurabilityConflict,
+        #[serde(rename = "exclusiveTurnsUnavailable")]
+        ExclusiveTurnsUnavailable,
+        #[serde(rename = "invalidCapacity")]
+        InvalidCapacity,
+        #[serde(rename = "invalidCoordinator")]
+        InvalidCoordinator,
+        #[serde(rename = "invalidIdentity")]
+        InvalidIdentity,
+        #[serde(rename = "invalidVersion")]
+        InvalidVersion,
+        #[serde(rename = "receiptsRequired")]
+        ReceiptsRequired,
+        #[serde(rename = "recoveryStorageMismatch")]
+        RecoveryStorageMismatch,
+        #[serde(rename = "schedulerUnavailable")]
+        SchedulerUnavailable,
+        #[serde(rename = "serializedCommandsUnavailable")]
+        SerializedCommandsUnavailable,
+        #[serde(rename = "serverVersion")]
+        ServerVersion,
+        #[serde(rename = "transactionIsolation")]
+        TransactionIsolation,
+        #[serde(rename = "unsupportedAttemptPolicy")]
+        UnsupportedAttemptPolicy(Target),
+        #[serde(rename = "unsupportedIsolation")]
+        UnsupportedIsolation,
+        #[serde(rename = "workflowDurabilityUnavailable")]
+        WorkflowDurabilityUnavailable(Target),
     }
 }

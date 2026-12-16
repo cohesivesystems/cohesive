@@ -1,12 +1,16 @@
 //! PostgreSQL interpretation for a single pinned application on an isolated
 //! database. Each command commits independently with an immutable receipt.
-//! Catalog queries run in memory on one ordered, statement-consistent snapshot.
-//! This profile has no recovery scheduler or transparent mutation retries.
+//! Catalog queries run in memory over one PostgreSQL statement snapshot,
+//! optionally combined with an explicitly independent remote observation.
+//! Automatic recovery retains serial observations. Direct commands always
+//! leave uncertain mutation retries to the caller with a stable occurrence.
+use super::storage::{Candidate, Occurrence, Receipt, Request, Result, Store, object, opaque};
 use crate::{
     Application, Plan,
     plan::{
-        Object, Row,
+        Row,
         application::{Action, StepExecutor},
+        infra,
         query::live::postgres_options,
     },
 };
@@ -14,14 +18,6 @@ use futures_util::TryStreamExt;
 use serde_json::{Value as Json, json};
 use sqlx::{ConnectOptions, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::collections::BTreeMap;
-
-type Result<T> = std::result::Result<T, String>;
-
-// IDs are opaque data in bound parameters. URL route validation remains
-// stricter in the original development host.
-fn opaque(key: &str) -> bool {
-    !key.trim().is_empty() && !key.contains('\0')
-}
 
 fn database(error: sqlx::Error) -> String {
     // Avoid including provider text, credentials or parameter values.
@@ -32,72 +28,96 @@ fn database(error: sqlx::Error) -> String {
     )
 }
 
-fn object(value: Json) -> Result<Object> {
-    match value {
-        Json::Object(fields) => Ok(fields),
-        _ => Err("expected record".into()),
-    }
-}
+mod admission;
+mod cosmos;
+mod deployment;
+mod http;
+pub use deployment::PostgresDeployment;
+use deployment::{Binding, Settings};
+mod concurrency;
+mod partition;
+mod qualification;
+mod recovery;
+#[cfg(test)]
+mod recovery_tests;
+use concurrency::Step;
+pub use recovery::{Admission, WorkflowStatus};
+type Sources = BTreeMap<usize, Vec<usize>>;
+pub use qualification::StorageQualification;
+#[cfg(test)]
+mod concurrency_tests;
+#[cfg(test)]
+mod tests;
 
 /// Bound adapter for declared, partitioned roots and serial workflows.
 /// The embedding service controls the named methods exposed to callers.
 pub struct PostgresApplication {
     app: Application,
+    dispatcher: tokio::sync::OnceCell<admission::Dispatcher>,
     pool: PgPool,
-    creates: BTreeMap<usize, usize>,
-    sources: BTreeMap<usize, Vec<usize>>,
+    rules: Vec<infra::Rule>,
+    sources: Sources,
+    partitions: BTreeMap<String, Vec<infra::Component>>,
+    deployment: Option<Binding>,
+    remotes: BTreeMap<String, cosmos::Remote>,
 }
 
 impl PostgresApplication {
-    /// Prepare a catalog, including explicit (insert-only command, vacant
-    /// initializer) pairs selected by their named application bindings.
-    /// Use inside a Tokio runtime. The caller must initialize a fresh database
-    /// or check the existing deployment with `verify` before accepting traffic.
-    pub fn prepare(bytes: &[u8], url: &str, insert_only: &[(&str, &str)]) -> Result<Self> {
-        let mut app = Application::load(bytes)?;
-        if app.durable || !app.routes.is_empty() {
-            return Err("expected named methods and independent entity commits".into());
+    /// Resolve all command subject conditions and require one pinned storage
+    /// scope. Use inside Tokio. Initialize a new database offline, then verify before serving.
+    /// # Errors
+    /// Rejects an invalid model, unsupported execution profile or invalid URL.
+    pub fn prepare(bytes: &[u8], url: &str) -> Result<Self> {
+        let app = Application::load(bytes)?;
+        app.check_host_local()?;
+        let (app, rules) = qualification::bind(app)?;
+        if app.has_serialized_roots() {
+            return Err("serialized commands require a keyed transaction deployment".into());
         }
-        let mut creates = BTreeMap::new();
-        for &(command, initializer) in insert_only {
-            let &cmd = app.lines.get(command).ok_or("missing insert command")?;
-            let &create = app.lines.get(initializer).ok_or("missing initializer")?;
-            if app.ops[cmd].root != app.ops[create].root
-                || !matches!(app.ops[cmd].action, Action::Command(_))
-                || !matches!(app.ops[create].action, Action::Create(_))
-                || creates.insert(cmd, create).is_some()
-            {
-                return Err("expected a distinct command and initializer on the same root".into());
+        let sources = Self::sources(&app)?;
+        Self::connect(url, app, rules, sources, None)
+    }
+
+    fn sources(app: &Application) -> Result<Sources> {
+        for op in &app.ops {
+            if let Action::Workflow(w) = &op.action {
+                w.check_serial()?;
             }
         }
-        for op in &mut app.ops {
-            match &mut op.action {
-                Action::Workflow(w) => w.check_serial()?,
-                Action::Command(plan) => {
-                    if !plan.seeds.is_empty() || !plan.has_domain() {
-                        return Err("expected declared roots with exclusively offline seeds".into());
-                    }
-                    plan.valid_key = opaque;
-                }
-                _ => (),
-            }
-        }
-        let sources = app
-            .queries()
-            .map(|(i, q)| Ok((i, q.storage_sources(&app)?)))
-            .collect::<Result<_>>()?;
+        app.queries()
+            .map(|(i, q)| Ok((i, q.storage_sources(app)?)))
+            .collect()
+    }
+
+    fn connect(
+        url: &str,
+        app: Application,
+        rules: Vec<infra::Rule>,
+        sources: Sources,
+        deployment: Option<Binding>,
+    ) -> Result<Self> {
+        let commit = deployment.as_ref().map_or("on", Binding::commit);
         let options = postgres_options(url)?.disable_statement_logging().options([
             ("search_path", "pg_catalog"),
             ("statement_timeout", "15000"),
+            ("synchronous_commit", commit),
         ]);
         let pool = PgPoolOptions::new()
             .max_connections(6)
             .connect_lazy_with(options);
         Ok(Self {
+            dispatcher: tokio::sync::OnceCell::new(),
             app,
             pool,
-            creates,
             sources,
+            partitions: deployment
+                .iter()
+                .flat_map(|d| &d.infrastructure.placements)
+                .map(|p| (p.root_id().to_owned(), p.components.clone()))
+                .collect(),
+            rules,
+            deployment,
+            remotes: BTreeMap::new(),
         })
     }
 
@@ -106,75 +126,118 @@ impl PostgresApplication {
         &self.app.partition
     }
 
-    fn method(&self, name: &str) -> Result<usize> {
-        self.app
-            .lines
-            .get(name)
-            .copied()
-            .ok_or_else(|| format!("unknown method '{name}'"))
-    }
-
     fn pin(&self) -> Json {
-        json!({"model":self.app.revision,"insertOnly":self.creates,"format":1})
+        let mut pin = json!({"model":self.app.revision,"partition":self.app.partition,"format":3});
+        if let Some(binding) = &self.deployment {
+            // Changes to queue settings do not invalidate durable rows. Changes to
+            // an authority, its connection or its placements require fresh storage.
+            let i = &binding.infrastructure;
+            pin["resources"] = json!(
+                i.resources
+                    .iter()
+                    .filter(|r| matches!(r, infra::Resource::Cosmos(_)))
+                    .collect::<Vec<_>>()
+            );
+            pin["placements"] = json!(i.placements);
+            pin["coordinator"] = json!(binding.primary.connection);
+            if self.automatic_recovery() {
+                pin["journal"] = json!(crate::plan::journal::SERIAL);
+                pin["capacity"] = json!(i.admission.capacity);
+            }
+        }
+        pin
     }
 
-    /// Install dedicated tables and load rows atomically. Each tuple names a
+    /// Install the PostgreSQL tables atomically. Remote provisioning is separate. Each tuple names a
     /// point read for the root, the local identity and its complete state.
     /// A second initialization fails without replacing any existing data.
     pub async fn initialize(&self, rows: Vec<(&str, String, Json)>) -> Result<()> {
         let mut values = Vec::with_capacity(rows.len());
+        let mut secondary = BTreeMap::<String, Vec<_>>::new();
         for (method, id, value) in rows {
-            let op = &self.app.ops[self.method(method)?];
-            if !matches!(op.action, Action::Query(_)) {
-                return Err("expected seed point read".into());
+            let (root, body) = self.app.seed(method, &id, value)?;
+            if self.remotes.contains_key(&root) {
+                secondary.entry(root).or_default().push((id, body));
+            } else {
+                values
+                    .push(json!({"root":root,"key":id,"route":self.route(&root,&id),"body":body}));
             }
-            let plan = self.app.root(op.root);
-            let row = self.decode(plan, &id, value)?;
-            values.push(json!({"root":plan.entity,"key":id,"body":plan.state.object(&row)}));
         }
         let mut tx = self.pool.begin().await.map_err(database)?;
+        // Refuse a mismatched target before creating the first object.
+        if let Some(binding) = &self.deployment {
+            let settings = Settings::read(&mut tx).await?;
+            let gaps = settings.gaps(binding);
+            let mut missing = Vec::new();
+            if !settings.writable {
+                missing.push(infra::Check::Writable);
+            }
+            if self.app.receipts.as_ref().is_some_and(|r| r.durable) && !settings.fsync {
+                missing.push(infra::Check::Fsync);
+            }
+            if self.app.has_serialized_roots() && !settings.transaction_locks {
+                missing.push(infra::Check::TransactionLocks);
+            }
+            if !gaps.is_empty() || !missing.is_empty() {
+                return Err(format!(
+                    "incompatible initialization settings {}",
+                    json!({"drift": gaps, "missing": missing})
+                ));
+            }
+        }
         sqlx::raw_sql(
             "
           CREATE SCHEMA cohesive;
           CREATE TABLE cohesive.deployment (pin jsonb NOT NULL);
           CREATE TABLE cohesive.entities (
             root text COLLATE \"C\" NOT NULL, key text COLLATE \"C\" NOT NULL, body jsonb NOT NULL,
-            ordinal bigint GENERATED ALWAYS AS IDENTITY, PRIMARY KEY(root,key));
+            route text[] COLLATE \"C\" NOT NULL,
+            version bigint NOT NULL DEFAULT 1 CHECK (version > 0),
+            ordinal bigint GENERATED ALWAYS AS IDENTITY, PRIMARY KEY(root,route,key));
+          CREATE TABLE cohesive.invocations (
+            instance text COLLATE \"C\" PRIMARY KEY, workflow text NOT NULL, input jsonb NOT NULL,
+            outcome text);
           CREATE TABLE cohesive.receipts (
-            instance text NOT NULL, step bigint NOT NULL, root text NOT NULL,
+            instance text COLLATE \"C\" NOT NULL, step bigint NOT NULL, root text NOT NULL,
             key text NOT NULL, operation text NOT NULL, payload jsonb NOT NULL,
             decision jsonb NOT NULL, PRIMARY KEY(instance, step));",
         )
         .execute(&mut *tx)
         .await
         .map_err(database)?;
+        if self.automatic_recovery() {
+            recovery::install(&mut tx).await?;
+        }
         sqlx::query("INSERT INTO cohesive.deployment VALUES ($1)")
             .bind(self.pin())
             .execute(&mut *tx)
             .await
             .map_err(database)?;
         sqlx::query(
-            "INSERT INTO cohesive.entities(root,key,body)
-            SELECT root,key,body FROM jsonb_to_recordset($1) AS t(root text,key text,body jsonb)",
+            "INSERT INTO cohesive.entities(root,key,route,body)
+            SELECT root,key,route,body FROM jsonb_to_recordset($1) AS t(root text,key text,route text[],body jsonb)",
         )
         .bind(Json::Array(values))
         .execute(&mut *tx)
         .await
         .map_err(database)?;
-        tx.commit().await.map_err(database)
-    }
-
-    /// Refuse an uninitialized database or a different application or
-    /// initializer mapping. Changing a retained definition requires migration.
-    pub async fn verify(&self) -> Result<()> {
-        let pin: Vec<Json> = sqlx::query_scalar("SELECT pin FROM cohesive.deployment LIMIT 2")
-            .fetch_all(&self.pool)
+        if !self.remotes.is_empty() {
+            // Direct occurrence IDs share one namespace across stores. Fence the
+            // route before dispatch so a lost response cannot be retried elsewhere.
+            sqlx::query(
+                "CREATE TABLE cohesive.direct_routes (
+                instance text COLLATE \"C\" PRIMARY KEY, root text COLLATE \"C\" NOT NULL, key text COLLATE \"C\" NOT NULL)",
+            )
+            .execute(&mut *tx)
             .await
             .map_err(database)?;
-        if pin != [self.pin()] {
-            return Err("database deployment mismatch".into());
+            for (id, remote) in &self.remotes {
+                remote
+                    .initialize(secondary.remove(id).unwrap_or_default())
+                    .await?;
+            }
         }
-        Ok(())
+        tx.commit().await.map_err(database)
     }
 
     /// Allocate an opaque occurrence key, independent of the caller's retry identity.
@@ -185,13 +248,9 @@ impl PostgresApplication {
             .map_err(database)
     }
 
-    fn decode(&self, plan: &Plan, id: &str, value: Json) -> Result<Row> {
-        plan.stored(&self.app.partition, id, object(value)?)
-    }
-
     /// Read the declared projection. Absence is distinct from a failed read.
     pub async fn get(&self, method: &str, key: &str) -> Result<Option<Json>> {
-        self.point(self.method(method)?, key).await
+        self.point(self.app.method(method)?, key).await
     }
 
     async fn point(&self, i: usize, key: &str) -> Result<Option<Json>> {
@@ -200,22 +259,28 @@ impl PostgresApplication {
             return Err("expected point read".into());
         };
         let plan = self.app.root(op.root);
-        let value: Option<Json> =
-            sqlx::query_scalar("SELECT body FROM cohesive.entities WHERE root=$1 AND key=$2")
-                .bind(&plan.entity)
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(database)?;
+        let value: Option<Json> = if let Some(remote) = self.remotes.get(&plan.entity) {
+            remote.point(key).await?
+        } else {
+            sqlx::query_scalar(
+                "SELECT body FROM cohesive.entities WHERE root=$1 AND key=$2 AND route=$3",
+            )
+            .bind(&plan.entity)
+            .bind(key)
+            .bind(self.route(&plan.entity, key))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database)?
+        };
         value
-            .map(|v| Ok(json!(q.project(&self.decode(plan, key, v)?))))
+            .map(|v| Ok(json!(q.project(&self.app.decode(plan, key, v)?))))
             .transpose()
     }
 
-    /// Evaluate a named catalog query in memory over one statement snapshot.
+    /// Evaluate the catalog over a PostgreSQL snapshot and any approved independent read.
     /// Fail the whole read if its declared sources exceed 20,000 rows in total.
     pub async fn query(&self, method: &str, args: Json) -> Result<Vec<Json>> {
-        let i = self.method(method)?;
+        let i = self.app.method(method)?;
         let Action::Catalog(q) = &self.app.ops[i].action else {
             return Err("expected catalog query".into());
         };
@@ -227,39 +292,75 @@ impl PostgresApplication {
         let Action::Catalog(q) = &self.app.ops[i].action else {
             return Err("expected catalog query".into());
         };
+        Ok(q.normalized_rows(self.acquire_rows(i, q, args).await?))
+    }
+
+    // HTTP views consume typed rows directly. Only the general query boundary
+    // needs a complete JSON copy of the unprojected result.
+    async fn acquire_rows(
+        &self,
+        i: usize,
+        q: &crate::plan::query::QueryPlan,
+        args: Row,
+    ) -> Result<Vec<Row>> {
         let roots = &self.sources[&i];
         let names: Vec<_> = roots
             .iter()
             .map(|&r| self.app.root(r).entity.as_str())
+            .filter(|id| !self.remotes.contains_key(*id))
             .collect();
         let mut tables = vec![Vec::new(); roots.len()];
         // Separate acquisition budget from endpoint result limits. Never
         // expose a prefix when either bound or a stored invariant fails.
         const SNAPSHOT_ROWS: usize = 20_000;
-        let mut stream = sqlx::query_as::<_, (String, String, Json)>(
-            "SELECT root,key,body FROM cohesive.entities WHERE root=ANY($1) ORDER BY ordinal LIMIT $2",
+        let mut stream = sqlx::query_as::<_, (String, String, Vec<String>, Json)>(
+            "SELECT root,key,route,body FROM cohesive.entities WHERE root=ANY($1) ORDER BY ordinal LIMIT $2",
         )
         .bind(&names)
         .bind(SNAPSHOT_ROWS as i64 + 1)
         .fetch(&self.pool);
         let mut remaining = SNAPSHOT_ROWS;
-        while let Some((root, key, body)) = stream.try_next().await.map_err(database)? {
+        while let Some((root, key, route, body)) = stream.try_next().await.map_err(database)? {
+            if route != self.route(&root, &key) {
+                return Err("stored entity outside its admitted partition".into());
+            }
             remaining = remaining
                 .checked_sub(1)
                 .ok_or_else(|| format!("{}: snapshot exceeds {SNAPSHOT_ROWS} rows", q.id()))?;
-            let j = names
+            let j = roots
                 .iter()
-                .position(|n| *n == root)
+                .position(|&r| self.app.root(r).entity == root)
                 .ok_or("unexpected query source")?;
-            tables[j].push(self.decode(self.app.root(roots[j]), &key, body)?);
+            tables[j].push(self.app.decode(self.app.root(roots[j]), &key, body)?);
+        }
+        drop(stream);
+        for remote in self.remotes.values().filter(|r| r.reads.contains(&i)) {
+            let j = roots
+                .iter()
+                .position(|&r| self.app.root(r).entity == remote.root)
+                .ok_or("unresolved remote scan")?;
+            for (key, body) in remote.snapshot().await? {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or("mixed snapshot row limit exceeded")?;
+                tables[j].push(self.app.decode(self.app.root(roots[j]), &key, body)?);
+            }
         }
         q.evaluate_rows(&args, &tables)
     }
 
     /// Commit one initialization under a newly allocated key.
     pub async fn create(&self, method: &str) -> Result<String> {
-        let i = self.method(method)?;
-        if self.creates.values().any(|&v| v == i) {
+        self.create_at(self.app.method(method)?, method).await
+    }
+
+    async fn create_at(&self, i: usize, method: &str) -> Result<String> {
+        if self
+            .app
+            .receipts
+            .as_ref()
+            .is_some_and(|r| r.creates.values().any(|&v| v == i))
+        {
             return Err("private initializer".into());
         }
         let Action::Create(create) = &self.app.ops[i].action else {
@@ -267,176 +368,263 @@ impl PostgresApplication {
         };
         let plan = self.app.root(self.app.ops[i].root);
         let key = self.identity().await?;
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        if self.app.serialized_root(self.app.ops[i].root) {
+            concurrency::lock(&mut tx, self.partition(), &plan.entity, &key).await?;
+        }
         let row = create.candidate(plan, &key).ok_or("unsafe initializer")?;
         let body = json!(plan.state.object(&row));
-        let mut tx = self.pool.begin().await.map_err(database)?;
-        insert(&mut tx, plan, &key, &body).await?;
-        Receipt {
-            instance: &key,
-            step: 0,
-            plan,
+        sqlx::query("INSERT INTO cohesive.entities(root,key,route,body) VALUES ($1,$2,$3,$4)")
+            .bind(&plan.entity)
+            .bind(&key)
+            .bind(self.route(&plan.entity, &key))
+            .bind(&body)
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+        let request = Request {
+            occurrence: Occurrence {
+                instance: &key,
+                step: -2,
+            },
+            root: &plan.entity,
             key: &key,
             operation: method,
             payload: json!({}),
-            decision: body,
+        };
+        if !record(&mut tx, &request, &body).await? {
+            return Err("generated occurrence conflict".into());
         }
-        .commit(tx)
-        .await?;
+        tx.commit().await.map_err(database)?;
         Ok(key)
     }
 
     /// Execute one direct command. The returned decision includes the
     /// committed candidate or the unchanged row on domain rejection.
     pub async fn command(&self, method: &str, key: &str, args: Json) -> Result<Option<Json>> {
-        let i = self.method(method)?;
-        let Action::Command(plan) = &self.app.ops[i].action else {
-            return Err("expected command".into());
-        };
-        let cmd = plan.command_row(args).map_err(|_| "invalid command")?;
-        let instance = self.identity().await?;
-        self.commit(&instance, 0, i, key, &cmd).await
+        self.command_once(&self.identity().await?, method, key, args)
+            .await
     }
 
-    async fn commit(
+    /// Apply or recover a direct command under the caller's stable occurrence.
+    /// None means missing state for an update. Retry uncertain commits only
+    /// with the same occurrence and identical normalized intent.
+    /// # Errors
+    /// Returns validation, identity, version, creation or database failures.
+    pub async fn command_once(
         &self,
         instance: &str,
-        step: usize,
-        i: usize,
+        method: &str,
         key: &str,
-        cmd: &Row,
+        args: Json,
     ) -> Result<Option<Json>> {
-        let Action::Command(plan) = &self.app.ops[i].action else {
-            return Err("expected command".into());
-        };
-        let mut tx = self.pool.begin().await.map_err(database)?;
-        let current: Option<Json> = sqlx::query_scalar(
-            "SELECT body FROM cohesive.entities WHERE root=$1 AND key=$2 FOR UPDATE",
-        )
-        .bind(&plan.entity)
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(database)?;
-        let before = match (current, self.creates.get(&i)) {
-            (Some(value), None) => self.decode(plan, key, value)?,
-            (None, Some(&ix)) => {
-                let Action::Create(c) = &self.app.ops[ix].action else {
-                    unreachable!()
-                };
-                c.candidate(plan, key).ok_or("invalid initial candidate")?
-            }
-            (None, None) => return Ok(None),
-            (Some(_), Some(_)) => return Err("insert-only identity already exists".into()),
-        };
-        let decision = plan.decide(&before, cmd)?;
-        let result = json!(decision.response(plan));
-        if decision.applied {
-            if self.creates.contains_key(&i) {
-                insert(&mut tx, plan, key, &result["after"]).await?;
-            } else {
-                sqlx::query("UPDATE cohesive.entities SET body=$3 WHERE root=$1 AND key=$2")
-                    .bind(&plan.entity)
-                    .bind(key)
-                    .bind(&result["after"])
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(database)?;
-            }
-        }
-        Receipt {
-            instance,
-            step,
-            plan,
-            key,
-            operation: &plan.operation,
-            payload: json!(plan.command.object(cmd)),
-            decision: result.clone(),
-        }
-        .commit(tx)
-        .await?;
-        Ok(Some(result))
+        let (i, cmd) = self.app.direct(method, args)?;
+        self.execute_step(Occurrence::direct(instance), i, key, &cmd)
+            .await
+            .map_err(TaskError::message)
     }
 
-    /// Interpret a serial workflow with independent atomic step receipts.
-    /// The host must allocate a fresh instance per admission and deduplicate
-    /// before calling this method. A receipt conflict is an execution error.
+    async fn execute_step(
+        &self,
+        id: Occurrence<'_>,
+        index: usize,
+        key: &str,
+        cmd: &Row,
+    ) -> TaskResult<Option<Json>> {
+        // Preparation is a pure function of pinned input and the command contract.
+        // Once storage is involved a lost reply may hide a committed effect.
+        let op = self
+            .app
+            .operation(id, index, key, cmd)
+            .map_err(TaskError::Terminal)?;
+        if !self.remotes.is_empty() && id.is_direct() {
+            let claimed = sqlx::query(
+                "INSERT INTO cohesive.direct_routes(instance,root,key)
+                VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+            )
+            .bind(id.instance)
+            .bind(op.request.root)
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .map_err(database)?;
+            if claimed.rows_affected() == 0 {
+                let (root, claimed_key): (String, String) =
+                    sqlx::query_as("SELECT root,key FROM cohesive.direct_routes WHERE instance=$1")
+                        .bind(id.instance)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(database)?;
+                if root != op.request.root || claimed_key != key {
+                    return Err(TaskError::Deferred(
+                        "operation occurrence reused with different authority".into(),
+                    ));
+                }
+            }
+        }
+        if let Some(remote) = self.remotes.get(op.request.root) {
+            let Some(item) = remote.session(key).await? else {
+                return Ok(None);
+            };
+            op.execute(item).await.map_err(TaskError::Deferred)
+        } else {
+            let mut step = Step::new(self);
+            if self.app.serialized_root(self.app.ops[index].root) {
+                step.acquire(self.partition(), op.request.root, key).await?;
+            }
+            op.execute(step).await.map_err(TaskError::Deferred)
+        }
+    }
+
+    /// Run a finite serial workflow once under a durable occurrence. A
+    /// completed invocation replays its outcome. An interrupted traversal
+    /// requires recovery and must never re-evaluate reads or pick new steps.
     pub async fn workflow(&self, method: &str, instance: &str, args: Json) -> Result<String> {
-        let Action::Workflow(w) = &self.app.ops[self.method(method)?].action else {
+        self.workflow_at(self.app.method(method)?, method, instance, args)
+            .await
+    }
+
+    async fn workflow_at(
+        &self,
+        operation: usize,
+        method: &str,
+        instance: &str,
+        args: Json,
+    ) -> Result<String> {
+        if self.automatic_recovery() {
+            return Err("use admit_workflow for automatic recovery".into());
+        }
+        let Action::Workflow(w) = &self.app.ops[operation].action else {
             return Err("expected workflow".into());
         };
         if !opaque(instance) {
             return Err("invalid workflow instance".into());
         }
-        let request = w.bind(&self.app, object(args)?)?;
+        let request = w.bind(&self.app, object(args.clone())?)?;
+        // Claim once before evaluating any reads. Per-step idempotence alone
+        // cannot make a second traversal of a changed database safe.
+        if sqlx::query("INSERT INTO cohesive.invocations(instance,workflow,input) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
+            .bind(instance).bind(method).bind(&args).execute(&self.pool).await.map_err(database)?.rows_affected() == 0 {
+            let (workflow, input, outcome): (String, Json, Option<String>) =
+                sqlx::query_as("SELECT workflow,input,outcome FROM cohesive.invocations WHERE instance=$1")
+                    .bind(instance).fetch_one(&self.pool).await.map_err(database)?;
+            if workflow != method || input != args {
+                return Err("workflow occurrence reused with different intent".into());
+            }
+            return outcome.ok_or("workflow occurrence incomplete, recovery required".into());
+        }
         let (outcome, failed) = request
             .walk(
                 &self.app,
-                &Execution(self, instance),
-                &|i, a| self.acquire(i, a),
-                &std::convert::identity,
+                &Execution(self, instance, None),
+                &|i, a| async move { Ok(self.acquire(i, a).await?) },
+                &TaskError::Deferred,
             )
-            .await?
+            .await
+            .map_err(TaskError::message)?
             .ok_or("missing workflow outcome")?;
         if failed {
             return Err("workflow failed".into());
         }
+        sqlx::query("UPDATE cohesive.invocations SET outcome=$2 WHERE instance=$1")
+            .bind(instance)
+            .bind(outcome)
+            .execute(&self.pool)
+            .await
+            .map_err(database)?;
         Ok(outcome.into())
     }
 }
 
-async fn insert(
+// The row and its receipt share this transaction. A collision rolls back
+// the tentative mutation before the shared protocol resolves the winner.
+async fn record(
     tx: &mut Transaction<'_, Postgres>,
-    plan: &Plan,
-    key: &str,
-    body: &Json,
-) -> Result<()> {
-    sqlx::query("INSERT INTO cohesive.entities(root,key,body) VALUES ($1,$2,$3)")
-        .bind(&plan.entity)
-        .bind(key)
-        .bind(body)
-        .execute(&mut **tx)
-        .await
-        .map_err(database)?;
-    Ok(())
+    req: &Request<'_>,
+    decision: &Json,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "INSERT INTO cohesive.receipts(instance,step,root,key,operation,payload,decision)
+        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(instance,step) DO NOTHING",
+    )
+    .bind(req.occurrence.instance)
+    .bind(req.occurrence.step)
+    .bind(req.root)
+    .bind(req.key)
+    .bind(req.operation)
+    .bind(&req.payload)
+    .bind(decision)
+    .execute(&mut **tx)
+    .await
+    .map_err(database)?
+    .rows_affected()
+        == 1)
 }
 
-struct Receipt<'a> {
-    instance: &'a str,
-    step: usize,
-    plan: &'a Plan,
-    key: &'a str,
-    operation: &'a str,
-    payload: Json,
-    decision: Json,
+/// Only a definitive task failure may close a durable invocation. Storage,
+/// inspection and journal errors leave the original occurrence pending.
+#[derive(Debug)]
+enum TaskError {
+    Terminal(String),
+    Deferred(String),
 }
 
-impl Receipt<'_> {
-    async fn commit(self, mut tx: Transaction<'_, Postgres>) -> Result<()> {
-        sqlx::query("INSERT INTO cohesive.receipts(instance,step,root,key,operation,payload,decision) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-            .bind(self.instance).bind(self.step as i64).bind(&self.plan.entity).bind(self.key)
-            .bind(self.operation).bind(self.payload).bind(self.decision)
-            .execute(&mut *tx).await.map_err(database)?;
-        tx.commit().await.map_err(database)
+type TaskResult<T> = std::result::Result<T, TaskError>;
+
+impl From<String> for TaskError {
+    fn from(reason: String) -> Self {
+        Self::Deferred(reason)
     }
 }
 
-struct Execution<'a>(&'a PostgresApplication, &'a str);
+impl TaskError {
+    fn message(self) -> String {
+        match self {
+            Self::Terminal(reason) | Self::Deferred(reason) => reason,
+        }
+    }
+}
 
-impl StepExecutor<String> for Execution<'_> {
+struct Execution<'a>(
+    &'a PostgresApplication,
+    &'a str,
+    Option<&'a recovery::Replay>,
+);
+
+impl StepExecutor<TaskError> for Execution<'_> {
     fn immediate(&self) -> bool {
         false
     }
+    async fn observe<F: Future<Output = TaskResult<bool>> + Send>(
+        &self,
+        slot: usize,
+        action: F,
+    ) -> TaskResult<bool> {
+        match self.2 {
+            Some(replay) => replay.observe(&self.0.pool, self.1, slot, action).await,
+            None => action.await,
+        }
+    }
+
     async fn invoke(
         &self,
         slot: usize,
         op: usize,
         key: &str,
         command: Option<&Row>,
-    ) -> Result<bool> {
+    ) -> TaskResult<bool> {
         match command {
             Some(cmd) => Ok(self
                 .0
-                .commit(self.1, slot, op, key, cmd)
+                .execute_step(
+                    Occurrence {
+                        instance: self.1,
+                        step: slot as i64,
+                    },
+                    op,
+                    key,
+                    cmd,
+                )
                 .await?
                 .is_some_and(|v| v["applied"] == true)),
             None => Ok(self.0.point(op, key).await?.is_some()),

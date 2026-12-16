@@ -77,7 +77,7 @@ private def linked (op : Command owner Row) : Bool :=
   let app : Application := {
     id := "test", revision := 1, partition := "local", repository := .atomicEntity
     entities := [group]
-    endpoints := [.decision "replace" "/counter/{id}" op [("smaller", 409), ("same", 200), ("changed", 200)]] }
+    apis := [{ endpoints := [.decision "replace" "/counter/{id}" op [("smaller", 409), ("same", 200), ("changed", 200)]] }] }
   app.checkLinks.isOk
 
 #guard linked {counter with source := "moved.lean:1"}

@@ -59,6 +59,7 @@ def Document.toWire (doc : Document) : Except String (Ref × Wire.Program.Proces
     outcomes := d.result.cases.map Prod.snd
     entry := flow d.entry
     continuations := d.continuations.map fun (label, block) => (label, flow block)
+    durability? := if d.durability == .required then some .required else none
     recovery := d.recovery
     finalizer := d.finalizer.map Effect.cancellationFinalizer }
   return (doc.target, body)

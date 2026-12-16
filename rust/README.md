@@ -215,6 +215,54 @@ problem may be decoded. Values and decisions from a different model are rejected
 `ValidationError` retains the ordered field issues. A named query failure
 is available as the thrown error's `cause`.
 
+### Request and reply example
+
+From the repository root with the Lean toolchain, Z3 and Rust on PATH, run
+the same [freight calculation](../lean/Examples/Shared/Freight.lean) through
+two commit policies. The demo adapter supplies a simulated 270 km reply.
+The argument to the Rust executable is delay in milliseconds. Append
+`fail` to simulate a domain failure.
+
+```sh
+(cd lean && lake build Examples.Freight)
+(cd rust && cargo build --locked --example freight)
+(cd lean && lake env lean --run Examples/Freight.lean inline) | rust/target/debug/examples/freight 0
+(cd lean && lake env lean --run Examples/Freight.lean deferred) | rust/target/debug/examples/freight 500
+(cd lean && lake env lean --run Examples/Freight.lean deferred) | rust/target/debug/examples/freight 0 fail
+```
+
+| Policy | While waiting | Successful reply | Failure reply |
+| --- | --- | --- | --- |
+| Inline | No visible change | Insert the stop, price it and publish once if the original version is current | Reject without committing |
+| Deferred | New stop and event committed, price pending | Price the matching pending route | Keep the stop and record the problem if the route is still pending |
+
+Both successful runs compute 420,000 mills ($420) using the example tariff.
+The delay affects only when the caller receives the answer.
+
+The [native profile](src/plan/interaction.rs) reads a digest envelope around
+`transition-request/1`. Its nested application supplies three verified command
+plans. Their JSON Lines method names are private links. Do not serve that
+nested catalog as a standalone API. The local owner binds exactly one logical
+receiver by request ID, revision and schema fingerprint. The demo creates a
+fake from the selected demand. A deployed adapter must independently declare
+its supported pin.
+
+`start` runs a new invocation. It returns a guard rejection or a request
+ticket and any initiating commit. Send the ticket to the bound adapter after
+the turn. The opaque reply channel is local to that runtime. `settle` accepts
+the ticket plus either an output or a declared error record. A transport
+failure leaves the request pending. Identical redelivery returns the recorded
+resolution. Conflicting, foreign or malformed replies fail without another
+commit. Replaying a receipt does not authorize another event publication.
+
+**Operational boundary.** One owner manages one seeded row and a fixed
+lifetime budget of accepted requests. Each accepted request retains its
+capture and settlement evidence until the owner is dropped. Exhaustion fails
+before publication. State, tickets and receipts do not survive restart.
+External delivery, timeout, retries, HTTP hosting, Wasm execution of requests
+and durable recovery require further infrastructure support. Ordinary
+one-way publications retain their existing browser and native formats.
+
 ### Local workflow execution
 
 The native host decodes [Lean workflow definitions](../lean/Cohesive/Portable/WorkflowWire.lean)
@@ -632,6 +680,29 @@ rejection and HTTP mapping names a stable case ID in the outcome schema.
 response per declared case in order. The decision uses the catalog's JSON
 token. Earlier formats continue to use text emissions and outcomes.
 
+The `named-events` capability replaces the anonymous `outputs.event` layout
+on a command with `outputs.events`, a list of exact reference and field-layout
+pairs. The [admission pass](src/plan/transitions.rs) checks the selected
+reference and each expression before executing any branch. Indexed frames
+pin each event's payload and referenced enums. Producers depend on those pins.
+The application revision identifies the artifact used to interpret a decision.
+
+[Examples/Events.lean](../lean/Examples/Events.lean) exposes the same transition
+as the fulfillment worker. Its generated TypeScript `Event` is a union. For
+the last three units the ordered `emissions` array is
+
+```json
+[
+  {"type":"fulfillment/stock-reserved","revision":1,"payload":{"sku":"sku1","quantity":3}},
+  {"type":"fulfillment/stock-depleted","revision":1,"payload":{"sku":"sku1"}}
+]
+```
+
+Narrow on `event.type` to access `event.payload.quantity` on reservations.
+A Wasm preview computes the same intents locally. The PostgreSQL adapter
+saves them in the decision receipt with the state change. Replaying the same
+occurrence returns that decision. No adapter publishes these facts externally.
+
 Build the browser bundle with `bash rust/browser.sh rust/target/fulfillment.cohesive`
 from the repository root. The generated TypeScript exports `Command`, `Event`,
 `Outcome`, `domain`, `Key` and `References`. Given a same-origin host, a caller can use
@@ -892,6 +963,13 @@ the preview page and proxies real commands to the native host.
   the original row. Only a safe final candidate replaces it under a per-key
   lock. Full decision responses include emissions. No delivery, durable receipt or
   retry guarantee is implied. A durable requirement fails preparation.
+* [Receipt-backed commands](src/host/storage.rs) require an explicit
+  operation occurrence. `MemoryCommands` supports direct commands for the
+  lifetime of one store. `PostgresApplication` also supports durable receipts
+  and finite serial workflows. A required [workflow lifetime](RECOVERY.md)
+  also needs a qualified deployment with a dispatcher. See [storage and retries](examples/fulfillment/README.md#storage-and-retries).
+  The compiler can build and inspect these artifacts independently of the
+  development host, which refuses to serve them.
 * [The CLI](src/bin/cohesive.rs) builds the SDK modules once, polls the entry file every
   75 ms and checks changed bytes again after 25 ms before launching Lean.
   An edit during compilation discards both stale plans and stale diagnostics.

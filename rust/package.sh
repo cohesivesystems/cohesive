@@ -3,16 +3,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --manifest-path rust/Cargo.toml --release --locked --features databases
-cargo build --manifest-path rust/Cargo.toml --release --locked --features databases --example fulfillment
+cargo build --manifest-path rust/Cargo.toml --release --locked --features databases --example fulfillment --example freight_http
 out="$PWD/rust/target"
 export PATH="$out/release:$PATH"
 (
   cd lean
+  lake build Examples.FreightHttp
   for entry in Examples/*.lean; do
     name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
     case "$name" in
+      freighthttp) lake env lean --run "$entry" > "$out/freight-http.json" ;;
+      durablefulfillment|serialized|mixed|bysku|byscopesku) cohesive deployment "$entry" "$out/$name.cohesive" ;;
+      freight) continue ;; # Single-request profile consumed by the freight example.
       availability|demand) continue ;; # Shared query definitions, no main.
-      orderqueries|durablepacking|benchmark) cohesive build "$entry" "$out/$name.cohesive" ;;
+      benchmark) continue ;; # Shared application. Two entry points below.
+      benchmarkdeployment) cohesive deployment "$entry" "$out/benchmark.cohesive" ;;
+      orderqueries|durablepacking|benchmarkapplication) cohesive build "$entry" "$out/$name.cohesive" ;;
       queries|reservationavailability|activedemand) cohesive query "$entry" "$out/$name.cohesive" ;;
       *) cohesive build --browser "$entry" "$out/$name.cohesive" ;;
     esac

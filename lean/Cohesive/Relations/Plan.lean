@@ -140,6 +140,9 @@ inductive Plan (db : Catalog) : Shape → Shape → Type where
       (args : Project r a b) (mode : Observe s k) (fresh : name ∉ r.names := by decide) :
       Plan db a (.field name k r)
 
+/-- Shape available to a projection before naming or publishing a query. -/
+abbrev Plan.output (_ : Plan db params result) := result
+
 /-- Evaluate against one snapshot and trusted partition. Each child inherits
 both. The first failure aborts the complete result, including before HAVING. -/
 def Plan.eval {db : Catalog} (q : Plan db params result) (snapshot : db.Snapshot)

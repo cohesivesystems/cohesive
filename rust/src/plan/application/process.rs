@@ -562,7 +562,17 @@ impl<'a> Compiler<'a> {
 
 impl Process {
     pub(super) fn prepare(self, linker: &Linker, scope: Scope) -> Check<Prepared> {
-        let (expected, name) = if scope == Scope::Request {
+        // The delivery-driven Unix journal can resume an attempt, but cannot
+        // rediscover accepted public requests. Never admit that substitution.
+        if let Some(demand) = &self.durability {
+            if *demand != crate::plan::codec::WorkflowDurability::Required {
+                return Err("invalid workflow durability".into());
+            }
+            if scope != Scope::Request {
+                return Err("explicit journal delivery cannot recover durable admissions".into());
+            }
+        }
+        let (expected, name) = if scope == Scope::Request && self.durability.is_none() {
             (Recovery::Ephemeral, "ephemeral")
         } else {
             (Recovery::ContinueAttempt, "continueAttempt")
@@ -891,6 +901,17 @@ pub(crate) struct Request<'a> {
 // within one compiled workflow and identifies a receipt for a non-looping task.
 pub(crate) trait StepExecutor<E>: Sync {
     fn immediate(&self) -> bool;
+
+    // The interpreter, including local journal execution, owns branching.
+    // A serial journal may return a captured decision without polling the
+    // future. Other executors keep the existing execution path.
+    fn observe<F: Future<Output = Result<bool, E>> + Send>(
+        &self,
+        _slot: usize,
+        action: F,
+    ) -> impl Future<Output = Result<bool, E>> + Send {
+        action
+    }
     fn invoke(
         &self,
         slot: usize,
@@ -933,9 +954,7 @@ impl Prepared {
                     pending.extend([yes.as_ref(), no.as_ref()]);
                 }
                 _ => {
-                    return Err(
-                        "PostgreSQL receipt profile requires a finite serial workflow".into(),
-                    );
+                    return Err("atomic receipt profile requires a finite serial workflow".into());
                 }
             }
         }
@@ -1258,7 +1277,7 @@ impl<'a> Request<'a> {
                 }
                 Node::Decide(test, yes, no) => {
                     let ok = match test {
-                        Test::Task(i) => task(*i).await?,
+                        Test::Task(i) => apply.observe(*i, task(*i)).await?,
                         Test::Nonempty(slot) => !bags[slot].is_empty(),
                         Test::Predicate(p) => {
                             p.test(&self.input, &[]).expect("total workflow predicate")

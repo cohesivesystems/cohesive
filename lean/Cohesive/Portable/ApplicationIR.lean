@@ -26,6 +26,15 @@ structure Status where
   valid : Status.supported code = true := by decide
   deriving DecidableEq
 
+/-- A fixed value is the complete canonical command object, checked against
+the linked transition before publication and again at reader admission. -/
+inductive RequestBody where
+  /-- Decode and validate the command from the HTTP body. -/
+  | json
+  /-- Use the linked constant and require an empty body. -/
+  | fixed : Lean.Json → RequestBody
+  deriving BEq, Lean.ToJson
+
 /-- Which command result the HTTP adapter discloses. -/
 inductive Reply where
   /-- Return the ordinary command response in application scope. -/
@@ -34,6 +43,8 @@ inductive Reply where
   | decision
   /-- Return a point projection of the same root on success. -/
   | projected (query : Ref)
+  /-- Return the projected commit or the declared failure representation. -/
+  | action (query : Ref) (input : RequestBody) (errors : ErrorBody)
   deriving BEq
 
 /-- Only commands have a case mapping and a configurable result projection. -/
@@ -94,10 +105,43 @@ def Http.method (route : Http) : Method :=
   | .read _ => .get
   | _ => .post
 
+/-- Both endpoints share one exact target. The poll path supplies the link
+in every receipt. Admission lifetime follows the workflow and deployment. -/
+structure AdmissionPolicy where
+  /-- Request identity field outside the workflow argument record. -/
+  identity : String
+  /-- Public name of the read-only client method. -/
+  pollName : String
+  /-- Validated GET template with one operation ID capture. -/
+  pollPath : String
+  /-- Ordered workflow wire tokens and their public status, or null for failure. -/
+  results : List (String × Option String)
+  deriving BEq, Lean.ToJson
+
+/-- Single-root GET. A null parent selects the bare collection. -/
+structure ViewPolicy where
+  /-- Total path to the source collection. -/
+  collection : List String
+  /-- Item text field for stable UTF-16 ordinal ordering. -/
+  orderBy : List String
+  /-- Public item labels and typed selections. -/
+  columns : List (String × Selector)
+  /-- Collection output name and root fields for a nested response. -/
+  parent : Option (String × List (String × Selector))
+  /-- Inclusive total number of projected collection items. -/
+  maxRows : Nat
+  /-- Inclusive byte limit after web JSON escaping. -/
+  maxBytes : Nat
+  deriving BEq, Lean.ToJson
+
 /-- The protocol boundary. Private operations have no entry here. -/
 inductive Endpoint where
   /-- Named route, including command response policy when applicable. -/
   | http (route : Http)
+  /-- A read-only projection of an exact catalog query. -/
+  | view (name path : String) (target : Ref) (policy : ViewPolicy)
+  /-- Paired admission and polling cannot address different workflows. -/
+  | admission (name path : String) (target : Ref) (policy : AdmissionPolicy)
   /-- Named request on the line-oriented transport. -/
   | jsonLines (method : String) (operation : Operation Unit)
   deriving BEq
@@ -105,7 +149,17 @@ inductive Endpoint where
 /-- Exact operation exposed by this endpoint. -/
 def Endpoint.target : Endpoint → Ref
   | .http route => route.operation.target
+  | .view _ _ target _ | .admission _ _ target _ => target
   | .jsonLines _ op => op.target
+
+/-- A receipt-backed operation must fence publication against this condition.
+An absent subject is evaluated from the exact linked initializer. -/
+inductive SubjectCondition where
+  /-- The row must still be at the version observed for this decision. -/
+  | present
+  /-- The identity must still be vacant at publication. -/
+  | absent : Ref → SubjectCondition
+  deriving Lean.ToJson
 
 /-- A command plus the dependencies and obligations of its owning module.
 These facts determine admission, without asserting that a proof was run. -/
@@ -116,6 +170,8 @@ structure LinkedCommand where
   enums : Std.TreeMap String EnumSchema
   /-- Whether evaluation needs checked signed arithmetic and overflow evidence. -/
   requiresArithmetic : Bool
+  /-- Ordinary repositories retain the original present-row execution path. -/
+  subject : Option SubjectCondition
 
 /-- Commands share the root, seed rows, references, reads and initializers. -/
 structure Module where
@@ -123,6 +179,8 @@ structure Module where
   state : EntityDefinition
   /-- Every declared command, including internal workflow steps. -/
   transitions : Array LinkedCommand
+  /-- Root-specific command concurrency retained independently of placement. -/
+  concurrency : Concurrency
 
 /-- Complete offline application in declaration order. No authoring
 closures, live adapters, solver assertions or encoded documents are retained. -/

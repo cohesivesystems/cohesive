@@ -52,12 +52,12 @@ class Handler(SimpleHTTPRequestHandler):
             conn.close()
 
 
-def check(folder, fleet, stock, fulfillment, inventory, orderservice, store):
+def check(folder, fleet, stock, fulfillment, inventory, events, orderservice, store):
     public = folder / "public"
     public.mkdir()
     subprocess.run(["tar", "xzf", TARGET / "cohesive-browser.tar.gz"], cwd=public, check=True)
     # Generate additional bindings against the same Wasm binary.
-    for name in ["orders", "stock", "fulfillment", "inventory", "orderservice", "store"]:
+    for name in ["orders", "stock", "fulfillment", "inventory", "events", "orderservice", "store"]:
         artifact = public / (name + ".cohesive")
         shutil.copy(TARGET / artifact.name, artifact)
         with artifact.with_suffix(".ts").open("w") as module:
@@ -76,7 +76,7 @@ def check(folder, fleet, stock, fulfillment, inventory, orderservice, store):
         shutil.copy(public / ("stock." + ext), demo / ("application." + ext))
     with (demo / "preview.json").open("w") as data:
         subprocess.run([TARGET / "release/cohesive", "preview-data", demo / "application.cohesive"], stdout=data, check=True)
-    for app, filename in [("Fleet", "fixtures.json"), ("Orders", "orders.json"), ("Stock", "stock.json"), ("Fulfillment", "fulfillment.json"), ("Inventory", "inventory.json"), ("OrderService", "orderservice.json"), ("Store", "store.json")]:
+    for app, filename in [("Fleet", "fixtures.json"), ("Orders", "orders.json"), ("Stock", "stock.json"), ("Fulfillment", "fulfillment.json"), ("Inventory", "inventory.json"), ("Events", "events.json"), ("OrderService", "orderservice.json"), ("Store", "store.json")]:
         fixtures = subprocess.check_output(["lake", "env", "lean", "--run", "Examples/" + app + ".lean", "fixtures"],
                                            cwd=ROOT / "lean", text=True)
         (public / filename).write_text(json.dumps([json.loads(s) for s in fixtures.splitlines()]))
@@ -88,7 +88,7 @@ def check(folder, fleet, stock, fulfillment, inventory, orderservice, store):
             return json.loads(data)["revision"]
 
         server.ports = {revision(name): port
-                        for name, port in [("application", fleet), ("stock", stock), ("fulfillment", fulfillment), ("inventory", inventory), ("orderservice", orderservice), ("store", store)]}
+                        for name, port in [("application", fleet), ("stock", stock), ("fulfillment", fulfillment), ("inventory", inventory), ("events", events), ("orderservice", orderservice), ("store", store)]}
         # Deliberate stale-client fixture. Every other unknown revision fails closed.
         server.ports["0" * 64] = fleet
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -98,7 +98,7 @@ def check(folder, fleet, stock, fulfillment, inventory, orderservice, store):
             try:
                 result = reports.get(timeout=30)
                 assert result == "passed", result
-                print("Chrome passed 66 Lean decisions, 60 validation fixtures, browser preview, ABI checks and native commits")
+                print("Chrome passed 69 Lean decisions, 60 validation fixtures, browser preview, ABI checks and native commits")
             finally:
                 browser.terminate()
                 browser.wait(timeout=10)
@@ -122,5 +122,5 @@ def serve(name):
             host.wait(timeout=5)
 
 
-with tempfile.TemporaryDirectory() as tmp, serve("browser/application") as fleet, serve("stock") as stock, serve("fulfillment") as fulfillment, serve("inventory") as inventory, serve("orderservice") as orderservice, serve("store") as store:
-    check(Path(tmp), fleet, stock, fulfillment, inventory, orderservice, store)
+with tempfile.TemporaryDirectory() as tmp, serve("browser/application") as fleet, serve("stock") as stock, serve("fulfillment") as fulfillment, serve("inventory") as inventory, serve("events") as events, serve("orderservice") as orderservice, serve("store") as store:
+    check(Path(tmp), fleet, stock, fulfillment, inventory, events, orderservice, store)

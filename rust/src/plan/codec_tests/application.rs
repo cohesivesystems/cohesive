@@ -15,6 +15,9 @@ use std::collections::BTreeMap;
 type Catalog = ApplicationSpec<QuerySpec, Process<Flow>>;
 
 fn payload(name: &str) -> String {
+    if name == "storage" {
+        return include_str!("../storage_vectors.json").trim().into();
+    }
     let mut fixtures: BTreeMap<String, String> =
         serde_json::from_str(include_str!("../application_vectors.json")).unwrap();
     fixtures.remove(name).unwrap()
@@ -26,7 +29,7 @@ fn model(name: &str) -> Value {
 
 #[test]
 fn verified_catalog_round_trips_and_loads_in_both_profiles() {
-    for name in ["store", "protocols", "queryOnly"] {
+    for name in ["store", "protocols", "queryOnly", "storage"] {
         let raw = payload(name);
         let value = serde_json::from_str(&raw).unwrap();
         let _: ApplicationPayload<Catalog> = round_trip(&value);

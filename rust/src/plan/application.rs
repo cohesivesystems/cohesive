@@ -4,7 +4,7 @@
 mod process;
 use super::{
     Check, Plan, Repository,
-    codec::{ApplicationSpec, Endpoint},
+    codec::{ApplicationSpec, Endpoint, ErrorBody, RequestBody, SubjectCondition},
     collection, frame, reads, valid_id, validate_path,
 };
 #[cfg(feature = "databases")]
@@ -41,6 +41,16 @@ pub(crate) enum Action {
     Workflow(Box<process::Prepared>),
 }
 
+/// Receipt requirements resolved once, independently of endpoint exposure.
+/// The map contains command slot → initializer slot for absent subjects.
+#[cfg(feature = "host")]
+pub(crate) struct Receipts {
+    pub(crate) durable: bool,
+    pub(crate) creates: BTreeMap<usize, usize>,
+    /// Root slots requiring serialization from observation through commit.
+    pub(crate) serialized: BTreeSet<usize>,
+}
+
 pub(crate) struct Operation {
     pub(crate) root: usize,
     pub(crate) action: Action,
@@ -54,7 +64,37 @@ pub(crate) enum Projection {
     Row(usize),
 }
 
+/// One validated pair. Both routes reference the same operation and policy.
+/// The journal key is private to this binding, independent of JSON Lines exposure.
+#[cfg(feature = "databases")]
+pub(crate) struct WorkflowHttp {
+    pub(crate) key: String,
+    pub(crate) identity: String,
+    pub(crate) poll_path: String,
+    pub(crate) results: Vec<(String, Option<String>)>,
+}
+
+/// Only receipt deployments can bind a workflow pair or a catalog view.
+#[cfg(feature = "databases")]
+pub(crate) enum HttpBinding {
+    Direct,
+    Workflow(Arc<WorkflowHttp>),
+    View(Box<super::view::View>),
+}
+
+#[cfg(feature = "databases")]
+impl Route {
+    pub(crate) fn admission(&self) -> Option<&WorkflowHttp> {
+        match &self.binding {
+            HttpBinding::Workflow(pair) => Some(pair),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct Route {
+    #[cfg(feature = "databases")]
+    pub(crate) binding: HttpBinding,
     pub(crate) projection: Projection,
     pub(crate) name: String,
     pub(crate) path: String,
@@ -62,6 +102,11 @@ pub(crate) struct Route {
     pub(crate) get: bool,
     #[cfg(feature = "host")]
     pub(crate) statuses: Vec<u16>,
+    /// Already validated, including all defaults and input rules. None consumes JSON.
+    #[cfg(feature = "databases")]
+    pub(crate) fixed: Option<super::Row>,
+    #[cfg(feature = "databases")]
+    pub(crate) errors: ErrorBody,
 }
 
 /// A verified application catalog with resolved operations and HTTP projections.
@@ -73,6 +118,11 @@ pub struct Application {
     #[cfg(feature = "host")]
     pub(crate) partition: String,
     pub(crate) durable: bool,
+    #[cfg(feature = "host")]
+    pub(crate) receipts: Option<Receipts>,
+    /// Exact workflow contracts requiring retained admissions and automatic resumption.
+    #[cfg(feature = "host")]
+    pub(crate) durable_workflows: Vec<Target>,
     // One representative command per root provides the shared contract and seeds.
     pub(crate) roots: Vec<usize>,
     pub(crate) ops: Vec<Operation>,
@@ -116,12 +166,95 @@ impl Linker {
     }
 }
 
-fn overlaps(a: &str, b: &str) -> bool {
+fn overlaps(a: &str, b: &str, opaque: bool) -> bool {
     let key = |s: &str| matches!(s, "{id}" | "{partition}");
+    let literal = |s: &str| valid_id(s) || opaque && !s.is_empty();
     a.split('/').count() == b.split('/').count()
         && a.split('/')
             .zip(b.split('/'))
-            .all(|(a, b)| a == b || (key(a) && (key(b) || valid_id(b))) || (key(b) && valid_id(a)))
+            .all(|(a, b)| a == b || (key(a) && (key(b) || literal(b))) || (key(b) && literal(a)))
+}
+
+fn register_route(routes: &mut Vec<Route>, route: Route, receipts: bool) -> Check<()> {
+    if route.name.is_empty()
+        || routes.iter().any(|r| {
+            r.name == route.name || (route.get == r.get && overlaps(&r.path, &route.path, receipts))
+        })
+    {
+        return Err(format!(
+            "duplicate name or ambiguous route '{}' at '{}'",
+            route.name, route.path
+        ));
+    }
+    routes.push(route);
+    Ok(())
+}
+
+fn literal_post(path: &str) -> bool {
+    path.strip_prefix('/')
+        .is_some_and(|p| p.split('/').all(valid_id))
+}
+
+#[cfg(feature = "databases")]
+fn bind_admission(
+    routes: &mut Vec<Route>,
+    linker: &Linker,
+    name: String,
+    path: String,
+    target: Target,
+    policy: super::codec::AdmissionPolicy,
+) -> Check<()> {
+    let operation = linker.resolve(target)?;
+    let Action::Workflow(w) = &linker.ops[operation].action else {
+        return Err(format!("{name}: admission requires a workflow"));
+    };
+    w.check_serial()?;
+    validate_path("GET", &policy.poll_path, false)?;
+    if !literal_post(&path)
+        || !valid_id(&name)
+        || !valid_id(&policy.poll_name)
+        || policy.poll_path.contains("//")
+        || !valid_id(&policy.identity)
+        || w.input.0.iter().any(|(field, _)| *field == policy.identity)
+        || !policy
+            .results
+            .iter()
+            .map(|(token, _)| token)
+            .eq(&w.outcomes)
+        || policy
+            .results
+            .iter()
+            .any(|(_, status)| status.as_ref().is_some_and(|s| s.trim_ascii().is_empty()))
+    {
+        return Err(format!("{name}: invalid workflow HTTP binding"));
+    }
+    let pair = Arc::new(WorkflowHttp {
+        key: format!("http:{name}"),
+        identity: policy.identity,
+        poll_path: policy.poll_path.clone(),
+        results: policy.results,
+    });
+    for (get, name, path) in [
+        (false, name, path),
+        (true, policy.poll_name, policy.poll_path),
+    ] {
+        register_route(
+            routes,
+            Route {
+                name,
+                path,
+                operation,
+                get,
+                binding: HttpBinding::Workflow(pair.clone()),
+                statuses: vec![],
+                projection: Projection::Standard,
+                fixed: None,
+                errors: ErrorBody::Code,
+            },
+            true,
+        )?;
+    }
+    Ok(())
 }
 
 impl Application {
@@ -131,6 +264,18 @@ impl Application {
     /// unresolved references and incompatible endpoint bindings.
     pub fn load(bytes: &[u8]) -> Check<Self> {
         Self::admit(frame::decode(bytes)?)
+    }
+
+    /// A standalone host has no admission ledger or startup dispatcher.
+    #[cfg(feature = "host")]
+    pub(crate) fn check_host_local(&self) -> Check<()> {
+        if let Some(target) = self.durable_workflows.first() {
+            return Err(format!(
+                "{}@{} requires a durable workflow deployment",
+                target.id, target.revision
+            ));
+        }
+        Ok(())
     }
 
     /// Report the exact deployment pin and verified manifest without starting
@@ -196,15 +341,33 @@ impl Application {
             .first()
             .map_or(Repository::AtomicEntity, |m| m.state.repository);
         let durable = repository == Repository::DurableAtomicEntity;
+        let receipts = matches!(
+            repository,
+            Repository::AtomicReceipts | Repository::DurableReceipts
+        );
+        let mut creates = BTreeMap::new();
+        #[cfg(feature = "host")]
+        let mut serialized = BTreeSet::new();
         #[cfg(not(feature = "host"))]
-        if durable || !queries.is_empty() || !spec.workflows.is_empty() {
-            return Err("workflows, journals and catalog queries require a native host".into());
+        if durable || receipts || !queries.is_empty() || !spec.workflows.is_empty() {
+            return Err(
+                "workflows, receipts, journals and catalog queries require a native host".into(),
+            );
         }
+        #[cfg(feature = "host")]
+        let mut durable_workflows = Vec::new();
         let mut linker = Linker::default();
         let mut roots = Vec::new();
         let mut seen = BTreeSet::new();
         for module in spec.entities {
             let root = roots.len();
+            if let Some(concurrency) = module.concurrency {
+                if !receipts || concurrency != super::codec::Concurrency::Serialized {
+                    return Err("serialized commands require a receipt repository".into());
+                }
+                #[cfg(feature = "host")]
+                serialized.insert(root);
+            }
             let first = linker.ops.len();
             if module.transitions.is_empty() {
                 return Err("entity requires at least one transition".into());
@@ -212,7 +375,20 @@ impl Application {
             // Each plan owns its state. repeat_n moves the last copy, so
             // a single-command module needs no shared-state clone.
             let states = std::iter::repeat_n(module.state, module.transitions.len());
-            for (command, shared) in module.transitions.into_iter().zip(states) {
+            let mut vacant = Vec::new();
+            for (mut command, shared) in module.transitions.into_iter().zip(states) {
+                match (receipts, command.subject.take()) {
+                    (true, Some(SubjectCondition::Absent(target))) => {
+                        vacant.push((linker.ops.len(), target))
+                    }
+                    (true, Some(SubjectCondition::Present)) | (false, None) => (),
+                    _ => {
+                        return Err(format!(
+                            "{}: subject condition and repository disagree",
+                            command.operation
+                        ));
+                    }
+                }
                 let target = Target {
                     id: command.operation.clone(),
                     revision: command.revision,
@@ -248,6 +424,15 @@ impl Application {
                 )?;
                 linker.add(target, root, Action::Create(create))?;
             }
+            for (command, target) in vacant {
+                let init = linker.resolve(target)?;
+                if linker.ops[init].root != root
+                    || !matches!(linker.ops[init].action, Action::Create(_))
+                {
+                    return Err("expected initializer on the command's own root".into());
+                }
+                creates.insert(command, init);
+            }
         }
         #[cfg(feature = "host")]
         {
@@ -263,7 +448,11 @@ impl Application {
                 .iter()
                 .filter_map(|endpoint| match endpoint {
                     Endpoint::JsonLines(_, target) => Some((target.id.as_str(), target.revision)),
-                    Endpoint::Http(..) | Endpoint::Decision(..) => None,
+                    Endpoint::Http(..)
+                    | Endpoint::Decision(..)
+                    | Endpoint::Action(..)
+                    | Endpoint::View(..)
+                    | Endpoint::Admission(..) => None,
                 })
                 .collect();
             let scope = |target: &Target| {
@@ -284,6 +473,9 @@ impl Application {
                 let body: process::Process = serde_json::from_str(raw.get()).map_err(|e| {
                     format!("{}: unsupported or invalid process node: {e}", target.id)
                 })?;
+                if body.durability.is_some() {
+                    durable_workflows.push(target.clone());
+                }
                 let prepared = body
                     .prepare(&linker, scope(&target))
                     .map_err(|e| format!("{}: {e}", target.id))?;
@@ -293,6 +485,7 @@ impl Application {
         // A referenced entity in one root can also be independently hosted.
         // Identity must mean the same contract in every component.
         let mut entities = BTreeMap::new();
+        let mut events = BTreeMap::new();
         let mut enums: BTreeMap<_, _> = decoded.results.iter().collect();
         let mut refinements = BTreeMap::new();
         for op in &linker.ops {
@@ -310,6 +503,16 @@ impl Application {
                 }
             }
             if let Action::Command(p) = &op.action {
+                if let Some(specs) = p.outputs.as_ref().and_then(|o| o.events.as_ref()) {
+                    for spec in specs {
+                        if events
+                            .insert(&spec.0.id, spec)
+                            .is_some_and(|old| old != spec)
+                        {
+                            return Err(format!("conflicting event contract '{}'", spec.0.id));
+                        }
+                    }
+                }
                 for entity in p.domain.iter().flat_map(|d| &d.domain.entities) {
                     if entities
                         .insert(&entity.id, entity)
@@ -339,14 +542,50 @@ impl Application {
         let mut routes: Vec<Route> = Vec::new();
         let mut lines = BTreeMap::new();
         for endpoint in spec.endpoints {
-            let projection = match &endpoint {
-                Endpoint::Decision(_, _, _, _, Some(q)) => {
-                    Projection::Row(linker.resolve(q.clone())?)
+            let (name, path, target, responses, projection, input, _errors) = match endpoint {
+                #[cfg(not(feature = "databases"))]
+                Endpoint::View(..) => return Err("HTTP views require the databases feature".into()),
+                #[cfg(feature = "databases")]
+                Endpoint::View(name, path, target, policy) => {
+                    if !receipts || !valid_id(&name) || path.contains("//") {
+                        return Err(format!("{name}: invalid receipt view binding"));
+                    }
+                    validate_path("GET", &path, false)?;
+                    let operation = linker.resolve(target)?;
+                    let Action::Catalog(q) = &linker.ops[operation].action else {
+                        return Err(format!("{name}: view requires a catalog query"));
+                    };
+                    let view = super::view::View::prepare(&q.params, &q.result, policy)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    register_route(
+                        &mut routes,
+                        Route {
+                            name,
+                            path,
+                            operation,
+                            get: true,
+                            binding: HttpBinding::View(Box::new(view)),
+                            statuses: vec![],
+                            projection: Projection::Standard,
+                            fixed: None,
+                            errors: ErrorBody::Code,
+                        },
+                        receipts,
+                    )?;
+                    continue;
                 }
-                Endpoint::Decision(..) => Projection::Decision,
-                _ => Projection::Standard,
-            };
-            match endpoint {
+                #[cfg(not(feature = "databases"))]
+                Endpoint::Admission(..) => {
+                    return Err("workflow admission requires the databases feature".into());
+                }
+                #[cfg(feature = "databases")]
+                Endpoint::Admission(name, path, target, policy) => {
+                    if !receipts {
+                        return Err("workflow HTTP admission requires a receipt repository".into());
+                    }
+                    bind_admission(&mut routes, &linker, name, path, target, policy)?;
+                    continue;
+                }
                 Endpoint::JsonLines(name, target) => {
                     if name.is_empty()
                         || lines
@@ -355,65 +594,124 @@ impl Application {
                     {
                         return Err(format!("invalid or duplicate JSON Lines method '{name}'"));
                     }
+                    continue;
                 }
-                Endpoint::Http(name, path, target, responses)
-                | Endpoint::Decision(name, path, target, responses, _) => {
-                    let operation = linker.resolve(target)?;
-                    let action = &linker.ops[operation].action;
-                    let statuses = match action {
-                        Action::Command(plan) => {
-                            super::transitions::statuses(&plan.outcomes, responses)
-                                .map_err(|e| format!("{name}: {e}"))?
-                        }
-                        _ if responses.is_empty() => Vec::new(),
-                        _ => return Err(format!("{name}: only commands accept a response table")),
+                Endpoint::Http(name, path, target, responses) => (
+                    name,
+                    path,
+                    target,
+                    responses,
+                    Projection::Standard,
+                    None,
+                    ErrorBody::Code,
+                ),
+                Endpoint::Decision(name, path, target, responses, query) => {
+                    let projection = match query {
+                        Some(q) => Projection::Row(linker.resolve(q)?),
+                        None => Projection::Decision,
                     };
-                    let get = matches!(action, Action::Query(_));
-                    if let Action::Command(plan) = action {
-                        if let Projection::Row(query) = projection {
-                            if linker.ops[query].root != linker.ops[operation].root
-                                || !matches!(linker.ops[query].action, Action::Query(_))
-                            {
-                                return Err(
-                                    "projected command requires a point read on its root".into()
-                                );
-                            }
-                            collection::check_projection(plan, &statuses)?;
-                        }
-                        validate_path(
-                            "POST",
-                            &path,
-                            projection == Projection::Decision && plan.domain.is_some(),
-                        )?;
-                    } else if projection != Projection::Standard {
-                        return Err("decision endpoint requires a command".into());
-                    } else if get {
-                        validate_path("GET", &path, false)?;
-                    } else if !path
-                        .strip_prefix('/')
-                        .is_some_and(|p| p.split('/').all(valid_id))
-                    {
-                        return Err(format!("invalid literal POST path '{path}'"));
-                    }
-                    if name.is_empty()
-                        || routes
-                            .iter()
-                            .any(|r| r.name == name || (get == r.get && overlaps(&r.path, &path)))
-                    {
-                        return Err(format!(
-                            "duplicate name or ambiguous route '{name}' at '{path}'"
-                        ));
-                    }
-                    routes.push(Route {
-                        projection,
+                    (
                         name,
                         path,
-                        operation,
-                        get,
-                        #[cfg(feature = "host")]
-                        statuses,
-                    });
+                        target,
+                        responses,
+                        projection,
+                        None,
+                        ErrorBody::Code,
+                    )
                 }
+                Endpoint::Action(name, path, target, responses, query, input, errors) => {
+                    if !receipts {
+                        return Err("HTTP actions require a receipt repository".into());
+                    }
+                    (
+                        name,
+                        path,
+                        target,
+                        responses,
+                        Projection::Row(linker.resolve(query)?),
+                        Some(input),
+                        errors,
+                    )
+                }
+            };
+            let operation = linker.resolve(target)?;
+            let action = &linker.ops[operation].action;
+            let statuses = match action {
+                Action::Command(plan) => super::transitions::statuses(&plan.outcomes, responses)
+                    .map_err(|e| format!("{name}: {e}"))?,
+                _ if responses.is_empty() => Vec::new(),
+                _ => return Err(format!("{name}: only commands accept a response table")),
+            };
+            let get = matches!(action, Action::Query(_));
+            let mut _fixed = None;
+            if let Action::Command(plan) = action {
+                if let Projection::Row(query) = projection {
+                    if linker.ops[query].root != linker.ops[operation].root
+                        || !matches!(linker.ops[query].action, Action::Query(_))
+                    {
+                        return Err("projected command requires a point read on its root".into());
+                    }
+                    collection::check_projection(plan, &statuses)?;
+                    #[cfg(feature = "host")]
+                    if creates.contains_key(&operation) {
+                        return Err(format!(
+                            "{name}: projected command requires a present subject"
+                        ));
+                    }
+                    _fixed = match input {
+                        Some(RequestBody::Json) => None,
+                        Some(RequestBody::Fixed(value)) => {
+                            let row = plan
+                                .command_row(value.clone())
+                                .map_err(|_| format!("{name}: invalid fixed command"))?;
+                            if serde_json::Value::Object(plan.command.normalized(row.clone()))
+                                != value
+                            {
+                                return Err(format!("{name}: expected complete fixed command"));
+                            }
+                            Some(row)
+                        }
+                        None if plan.command.0.is_empty() => Some(Vec::new()),
+                        None => return Err("collection command must be empty".into()),
+                    };
+                }
+                validate_path(
+                    "POST",
+                    &path,
+                    projection == Projection::Decision && plan.domain.is_some(),
+                )?;
+            } else if projection != Projection::Standard {
+                return Err("decision endpoint requires a command".into());
+            } else if get {
+                validate_path("GET", &path, false)?;
+            } else if !literal_post(&path) {
+                return Err(format!("invalid literal POST path '{path}'"));
+            }
+            register_route(
+                &mut routes,
+                Route {
+                    #[cfg(feature = "databases")]
+                    binding: HttpBinding::Direct,
+                    projection,
+                    name,
+                    path,
+                    operation,
+                    get,
+                    #[cfg(feature = "host")]
+                    statuses,
+                    #[cfg(feature = "databases")]
+                    fixed: _fixed,
+                    #[cfg(feature = "databases")]
+                    errors: _errors,
+                },
+                receipts,
+            )?;
+        }
+        #[cfg(feature = "databases")]
+        for binding in routes.iter().filter_map(Route::admission) {
+            if lines.contains_key(&binding.key) {
+                return Err(format!("reserved workflow dispatch key '{}'", binding.key));
             }
         }
         #[cfg(feature = "host")]
@@ -432,6 +730,14 @@ impl Application {
         }
         Ok(Self {
             durable,
+            #[cfg(feature = "host")]
+            durable_workflows,
+            #[cfg(feature = "host")]
+            receipts: receipts.then_some(Receipts {
+                durable: repository == Repository::DurableReceipts,
+                creates,
+                serialized,
+            }),
             #[cfg(feature = "host")]
             id: spec.application.id,
             revision: decoded.revision,

@@ -66,8 +66,9 @@ def submit : Transition Order Shape.nil SubmissionResult :=
 The first binder selects the original entity and the second selects the
 normalized command. Rename them freely. `Shape.nil` gives `submit` an empty
 command, so it uses `_` for the unused binder. The order ID comes from the
-caller's key. To emit records, add the event shape as the fourth argument,
-as in the [typed emission test](Tests/References.lean).
+caller's key. The optional fourth argument declares the [events a successful
+transition may publish](#typed-events-and-closed-outcomes). For a required reply,
+see [request continuations](#request-continuations).
 
 A transition's `do` block uses a restricted grammar. Guards precede writes
 and emissions. Every branch ends in a return. A write updates the candidate,
@@ -172,10 +173,10 @@ open Cohesive.Portable
 def reporting : Application := {
   store with
   id := "example/reporting"
-  endpoints := [
+  apis := [{ endpoints := [
     .get "summary" "/summary/{id}" orderSummary,
     .jsonLines "lookup" orderSummary
-  ]
+  ] }]
 }
 
 #eval reporting.checkLinks
@@ -202,6 +203,7 @@ import Examples.Store
     if endpoint.target.id != fulfill.id then none
     else match endpoint with
       | .http route => some (route.path, endpoint.target.revision)
+      | .admission _ path _ _ | .view _ path _ _ => some (path, endpoint.target.revision)
       | .jsonLines method _ => some (method, endpoint.target.revision)
 -- Except.ok [("/fulfill", 2), ("fulfill", 2)]
 ```
@@ -224,10 +226,258 @@ revision. The JSON inspection methods retain their existing shape.
 
 HTTP routes keep literal, ID and partition segments distinct. Only a full
 decision on a declared entity takes the partition from the URL. The route
-method follows the operation kind. A point read uses GET and all other HTTP
-operations use POST. The same path may serve both methods under distinct
-names. Ambiguous routes within a method fail during linking. JSON Lines
-methods have their own namespace and carry no HTTP response settings.
+method follows the operation kind. Point reads and workflow polling use GET.
+Other HTTP operations use POST. The same path may serve both methods under
+distinct names. Ambiguous routes within a method fail during linking.
+
+### Admit a workflow and poll its result
+
+Use `.asyncWorkflow` to declare the start and poll routes together. The
+[fulfillment example](Examples/Benchmark.lean) registers the same workflow
+in `workflows`, `workflowApi` and `localApi`. Both APIs take the exact workflow
+so changing its revision updates admission, polling and local dispatch together.
+
+```lean
+def workflowApi (process : Workflow Request Outcome) : Api where
+  name := "workflow"
+  endpoints := [
+    .asyncWorkflow "fulfill" "/fulfillment" process {
+      identity := "requestId"
+      pollName := "poll"
+      pollPath := "/fulfillment/results/{id}"
+      status := fun outcome =>
+        if outcome == Outcome.member "failed" then none
+        else if outcome == Outcome.member "reserved" then some "Submitted"
+        else some "Rejected"
+    } ]
+
+/-- JSON Lines methods for offline seeding and direct adapter tests.
+HTTP dispatch resolves typed targets independently of these names. -/
+def localApi (process : Workflow Request Outcome) : Api where
+  name := "local"
+  endpoints := [
+    .jsonLines "draft" draft,
+    .jsonLines "order" orderSummary,
+    .jsonLines "submit" submit,
+    .jsonLines "stock" stockSummary,
+    .jsonLines "fulfill" process,
+    .jsonLines "reservation" byId ]
+
+/-- Both transports bind the exact workflow registered by this application. -/
+def serviceFor (revision : Nat) (process : Workflow Request Outcome) : Application where
+  id := "fulfillment/service"
+  revision := revision
+  partition := "local"
+  repository := .durableReceipts
+  entities := [orders, inventory, reservations]
+  queries := [matching, submitted, details]
+  workflows := [process]
+  apis := [entityApi, viewApi, workflowApi process, localApi process]
+```
+
+The linker lowers `.asyncWorkflow` to the portable `admission` contract.
+The POST body contains the workflow fields and one extra key, `requestId`.
+It identifies the caller's intent across retries. The host returns a separate
+`operationId` and a `resultUrl` printed from the polling template. The
+linker evaluates `status` for every case of the exact workflow enum. A
+`some` publishes the label and wire outcome. A `none` exposes only an
+execution failure. No Lean callback runs in the host.
+
+This profile requires a receipt repository and a deployed finite serial
+workflow. Workflow durability and infrastructure determine the lifetime of
+the admission, including the right to replay after a restart. No JSON Lines
+alias is required for HTTP. The offline seed importer uses the `order`,
+`stock` and `reservation` methods of `localApi`. The journal reserves `http:<admission name>` for each pair.
+See the [HTTP contract and generated client](../rust/examples/fulfillment/README.md#workflow-admission-and-polling)
+and the [design review](design/WorkflowHttp.md).
+
+The fixed `partition` scopes ordinary reads, writes and workflows. The
+`repository` field requires a commit guarantee. Storage providers and
+scheduling are selected by [infrastructure](Examples/Shared/LocalInfra.lean).
+See [storage routing](design/Storage.md) for typed per-entity placement,
+point lookup diagnostics and the mixed PostgreSQL/Cosmos example. The
+[scope design](design/WorkflowHttp.md#application-scope-and-storage-realization)
+explains what remains fixed at application level.
+
+### Project a catalog query over HTTP
+
+In [Benchmark](Examples/Benchmark.lean), the `details` query filters the
+order, collects reservations and left joins inventory. Both GETs use that
+one query. The URL supplies its only text parameter. The projection chooses
+which fields to disclose from the rows the query already returned.
+
+```lean
+/-- Shared public fields. Missing inventory fails the projection. -/
+def reservationLine (idLabel : String) :=
+  projection lines fun line => {
+    [idLabel] := line.id
+    sku := line.sku
+    quantity := line.quantity
+    availableStock := line.stock!.available
+  }
+
+def orderDetails :=
+  view details fun order => {
+    id := order.id
+    status := order.status
+    reservations := for line in order.reservations orderBy line.id =>
+      reservationLine "id" line
+  }
+
+def availability :=
+  view details fun order =>
+    for line in order.reservations orderBy line.id =>
+      reservationLine "reservationId" line
+
+def viewApi : Api where
+  name := "orders"
+  defaults := { viewLimits := { maxRows := 1000, maxBytes := 1_000_000 } }
+  endpoints := [
+    .view "details" "/orders/{id}/details" orderDetails,
+    .view "availability" "/orders/{id}/availability" availability ]
+```
+
+The type of `orderDetails` is `OrderedView details`. Both named views
+capture the exact query. Inspect it with `orderDetails.query`. A second
+query returning the same columns cannot replace it at the endpoint.
+Register `details` in `Application.queries` as usual. Linking checks its
+identity, revision and definition before emitting the target.
+
+`projection lines` infers the input shape from the relation plan. It also
+accepts a named query. For a standalone shape, give the definition a
+`RecordProjection Item` type and write `projection fun item => { ... }`.
+The result is a Lean value. Use `p.read row` to evaluate its selectors in
+declaration order. The typed tuple preserves optional values and lists.
+`p.checkLabels` checks the final public names. The linker runs this check
+automatically, including names passed as Lean arguments like `[idLabel]`.
+
+The final `line` in `reservationLine "id" line` identifies the current row.
+Lean checks the scope and input shape, then inserts the selected fields.
+Use `++` to concatenate projections on the same input or `..(p row)` to
+include one among other fields in a record. A collision is an error.
+For example, this view has exactly the fields of `orderDetails`.
+
+```lean
+def header := projection details fun o => { id := o.id, status := o.status }
+
+def composed := view details fun o => {
+  ..(header o)
+  reservations := for r in o.reservations orderBy r.id => reservationLine "id" r
+}
+```
+
+Use `.getView` to write either shape directly at the endpoint. The
+[Lean examples](Examples/Proofs/Navigation.lean) prove that the following
+list equals `viewApi.endpoints` by reflexivity. Bind it in the same API to
+inherit the same response limits.
+
+```lean
+def inlineApi : List Endpoint := [
+  .getView "details" "/orders/{id}/details" details fun order => {
+    id := order.id
+    status := order.status
+    reservations := for line in order.reservations orderBy line.id =>
+      reservationLine "id" line
+  },
+  .getView "availability" "/orders/{id}/availability" details fun order =>
+    for line in order.reservations orderBy line.id =>
+      reservationLine "reservationId" line ]
+```
+
+To return the array alone, start the body with `for`.
+The current profile supports one ordered collection, optionally inside a
+record. The public views require stock with `line.stock!.available`.
+Selecting `line.stock?.available` instead would return null on absence.
+A missing order returns an empty 404. An existing order without reservations
+returns an object with `reservations: []` for details and `[]` for availability.
+Both endpoints require the receipt deployment profile.
+See [view limits and TypeScript](../rust/examples/fulfillment/README.md#order-details-and-availability).
+
+### API defaults and overrides
+
+An `Api` groups endpoints in declaration order. Application defaults apply
+across APIs. Each API can set its own defaults, and each view can override
+either limit. For example, use a 500-row cap on availability while retaining
+the API's 1,000,000-byte budget. The details endpoint inherits both values.
+
+```lean
+def ordersApi : Api where
+  name := "orders"
+  defaults := { viewLimits := { maxRows := 1000, maxBytes := 1_000_000 } }
+  endpoints := [
+    .view "details" "/orders/{id}/details" orderDetails,
+    .view "availability" "/orders/{id}/availability" availability
+      (limits := { maxRows := 500 }) ]
+
+def exampleApp : Application :=
+  { Benchmark.service with
+    defaults := { viewLimits := { maxRows := 200 } }
+    apis := [Benchmark.entityApi, ordersApi] }
+
+#eval exampleApp.explainViewLimits "availability"
+```
+
+The result identifies `500` from endpoint `availability` and `1_000_000`
+from API `orders`. The same `(limits := { ... })` goes before `fun` for
+inline GETs. Each field uses the first supplied value in this order.
+
+1. Endpoint override
+2. API default
+3. Application default
+4. Framework HTTP profile of 1,000 emitted items and 1,000,000 encoded bytes
+
+A default can be raised or lowered. It is not a hard ceiling. Lean rejects
+explicit zero and values above 2⁶⁴ − 1 even when shadowed. Limits apply
+only to view responses. They do not change query acquisition, operation
+revisions or the authority to invoke a query. Use `checkLinks` for full
+validation. The explanation checks policy scopes and view names only.
+
+**Migration** — replace `endpoints := routes` on an application with
+`apis := [{ endpoints := routes }]`. Give each API a unique, nonblank name
+when composing several. An omitted name defaults to `"default"`. Order is
+preserved across groups. API names do not prefix paths or client methods.
+Existing duplicate route, method and workflow checks span all APIs.
+Only the effective budgets enter the portable endpoint, so moving an
+unchanged setting between scopes preserves artifact identity.
+
+### How paths work
+
+`path%` resolves field names during Lean elaboration. A
+[Path](Cohesive/Model/Core.lean) always selects one value. It can be
+read or written. A [Navigation](Cohesive/Model/Navigation.lean) composes
+these paths for reads that may fail, propagate absence or return a list.
+The HTTP syntax infers the root from the query and the item from the
+collection. Writing the selector directly is also useful in proofs.
+
+```lean
+open scoped Cohesive.ExpressionSyntax
+
+def available : Navigation details.output (.many (.nullable (.scalar .integer))) :=
+  path% reservations[*].stock?.available
+```
+
+| Read expression | Meaning |
+|---|---|
+| `order.header.status` | Traverse required objects to a scalar |
+| `r.stock?.available` | Skip the suffix when stock is absent and return `none` |
+| `r.stock!.available` | Fail the entire selection on missing stock |
+| `order.reservations[*].stock?.available` | Return one optional value per reservation in encounter order |
+
+For example, `available.read row` can return `.ok [some 2, none, some 2]`.
+The TypeScript field type is `ReadonlyArray<number | null>`.
+A missing ancestor at `?.` skips later checks, even `!.`. In JSON, an
+absent record at any consecutive optional step becomes null. Each `[*]`
+retains its own array boundary. An independent sorted comprehension leaves
+the input order of a map intact.
+
+Use `«unit.cost»` for one field whose name contains a dot. Quotation
+marks are excluded from the wire name. A regular `unit.cost` selects two
+fields. Markers apply to intermediate names in read selectors only.
+A total path cannot implicitly cross an optional record or collection.
+The [executable examples](Examples/Proofs/Navigation.lean) cover both
+successful reads and declarations rejected by the elaborator.
+
+### Publish the linked application
 
 The [publication step](Cohesive/Portable/ApplicationJson.lean) verifies every
 source transition, including private steps, before encoding the linked IR.
@@ -591,6 +841,90 @@ reference target or catalog query source, so those uses fail during lowering.
 [Executable examples](Examples/Proofs/PortableEntity.lean) cover these contracts
 and conflicting declarations.
 
+## Declare the subject of a transition
+
+In [fulfillment](Examples/Benchmark.lean), submitting an order requires an
+existing row. Recording a reservation needs an unused key. The workflow
+supplies that key and calls the transition in the usual way.
+
+```lean
+def recordLine : Transition Reservation Request Created :=
+  createIfAbsent initial <| transition "fulfillment/record" 2 fun _ input => do
+    require 1 <= input.quantity && input.quantity <= maxUnits else .invalid
+    set orderId := input.orderId
+    set sku := input.sku
+    set quantity := input.quantity
+    return .created
+```
+
+Declare `creates := [initial]` on the reservation module. The initializer
+can stay private. Lean checks its owner, revision, entire template, partition,
+references and invariant. Even a workflow reference that changes just the
+creation condition under an existing command ID fails linking.
+
+Choose `repository := .atomicReceipts` for host-lifetime atomic state and
+decision receipts or `.durableReceipts` for recovery across restarts. The
+linker emits an explicit subject for every command in either profile.
+
+| Condition | Decision input | Publication requirement |
+| --- | --- | --- |
+| `present` (default) | Stored observation | The version read for the decision still matches |
+| `absent` with initializer reference | Checked template with the requested key | Atomically reject a concurrent insert |
+
+An applied transition writes its candidate and receipt together. A domain
+refusal records the decision without writing a row. The creation rule never
+replaces an existing entity. These guarantees cover one transition at a time.
+Workflow recovery has separate requirements. See the [Rust qualification
+and retry contract](../rust/examples/fulfillment/README.md#storage-and-retries).
+
+## Require workflow recovery
+
+After a successful admission, should a restart find the pending request without
+a second submission? Put that requirement on the workflow. The
+[fulfillment example](Examples/Benchmark.lean) reuses its business steps and
+gives the stronger contract a new revision.
+
+```lean
+def durableFulfill : Workflow Request Outcome :=
+  { fulfill with revision := 3, durability := .required }
+
+def durableService := serviceFor 18 durableFulfill
+```
+
+The default `.optional` permits a host-local queue. With `.required`, the
+executor must retain admission identity, rediscover pending work and retain
+the terminal status for polling. The linker selects `.continueAttempt` when
+the author leaves the attempt policy unspecified. An explicit `.restartAttempt`
+stays in the IR and blocks this deployment. The separate Unix journal can
+continue an attempt on redelivery without owning a public admission queue.
+
+Choose the executor separately in [DurableFulfillment.lean](Examples/DurableFulfillment.lean).
+
+```lean
+open scoped Cohesive.ExpressionSyntax
+open Cohesive.Infra Benchmark
+
+def journalInfra : Infrastructure := { localInfra with
+  id := "fulfillment/durable"
+  revision := 2
+  placements := [
+    store InventoryItem (.postgres database) (partitionBy := .field (path% sku)),
+    store Reservation (.postgres database)
+      (partitionBy := .pair (.fixed "line") (.pair (.field (path% partition)) (.field (path% id))))]
+  processes := .postgres database
+  admission := { capacity := 1000 } }
+
+def durableFulfillment := realize durableService journalInfra
+```
+
+Evaluating `(realize durableService localInfra).diagnostics` identifies
+`fulfillment/submit@3` with `workflowDurabilityUnavailable`, even though
+the environment accepts queue loss and the entity receipts are durable.
+The PostgreSQL declaration refers to the named coordinator. It selects
+one journal and dispatcher for all workflows in this deployment, including
+those with weaker requirements. See the [recovery contract](../rust/RECOVERY.md)
+for the operating assumptions and restart tests.
+
 ## Read a projected row
 
 [Store](Examples/Store.lean) and [OrderService](Examples/OrderService.lean)
@@ -662,6 +996,128 @@ See the [HTTP walkthrough](Examples/README.md#create-and-submit-an-order).
 
 ## Typed events and closed outcomes
 
+Use `publish` for a fact with zero or more interested receivers. The producer
+has no reply channel and never waits for subscribers. Publication stages the
+fact with a successful decision. A preview simply shows what would be published.
+The older spelling `emit` still elaborates to the same transition body.
+
+The [fulfillment reservation](Examples/Shared/StockEvents.lean) declares two
+independently versioned facts. Their names, revisions and payload shapes are
+part of the transition signature. Both branches read the original stock.
+
+```lean
+def StockReserved := event "fulfillment/stock-reserved" 1 { sku : text, quantity : integer }
+def StockDepleted := event "fulfillment/stock-depleted" 1 { sku : text }
+
+/-- Every successful reservation stages a fact. Draining the last unit
+also stages a depletion fact, using the same pre-transition observation. -/
+def takeStock : Transition InventoryItem Adjustment ReserveResult [StockReserved, StockDepleted] :=
+  transition "fulfillment/reserve" 2 fun item cmd => do
+    require 1 <= cmd.quantity && cmd.quantity <= item.available else .insufficient
+    set available := item.available - cmd.quantity
+    publish StockReserved { sku := item.sku, quantity := cmd.quantity }
+    if cmd.quantity == item.available then {
+      publish StockDepleted { sku := item.sku }
+      return .reserved
+    } else {
+      return .reserved
+    }
+```
+
+With only `StockReserved` as the fourth argument, both forms below elaborate
+to the [same action](Examples/Proofs/Events.lean).
+
+```lean
+publish StockReserved { sku := item.sku, quantity := cmd.quantity }
+publish { sku := item.sku, quantity := cmd.quantity }
+```
+
+With several contracts, always name the event. Lean never guesses from
+fields, even if only one payload fits. A transition may emit the same event
+more than once. Omit the fourth argument when there are no events. Linking
+rejects duplicate IDs in one signature and inconsistent revisions or shapes
+across commands. The portable profile accepts flat scalar fields in declaration
+order, including enum values.
+
+Run `lake env lean --run Examples/Events.lean fixtures` from `lean/`. Starting
+with five units, reserving two emits one fact. Reserving four then fails
+without emitting anything. Reserving three emits both facts in source order.
+The [proof](Examples/Proofs/Benchmark.lean) covers every admissible positive
+quantity. Emissions describe a single decision. A later compensation can
+restore stock while the first decision and its events remain in the receipt.
+Broker delivery is outside the transition.
+
+### Request continuations
+
+Use `request` when correctness depends on a reply. One logical receiver owns
+the response obligation. The author declares success and domain failure
+records, then chooses the commit boundary in the transition body.
+
+```lean
+def CalculateDistance := request "routing/calculate-distance" 1 {
+  input := shape { origin : text, middle : text, destination : text },
+  output := shape { meters : integer },
+  errors := shape { reason : text }
+}
+```
+
+[Freight](Examples/Shared/Freight.lean) uses this signature for both policies.
+
+```lean
+def insertStop : Transition Load Insert Outcome
+    (publishes := [StopInserted]) (requests := [CalculateDistance]) := ...
+```
+
+In the **deferred** version, the first turn records the stop, clears stale
+pricing, marks calculation pending and publishes a fact. Both reply handlers
+receive the original route revision from the normalized command.
+
+```lean
+    publish StopInserted { loadId := load.id, stop := cmd.stop }
+    request CalculateDistance {
+      origin := load.origin, middle := cmd.stop, destination := load.destination
+    } reply to applyDistance {
+      routeRevision := cmd.routeRevision, meters := reply.meters
+    } on failure distanceFailed {
+      routeRevision := cmd.routeRevision, reason := error.reason
+    }
+    return .inserted
+```
+
+The request payload observes the original row, including after a `set`.
+The handlers see the current row. Each checks that the same route revision
+is still pending. A late reply for an older stop cannot alter the new price.
+See the [Lean checks](Examples/Proofs/Interactions.lean).
+
+In the **inline** version the entry guards run before dispatch. The two
+branches commit nothing until the response arrives. This is the beginning of
+the continuation in `insertMeasured`.
+
+```lean
+    let distance ← request CalculateDistance {
+      origin := load.origin, middle := cmd.stop, destination := load.destination
+    } else .failed
+    require 0 <= distance.meters && distance.meters <= maxMeters else .failed
+    set middle := cmd.stop
+    set routeRevision := cmd.routeRevision
+    set meters := distance.meters
+    set rateMills := baseMills + distance.meters
+```
+
+A failure or an invalid distance leaves the load unchanged. An intervening
+commit supersedes the inline wait. The elapsed time never changes the chosen
+policy. The adapter releases the entity between turns in both cases.
+
+The [local Rust example](../rust/README.md#request-and-reply-example) uses
+`Interaction.verified`. This first profile supports one unconditional request
+following guards, flat scalar fields and same-entity continuations. Put
+arithmetic in verified command bodies. Deferred requests follow the initiating
+writes and publications and precede the final return. Inline requests precede
+all writes and publications. The type system keeps request-bearing declarations
+out of ordinary command endpoints until those hosts can service the reply channel.
+
+### Anonymous records and closed outcomes
+
 [Fulfillment](Examples/Fulfillment.lean) uses a command shape, one record
 shape for ordered emissions and a closed result enum. Each occurrence of
 `.marked` or `.alreadyMarked` resolves against the declared result. The same
@@ -693,9 +1149,9 @@ def markReleasedApp : Application where
   partition := "west"
   repository := .atomicEntity
   entities := [reservations]
-  endpoints := [
+  apis := [{ endpoints := [
     .decision "markReleased" "/partitions/{partition}/reservations/{id}/mark-released" markReleased
-      (respond { marked => 200, alreadyMarked => 409 })]
+      (respond { marked => 200, alreadyMarked => 409 })] }]
 ```
 
 The invariant bounds the quantity copied into the release event. The browser
@@ -1863,7 +2319,7 @@ Text round trips are exercised by executable examples.
   the first rejection. The admission theorem characterizes success. Each
   branch contains a complete body, so finite evaluation always produces a
   return. Set writes update a candidate while expressions read the original
-  snapshot. Emit accumulates ordered payloads for one event contract.
+  snapshot. Emit accumulates ordered payloads from the declared contracts.
   A successful decision describes candidate state and intents, without I/O.
 * [Relation](Cohesive/Relations/Relation.lean) evaluates scan, filter/project and inner
   join over a single table, including self-joins. Execution retains duplicates

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 #[cfg(feature = "host")]
 mod application;
+#[cfg(feature = "host")]
+mod interaction;
 #[cfg(all(feature = "host", unix))]
 mod journal;
 mod placement;

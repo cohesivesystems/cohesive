@@ -21,6 +21,13 @@ inductive Endpoint where
   | http : String → String → IR.Ref → List IR.Application.Status → Endpoint
   /-- The final operand is null for a full decision or an exact point read. -/
   | decision : String → String → IR.Ref → List IR.Application.Status → Option IR.Ref → Endpoint
+  /-- Exact command, ordered statuses, success read, request and rejection policy. -/
+  | action : String → String → IR.Ref → List IR.Application.Status → IR.Ref →
+      IR.Application.RequestBody → ErrorBody → Endpoint
+  /-- GET of a bounded single-root catalog projection. -/
+  | view : String → String → IR.Ref → IR.Application.ViewPolicy → Endpoint
+  /-- One POST and its exclusive GET projection share a workflow target. -/
+  | admission : String → String → IR.Ref → IR.Application.AdmissionPolicy → Endpoint
   /-- Line-oriented method with no HTTP response policy. -/
   | jsonLines : String → IR.Ref → Endpoint
   deriving Lean.ToJson
@@ -35,6 +42,8 @@ structure ModuleSpec where
   queries : List Read
   /-- Exact creation targets and initial rows. -/
   creates : List (IR.Ref × RowValue)
+  /-- Omission selects optimistic concurrency and preserves the default wire format. -/
+  concurrency? : Option Concurrency
   deriving Lean.ToJson
 
 /-- The shared logical catalog. Q is the query document and W is the body

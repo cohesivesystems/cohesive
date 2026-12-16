@@ -1,0 +1,100 @@
+import Examples.Mixed
+
+/-! Exercise storage routing independently of the host, then verify that the
+executable profile accepts exactly the supported subset. -/
+open Cohesive Cohesive.Portable Cohesive.Infra Benchmark
+open scoped Cohesive.ExpressionSyntax
+namespace StorageTests
+
+private def failure : Except E α → Option E
+  | .error reason => some reason
+  | .ok _ => none
+
+private def reservationKey : EntityKey Reservation := ⟨"local", "r1"⟩
+private def bySku : Storage.Partition Reservation.schema.shape := .field (path% sku)
+private def byKey : Storage.Partition Reservation.schema.shape :=
+  .pair (.field (path% partition)) (.field (path% id))
+
+-- A known SKU suffices on writes. The reservation ID alone cannot recover it.
+#guard (bySku.write "local" Reservation (sample "local")).toOption == some ["sku1"]
+#guard failure (bySku.point "local" reservationKey) == some (.pointNeedsField ["sku"])
+#guard (byKey.point "local" reservationKey).toOption == some ["local", "r1"]
+#guard (byKey.write "local" Reservation (sample "local")).toOption == some ["local", "r1"]
+#guard failure (byKey.point "local" (EntityKey.mk (entity := Reservation) "local" "")) ==
+  some .invalidKey
+
+-- Reusing a physical key across two scopes never changes the logical address.
+private def literal : Storage.Partition Reservation.schema.shape := .fixed "local"
+#guard failure (literal.write "local" Reservation (sample "east")) == some .outsideScope
+#guard failure (literal.point "east" reservationKey) == some .outsideScope
+#guard failure (Storage.Partition.resolve Reservation none (.fixed "")) == some .emptyComponent
+
+example : True := by
+  fail_if_success
+    let _ := store Reservation stockAccount (partitionBy := .field (path% quantity))
+  fail_if_success
+    let _ := store InventoryItem stockAccount (partitionBy := .field (path% orderId))
+  trivial
+
+private def pg := Resource.postgres database
+private def localWith (bindings : List Storage.Binding) :=
+  realize service { localInfra with placements := bindings }
+private def localLine := store Reservation pg
+private def item := store InventoryItem stockAccount (independent := independentReads)
+
+-- Reordering declarations cannot change application order or the inherited owner.
+#guard mixed.storagePlan.toOption == some [
+  ⟨⟨Order.id, Order.revision⟩, "primary", "local", [.scope], .declared, []⟩,
+  ⟨item.subject, "inventory", "local", [.scope], .declared, independentReads⟩,
+  ⟨localLine.subject, "primary", "local", [.scope], .declared, []⟩]
+#guard (realize service { mixed.infrastructure with placements := [localLine, item] }).storagePlan.toOption ==
+  some [⟨⟨Order.id, Order.revision⟩, "primary", "local", [.scope], .inherited, []⟩,
+    ⟨item.subject, "inventory", "local", [.scope], .declared, independentReads⟩,
+    ⟨localLine.subject, "primary", "local", [.scope], .declared, []⟩]
+private def blocked (b : Storage.Binding) := failure (localWith [b]).storagePlan
+#guard blocked (store Reservation pg (partitionBy := bySku)) ==
+  some (.routing localLine.subject "primary" (.pointNeedsField ["sku"]))
+#guard (localWith [store Reservation pg (partitionBy := byKey)]).assurance.isOk
+#guard (byKey.point "local" (EntityKey.mk (entity := Reservation) "local" "Café 1")).toOption ==
+  some ["local", "Café 1"]
+private def tagged := store Reservation pg (partitionBy := .pair (.fixed "zone") (.field (path% id)))
+#guard (localWith [tagged]).assurance.isOk
+#guard (localWith [store Reservation pg (partitionBy := .pair (.fixed " ") byKey)]).assurance.toOption.isNone
+private def four := Storage.Partition.pair byKey byKey
+#guard (localWith [store Reservation pg
+  (partitionBy := .pair four (.pair four byKey))]).assurance.toOption.isNone
+#guard blocked (store Reservation pg (partitionBy := .fixed "east")) ==
+  some (.unsupportedPartition ⟨localLine.subject, "primary", "local", [.fixed "east"], .declared, []⟩)
+
+-- SKU is the identity on InventoryItem, so point routing succeeds on Cosmos.
+private def perSku := realize service { mixed.infrastructure with placements := [
+  store InventoryItem stockAccount (partitionBy := .field (path% sku)) (independent := independentReads)] }
+#guard perSku.storagePlan.toOption.any (·.any fun d =>
+  d.subject == item.subject && d.components == [.identity])
+#guard perSku.assurance.isOk
+
+private def stale : Entity Reservation.schema := { Reservation with revision := 5, valid := by decide }
+private def changed : Entity Reservation.schema :=
+  { Reservation with identity := path% orderId, valid := by decide }
+private def wrongSchema : Entity Order.schema :=
+  { Order with id := Reservation.id, revision := Reservation.revision, valid := by decide }
+
+#guard blocked (store stale pg) == some (.unknownSubject ⟨stale.id, stale.revision⟩)
+#guard blocked (store changed pg) == some (.conflictingContract localLine.subject)
+#guard blocked (store wrongSchema pg) == some (.conflictingContract localLine.subject)
+#guard blocked item == some (.missingResource item.subject "inventory")
+#guard blocked (store Reservation pg (independent := independentReads)) ==
+  some (.unexpectedConsent localLine.subject)
+#guard failure (localWith [localLine, localLine]).storagePlan == some (.duplicateBinding localLine.subject)
+
+#guard failure (realize service { mixed.infrastructure with placements := [] }).storagePlan ==
+  some (.itemOwners "inventory" [])
+#guard failure (realize service { mixed.infrastructure with placements := [
+  item, store Reservation stockAccount] }).storagePlan ==
+  some (.itemOwners "inventory" [item.subject, localLine.subject])
+#guard failure (realize { service with entities := [inventory, inventory] } localInfra).storagePlan ==
+  some (.duplicateRoot InventoryItem.id)
+#guard failure (realize service { localInfra with resources := [pg, pg] }).storagePlan ==
+  some .invalidResources
+
+end StorageTests

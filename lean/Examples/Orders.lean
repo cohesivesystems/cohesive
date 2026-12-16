@@ -38,9 +38,9 @@ def submitOrderApp : Application where
   partition := "local"
   repository := .atomicEntity
   entities := [orders]
-  endpoints := [
+  apis := [{ endpoints := [
     .decision "submitOrder" "/orders/{id}/submit" submitOrder
-      [("stale", 409), ("not-draft", 409), ("submitted", 200)]]
+      [("stale", 409), ("not-draft", 409), ("submitted", 200)]] }]
 
 private def submitOrderModel := orders.model submitOrder submitOrderApp.repository
 

@@ -90,13 +90,19 @@ def test(directory):
     }
 
     all_pins = list(original["definitions"])
-    for example in ["OrderQueries", "DurablePacking"]:
+    for example in ["Events", "OrderQueries", "DurablePacking"]:
         run(CLI, "build", "--framed", f"Examples/{example}.lean", artifact)
         report, _ = check(artifact)
         pins = report["manifest"]["definitions"]
         entries = catalog(pins)
         all_pins.extend(pins)
-        if example == "OrderQueries":
+        if example == "Events":
+            assert "named-events" in report["manifest"]["requires"]
+            reserve = entries["transition", "fulfillment/reserve"]
+            assert {key(d) for d in reserve["dependencies"] if d["kind"] == "event"} == {
+                ("event", "fulfillment/stock-reserved"), ("event", "fulfillment/stock-depleted"),
+            }
+        elif example == "OrderQueries":
             assert ("enumeration", "fulfillment/review") in entries
             assert ("workflow", "fulfillment/review") in entries
             picking = entries["workflow", "fulfillment/plan-picks"]

@@ -183,16 +183,16 @@ private def diagnostic (app : Application) : String :=
 #guard diagnostic { store with workflows := [check, fulfill, fulfill] } ==
   "duplicate operation 'store/fulfill'"
 
-#guard (diagnostic { store with endpoints := [
-    .post "submit" "/submit/{id}" submit (respond { submitted => 204, notDraft => 409 })]
+#guard (diagnostic { store with apis := [{ endpoints := [
+    .post "submit" "/submit/{id}" submit (respond { submitted => 204, notDraft => 409 })] }]
   }).contains "invalid HTTP status"
 
 -- A record update must not redirect the public binding or a private step.
 private def changed : Transition Order Shape.nil SubmissionResult :=
   { submit with action := transition { return .submitted } }
 
-#guard diagnostic { store with endpoints := [
-    .post "submit" "/submit/{id}" changed (respond { submitted => 200, notDraft => 409 })] } ==
+#guard diagnostic { store with apis := [{ endpoints := [
+    .post "submit" "/submit/{id}" changed (respond { submitted => 200, notDraft => 409 })] }] } ==
   "conflicting definition for 'orders/submit@1'"
 #guard diagnostic { store with entities := [{ orders with transitions := [.pack changed] }, stock] } ==
   "conflicting definition for 'orders/submit@1'"
@@ -211,11 +211,11 @@ private def submitted : IR.Create Order :=
 private def impostor : Transition Order Shape.nil SubmissionResult :=
   { submit with id := orderSummary.id }
 
-#guard diagnostic { store with endpoints := [.get "order" "/orders/{id}" partialOrder] } ==
+#guard diagnostic { store with apis := [{ endpoints := [.get "order" "/orders/{id}" partialOrder] }] } ==
   "conflicting definition for 'orders/summary@1'"
-#guard diagnostic { store with endpoints := [.post "create" "/orders" submitted] } ==
+#guard diagnostic { store with apis := [{ endpoints := [.post "create" "/orders" submitted] }] } ==
   "conflicting definition for 'orders/create@1'"
-#guard diagnostic { store with endpoints := [.jsonLines "lookup" impostor] } ==
+#guard diagnostic { store with apis := [{ endpoints := [.jsonLines "lookup" impostor] }] } ==
   "conflicting definition for 'orders/summary@1'"
 
 private def other : Workflow CheckRequest CheckResult :=
@@ -223,7 +223,7 @@ private def other : Workflow CheckRequest CheckResult :=
     body := .perform (.read stockSummary (path% sku) none)
       (.done (CheckResult.member "unknown")) (.done (CheckResult.member "present")) }
 
-#guard diagnostic { store with endpoints := [.jsonLines "check" other] } ==
+#guard diagnostic { store with apis := [{ endpoints := [.jsonLines "check" other] }] } ==
   "conflicting definition for 'store/check@1'"
 
 private def unused : Workflow StoreKeys CheckResult :=
@@ -351,7 +351,7 @@ private def linkedReservation : Bool := Id.run do
 -- A source move is harmless for linking. A changed predicate or recovery
 -- policy with the same ID, revision and result contract is a different process.
 private def batchLink (w : Workflow BatchRequest CheckResult) : String :=
-  diagnostic { store with workflows := [batch], endpoints := [.jsonLines "batch" w] }
+  diagnostic { store with workflows := [batch], apis := [{ endpoints := [.jsonLines "batch" w] }] }
 
 #guard batchLink {batch with source := "elsewhere.lean:1"} == ""
 #guard batchLink {batch with recovery := .continueAttempt} == "conflicting definition for 'store/batch@1'"
@@ -368,7 +368,7 @@ private def literalReservation (quantity : Int) : Workflow CheckRequest CheckRes
 private def literalLink (quantity : Int) : String :=
   diagnostic { store with
     workflows := [literalReservation 1]
-    endpoints := [.jsonLines "reserve" (literalReservation quantity)] }
+    apis := [{ endpoints := [.jsonLines "reserve" (literalReservation quantity)] }] }
 
 #guard literalLink 1 == ""
 #guard literalLink 0 == "inventory/reserve: invalid workflow command"
@@ -460,7 +460,7 @@ private def otherProbe : Workflow ChangedUnits CheckResult :=
 private def unrefinedProbe : Workflow ProbeInput.shape CheckResult :=
   { id := probe.id, revision := probe.revision, body := probe.body }
 
-#guard diagnostic { store with workflows := [probe], endpoints := [.jsonLines "probe" unrefinedProbe] } ==
+#guard diagnostic { store with workflows := [probe], apis := [{ endpoints := [.jsonLines "probe" unrefinedProbe] }] } ==
   "conflicting definition for 'store/probe@1'"
 
 -- The terminal compensation never falls through into the success path.

@@ -99,6 +99,17 @@ instance : FromJson Preview := ⟨fun j => do
   let (x, y) ← fromJson? j
   return ⟨x, y⟩⟩
 
+/-- One staged event. The artifact pins its payload layout and enum dependencies.
+This value carries no delivery metadata. -/
+structure NamedEvent (Text Body : Type) where
+  /-- Stable event identity, independent of the transition. -/
+  «type» : Text
+  /-- Exact contract revision. -/
+  revision : Nat
+  /-- Evaluated fields of this contract. -/
+  payload : Body
+  deriving Lean.ToJson
+
 /-- Reference resolved against the resulting row. Rust can borrow the strings. -/
 structure Address (Text : Type) where
   /-- Target entity identity. -/

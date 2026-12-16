@@ -124,11 +124,13 @@ def requireTrue (test : Expr i .nil flag) (otherwise : Case r) : Script i r Unit
 
 /-- Require a particular returned case of a resumable child.
 An authored failure or another case takes the parent's rejection exit.
-The child owns its continuation labels. Cancellation finalizers still require
+The child owns its continuation labels. Its parent owns admission, so the child
+cannot require independent durable admission. Cancellation finalizers still require
 an adapter with cancellation support. -/
 def requireChild (child : Workflow params out) (args : Expr i .nil (object params.shape))
     (accepted : Case out) (rejected : Case r)
-    (_ : (child.recovery == .continueAttempt && child.finalizer.isNone) = true := by decide) : Script i r Unit :=
+    (_ : (child.durability == .optional && child.recovery == .continueAttempt && child.finalizer.isNone) = true :=
+      by decide) : Script i r Unit :=
   ⟨fun k label => do
     let (_, next) ← k () (label ++ "_next")
     let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)

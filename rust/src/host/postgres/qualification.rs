@@ -1,0 +1,192 @@
+//! Bind one Lean profile to the same database, partition and session settings
+//! used by the command adapter. No provider assertions come from the artifact.
+use super::{Application, Binding, Json, PostgresApplication, Result, Settings, database, infra};
+use infra::{Check, Decision, Rule};
+use serde::Serialize;
+
+pub(super) fn bind(app: Application) -> Result<(Application, Vec<Rule>)> {
+    let profile: Vec<Rule> =
+        serde_json::from_str(infra::RULES).map_err(|_| "invalid generated PostgreSQL profile")?;
+    let capabilities: Vec<_> = profile.iter().map(|r| r.requirement).collect();
+    let app = app.bind_storage(&capabilities)?;
+    super::http::check(&app)?;
+    let mut rules = Vec::new();
+    for need in app.storage_demands()? {
+        let mut candidates = profile.iter().filter(|r| r.requirement == need);
+        let rule = candidates.next().ok_or("missing PostgreSQL construction")?;
+        if candidates.next().is_some() || rule.checks.is_empty() {
+            return Err("ambiguous or empty PostgreSQL construction".into());
+        }
+        rules.push(rule.clone());
+    }
+    Ok((app, rules))
+}
+
+/// Point-in-time evidence for one deployment. Serialize for inspection only.
+/// No saved report can authorize startup or replace a fresh database probe.
+#[derive(Serialize)]
+pub struct StorageQualification {
+    profile: &'static str,
+    model: String,
+    partition: String,
+    decisions: Vec<Decision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment: Option<Binding>,
+    settings: Settings,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    secondary: Vec<Json>,
+    drift: Vec<infra::Gap>,
+}
+
+impl StorageQualification {
+    /// Accept only when every selected rule has all its observations.
+    /// # Errors
+    /// A missing premise blocks startup. The full report retains all gaps.
+    pub fn verify(&self) -> Result<()> {
+        let mut gaps = Vec::new();
+        let mut mismatched = false;
+        for decision in &self.decisions {
+            if !decision.missing.is_empty() {
+                mismatched |= decision.missing.contains(&Check::DeploymentPin);
+                gaps.push(serde_json::json!({
+                    "requirement": decision.rule.requirement, "missing": decision.missing
+                }));
+            }
+        }
+        if !self.drift.is_empty() {
+            gaps.push(serde_json::json!({"deployment": self.drift}));
+        }
+        if gaps.is_empty() {
+            return Ok(());
+        }
+        let reason = if mismatched {
+            "database deployment mismatch"
+        } else {
+            "database cannot provide required receipt and subject guarantees"
+        };
+        Err(format!("{reason}: {}", Json::Array(gaps)))
+    }
+}
+
+// Match the exact ordered, immediate primary keys used as conflict arbiters.
+// LEFT JOIN keeps a missing or replaced table visible as failed evidence.
+const TABLES: &str = "
+    WITH required(name, keys) AS (VALUES
+        ('entities', ARRAY['root','route','key']), ('receipts', ARRAY['instance','step']),
+        ('invocations', ARRAY['instance']), ('direct_routes', ARRAY['instance']),
+        ('deployment', ARRAY[]::text[]))
+    SELECT r.name, c.oid IS NOT NULL AND (cardinality(r.keys) = 0 OR EXISTS (
+        SELECT FROM pg_catalog.pg_index i
+        WHERE i.indrelid = c.oid AND i.indisprimary AND i.indisvalid AND i.indimmediate
+            AND r.keys = ARRAY(
+                SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY AS k(num,pos)
+                JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num
+                ORDER BY k.pos))),
+        coalesce(c.relpersistence = 'p', false)
+    FROM required r LEFT JOIN pg_catalog.pg_class c
+        ON c.relname = r.name AND c.relnamespace = to_regnamespace('cohesive') AND c.relkind = 'r'";
+
+impl PostgresApplication {
+    /// Check live storage requirements on one snapshot before accepting traffic.
+    /// # Errors
+    /// Fails on inaccessible evidence, deployment mismatch or any unsatisfied rule.
+    pub async fn verify(&self) -> Result<()> {
+        self.inspect_infra().await?.verify()
+    }
+
+    /// Inspect this deployment without seeding, writing data or starting workers.
+    /// The adapter assumes stable pool settings and exclusive schema management
+    /// after startup. This does not establish exclusive execution or failover safety.
+    /// # Errors
+    /// Database errors abort qualification. Failed checks are returned as evidence.
+    pub async fn inspect_infra(&self) -> Result<StorageQualification> {
+        let mut tx = self.pool.begin().await.map_err(database)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+        let settings = Settings::read(&mut tx).await?;
+        let mut drift = self
+            .deployment
+            .as_ref()
+            .map_or_else(Vec::new, |binding| settings.gaps(binding));
+        let tables: Vec<(String, bool, bool)> = sqlx::query_as(TABLES)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(database)?;
+        let keyed = |name: &str| {
+            tables
+                .iter()
+                .any(|(table, valid, _)| table == name && *valid)
+        };
+        let logged = |name: &str| {
+            tables
+                .iter()
+                .any(|(table, _, logged)| table == name && *logged)
+        };
+        let pinned = if keyed("deployment") {
+            let pin: Vec<Json> = sqlx::query_scalar("SELECT pin FROM cohesive.deployment LIMIT 2")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(database)?;
+            pin == [self.pin()]
+        } else {
+            false
+        };
+        if self.automatic_recovery() && !super::recovery::installed(&mut tx).await? {
+            drift.push(infra::Gap::RecoveryStorageMismatch);
+        }
+        tx.commit().await.map_err(database)?;
+
+        // Mixed deployments split invocation identity between workflow
+        // admissions and direct command routes. Both must survive replay.
+        let invocations = |probe: &dyn Fn(&str) -> bool| {
+            probe("invocations") && (self.remotes.is_empty() || probe("direct_routes"))
+        };
+        let observed = |check: &Check| match check {
+            Check::DeploymentPin => pinned,
+            Check::Writable => settings.writable,
+            Check::EntityKey => keyed("entities"),
+            Check::ReceiptKey => keyed("receipts"),
+            Check::InvocationKey => invocations(&keyed),
+            Check::LoggedDeployment => logged("deployment"),
+            Check::LoggedEntities => logged("entities"),
+            Check::LoggedReceipts => logged("receipts"),
+            Check::LoggedInvocations => invocations(&logged),
+            Check::Fsync => settings.fsync,
+            Check::TransactionLocks => settings.transaction_locks,
+            Check::SynchronousCommit => settings.synchronous_commit == "on",
+        };
+        let decisions = self
+            .rules
+            .iter()
+            .map(|rule| Decision {
+                missing: rule
+                    .checks
+                    .iter()
+                    .copied()
+                    .filter(|c| !observed(c))
+                    .collect(),
+                rule: rule.clone(),
+            })
+            .collect();
+        let mut secondary = Vec::new();
+        for remote in self.remotes.values() {
+            let rows = remote.snapshot().await?;
+            secondary.push(
+                serde_json::json!({"subject":remote.root,"resource":remote.connection,
+                "observedRows":rows.len(),"rule":remote.rule,"consistency":"independent"}),
+            );
+        }
+        Ok(StorageQualification {
+            secondary,
+            profile: infra::PROFILE,
+            model: self.app.revision.clone(),
+            partition: self.app.partition.clone(),
+            decisions,
+            deployment: self.deployment.clone(),
+            settings,
+            drift,
+        })
+    }
+}

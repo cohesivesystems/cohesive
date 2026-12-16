@@ -80,7 +80,7 @@ impl QueryPlan {
         super::super::fingerprint(&json!([entity, enums]).to_string())
     }
 
-    pub(super) fn demands(&self) -> Vec<Requirement> {
+    pub(in crate::plan) fn demands(&self) -> Vec<Requirement> {
         let mut nodes = Vec::new();
         self.plan.describe("root", self, &mut nodes);
         nodes

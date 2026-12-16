@@ -1,5 +1,16 @@
 import { app, type State, type Command, type Outcome } from "./application.js";
 
+import type { Event as StockEvent } from "./events.js";
+
+function describe(event: StockEvent): string {
+  const revision: 1 = event.revision;
+  if (event.type === "fulfillment/stock-reserved") return String(event.payload.quantity);
+  // @ts-expect-error Depletion has a SKU only.
+  event.payload.quantity;
+  const depleted: "fulfillment/stock-depleted" = event.type;
+  return event.payload.sku;
+}
+
 import { RuntimeProblem, type ProblemCode } from "./runtime.js";
 const classify = (error: RuntimeProblem): ProblemCode => error.code;
 // @ts-expect-error Problem codes are generated from Lean.
