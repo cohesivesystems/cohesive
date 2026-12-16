@@ -407,9 +407,11 @@ diagnostics.
 
 The synchronous `IProcessReferenceHost` remains the evidence port used by the pure reducer. Infrastructure that
 performs naturally asynchronous work implements `IAsyncProcessReferenceHost` and invokes the same semantic
-authority through `ProcessReferenceInterpreter.ActivateAsync`. That driver suspends on an unmaterialized exact
-host occurrence, awaits physical execution with `OperationContext` cancellation, retains the evidence by
-continuation/attempt/activation/token/node/occurrence, and re-enters the unchanged synchronous reducer. Physical
+authority through `ProcessReferenceInterpreter.ActivateAsync`. One invocation owns one reducer. The driver awaits each
+host occurrence with `OperationContext` cancellation before applying its evidence and advancing that token.
+The scheduler retains its position across the await, so an activation with N host calls executes its prefix
+once instead of rebuilding it N times. Read policies remain scoped to the read occurrence. Neither the
+suspended reducer nor its callbacks enter canonical state. Physical
 cancellation returns no partial Process decision and is distinct from authored semantic cancellation.
 
 Canonical Relations and hosted Queries bind their runtime handlers separately from their canonical documents:

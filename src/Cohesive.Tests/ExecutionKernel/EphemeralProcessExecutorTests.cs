@@ -140,6 +140,56 @@ public sealed class EphemeralProcessExecutorTests
     }
 
     [Fact]
+    public async Task PhysicalFailureAfterSuspensionPreservesEarlierEvidence()
+    {
+        var fault = new InvalidOperationException("connection lost");
+        var host = new Host { FailSecondWrite = fault };
+        var error = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+            Execute(new(Sequence(3)), host));
+        Assert.Same(fault, error.InnerException);
+        Assert.Equal(1, host.Writes);
+        Assert.Equal(new ExecutionNodeId("write1"), error.Evidence.InterruptedOperation);
+        Assert.Equal(new ExecutionNodeId("write0"), Assert.Single(error.Evidence.CompletedOperations).Key);
+    }
+
+    [Fact]
+    public async Task SequentialActivationDoesNotAllocateEveryPrefixAgain()
+    {
+        // This host completes inline, so the current-thread counter spans the whole invocation.
+        // Allow slack for dictionary growth and trace capacity while excluding quadratic replay.
+        var small = new EphemeralProcessExecutor(Sequence(4));
+        var large = new EphemeralProcessExecutor(Sequence(16));
+        await Execute(small, new Host());
+        await Execute(large, new Host());
+        var four = await Measure(small, 4);
+        var sixteen = await Measure(large, 16);
+        Assert.True(sixteen < 6 * four, $"Four operations allocated {four} bytes, sixteen allocated {sixteen}.");
+
+        static async Task<long> Measure(EphemeralProcessExecutor executor, int count)
+        {
+            var host = new Host();
+            var start = GC.GetAllocatedBytesForCurrentThread();
+            var execution = Execute(executor, host);
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+            Assert.True(execution.IsCompletedSuccessfully);
+            var result = await execution;
+            Assert.Equal(count, result.Evidence.CompletedOperations.Count);
+            Assert.Equal(count, host.Writes);
+            return allocated;
+        }
+    }
+
+    static CompiledProcessPlan Sequence(int count)
+    {
+        var nodes = new List<ProcessNode>();
+        for (int i = 0; i < count; i++)
+            nodes.Add(new InvokeTransitionProcessNode(new($"write{i}"), Transition, Expr.Const("proposal/1"),
+                Expr.BoundValue(ProcessBindingIds.Input), new(new(new($"next{i}"), new(i + 1 == count ? "return" : $"write{i+1}")))));
+        nodes.Add(new ReturnProcessNode(new("return"), Expr.Const("done")));
+        return Compile(nodes, false);
+    }
+
+    [Fact]
     public async Task DeadlineCancelsHostAndWaitsForItsExit()
     {
         var clock = new DeadlineClock();
@@ -177,6 +227,11 @@ public sealed class EphemeralProcessExecutorTests
         if (cut)
             nodes.Add(new DurableCutProcessNode(new("cut"), new(new("resume"), new("return"))));
         nodes.Add(new ReturnProcessNode(new("return"), Expr.Const("done")));
+        return Compile(nodes, atomic);
+    }
+
+    static CompiledProcessPlan Compile(List<ProcessNode> nodes, bool atomic)
+    {
         var document = ProcessDefinitionDocuments.Create(new("ephemeral-example"), new("1"),
             new(Text, Text, nodes[0].Id, [.. nodes], ProcessRecoveryPolicy.ContinueAttempt), Provenance);
         var compilation = ProcessStaticCompiler.Compile(document,
@@ -214,6 +269,7 @@ public sealed class EphemeralProcessExecutorTests
         public int Writes { get; private set; }
         public Action? AfterWrite { get; init; }
         public PortableValue? Receipt { get; init; }
+        public Exception? FailSecondWrite { get; init; }
         public bool WaitForCancellation { get; init; }
         public Action? OnEntered { get; init; }
         public bool Exited { get; private set; }
@@ -224,6 +280,11 @@ public sealed class EphemeralProcessExecutorTests
                 OnEntered?.Invoke();
                 if (WaitForCancellation)
                     await Task.Delay(Timeout.InfiniteTimeSpan, context.CancellationToken);
+                if (Writes == 1 && FailSecondWrite is { } failure)
+                {
+                    await Task.Yield();
+                    throw failure;
+                }
                 Writes++;
                 AfterWrite?.Invoke();
                 var result = ProcessOperationResult.Completed(Value("approved"));

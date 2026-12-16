@@ -325,7 +325,11 @@ public static partial class ProcessReferenceInterpreter
             throw new ArgumentException("processes.read.policy.unsupported: Host must enforce read policy or supply materialized evidence.", nameof(host));
         if (plan.RequiresDurableReadProgress && !host.SupportsDurableReadProgress)
             throw new ArgumentException("processes.read.progress.unsupported: Host cannot retain read progress across restarts.", nameof(host));
-        return new Engine(plan, state, activation, host).Run();
+        var decision = new SynchronousEngine(plan, state, activation, host).RunAsync();
+        // The synchronous port can only produce completed operations. Never block on a physical host.
+        if (!decision.IsCompleted)
+            throw new InvalidOperationException("A synchronous Process host suspended execution.");
+        return decision.GetAwaiter().GetResult();
     }
 
     static DocumentValidationDiagnostic ActivationDiagnostic(
@@ -340,14 +344,39 @@ public static partial class ProcessReferenceInterpreter
             stage: "processReferenceInterpretation",
             sourceReferences: [plan.Document.Metadata.Provenance.Source.Reference]));
 
-    sealed class Engine
+    sealed class SynchronousEngine(CompiledProcessPlan plan, ProcessContinuationState state,
+        ProcessActivation activation, IProcessReferenceHost host) : Engine(plan, state, activation)
     {
+        protected override ValueTask Invoke(ProcessTransitionInvocation request, Action<ProcessOperationResult> complete)
+        {
+            complete(host.InvokeTransition(request));
+            return default;
+        }
+
+        protected override ValueTask EvaluateRead(ProcessRelationEvaluation request, Action<ProcessOperationResult> complete)
+        {
+            complete(host.EvaluateRelation(request));
+            return default;
+        }
+
+        protected override ValueTask Resolve(ProcessSignalTargetResolution request, Action<ProcessSignalTargetResult> complete)
+        {
+            complete(host.ResolveSignalTarget(request));
+            return default;
+        }
+    }
+
+    abstract class Engine
+    {
+        protected abstract ValueTask Invoke(ProcessTransitionInvocation request, Action<ProcessOperationResult> complete);
+        protected abstract ValueTask EvaluateRead(ProcessRelationEvaluation request, Action<ProcessOperationResult> complete);
+        protected abstract ValueTask Resolve(ProcessSignalTargetResolution request, Action<ProcessSignalTargetResult> complete);
+
         static readonly ValueContract UntypedValueContract = new(new JsonTypeRef(JsonTypeKind.Any));
 
         readonly CompiledProcessPlan plan;
         readonly ProcessContinuationState original;
         readonly ProcessActivation activation;
-        readonly IProcessReferenceHost host;
         readonly PortableExpressionReferenceEvaluator evaluator = new(
             ProcessExpressionLanguage.Capabilities,
             "Process reference interpreter");
@@ -373,16 +402,14 @@ public static partial class ProcessReferenceInterpreter
         ExecutionNodeId? safePointNode;
         bool stopAtDurableCut;
 
-        public Engine(
+        protected Engine(
             CompiledProcessPlan plan,
             ProcessContinuationState state,
-            ProcessActivation activation,
-            IProcessReferenceHost host)
+            ProcessActivation activation)
         {
             this.plan = plan;
             original = state;
             this.activation = activation;
-            this.host = host;
             tokens = [.. state.Tokens];
             forks = [.. state.Forks];
             children = [.. state.Children];
@@ -402,7 +429,7 @@ public static partial class ProcessReferenceInterpreter
                 .ToDictionary(static pair => pair.Id, static pair => pair.index);
         }
 
-        public ProcessActivationDecision Run()
+        public async ValueTask<ProcessActivationDecision> RunAsync()
         {
             var invalid = ValidateActivation();
             if (invalid is not null)
@@ -478,7 +505,7 @@ public static partial class ProcessReferenceInterpreter
                     var token = GetToken(tokenId);
                     if (token.Disposition == ExecutionTokenDisposition.Ready)
                     {
-                        ExecuteToken(token);
+                        await ExecuteToken(token).ConfigureAwait(false);
                     }
                 }
 
@@ -1204,7 +1231,7 @@ public static partial class ProcessReferenceInterpreter
                     }
                     continue;
                 }
-                ExecuteGuarded(token, wait.Node, () => ResumeWait(wait, token));
+                ExecuteGuarded(token.Id, wait.Node, () => ResumeWait(wait, token));
             }
         }
 
@@ -1641,24 +1668,26 @@ public static partial class ProcessReferenceInterpreter
             }
         }
 
-        void ExecuteToken(ProcessTokenState token)
+        ValueTask ExecuteToken(ProcessTokenState token)
         {
             var node = plan.GetNode(token.Node);
             ReplaceToken(token with { Disposition = ExecutionTokenDisposition.Active });
             AddTrace(ProcessTraceEventKind.NodeEntered, token, node.Id);
-            ExecuteGuarded(token, node.Id, () => ExecuteNode(token, node));
+            // Guard canonical expression evaluation and result application. A fault from an
+            // asynchronous host escapes through the returned task as a physical interruption.
+            ValueTask pending = default;
+            ExecuteGuarded(token.Id, node.Id, () => pending = ExecuteNode(token, node));
+            return pending;
         }
 
-        void ExecuteNode(ProcessTokenState token, CanonicalProcessNode node)
+        ValueTask ExecuteNode(ProcessTokenState token, CanonicalProcessNode node)
         {
             switch (node)
             {
                 case InvokeTransitionProcessNode invocation:
-                    ExecuteTransition(token, invocation);
-                    break;
+                    return ExecuteTransition(token, invocation);
                 case EvaluateRelationProcessNode evaluation:
-                    ExecuteRelation(token, evaluation);
-                    break;
+                    return ExecuteRelation(token, evaluation);
                 case RequestProcessNode request:
                     ExecuteRequest(token, request);
                     break;
@@ -1675,8 +1704,7 @@ public static partial class ProcessReferenceInterpreter
                     ExecuteEvent(token, emit);
                     break;
                 case SendSignalProcessNode signal:
-                    ExecuteSignal(token, signal);
-                    break;
+                    return ExecuteSignal(token, signal);
                 case ChoiceProcessNode choice:
                     ExecuteChoice(token, choice);
                     break;
@@ -1714,9 +1742,10 @@ public static partial class ProcessReferenceInterpreter
                         node.Id));
                     break;
             }
+            return default;
         }
 
-        void ExecuteGuarded(ProcessTokenState token, ExecutionNodeId node, Action action)
+        protected void ExecuteGuarded(TokenId token, ExecutionNodeId node, Action action)
         {
             try
             {
@@ -1724,7 +1753,7 @@ public static partial class ProcessReferenceInterpreter
             }
             catch (PortableExpressionEvaluationException exception)
             {
-                FailToken(GetToken(token.Id), exception.SourceDiagnostic ?? Diagnostic(
+                FailToken(GetToken(token), exception.SourceDiagnostic ?? Diagnostic(
                     ProcessExecutionDiagnosticCodes.ExpressionFailed,
                     exception.Message,
                     node));
@@ -1733,14 +1762,14 @@ public static partial class ProcessReferenceInterpreter
                                                or OverflowException
                                                or DivideByZeroException)
             {
-                FailToken(GetToken(token.Id), Diagnostic(
+                FailToken(GetToken(token), Diagnostic(
                     ProcessExecutionDiagnosticCodes.ContinuationInvalid,
                     exception.Message,
                     node));
             }
         }
 
-        void ExecuteTransition(ProcessTokenState token, InvokeTransitionProcessNode node)
+        ValueTask ExecuteTransition(ProcessTokenState token, InvokeTransitionProcessNode node)
         {
             if (!plan.ValidationContext.TryResolve(node.Transition, out var link))
             {
@@ -1748,11 +1777,11 @@ public static partial class ProcessReferenceInterpreter
                     ProcessExecutionDiagnosticCodes.ContinuationInvalid,
                     "Compiled Transition link is unavailable.",
                     node.Id));
-                return;
+                return default;
             }
             var subject = EvaluateUntyped(node.Subject, token);
             var input = EvaluateTyped(node.Input, link.Input, token);
-            var result = host.InvokeTransition(new(
+            return Invoke(new(
                 plan.DefinitionReference,
                 node.Transition,
                 subject,
@@ -1763,11 +1792,11 @@ public static partial class ProcessReferenceInterpreter
                 node.Id,
                 token.Step,
                 activation.ObservedAtUtc,
-                activation.Context) { ReturnRejection = node.ReturnRejection });
-            CompleteOperation(token, node.Id, node.Continuation, link.Result, result, node.Receipt);
+                activation.Context) { ReturnRejection = node.ReturnRejection },
+                result => CompleteOperation(token, node.Id, node.Continuation, link.Result, result, node.Receipt));
         }
 
-        void ExecuteRelation(ProcessTokenState token, EvaluateRelationProcessNode node)
+        ValueTask ExecuteRelation(ProcessTokenState token, EvaluateRelationProcessNode node)
         {
             if (!plan.ValidationContext.TryResolve(node.Relation, out var link))
             {
@@ -1775,10 +1804,10 @@ public static partial class ProcessReferenceInterpreter
                     ProcessExecutionDiagnosticCodes.ContinuationInvalid,
                     "Compiled Relation or Query link is unavailable.",
                     node.Id));
-                return;
+                return default;
             }
             var input = EvaluateTyped(node.Input, link.Input, token);
-            var result = host.EvaluateRelation(new(
+            return EvaluateRead(new(
                 node.Relation,
                 input,
                 original.Continuation,
@@ -1787,8 +1816,8 @@ public static partial class ProcessReferenceInterpreter
                 node.Id,
                 token.Step,
                 activation.ObservedAtUtc,
-                activation.Context, Policy: node.Policy, Process: plan.DefinitionReference));
-            CompleteOperation(token, node.Id, node.Continuation, link.Result, result);
+                activation.Context, Policy: node.Policy, Process: plan.DefinitionReference),
+                result => CompleteOperation(token, node.Id, node.Continuation, link.Result, result));
         }
 
         void CompleteOperation(
@@ -2155,7 +2184,7 @@ public static partial class ProcessReferenceInterpreter
 
                 var partitionProgressed = false;
                 ExecuteGuarded(
-                    owner,
+                    owner.Id,
                     node.Id,
                     () => partitionProgressed = ResolvePartition(partition, node, owner));
                 progressed |= partitionProgressed;
@@ -2497,11 +2526,11 @@ public static partial class ProcessReferenceInterpreter
             Advance(token, node.Next);
         }
 
-        void ExecuteSignal(ProcessTokenState token, SendSignalProcessNode node)
+        ValueTask ExecuteSignal(ProcessTokenState token, SendSignalProcessNode node)
         {
             var contract = ResolveContract<SignalContractDefinition>(node.Contract, node.Id);
             var targetValue = EvaluateUntyped(node.Target, token);
-            var resolved = host.ResolveSignalTarget(new(
+            return Resolve(new(
                 targetValue,
                 original.Continuation,
                 activation.Id,
@@ -2509,7 +2538,12 @@ public static partial class ProcessReferenceInterpreter
                 node.Id,
                 token.Step,
                 activation.ObservedAtUtc,
-                activation.Context));
+                activation.Context), resolved => CompleteSignal(token, node, contract, resolved));
+        }
+
+        void CompleteSignal(ProcessTokenState token, SendSignalProcessNode node,
+            SignalContractDefinition contract, ProcessSignalTargetResult resolved)
+        {
             if (!resolved.IsSuccessful)
             {
                 FailToken(token, resolved.Failure ?? Diagnostic(
