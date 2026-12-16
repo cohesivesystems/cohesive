@@ -5,8 +5,8 @@ use crate::plan::{
     Failure, Row,
     application::{Action, Application, Projection, Route},
     runtime::{
-        CommandResult, Created, LineReply, Message, Problem, ProblemCode, QueryResult,
-        REVISION_HEADER, Rejection, WorkflowResult,
+        CommandResult, Created, LineReply, Message, Problem, ProblemCode, QueryResult, Rejection,
+        WorkflowResult,
     },
     strict, valid_id,
 };
@@ -221,7 +221,7 @@ type Reply = (Status, Json);
 
 // Classify at the failing operation. Never parse a message or infer a
 // domain outcome from an HTTP status. Both transports use the Lean table.
-fn problem(code: ProblemCode) -> Reply {
+pub(super) fn problem(code: ProblemCode) -> Reply {
     detail(code, code.message())
 }
 
@@ -236,7 +236,7 @@ fn detail(code: ProblemCode, message: impl Into<String>) -> Reply {
     )
 }
 
-fn failure_reply(failure: Failure) -> Reply {
+pub(super) fn failure_reply(failure: Failure) -> Reply {
     match failure {
         Failure::Input(issues) => (Status::UNPROCESSABLE_ENTITY, json!(issues)),
         Failure::Malformed(message) => detail(ProblemCode::InvalidInput, message),
@@ -447,62 +447,31 @@ async fn request(
     let live = live.read().await;
     let rev = &live.app.revision;
     let reply = |(status, body)| http::reply(status, body, rev);
-    let mut pins = headers.get_all(REVISION_HEADER).iter();
-    let pin = pins.next();
-    if pins.next().is_some() {
-        return reply(problem(ProblemCode::DuplicateRevision));
-    }
-    if pin.is_some_and(|value| value.as_bytes() != rev.as_bytes()) {
-        return reply(problem(ProblemCode::RevisionMismatch));
-    }
-    let mut get = false;
-    let mut post = false;
-    for route in &live.app.routes {
-        let Some((partition, id)) = http::key(&route.path, uri.path()) else {
-            continue;
-        };
-        get |= route.get;
-        post |= !route.get;
-        if method != if route.get { Method::GET } else { Method::POST } {
-            continue;
-        }
-        let body = match bytes {
-            Ok(bytes) if bytes.is_empty() => None,
-            Ok(bytes) => match strict::request(&bytes) {
-                Ok(value) => Some(value),
-                Err(e) => return reply(detail(ProblemCode::MalformedRequest, e.to_string())),
-            },
-            Err(e) if e.status() == Status::PAYLOAD_TOO_LARGE => {
-                return reply(problem(ProblemCode::BodyTooLarge));
-            }
-            Err(_) => {
-                return reply(problem(ProblemCode::UnreadableBody));
-            }
-        };
-        return reply(
-            live.dispatch(
-                route.operation,
-                (!id.is_empty()).then_some(id),
-                body,
-                Some((route, partition)),
-            )
-            .await
-            .unwrap_or_else(|r| r),
-        );
-    }
-    if !get && !post {
-        return reply(problem(ProblemCode::UnknownRoute));
-    }
-    let allow = if get && post {
-        "GET, POST"
-    } else if get {
-        "GET"
-    } else {
-        "POST"
+    let (route, partition, id) = match http::select(&live.app, &headers, &method, &uri) {
+        Ok(found) => found,
+        Err(response) => return response,
     };
-    let mut response = reply(problem(ProblemCode::MethodNotAllowed));
-    response
-        .headers_mut()
-        .insert("allow", allow.parse().unwrap());
-    response
+    let body = match bytes {
+        Ok(bytes) if bytes.is_empty() => None,
+        Ok(bytes) => match strict::request(&bytes) {
+            Ok(value) => Some(value),
+            Err(e) => return reply(detail(ProblemCode::MalformedRequest, e.to_string())),
+        },
+        Err(e) if e.status() == Status::PAYLOAD_TOO_LARGE => {
+            return reply(problem(ProblemCode::BodyTooLarge));
+        }
+        Err(_) => {
+            return reply(problem(ProblemCode::UnreadableBody));
+        }
+    };
+    reply(
+        live.dispatch(
+            route.operation,
+            (!id.is_empty()).then_some(id),
+            body,
+            Some((route, partition)),
+        )
+        .await
+        .unwrap_or_else(|r| r),
+    )
 }

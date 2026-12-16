@@ -9,6 +9,7 @@ pub(super) fn bind(app: Application) -> Result<(Application, Vec<Rule>)> {
         serde_json::from_str(infra::RULES).map_err(|_| "invalid generated PostgreSQL profile")?;
     let capabilities: Vec<_> = profile.iter().map(|r| r.requirement).collect();
     let app = app.bind_storage(&capabilities)?;
+    super::http::check(&app)?;
     let mut rules = Vec::new();
     for need in app.storage_demands()? {
         let mut candidates = profile.iter().filter(|r| r.requirement == need);

@@ -25,6 +25,7 @@ private def endpoint : IR.Application.Endpoint → Wire.Endpoint
     match reply with
     | .standard => .http route.name route.path target statuses
     | .decision => .decision route.name route.path target statuses none
+    | .action query input errors => .action route.name route.path target statuses query input errors
     | .projected query => .decision route.name route.path target statuses (some query)
 
 private def moduleSpec (repository : Repository) (group : IR.Application.Module) :

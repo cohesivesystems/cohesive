@@ -765,6 +765,19 @@ abbrev Handler.Responses : Handler → Type
   | .mutation (.command (result := result) _) => ClosedResponses result
   | _ => Unit
 
+/-- A resource command either consumes a JSON command object or accepts
+no body and supplies this complete, statically typed record. -/
+inductive HttpInput (cmd : Schema) where
+  | json
+  | fixed (value : Record cmd.shape)
+
+/-- Domain rejections disclose the outcome code alone or include the
+HTTP status in the body. Neither form discloses the rejected state. -/
+inductive ErrorBody where
+  | code
+  | problem
+  deriving BEq, Lean.ToJson
+
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
   /-- Expose a full decision including the resulting state, events and references.
@@ -775,6 +788,11 @@ inductive Endpoint where
   | projected {s : Schema} {root : Entity s} {result : EnumSchema} {event : Events}
       (name path : String) (op : Transition root Shape.nil result event)
       (responses : ClosedResponses result) (query : IR.PointRead root)
+  /-- POST to an existing entity. Project the committed snapshot using a
+  query on that exact root. The request never selects the partition. -/
+  | action {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
+      (name path : String) (op : Transition root cmd result event) (input : HttpInput cmd)
+      (responses : ClosedResponses result) (query : IR.PointRead root) (errors : ErrorBody)
   /-- HTTP derives the method from the definition. Prefer the checked get/post helpers. -/
   | http (name path : String) (handler : Handler) (responses : handler.Responses)
   /-- Standard input/output method name and the definition to execute. -/

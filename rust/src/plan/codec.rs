@@ -77,6 +77,8 @@ pub(crate) enum Capability {
     Enums,
     #[serde(rename = "http")]
     Http,
+    #[serde(rename = "http-action")]
+    HttpAction,
     #[serde(rename = "initializers")]
     Initializers,
     #[serde(rename = "json-lines")]
@@ -111,6 +113,7 @@ impl TryFrom<String> for Capability {
             "durable-workflows" => Ok(Self::DurableWorkflows),
             "enums" => Ok(Self::Enums),
             "http" => Ok(Self::Http),
+            "http-action" => Ok(Self::HttpAction),
             "initializers" => Ok(Self::Initializers),
             "json-lines" => Ok(Self::JsonLines),
             "named-events" => Ok(Self::NamedEvents),
@@ -559,7 +562,33 @@ pub(crate) struct OperationSpec {
 pub(crate) struct Status(pub(in crate::plan) String, pub(in crate::plan) u16);
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum RequestBody {
+    #[serde(rename = "fixed")]
+    Fixed(serde_json::Value),
+    #[serde(rename = "json")]
+    Json,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum ErrorBody {
+    #[serde(rename = "code")]
+    Code,
+    #[serde(rename = "problem")]
+    Problem,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Endpoint {
+    #[serde(rename = "action")]
+    Action(
+        String,
+        String,
+        Target,
+        Vec<Status>,
+        Target,
+        RequestBody,
+        ErrorBody,
+    ),
     #[serde(rename = "decision")]
     Decision(String, String, Target, Vec<Status>, Option<Target>),
     #[serde(rename = "http")]

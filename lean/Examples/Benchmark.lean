@@ -2,7 +2,7 @@ import Examples.Shared.StockEvents
 import Examples.Availability
 import Cohesive.Realization
 /-! Order fulfillment in a fixed local scope. The host supplies admission identity,
-receipt storage and the public HTTP envelopes. All business branches live here. -/
+receipt storage, composite views and queue transport. All business branches live here. -/
 open Cohesive Cohesive.Portable
 open scoped Cohesive.Entity Cohesive.ExpressionSyntax Cohesive.TransitionSyntax Cohesive.WorkflowSyntax
 
@@ -112,8 +112,17 @@ def fulfill : Workflow Request Outcome :=
     require exists submitted { orderId := input.orderId } else .conflict
     return .reserved
 
-/-- Named methods are local bindings for the example host. Only its HTTP
-adapter is public. No caller can invoke the initializer or set a partition. -/
+/-- Public entity routes. The POST result uses this commit's snapshot even
+when a subsequent workflow step has already changed the order. -/
+def entityApi : List Endpoint := [
+  .post "draft" "/orders" draft,
+  .get "order" "/orders/{id}" orderSummary,
+  .get "stock" "/inventory/{id}" stockSummary,
+  .action "submit" "/orders/{id}/submit" submit (.fixed ())
+    (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
+
+/-- Local methods also support offline seeding and direct adapter tests.
+The HTTP interpreter resolves typed targets independently of these names. -/
 def serviceFor (revision : Nat) (process : Workflow Request Outcome) : Application where
   id := "fulfillment/service"
   revision := revision
@@ -122,21 +131,36 @@ def serviceFor (revision : Nat) (process : Workflow Request Outcome) : Applicati
   entities := [orders, inventory, reservations]
   queries := [matching, submitted, details]
   workflows := [process]
-  endpoints := [
+  endpoints := entityApi ++ [
     .jsonLines "draft" draft, .jsonLines "order" orderSummary,
     .jsonLines "submit" submit, .jsonLines "stock" stockSummary,
     .jsonLines "details" details, .jsonLines "fulfill" process,
     .jsonLines "reservation" byId ]
 
-def service := serviceFor 3 fulfill
+def service := serviceFor 8 fulfill
 
 /-- Same business steps, with durable acceptance as part of the workflow contract. -/
 def durableFulfill : Workflow Request Outcome :=
   { fulfill with revision := 3, durability := .required }
 
-def durableService := serviceFor 5 durableFulfill
+def durableService := serviceFor 9 durableFulfill
 
 #guard service.checkLinks.isOk
+
+-- None of these probes publish an inventory write route. Exercise the
+-- linker on a separately assembled API including the command refinement.
+private def checkAction (input : HttpInput Adjustment)
+    (codes : ClosedResponses ReserveResult := respond { reserved => 200, insufficient => 409 }) :=
+  ({ service with endpoints := [
+    .action "take" "/inventory/{id}/take" takeStock input
+      codes stockSummary .problem] }
+    : Application).checkLinks
+
+#guard (checkAction .json).isOk
+#guard (checkAction (.fixed row{ quantity := 2 })).isOk
+#guard !(checkAction (.fixed row{ quantity := maxUnits + 1 })).isOk
+#guard !(checkAction .json (respond { reserved => 200, insufficient => 200 })).isOk
+#guard !({ service with endpoints := entityApi ++ entityApi } : Application).checkLinks.isOk
 #guard durableService.checkLinks.isOk
 #guard durableService.lower.toOption.any fun model =>
   model.requirements.contains .«durable-workflows» &&

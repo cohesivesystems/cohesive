@@ -35,6 +35,8 @@ inductive Capability where
   | enums
   /-- HTTP request and response bindings. -/
   | http
+  /-- Bind a JSON or constant command and project its receipt. -/
+  | «http-action»
   /-- Entity creation from a declared template. -/
   | initializers
   /-- Line-delimited request bindings. -/
@@ -99,6 +101,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
       if let .command _ options := route.operation then
         match options.reply with
         | .standard => pure ()
+        | .action .. => tags := (tags.insert .decision).insert .«http-action»
         | _ => tags := tags.insert .decision
   return tags.toList
 

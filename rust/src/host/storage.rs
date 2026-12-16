@@ -73,14 +73,14 @@ impl Application {
     pub(super) fn for_storage(bytes: &[u8], capabilities: &[Capability]) -> Result<Self> {
         let app = Self::load(bytes)?;
         app.check_host_local()?;
+        if !app.routes.is_empty() {
+            return Err("in-memory receipt adapter requires named methods".into());
+        }
         app.bind_storage(capabilities)
     }
 
     pub(super) fn bind_storage(self, capabilities: &[Capability]) -> Result<Self> {
         let mut app = self;
-        if !app.routes.is_empty() {
-            return Err("receipt adapter requires named methods with occurrence identity".into());
-        }
         for need in app.storage_demands()? {
             if !capabilities.contains(&need) {
                 return Err(match need {

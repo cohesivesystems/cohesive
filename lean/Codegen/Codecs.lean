@@ -31,7 +31,7 @@ private def names : List Name :=
    ``Wire.Body, ``Transition.Trigger, ``Wire.Substitution, ``Wire.Test, ``Wire.Rule,
    ``Wire.Validation, ``Wire.Relational.Mode, ``Wire.Relational.Measure, ``Wire.Relational.Node,
    ``Wire.Relational.QuerySpec, ``Concurrency, ``Process.WorkflowDurability, ``Repository, ``Application.SubjectCondition, ``Wire.SharedState, ``Wire.OperationSpec,
-   ``Application.Status, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
+   ``Application.Status, ``Application.RequestBody, ``ErrorBody, ``Wire.Endpoint, ``Wire.ModuleSpec, ``Wire.ApplicationSpec, ``Wire.ApplicationPayload]
 
 -- The native process reader shares the policy catalog with standalone
 -- schedules. The browser profile still excludes workflows entirely.
@@ -249,7 +249,7 @@ private def operand (parent ctor : Name) (ty result : Expr) (params : Array Expr
     if some ty == param then return "Box<Self>"
     if ty.isAppOfArity ``Wire.Program.Join 1 && some ty.appArg! == param then
       return "Box<Join<Self>>"
-  if parent == ``Wire.Program.Arg && ty.isConstOf ``Json then return "serde_json::Value"
+  if (parent == ``Wire.Program.Arg || parent == ``Application.RequestBody) && ty.isConstOf ``Json then return "serde_json::Value"
   if (parent == ``Cohesive.Catalog.QueryError || parent == ``Wire.Runtime.QueryFailure) &&
       ty.isConstOf ``Nat then return "usize"
   if parent == ``Workflow.Iteration && ty.isConstOf ``Nat then return "std::num::NonZeroU32"

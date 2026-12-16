@@ -14,7 +14,7 @@ pub(crate) use codec::runtime;
 #[cfg(feature = "host")]
 pub(crate) use codec::{Capability, journal};
 #[cfg(feature = "databases")]
-pub(crate) use codec::{Target, infra};
+pub(crate) use codec::{ErrorBody, Target, infra};
 #[cfg(test)]
 mod codec_tests;
 mod collection;
@@ -313,16 +313,30 @@ impl Plan {
         raw: serde_json::Value,
         snapshot: impl FnOnce() -> Check<S>,
     ) -> Result<(S, transitions::Decision<'_>), Failure> {
-        let cmd = self.command_row(raw).map_err(|issues| {
+        let cmd = self.admit_command(raw)?;
+        let before = snapshot().map_err(Failure::Snapshot)?;
+        let decision = self.decide(&before, &cmd).map_err(Failure::Execution)?;
+        Ok((before, decision))
+    }
+
+    pub(crate) fn admit_command(&self, raw: serde_json::Value) -> Result<Row, Failure> {
+        self.command_row(raw).map_err(|issues| {
             if self.validation.is_some() {
                 Failure::Input(issues)
             } else {
                 Failure::Malformed(issues.first())
             }
-        })?;
-        let before = snapshot().map_err(Failure::Snapshot)?;
-        let decision = self.decide(&before, &cmd).map_err(Failure::Execution)?;
-        Ok((before, decision))
+        })
+    }
+
+    /// Receipts persist the stable wire outcome, never an in-process ordinal.
+    #[cfg(feature = "databases")]
+    pub(crate) fn receipt_index(&self, wire: &str) -> Check<usize> {
+        self.outcomes
+            .values()
+            .find(|o| o.wire == wire)
+            .map(|o| o.index)
+            .ok_or_else(|| "unknown receipt outcome".into())
     }
 
     #[cfg(feature = "host")]

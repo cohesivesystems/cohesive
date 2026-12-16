@@ -11,9 +11,6 @@ pub(crate) struct Prepared {
 
 // A projected POST returns either the admitted read or a rejection code.
 pub(super) fn check_projection(plan: &Plan, statuses: &[u16]) -> Check<()> {
-    if !plan.command.0.is_empty() {
-        return Err("collection command must be empty".into());
-    }
     if !plan
         .guards
         .iter()

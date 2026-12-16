@@ -97,6 +97,11 @@ def check(url, sql):
 
     # The PostgreSQL profile accepts opaque keys outside the ASCII route
     # subset used by the development host.
+    assert request("GET", "/orders/Caf%C3%A9%201", 200) == dict(id="Café 1", status="Submitted")
+    assert request("POST", "/orders/fault/submit", 400, {})["code"] == "unexpectedBody"
+    assert request("GET", "/orders/fault/submit", 405)["code"] == "methodNotAllowed"
+    assert request("POST", "/orders/missing/submit", 404) is None
+    assert request("GET", "/orders/fault", 200) == dict(id="fault", status="Draft")
     run("Café 1", 200, dict(status="Rejected", outcome="OrderRejected"))
     assert stock() == 5
     run("submitted", 200, dict(status="Rejected", outcome="OrderRejected"))

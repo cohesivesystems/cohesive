@@ -24,6 +24,50 @@ This measures the JSONB decision column alone. It excludes indexes, other
 receipt fields, WAL and any future delivery mechanism. A later release
 compensates the stock change and leaves the reservation receipt intact.
 
+## Declaring entity HTTP routes
+
+```lean
+def entityApi : List Endpoint := [
+  .post "draft" "/orders" draft,
+  .get "order" "/orders/{id}" orderSummary,
+  .get "stock" "/inventory/{id}" stockSummary,
+  .action "submit" "/orders/{id}/submit" submit (.fixed ())
+    (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
+```
+
+The [linker](../../../lean/Cohesive/Portable/Link.lean) checks exact
+operation references, the status table and the projection's root. The
+generated codec carries the `http-action` requirement. Rebuild the deployment
+before using this host. Existing database pins still require an explicit
+upgrade or a fresh database.
+
+* Use `.fixed ()` for an empty command, or a typed record such as
+  `.fixed row{ held := true }` for a bodyless action. The caller cannot
+  override it. Both Lean and Rust check fixed arguments before serving.
+* Use `.json` to bind the command schema including defaults and refinements.
+  Duplicate members and malformed JSON fail with 400, unsupported media
+  with 415, and structured input issues with 422. Model guards run later.
+* Each outcome has an explicit status. Success returns a point projection
+  of the committed row. A rejection returns only the wire code with `.code`
+  or the status and code with `.problem`. Missing subjects return an empty 404.
+* The [router](../../src/host/postgres/http.rs) uses a trusted deployment
+  partition and one fresh occurrence per POST. A stale revision fails with
+  412 before execution. An uncertain write can have committed. Repeating a
+  POST creates a new occurrence. Use the durable workflow admission endpoint
+  for retries that need a retained identity.
+* Mount `pg.http_router()` after verifying the deployment. In a mixed Axum
+  service this supplies the fallback. Explicit host routes win, so keep their
+  paths disjoint. No JSON Lines alias is needed for HTTP dispatch.
+
+The design follows [Cohesive.Api](../../../src/Cohesive.Api/README.md),
+[execution bindings](../../../src/Cohesive.Api.Execution/README.md) and the
+[ASP.NET transition adapter](../../../src/adapters/Cohesive.Adapters.AspNet/Entities/TransitionEntityApiOperationBinding.cs).
+The API owns presentation, the runtime owns the commit, and rejection never
+discloses a candidate. This first profile supports one entity key and a
+whole command or constant record. Composite request mapping, authorization,
+durable workflow endpoints, OpenAPI and receipt-aware TypeScript clients
+remain separate work. The memory receipt adapter rejects HTTP bindings.
+
 ## Reproduce the development check
 
 From the repository root, use the checked-in Lean toolchain, Z3 on PATH,
@@ -213,8 +257,9 @@ curl -sS "$base/orders/$ORDER_ID/details"
   source rows and retains the interpreter work limit. These limits can fail
   small results over large datasets. They are separate from the public limits
   of 1,000 reservations and 1,000,000 encoded bytes per view.
-* [main.rs](main.rs) maps the eight [public routes](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/CONTRACT.md)
-  to named application methods. JSON Lines names serve as local handles.
+* [Benchmark.entityApi](../../../lean/Examples/Benchmark.lean) owns create, order and
+  inventory reads, and submit. [main.rs](main.rs) mounts the application and adds
+  the two composite views and the admission/result pair.
   There is no public JSON Lines listener. [views.rs](views.rs) sorts by UTF-16
   ordinal ID and encodes each response for its own size check.
 * In the default deployment [queue.rs](queue.rs) uses the declared capacity of 1,000 admitted request identities and

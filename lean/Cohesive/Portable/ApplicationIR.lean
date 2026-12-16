@@ -26,6 +26,13 @@ structure Status where
   valid : Status.supported code = true := by decide
   deriving DecidableEq
 
+/-- A fixed value is the complete canonical command object, checked against
+the linked transition before publication and again at reader admission. -/
+inductive RequestBody where
+  | json
+  | fixed : Lean.Json → RequestBody
+  deriving BEq, Lean.ToJson
+
 /-- Which command result the HTTP adapter discloses. -/
 inductive Reply where
   /-- Return the ordinary command response in application scope. -/
@@ -34,6 +41,8 @@ inductive Reply where
   | decision
   /-- Return a point projection of the same root on success. -/
   | projected (query : Ref)
+  /-- Return the projected commit or the declared failure representation. -/
+  | action (query : Ref) (input : RequestBody) (errors : ErrorBody)
   deriving BEq
 
 /-- Only commands have a case mapping and a configurable result projection. -/

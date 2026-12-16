@@ -382,6 +382,10 @@ impl Application {
     /// Rejects unsafe JavaScript integers and unsupported combinations of
     /// preview and general application endpoints.
     pub fn typescript(&self) -> Check<String> {
+        #[cfg(feature = "host")]
+        if self.receipts.is_some() {
+            return Err("receipt HTTP clients are not supported yet".into());
+        }
         if self.requires_preview() {
             let preview = self.preview()?;
             return self.root(0).decision_client(

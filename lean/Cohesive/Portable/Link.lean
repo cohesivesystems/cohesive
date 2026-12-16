@@ -338,14 +338,14 @@ private def handlerOperation (table : Symbols) (handler : Handler) (options : α
 
 -- Reject ambiguous bindings before paying for solver calls. An ID segment
 -- can overlap a literal only if that literal is a valid entity key.
-private def overlaps : List IR.Application.Segment → List IR.Application.Segment → Bool
+private def overlaps (opaqueKeys : Bool) : List IR.Application.Segment → List IR.Application.Segment → Bool
   | [], [] => true
   | x :: xs, y :: ys =>
     let compatible := match x, y with
       | .literal a, .literal b => a == b
-      | .literal value, _ | _, .literal value => Get.validPartition value
+      | .literal value, _ | _, .literal value => Get.validPartition value || (opaqueKeys && !value.isEmpty)
       | _, _ => true
-    compatible && overlaps xs ys
+    compatible && overlaps opaqueKeys xs ys
   | _, _ => false
 
 private def checkStatuses (id : String) (pairs : List (String × Nat)) :
@@ -406,6 +406,19 @@ private def binding (table : Symbols) : Endpoint → Except String IR.Applicatio
     let codes ← closedStatuses op.id responses
     checkProjection sym codes
     http name path (.command target ⟨.projected projection, codes⟩)
+  | .action (cmd := cmd) name path op input responses query errors => do
+    let sym ← commandSymbol op
+    let target ← resolve table sym
+    if op.createIfAbsent.isSome then throw s!"{name}: an HTTP action requires a present subject"
+    let projection ← resolve table (← querySymbol query)
+    let codes ← closedStatuses op.id responses
+    checkProjection sym codes
+    let body : IR.Application.RequestBody ← match input with
+      | .json => pure .json
+      | .fixed value => do
+        unless (op.input.violations value).isEmpty do throw s!"{name}: invalid fixed command"
+        pure (.fixed (encode cmd.shape value))
+    http name path (.command target ⟨.action projection body errors, codes⟩)
   | .jsonLines method handler => do
     if method.isEmpty then throw "empty JSON Lines method"
     return .jsonLines method (← handlerOperation table handler ())
@@ -414,7 +427,7 @@ private def binding (table : Symbols) : Endpoint → Except String IR.Applicatio
     let op ← handlerOperation table handler options
     http name path op
 
-private def bindings (table : Symbols) (entries : List Endpoint) :
+private def bindings (opaqueKeys : Bool) (table : Symbols) (entries : List Endpoint) :
     Except String (Array IR.Application.Endpoint) := do
   let mut routes : List IR.Application.Http := []
   let mut methods : Std.TreeSet String := {}
@@ -424,7 +437,7 @@ private def bindings (table : Symbols) (entries : List Endpoint) :
     match endpoint with
     | .http route =>
       if routes.any (fun r => r.name == route.name ||
-          (r.method == route.method && overlaps r.segments route.segments)) then
+          (r.method == route.method && overlaps opaqueKeys r.segments route.segments)) then
         throw s!"duplicate name or ambiguous route '{route.name}' at '{route.path}'"
       routes := route :: routes
     | .jsonLines method _ =>
@@ -508,8 +521,10 @@ def Application.lower (app : Application) : Except String IR.Application.Definit
     result ← register result (workflowSymbol doc)
     workflows := workflows.push doc
   checkChildren result dependencies
+  if !app.repository.receipts && app.endpoints.any (· matches .action ..) then
+    throw "HTTP actions require a receipt repository"
   return ⟨⟨app.id, app.revision⟩, app.partition, app.repository, entities, queries, workflows,
-    ← bindings result app.endpoints⟩
+    ← bindings app.repository.receipts result app.endpoints⟩
 
 /-- Check exact declarations, seeds, initializers, workflow contracts and
 route conflicts without a solver. Export additionally verifies transitions.

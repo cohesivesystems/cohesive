@@ -4,7 +4,7 @@
 mod process;
 use super::{
     Check, Plan, Repository,
-    codec::{ApplicationSpec, Endpoint, SubjectCondition},
+    codec::{ApplicationSpec, Endpoint, ErrorBody, RequestBody, SubjectCondition},
     collection, frame, reads, valid_id, validate_path,
 };
 #[cfg(feature = "databases")]
@@ -72,6 +72,11 @@ pub(crate) struct Route {
     pub(crate) get: bool,
     #[cfg(feature = "host")]
     pub(crate) statuses: Vec<u16>,
+    /// Already validated, including all defaults and input rules. None consumes JSON.
+    #[cfg(feature = "databases")]
+    pub(crate) fixed: Option<super::Row>,
+    #[cfg(feature = "databases")]
+    pub(crate) errors: ErrorBody,
 }
 
 /// A verified application catalog with resolved operations and HTTP projections.
@@ -131,12 +136,13 @@ impl Linker {
     }
 }
 
-fn overlaps(a: &str, b: &str) -> bool {
+fn overlaps(a: &str, b: &str, opaque: bool) -> bool {
     let key = |s: &str| matches!(s, "{id}" | "{partition}");
+    let literal = |s: &str| valid_id(s) || opaque && !s.is_empty();
     a.split('/').count() == b.split('/').count()
         && a.split('/')
             .zip(b.split('/'))
-            .all(|(a, b)| a == b || (key(a) && (key(b) || valid_id(b))) || (key(b) && valid_id(a)))
+            .all(|(a, b)| a == b || (key(a) && (key(b) || literal(b))) || (key(b) && literal(a)))
 }
 
 impl Application {
@@ -330,7 +336,7 @@ impl Application {
                 .iter()
                 .filter_map(|endpoint| match endpoint {
                     Endpoint::JsonLines(_, target) => Some((target.id.as_str(), target.revision)),
-                    Endpoint::Http(..) | Endpoint::Decision(..) => None,
+                    Endpoint::Http(..) | Endpoint::Decision(..) | Endpoint::Action(..) => None,
                 })
                 .collect();
             let scope = |target: &Target| {
@@ -420,14 +426,7 @@ impl Application {
         let mut routes: Vec<Route> = Vec::new();
         let mut lines = BTreeMap::new();
         for endpoint in spec.endpoints {
-            let projection = match &endpoint {
-                Endpoint::Decision(_, _, _, _, Some(q)) => {
-                    Projection::Row(linker.resolve(q.clone())?)
-                }
-                Endpoint::Decision(..) => Projection::Decision,
-                _ => Projection::Standard,
-            };
-            match endpoint {
+            let (name, path, target, responses, projection, input, _errors) = match endpoint {
                 Endpoint::JsonLines(name, target) => {
                     if name.is_empty()
                         || lines
@@ -436,66 +435,125 @@ impl Application {
                     {
                         return Err(format!("invalid or duplicate JSON Lines method '{name}'"));
                     }
+                    continue;
                 }
-                Endpoint::Http(name, path, target, responses)
-                | Endpoint::Decision(name, path, target, responses, _) => {
-                    let operation = linker.resolve(target)?;
-                    let action = &linker.ops[operation].action;
-                    let statuses = match action {
-                        Action::Command(plan) => {
-                            super::transitions::statuses(&plan.outcomes, responses)
-                                .map_err(|e| format!("{name}: {e}"))?
-                        }
-                        _ if responses.is_empty() => Vec::new(),
-                        _ => return Err(format!("{name}: only commands accept a response table")),
+                Endpoint::Http(name, path, target, responses) => (
+                    name,
+                    path,
+                    target,
+                    responses,
+                    Projection::Standard,
+                    None,
+                    ErrorBody::Code,
+                ),
+                Endpoint::Decision(name, path, target, responses, query) => {
+                    let projection = match query {
+                        Some(q) => Projection::Row(linker.resolve(q)?),
+                        None => Projection::Decision,
                     };
-                    let get = matches!(action, Action::Query(_));
-                    if let Action::Command(plan) = action {
-                        if let Projection::Row(query) = projection {
-                            if linker.ops[query].root != linker.ops[operation].root
-                                || !matches!(linker.ops[query].action, Action::Query(_))
-                            {
-                                return Err(
-                                    "projected command requires a point read on its root".into()
-                                );
-                            }
-                            collection::check_projection(plan, &statuses)?;
-                        }
-                        validate_path(
-                            "POST",
-                            &path,
-                            projection == Projection::Decision && plan.domain.is_some(),
-                        )?;
-                    } else if projection != Projection::Standard {
-                        return Err("decision endpoint requires a command".into());
-                    } else if get {
-                        validate_path("GET", &path, false)?;
-                    } else if !path
-                        .strip_prefix('/')
-                        .is_some_and(|p| p.split('/').all(valid_id))
-                    {
-                        return Err(format!("invalid literal POST path '{path}'"));
-                    }
-                    if name.is_empty()
-                        || routes
-                            .iter()
-                            .any(|r| r.name == name || (get == r.get && overlaps(&r.path, &path)))
-                    {
-                        return Err(format!(
-                            "duplicate name or ambiguous route '{name}' at '{path}'"
-                        ));
-                    }
-                    routes.push(Route {
-                        projection,
+                    (
                         name,
                         path,
-                        operation,
-                        get,
-                        #[cfg(feature = "host")]
-                        statuses,
-                    });
+                        target,
+                        responses,
+                        projection,
+                        None,
+                        ErrorBody::Code,
+                    )
                 }
+                Endpoint::Action(name, path, target, responses, query, input, errors) => {
+                    if !receipts {
+                        return Err("HTTP actions require a receipt repository".into());
+                    }
+                    (
+                        name,
+                        path,
+                        target,
+                        responses,
+                        Projection::Row(linker.resolve(query)?),
+                        Some(input),
+                        errors,
+                    )
+                }
+            };
+            let operation = linker.resolve(target)?;
+            let action = &linker.ops[operation].action;
+            let statuses = match action {
+                Action::Command(plan) => super::transitions::statuses(&plan.outcomes, responses)
+                    .map_err(|e| format!("{name}: {e}"))?,
+                _ if responses.is_empty() => Vec::new(),
+                _ => return Err(format!("{name}: only commands accept a response table")),
+            };
+            let get = matches!(action, Action::Query(_));
+            let mut _fixed = None;
+            if let Action::Command(plan) = action {
+                if let Projection::Row(query) = projection {
+                    if linker.ops[query].root != linker.ops[operation].root
+                        || !matches!(linker.ops[query].action, Action::Query(_))
+                    {
+                        return Err("projected command requires a point read on its root".into());
+                    }
+                    collection::check_projection(plan, &statuses)?;
+                    #[cfg(feature = "host")]
+                    if creates.contains_key(&operation) {
+                        return Err(format!(
+                            "{name}: projected command requires a present subject"
+                        ));
+                    }
+                    _fixed = match input {
+                        Some(RequestBody::Json) => None,
+                        Some(RequestBody::Fixed(value)) => {
+                            let row = plan
+                                .command_row(value.clone())
+                                .map_err(|_| format!("{name}: invalid fixed command"))?;
+                            if serde_json::Value::Object(plan.command.normalized(row.clone()))
+                                != value
+                            {
+                                return Err(format!("{name}: expected complete fixed command"));
+                            }
+                            Some(row)
+                        }
+                        None if plan.command.0.is_empty() => Some(Vec::new()),
+                        None => return Err("collection command must be empty".into()),
+                    };
+                }
+                validate_path(
+                    "POST",
+                    &path,
+                    projection == Projection::Decision && plan.domain.is_some(),
+                )?;
+            } else if projection != Projection::Standard {
+                return Err("decision endpoint requires a command".into());
+            } else if get {
+                validate_path("GET", &path, false)?;
+            } else if !path
+                .strip_prefix('/')
+                .is_some_and(|p| p.split('/').all(valid_id))
+            {
+                return Err(format!("invalid literal POST path '{path}'"));
             }
+            if name.is_empty()
+                || routes
+                    .iter()
+                    .any(|r| r.name == name || (get == r.get && overlaps(&r.path, &path, receipts)))
+            {
+                return Err(format!(
+                    "duplicate name or ambiguous route '{name}' at '{path}'"
+                ));
+            }
+            routes.push(Route {
+                projection,
+                name,
+                path,
+                operation,
+                get,
+                #[cfg(feature = "host")]
+                statuses,
+                #[cfg(feature = "databases")]
+                fixed: _fixed,
+                #[cfg(feature = "databases")]
+                errors: _errors,
+            });
         }
         #[cfg(feature = "host")]
         if durable

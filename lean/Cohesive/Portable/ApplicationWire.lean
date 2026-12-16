@@ -21,6 +21,9 @@ inductive Endpoint where
   | http : String → String → IR.Ref → List IR.Application.Status → Endpoint
   /-- The final operand is null for a full decision or an exact point read. -/
   | decision : String → String → IR.Ref → List IR.Application.Status → Option IR.Ref → Endpoint
+  /-- Exact command, ordered statuses, success read, request and rejection policy. -/
+  | action : String → String → IR.Ref → List IR.Application.Status → IR.Ref →
+      IR.Application.RequestBody → ErrorBody → Endpoint
   /-- Line-oriented method with no HTTP response policy. -/
   | jsonLines : String → IR.Ref → Endpoint
   deriving Lean.ToJson

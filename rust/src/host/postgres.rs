@@ -30,6 +30,7 @@ fn database(error: sqlx::Error) -> String {
 
 mod cosmos;
 mod deployment;
+mod http;
 pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
 mod concurrency;
@@ -321,7 +322,10 @@ impl PostgresApplication {
 
     /// Commit one initialization under a newly allocated key.
     pub async fn create(&self, method: &str) -> Result<String> {
-        let i = self.app.method(method)?;
+        self.create_at(self.app.method(method)?, method).await
+    }
+
+    async fn create_at(&self, i: usize, method: &str) -> Result<String> {
         if self
             .app
             .receipts

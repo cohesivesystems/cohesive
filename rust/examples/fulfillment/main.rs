@@ -1,5 +1,5 @@
 //! Thin G0 HTTP adapter. Domain decisions and data selection belong to
-//! Examples.Benchmark, queue identity and JSON projections to this host.
+//! Examples.Benchmark. Only queue and composite display routes remain local.
 mod queue;
 mod seed;
 mod views;
@@ -44,29 +44,6 @@ fn failed(reason: String) -> Response {
     fault()
 }
 
-async fn draft(State(h): State<Host>) -> Response {
-    match h.pg.create("draft").await {
-        Ok(id) => reply(Code::CREATED, json!({"id":id})),
-        Err(e) => failed(e),
-    }
-}
-async fn submit(State(h): State<Host>, Path(id): Path<String>) -> Response {
-    match h.pg.command("submit", &id, json!({})).await {
-        Ok(None) => Code::NOT_FOUND.into_response(),
-        Ok(Some(d)) if d["applied"] == true => {
-            reply(Code::OK, json!({"id":id,"status":d["after"]["status"]}))
-        }
-        Ok(Some(d)) => reply(Code::CONFLICT, json!({"code":d["outcome"]})),
-        Err(e) => failed(e),
-    }
-}
-async fn point(h: Host, name: &str, key: String) -> Response {
-    match h.pg.get(name, &key).await {
-        Ok(Some(body)) => reply(Code::OK, body),
-        Ok(None) => Code::NOT_FOUND.into_response(),
-        Err(e) => failed(e),
-    }
-}
 async fn read(h: Host, id: String, view: View) -> Response {
     h.pg.query("details", json!({"orderId":id}))
         .await
@@ -122,11 +99,7 @@ async fn main() -> Result<(), String> {
     pg.verify().await?;
     let queue = queue::Queue::start(pg.clone(), capacity).await?;
     let router = Router::new()
-        .route("/orders", post(draft))
-        .route(
-            "/orders/{id}",
-            get(|State(h), Path(id)| point(h, "order", id)),
-        )
+        .merge(pg.http_router())
         .route(
             "/orders/{id}/details",
             get(|State(h), Path(id)| read(h, id, View::Details)),
@@ -135,11 +108,6 @@ async fn main() -> Result<(), String> {
             "/orders/{id}/availability",
             get(|State(h), Path(id)| read(h, id, View::Availability)),
         )
-        .route(
-            "/inventory/{sku}",
-            get(|State(h), Path(id)| point(h, "stock", id)),
-        )
-        .route("/orders/{id}/submit", post(submit))
         .route("/fulfillment", post(admit))
         .route(
             "/fulfillment/results/{id}",
