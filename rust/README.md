@@ -822,6 +822,82 @@ const candidate = local.preview(snapshot, command);
 const committed = await app.invoke(location.origin, "ready", command);
 ```
 
+For repeated local previews, pin the before-state once and send only commands.
+
+```ts
+const handle = local.pin(snapshot);
+try {
+  const full = handle.preview(command);
+  const { changes, ...decision } = handle.previewDelta(command);
+  const rebuilt = { ...decision, after: { ...snapshot, ...changes } };
+} finally {
+  handle.dispose();
+}
+```
+
+Both calls evaluate against the same immutable row, including after a successful
+decision. Keep the original typed state unchanged when rebuilding. The delta
+contains only changed top-level values and preserves outcome, emissions and
+reference keys. A rejection has empty changes. To preview a different version,
+pin the new state and dispose the old handle. Dropping a JS handle alone leaves
+the row allocated until the instance is collected. Disposal is idempotent in
+TypeScript. It releases the row for reuse without shrinking Wasm linear memory.
+One instance accepts up to 1,024 live handles and 64 MiB total of encoded
+snapshot input. These limits bound retained inputs. Actual heap usage
+also includes row storage, the model, its layout and the mailbox.
+
+The delta path stages only the writes selected by the transition. Guards,
+assignments, branches and emissions read the original snapshot. Once expression
+evaluation finishes, the interpreter swaps the writes into the exclusively
+borrowed row to validate the candidate and resolve its references. It restores
+the old values in reverse order before returning, including on validation or
+encoding errors. Repeated assignments that restore the original value produce
+no change. This saves copies of untouched fields, but a transition writing
+most fields may spend more on the write log than a full copy. Full previews
+and native commits still materialize the candidate row.
+
+Each handle closes over one revision-checked instance. At the raw ABI level
+`pin_v1` reads a JSON state and returns an instance-local numeric ID.
+`resident_v1(id)` and `delta_v1(id)` read a JSON command. `dispose_v1(id)`
+takes no payload. Never transfer IDs between instances. Successful reloads
+invalidate all IDs, while failed loads leave them usable. After a trap,
+discard the instance and all its handles.
+
+### Generated preview codec
+
+JSON is the default. Opt into binary deltas when repeatedly previewing
+the same loaded model.
+
+```ts
+const local = await app.load(wasm, artifact, { binary: true });
+```
+
+The first `previewDelta` requests a versioned layout from `codec_v1()`.
+[Lean](../lean/Cohesive/Portable/RuntimeWire.lean) defines the layout,
+scalar encodings and delta contract. Rust derives one layout per admitted
+plan and shares it across handles. TypeScript checks the revision, protocol
+version, names, kinds and ordinal tables before compiling the readers and
+writers. No dynamic source evaluation or application-specific Wasm is
+required. Never persist these bytes or forward them to another model.
+
+For supported commands, `binary_delta_v1(id)` takes only field values.
+Guests with resident JSON but no binary exports, unsupported shapes such
+as nested collections, omitted defaults and structural errors use JSON.
+A corrupt binary reply fails the call. It is never retried as JSON.
+Pinning, validation, full previews and HTTP still use JSON. With a guest
+predating `pin_v1`, keep using `local.preview(snapshot, command)`.
+
+The v1 codec uses little-endian numbers, one-byte flags, u16 enum positions,
+UTF-8 strings prefixed by u32 byte counts and exactly representable safe
+integers in eight-byte binary64 slots. The reply starts with a rejection
+or acceptance byte (0 or 1), u16 outcome and u16 change count. Each change
+contains an ascending u16 field position and value. A u32 event count
+precedes text or ordered record values. An emitted empty record occupies one
+zero byte so the payload bounds the event count. Nonempty reference contracts use a
+final JSON address map. Tag 2 carries JSON validation issues. Negative
+lengths still indicate UTF-8 diagnostics. The sparse evaluator and input
+rules are shared with the JSON path.
+
 The static preview only runs locally. To use `invoke` in a browser, route the
 declared POST and optional GET paths to the native host on the same origin and forward the
 `x-cohesive-revision` header both ways. The host checks a supplied revision
@@ -852,7 +928,7 @@ crosses the boundary as bytes so JavaScript never reconstructs the signed
 integer literals or the bytes covered by the hash.
 
 [wasm.rs](src/wasm.rs) exposes a synchronous, instance-owned byte buffer and
-three versioned calls for loading, validation and preview. The wrapper copies a request before each call and consumes
+versioned calls for loading, validation, preview and snapshot management. The wrapper copies a request before each call and consumes
 the result immediately. It refreshes views after potential memory growth.
 Use a worker for large or frequent synchronous previews. No external Wasm
 binding library, Lean installation or server is required in the browser.

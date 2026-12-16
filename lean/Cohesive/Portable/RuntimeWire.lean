@@ -126,6 +126,53 @@ structure Decision (Row Events Links Token : Type) where
   references? : Option Links
   deriving ToJson, FromJson
 
+/-- Net difference from an immutable resident snapshot. Applying changes to
+the original row recovers the full Decision, including on rejection. -/
+structure Delta (Changes Events Links Token : Type) where
+  /-- Whether the transition was accepted. -/
+  applied : Bool
+  /-- Only fields whose final value differs. Empty on rejection. -/
+  changes : Changes
+  /-- Same ordered events as the full decision. -/
+  emissions : Events
+  /-- External outcome value. -/
+  outcome : Token
+  /-- Omitted only for external roots. -/
+  references? : Option Links
+  deriving ToJson, FromJson
+
+/-- Internal resident binary protocol, independent of artifact revisions. -/
+def previewVersion : Nat := 1
+
+/-- Positional encodings for a single admitted preview plan. -/
+inductive SlotKind where
+  /-- Exact JavaScript safe integer in a little-endian binary64. -/
+  | integer
+  /-- Single byte, zero or one. -/
+  | flag
+  /-- UTF-8 with a little-endian 32-bit byte count. -/
+  | text
+  /-- Little-endian 16-bit index into the external token list. -/
+  | cases : List String → SlotKind
+  deriving ToJson, FromJson
+
+/-- A private layout bound to the loaded artifact by the codec handshake.
+Slot order is local to this instance and never enters persisted identity. -/
+structure PreviewLayout where
+  /-- Binary protocol version checked before the first request. -/
+  version : Nat
+  /-- All command fields in positional order. -/
+  command : List (String × SlotKind)
+  /-- Full state schema indexed by changed field number. -/
+  state : List (String × SlotKind)
+  /-- Record fields in order, or null for text emissions. -/
+  event : Option (List (String × SlotKind))
+  /-- External tokens indexed by decision ordinal. -/
+  outcomes : List String
+  /-- Null omits references, false means an empty map, true adds a JSON tail. -/
+  references : Option Bool
+  deriving ToJson, FromJson
+
 /-- Snapshot execution takes both named arguments and caller-owned source bags. -/
 structure Snapshot (Args Sources : Type) where
   /-- Named arguments, excluding trusted partition scope. -/

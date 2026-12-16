@@ -13,6 +13,14 @@ const state: State = { Active: false, RemainingBlockers: 0, Label: "pending" };
 
 export async function check(wasm: ArrayBuffer, artifact: ArrayBuffer): Promise<Outcome> {
   const local = await app.load(wasm, artifact);
+  const handle = local.pin(state);
+  const delta = handle.previewDelta(command);
+  const active: boolean | undefined = delta.changes.Active;
+  // @ts-expect-error A sparse projection has no complete row.
+  delta.after;
+  // @ts-expect-error Command fields retain their declared types.
+  handle.previewDelta({ ExpectedBlockers: "0" });
+  handle.dispose();
   const candidate = local.preview(state, command);
   const outcome: Outcome = candidate.outcome;
   // @ts-expect-error Fleet declares no read.

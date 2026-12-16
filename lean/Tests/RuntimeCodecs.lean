@@ -45,6 +45,12 @@ private def vectors : Except String Json := do
   let refs : Std.TreeMap String (Address String) :=
     .ofList [("sku", Address.mk "store/item" 7 "west" "λ")]
   let decision := Decision.mk true row [command] "Reserved" (some refs)
+  let delta := Delta.mk true (∅ : Object) [command] "Reserved" (some refs)
+  let layout : PreviewLayout := ⟨previewVersion,
+    [("item", .text), ("quantity", .integer), ("ok", .flag)],
+    [("sku", .cases ["λ", "μ"])], none, ["Reserved"], some true⟩
+  roundTrip PreviewLayout (toJson layout)
+  roundTrip (Delta Object (List Json) (Std.TreeMap String (Address String)) String) (toJson delta)
   let results : List (QueryResult Json) := [
     .rows [], .rows [toJson row, toJson row], .error (.semantic (.overflow "n")),
     .error (.semantic (.empty "min")), .error (.semantic (.cardinality "one" 2)),
@@ -53,6 +59,7 @@ private def vectors : Except String Json := do
   for result in results do check "query" (toJson result)
   return Json.mkObj [
     ("inputs", toJson codes), ("messages", toJson messages), ("lines", toJson lines), ("decision", toJson decision),
+    ("delta", toJson delta), ("layout", toJson layout),
     ("preview", toJson (Preview.mk row command)), ("validated", toJson (Validated.mk command)),
     ("rejection", toJson (Rejection.mk "Unavailable")), ("queries", toJson results),
     ("snapshot", toJson (Snapshot.mk row (Json.mkObj [("items", toJson [row])]))),
