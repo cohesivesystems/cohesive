@@ -45,18 +45,6 @@ private def observation : Catalog.Observe s k → Wire.Relational.Mode
   | .collect => .collect
   | .existsRow => .exists
 
--- Nested output types are derived again at admission. They are never legal
--- selectors for unchecked scalar equality or direct optional dereference.
-private def resultFields : Shape → Lower Wire.Layout
-  | .nil => pure []
-  | .field name k rest => do
-    let kind ← match k with
-      | .scalar kind => Wire.scalarKind kind
-      | .object child => do pure (Wire.Kind.object (← resultFields child))
-      | .collection child => do pure (Wire.Kind.collection (← resultFields child))
-      | .optional child => do pure (Wire.Kind.optional (← resultFields child))
-    return (name, kind) :: (← resultFields rest)
-
 private def tree : Node a r → Lower (Wire.Relational.Node (List String) Ref)
   | .scan source => pure (.scan source)
   | .filter input pred => return .filter (← tree input) (term pred)
@@ -77,7 +65,7 @@ def Document.toWire (doc : Document) : Except String Wire.Relational.QuerySpec :
   let build : Lower Wire.Relational.QuerySpec := do
     let entities ← d.sources.mapM Wire.entitySpec
     let params ← Wire.fields false d.params
-    let result ← resultFields d.result
+    let result ← Wire.nestedFields d.result
     let plan ← tree d.plan
     return {
       query := doc.target, source := doc.source, requires := requirements,

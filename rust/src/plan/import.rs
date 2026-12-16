@@ -1,11 +1,18 @@
 //! Interpret the complete import contract emitted by Lean. Only the application
 //! supplies scope, key selectors and references. No endpoint needs to expose a root.
 use super::{
-    Bindings, Catalog, Check, Expr, Plan, Row, Shape, Value, application::Application,
-    entities::Entity, infra::ImportPlan, model::enum_catalog, strict::Exact,
+    Bindings, Catalog, Check, Expr, Kind, Plan, Row, Shape, Value,
+    application::Application,
+    entities::Entity,
+    expressions::Read,
+    infra::{ImportField, ImportPlan},
+    model::{Layout, enum_catalog},
+    navigation::Path,
+    strict::Exact,
+    validation::scalar,
 };
 use serde_json::{Value as Json, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 impl Plan {
     pub(super) fn root_entity(&self) -> Check<&Entity> {
@@ -22,7 +29,14 @@ impl Plan {
         }
         let input = &mapping.input;
         let enums = enum_catalog(mapping.enums.clone())?;
-        input.validate(&enums, false)?;
+        input.check_layout(&enums, Layout::Import)?;
+        let mut relations = BTreeMap::new();
+        for (name, row) in &mapping.relations {
+            if name.is_empty() || relations.insert(name, row).is_some() {
+                return Err(format!("empty or duplicate relation '{name}'"));
+            }
+            row.check_layout(&enums, Layout::Import)?;
+        }
         self.state.validate(&enums, false)?;
         for (id, schema) in &self.enums {
             if enums.get(id).is_some_and(|other| other != schema) {
@@ -33,31 +47,51 @@ impl Plan {
             return Err(format!("reserved scope field '{}'", entity.partition));
         }
 
-        // The only lexical binding is the source. Scope is never an operand.
+        // Scope is injected after binding. The right row is unavailable
+        // outside a lookup, including when evaluating its fallback.
         let (partition, _) = self.state.resolve(&entity.partition)?;
         let mut target = self.state.clone();
         target.0.remove(partition);
-        let mut fields = Bindings {
+        let source = Bindings {
             state: input,
             command: &Shape(vec![]),
             enums: &enums,
             arithmetic: true,
-        }
-        .projection("import", mapping.fields.clone(), &target)?;
+        };
+        let mut fields = target.bind_fields("import", mapping.fields.clone(), |field, kind| {
+            use ImportField::*;
+            Ok(match field {
+                Value(expr) => Value(source.checked(expr, kind)?),
+                Single(name, predicate, selection, fallback) => {
+                    let command = relations
+                        .get(&name)
+                        .ok_or_else(|| format!("unknown lookup '{name}'"))?;
+                    let both = Bindings { command, ..source };
+                    Single(
+                        name,
+                        both.checked(predicate, Kind::Flag)?,
+                        both.checked(selection, kind.clone())?,
+                        fallback.map(|e| source.checked(e, kind)).transpose()?,
+                    )
+                }
+            })
+        })?;
         let (identity, _) = target.resolve(&entity.identity)?;
-        if !matches!(fields[identity].1, Expr::Entity(_)) {
+        if !matches!(fields[identity].1, ImportField::Value(Expr::Entity(_))) {
             return Err("import identity must come directly from the source".into());
         }
         fields.insert(
             partition,
             (
                 entity.partition.clone(),
-                Expr::Lit(Value::Text(scope.to_owned())),
+                ImportField::Value(Expr::Lit(Value::Text(scope.to_owned()))),
             ),
         );
         Ok(Prepared {
             collection: mapping.collection.clone(),
-            input: input.clone(),
+            sources: std::iter::once((mapping.collection.clone(), input.clone()))
+                .chain(mapping.relations.clone())
+                .collect(),
             enums,
             fields,
         })
@@ -69,33 +103,95 @@ impl Plan {
 #[derive(Clone)]
 pub(crate) struct Prepared {
     collection: String,
-    input: Shape,
+    sources: Vec<(String, Shape)>,
     enums: Catalog,
-    fields: Vec<(String, Expr<usize>)>,
+    fields: Vec<(String, ImportField<Path>)>,
 }
 
-impl Prepared {
-    fn project(&self, input: Json) -> Check<Row> {
-        let Json::Object(input) = input else {
-            return Err("expected object".into());
-        };
-        // Command normalization intentionally ignores unknown members. An
-        // import must account for every key even when the projection drops it.
-        if input.len() != self.input.0.len()
-            && let Some(extra) = input
-                .keys()
-                .find(|key| !self.input.0.iter().any(|(field, _)| field == *key))
-        {
-            return Err(format!("unexpected field '{extra}'"));
+/// Unlike a command, an import accounts for every member at every depth.
+/// The scalar decoder still owns enum tokens, integer bounds and nulls.
+fn decode(shape: &Shape, raw: Json, enums: &Catalog) -> Check<Row> {
+    let Json::Object(mut obj) = raw else {
+        return Err("expected object".into());
+    };
+    let mut row = Vec::with_capacity(shape.0.len());
+    for (name, kind) in &shape.0 {
+        let raw = obj
+            .remove(name)
+            .ok_or_else(|| format!("missing field '{name}'"))?;
+        let value = match kind {
+            Kind::Object(child) => decode(child, raw, enums).map(Value::Object),
+            _ => scalar(raw, kind, enums).map_err(|(_, why)| why),
         }
-        let source = self.input.read(input, &self.enums)?;
-        self.fields
-            .iter()
-            .map(|(name, expr)| {
-                expr.eval(&source, &[])
-                    .map_err(|why| format!("{name}: {why}"))
-            })
-            .collect()
+        .map_err(|why| format!("{name}: {why}"))?;
+        row.push(value);
+    }
+    if let Some(extra) = obj.keys().next() {
+        return Err(format!("unexpected field '{extra}'"));
+    }
+    Ok(row)
+}
+
+/// Cache pure key equalities per document. A present key with no unique
+/// row marks ambiguity, which matters only if a source actually selects it.
+type Index<'a> = HashMap<&'a Value, Option<&'a Row>>;
+struct Snapshot<'a> {
+    rows: &'a BTreeMap<&'a str, Vec<Row>>,
+    indexes: HashMap<(&'a str, &'a Path), Index<'a>>,
+}
+
+impl<'a> Snapshot<'a> {
+    fn lookup(
+        &mut self,
+        name: &'a str,
+        pred: &'a Expr<Path>,
+        source: &Row,
+    ) -> Check<Option<&'a Row>> {
+        let rows = &self.rows[name];
+        let ambiguous = || format!("ambiguous lookup in '{name}'");
+        if let Expr::Eq(a, b) = pred
+            && let (Expr::Entity(left), Expr::Command(right))
+            | (Expr::Command(right), Expr::Entity(left)) = (&**a, &**b)
+        {
+            let index = self.indexes.entry((name, right)).or_insert_with(|| {
+                let mut index = Index::with_capacity(rows.len());
+                for row in rows {
+                    index
+                        .entry(right.read(row))
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(Some(row));
+                }
+                index
+            });
+            return index
+                .get(left.read(source))
+                .map(|entry| entry.ok_or_else(ambiguous))
+                .transpose();
+        }
+        // For general predicates keep document order and evaluate only the
+        // selected expression after establishing cardinality.
+        let mut found = None;
+        for row in rows {
+            if pred.test(source, row)? && found.replace(row).is_some() {
+                return Err(ambiguous());
+            }
+        }
+        Ok(found)
+    }
+
+    fn evaluate(&mut self, field: &'a ImportField<Path>, source: &Row) -> Check<Value> {
+        match field {
+            ImportField::Value(e) => e.eval(source, &[]),
+            ImportField::Single(name, pred, select, fallback) => {
+                match self.lookup(name, pred, source)? {
+                    Some(row) => select.eval(source, row),
+                    None => fallback
+                        .as_ref()
+                        .ok_or_else(|| format!("missing lookup in '{name}'"))?
+                        .eval(source, &[]),
+                }
+            }
+        }
     }
 }
 
@@ -110,6 +206,8 @@ impl Application {
             return Err("expected one import per entity".into());
         }
         let mut names = BTreeSet::new();
+        let mut layouts = BTreeMap::new();
+        let mut schemas = BTreeMap::new();
         let mut prepared = Vec::with_capacity(mappings.len());
         for (index, mapping) in mappings.iter().enumerate() {
             if mapping.collection.is_empty() || !names.insert(&mapping.collection) {
@@ -120,6 +218,24 @@ impl Application {
                 plan.prepare_import(mapping, &self.partition)
                     .map_err(|why| format!("{}: {why}", mapping.collection))?,
             );
+            for (name, shape) in std::iter::once((&mapping.collection, &mapping.input))
+                .chain(mapping.relations.iter().map(|(name, shape)| (name, shape)))
+            {
+                if layouts
+                    .insert(name, shape)
+                    .is_some_and(|prior| prior != shape)
+                {
+                    return Err(format!("{name}: conflicting import layout"));
+                }
+            }
+            for schema in &mapping.enums {
+                if schemas
+                    .insert(&schema.id, schema)
+                    .is_some_and(|prior| prior != schema)
+                {
+                    return Err(format!("conflicting import enum '{}'", schema.id));
+                }
+            }
             for link in &plan
                 .domain
                 .as_ref()
@@ -153,28 +269,56 @@ impl Application {
         else {
             return Err("expected import object".into());
         };
+        // Decode each named extent exactly once, including unused rows.
+        // Admission established that every consumer agrees on its layout.
+        let mut inputs = BTreeMap::new();
+        for mapping in mappings {
+            for (name, shape) in &mapping.sources {
+                if inputs.contains_key(name.as_str()) {
+                    continue;
+                }
+                let Some(Json::Array(items)) = data.remove(name) else {
+                    return Err(format!("{name}: missing or invalid array"));
+                };
+                let decoded = items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, raw)| {
+                        decode(shape, raw, &mapping.enums)
+                            .map_err(|why| format!("{name}[{i}]: {why}"))
+                    })
+                    .collect::<Check<Vec<_>>>()?;
+                inputs.insert(name.as_str(), decoded);
+            }
+        }
+        if let Some(extra) = data.keys().next() {
+            return Err(format!("unexpected collection '{extra}'"));
+        }
+        let mut snapshot = Snapshot {
+            rows: &inputs,
+            indexes: HashMap::new(),
+        };
         let mut rows = Vec::new();
-
         for (index, mapping) in mappings.iter().enumerate() {
             let plan = self.root(index);
             let domain = plan.domain.as_ref().ok_or("missing import domain")?;
             let name = &mapping.collection;
-            let Some(Json::Array(items)) = data.remove(name) else {
-                return Err(format!("{name}: missing or invalid array"));
-            };
-            for (i, input) in items.into_iter().enumerate() {
+            for (i, source) in inputs[name.as_str()].iter().enumerate() {
                 let row = mapping
-                    .project(input)
-                    .map_err(|why| format!("{name}[{i}]: {why}"))?;
+                    .fields
+                    .iter()
+                    .map(|(field, expr)| {
+                        snapshot
+                            .evaluate(expr, source)
+                            .map_err(|why| format!("{name}[{i}]: {field}: {why}"))
+                    })
+                    .collect::<Check<Row>>()?;
                 if !plan.safe(&row) {
                     return Err(format!("{name}[{i}]: invalid stored key or state"));
                 }
                 let key = domain.key(&row).1.to_owned();
                 rows.push((plan, domain, name, i, key, row));
             }
-        }
-        if let Some(extra) = data.keys().next() {
-            return Err(format!("unexpected collection '{extra}'"));
         }
         let mut keys = BTreeSet::new();
         for (plan, _, name, i, key, _) in &rows {
@@ -228,6 +372,122 @@ mod tests {
                 Some(json!(app.partition))
             );
             assert_eq!(body, target);
+        }
+    }
+
+    #[test]
+    fn validate_complete_snapshot_and_require_unique_matches() {
+        let (app, mappings, input, _) = fixture();
+        let sale = &input["sales"][0];
+        let rate = &input["rates"][0];
+        for (key, value, reason) in [
+            (
+                "sales",
+                json!([]),
+                "lines[0]: orderId: missing lookup in 'sales'",
+            ),
+            ("sales", json!([sale, sale]), "orderId: ambiguous lookup"),
+            ("rates", json!([rate, rate]), "quantity: ambiguous lookup"),
+            (
+                "sales",
+                json!([{"key":null}]),
+                "sales[0]: key: expected object",
+            ),
+            (
+                "sales",
+                json!([{"key":{"number":"O","typo":0}}]),
+                "key: unexpected field 'typo'",
+            ),
+            ("sales", json!([{"key":{}}]), "key: missing field 'number'"),
+            (
+                "rates",
+                json!([rate, {"code":"unused","extra":null}]),
+                "rates[1]: extra: Null",
+            ),
+            (
+                "rates",
+                json!([{"code":"X","extra":i64::MAX}]),
+                "quantity: signed 64-bit addition overflow",
+            ),
+        ] {
+            let mut changed = input.clone();
+            changed[key] = value;
+            let error = app
+                .import_rows(&mappings, &serde_json::to_vec(&changed).unwrap())
+                .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        let mut empty = input;
+        empty["lines"] = json!([]);
+        empty.as_object_mut().unwrap().remove("rates");
+        assert!(
+            app.import_rows(&mappings, &serde_json::to_vec(&empty).unwrap())
+                .unwrap_err()
+                .contains("rates: missing or invalid array")
+        );
+    }
+
+    #[test]
+    fn reject_forged_lookup_bindings_before_execution() {
+        let (app, _, _, _) = fixture();
+        let original: Json = serde_json::from_str(include_str!("import_vectors.json")).unwrap();
+        let lookup = &original[0][2]["fields"][1][1];
+        for (pointer, replacement, reason) in [
+            ("/fields/0/1", lookup.clone(), "identity must come directly"),
+            ("/fields/1/1/single/0", json!("other"), "unknown lookup"),
+            ("/fields/1/1/single/1", json!({"lit":1}), "expected Flag"),
+            (
+                "/fields/1/1/single/2",
+                json!({"command":["key","missing"]}),
+                "unknown field",
+            ),
+            (
+                "/fields/3/1/single/3",
+                json!({"command":["extra"]}),
+                "unknown field",
+            ),
+            (
+                "/relations/0/1",
+                json!([["key",{"object":[["number","text"],["extra","flag"]]}]]),
+                "conflicting import layout",
+            ),
+            ("/relations/1/0", json!("sales"), "duplicate relation"),
+        ] {
+            let mut plans = original[0].clone();
+            *plans[2].pointer_mut(pointer).unwrap() = replacement;
+            let plans: Vec<ImportPlan> = serde_json::from_value(plans).unwrap();
+            let error = app
+                .prepare_imports(&plans)
+                .err()
+                .expect("bad import admitted");
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn general_predicate_and_key_index_agree_on_matches_and_ambiguity() {
+        let (app, indexed, input, _) = fixture();
+        let (mut plans, _): (Vec<ImportPlan>, Json) =
+            serde_json::from_str(include_str!("import_vectors.json")).unwrap();
+        for (_, field) in &mut plans[2].fields {
+            if let ImportField::Single(_, pred, _, _) = field {
+                *pred = Expr::Both(
+                    Box::new(pred.clone()),
+                    Box::new(Expr::Lit(Value::Flag(true))),
+                );
+            }
+        }
+        let scanned = app.prepare_imports(&plans).unwrap();
+        let mut duplicate = input.clone();
+        duplicate["rates"] = json!([input["rates"][0], input["rates"][0]]);
+        let mut missing = input.clone();
+        missing["sales"] = json!([]);
+        for document in [input, duplicate, missing] {
+            let bytes = serde_json::to_vec(&document).unwrap();
+            assert_eq!(
+                app.import_rows(&indexed, &bytes),
+                app.import_rows(&scanned, &bytes)
+            );
         }
     }
 

@@ -78,13 +78,28 @@ def api : Application :=
 
 def db := { database with connection := "jobsDb" }
 
+abbrev Balance := shape { onHand : integer, held : integer }
+abbrev Product := shape { code : text, externalId : text, stock : object Balance }
+abbrev ProductCatalog := shape { products : collection Product }
+abbrev ImportedLine := shape { id : text, orderId : text, product : text, quantity : integer }
+
+def resolveLine : MultiEnrichment ImportedLine ProductCatalog (Storage.importShape Reservation) :=
+  enrichment {
+    select {
+      id := source.id, orderId := source.orderId,
+      sku := lookup from products on source.product == lookup.externalId
+        expect exactlyOne select lookup.code,
+      quantity := source.quantity, released := false
+    }
+  }
+
 def main : IO Unit := (realize api { localInfra with
   resources := [.postgres db]
   imports := [
-    Storage.seedFrom "lines" Reservation initialLine,
+    Storage.seedWith "lines" Reservation resolveLine,
     Storage.seedFrom "products" InventoryItem
-      (input := shape { code : text, onHand : integer, held : integer })
-      (mapping { sku := source.code, available := source.onHand - source.held }),
+      (input := Product)
+      (mapping { sku := source.code, available := source.stock.onHand - source.stock.held }),
     Storage.seedFrom "sales" Order ]
   processes := .postgres db
   admission := { capacity := 1 } }).exportVerified
@@ -231,19 +246,25 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         artifact = compile_client(tmp, args.bin.resolve() / "cohesive")
+        product = dict(code="X", externalId="ext1", stock=dict(onHand=5, held=2))
         seed = dict(sales=[dict(id="A", status="Draft"), dict(id="Café /?#", status="Draft"),
                            dict(id="B", status="Submitted")],
-                    products=[dict(code="X", onHand=5, held=2)],
-                    lines=[dict(id="seeded", orderId="B", sku="X", quantity=1)])
+                    products=[product],
+                    lines=[dict(id="seeded", orderId="B", product="ext1", quantity=1)])
         with temporary_postgres("postgres:17-alpine") as (url, sql):
-            # A valid source can still overflow or produce an invalid entity.
-            # Even the earlier sales must remain unwritten in either case.
-            for count, held, reason in [(0, 1, b"invalid stored"), (-(2**63), 1, b"subtraction overflow")]:
+            # Failure in a later mapping cannot leave earlier rows or tables behind.
+            for products, reason in [
+                ([dict(product, stock=dict(onHand=0, held=1))], b"invalid stored"),
+                ([dict(product, stock=dict(onHand=-(2**63), held=1))], b"subtraction overflow"),
+                ([dict(product, stock=dict(onHand=1))], b"missing field 'held'"),
+                ([], b"lines[0]: sku: missing lookup"),
+                ([product, dict(product, code="Y")], b"lines[0]: sku: ambiguous lookup"),
+            ]:
                 bad = tmp / "invalid.json"
-                bad.write_text(json.dumps(dict(seed, products=[dict(code="X", onHand=count, held=held)])))
+                bad.write_text(json.dumps(dict(seed, products=products)))
                 result = subprocess.run([args.host, "seed", artifact, bad], timeout=10, capture_output=True,
                                         env=dict(os.environ, COHESIVE_RESOURCE_jobsDb=url, COHESIVE_SETUP="1"))
-                assert result.returncode and b"products[0]" in result.stderr and reason in result.stderr, result.stderr
+                assert result.returncode and reason in result.stderr, result.stderr
                 assert sql("SELECT to_regnamespace('cohesive') IS NULL;") == "t"
             with serve(args, tmp, url, seed, artifact, crash=True, coordinator="jobsDb") as base:
                 assert send(base, "GET", "/jobs/B/summary", 200) == dict(

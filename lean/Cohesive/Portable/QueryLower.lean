@@ -11,7 +11,7 @@ intermediate layout, including columns later hidden by another projection.
 namespace Cohesive.Portable.IR.Query
 
 private def term (e : Expr l r (.scalar k)) : Lower (Term k) :=
-  Expression.lower (fun p => pure (.left p.segments)) (fun p => pure (.right p.segments)) useEnum e
+  Expression.paths useEnum e
 
 private def nested : Expr l r k → Lower Field
   | .left p => pure (.left p.segments)

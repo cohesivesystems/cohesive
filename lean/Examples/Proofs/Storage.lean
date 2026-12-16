@@ -121,6 +121,27 @@ private abbrev Sale := shape { number : text }
   (mapping { sku := source.code, available := 9223372036854775808 }) ::
   [seedFrom "sales" Order, seedFrom "items" Reservation initialLine])
 
+-- Catalog labels refer to raw document arrays, including other roots.
+private abbrev Labels := shape { inventory : collection Sale }
+private def byLabel : MultiEnrichment Sale Labels (importShape Order) := enrichment {
+  select { id := source.number, status := lookup from inventory on source.number == lookup.number
+    expect exactlyOne select .draft }
+}
+#guard !checkImports (seedWith "sales" Order byLabel :: localInfra.imports.drop 1)
+#guard checkImports (seedWith "sales" Order byLabel ::
+  [seedFrom "stock" InventoryItem, seedFrom "items" Reservation initialLine])
+
+-- A matched row cannot decide a root identity, even if there is exactly one.
+private def byLookup : MultiEnrichment Sale Labels (importShape Order) := enrichment {
+  select { id := lookup from inventory on source.number == lookup.number
+    expect exactlyOne select lookup.number, status := .draft }
+}
+#guard !checkImports (seedWith "sales" Order byLookup ::
+  [seedFrom "stock" InventoryItem, seedFrom "items" Reservation initialLine])
+#guard !checkImports (seedFrom "sales" Order
+  (input := shape { number : text, ignored : collection Sale })
+  (mapping { id := source.number, status := .draft }) :: localInfra.imports.drop 1)
+
 -- The target includes all fields except scope, in entity order.
 example : True := by
   fail_if_success

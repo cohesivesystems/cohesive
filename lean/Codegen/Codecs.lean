@@ -93,7 +93,7 @@ private def realizationNames : List Name :=
    ``Cohesive.Realization.Rejection, ``Cohesive.Realization.HttpSpec]
 
 private def infraNames : List Name :=
-  [``Cohesive.Storage.ImportPlan,
+  [``Cohesive.Storage.ImportField, ``Cohesive.Storage.ImportPlan,
    ``Cohesive.Storage.Component, ``Cohesive.Realization.Cosmos, ``Cohesive.Infra.Resource, ``Cohesive.Infra.Placement,
    ``Cohesive.Infra.Obligation, ``Cohesive.Infra.Strategy, ``Cohesive.Infra.Witness,
    ``Cohesive.Infra.ItemRule, ``Cohesive.Infra.Check, ``Cohesive.Infra.Rule, ``Cohesive.Infra.Decision,
@@ -235,7 +235,7 @@ private def recordFields (env : Environment) (info : InductiveVal) : MetaM (Arra
       -- priority interval previously accepted for durable child waits.
       if info.name == ``Process.Clause && field == `priority && type.isConstOf ``Int then
         return some "i128"
-      -- Input Shape deliberately excludes inferred optional/object fields.
+      -- Input Shape deliberately excludes inferred optional fields.
       -- Compare the complete claim with the inferred output at admission.
       if info.name == ``Wire.Relational.QuerySpec && field == `result && type.isConstOf ``Wire.Layout then
         return some "serde_json::Value"
@@ -294,7 +294,7 @@ private def variant (parent ctor : Name) : MetaM String := do
     if ctor == ``Transition.Trigger.nullValue then Wire.triggerTag .nullValue
     else if ctor == ``Transition.Trigger.missing then Wire.triggerTag .missing
     else ctor.getString!
-  let outputOnly := ctor == ``Wire.Kind.object || ctor == ``Wire.Kind.optional
+  let outputOnly := ctor == ``Wire.Kind.optional
   let attr := if outputOnly then ", skip_deserializing" else ""
   let annotation :=
     -- Only the semantic arm delegates to the catalog's existing tagged
@@ -380,7 +380,8 @@ private def declaration (n : Name) : MetaM String := do
     else if n == ``Wire.Journal.Pending then "#[serde(untagged, deny_unknown_fields)]\n"
     else if nativeName n then "#[serde(deny_unknown_fields)]\n" else ""
   let reader ← if token then tokenReader n ctors else pure ""
-  return derives n ++ attr ++ "pub(crate) enum " ++ name ++ " {\n" ++
+  let vis := if n == ``Cohesive.Storage.ImportField then "pub(in crate::plan)" else "pub(crate)"
+  return derives n ++ attr ++ vis ++ " enum " ++ name ++ " {\n" ++
     String.intercalate "\n" (← ctors.mapM (variant n)) ++ "\n}\n" ++ reader
 
 -- Frame syntax and bounds cross the same generation boundary as JSON fields.

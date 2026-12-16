@@ -37,28 +37,39 @@ impl Read for usize {
     }
 }
 
+impl Shape {
+    /// Bind named expressions in contract order. Each projection supplies
+    /// its lexical environment and field-specific cardinality rules.
+    pub(super) fn bind_fields<A, B>(
+        &self,
+        role: &str,
+        fields: Vec<(String, A)>,
+        bind: impl Fn(A, Kind) -> Check<B>,
+    ) -> Check<Vec<(String, B)>> {
+        if fields.len() != self.0.len() {
+            return Err(format!("{role} field count does not match contract"));
+        }
+        let mut bound = Vec::with_capacity(fields.len());
+        for ((name, expr), (expected, kind)) in fields.into_iter().zip(&self.0) {
+            if &name != expected {
+                return Err(format!("{role}: expected field '{expected}', got '{name}'"));
+            }
+            let expr = bind(expr, kind.clone()).map_err(|e| format!("{role}.{name}: {e}"))?;
+            bound.push((name, expr));
+        }
+        Ok(bound)
+    }
+}
+
 impl Bindings<'_> {
-    /// Resolve all output slots once for events, interaction records and imports.
+    /// Resolve all output slots once for events and interaction records.
     pub(super) fn projection(
         &self,
         role: &str,
         fields: Vec<(String, Expr<String>)>,
         shape: &Shape,
     ) -> Check<Vec<(String, Expr<usize>)>> {
-        if fields.len() != shape.0.len() {
-            return Err(format!("{role} field count does not match contract"));
-        }
-        let mut bound = Vec::with_capacity(fields.len());
-        for ((name, expr), (expected, kind)) in fields.into_iter().zip(&shape.0) {
-            if &name != expected {
-                return Err(format!("{role}: expected field '{expected}', got '{name}'"));
-            }
-            let expr = self
-                .checked(expr, kind.clone())
-                .map_err(|e| format!("{role}.{name}: {e}"))?;
-            bound.push((name, expr));
-        }
-        Ok(bound)
+        shape.bind_fields(role, fields, |expr, kind| self.checked(expr, kind))
     }
 
     pub(super) fn checked<F: Field>(&self, e: Expr<F>, kind: Kind) -> Check<Expr<F::Slot>> {

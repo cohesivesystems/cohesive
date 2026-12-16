@@ -246,7 +246,7 @@ cohesive build Examples/BenchmarkApplication.lean application.cohesive
 cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
 ```
 
-The generic database host requires a `postgres-serial/7` deployment. Rebuild
+The generic database host requires a `postgres-serial/8` deployment. Rebuild
 bundles with `bash rust/package.sh` and initialize fresh disposable stores.
 This profile carries [ordered partition components](../../../lean/design/Storage.md#executable-partitions).
 The durable example stores inventory by SKU and reservations by a tuple of
@@ -364,22 +364,53 @@ imports := [
   seedFrom "reservations" Reservation initialLine]
 ```
 
-An inline mapping can rename a key and calculate a field. In the
-[alternate HTTP test](workflow_http.py), five units on hand with two held
-become three available. Replace the inventory entry above with
+The [alternate HTTP test](workflow_http.py) imports nested stock counts and
+resolves an external product reference to a SKU from the same document.
+Both imports use the raw `products` shape. The line declaration can come first.
 
 ```lean
-seedFrom "products" InventoryItem
-  (input := shape { code : text, onHand : integer, held : integer })
-  (mapping { sku := source.code, available := source.onHand - source.held })
+abbrev Balance := shape { onHand : integer, held : integer }
+abbrev Product := shape { code : text, externalId : text, stock : object Balance }
+abbrev ProductCatalog := shape { products : collection Product }
+abbrev ImportedLine := shape { id : text, orderId : text, product : text, quantity : integer }
+
+def resolveLine : MultiEnrichment ImportedLine ProductCatalog (importShape Reservation) :=
+  enrichment {
+    select {
+      id := source.id, orderId := source.orderId,
+      sku := lookup from products on source.product == lookup.externalId
+        expect exactlyOne select lookup.code,
+      quantity := source.quantity, released := false
+    }
+  }
+
+imports := [
+  seedWith "lines" Reservation resolveLine,
+  seedFrom "products" InventoryItem (input := Product)
+    (mapping { sku := source.code, available := source.stock.onHand - source.stock.held }),
+  seedFrom "sales" Order ]
 ```
+
+For a product with five units on hand and two held, inventory starts at
+three. A missing product or a second matching product rejects the document.
+A catalog can also declare lookup-only arrays. For a field with an explicit
+default, the [Lean fixture](../../../lean/Tests/ImportCodecs.lean) uses
+
+```lean
+quantity := lookup from rates on lookup.code == source.code
+  expect atMostOne select source.units + lookup.extra otherwise source.units
+```
+
+The fallback runs only on zero matches. Even identical duplicate matches
+fail. See [relational imports](../../../lean/design/Storage.md#relational-imports)
+for layout rules and lookup costs.
 
 Use `[]` for an empty collection. Omit the entire declaration to disable
 file import. All source fields are required, even if a projection ignores
 them. Extra input members fail validation. The identity must read a source
-field directly. The partition is absent from both layouts and always comes
+field directly, including a nested path. The partition always comes
 from the application. A projection supplies each remaining field exactly
-once in entity order. Flat scalar inputs support enum cases, checked integer
+once in entity order. Scalar expressions support enum cases, checked integer
 addition and subtraction, comparisons and short-circuit Boolean expressions.
 Each evaluated intermediate must fit a signed 64-bit integer.
 
@@ -554,7 +585,7 @@ invocation IDs. Do not infer cross-restart HTTP deduplication from step replay.
 ## Qualification still open
 
 The public run exercises HTTP behavior. It does not register a scored condition.
-Only offline fixture import remains domain-specific in the Rust example.
+The generic host gets its fixture mappings from the Lean deployment.
 Follow-up work includes generated entity bindings, a pinned SDK and image digest,
 an isolated editable application outside the SDK source tree and qualification
 with the evaluation maintainers. Keep benchmark materials outside that workspace.

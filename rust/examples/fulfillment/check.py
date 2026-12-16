@@ -236,11 +236,11 @@ def main():
                 (lambda m: m[0]["fields"].pop(), b"field count"),
                 (lambda m: m[0]["input"].append(["id", "text"]), b"duplicate field"),
                 (lambda m: m[0]["input"].append(["partition", "text"]), b"reserved scope"),
-                (lambda m: m[0]["fields"][0][1].update(entity="status"), b"expected Text"),
-                (lambda m: m[0]["fields"][0].__setitem__(1, {"lit": "A"}), b"directly from the source"),
-                (lambda m: m[0]["fields"][0].__setitem__(1, {"command": "id"}), b"unknown field"),
+                (lambda m: m[0]["fields"][0][1]["value"].update(entity=["status"]), b"expected Text"),
+                (lambda m: m[0]["fields"][0].__setitem__(1, {"value": {"lit": "A"}}), b"directly from the source"),
+                (lambda m: m[0]["fields"][0].__setitem__(1, {"value": {"command": ["id"]}}), b"unknown field"),
                 (lambda m: m[0]["enums"][0].update(revision=99), b"conflicting import enum"),
-                (lambda m: m[2]["fields"][-1][1].update(lit="false"), b"expected Flag"),
+                (lambda m: m[2]["fields"][-1][1]["value"].update(lit="false"), b"expected Flag"),
             ]:
                 forged = variant("forged", lambda i: edit(i["imports"]))
                 error = refuse("inspect-infra", artifact=forged)

@@ -1,6 +1,6 @@
 import Cohesive.Portable.EntityLower
 import Cohesive.Portable.TransitionJson
-import Cohesive.Relations.Mapping
+import Cohesive.Relations.MultiEnrichment
 
 /-!
 # Entity storage
@@ -207,8 +207,8 @@ where
       if some name == entity.partition.directName then rest
       else .field name kind (omitScope rest)
 
-/-- One required array. Use ordinary relational mappings so the same source
-can be evaluated, composed and proved correct independently of deployment. -/
+/-- One required array. The catalog names other raw arrays in the same
+document. No expression can read a projected row or a live repository. -/
 structure Import where
   /-- Exact entity schema, retained through deployment linking. -/
   {schema : Schema}
@@ -218,20 +218,40 @@ structure Import where
   entity : Entity schema
   /-- Shape of one input object, before projection. -/
   input : Shape
-  /-- Total projection in the target's field order, excluding scope. -/
-  project : Mapping input (importShape entity)
+  /-- Named collections available to this projection. -/
+  catalog : Shape
+  /-- Fields in target order, excluding trusted scope. -/
+  project : MultiEnrichment input catalog (importShape entity)
+
+/-- Seed using single-row lookups over a typed catalog of document arrays.
+A missing match requires an explicit fallback. Multiple matches always fail. -/
+def seedWith (collection : String) (entity : Entity s) {input catalog : Shape}
+    (project : MultiEnrichment input catalog (importShape entity)) : Import :=
+  { collection, entity, input, catalog, project }
 
 /-- Import rows from a named array. With no explicit source or projection
 the input has the target's non-scope fields and uses the identity mapping. -/
 def seedFrom (collection : String) (entity : Entity s)
     {input : Shape}
     (project : Mapping input (importShape entity) := by exact Mapping.identity _) : Import :=
-  { collection, entity, input, project }
+  seedWith collection entity (values project)
+where
+  values : {t : Shape} → Mapping input t → MultiEnrichment input .nil t
+    | _, .nil => .nil
+    | _, .cons v rest => .cons (.value v) (values rest)
 
 open scoped Portable.Wire
 
-/-- Portable, closed projection on a single required input row. The existing
-expression codec uses the left binding for the source and no right binding. -/
+/-- A lookup introduces a second lexical binding only in its predicate
+and selected expression. Paths retain segment boundaries in both bindings. -/
+inductive ImportField (F : Type) where
+  /-- A source-only expression. -/
+  | value : Wire.Expr F → ImportField F
+  /-- Relation name, predicate, selection and optional source-only fallback. -/
+  | single : String → Wire.Expr F → Wire.Expr F → Option (Wire.Expr F) → ImportField F
+  deriving Lean.ToJson
+
+/-- Portable projection over required records in a fresh import document. -/
 structure ImportPlan where
   /-- Required JSON array. -/
   collection : String
@@ -239,32 +259,68 @@ structure ImportPlan where
   subject : IR.Ref
   /-- Ordered source layout, including required but unprojected members. -/
   input : Wire.Layout
+  /-- Required lookup arrays and their raw row layouts. -/
+  relations : List (String × Wire.Layout)
   /-- Exact enum schemas for this mapping, including literal-only dependencies. -/
   enums : List EnumSchema
   /-- Target fields in declaration order, excluding trusted scope. -/
-  fields : List (String × Wire.Expr String)
+  fields : List (String × ImportField (List String))
   deriving Lean.ToJson
 
-private def Import.lower (i : Import) : Except String ImportPlan := do
+private def operand (e : Expr l r (.scalar k)) : IR.Lower (Wire.Expr (List String)) := do
+  return Wire.expression Wire.selection (← IR.Expression.paths IR.useEnum e)
+
+private def columns : {t : Shape} → MultiEnrichment s c t →
+    IR.Lower (List (String × ImportField (List String)))
+  | .nil, .nil => pure []
+  | .field name (.scalar _) _, .cons v rest => do
+    let field ← match v with
+      | .value e => ImportField.value <$> operand e
+      | .single rel pred e fallback => do
+        pure (ImportField.single (← IR.direct rel) (← operand pred) (← operand e)
+          (← fallback.mapM operand))
+    return (name, field) :: (← columns rest)
+  | _, _ => throw "import targets must be scalar"
+
+private def relations : Shape → Except String (List (String × Shape))
+  | .nil => pure []
+  | .field name (.collection row) rest => return (name, row) :: (← relations rest)
+  | .field name _ _ => throw s!"{name}: expected a lookup collection"
+
+private def required : Shape → IR.Lower Unit
+  | .nil => pure ()
+  | .field _ (.scalar _) rest => required rest
+  | .field _ (.object child) rest => do required child; required rest
+  | .field name _ _ => throw s!"{name}: expected a scalar or required record"
+
+private def Import.lower (i : Import) (sources : List (String × Shape)) : Except String ImportPlan := do
   let build : IR.Lower ImportPlan := do
     let scope ← IR.direct i.entity.partition
     let identity ← IR.direct i.entity.identity
     if i.input.names.contains scope then throw s!"reserved scope field '{scope}'"
     IR.checkNames i.input
-    let input ← Wire.fields false i.input
+    IR.checkNames i.catalog
+    required i.input
+    let input ← Wire.nestedFields i.input
+    let lookups ← sources.mapM fun (name, row) => do
+      required row
+      pure (name, ← Wire.nestedFields row)
     IR.admit false (importShape i.entity)
-    let fields := Wire.columns (← IR.Transition.recordFields i.project.record)
-    unless fields.any (fun (name, expr) => name == identity && (expr matches .entity _)) do
+    let fields ← columns i.project
+    unless fields.any (fun (name, expr) => name == identity && (expr matches .value (.entity _))) do
       throw "import identity must come directly from the source"
-    return ⟨i.collection, ⟨i.entity.id, i.entity.revision⟩, input, (← get).toList.map Prod.snd, fields⟩
+    return ⟨i.collection, ⟨i.entity.id, i.entity.revision⟩, input, lookups,
+      (← get).toList.map Prod.snd, fields⟩
   return (← build.run {} |>.mapError (fun err => s!"{i.collection}: {err}")).1
 
-/-- An import is optional. When enabled, require a bijection between named
-collections and declared roots so omitted data cannot mean an empty store. -/
+/-- Each root needs one distinct source array when imports are enabled.
+Additional lookup arrays are allowed. All uses of a name share one layout. -/
 def planImports (app : Application) (imports : List Import) : Except String (List ImportPlan) := do
   if imports.isEmpty then return []
   unless imports.length == app.entities.length do throw "expected one import per entity"
   let mut plans : Array ImportPlan := #[]
+  let mut layouts : Std.TreeMap String Shape := {}
+  let mut enums : Std.TreeMap String EnumSchema := {}
   for m in app.entities do
     let .declared entity refs := m.root | throw "expected declared import root"
     for ref in refs do
@@ -279,7 +335,14 @@ def planImports (app : Application) (imports : List Import) : Except String (Lis
     let actual ← (contract i.entity).mapError (fun e => (Lean.toJson e).compress)
     unless expected == actual do
       throw s!"{i.collection}: conflicting import contract"
-    plans := plans.push (← i.lower)
+    let sources ← relations i.catalog
+    let plan ← i.lower sources
+    for (name, row) in (i.collection, i.input) :: sources do
+      if let some prior := layouts.get? name then
+        unless prior == row do throw s!"{name}: conflicting import layout"
+      layouts := layouts.insert name row
+    enums := (← (plan.enums.forM IR.useEnum).run enums).2
+    plans := plans.push plan
   return plans.toList
 
 end Cohesive.Storage

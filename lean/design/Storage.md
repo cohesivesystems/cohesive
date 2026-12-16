@@ -109,7 +109,7 @@ row check, lock identity and storage pin even for an identity-only route.
 A separate full decision route can carry a path partition. This model
 does not authenticate callers.
 
-The `postgres-serial/7` deployment carries the ordered components on each
+The `postgres-serial/8` deployment carries the ordered components on each
 explicit placement. A default coordinator scope route can be omitted.
 The [generated codec](../Codegen/Codecs.lean) projects the same closed
 component type and arity limit into Rust. The [host](../../rust/src/plan/realization.rs)
@@ -140,7 +140,7 @@ and Cosmos observations may be from different instants.
 ## Import projections
 
 The [fresh-store importer](../../rust/examples/fulfillment/README.md#declare-the-import)
-uses `Mapping input (importShape entity)`. Removing the partition from the
+accepts `Mapping input (importShape entity)` through `seedFrom`. Removing the partition from the
 target makes an authored scope assignment ill-typed. The default is
 `Mapping.identity`. Named mappings can be composed with `Mapping.compose`
 and run on sample rows with `Mapping.apply`. The [differential fixtures](../Tests/ImportCodecs.lean)
@@ -156,13 +156,48 @@ expressions to input slots once at deployment admission. It uses the same
 expression codec, type checker and evaluator as event and interaction
 projections. Source rows are immutable and independent. Missing inputs,
 invalid enums or arithmetic overflow reject the whole import before writes.
-Nested inputs, relational lookups and partial observations are outside
-this flat profile.
 
-Rebuild deployments for `postgres-serial/7`. Replace earlier `.fromKey`
-and `.set` overrides with a complete mapping over the actual input shape.
-The deployment digest covers that shape, its enum contracts and the ordered
-expressions. Changing an import has no effect on already installed rows.
+### Relational imports
+
+`seedWith` takes a [MultiEnrichment](../Cohesive/Relations/MultiEnrichment.lean).
+The source and every catalog entry describe **raw arrays in one document**.
+A catalog may use another root's source, the same root's source or a
+supplemental array that creates no entities. Declare the same ordered shape
+and enum contracts wherever a name recurs. Each root still needs its own
+source. Reading raw data keeps forward and cyclic dependencies independent
+of projection order. A lookup never invokes a query endpoint or opens a
+database connection.
+
+- Select required nested records with ordinary paths. Their segment lists
+  survive lowering, including when a mapping copies a record before
+  a second mapping reads a field from it. Identity must be a direct read
+  from the source. Scope always comes from the application.
+- `expect exactlyOne` fails on zero matches. `expect atMostOne` evaluates
+  its source-only fallback on zero matches. Both reject two occurrences,
+  even equal rows. Only the selected expression runs. Entity references
+  still require a matching **projected** address in the fresh store.
+- Rust decodes each declared array once, including unreferenced rows.
+  It indexes direct path equality in either orientation once per lookup
+  key and document. Other predicates scan in document order for each source
+  row, which can cost the product of the two array sizes. Size the input
+  for the whole document, decoded rows, indexes and projected state.
+  This profile has no streaming or automatic truncation.
+
+The C# [migration reference](../../src/Cohesive.Relations/Migrations/MigrationReference.cs)
+and [mapping tests](../../src/Cohesive.Relations.Tests/SchemaMappingTests.cs)
+use complete relationship extents and reject gaps in required paths.
+The [materialization tests](../../src/Cohesive.Tests/Storage/MaterializationCurrentStateEnrichmentTests.cs)
+exercise shared keys and stable source order. Here a finite file supplies
+those extents. The Lean catalog binds row shapes directly, without a
+versioned migration graph, a repository reader, or the C# migration root
+limit. Optional input records, nested lists, collection-valued results
+and partially observed extents remain outside this profile. Stored entity
+fields stay scalar.
+
+Rebuild deployments for `postgres-serial/8`. Existing `seedFrom` source
+still works. The deployment digest now covers path segments, catalog
+layouts, predicates, selections and fallbacks. Changing the projection
+does not migrate installed rows.
 
 ## Reconciliation with C# and Aspire First
 

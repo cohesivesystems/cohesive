@@ -1,6 +1,6 @@
 import Cohesive.Portable
 
-/-! Executable codec vectors, including wire widths and inferred-only layouts.
+/-! Executable codec vectors, including wire widths and inferred query layouts.
 The Rust tests consume this output without a Lean runtime dependency. -/
 open Cohesive Cohesive.Portable
 open Lean (Json toJson)

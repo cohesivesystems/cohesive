@@ -10,8 +10,8 @@ field pairs. Rust projects these declarations into its Serde types.
 namespace Cohesive.Portable.Wire
 open Lean (Json toJson)
 
-/-- One slot on the wire. Only query inference can produce object or
-optional slots. Input layouts pass through `IR.layout` before encoding. -/
+/-- One slot on the wire. Imports admit required records. Only query
+inference can produce optional slots. -/
 inductive Kind where
   /-- JSON boolean. -/
   | flag
@@ -23,7 +23,7 @@ inductive Kind where
   | «enum» (id : String)
   /-- Ordered collection of rows. -/
   | collection (fields : List (String × Kind))
-  /-- Required result of a scalar subquery. -/
+  /-- Required record from an import or scalar subquery. -/
   | object (fields : List (String × Kind))
   /-- Matched row or absence from an outer join. -/
   | optional (fields : List (String × Kind))
@@ -60,6 +60,17 @@ def scalarKind : Scalar → IR.Lower Kind
 /-- Shared layout for declared rows, commands and workflow parameters. -/
 def fields (allowLists : Bool) (s : Shape) : IR.Lower Layout :=
   IR.layout scalarKind Kind.collection allowLists s
+
+/-- Encode the full layout after the caller checks its own container rules. -/
+def nestedFields : Shape → IR.Lower Layout
+  | .nil => pure []
+  | .field name k rest => do
+    let kind ← match k with
+      | .scalar kind => scalarKind kind
+      | .object child => do pure (Kind.object (← nestedFields child))
+      | .collection child => do pure (Kind.collection (← nestedFields child))
+      | .optional child => do pure (Kind.optional (← nestedFields child))
+    return (name, kind) :: (← nestedFields rest)
 
 /-- Only the portable view erases ordering proofs. The reader checks
 the intervals again when binding them to concrete fields. -/
