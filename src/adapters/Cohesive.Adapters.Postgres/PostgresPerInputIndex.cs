@@ -139,26 +139,29 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
     /// <summary>Idempotently install capture, validate retained configuration and finish first publication unless on demand.</summary>
     public async Task InitializeAsync(CancellationToken ct = default)
     {
-        if (sources.Count != binding.SourceCount || sources.Values.All(s => s is null))
+        if (sources.Count != binding.SourceCount || (mapped.Count == 0 && sources.Values.All(s => s is null)))
             throw new InvalidOperationException("Bind every query source as watched or fixed, with at least one watched source.");
-        foreach (var source in sources.Values)
-            if (source?.Lookup is { } parent && sources[parent.Shape] != null)
-                throw new InvalidOperationException("A joined capture requires a fixed lookup parent.");
         configured = true;
-        var config = JsonSerializer.Serialize(new { id = binding.Id.Value, binding.Fingerprint,
-            sources = sources.Select(x => new { shape = x.Key, table = x.Value?.Table, column = x.Value?.Column }) });
-        if (sources.Values.Any(s => s?.Lookup != null))
-            config = JsonSerializer.Serialize(new { directConfiguration = config, joinedSources = sources.Values.Where(s => s?.Lookup != null) });
-        if (mutable.Count != 0)
-            config = JsonSerializer.Serialize(new { definition = config, mutable });
-        if (OnDemand)
-            config = JsonSerializer.Serialize(new { definition = config, onDemand = true });
         await using (var conn = await db.OpenConnectionAsync(ct))
         await using (var tx = await conn.BeginTransactionAsync(ct))
         {
             await using var admission = new NpgsqlCommand("SELECT pg_advisory_xact_lock($1)", conn, tx);
             admission.Parameters.AddWithValue(lease);
             await admission.ExecuteNonQueryAsync(ct);
+            var definitions = mapped.Count == 0 ? null : await ResolveMapped(tx, ct);
+            foreach (var source in sources.Values)
+                if (source?.Lookup is { } parent && sources[parent.Shape] != null)
+                    throw new InvalidOperationException("A joined capture requires a fixed lookup parent.");
+            var config = JsonSerializer.Serialize(new { id = binding.Id.Value, binding.Fingerprint,
+                sources = sources.Select(x => new { shape = x.Key, table = x.Value?.Table, column = x.Value?.Column }) });
+            if (sources.Values.Any(s => s?.Lookup != null))
+                config = JsonSerializer.Serialize(new { directConfiguration = config, joinedSources = sources.Values.Where(s => s?.Lookup != null) });
+            if (mutable.Count != 0)
+                config = JsonSerializer.Serialize(new { definition = config, mutable });
+            if (OnDemand)
+                config = JsonSerializer.Serialize(new { definition = config, onDemand = true });
+            if (definitions != null)
+                config = JsonSerializer.Serialize(new { definition = config, mapped, definitions });
             await using var ddl = new NpgsqlCommand($"""
                 CREATE SCHEMA IF NOT EXISTS {schema};
                 CREATE TABLE IF NOT EXISTS {schema}.control (
