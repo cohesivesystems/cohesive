@@ -232,12 +232,14 @@ internal sealed class RootedJoinCompiler<R>(CompiledRelationQueryPlan plan, stri
         return Field<T>(FieldPath.FromField(name));
     }
 
-    static Expression<Func<T, string>> Field<T>(FieldPath path)
+    internal static Expression<Func<T, string>> Field<T>(FieldPath path)
     {
         if (!path.TryGetDirectFieldName(out var name))
-            throw new ArgumentException("Join references require direct fields.");
-        var member = typeof(T).GetProperties().Single(p =>
-            (p.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name ?? p.Name) == name);
+            throw new ArgumentException($"Expected a direct lookup field on {typeof(T)} at {path}.");
+        var matches = typeof(T).GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(p =>
+            (p.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name ?? p.Name) == name).ToArray();
+        if (matches is not [var member] || member.PropertyType != typeof(string) || !member.CanRead)
+            throw new ArgumentException($"Expected one readable string property on {typeof(T)} at {path}.");
         return Property<T, string>(member.Name);
     }
 

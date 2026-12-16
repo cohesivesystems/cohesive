@@ -154,7 +154,8 @@ public sealed partial class PostgresRootedTables<TRoot>
         {
             this.tables = tables;
             this.version = version;
-            identity = tables.rootIdentity.Compile();
+            identity = tables.rootIdentity?.Compile()
+                ?? throw new InvalidOperationException("Manual Compose requires an explicit root key before Open.");
         }
 
         /// <summary>Supply a page function. Do not capture a session or cache results across calls.</summary>

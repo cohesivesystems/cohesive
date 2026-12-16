@@ -12,6 +12,13 @@ namespace Cohesive.Adapters.Postgres;
 /// <summary>Bind a PostgreSQL rooted view over flat records with snake_case columns.</summary>
 public static class PostgresRootedView
 {
+    /// <summary>Infer the root identity at Open. Uses the same grouped storage and indexed
+    /// lookup requirements as the explicit key overload. Use an explicit key for manual Compose.</summary>
+    public static PostgresRootedTables<T> ForIndexedSources<T>(NpgsqlConnection sql, string table,
+        int roots, int sourceRows = 100, int concurrentReads = 4, int? dependencies = null,
+        string schema = "public") where T : class
+        => Indexed<T>(sql, table, null, roots, sourceRows, concurrentReads, dependencies, schema);
+
     /// <summary>Use grouped dependencies and indexed owner lookups. Requires a grouped store,
     /// indexed source keys and reliable delivery of both images of moves. Use For for other layouts.
     /// The default dependency budget is 32 times the larger of the root and source row limits.</summary>
@@ -19,11 +26,19 @@ public static class PostgresRootedView
         Expression<Func<T, string>> key, int roots, int sourceRows = 100, int concurrentReads = 4,
         int? dependencies = null, string schema = "public") where T : class
     {
+        ArgumentNullException.ThrowIfNull(key);
+        return Indexed(sql, table, key, roots, sourceRows, concurrentReads, dependencies, schema);
+    }
+
+    static PostgresRootedTables<T> Indexed<T>(NpgsqlConnection sql, string table,
+        Expression<Func<T, string>>? key, int roots, int sourceRows, int concurrentReads,
+        int? dependencies, string schema) where T : class
+    {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(roots);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sourceRows);
         var budget = dependencies ?? checked(32 * Math.Max(roots, sourceRows));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(budget);
-        return For(sql, table, key, new(roots, sourceRows, budget, ConcurrentReads: concurrentReads), schema)
+        return new PostgresRootedTables<T>(sql, table, key, new(roots, sourceRows, budget, ConcurrentReads: concurrentReads), schema)
             .GroupDependenciesByRoot().UseSourceLookups();
     }
 
@@ -31,7 +46,7 @@ public static class PostgresRootedView
     /// Ready tables share one batch. ConcurrentReads above one allows independent external providers to overlap it.</summary>
     public static PostgresRootedTables<T> For<T>(NpgsqlConnection sql, string table,
         Expression<Func<T, string>> key, RootedPageLimits limits, string schema = "public") where T : class =>
-        new(sql, table, key, limits, schema);
+        new(sql, table, key ?? throw new ArgumentNullException(nameof(key)), limits, schema);
 }
 
 /// <summary>Single-use binding for one view. Record constructor parameters map by CLR property name.
@@ -41,8 +56,8 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
     readonly NpgsqlConnection sql;
     readonly string table;
     readonly string schema;
-    readonly string key;
-    readonly Expression<Func<TRoot, string>> rootIdentity;
+    string key => Column(rootIdentity ?? throw new InvalidOperationException("Open the view to resolve its root key."));
+    Expression<Func<TRoot, string>>? rootIdentity;
     readonly RootedPageLimits limits;
     readonly RootedPageSources sources = new();
     delegate Task<Action<RelationQueryInMemorySources>> ReadResult(NpgsqlDataReader? rows, int limit, CancellationToken ct);
@@ -60,7 +75,7 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
         return this;
     }
 
-    internal PostgresRootedTables(NpgsqlConnection sql, string table, Expression<Func<TRoot, string>> key,
+    internal PostgresRootedTables(NpgsqlConnection sql, string table, Expression<Func<TRoot, string>>? key,
         RootedPageLimits limits, string schema)
     {
         ArgumentNullException.ThrowIfNull(sql);
@@ -71,7 +86,7 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
         this.sql = sql;
         this.schema = schema;
         this.table = table;
-        this.key = Column(key);
+        if (key != null) _ = Column(key);
         rootIdentity = key;
         this.limits = limits;
     }
@@ -87,20 +102,8 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
 
     static string Quote(string value) => PostgresSqlDialect.Identifier(value).ToSql(PostgresSqlDialect.Instance);
 
-    readonly Dictionary<Type, Action<RootedChangeRoute>> inferredTables = [];
-
-    /// <summary>Infer the lookup column from the relation's target identity or inverse owner at Open.</summary>
-    public PostgresRootedTables<TRoot> Table<T>(string table) where T : class
-    {
-        if (built) throw new InvalidOperationException("The view is already bound.");
-        inferredTables.Add(typeof(T), route =>
-        {
-            var column = Column(RecordReader<T>.Create().Fields, route.Key)
-                ?? throw new ArgumentException($"No direct lookup column for {typeof(T)} at {route.Key}.");
-            RegisterTable<T>(table, column);
-        });
-        return this;
-    }
+    /// <summary>Register a PostgreSQL input with a relation-inferred lookup.</summary>
+    public PostgresRootedTables<TRoot> Table<T>(string table) where T : class => Input<T>(table);
 
     /// <summary>Read records by target ID or inverse owner ID in a single bounded array lookup.</summary>
     public PostgresRootedTables<TRoot> Table<T>(string table, Expression<Func<T, string>> lookup) where T : class
@@ -178,10 +181,8 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
         string? storageSchema = null) where TDocument : class
     {
         if (built) throw new InvalidOperationException("The view is already bound.");
-        foreach (var (type, register) in inferredTables)
-            register(relation.ChangeRoute(type));
-        inferredTables.Clear();
-        BindDerived(relation);
+        rootIdentity ??= RootedJoinCompiler<TRoot>.Field<TRoot>(relation.ChangeRoute<TRoot>().Key);
+        BindInputs(relation);
         composition?.Validate();
         var reader = RecordReader<TRoot>.Create();
         var view = new PostgresRootedView<TRoot, TDocument>(sql, name, relation, sources, table, key,

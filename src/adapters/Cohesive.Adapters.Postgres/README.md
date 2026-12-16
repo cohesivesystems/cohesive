@@ -1115,6 +1115,32 @@ The parameterless call retains existing storage. To switch, run
 readers and writers on publication. The first switch still retires the old
 table's rows. Switching back also requires a rebuild.
 
+### Bind physical sources once
+
+Use one `Input<T>` per physical type. The same registrations work for direct
+traversals and for inputs consumed by filters or composite joins. For example,
+if a stop belongs to an order and refers to a site stored in MongoDB, write
+
+```csharp
+var view = PostgresRootedView.ForIndexedSources<Order>(sql, "orders", roots: 50)
+    .Input<Stop>("stops")
+    .Input<Site>("sites", db.Lookup)
+    .Open("routes", relation, d => d.Id, operators);
+```
+
+Import `Cohesive.Adapters.MongoDB` for `db.Lookup`. At Open the root identity
+selects the paging column. A forward traversal uses the target identity and an
+inverse traversal uses the child owner reference. SQL pairs use both columns
+from the relation. External providers receive the collection name and the
+inferred string selector once, then receive bounded requests. Filtered inputs
+and composite key lookups require SQL. A direct table remains eligible for
+batching and indexed reverse queries, including in a mixed plan.
+
+Keep `d => d.Id` for the output document key. Manual `Compose` needs the
+explicit root selector because it binds before Open. Existing explicit
+`Table` and `Bind` overloads remain available. Use `Input<T>("name")`
+for a table, omitting the optional reader instead of passing a null literal.
+
 ### Delivering one change stream to several views
 
 Use the `Cohesive.Relations.Execution.IMaterializedView<TDocument>` interface when the
@@ -1123,8 +1149,8 @@ update order search while a shipping-only view ignores it without opening a tran
 
 ```csharp
 IMaterializedView<OrderDocument> search = PostgresRootedView
-    .ForIndexedSources<Order>(sql, "orders", o => o.Id, roots: 50)
-    .Table<Product>("products")
+    .ForIndexedSources<Order>(sql, "orders", roots: 50)
+    .Input<Product>("products")
     .Open("orders", relation, d => d.Id, operators);
 await search.InitializeAsync(ct);
 await search.BackfillAsync(ct);

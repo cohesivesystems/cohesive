@@ -45,10 +45,16 @@ public sealed partial class PostgresRepositoryConformanceTests
                 """);
             var view = PostgresRootedView.For<Trip>(sql, "trips", r => r.Id, new(2, 2, 32), schema)
                 .Input<Leg>("legs").Input<Buyer>("buyers").Input<LabelOverride>("labels")
-                .Input<Location>("sites", (keys, _, _) =>
+                .Input<Location>("sites", (name, key) =>
                 {
-                    Assert.Equal(["p"], keys);
-                    return Task.FromResult<Location[]>([new("p", "Dock")]);
+                    Assert.Equal("sites", name);
+                    Assert.Equal("p", key.Compile()(new Location("p", "Dock")));
+                    return (keys, take, _) =>
+                    {
+                        Assert.Equal(["p"], keys);
+                        Assert.Equal(3, take);
+                        return Task.FromResult<Location[]>([new("p", "Dock")]);
+                    };
                 }).Open("trips", plan, d => d.Id);
             await view.InitializeAsync();
             await view.BackfillAsync();
@@ -95,6 +101,10 @@ public sealed partial class PostgresRepositoryConformanceTests
                 child.Field(e => e.RateId, rates, r => r.Id);
                 child.Field(e => e.Amount, rates, charges, (r, c) => r.Amount ?? c.Amount);
             }).BuildRelation(new("Invoices"));
+        var external = PostgresRootedView.ForIndexedSources<Trip>(sql, "trips", 1)
+            .Input<Charge>("charges").Input<Rate>("rates", (_, _) =>
+                throw new InvalidOperationException("A pair cannot use a single-key provider."));
+        Assert.Throws<NotSupportedException>(() => external.Open("bad", plan, d => d.Id));
         try
         {
             await Execute($"""
