@@ -84,7 +84,7 @@ internal sealed class SdkLookup
     static readonly Lazy<string> Rollback = new(() =>
         "Atomic rollback: if Confirm refuses, Transition aborts both writes. Check IsTransitionRejected before RequireResult(). " +
         "TryTransition exposes refusal as data. Returning normally commits the earlier reservation. " +
-        "Runnable PostgreSQL test: AtomicRollbackTests.\n" +
+        "See cohesive learn atomic-service for a TryTransition example. Runnable PostgreSQL test: AtomicRollbackTests.\n" +
         SdkCatalog.Excerpt(SdkCatalog.Read("AtomicRollback.cs"), "Rollback"));
 
     static string? Guidance(Catalog catalog, string? owner, string name, (Library Library, ISymbol Member)[] page)
