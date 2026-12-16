@@ -5,6 +5,7 @@ using Cohesive.Execution;
 using Cohesive.Model;
 using Cohesive.Processes.IR;
 using Cohesive.Relations.IR;
+using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Serialization;
 using Cohesive.Semantics;
 using Cohesive.Transitions.IR;
@@ -29,8 +30,8 @@ internal static class WorkspaceExplanation
             throw new ArgumentOutOfRangeException(nameof(bytes), "Use 1024 to 16384 bytes.");
         if (offset < 0 || (offset > 0 && string.IsNullOrWhiteSpace(snapshot)))
             throw new ArgumentException("Use a nonnegative offset and pin the snapshot for later pages.");
-        var read = workspace.InspectSubject(id, snapshot, (subject, edges, incomplete) =>
-            (subject.Kind, Incomplete: incomplete, Facts: Facts(subject, edges).ToList()));
+        var read = workspace.InspectSubject(id, snapshot, (subject, edges, incomplete, documents) =>
+            (subject.Kind, Incomplete: incomplete, Facts: Facts(subject, edges, documents).ToList()));
         var facts = read.Result.Facts;
         foreach (var path in read.ChangedInputs)
             facts.Add($"changed input {path}");
@@ -64,7 +65,8 @@ internal static class WorkspaceExplanation
         return header with { Facts = [.. page], NextOffset = next < facts.Count ? next : null };
     }
 
-    static IEnumerable<string> Facts(WorkspaceDocument subject, ImmutableArray<WorkspaceReference> edges)
+    static IEnumerable<string> Facts(WorkspaceDocument subject, ImmutableArray<WorkspaceReference> edges,
+        ImmutableArray<WorkspaceDocument> documents)
     {
         var id = subject.Reference.DefinitionId;
         if (subject.Source is { } source)
@@ -75,6 +77,7 @@ internal static class WorkspaceExplanation
             yield return $"consumer {edge.Source.DefinitionId.Value} ({Link(edge)})";
 
         var doc = subject.Execution;
+        var compact = false;
         if (doc?.Kind == TransitionDefinitionDocuments.Kind)
         {
             var transition = doc.GetDefinition<TransitionDefinition>();
@@ -124,13 +127,35 @@ internal static class WorkspaceExplanation
         {
             if (!RelationQueryJsonSerializer.TryDeserialize(subject.Json.GetRawText(), out var relation).IsValid || relation is null)
                 throw new InvalidOperationException("Expected a validated relation document.");
-            foreach (var fact in Query(relation.Definition))
+            var views = documents.Where(d => d.Kind == DomainDocumentReaders.MaintenanceKind
+                && d.Dependencies is { Length: 1 } links && links[0] == subject.Reference)
+                .OrderBy(d => d.Reference.DefinitionId.Value, StringComparer.Ordinal).ToArray();
+            compact = views.Length > 0;
+            foreach (var fact in Query(relation.Definition, views))
                 yield return fact;
+        }
+        else if (subject.Kind == DomainDocumentReaders.MaintenanceKind)
+        {
+            if (!edges.Any(e => e.Source == subject.Reference && e.IsExactMatch))
+                yield return "No matching relation fingerprint. Maintenance details withheld.";
+            else
+            {
+                foreach (var fact in Maintenance(subject))
+                    yield return fact;
+            }
         }
         else
             yield return "No specialized summary. Use inspect for the full definition.";
 
-        foreach (var edge in edges.Where(e => e.Source.DefinitionId == id))
+        var dependencies = edges.Where(e => e.Source.DefinitionId == id);
+        if (compact)
+        {
+            var absent = dependencies.Count(e => e.Available is null);
+            if (absent > 0)
+                yield return $"{absent} referenced definitions absent. Use references for IDs.";
+            dependencies = dependencies.Where(e => e.Available is not null);
+        }
+        foreach (var edge in dependencies)
             yield return $"uses {edge.Expected.DefinitionId.Value} ({Link(edge)})";
         foreach (var location in (subject.SourceMap?.Entries ?? []).Select(e => e.Location).Prepend(subject.Source?.Location).OfType<Cohesive.Execution.ExecutionSourceLocation>().Distinct())
             yield return $"source {location.Path} lines {location.StartLine}-{location.EndLine}";
@@ -224,7 +249,28 @@ internal static class WorkspaceExplanation
         }
     }
 
-    static IEnumerable<string> Query(RelationQueryDefinition definition)
+    static IEnumerable<string> Maintenance(WorkspaceDocument view)
+    {
+        var data = RootedMaintenance.Read(view.Json).Payload;
+        yield return $"PostgreSQL view {data.View}, root {data.Root}.{data.Key}";
+        yield return "After source commit deliver complete before/after images (null for absent). Use distinct keys from both images, including old and new owners on moves. Refresh every matching root.";
+        foreach (var operation in data.Publications)
+            yield return $"{operation.Operation}: {operation.TransactionOwner} owns {operation.Isolation} transaction";
+        yield return "One ApplyAsync call publishes all affected pages atomically. Separate calls commit independently. Caller must roll back a failed ApplyInTransactionAsync.";
+        yield return "Source writes, external reads and wrapper behavior are outside this guarantee.";
+        if (data.Dependencies.Any(d => !d.SourceLookup))
+            yield return "Indexed lookups retain missing targets and empty child sets for later arrivals.";
+        if (data.Dependencies.Any(d => d.SourceLookup))
+            yield return "Current-source routes need every owner change. Delayed moves can leave old owners stale until delivered.";
+        foreach (var edge in data.Dependencies)
+        {
+            var key = $"{edge.Child}.{edge.Lookup}";
+            var direction = edge.Inverse ? $"owner {edge.Parent}" : $"via {edge.Parent}.{edge.Reference}";
+            yield return $"{key} {direction} ({(edge.SourceLookup ? "current source" : "index")})";
+        }
+    }
+
+    static IEnumerable<string> Query(RelationQueryDefinition definition, WorkspaceDocument[] views)
     {
         foreach (var collection in definition.Assembly?.Collections ?? [])
         {
@@ -232,8 +278,13 @@ internal static class WorkspaceExplanation
             var identity = collection.Fields.FirstOrDefault(field => field.Source == collection.Identity)?.Target;
             yield return $"collection {collection.Target} order {key}{identity ?? collection.Identity} ordinal";
         }
+        foreach (var view in views)
+            foreach (var fact in Maintenance(view))
+                yield return fact;
         foreach (var node in definition.Body.Nodes)
         {
+            if (views.Length > 0 && node is TraverseRelationshipQueryNode or SourceQueryNode)
+                continue;
             var detail = node switch
             {
                 OrderQueryNode order => "order " + string.Join(", ", order.Orderings.Select(key =>

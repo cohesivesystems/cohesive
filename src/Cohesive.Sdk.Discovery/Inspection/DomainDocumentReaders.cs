@@ -7,6 +7,7 @@ using Cohesive.Application;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
 using Cohesive.Relations.IR;
+using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Serialization;
 using Cohesive.Semantics;
 
@@ -20,6 +21,7 @@ internal static class DomainDocumentReaders
     internal static readonly IReadOnlyDictionary<string, Func<JsonElement, WorkspaceDocument>> Readers =
         new Dictionary<string, Func<JsonElement, WorkspaceDocument>>
         {
+            [RootedMaintenance.Schema] = Maintenance,
             [RecoveryProjection.Schema] = RecoveryProjection.Read,
             [EntityStateDocument.Schema] = Entity,
             [ShapeGraphDocument.CurrentSchemaVersion] = ShapeWorkspaceProjection.Read,
@@ -28,6 +30,20 @@ internal static class DomainDocumentReaders
             [RelationQueryDocument.CurrentSchemaVersion] = Relation,
             [ApplicationEndpointDocument.Schema] = Endpoint
         };
+
+    internal const string MaintenanceKind = "rooted-maintenance";
+
+    static WorkspaceDocument Maintenance(JsonElement json)
+    {
+        var doc = RootedMaintenance.Read(json);
+        var data = doc.Payload;
+        WorkspaceDocumentReference target = new(new(data.Relation), null,
+            new(data.Algorithm, data.Canonicalization, data.Fingerprint));
+        var id = "view:" + Uri.EscapeDataString(data.View);
+        return new(new(new(id), null, new("sha256", RootedMaintenance.Schema, doc.Fingerprint)),
+            MaintenanceKind, data.View, json.Clone(), null, null, DocumentValidationResult.FromDiagnostics([]),
+            false, [target], false);
+    }
 
     static WorkspaceDocument Relation(JsonElement json)
     {

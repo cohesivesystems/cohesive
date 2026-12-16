@@ -72,3 +72,24 @@ cannot fit, repeat its offset with a higher limit. For omitted details use MCP
 `inspect` or read the owning source. A nonzero `incompleteReferenceReaders` means
 the workspace cannot enumerate all dependencies. Re-export stale inputs before
 relying on a summary. Neither command runs the application or verifies its deployment.
+
+### Explain change propagation in a PostgreSQL rooted view
+
+From a trusted exporter, supply the bound view before starting workers. Exporting does
+not connect to PostgreSQL. Include every input that can change the view or its bindings.
+
+```csharp
+SemanticWorkspaceExport.WriteDocuments(root, "artifacts/development.json", inputs,
+    "views-v1", _ => view.ExportInspection());
+```
+
+Run `cohesive explain <relation-id>` or call MCP `explain`. The export includes the relation
+and a separate maintenance document. Only a matching fingerprint adds view details.
+For example, `Line.AccountId owner Account (index)` uses both account IDs on a move.
+`Rate.Id via Line.RateCode (current source)` finds owners through the current source
+rows. Delayed moves still require delivery. Use `references` for unresolved IDs.
+
+The transaction unit is one adapter call. Separate `ApplyAsync` calls can commit
+independently. With `ApplyInTransactionAsync` the caller commits or rolls back the
+whole transaction on the bound connection. Source writes, external reads, wrapper
+code and actual deployment are outside this contract. Re-export after changing bindings.

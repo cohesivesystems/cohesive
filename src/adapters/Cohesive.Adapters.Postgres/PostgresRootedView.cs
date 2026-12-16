@@ -460,6 +460,15 @@ public sealed class PostgresRootedView<TRoot, TDocument> where TRoot : class whe
         JsonSerializer.Serialize(new[] { edge.ResultShape.GraphId.Value, edge.ResultShape.ShapeId.Value,
             edge.Input.Direction == RelationshipTraversalDirection.Inverse ? edge.Definition.SourceReference.ToString() : null });
 
+    /// <summary>Export this relation and its delivery contract for workspace inspection.
+    /// Reads the compiled binding without connecting, querying providers or inspecting application code.</summary>
+    /// <returns>The relation document followed by its fingerprint-linked maintenance projection.</returns>
+    /// <exception cref="ArgumentException">A change shape does not identify exactly one input.</exception>
+    /// <exception cref="InvalidOperationException">A route lacks a unique identity.</exception>
+    public JsonElement[] ExportInspection() => relation.ExportMaintenance(view, sourceQueries.ContainsKey,
+        [new(nameof(ApplyAsync), "adapter", System.Data.IsolationLevel.ReadCommitted.ToString()),
+         new(nameof(ApplyInTransactionAsync), "caller", System.Data.IsolationLevel.ReadCommitted.ToString())]);
+
     /// <summary>Atomically refresh the published view and record lookup invalidations for any private build.
     /// Deliver changes through the published revision after source commit. Retry failures before acknowledging.
     /// One change per view can run at a time, including provider reads and all affected pages.</summary>
