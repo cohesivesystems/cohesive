@@ -89,6 +89,19 @@ internal sealed class SdkLookup
 
     static string? Guidance(Catalog catalog, string? owner, string name, (Library Library, ISymbol Member)[] page)
     {
+        if ((owner is null or "ProcessQuery" or "ProcessContext" or "Cohesive.Processes.Authoring.ProcessQuery"
+                or "Cohesive.Processes.Authoring.ProcessContext") &&
+            (name.ToLowerInvariant() is "processquery" or "query" or "exactlyone" or "match" or "cardinality") &&
+            catalog.Libraries.Any(l => l.Pin.Id == "Cohesive.Processes" &&
+                catalog.Compilation.GetAssemblyOrModuleSymbol(l.Metadata) is IAssemblySymbol assembly &&
+                assembly.GetTypeByMetadataName("Cohesive.Processes.Authoring.ProcessQuery") is { } query &&
+                HasMethod(query, "Match")))
+            return "ProcessQuery.Match distinguishes missing and ambiguous rows. ExactlyOne aborts on either. " +
+                "Use an unpaged filtered array query without OrderBy or Take. Check before writing. " +
+                "Declare StockMatch = ProcessQuery.Match(matches, new(\"1\"), maximumBytes: 4096). " +
+                "PostgreSQL example from AtomicLambdaTests:\n" +
+                SdkCatalog.Excerpt(SdkCatalog.Read("AtomicMatch.cs"), "Match");
+
         // Concept searches can have zero hits. Keep the metadata counts exact and verify both APIs first.
         if ((owner is null or "ProcessContext" or "Cohesive.Processes.Authoring.ProcessContext") &&
             (name.ToLowerInvariant() is "abort" or "abortatomic" or "rollback" or "trytransition" or "transition") &&

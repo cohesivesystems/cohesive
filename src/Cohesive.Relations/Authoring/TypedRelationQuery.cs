@@ -7,6 +7,24 @@ using Cohesive.Relations.Diagnostics;
 
 namespace Cohesive.Relations.Authoring;
 
+/// <summary>A singleton candidate. Ambiguous and missing results never expose an arbitrary row.</summary>
+/// <param name="IsAmbiguous">At least two rows matched.</param>
+/// <param name="Row">The sole match, or null when missing or ambiguous.</param>
+public sealed record QueryMatch<TRow>(bool IsAmbiguous, TRow? Row) where TRow : class
+{
+    /// <summary>Classify direct rows without changing query identity, ordering or source bindings.</summary>
+    public static RelationQuery<TInput, QueryMatch<TRow>> From<TInput>(RelationQuery<TInput, TRow[]> rows)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        if (!rows.IsDirectRowArray)
+            throw new ArgumentException("Match requires a direct row array.", nameof(rows));
+        var materialize = ObservationMaterializer.PrepareJsonValue<TRow>();
+        return new(rows.CompilationRequest, rows.InvocationParameter,
+            values => new(values.Length > 1, values.Length == 1 ? materialize(values[0]) : null),
+            sourceTypes: rows.SourceTypes) { ClassifiesMatches = true };
+    }
+}
+
 /// <summary>A typed invocation and local result projection attached to one canonical row query.</summary>
 /// <typeparam name="TInput">Type of the single canonical invocation parameter.</typeparam>
 /// <typeparam name="TResult">Public application result, including its explicit empty-result policy.</typeparam>
@@ -18,7 +36,7 @@ public sealed class RelationQuery<TInput, TResult>
     public bool RequiresExactlyOne { get; private init; }
 
     /// <summary>
-    /// Project a direct row array to one scalar row. Assembly rejects both zero and multiple matches. Use an array
+    /// Project a direct row array to one scalar row. Assembly rejects both zero and multiple matches. Use QueryMatch
     /// result when the caller needs to distinguish missing from duplicate rows.
     /// </summary>
     /// <param name="rows">Direct array query preserving one result per source row.</param>
@@ -37,6 +55,10 @@ public sealed class RelationQuery<TInput, TResult>
 
     readonly Func<ImmutableArray<ObservationValue>, TResult> project;
 
+    /// <summary>Two rows suffice to establish ambiguity. No particular two must be selected.</summary>
+    public bool ClassifiesMatches { get; internal init; }
+
+    internal ImmutableDictionary<Type, QualifiedShapeId> SourceTypes => sourceTypes;
     readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
     readonly Lazy<RelationQueryCompilationResult> localCompilation;
 

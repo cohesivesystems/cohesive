@@ -739,6 +739,26 @@ The hosted contract records a distinct exactly-one implementation, the scalar
 output, query fingerprint and one-row budget. PostgreSQL checks for overflow
 and aborts the transaction on a missing or duplicate row. The prepared result
 reports IsCardinalityMismatch. A byte limit or authorization failure remains
-a fault. Use an ordinary collection read when the process must distinguish
-absence from ambiguity or continue after either. A point read is still needed
-when competing writers must serialize on the parent entity.
+a fault. Use a point read when competing writers must serialize on the parent.
+
+### Distinguish missing and ambiguous rows
+
+Use a filtered direct array query without paging. PostgreSQL requests at most
+two rows. No sort is necessary since a duplicate never yields a selected row.
+The decoded byte limit applies even when the second row proves ambiguity.
+
+```csharp
+ProcessQuery<string, QueryMatch<ReservationRow>> matches = ProcessQuery.Match(queries.Reservations, new("1"), maximumBytes: 65536);
+// Inside Process.Atomic, capture the dependency as a field on the declaring type.
+var match = await process.Query(matches, orderId);
+if (match.IsAmbiguous)
+    return Outcome.Ambiguous;
+if (match.Row == null)
+    return Outcome.Missing;
+var quantity = process.RequireValue(match.Row.Quantity);
+```
+
+Use RequireValue on projected fields after the null check. A normal return
+commits preceding writes. Check cardinality before writing when a business
+refusal must leave state unchanged. Access denial or an exceeded byte limit
+aborts the atomic process. See AtomicLambdaTests for a live PostgreSQL example.

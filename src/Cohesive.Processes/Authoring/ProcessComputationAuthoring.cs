@@ -49,12 +49,12 @@ public sealed class ProcessContext
     public ProcessCompensationScope<TResult> Scope<TResult>(string name, DurableRequestBindingCatalog bindings,
         TResult intervention) => throw SyntaxOnly();
 
-    /// <summary>Requires a present, non-null reference through the canonical require-value expression.</summary>
-    /// <typeparam name="TValue">Required reference value type.</typeparam>
+    /// <summary>Requires a present, non-null value through the canonical require-value expression.</summary>
+    /// <typeparam name="TValue">Required value type.</typeparam>
     /// <param name="value">Possibly absent or null portable value.</param>
     /// <returns>A syntax-only non-null projection; missing runtime values fail canonical evaluation.</returns>
     /// <exception cref="InvalidOperationException">Always thrown if this syntax-only member is executed.</exception>
-    public TValue RequireValue<TValue>(TValue? value) where TValue : class => throw SyntaxOnly();
+    public TValue RequireValue<TValue>(TValue? value) => throw SyntaxOnly();
 
     /// <summary>Captures declaration-time data as an immutable portable constant.</summary>
     /// <typeparam name="TValue">Portable value type.</typeparam>
@@ -137,7 +137,8 @@ public sealed class ProcessContext
         ProcessReadPolicy? policy = null, ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result")
         where TEntity : class => throw SyntaxOnly();
 
-    /// <summary>Declares a bounded native query through its portable observational contract.</summary>
+    /// <summary>Declares a bounded native query. Use ProcessQuery.Match on a filtered array query to distinguish
+    /// missing, singleton and ambiguous rows without sorting or paging. Use ExactlyOne to abort on mismatch.</summary>
     /// <typeparam name="TInput">Invocation projection.</typeparam><typeparam name="TResult">Complete result projection.</typeparam>
     /// <param name="query">Native query and acquisition policy.</param><param name="input">Portable invocation input.</param>
     /// <param name="policy">Optional read deadline and retry policy.</param><param name="id">Optional stable node identity.</param>

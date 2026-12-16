@@ -31,6 +31,8 @@ internal sealed partial class OrderCommands : QueryModel
     internal readonly ProcessQuery<string, Stock[]> Balance;
 
     internal readonly ProcessQuery<string, Stock> SingleStock;
+    internal readonly ProcessQuery<string, QueryMatch<Stock>> StockMatch;
+    internal readonly ProcessQuery<string, QueryMatch<Line>> LineMatch;
 
     internal OrderCommands(long maximumBytes = 4096)
     {
@@ -38,9 +40,13 @@ internal sealed partial class OrderCommands : QueryModel
             q.Source(Stocks).Where(s => s.Tenant == "local" && s.Id == sku.Value)
                 .Select(s => new Stock(s.Id, s.Tenant, s.Units)));
         Balance = new(balance, new("1"), 1, 4096, Cohesive.Relations.Execution.RelationQueryConsistency.SingleSnapshot);
+        LineMatch = ProcessQuery.Match(Queries.WithInput<string>("sku").Array("shop/lines-by-sku", (q, sku) =>
+            q.Source(Lines).Where(l => l.Tenant == "local" && l.Sku == sku.Value)
+                .Select(l => new Line(l.Id, l.Tenant, l.Sku, l.Remaining, l.Cancelled))), new("1"), maximumBytes);
         var matches = Queries.WithInput<string>("key").Array("shop/matches", (q, key) =>
             q.Source(Stocks).Where(s => s.Tenant == "local" && (s.Id == key.Value || s.Tenant == key.Value))
                 .Select(s => new Stock(s.Id, s.Tenant, s.Units)));
+        StockMatch = ProcessQuery.Match(matches, new("1"), maximumBytes);
         SingleStock = ProcessQuery.ExactlyOne(matches, new("1"), maximumBytes);
         Cancel = Lines.Transition<Cancellation>(new("shop/cancel"), new("1"), t => t
             .Requires(o => o.Cancelled == 0, _ => Cancellation.Replay)
@@ -74,6 +80,27 @@ internal sealed partial class OrderCommands : QueryModel
             var balance = await process.Query(Balance, sku);
             return balance;
         });
+
+        Process.Atomic<string, QueryMatch<Line>>("ReserveAndMatch", async (process, sku) =>
+        {
+            var reserved = await process.Transition(Reserve, "sku");
+            var result = await process.Query(LineMatch, sku);
+            return result;
+        });
+
+        #region Match
+        Process.Atomic<string, Admission>("ClassifyStock", async (process, key) =>
+        {
+            var match = await process.Query(StockMatch, key);
+            if (match.IsAmbiguous)
+                return Admission.Conflict;
+            if (match.Row == null)
+                return Admission.Missing;
+            if (process.RequireValue(match.Row.Units) < 0)
+                return Admission.Conflict;
+            return Admission.Accepted;
+        });
+        #endregion Match
 
         Process.Atomic<string, Stock>("ReserveAndReadOne", async (process, key) =>
         {
@@ -174,6 +201,35 @@ public sealed class AtomicLambdaTests
                 storage.PrepareAtomic(owner.ReserveAndReadOne, scope, (_, _) => ValueTask.FromResult(true), timeout,
                     authorizeQuery: (_, reference, _) => ValueTask.FromResult(reference == owner.SingleStock.Reference),
                     receipts: AtomicReceiptPolicy.StateOnly);
+            PreparedAtomicProcess<string, Admission> Classifier(OrderCommands owner, bool allow = true) =>
+                storage.PrepareAtomic(owner.ClassifyStock, scope, (_, _) => ValueTask.FromResult(true), timeout,
+                    authorizeQuery: (_, reference, _) => ValueTask.FromResult(allow && reference == owner.StockMatch.Reference),
+                    receipts: AtomicReceiptPolicy.StateOnly);
+            var classify = Classifier(commands);
+            Assert.NotEqual(commands.SingleStock.Reference, commands.StockMatch.Reference);
+            Assert.Equal(2, commands.StockMatch.MaximumRows);
+            foreach (var (key, expected) in new[] { ("missing", Admission.Missing), ("sku", Admission.Accepted),
+                ("blocked", Admission.Conflict), ("local", Admission.Conflict) })
+                Assert.Equal(expected, (await classify.ExecuteAsync(OperationContext.Create(), key)).RequireResult());
+            await using (var extra = db.CreateCommand($"INSERT INTO {stock} SELECT 'extra'||i,'local',1,0 FROM generate_series(1,100) i"))
+                await extra.ExecuteNonQueryAsync();
+            Assert.Equal(Admission.Conflict, (await classify.ExecuteAsync(OperationContext.Create(), "local")).RequireResult());
+            var forbidden = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+                Classifier(commands, false).ExecuteAsync(OperationContext.Create(), "sku").AsTask());
+            Assert.IsType<UnauthorizedAccessException>(forbidden.InnerException);
+            var tooLarge = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+                Classifier(new OrderCommands(1)).ExecuteAsync(OperationContext.Create(), "local").AsTask());
+            Assert.IsType<PostgresNpgsqlResultByteLimitExceededException>(tooLarge.InnerException);
+            PreparedAtomicProcess<string, QueryMatch<OrderCommands.Line>> ReserveThenMatch(OrderCommands owner) =>
+                storage.PrepareAtomic(owner.ReserveAndMatch, scope, (_, _) => ValueTask.FromResult(true), timeout,
+                    authorizeQuery: (_, reference, _) => ValueTask.FromResult(reference == owner.LineMatch.Reference),
+                    receipts: AtomicReceiptPolicy.StateOnly);
+            var aborted = await Assert.ThrowsAsync<EphemeralProcessExecutionException>(() =>
+                ReserveThenMatch(new OrderCommands(1)).ExecuteAsync(OperationContext.Create(), "sku").AsTask());
+            Assert.IsType<PostgresNpgsqlResultByteLimitExceededException>(aborted.InnerException);
+            // The failed probe must roll back the preceding reservation.
+            await using (var check = db.CreateCommand($"SELECT units FROM {stock} WHERE id='sku'"))
+                Assert.Equal(7, await check.ExecuteScalarAsync());
             var single = PrepareSingle(commands);
             foreach (var key in new[] { "missing", "local" })
             {
@@ -210,6 +266,9 @@ public sealed class AtomicLambdaTests
                 FROM {lines} l JOIN {stock} s ON l.sku = s.id
                 """);
             Assert.Equal("done/0/0/7,one/0/2/7,two/2/0/-1", await state.ExecuteScalarAsync());
+            var duplicate = await ReserveThenMatch(commands).ExecuteAsync(OperationContext.Create(), "sku");
+            Assert.True(duplicate.RequireResult().IsAmbiguous);
+            Assert.Null(duplicate.RequireResult().Row);
         }
         finally
         {
